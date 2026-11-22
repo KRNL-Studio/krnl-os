@@ -14,8 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::{archive::Archive, Refusal};
 
-// Use a distinct plan from the current importer, which rewrites managed references.
-const LEGACY_IMPORTER_PLAN: u32 = 1;
+use super::LEGACY_IMPORTER_PLAN;
 
 pub(super) fn repair(w: &Write<'_>, workspace: &TypedRowId, archive: &mut Archive) -> Result<Value> {
     ensure!(

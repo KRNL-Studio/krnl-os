@@ -616,6 +616,7 @@ impl ProfileControl {
             let workspace_row = r.get(Table::Workspaces, workspace.id())?.context("workspace is missing")?;
             let mut places = vec![Place::Workspace];
             let mut rows = Vec::new();
+            let mut people = Vec::new();
             for row in r.baseline_workspace_rows_v2(&workspace)? {
                 let table = row.table();
                 let doc = r.get(table, row.id())?.context("baseline contains deleted data")?;
@@ -628,7 +629,7 @@ impl ProfileControl {
                 } else if table == Table::Folders && doc.get("restrictedTo").is_some_and(|members| !members.is_null()) {
                     places.push(Place::RestrictedFolder(row.clone()));
                 }
-                if let Some(common) = import_source::common(r, row, origin.as_ref())? {
+                if let Some(common) = import_source::common(r, row, origin.as_ref(), &mut people)? {
                     rows.push(common);
                 }
             }
@@ -638,7 +639,7 @@ impl ProfileControl {
                 .map(|(index, rows)| BaselinePageV2::new(index as u32, rows.to_vec()))
                 .collect::<Vec<_>>();
             let hashes = pages.iter().map(|page| page.digest(sha)).collect::<Result<Vec<_>>>()?;
-            let manifest = BaselineManifestV2::new(workspace.clone(), origin, hashes);
+            let manifest = import_source::manifest(r, workspace.clone(), origin, hashes, people)?;
             let scopes = places
                 .into_iter()
                 .flat_map(|place| {
@@ -667,7 +668,11 @@ impl ProfileControl {
         })?;
         write_meta(&profile.store, SOURCE, source)?;
         if profile.workspace()?.is_none() {
-            profile.create_workspace(&title, &person, &source.device, None, Some(workspace.id()))?;
+            if baseline.manifest.archive_people_format() {
+                profile.create_imported_source(&title, &person, &source.device, workspace.id())?;
+            } else {
+                profile.create_workspace(&title, &person, &source.device, None, Some(workspace.id()))?;
+            }
         }
         let state = profile.state()?;
         let (device, _) = state.live_device(&profile.device.id()).context("source device is missing")?;

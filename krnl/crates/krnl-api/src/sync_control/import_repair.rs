@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 
 use super::Control;
 
+// This plan predates the importer that rewrites managed references.
+pub(super) const LEGACY_IMPORTER_PLAN: u32 = 1;
+
 mod archive;
 mod inventory;
 #[cfg(test)]

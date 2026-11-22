@@ -16,6 +16,9 @@ use crate::ops::V2Record;
 use crate::schema::Migration;
 use crate::{Read, Write, SYNC_CAPTURE_MIGRATION};
 
+mod archive_people;
+pub use archive_people::ArchivePersonPin;
+
 pub(crate) const MIGRATION: Migration = Migration {
     name: "sync/002-baseline-v2",
     sql: "create table sync_baseline_v2 (
@@ -36,17 +39,19 @@ pub const BASELINE_PAGE_ROWS: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaselineManifestV2 {
-    #[serde(deserialize_with = "baseline_format")]
+    #[serde(deserialize_with = "manifest_format")]
     format: u16,
     pub workspace: TypedRowId,
     #[serde(deserialize_with = "Option::deserialize")]
     pub import: Option<ImportOrigin>,
     pub pages: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    people: Vec<ArchivePersonPin>,
 }
 
 impl BaselineManifestV2 {
     pub fn new(workspace: TypedRowId, import: Option<ImportOrigin>, pages: Vec<[u8; 32]>) -> Self {
-        Self { format: FORMAT, workspace, import, pages }
+        Self { format: FORMAT, workspace, import, pages, people: Vec::new() }
     }
 
     pub fn digest(&self, sha256: BaselineSha256) -> Result<[u8; 32]> {
@@ -55,7 +60,7 @@ impl BaselineManifestV2 {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(self.format == FORMAT, "unsupported baseline manifest format {}", self.format);
+        self.validate_archive_people()?;
         ensure!(self.workspace.table() == Table::Workspaces, "invalid baseline workspace");
         ensure!(!self.pages.is_empty() && u32::try_from(self.pages.len()).is_ok(), "invalid baseline page count");
         Ok(())
@@ -67,6 +72,7 @@ impl BaselineManifestV2 {
 pub enum BaselineOriginV2 {
     Legacy,
     Imported,
+    ImportedPerson,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +102,15 @@ impl BaselinePageV2 {
         ensure!(!self.rows.is_empty() && self.rows.len() <= BASELINE_PAGE_ROWS, "invalid baseline page size");
         ensure!(self.rows.windows(2).all(|pair| pair[0].row < pair[1].row), "baseline rows must be strictly ordered");
         digest(self, sha256)
+    }
+}
+
+fn manifest_format<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let format = u16::deserialize(deserializer)?;
+    if matches!(format, FORMAT | archive_people::ARCHIVE_PEOPLE_FORMAT) {
+        Ok(format)
+    } else {
+        Err(serde::de::Error::custom(format!("unsupported baseline manifest format {format}")))
     }
 }
 
@@ -329,6 +344,10 @@ impl Read<'_> {
             .optional()?)
     }
 
+    pub fn baseline_manifest_v2(&self) -> Result<Option<BaselineManifestV2>> {
+        Ok(self.installed_baseline_v2()?.map(|state| state.manifest))
+    }
+
     pub fn baseline_progress_v2(&self) -> Result<Option<BaselineProgressV2>> {
         Ok(self.installed_baseline_v2()?.map(|state| state.progress))
     }
@@ -476,7 +495,7 @@ fn baseline_inventory_table(table: Table) -> bool {
         )
 }
 
-fn inventory_parents(table: Table) -> &'static [(&'static str, &'static str)] {
+pub(crate) fn inventory_parents(table: Table) -> &'static [(&'static str, &'static str)] {
     if table == Table::DocUpdates {
         &[("docId", "docs")]
     } else {
@@ -612,6 +631,13 @@ impl Write<'_> {
                 let doc = self.read_untracked(row.row.table(), row.row.id())?;
                 ensure!(!self.sync_has_origin_v2(&row.row)?, "baseline row already has a v2 origin");
                 if state.source_head.is_some() {
+                    if row.origin == BaselineOriginV2::ImportedPerson {
+                        ensure!(
+                            crate::import_provenance::row_origin(self, &row.row)?.as_ref()
+                                == state.manifest.archive_for_person(&row.row),
+                            "secondary archive did not introduce this person on the source"
+                        );
+                    }
                     self.check_baseline_row_v2(&mutation, doc.as_ref())?;
                 } else {
                     ensure!(doc.is_none(), "baseline replica would overwrite a local row");
@@ -779,10 +805,17 @@ fn baseline_op(change: Change) -> Operation {
 
 impl BaselineRowV2 {
     fn mutation(&self, state: &InstalledBaseline, transaction: TransactionId) -> Result<RowMutation> {
+        ensure!(
+            state.manifest.archive_for_person(&self.row).is_some() == (self.origin == BaselineOriginV2::ImportedPerson),
+            "baseline person differs from its signed archive pin"
+        );
         let origin = match self.origin {
             BaselineOriginV2::Legacy => RowOrigin::LegacyBaseline { manifest: state.progress.manifest_id },
             BaselineOriginV2::Imported => RowOrigin::Imported(
                 state.manifest.import.clone().context("baseline imported row has no pinned import origin")?,
+            ),
+            BaselineOriginV2::ImportedPerson => RowOrigin::Imported(
+                state.manifest.archive_for_person(&self.row).cloned().context("person has no secondary archive pin")?,
             ),
         };
         if self.row.table() == Table::Workspaces {
