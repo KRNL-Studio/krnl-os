@@ -141,11 +141,19 @@ def ambiguous_key(harness, workspace, project):
     wait_issue(a, second["id"], "Overlapping claim", harness.timeout)
     wait_issue(b, first["id"], "First claim", harness.timeout)
     api_barrier(harness, project, "ambiguous key")
+
+    def replacement(left):
+        keys = [core.rpc("query", "issues:get", {"issueId": second["id"]}, timeout=left)["key"]
+                for core in (a, b)]
+        return keys[0] if keys[0] == keys[1] and keys[0] != first["key"] else None
+
+    new_key = eventually("both replicas to project the signed replacement issue number", replacement, harness.timeout)
     for core in (a, b):
-        resolved = core.rpc("query", "keys:resolveIssue", {"workspaceId": workspace, "key": first["key"]})
-        require(resolved == first["id"],
-                f"{core.name} keys:resolveIssue expected the original claimant, got {resolved!r}")
-    return first["key"]
+        for key, wanted in ((first["key"], first["id"]), (new_key, second["id"]),
+                            (f"{first['key']}~{second['id']}", second["id"])):
+            resolved = core.rpc("query", "keys:resolveIssue", {"workspaceId": workspace, "key": key})
+            require(resolved == wanted, f"{core.name} keys:resolveIssue did not preserve {key}")
+    return first["key"], new_key
 
 
 def offline_convergence(run):
@@ -154,8 +162,9 @@ def offline_convergence(run):
             a, b = harness.a, harness.b
             owner, workspace, project, person, _ = provision(harness)
             attach_pair(harness, a, b, owner, person)
-            key = ambiguous_key(harness, workspace, project)
-            run.record("ambiguous bare issue key", "pass", f"both replicas resolved {key} to the original claimant")
+            old_key, new_key = ambiguous_key(harness, workspace, project)
+            run.record("signed issue key settlement", "pass",
+                       f"both replicas kept {old_key} with the original claimant and moved its rival to {new_key}")
             common = issue(a, project, "Common issue")
             page = a.rpc("mutation", "docs:create", {"workspaceId": workspace, "projectId": project, "title": "Metadata"})
             api_barrier(harness, project, "baseline")
@@ -225,7 +234,6 @@ def offline_convergence(run):
     if not run.args.profile_probe:
         run.record("accepted heads and outbox", "blocked",
                    "H3 status exposes neither signed stream heads nor outbox counters; run with --profile-probe")
-    run.record("issue key settlement", "blocked", "m-h2: issue-number settlement has no authority trigger")
     run.check("both placement delivery directions", ordered_placement, mode="through the test seam")
 
 

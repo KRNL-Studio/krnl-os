@@ -13,13 +13,13 @@ from profile_state import sync_key
 from support import Run, attach_invite, attach_pair, control, eventually, issue, issue_row, opted_in, require, status
 
 
-def private_scope_keys(workspace, folder):
+def private_scope_keys(workspace, folder, epoch=1):
     for feature in ("workspace", "chat", "issues", "docs", "boards"):
         scope = [2, {
             "workspace": {"table": 10017, "id": workspace},
             "place": {"restricted_folder": {"table": 10100, "id": folder}},
             "feature": feature,
-            "epoch": 1,
+            "epoch": epoch,
         }]
         digest = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
         yield f"scope-key/2/{digest}"

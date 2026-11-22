@@ -52,27 +52,41 @@ def native_folder_grant(run):
         wait_issue(b, labels["issue"], "Private before the grant", harness.timeout)
         b.rpc("mutation", "issues:update", {"issueId": labels["issue"], "title": "B used the inherited folder edit grant"})
         wait_issue(a, labels["issue"], "B used the inherited folder edit grant", harness.timeout)
-        try:
-            a.rpc("mutation", "folders:setAccess", {**args, "members": []})
-        except H1["RpcError"] as error:
-            require(error.data.get("code") == "unavailable" and "signed stream cuts" in error.data.get("message", ""),
-                    f"cutless folder reduction returned a different refusal: {error.data}")
-        else:
-            require(False, "a folder audience was reduced without the signed-cut fixture")
+        op = "h4-narrow-restricted-folder"
+        reduction = {**args, "members": []}
+        result = a.rpc("mutation", "folders:setAccess", reduction, op_id=op)
+        require(a.rpc("mutation", "folders:setAccess", reduction, op_id=op) == result,
+                "the signed folder reduction changed its retry receipt")
+        private = private_issue(a, project, labels["folder"], "Private since the signed folder cut")
+        marker = "Public event after the signed folder cut"
+        public = issue(a, project, marker)
+        wait_issue(b, public, marker, harness.timeout)
         harness.restart(b)
         connect(b, a, harness.timeout)
         connect(a, b, harness.timeout)
         user_is(b, user, person, harness.timeout)
-        wait_issue(b, labels["issue"], "B used the inherited folder edit grant", harness.timeout)
+        wait_issue(b, public, marker, harness.timeout)
+        require(issue_row(b, private) is None, "B read a private issue from the rotated epoch")
+        try:
+            b.rpc("mutation", "issues:update", {"issueId": labels["issue"], "title": "Edit after the folder cut"})
+        except H1["RpcError"] as error:
+            require(error.data.get("code") in ("not_found", "forbidden"),
+                    f"the retired folder editor received a different error: {error.data}")
+        else:
+            require(False, "B edited private history after the cut and restart")
+        wait_issue(a, labels["issue"], "B used the inherited folder edit grant", harness.timeout)
         if harness.profile_state:
             probe = harness.profile_state
-            sync_db = b.db.with_suffix(".db.sync") / "sync.db"
-            key = sync_key(probe.roots[b.name])
-            slots = list(restricted_gate()["private_scope_keys"](workspace, labels["folder"]))
-            for slot in (slots[0], slots[2]):
-                ((count,),) = probe.query(sync_db, "scope-key", key, harness.timeout, slot)
-                require(int(count) == 1, "B's verified folder grant did not persist its workspace or Issues key")
-        return "native folder grant admitted history and an edit; restart retained its keys after refusing a cutless reduction"
+            for core, expected in ((a, 1), (b, 0)):
+                sync_db = core.db.with_suffix(".db.sync") / "sync.db"
+                key = sync_key(probe.roots[core.name])
+                slots = list(restricted_gate()["private_scope_keys"](workspace, labels["folder"], epoch=2))
+                for slot in (slots[0], slots[2]):
+                    ((count,),) = probe.query(sync_db, "scope-key", key, harness.timeout, slot)
+                    require(int(count) == expected, f"{core.name} had the wrong rotated Workspace or Issues key count")
+            ((count,),) = probe.query(b.db, "issues", b._key, harness.timeout, private)
+            require(int(count) == 0, "B stored the previously unseen private issue in its decrypted app database")
+        return "native folder grant and cut survived restart; B kept its accepted edit and lacked post-cut rows and keys"
 
 
 def native_project_access(run):
@@ -228,13 +242,11 @@ def permissions_and_removal(run):
 
     run.check("native restricted source baseline audience", source_audience,
               source="krnl-api/src/sync_control/enrollment.rs")
-    run.check("native grant for the existing restricted folder", lambda: native_folder_grant(run),
+    run.check("native restricted folder grant and reduction", lambda: native_folder_grant(run),
               source="krnl-api/src/sync_host/folder_access.rs")
     if not run.args.profile_probe:
         run.record("decrypted admission by feature grant", "blocked",
                    "H3 has no admitted-operation diagnostics; run with --profile-probe")
-    run.record("restricted folder audience reduction", "blocked",
-               "m-h2: narrowing a restricted folder audience does not yet cut its streams or rotate its keys")
     run.check("data-before-cut", lambda: data_before_cut(run), source="krnl-api/src/sync_host/removal.rs")
     run.check("cut-before-data", lambda: cut_before_data(run), source="krnl-sync/src/net/removed.rs")
     run.check("paired device revocation", lambda: data_before_cut(run, device_only=True),
