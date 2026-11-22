@@ -268,6 +268,10 @@ impl Upload {
         Ok(upload)
     }
 
+    pub fn base(&self) -> Option<CheckpointRef> {
+        self.base.map(Into::into)
+    }
+
     fn validate(&self) -> Result<()> {
         self.ciphertext.verify_parts()?;
         let generation = self.base.map_or(0, |base| base.generation);
