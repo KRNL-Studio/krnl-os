@@ -193,9 +193,9 @@ def editors_and_imports(run):
     run.check("knowledge source import authority and retry", authority_import_retry,
               source="krnl-api/src/sync_host/authority_transport.rs")
     run.record("legacy whole-cell baseline and incompatible importer plans", "blocked",
-               "H3 create only admits supported native baselines and has no imported-profile baseline transfer")
+               "m-admit: native bootstrap cannot admit an imported source baseline with its importer plan")
     run.record("same-export move-in and restored attachment placeholders", "blocked",
-               "H2 KOB-442 still needs hosted move-in acceptance; H3 cannot enroll the imported baseline")
+               "m-admit: imported-source enrollment is needed to exercise same-export move-in and placeholders")
 
 
 def files_and_secrets(run):

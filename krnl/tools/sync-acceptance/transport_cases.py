@@ -169,9 +169,9 @@ def permissions_and_removal(run):
         run.record("decrypted admission by feature grant", "blocked",
                    "H3 has no admitted-operation diagnostics; run with --profile-probe")
     run.record("folder audience and read/write reductions", "blocked",
-               "H2 has no signed bulk, workspace-wide, or restricted-folder permission mapping")
+               "m-h2: changing a signed scope's permissions does not issue a reduction with exact stream cuts")
     for order in REMOVAL_ORDERS:
-        run.record(order, "blocked", "H2 reductions and removals lack exact signed stream cuts and key rotation")
+        run.record(order, "blocked", "m-admit: native member removal does not yet issue signed stream cuts")
     run.check("withheld signed control ancestor", lambda: control_and_key_restarts(run, withhold=True), mode=MODE,
               source="krnl-sync/src/profile.rs:V2Host::commit")
     run.check("competing signed batch branch", lambda: competing_branch(run), mode=MODE,
@@ -266,9 +266,9 @@ def bounded_catch_up(run):
     run.check("restart after each retained control and recipient wrap", lambda: control_and_key_restarts(run), mode=MODE,
               source="krnl-sync/src/profile.rs:V2Host::commit")
     run.check("restart in blob phase", lambda: blob_restart(run), mode="through the test seam")
-    run.record("long cut proof", "blocked", "H2 cannot issue a hosted cut with exact stream heads and key rotation")
+    run.record("long cut proof", "blocked", "m-h2: no hosted access reduction with a signed stream cut and key rotation")
     run.record("memory, concurrent rounds and encrypted staging caps", "blocked",
-               "H3 has no phase or active-round telemetry for testing configured concurrency and staging limits")
+               "m-syncs3: transport does not expose active-round and encrypted staging telemetry for this workload")
 
 
 def store_and_forward(run):

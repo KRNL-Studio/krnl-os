@@ -46,7 +46,7 @@ def release_evidence(run):
     if 0 < run.args.soak_seconds < 86400:
         run.record("24-hour soak duration", "blocked", "the requested local run was shorter than G6's 86400 seconds")
     run.record("G5 Mac and ROG direct and forced relay", "blocked",
-               "physical second host and hosted relay/path controls required; see sync-acceptance/RELEASE.md")
+               "m-syncs3: the native core still needs a forced-relay switch and path proof; the physical run is release evidence")
     run.record("supported platforms", "blocked", "same-head results from the other supported platforms are outstanding")
     run.record("migration, 36 issue records and independent review", "blocked",
                "release evidence from the owning lanes must be checked against passing same-head acceptance")

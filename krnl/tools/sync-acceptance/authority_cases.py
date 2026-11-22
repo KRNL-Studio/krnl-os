@@ -128,12 +128,14 @@ def native_launch_fence(run):
                 status(core, left)["state"] == "up_to_date" for core in (a, b)
             ), harness.timeout)
 
-            # Drop the first client response. A's own API is the commit witness before retry.
+            # Discard the first response body. A's own API is the commit witness before retry.
             connection = http.client.HTTPConnection("127.0.0.1", b.port, timeout=harness.timeout)
             try:
                 connection.request("POST", "/api/rpc", json.dumps({"calls": [{
                     "kind": "mutation", "path": "runs:release", "args": run_args, "opId": request_id,
                 }]}), {"Authorization": f"Bearer {b._token}", "Content-Type": "application/json"})
+                with connection.getresponse() as dropped:
+                    require(dropped.status == 200, f"restored native replica RPC returned HTTP {dropped.status}")
             finally:
                 connection.close()
             released = eventually("the native authority to commit the release", lambda _: (
