@@ -1397,7 +1397,7 @@ export default defineSchema({
     .index('by_workspaceId_and_status_and_device', ['workspaceId', 'status', 'device'])
     .index('by_agentId_and_status', ['agentId', 'status'])
     // The runs of an agent that hold its device, whichever key they were claimed with (agents.ts holdsRun).
-    .index('by_agentId_and_releasedAt_and_releaseHash_and_status_and_endedAt', ['agentId', 'releasedAt', 'releaseHash', 'status', 'endedAt'])
+    .index('by_agentId_and_outstandingHold', ['agentId', 'outstandingHold'])
     .index('by_deviceKeyId_and_starterId', ['deviceKeyId', 'starterId'])
     // The runs a device is held to (lib/access.ts heldRuns): marked from their claim, and running ones
     // claimed before the mark existed.

@@ -3,7 +3,7 @@ import { internalMutation, mutation, query } from './_generated/server';
 import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { assertCan, currentMembers, fail, heldRun, isAdmin, keyAgents, memberOf, requireMember } from './lib/access';
+import { assertCan, currentMembers, fail, isAdmin, keyAgents, memberOf, requireMember } from './lib/access';
 import { directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 
@@ -18,30 +18,11 @@ async function hostFor(ctx: MutationCtx, workspaceId: Id<'workspaces'>, hostId: 
   return host as Doc<'members'> & { agent: { keyId: Id<'apiKeys'> } };
 }
 
-/** How many of an agent's runs are read, at most, to tell that none still holds its device. */
-const HOLD_SCAN = 1000;
-
-/** Whether a run of this agent still holds its device (`heldRun`). A held run is one not let go of that either has a
- *  release secret (its runner lets go of it, however long ago it ended and whichever key it was claimed with), or
- *  has not ended (running, or stopped but not yet stopped there). Each is read straight from an index by agent, so
- *  however many runs ended before cannot hide one, and pairing the device again or moving the agent does not either.
- *  Every row the reads reach is held, so the scan cap is only a guard: past it, it says it could not tell. */
-async function holdsRun(ctx: MutationCtx, agent: Doc<'members'>): Promise<'held' | 'free' | 'unknown'> {
-  const index = 'by_agentId_and_releasedAt_and_releaseHash_and_status_and_endedAt';
-  const reads = [
-    ctx.db.query('runs').withIndex(index, (q) => q.eq('agentId', agent._id).eq('releasedAt', undefined).gt('releaseHash', undefined)),
-    ...(['running', 'cancelled'] as const).map((status) =>
-      ctx.db
-        .query('runs')
-        .withIndex(index, (q) => q.eq('agentId', agent._id).eq('releasedAt', undefined).eq('releaseHash', undefined).eq('status', status).eq('endedAt', undefined)),
-    ),
-  ];
-  for (const read of reads) {
-    const { rows, truncated } = await takeVisible(read, 1, heldRun, HOLD_SCAN);
-    if (rows.length) return 'held';
-    if (truncated) return 'unknown';
-  }
-  return 'free';
+/** A retained run still holds its device after it reports a terminal status. */
+async function holdsRun(ctx: MutationCtx, agent: Doc<'members'>) {
+  return !!await ctx.db.query('runs').withIndex('by_agentId_and_outstandingHold', (q) =>
+    q.eq('agentId', agent._id).eq('outstandingHold', true),
+  ).first();
 }
 
 /** How many queued runs one transaction cancels when an agent is archived. The rest go in the next batch. */
@@ -111,7 +92,7 @@ export const updateAgent = mutation({
     if (host && host.agent.keyId !== agent.agent.keyId) {
       // A run still held on the old device (its process, its token, its device hold) cannot follow the agent
       // to another device. Moving waits until it has ended and been let go of.
-      if ((await holdsRun(ctx, agent)) !== 'free') fail('conflict', `${agent.name} is still running on its device. Let its run end before moving it.`);
+      if (await holdsRun(ctx, agent)) fail('conflict', `${agent.name} is still running on its device. Let its run end before moving it.`);
     }
     await ctx.db.patch('members', memberId, {
       agent: {
@@ -174,9 +155,7 @@ export const archiveAgent = mutation({
         fail('conflict', `${names} ${named.length === 1 ? 'runs' : 'run'} as ${agent.name}. Archive them, or move them to another device, first.`);
       }
     }
-    const held = await holdsRun(ctx, agent);
-    if (held === 'held') fail('conflict', `${agent.name} is running. Stop its run, or let it end, before archiving it.`);
-    if (held === 'unknown') fail('conflict', `${agent.name}'s device holds more runs than KRNL OS can check at once, so it cannot tell that none of ${agent.name}'s is still going. Try again once some have ended.`);
+    if (await holdsRun(ctx, agent)) fail('conflict', `${agent.name} is running. Stop its run, or let it end, before archiving it.`);
     const now = Date.now();
     await ctx.db.patch('members', agent._id, { archivedAt: now, archivedBy: me._id });
     await retireQueued(ctx, { ...agent, archivedAt: now });

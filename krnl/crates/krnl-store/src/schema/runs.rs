@@ -79,6 +79,11 @@ pub(super) static SCHEMA: Schema = Schema {
                 " (ix_workspaceId_t, ix_workspaceId_v, ix_outstandingHold_t, ix_outstandingHold_v, created, id);",
             ),
         },
+        Migration {
+            name: "runs/006-agent-holds",
+            sql: "create index runs_by_agentId_and_outstandingHold on runs
+                  (ix_agentId_t, ix_agentId_v, ix_outstandingHold_t, ix_outstandingHold_v, created, id);",
+        },
     ],
     indexes: &[
         Index::new(Table::Runs, "by_workspaceId_and_status", &["workspaceId", "status"]),
@@ -101,6 +106,7 @@ pub(super) static SCHEMA: Schema = Schema {
             &["channelId", "agentId", "status", "threadId"],
         ),
         Index::new(Table::Runs, "by_chainRootId", &["chainRootId"]),
+        Index::new(Table::Runs, "by_agentId_and_outstandingHold", &["agentId", "outstandingHold"]),
         Index::new(Table::Runs, "by_agentId_and_status", &["agentId", "status"]),
         Index::new(
             Table::Runs,

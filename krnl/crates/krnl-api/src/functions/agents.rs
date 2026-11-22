@@ -16,8 +16,8 @@ use super::args::{args, id_arg, optional};
 use super::js::{js_number, js_slice, js_trim, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    ask_page, assert_can, current_members, directory_of, held_run, is_admin, key_agents, member_of, require_member,
-    unique, viewer_for, Feature, Level,
+    ask_page, assert_can, current_members, directory_of, is_admin, key_agents, member_of, require_member, unique,
+    viewer_for, Feature, Level,
 };
 use crate::rpc::{Ctx, Reply};
 use crate::scheduler::run_after;
@@ -36,9 +36,6 @@ pub const FUNCTIONS: Functions = &[
 
 /// What the scheduler runs by path.
 pub const JOBS: Jobs = &[("agents:retireMore", Job::Mutation(retire_more))];
-
-/// How many of an agent's runs are read, at most, to tell that none still holds its device. TS: agents.ts:22
-const HOLD_SCAN: usize = 1000;
 
 /// How many queued runs one transaction cancels when an agent is archived. TS: agents.ts:48
 const RETIRE_BATCH: usize = 200;
@@ -228,64 +225,23 @@ fn host_for(r: &Read, workspace_id: &str, host_id: &str) -> AppResult<Doc> {
     Ok(host)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Hold {
-    Held,
-    Free,
-    Unknown,
-}
-
-/// Whether a run of this agent still holds its device (`heldRun`). TS: agents.ts:30 holdsRun
-///
-/// Today reads each from `by_agentId_and_releasedAt_and_releaseHash_and_status_and_endedAt`; here
-/// the store's field scan reads the same rows, in the order they were made. Every row the first
-/// read reaches has a release secret and every row the others reach has not ended, so all are held
-/// unless queued, and the order only matters past `HOLD_SCAN` rows that are not held.
-fn holds_run(r: &Read, agent: &Doc) -> AppResult<Hold> {
+/// TS: hub/convex/agents.ts holdsRun.
+fn holds_run(r: &Read, agent: &Doc) -> AppResult<bool> {
     if let Some(pin) = local_authority(r, str_of(agent, "workspaceId"))? {
         if has_authority_hold(r, pin, agent)? {
-            return Ok(Hold::Held);
+            return Ok(true);
         }
     }
-    let agent_id = json!(id(agent));
-    let mut reads: Vec<(Vec<(&str, Value)>, bool)> =
-        vec![(vec![("agentId", agent_id.clone()), ("releasedAt", Value::Null)], true)];
-    for status in ["running", "cancelled"] {
-        reads.push((
-            vec![
-                ("agentId", agent_id.clone()),
-                ("releasedAt", Value::Null),
-                ("releaseHash", Value::Null),
-                ("status", json!(status)),
-                ("endedAt", Value::Null),
-            ],
-            false,
-        ));
-    }
-    let decides = Viewer { user_id: String::new(), memberships: HashMap::new() };
-    for (eq, released_with_hash) in reads {
-        let (scanned, read) = (Cell::new(0u64), Cell::new(0usize));
-        // `q.gt('releaseHash', undefined)`: a release secret is set.
-        let walk = r
-            .scan(Table::Runs, &eq, Order::Asc, None)?
-            .take_while(|_| {
-                scanned.set(scanned.get() + 1);
-                true
-            })
-            .filter(|run| !released_with_hash || run.get("releaseHash").is_some_and(|h| !h.is_null()))
-            .take_while(|_| {
-                read.set(read.get() + 1);
-                read.get() <= HOLD_SCAN
-            });
-        if !walk.visible_take(&decides, &|_: &Viewer, run: &Doc| held_run(run), 1).is_empty() {
-            return Ok(Hold::Held);
-        }
-        if read.get() > HOLD_SCAN {
-            return Ok(Hold::Unknown);
-        }
-        read_all(r, Table::Runs, &eq, scanned.get())?;
-    }
-    Ok(Hold::Free)
+    // Read the same equality range as by_agentId_and_outstandingHold and propagate any
+    // read error. A failed read must never allow a host move or archive.
+    Ok(r.conn()
+        .query_row(
+            "select exists (select 1 from runs where ix_agentId_t = 4 and ix_agentId_v = ?1
+                         and ix_outstandingHold_t = 3 and ix_outstandingHold_v = 1)",
+            [id(agent)],
+            |row| row.get(0),
+        )
+        .map_err(anyhow::Error::from)?)
 }
 
 /// Fails the call when a walk ended before its last row. The store ends a walk at a row it cannot
@@ -478,7 +434,7 @@ fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let apply = || {
         if let Some(host) = &host {
             // A run still held on the old device cannot follow the agent to another device.
-            if agent_text(host, "keyId") != agent_text(&agent, "keyId") && holds_run(w, &agent)? != Hold::Free {
+            if agent_text(host, "keyId") != agent_text(&agent, "keyId") && holds_run(w, &agent)? {
                 return Err(fail(
                     "conflict",
                     format!(
@@ -609,19 +565,8 @@ fn archive_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             ));
         }
     }
-    match holds_run(w, &agent)? {
-        Hold::Held => {
-            return Err(fail("conflict", format!("{name} is running. Stop its run, or let it end, before archiving it.")))
-        }
-        Hold::Unknown => {
-            return Err(fail(
-                "conflict",
-                format!(
-                    "{name}'s device holds more runs than KRNL OS can check at once, so it cannot tell that none of {name}'s is still going. Try again once some have ended."
-                ),
-            ))
-        }
-        Hold::Free => {}
+    if holds_run(w, &agent)? {
+        return Err(fail("conflict", format!("{name} is running. Stop its run, or let it end, before archiving it.")));
     }
     let now = now_ms();
     w.patch(Table::Members, &member_id, fields(json!({ "archivedAt": js_number(now), "archivedBy": id(&me) })))?;

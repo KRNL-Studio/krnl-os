@@ -1137,7 +1137,7 @@ fn removing_a_device_owner_ends_requests_from_agents_moved_onto_the_device() {
 #[test]
 fn a_finished_owner_run_with_unverified_cleanup_is_held_for_signed_in_release() {
     let f = Sealed::new("retained-owner-cleanup");
-    let id = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "Keep held until confirmed" }));
+    let id = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Keep held until confirmed" }));
     let nonce = "unverified-cleanup";
     assert_eq!(f.runner("run_claim", json!({ "id": id, "device": "mac", "nonce": nonce }))["won"], true);
     assert_eq!(f.runner("run_update", json!({ "id": id, "nonce": nonce, "launch": true }))["launched"], true);
@@ -1152,8 +1152,28 @@ fn a_finished_owner_run_with_unverified_cleanup_is_held_for_signed_in_release() 
     assert!(!held.contains_key("releasedAt"));
     let devices = f.w.ui("runLimits:devices", json!({ "workspaceId": f.s.ws }));
     assert_eq!(devices[0]["held"]["runs"][0]["runId"], id);
+    f.w.app
+        .store
+        .write(|w| {
+            for _ in 0..1100 {
+                w.insert(Table::Runs, fields(json!({
+                "workspaceId": f.s.ws, "agentId": f.ids.scout, "deviceKeyId": f.key_id,
+                "requestedBy": held["requestedBy"], "status": "done", "prompt": "x", "endedAt": 1, "expiresAt": 2,
+            })))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let holds = f.w.ui("runLimits:releaseHolds", json!({ "workspaceId": f.s.ws }));
+    assert_eq!(holds["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(holds["runs"][0]["runId"], id);
+    assert!(matches!(
+        f.w.ui_as(&f.w.app.identity, "agents:archiveAgent", json!({ "memberId": f.ids.scout })),
+        Err(AppError::App { code: "conflict", message, .. }) if message.contains("is running")
+    ));
     f.w.ui("runs:release", json!({ "runId": id }));
     assert!(f.run_of(&id)["releasedAt"].is_number());
+    f.w.ui("agents:archiveAgent", json!({ "memberId": f.ids.scout }));
 }
 
 // TS: hub/convex/agents.test.ts:479
