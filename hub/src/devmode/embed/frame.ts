@@ -17,7 +17,10 @@ import {
   type Shot,
 } from './protocol';
 
-type Site = { id: string; name: string; origins: string[] };
+type Site = { id: string; name: string; origins: string[]; member?: true };
+type Handoff = { id: string; proof: string; code: string; until: number };
+type HandoffReply = { id?: string; proof?: string; code?: string; expiresIn?: number; state?: string; token?: string };
+const UNAVAILABLE = 'The home device is unavailable';
 
 const site = JSON.parse(document.getElementById('krnl-site')?.textContent ?? 'null') as Site | null;
 const KEY = site ? `atlas.devmode.${site.id}` : '';
@@ -26,6 +29,9 @@ let parentOrigin: string | null = null;
 let parentProtocol = 0;
 let token: string | null = null;
 let popup: Window | null = null;
+let handoff: Handoff | null = null;
+let starting = false;
+let message = '';
 
 function remembered(origin: string): string | null {
   try {
@@ -56,13 +62,32 @@ class CallError extends Error {
   }
 }
 
+async function memberFetch(path: string, body: BodyInit, headers: Record<string, string>, timeout = 12_000) {
+  const abort = new AbortController();
+  const watchdog = setTimeout(() => abort.abort(), timeout);
+  try {
+    const res = await fetch(path, {
+      method: 'POST', headers, body, signal: abort.signal,
+      cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error',
+      // POST needs a real Origin even though the frame document has no-referrer.
+      referrerPolicy: 'origin',
+    });
+    if (res.status >= 500) throw new Error(UNAVAILABLE);
+    return res;
+  } catch {
+    throw new CallError({ code: 'unavailable', message: UNAVAILABLE });
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+
 async function api(action: string, args: unknown = {}): Promise<unknown> {
   if (!token) throw new CallError({ code: 'unauthorized', message: 'Connect dev mode first' });
-  const res = await fetch('/api/devmode/call', {
-    method: 'POST',
-    headers: { 'authorization': `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ origin: parentOrigin, action, args }),
-  });
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const payload = JSON.stringify({ origin: parentOrigin, action, args });
+  const res = site?.member
+    ? await memberFetch('/api/devmode/call', payload, headers)
+    : await fetch('/api/devmode/call', { method: 'POST', headers, body: payload });
   const body = (await res.json().catch(() => ({}))) as { result?: unknown; error?: Failure };
   if (res.status === 401) {
     remember(null);
@@ -77,12 +102,20 @@ async function api(action: string, args: unknown = {}): Promise<unknown> {
 /** A screenshot's upload: a single-use link for this site and member, then the bytes. Null if it fails. */
 async function upload(shot: Shot): Promise<string | null> {
   try {
-    const url = (await api('upload')) as string;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': shot.blob.type || 'image/png' },
-      body: shot.blob,
-    });
+    const grant = await api('upload');
+    const type = shot.blob.type || 'image/png';
+    let res: Response;
+    if (site?.member) {
+      const { url, ticket } = grant as { url: string; ticket: string };
+      if (typeof token !== 'string' || url !== '/api/devmode/screenshot' || typeof ticket !== 'string') return null;
+      res = await memberFetch(url, shot.blob, {
+        authorization: `Bearer ${token}`, 'content-type': type, 'x-krnl-devmode-shot': ticket,
+      });
+    } else {
+      res = await fetch(grant as string, {
+        method: 'POST', headers: { 'content-type': type }, body: shot.blob,
+      });
+    }
     return res.ok ? ((await res.json()) as { storageId: string }).storageId : null;
   } catch {
     return null;
@@ -115,7 +148,7 @@ const handlers: Record<Action, (args: Record<string, unknown>) => Promise<unknow
 
 window.addEventListener('message', (e: MessageEvent) => {
   // The approval popup, on KRNL OS itself.
-  if (e.origin === location.origin && e.source && e.source === popup) {
+  if (!site?.member && e.origin === location.origin && e.source && e.source === popup) {
     const a = e.data as Approval;
     if (
       a?.[TAG] === 'token' &&
@@ -173,6 +206,8 @@ const STYLE = `
   button { font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 8px 12px; cursor: pointer; background: #ea4711; color: #fff; width: 100%; }
   button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
   .muted { color: #8f8f8c; font-size: 12px; margin: 10px 0 0; }
+  .code { display: block; font: 600 22px/1.5 ui-monospace, monospace; letter-spacing: .12em; margin-block: 8px; }
+  button.cancel { color: inherit; background: transparent; border: 1px solid #777; }
 `;
 
 function render() {
@@ -188,13 +223,26 @@ function render() {
     h.textContent = 'Connected to KRNL OS';
     p.textContent = `Pins on ${site.name} become issues.`;
     main.append(h, p);
+  } else if (site.member && handoff) {
+    h.textContent = 'Approve in KRNL OS';
+    p.textContent = 'Open Dev mode in the KRNL OS app and enter this code.';
+    const code = document.createElement('strong');
+    code.className = 'code';
+    code.textContent = handoff.code;
+    button.type = 'button';
+    button.className = 'cancel';
+    button.textContent = 'Cancel';
+    button.onclick = cancelHandoff;
+    main.append(h, p, code, button);
   } else {
     h.textContent = `Dev mode on ${site.name}`;
     p.textContent = 'Connect this browser to KRNL OS to pin issues on this site.';
     button.type = 'button';
-    button.textContent = popup ? 'Waiting for KRNL OS…' : 'Connect to KRNL OS';
-    button.onclick = connect;
-    note.textContent = 'Only people in the project can connect. The site never sees your KRNL OS sign-in.';
+    button.textContent = starting ? 'Starting…' : popup ? 'Waiting for KRNL OS…' : 'Connect to KRNL OS';
+    button.disabled = starting;
+    button.onclick = site.member ? () => void startHandoff() : connect;
+    note.textContent = message || 'Only people in the project can connect. The site never sees your KRNL OS sign-in.';
+    if (site.member) note.setAttribute('role', 'status');
     main.append(h, p, button, note);
   }
   document.body.replaceChildren(main);
@@ -204,6 +252,72 @@ function render() {
 // The card is measured whenever it changes size: it is laid out at zero width while the overlay hides it.
 const tellHeight = () => tell({ event: 'card', height: Math.ceil(document.body.getBoundingClientRect().height) });
 new ResizeObserver(tellHeight).observe(document.body);
+
+async function handoffCall(path: string, body: Record<string, unknown>, proof?: string) {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (proof) headers.authorization = `Bearer ${proof}`;
+  const res = await memberFetch(path, JSON.stringify(body), headers);
+  return { status: res.status, body: (await res.json().catch(() => ({}))) as HandoffReply };
+}
+
+async function startHandoff() {
+  if (!site?.member || !parentOrigin || starting || handoff) return;
+  starting = true;
+  message = '';
+  render();
+  try {
+    const { status, body } = await handoffCall('/api/devmode/handoff/start', { site: site.id, origin: parentOrigin });
+    const { id, code, proof, expiresIn } = body;
+    if (status === 200 && id && code && proof && typeof expiresIn === 'number') {
+      const current = { id, code, proof, until: Date.now() + expiresIn * 1000 };
+      handoff = current;
+      window.setTimeout(() => void pollHandoff(current), 2400);
+    } else {
+      message = status === 429 ? 'Too many requests. Wait a minute and try again.' : 'Dev mode is unavailable for this address.';
+    }
+  } catch {
+    message = UNAVAILABLE;
+  } finally {
+    starting = false;
+    render();
+  }
+}
+
+async function pollHandoff(current: Handoff | null) {
+  if (!current || current !== handoff) return;
+  try {
+    const { status, body } = await handoffCall('/api/devmode/handoff/poll', { id: current.id }, current.proof);
+    if (current !== handoff) return;
+    if (status === 200 && body.state === 'connected' && body.token?.startsWith('krnl_dev_member_')) {
+      remember(body.token);
+      tell({ event: 'connected' });
+      finishHandoff('');
+    } else if (status === 200 && body.state === 'refused') {
+      finishHandoff('The request was refused in KRNL OS.');
+    } else if (status === 404 || Date.now() >= current.until) {
+      finishHandoff('This code has expired. Start a new request.');
+    } else if (status === 429 || (status === 200 && body.state === 'waiting')) {
+      window.setTimeout(() => void pollHandoff(current), 2400);
+    } else {
+      finishHandoff(UNAVAILABLE);
+    }
+  } catch {
+    if (current === handoff) finishHandoff(UNAVAILABLE);
+  }
+}
+
+function finishHandoff(note: string) {
+  handoff = null;
+  message = note;
+  render();
+}
+
+function cancelHandoff() {
+  const current = handoff;
+  if (!current) return;
+  void handoffCall('/api/devmode/handoff/poll', { id: current.id, cancel: true }, current.proof).catch(() => {});
+  finishHandoff('The request was cancelled.');
+}
 
 function connect() {
   if (!site || !parentOrigin) return;
