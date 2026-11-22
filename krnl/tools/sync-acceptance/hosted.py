@@ -121,12 +121,21 @@ def control_and_key_restarts(run, *, withhold=False):
         })
         body = "Only available after a verified key checkpoint"
         message = a.rpc("mutation", "messages:send", {"channelId": channel, "body": body})
+        board = None
+        if not withhold:
+            # The smaller H1 bootstrap has no Boards policy. Add only this distinct fixture scope
+            # so the genuine product grant creates a second recipient wrap to restart across.
+            fixture(a, "addBoardsPolicy", project=project)
+            board = a.rpc("mutation", "boards:create", {
+                "workspaceId": workspace, "projectId": project, "name": "Second scope key checkpoint",
+            })
         control = History(harness, "control")
         cursor = control.cursor()
         for chat in ("view", "edit"):
             a.rpc("mutation", "members:setAccess", {
                 "memberId": member, "projectId": project,
-                "perms": {"chat": chat, "issues": "edit", "docs": "edit", "boards": "none", "agents": "none"},
+                "perms": {"chat": chat, "issues": "edit", "docs": "edit",
+                          "boards": "view" if board and chat == "edit" else "none", "agents": "none"},
             })
         harness.transport.request(a, "seal", timeout=harness.timeout)
         if withhold:
@@ -134,19 +143,21 @@ def control_and_key_restarts(run, *, withhold=False):
             require(first, "missing ancestor control")
             second = control.complete_item(following(first[-1]))
             require(second, "missing descendant control")
+            chat = source_stream(a, "chat", project)["scope"]
             control.deliver(second)
 
-            def chat_grant():
-                rows = b.rpc("query", "members:list", {"workspaceId": workspace})
-                access = next(row["grants"] for row in rows if row["member"]["_id"] == member)
-                return next(grant["perms"]["chat"] for grant in access if grant["projectId"] == project)
+            def held():
+                value = fixture(b, "policyState", scope=chat)
+                return value["waiting"] > 0 and value["right"] is None
 
-            require(chat_grant() == "none", "a signed permission took effect without its ancestor")
+            require(held(), "a signed permission took effect without its ancestor")
             harness.restart(b)
-            require(chat_grant() == "none", "restart admitted a waiting permission without its ancestor")
+            require(held(), "restart admitted a waiting permission without its ancestor")
             control.deliver(first)
             control.deliver(second, duplicate=True)
-            require(chat_grant() == "edit", "retaining the missing control did not apply the authorized descendant")
+            value = fixture(b, "policyState", scope=chat)
+            require(value["waiting"] == 0 and str(value["right"]).lower() == "edit",
+                    "retaining the missing control did not apply the authorized descendant")
             return "descendant control was withheld across restart and applied only after its signed ancestor"
 
         delivered = 0
@@ -161,19 +172,21 @@ def control_and_key_restarts(run, *, withhold=False):
         require(delivered >= 2, "expected multiple signed controls for two distinct grants")
         run.record("restart in control phase", "pass", f"{delivered} signed controls kept across separate restarts", mode=MODE)
 
-        chat = source_stream(a, "chat", project)["scope"]
-        key = History(harness, {"key": [chat, fixture(b, "routes")["device"]]})
-        cursor = key.cursor()
+        recipient = fixture(b, "routes")["device"]
         wraps = 0
-        while (item := key.complete_item(cursor)):
-            require(wraps < 16, "fixture generated more than 16 scoped wraps")
-            key.deliver(item)
-            harness.restart(b)
-            key.deliver(item, duplicate=True)
-            key.ack(item)
-            cursor = following(item[-1])
-            wraps += 1
-        require(wraps > 0, "source generated no recipient-specific Chat wrap")
+        for feature in ("chat", "boards"):
+            scope = source_stream(a, feature, project)["scope"]
+            key = History(harness, {"key": [scope, recipient]})
+            cursor = key.cursor()
+            require(key.next(cursor) is not None, f"source generated no recipient-specific {feature} wrap")
+            while (item := key.complete_item(cursor)):
+                require(wraps < 16, "fixture generated more than 16 scoped wraps")
+                key.deliver(item)
+                harness.restart(b)
+                key.deliver(item, duplicate=True)
+                key.ack(item)
+                cursor = following(item[-1])
+                wraps += 1
         messages = {"channelId": channel, "paginationOpts": {"numItems": 20, "cursor": None}}
         require(message not in json.dumps(b.rpc("query", "messages:list", messages)),
                 "Chat materialized before its encrypted data page arrived")
@@ -181,6 +194,8 @@ def control_and_key_restarts(run, *, withhold=False):
         harness.flush((b,))
         require(message in json.dumps(b.rpc("query", "messages:list", messages)),
                 "the verified key checkpoint did not unlock the encrypted Chat history after restart")
+        require("Second scope key checkpoint" in json.dumps(b.rpc("query", "boards:load", {"boardId": board})),
+                "the verified Boards wrap did not unlock the second scoped payload after restart")
         run.record("restart in key phase", "pass", f"{wraps} recipient wraps persisted across restart", mode=MODE)
 
 

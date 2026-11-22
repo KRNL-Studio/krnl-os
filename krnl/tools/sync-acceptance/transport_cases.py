@@ -1,15 +1,23 @@
 """Signed permission and transport scenarios."""
 
 import json
+import runpy
 import subprocess
 
 from faults import REMOVAL_ORDERS, restart_after_checkpoint
 from hosted import MODE, competing_branch, control_and_key_restarts
-from profile_state import caught_up
+from profile_state import caught_up, sync_key
 from support import (
-    H1, attach_invite, attach_pair, blob_restart, connect, control, eventually, issue, issue_row, opted_in,
-    paired, provision, provision_seam, require, status, user_is, wait_issue,
+    Blocked, H1, TOOLS, active_user, attach_invite, attach_pair, blob_restart, connect, control, eventually, issue,
+    issue_row, opted_in, paired, provision, provision_seam, require, status, user_is, wait_issue,
 )
+
+
+def restricted_gate():
+    gate = TOOLS / "sync-restricted-baseline-acceptance.py"
+    if not gate.is_file():
+        raise Blocked("m-admit has not yet wired the restricted workspace source baseline")
+    return runpy.run_path(str(gate))
 
 
 def permissions_and_removal(run):
@@ -147,6 +155,16 @@ def permissions_and_removal(run):
             require(projected["role"] == "admin", "B did not project its signed promotion")
 
     run.check("project feature grants and role promotion", permissions, mode="through the test seam")
+    def source_audience():
+        if not run.args.profile_probe:
+            raise Blocked("the encrypted baseline check requires --profile-probe")
+        proof = restricted_gate()["prove"]
+        for admitted in (True, False):
+            proof(run, admitted)
+        return "paired owners received private rows and keys; invited outsiders received neither"
+
+    run.check("native restricted source baseline audience", source_audience,
+              source="krnl-api/src/sync_control/enrollment.rs")
     if not run.args.profile_probe:
         run.record("decrypted admission by feature grant", "blocked",
                    "H3 has no admitted-operation diagnostics; run with --profile-probe")
@@ -254,18 +272,34 @@ def bounded_catch_up(run):
 
 
 def store_and_forward(run):
-    def offline_source():
+    def offline_source(*, restricted=False):
         with run.native() as harness:
             a, b = harness.a, harness.b
-            owner, _, project, person, _ = provision(harness)
+            private = {}
+
+            def restrict(core, owner, workspace, project):
+                members = core.rpc("query", "members:list", {"workspaceId": workspace})
+                member = next(row["member"]["_id"] for row in members if row["member"]["userId"] == owner)
+                private["folder"] = core.rpc("mutation", "folders:create", {
+                    "projectId": project, "name": "Private store-and-forward fixture",
+                })
+                core.rpc("mutation", "folders:setAccess", {"folderId": private["folder"], "members": [member]})
+                private["baseline"] = private_issue(core, project, private["folder"], "Private baseline marker")
+
+            owner, workspace, project, person, _ = provision(harness, before_create=restrict if restricted else None)
             attach_pair(harness, a, b, owner, person)
             c = harness.add_core("c")
-            opted_in(harness, c)
-            paired(a, c)
+            if restricted:
+                require(attach_invite(harness, a, c)["_id"] != owner, "C unexpectedly shares the source owner")
+                wait_issue(b, private["baseline"], "Private baseline marker", harness.timeout)
+            else:
+                opted_in(harness, c)
+                paired(a, c)
             for peer in (a, b):
                 connect(c, peer, harness.timeout)
                 connect(peer, c, harness.timeout)
-            user_is(c, owner, person, harness.timeout)
+            if not restricted:
+                user_is(c, owner, person, harness.timeout)
             warmup = "B and C received the Issues key before A stopped"
             warmup_id = issue(a, project, warmup)
             for replica in (b, c):
@@ -278,6 +312,9 @@ def store_and_forward(run):
             title = "Authored by A, retained by B, read by C"
             marker = issue(a, project, title)
             wait_issue(b, marker, title, harness.timeout)
+            if restricted:
+                private["late"] = private_issue(a, project, private["folder"], "Withheld after C paused")
+                wait_issue(b, private["late"], "Withheld after C paused", harness.timeout)
             try:
                 before = issue_row(c, marker)
             except H1["HarnessError"] as error:
@@ -293,9 +330,28 @@ def store_and_forward(run):
             harness.stop(a)
             connect(c, b, harness.timeout)
             control(c, "pause", paused=False)
-            user_is(c, owner, person, harness.timeout)
+            if restricted:
+                active_user(c, harness.timeout)
+            else:
+                user_is(c, owner, person, harness.timeout)
             wait_issue(c, marker, title, harness.timeout)
             require(issue_row(b, marker) == issue_row(c, marker), "B and C materialized the relayed issue differently")
+
+            if restricted:
+                require(all(issue_row(c, private[name]) is None for name in ("baseline", "late")),
+                        "C read a private entry that B was entitled to forward only within its audience")
+                probe = harness.profile_state
+                if probe:
+                    key = sync_key(probe.roots[c.name])
+                    sync_db = c.db.with_suffix(".db.sync") / "sync.db"
+                    for slot in restricted_gate()["private_scope_keys"](workspace, private["folder"]):
+                        ((count,),) = probe.query(sync_db, "scope-key", key, harness.timeout, slot)
+                        require(int(count) == 0, "C held a restricted-folder wrap after forwarding")
+                    for kind, row in (("folders", private["folder"]), ("issues", private["baseline"]),
+                                      ("issues", private["late"])):
+                        ((count,),) = probe.query(c.db, kind, c._key, harness.timeout, row)
+                        require(int(count) == 0, "C materialized a restricted row in encrypted storage")
+                return "C caught up through B with A offline; the private rows and keys remained outside C's audience"
 
             if harness.profile_state:
                 def settled(left):
@@ -308,5 +364,11 @@ def store_and_forward(run):
 
     run.check("three real cores, source offline before C catches up", offline_source,
               source="krnl-sync/src/profile.rs:pull_next")
-    run.record("restricted C audience through intermediate B", "blocked",
-               "New-person admission exists; H2 still lacks signed restricted-folder permission mapping")
+    run.check("restricted C audience through intermediate B", lambda: offline_source(restricted=True),
+              source="krnl-sync/src/profile.rs:check_route")
+
+
+def private_issue(core, project, folder, title):
+    return core.rpc("mutation", "issues:create", {
+        "projectId": project, "folderId": folder, "title": title, "status": "todo", "priority": 2,
+    })["id"]

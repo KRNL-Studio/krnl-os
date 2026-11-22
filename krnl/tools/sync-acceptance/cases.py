@@ -232,14 +232,13 @@ def offline_convergence(run):
 def exactly_one_start(run):
     run.check("two runner clients race for one authority reservation and launch", lambda: native_launch_fence(run),
               source="krnl-api/src/functions/agent_api/runner.rs:run_claim")
-    run.record("replica runner claim, lost reply and authority outage", "blocked",
-               "H2 KOB-385's command handler is absent from the native H3 admission listener; "
-               "authority-loss and retired-ledger transfer still need hosted controls")
+    run.record("replica runner claim with its own device-local credential", "blocked",
+               "m-h2 has not yet handed a replica-owned runner credential to the pinned authority")
     run.record("stale sweep and host handoff", "blocked",
                "H2 checks forwarded host reassignment against the authority ledger; retired-ledger handoff "
                "and off-device stale-sweep recovery still need hosted controls")
     run.check("human queue authority race, stable retry and stale rejection", lambda: human_queue_race(run),
-              mode="through the test seam", source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
+              source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.check("human and agent work-queue attempt race", lambda: mixed_queue_race(run),
               mode=MODE, source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.check("release send/delete with counted integration stand-in", lambda: release_send_delete(run),

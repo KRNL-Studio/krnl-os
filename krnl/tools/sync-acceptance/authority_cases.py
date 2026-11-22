@@ -11,7 +11,7 @@ from threading import Barrier
 from uuid import uuid4
 
 from hosted import fixture
-from support import Blocked, H1, attach_pair, issue, issue_row, provision, provision_seam, require
+from support import H1, attach_invite, attach_pair, connect, control, eventually, issue, issue_row, provision, provision_seam, require, status
 
 
 def runner_call(core, timeout, key, agent, action, args):
@@ -106,16 +106,44 @@ def native_launch_fence(run):
                 "replaying the redemption launched another process")
 
         def release_from_replica():
+            run_args = {"runId": run_id}
+            request_id = uuid4().hex
+
+            def current():
+                runs = a.rpc("query", "runs:list", {"workspaceId": workspace})
+                return next(row["run"] for row in runs if row["run"]["_id"] == run_id)
+
+            control(a, "pause", paused=True)
             try:
-                b.rpc("mutation", "runs:release", {"runId": run_id}, op_id=uuid4().hex)
+                b.rpc("mutation", "runs:release", run_args, op_id=request_id, timeout=harness.timeout)
             except H1["RpcError"] as error:
-                if error.data.get("code") == "unavailable":
-                    raise Blocked("H3's native admission listener still refuses the signed H2 release command") from None
-                raise
-            runs = a.rpc("query", "runs:list", {"workspaceId": workspace})
-            released = next(row["run"] for row in runs if row["run"]["_id"] == run_id)
-            require(released["status"] == "cancelled" and released.get("releasedAt"),
-                    "B's signed release did not cancel the active hold on A")
+                require(error.data.get("code") == "unavailable", f"offline authority returned {error.data}")
+            else:
+                require(False, "a replica released a run without reaching its authority")
+            require(current()["status"] != "cancelled", "authority loss changed the active run")
+            control(a, "pause", paused=False)
+            connect(a, b, harness.timeout)
+            connect(b, a, harness.timeout)
+            eventually("both native cores to finish their pull after authority return", lambda left: all(
+                status(core, left)["state"] == "up_to_date" for core in (a, b)
+            ), harness.timeout)
+
+            # Drop the first client response. A's own API is the commit witness before retry.
+            connection = http.client.HTTPConnection("127.0.0.1", b.port, timeout=harness.timeout)
+            try:
+                connection.request("POST", "/api/rpc", json.dumps({"calls": [{
+                    "kind": "mutation", "path": "runs:release", "args": run_args, "opId": request_id,
+                }]}), {"Authorization": f"Bearer {b._token}", "Content-Type": "application/json"})
+            finally:
+                connection.close()
+            released = eventually("the native authority to commit the release", lambda _: (
+                row if (row := current())["status"] == "cancelled" and row.get("releasedAt") else None
+            ), harness.timeout)
+            first = b.rpc("mutation", "runs:release", run_args, op_id=request_id)
+            second = b.rpc("mutation", "runs:release", run_args, op_id=request_id)
+            require(first == second and current() == released and tally.read_text().splitlines() == ["start"],
+                    "the signed release retry changed the committed run or started another process")
+            return "outside its authority B was refused; after reconnect, a dropped reply replayed one durable release"
 
         run.check("paired B releases the native runner hold on A", release_from_replica,
                   source="krnl-api/src/sync_control.rs:361")
@@ -123,9 +151,13 @@ def native_launch_fence(run):
 
 
 def human_queue_race(run):
-    with run.seam() as harness:
+    with run.native() as harness:
         a, b = harness.a, harness.b
-        workspace, project = provision_seam(harness)
+        _, workspace, project, _, _ = provision(harness)
+        attach_invite(harness, a, b)
+        eventually("signed queue clients to catch up", lambda left: all(
+            status(core, left)["state"] == "up_to_date" for core in (a, b)
+        ), harness.timeout)
         members = a.rpc("query", "members:list", {"workspaceId": workspace})
         member_ids = {row["member"].get("userId"): row["member"]["_id"] for row in members}
         reviewer, worker = (member_ids[c.rpc("query", "users:me")["_id"]] for c in (a, b))
@@ -134,8 +166,6 @@ def human_queue_race(run):
             "issueId": issue_id, "workerId": worker, "reviewerId": reviewer,
             "dependsOn": [], "budgetMinutes": 10, "maxAttempts": 2,
         })
-        require(issue_row(b, issue_id) is None, "the queue was replicated before the authority test")
-
         def queue_call(path, args, op=None, *, core=b):
             call = {"kind": "mutation", "path": path, "args": args}
             if op:
@@ -168,11 +198,10 @@ def human_queue_race(run):
         a.rpc("mutation", "workQueue:review", {
             "issueId": issue_id, "revision": 3, "accept": True, "note": "Verified",
         })
-        harness.flush()
-        harness.wait_for_quiescence()
         for core in (a, b):
-            require(issue_row(core, issue_id)["workQueue"]["state"] == "accepted",
-                    f"{core.name} did not project the accepted queue result")
+            eventually(f"{core.name} accepted queue result", lambda left: (
+                (issue_row(core, issue_id, left) or {}).get("workQueue", {}).get("state") == "accepted"
+            ), harness.timeout)
         return "two replica clients raced one revision; one durable attempt, stable retry and stale submit refusal"
 
 

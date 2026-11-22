@@ -38,27 +38,37 @@ static const char *sync_query =
     "from v2_streams where seq > 0 or fork is not null "
     "order by 1, 4";
 
+static const char *bound_query(const char *mode) {
+    if (!strcmp(mode, "message")) return message_query;
+    if (!strcmp(mode, "scope-key")) return "select count(*) from kv where k = ?1";
+    if (!strcmp(mode, "folders")) return "select count(*) from folders where id = ?1";
+    if (!strcmp(mode, "issues")) return "select count(*) from issues where id = ?1";
+    if (!strcmp(mode, "docs")) return "select count(*) from docs where id = ?1";
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     char key[65] = {0};
     char pragma[100];
     sqlite3 *db = NULL;
     sqlite3_stmt *statement = NULL;
     int result = SQLITE_ERROR;
-    const char *query;
+    const char *query = argc == 4 ? bound_query(argv[1]) : NULL;
 
-    int message = argc == 4 && !strcmp(argv[1], "message");
-    if (!message && (argc != 3 || (strcmp(argv[1], "app") && strcmp(argv[1], "sync") && strcmp(argv[1], "secrets")))) {
-        fputs("usage: profile-probe [app|sync|secrets] PATH < hex-key or profile-probe message PATH ID < hex-key\n", stderr);
+    if (!query && (argc != 3 || (strcmp(argv[1], "app") && strcmp(argv[1], "sync") && strcmp(argv[1], "secrets")))) {
+        fputs("usage: profile-probe [app|sync|secrets] PATH < hex-key or "
+              "profile-probe [message|scope-key|folders|issues|docs] PATH ID < hex-key\n", stderr);
         return 2;
     }
     if (fread(key, 1, 64, stdin) != 64 || strspn(key, "0123456789abcdef") != 64) {
         fputs("missing or malformed fixture key\n", stderr);
         return 2;
     }
-    query = sync_query;
-    if (!strcmp(argv[1], "app")) query = app_query;
-    if (!strcmp(argv[1], "secrets")) query = secrets_query;
-    if (message) query = message_query;
+    if (!query) {
+        query = sync_query;
+        if (!strcmp(argv[1], "app")) query = app_query;
+        if (!strcmp(argv[1], "secrets")) query = secrets_query;
+    }
     snprintf(pragma, sizeof(pragma), "pragma key = \"x'%s'\"", key);
     result = sqlite3_open_v2(argv[2], &db, SQLITE_OPEN_READONLY, NULL);
     if (result != SQLITE_OK) goto done;
@@ -67,7 +77,7 @@ int main(int argc, char **argv) {
     if (result != SQLITE_OK) goto done;
     result = sqlite3_prepare_v2(db, query, -1, &statement, NULL);
     if (result != SQLITE_OK) goto done;
-    if (message) {
+    if (argc == 4) {
         result = sqlite3_bind_text(statement, 1, argv[3], -1, SQLITE_STATIC);
         if (result != SQLITE_OK) goto done;
     }
