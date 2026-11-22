@@ -122,13 +122,21 @@ class Peer:
             connection.close()
 
     def upload(self, doc, size, marker, timeout):
+        deadline = time.monotonic() + timeout
+
+        def send(method, path, body=None, headers=None):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise FixtureError(f"local attachment upload exceeded {timeout:g}s")
+            return self.request(method, path, body, headers, timeout=left)
+
         # Generate independent deterministic bytes at the source, without a fixture file or SSH transfer.
         payload = hashlib.shake_256(marker.encode()).digest(size)
         digest = hashlib.sha256(payload).hexdigest()
-        code, raw = self.request("POST", "/api/attachments/start", {
+        code, raw = send("POST", "/api/attachments/start", {
             "docId": doc, "name": f"{marker}.bin", "contentType": "application/octet-stream",
             "size": size, "sha256": digest,
-        }, timeout=timeout)
+        })
         if code != 200:
             raise FixtureError(f"attachment start HTTP {code}")
         started = json.loads(raw)
@@ -136,11 +144,10 @@ class Peer:
         headers = {"X-Atlas-Upload-Key": started["uploadKey"], "Content-Type": "application/octet-stream"}
         chunk = started["chunkBytes"]
         for offset in range(0, size, chunk):
-            code, _ = self.request("PUT", f"{prefix}/chunk/{offset // chunk}", payload[offset:offset + chunk],
-                                   headers, timeout=timeout)
+            code, _ = send("PUT", f"{prefix}/chunk/{offset // chunk}", payload[offset:offset + chunk], headers)
             if code != 200:
                 raise FixtureError(f"attachment chunk {offset // chunk} HTTP {code}")
-        code, raw = self.request("POST", f"{prefix}/finish", headers=headers, timeout=timeout)
+        code, raw = send("POST", f"{prefix}/finish", headers=headers)
         if code != 200:
             raise FixtureError(f"attachment finish HTTP {code}")
         return {"file": json.loads(raw)["storageId"], "size": size, "sha256": digest}
