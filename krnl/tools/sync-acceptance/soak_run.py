@@ -294,7 +294,9 @@ class Run:
                     prior.get("generation_age", 0) + 1 if now["generation"] == prior.get("generation") else 0
                 )
         for growth in growth_findings([e["health"] for e in last] + [health], self.peaks):
-            self.findings(n, "growth", growth)
+            side, metric = growth.split(":")
+            self.findings(n, "growth", f"{growth} final={health[side].get(metric)} "
+                          f"peak={self.peaks.get(side, {}).get(metric)}")
             outcome = "fail"
         self.checkpoint()
         self.journal.append("cycle", cycle=n, outcome=outcome, method=method, health=health,
@@ -364,8 +366,12 @@ class Run:
                     values = self.cycle(work, n)
                 except g5.CheckError as error:
                     detail = str(error)
-                    self.findings(n, "core exit" if "core exited" in detail else "cycle", detail)
-                    values = (self.samples(), None, 0, "fail")
+                    health = self.samples()
+                    exits = {side: sample["exit_code"] for side, sample in health.items() if "exit_code" in sample}
+                    if exits:
+                        detail = f"{detail}. Unexpected child exit {exits}"
+                    self.findings(n, "core exit" if "core exited" in detail or exits else "cycle", detail)
+                    values = (health, None, 0, "fail")
                 self.record_cycle(n, values[3], values[:3])
                 latest_progress = time.monotonic()
                 for core in self.hosts.values():
