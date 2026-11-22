@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: signed controls use causal membership and canonical bytes
+
+Format 2 requires the exact canonical envelope and body. Readers refuse malformed records
+before considering the protocol floor. The founding device pins that floor at bootstrap.
+The control chain validates grants, principal bindings and device references against the
+membership visible to each signer. Current membership and the admission hash still govern
+whether a device can exercise a grant today.
+
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 
 Decided for KOB-437 after review. Both restore implementations normalize route names

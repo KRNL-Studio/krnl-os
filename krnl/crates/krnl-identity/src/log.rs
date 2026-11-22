@@ -655,7 +655,7 @@ impl SignedEntry {
     }
 
     /// The entry, if its signer signed it. An entry of a later format, or of a kind this version
-    /// does not know, reads as `Body::Unknown`; fields appended after the ones it knows are skipped.
+    /// does not know, reads as `Body::Unknown`. V2 controls have an exact canonical encoding.
     /// One naming a parent twice, or more than `MAX_PARENTS`, is refused before anything else
     /// looks at it, so no single entry can make replay slow.
     pub fn open(&self) -> Result<Entry> {
@@ -666,6 +666,9 @@ impl SignedEntry {
     fn verified(&self) -> Result<Wire> {
         let wire: Wire = postcard::from_bytes(&self.bytes)?;
         wire.signer.key().verify(Domain::LogEntry, &self.bytes, &self.sig)?;
+        if wire.format == CONTROL_FORMAT {
+            ensure!(postcard::to_stdvec(&wire)? == self.bytes, "noncanonical control envelope");
+        }
         Ok(wire)
     }
 
@@ -678,10 +681,11 @@ impl SignedEntry {
             return Err(anyhow!("an entry naming a parent twice"));
         }
         let (body, control) = match wire.format {
-            CONTROL_FORMAT => match postcard::take_from_bytes::<ControlRecord>(&wire.body) {
-                Ok((control, [])) if postcard::to_stdvec(&control)? == wire.body => (Body::Merge, Some(control)),
-                _ => (Body::Unknown { must_update: true }, None),
-            },
+            CONTROL_FORMAT => {
+                let control: ControlRecord = postcard::from_bytes(&wire.body)?;
+                ensure!(postcard::to_stdvec(&control)? == wire.body, "noncanonical control body");
+                (Body::Merge, Some(control))
+            }
             0..=FORMAT => (postcard::from_bytes(&wire.body).unwrap_or(Body::Unknown { must_update: false }), None),
             _ => (Body::Unknown { must_update: true }, None),
         };
@@ -1004,6 +1008,11 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
         return Err(anyhow!("the first entry is malformed"));
     }
     let mut graph = Graph::new(workspace, opened);
+    let (last, voided) = settle_membership(&mut graph);
+    Ok(last.into_state(&graph, voided))
+}
+
+fn settle_membership(graph: &mut Graph<'_>) -> (Run, BTreeMap<Hash32, String>) {
     graph.rank();
     let candidates = &graph.candidates;
 
@@ -1061,7 +1070,7 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
             moved = true;
         }
         if !moved {
-            return Ok(last.into_state(&graph, voided));
+            return (last, voided);
         }
     }
 }
@@ -1399,7 +1408,6 @@ impl<'a> Graph<'a> {
                 unknown: vec![],
                 too_new: vec![],
             },
-            controls: BTreeMap::new(),
             took: BTreeSet::new(),
             before: BTreeMap::new(),
             fell: BTreeSet::new(),
@@ -1422,14 +1430,8 @@ struct Taken {
     devices: Vec<DeviceId>,
 }
 
-struct ControlCandidate {
-    hash: Hash32,
-    admissions: BTreeMap<UserId, Hash32>,
-}
-
 struct Run {
     state: State,
-    controls: BTreeMap<Hash32, Vec<ControlCandidate>>,
     /// The removals, leavings and changes to a lower role that took effect.
     took: BTreeSet<Hash32>,
     /// What each of those changed: the person as they were before it (for a removal or a change of
@@ -1688,65 +1690,34 @@ impl Run {
             }
             Body::Merge => {}
         }
-        if let Some(control) = &entry.control {
-            ensure!(matches!(entry.signer, Signer::Device(_)), "control must be signed by a device");
-            ensure!(graph.follows(hash, &control.predecessor), "control does not follow its predecessor");
-            let mut admissions = BTreeMap::new();
-            match &control.change {
-                Control::Bootstrap(bootstrap) => {
-                    let Body::Genesis { device, origin, .. } = &graph.opened[&state.workspace.0].body else {
-                        unreachable!("validated genesis")
-                    };
-                    ensure!(
-                        entry.signer == Signer::Device(device.card.device),
-                        "bootstrap must be signed by the founding device"
-                    );
-                    if let Some(origin) = origin {
-                        ensure!(origin.row == bootstrap.workspace_row, "bootstrap changes the legacy workspace row");
-                    }
-                }
-                Control::BindPrincipal { user, .. } => {
-                    ensure!(
-                        state.member(user).is_some_and(|m| graph.follows(hash, &m.admitted_by)),
-                        "binding does not follow a live admission"
-                    );
-                }
-                Control::SetPolicy { policy, cuts } => {
-                    for user in policy.grants.keys() {
-                        let member = state
-                            .member(user)
-                            .filter(|m| graph.follows(hash, &m.admitted_by))
-                            .ok_or_else(|| anyhow!("policy grant does not follow a live admission"))?;
-                        admissions.insert(*user, member.admitted_by);
-                    }
-                    for cut in cuts {
-                        check_control_cut_device(state, graph, hash, cut)?;
-                    }
-                }
-                Control::AdvanceAuthority(next) => {
-                    ensure!(
-                        state.live_device(&next.device).is_some_and(
-                            |(d, m)| graph.follows(hash, &d.enrolled_by) && graph.follows(hash, &m.admitted_by)
-                        ),
-                        "successor is not enrolled at the handoff"
-                    );
-                }
-                Control::ResolveStream(cut) => check_control_cut_device(state, graph, hash, cut)?,
-            }
-            self.controls.entry(control.predecessor).or_default().push(ControlCandidate { hash: *hash, admissions });
-        }
         Ok(())
     }
 
     fn into_state(mut self, graph: &Graph, voided: BTreeMap<Hash32, String>) -> State {
+        let refused: BTreeSet<_> = self.state.refused.iter().map(|(hash, _)| *hash).collect();
+        let mut successors = BTreeMap::<_, Vec<_>>::new();
+        for hash in &graph.order {
+            let entry = &graph.opened[hash];
+            if let Some(record) = &entry.control {
+                if !refused.contains(hash) && !voided.contains_key(hash) {
+                    successors.entry(record.predecessor).or_default().push((*hash, entry.signer, record));
+                }
+            }
+        }
         let mut predecessor = self.state.workspace.0;
-        while let Some(successors) = self.controls.remove(&predecessor) {
+        while let Some(candidates) = successors.remove(&predecessor) {
             let mut valid = Vec::new();
-            for ControlCandidate { hash, admissions } in successors {
-                let record = graph.opened[&hash].control.as_ref().expect("control candidate");
-                let Signer::Device(author) = graph.opened[&hash].signer else { unreachable!("device signed") };
-                match self.state.controls.validate(self.state.workspace, author, record) {
-                    Ok(()) => valid.push((hash, &record.change, admissions)),
+            for (hash, signer, record) in candidates {
+                let checked = (|| {
+                    let Signer::Device(author) = signer else {
+                        return Err(anyhow!("control must be signed by a device"));
+                    };
+                    ensure!(graph.follows(&hash, &record.predecessor), "control does not follow its predecessor");
+                    self.state.controls.validate(self.state.workspace, author, record)?;
+                    control_admissions(graph, &hash, author, &record.change)
+                })();
+                match checked {
+                    Ok(admissions) => valid.push((hash, &record.change, admissions)),
                     Err(why) => self.state.refused.push((hash, why.to_string())),
                 }
             }
@@ -1762,10 +1733,7 @@ impl Run {
             predecessor = hash;
         }
         self.state.refused.extend(
-            self.controls
-                .into_values()
-                .flatten()
-                .map(|candidate| (candidate.hash, "control predecessor was not accepted".into())),
+            successors.into_values().flatten().map(|(hash, ..)| (hash, "control predecessor was not accepted".into())),
         );
         let state = &mut self.state;
         state.refused.extend(voided);
@@ -1779,12 +1747,56 @@ impl Run {
     }
 }
 
-fn check_control_cut_device(state: &State, graph: &Graph, hash: &Hash32, cut: &ScopeCut) -> Result<()> {
-    ensure!(
-        state.devices.get(&cut.stream.device).is_some_and(|device| graph.follows(hash, &device.enrolled_by)),
-        "cut does not follow the device's enrolment"
-    );
-    Ok(())
+fn control_admissions(
+    graph: &Graph<'_>,
+    hash: &Hash32,
+    author: DeviceId,
+    change: &Control,
+) -> Result<BTreeMap<UserId, Hash32>> {
+    if let Control::Bootstrap(bootstrap) = change {
+        let Body::Genesis { device, origin, .. } = &graph.opened[&graph.workspace.0].body else {
+            unreachable!("validated genesis")
+        };
+        ensure!(author == device.card.device, "bootstrap must be signed by the founding device");
+        if let Some(origin) = origin {
+            ensure!(origin.row == bootstrap.workspace_row, "bootstrap changes the legacy workspace row");
+        }
+        return Ok(BTreeMap::new());
+    }
+
+    // Cuts and grants describe the membership the authority saw. A concurrent removal may
+    // disable a grantee today, but cannot invalidate an unrelated control and its successors.
+    let ancestors = graph.ancestors[hash].iter().map(|h| (*h, graph.opened[h].clone())).collect();
+    let (past, _) = settle_membership(&mut Graph::new(&graph.workspace, &ancestors));
+    let state = &past.state;
+    ensure!(state.live_device(&author).is_some(), "control author was not enrolled at the frontier");
+
+    let check_cut = |cut: &ScopeCut| {
+        ensure!(state.devices.contains_key(&cut.stream.device), "cut does not follow the device's enrolment");
+        Ok(())
+    };
+    let mut admissions = BTreeMap::new();
+    match change {
+        Control::Bootstrap(_) => unreachable!("handled above"),
+        Control::BindPrincipal { user, .. } => {
+            ensure!(state.member(user).is_some(), "binding does not follow a live admission");
+        }
+        Control::SetPolicy { policy, cuts } => {
+            for user in policy.grants.keys() {
+                let member =
+                    state.member(user).ok_or_else(|| anyhow!("policy grant does not follow a live admission"))?;
+                admissions.insert(*user, member.admitted_by);
+            }
+            for cut in cuts {
+                check_cut(cut)?;
+            }
+        }
+        Control::AdvanceAuthority(next) => {
+            ensure!(state.live_device(&next.device).is_some(), "successor is not enrolled at the handoff");
+        }
+        Control::ResolveStream(cut) => check_cut(cut)?,
+    }
+    Ok(admissions)
 }
 
 fn enrol(graph: &Graph, state: &mut State, card: &DeviceCard, by: Hash32, by_words: bool) -> Result<()> {
@@ -3159,6 +3171,97 @@ mod control_tests {
         }
         log.add(&owner, Body::Remove { user: guest.keys.id(), cuts: vec![] });
         assert!(log.state().shared_principal(&guest.device.id()).is_none());
+    }
+
+    #[test]
+    fn concurrent_guest_leave_does_not_undo_an_unrelated_revocation() {
+        let owner = person("Owner");
+        let guest = person("Guest");
+        let editor = person("Editor");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        log.admit_after(vec![boot], 100, &owner, &guest, Role::Guest);
+        log.admit(&owner, &editor, Role::Member);
+        let guest_bound = control(&mut log, &owner, boot, bind(&guest, USER));
+        let editor_bound = control(&mut log, &owner, guest_bound, bind(&editor, OTHER_USER));
+        let issues = policy(&editor, ScopeRight::Edit, 1);
+        let issue_grant =
+            control(&mut log, &owner, editor_bound, Control::SetPolicy { policy: issues.clone(), cuts: vec![] });
+        let mut docs = policy(&guest, ScopeRight::View, 1);
+        docs.address.feature = ControlFeature::Docs;
+        let docs_grant = write_control(
+            &mut log,
+            &owner,
+            vec![issue_grant],
+            9_000,
+            issue_grant,
+            Control::SetPolicy { policy: docs.clone(), cuts: vec![] },
+        );
+        let mut revoked = issues.clone();
+        revoked.epoch = 2;
+        revoked.grants.clear();
+        let cut = ScopeCut {
+            stream: CutStream { address: issues.address.clone(), epoch: 1, device: editor.device.id() },
+            sequence: 0,
+            head: Hash32([0; 32]),
+        };
+        let revocation = control(&mut log, &owner, docs_grant, Control::SetPolicy { policy: revoked, cuts: vec![cut] });
+        log.write(&guest, vec![issue_grant], 8_500, removal(&guest));
+        for _ in 0..2 {
+            let state = log.state();
+            assert_eq!(state.shared_controls().unwrap().head, Some(revocation));
+            assert_eq!(state.scope_right(&guest.device.id(), &docs.address, 1), None);
+            assert_eq!(state.scope_right(&editor.device.id(), &issues.address, 1), None);
+            assert_eq!(state.scope_right(&editor.device.id(), &issues.address, 2), None);
+            assert!(state.member(&editor.keys.id()).is_some());
+            log.entries.reverse();
+        }
+    }
+
+    #[test]
+    fn malformed_and_unauthorized_controls_cannot_block_a_workspace() {
+        let owner = person("Owner");
+        let guest = person("Guest");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        log.admit_after(vec![boot], 100, &owner, &guest, Role::Guest);
+        let bound = control(&mut log, &owner, boot, bind(&guest, USER));
+        let record = ControlRecord {
+            predecessor: bound,
+            change: Control::SetPolicy { policy: policy(&guest, ScopeRight::View, 1), cuts: vec![] },
+        };
+        let mut body = postcard::to_stdvec(&record).unwrap();
+        body.push(0);
+        let mut refused = Vec::new();
+        for body in [vec![255], body] {
+            let forged = SignedEntry::sign_wire(
+                Wire {
+                    format: CONTROL_FORMAT,
+                    workspace: Some(log.ws),
+                    parents: vec![bound],
+                    signer: guest.device.signer(),
+                    at_ms: 8_001,
+                    body,
+                },
+                &guest.device,
+            );
+            refused.push(forged.hash());
+            log.entries.push(forged);
+        }
+        refused.push(write_control(&mut log, &guest, vec![bound], 8_001, bound, record.change.clone()));
+        let installed = write_control(&mut log, &owner, vec![bound], 8_002, bound, record.change);
+        let state = log.state();
+        assert!(state.up_to_date());
+        assert_eq!(state.shared_controls().unwrap().head, Some(installed));
+        assert_eq!(
+            state.scope_right(&guest.device.id(), &policy(&guest, ScopeRight::View, 1).address, 1),
+            Some(ScopeRight::View)
+        );
+        for hash in refused {
+            assert!(state.refused.iter().any(|(entry, _)| *entry == hash));
+        }
     }
 
     #[test]
