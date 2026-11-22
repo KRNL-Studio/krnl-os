@@ -36,7 +36,7 @@ fn descendant_of(read: &Read, child: &str, ancestor: &str, workspace: &str) -> R
     for _ in 0..crate::access::MAX_DEPTH {
         let row = read.get(Table::Folders, &current)?.filter(|row| row["workspaceId"] == workspace);
         let Some(row) = row else { return Ok(false) };
-        let Some(parent) = row["parentId"].as_str() else { return Ok(false) };
+        let Some(parent) = row.get("parentId").and_then(Value::as_str) else { return Ok(false) };
         if parent == ancestor {
             return Ok(true);
         }
