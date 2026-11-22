@@ -43,6 +43,9 @@ export type Chunk = { path: string; seq: number } & (
   { kind: 'text'; text: string } | { kind: 'file'; blob: Blob } | { kind: 'messages'; messages: StagedMessage[] }
 );
 
+// Older exports staged Blob objects directly. Keep reading them so an export can still resume.
+type StoredChunk = Chunk | { kind: 'file'; path: string; seq: number; bytes: ArrayBuffer; contentType: string };
+
 export interface Staging {
   load(key: string): Promise<Run | null>;
   /** Saves the run and its new chunks together, so a reload never finds the cursor ahead of the data. */
@@ -156,9 +159,17 @@ export function indexedDbStaging(): Staging {
       return ((await done(db.transaction(RUNS).objectStore(RUNS).get(key))) as Run | undefined) ?? null;
     },
     async save(run, add = []) {
+      // WebKit can reject a Blob in IndexedDB. Read its bytes before opening the write transaction.
+      const stored = await Promise.all(
+        add.map(async (chunk): Promise<StoredChunk> => {
+          if (chunk.kind !== 'file') return chunk;
+          const { blob, ...file } = chunk;
+          return { ...file, bytes: await blob.arrayBuffer(), contentType: blob.type };
+        }),
+      );
       const db = await open();
       const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
-      for (const c of add) tx.objectStore(CHUNKS).put({ ...c, key: run.key });
+      for (const c of stored) tx.objectStore(CHUNKS).put({ ...c, key: run.key });
       tx.objectStore(RUNS).put(run);
       await finished(tx);
     },
@@ -180,13 +191,16 @@ export function indexedDbStaging(): Staging {
       const range = IDBKeyRange.bound([run.key, path, 0], [run.key, path, Number.MAX_SAFE_INTEGER]);
       let from: IDBKeyRange = range;
       for (;;) {
-        const next = await new Promise<Chunk | null>((resolve, reject) => {
+        const next = await new Promise<StoredChunk | null>((resolve, reject) => {
           const request = db.transaction(CHUNKS).objectStore(CHUNKS).openCursor(from);
-          request.onsuccess = () => resolve(request.result ? (request.result.value as Chunk) : null);
+          request.onsuccess = () => resolve(request.result ? (request.result.value as StoredChunk) : null);
           request.onerror = () => reject(failed(request.error));
         });
         if (!next) return;
-        yield next;
+        if ('bytes' in next) {
+          const { bytes, contentType, ...file } = next;
+          yield { ...file, blob: new Blob([bytes], { type: contentType }) };
+        } else yield next;
         from = IDBKeyRange.bound([run.key, path, next.seq], [run.key, path, Number.MAX_SAFE_INTEGER], true, false);
       }
     },
