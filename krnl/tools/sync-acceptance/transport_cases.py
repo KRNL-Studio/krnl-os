@@ -20,6 +20,60 @@ def restricted_gate():
     return runpy.run_path(str(gate))
 
 
+def restricted_folder(core, owner, workspace, project, name):
+    members = core.rpc("query", "members:list", {"workspaceId": workspace})
+    member = next(row["member"]["_id"] for row in members if row["member"]["userId"] == owner)
+    folder = core.rpc("mutation", "folders:create", {"projectId": project, "name": name})
+    core.rpc("mutation", "folders:setAccess", {"folderId": folder, "members": [member]})
+    return folder
+
+
+def native_folder_grant(run):
+    with run.native() as harness:
+        a, b = harness.a, harness.b
+        labels = {}
+
+        def seed(core, owner, workspace, project):
+            labels["folder"] = restricted_folder(core, owner, workspace, project, "H4 existing restricted folder")
+            labels["issue"] = private_issue(core, project, labels["folder"], "Private before the grant")
+
+        owner, workspace, project, _, _ = provision(harness, before_create=seed)
+        user = attach_invite(harness, a, b)["_id"]
+        require(user != owner, "the invited outsider unexpectedly obtained the owner's identity")
+        person = status(b)["personId"]
+        public = issue(a, project, "Folder grant positive public control")
+        wait_issue(b, public, "Folder grant positive public control", harness.timeout)
+        require(issue_row(b, labels["issue"]) is None, "B read a private issue before receiving a folder grant")
+        membership = a.rpc("query", "members:list", {"workspaceId": workspace})
+        member = next(row["member"]["_id"] for row in membership if row["member"]["userId"] == user)
+        args = {"folderId": labels["folder"]}
+        a.rpc("mutation", "folders:setAccess", {**args, "members": [member]})
+        wait_issue(b, labels["issue"], "Private before the grant", harness.timeout)
+        b.rpc("mutation", "issues:update", {"issueId": labels["issue"], "title": "B used the inherited folder edit grant"})
+        wait_issue(a, labels["issue"], "B used the inherited folder edit grant", harness.timeout)
+        try:
+            a.rpc("mutation", "folders:setAccess", {**args, "members": []})
+        except H1["RpcError"] as error:
+            require(error.data.get("code") == "unavailable" and "signed stream cuts" in error.data.get("message", ""),
+                    f"cutless folder reduction returned a different refusal: {error.data}")
+        else:
+            require(False, "a folder audience was reduced without the signed-cut fixture")
+        harness.restart(b)
+        connect(b, a, harness.timeout)
+        connect(a, b, harness.timeout)
+        user_is(b, user, person, harness.timeout)
+        wait_issue(b, labels["issue"], "B used the inherited folder edit grant", harness.timeout)
+        if harness.profile_state:
+            probe = harness.profile_state
+            sync_db = b.db.with_suffix(".db.sync") / "sync.db"
+            key = sync_key(probe.roots[b.name])
+            slots = list(restricted_gate()["private_scope_keys"](workspace, labels["folder"]))
+            for slot in (slots[0], slots[2]):
+                ((count,),) = probe.query(sync_db, "scope-key", key, harness.timeout, slot)
+                require(int(count) == 1, "B's verified folder grant did not persist its workspace or Issues key")
+        return "native folder grant admitted history and an edit; restart retained its keys after refusing a cutless reduction"
+
+
 def permissions_and_removal(run):
     def invited_member():
         with run.native() as harness:
@@ -165,6 +219,8 @@ def permissions_and_removal(run):
 
     run.check("native restricted source baseline audience", source_audience,
               source="krnl-api/src/sync_control/enrollment.rs")
+    run.check("native grant for the existing restricted folder", lambda: native_folder_grant(run),
+              source="krnl-api/src/sync_host/folder_access.rs")
     if not run.args.profile_probe:
         run.record("decrypted admission by feature grant", "blocked",
                    "H3 has no admitted-operation diagnostics; run with --profile-probe")
@@ -278,12 +334,7 @@ def store_and_forward(run):
             private = {}
 
             def restrict(core, owner, workspace, project):
-                members = core.rpc("query", "members:list", {"workspaceId": workspace})
-                member = next(row["member"]["_id"] for row in members if row["member"]["userId"] == owner)
-                private["folder"] = core.rpc("mutation", "folders:create", {
-                    "projectId": project, "name": "Private store-and-forward fixture",
-                })
-                core.rpc("mutation", "folders:setAccess", {"folderId": private["folder"], "members": [member]})
+                private["folder"] = restricted_folder(core, owner, workspace, project, "Private store-and-forward fixture")
                 private["baseline"] = private_issue(core, project, private["folder"], "Private baseline marker")
 
             owner, workspace, project, person, _ = provision(harness, before_create=restrict if restricted else None)

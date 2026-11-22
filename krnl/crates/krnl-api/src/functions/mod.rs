@@ -79,6 +79,7 @@ mod file_move_in;
 mod file_sweep;
 pub(crate) mod files_access;
 mod folders;
+pub(crate) use folders::validate_shared_folder_access;
 mod form_turnstile;
 pub(crate) mod github;
 pub(crate) mod github_actions;

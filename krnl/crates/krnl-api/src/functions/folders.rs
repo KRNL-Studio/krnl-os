@@ -439,13 +439,21 @@ struct SetAccessArgs {
 
 /// Restrict a folder to some members (owners and admins always see it), or with null open it to the project again.
 pub fn set_access(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    set_access_rpc(ctx, w, a, false)
+}
+
+pub(crate) fn validate_shared_folder_access(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    set_access_rpc(ctx, w, a, true)
+}
+
+fn set_access_rpc(ctx: &Ctx, w: &Write, a: Value, signed_trial: bool) -> AppResult<Value> {
     let SetAccessArgs { folder_id, members } = args(a)?;
     id_arg(&folder_id, Table::Folders, "folderId")?;
     for m in members.iter().flatten() {
         id_arg(m, Table::Members, "members")?;
     }
     let me = signed_in(ctx, w, &folder_id)?;
-    set_folder_access(ctx, w, &me, &folder_id, members.as_deref())?;
+    apply_folder_access(ctx, w, &me, &folder_id, members.as_deref(), signed_trial)?;
     Ok(Value::Null)
 }
 
@@ -459,11 +467,22 @@ pub(crate) fn set_folder_access(
     folder_id: &str,
     members: Option<&[String]>,
 ) -> AppResult<()> {
+    apply_folder_access(ctx, w, me, folder_id, members, false)
+}
+
+fn apply_folder_access(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    folder_id: &str,
+    members: Option<&[String]>,
+    signed_trial: bool,
+) -> AppResult<()> {
     let (f, all) = organisable(&access(ctx, w, me), w, folder_id)?;
     if !is_admin(&decider_for(ctx, w, me, Decision::Decide)?) {
         return Err(forbidden("Only an owner or admin can choose who sees a folder"));
     }
-    if super::doc_content::shared_workspace(w, str_of(&f, "workspaceId"))? {
+    if !signed_trial && super::doc_content::shared_workspace(w, str_of(&f, "workspaceId"))? {
         return Err(AppError::app("unavailable", "Changing a shared folder's audience requires signed scope grants"));
     }
     let Some(members) = members else {

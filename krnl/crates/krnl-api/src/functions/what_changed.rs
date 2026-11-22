@@ -143,6 +143,14 @@ mod links;
 pub(crate) use agent::{agent_call, product_named};
 pub(crate) use lib::{remote, unseal};
 pub(crate) use links::{js_string, must_manage};
+
+pub(crate) fn edit_project_link(ctx: &crate::rpc::ActionCtx, args: Value, unlink: bool) -> AppResult<Value> {
+    if unlink {
+        links::unlink(ctx, args)
+    } else {
+        links::link(ctx, args)
+    }
+}
 #[cfg(test)]
 pub(crate) use {
     lib::seal,

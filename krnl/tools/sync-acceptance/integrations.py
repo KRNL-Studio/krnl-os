@@ -118,7 +118,10 @@ def release_send_delete(run):
                         command="github.capture", hold_first=True)
         arm_product(a, *github_routes(), capture)
         linked = configure_github(harness, project, workspace)
-        configured_link(a, project)
+        arm_product(b)
+        configured_link(b, project)
+        require(fixture(a, "outboundCounts")[0] == 1 and fixture(b, "outboundCounts") == [0, 0],
+                "the replica did not send product configuration through A's pinned authority")
         harness.flush()
         b.rpc("mutation", "releaseFeeds:set", {
             "projectId": project, "githubRepoId": linked, "productId": PRODUCT, "mode": "pulls",
@@ -158,7 +161,7 @@ def release_send_delete(run):
                        min(10, harness.timeout))
             unlink = {"projectId": project, "productId": PRODUCT}
             try:
-                a.rpc("action", "whatChanged:unlink", unlink)
+                b.rpc("action", "whatChanged:unlink", unlink, op_id=uuid4().hex)
             except H1["RpcError"] as error:
                 require(error.data.get("code") == "conflict" and "in progress" in error.data.get("message", ""),
                         f"concurrent product unlink returned an unexpected refusal: {error.data}")

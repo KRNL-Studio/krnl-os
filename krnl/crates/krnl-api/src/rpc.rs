@@ -29,6 +29,7 @@ pub struct Identity {
 pub struct Ctx<'a> {
     pub app: &'a App,
     pub identity: &'a Identity,
+    signed_user: Option<&'a str>,
     /// What the call has read about access, kept for the rest of the call.
     pub(crate) memo: crate::access::Memo,
     /// The agent credential the call was verified with, which the file links it mints carry (TS
@@ -39,7 +40,7 @@ pub struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     /// One call's context: each call has its own, so nothing it remembers outlives the call.
     pub fn new(app: &'a App, identity: &'a Identity) -> Ctx<'a> {
-        Ctx { app, identity, memo: Default::default(), credential: None }
+        Ctx { app, identity, signed_user: None, memo: Default::default(), credential: None }
     }
 
     /// The same call made with an agent's credential.
@@ -49,6 +50,9 @@ impl<'a> Ctx<'a> {
 
     /// The caller's `users` row, if they have one yet.
     pub fn user(&self, r: &Read) -> AppResult<Option<krnl_store::Doc>> {
+        if let Some(user) = self.signed_user {
+            return Ok(r.get(krnl_core::Table::Users, user)?);
+        }
         match sign_in::bound_user(r, &self.identity.token_identifier)? {
             Binding::Bound { user_id, .. } => Ok(r.get(krnl_core::Table::Users, &user_id)?),
             Binding::Unbound => Ok(None),
@@ -68,22 +72,45 @@ impl<'a> Ctx<'a> {
 pub struct ActionCtx<'a> {
     pub app: &'a App,
     identity: Option<&'a Identity>,
+    signed_release: Option<&'a crate::sync_host::SignedReleaseAction<'a>>,
     writes: RefCell<Scopes>,
 }
 
 impl<'a> ActionCtx<'a> {
     pub(crate) fn new(app: &'a App, identity: Option<&'a Identity>) -> ActionCtx<'a> {
-        ActionCtx { app, identity, writes: RefCell::default() }
+        ActionCtx { app, identity, signed_release: None, writes: RefCell::default() }
+    }
+
+    pub(crate) fn new_signed_release(app: &'a App, signed: &'a crate::sync_host::SignedReleaseAction<'a>) -> Self {
+        ActionCtx { signed_release: Some(signed), ..Self::new(app, None) }
     }
 
     /// `ctx.runQuery` as the caller. An action with no caller has no one to run it as.
     pub fn query<T>(&self, f: impl FnOnce(&Ctx, &Read) -> AppResult<T>) -> AppResult<T> {
+        if let Some(signed) = self.signed_release {
+            return signed.with_policy(|state, workspace, device, user| {
+                self.app.store.read(|r| {
+                    signed.authorize(r, state, workspace, device, user)?;
+                    let ctx = Ctx { signed_user: Some(user), ..Ctx::new(self.app, &self.app.identity) };
+                    Ok(f(&ctx, r)?)
+                })
+            });
+        }
         let ctx = Ctx::new(self.app, self.identity.ok_or(AppError::Unauthenticated)?);
         self.app.store.read(|r| Ok(f(&ctx, r)))?
     }
 
     /// `ctx.runMutation` as the caller, committed when it returns.
     pub fn mutation<T>(&self, f: impl FnOnce(&Ctx, &Write) -> AppResult<T>) -> AppResult<T> {
+        if let Some(signed) = self.signed_release {
+            return signed.with_policy(|state, workspace, device, user| {
+                Ok(self.write(|w| {
+                    signed.authorize(w, state, workspace, device, user).map_err(app_error)?;
+                    let ctx = Ctx { signed_user: Some(user), ..Ctx::new(self.app, &self.app.identity) };
+                    f(&ctx, w)
+                })?)
+            });
+        }
         let ctx = Ctx::new(self.app, self.identity.ok_or(AppError::Unauthenticated)?);
         self.write(|w| f(&ctx, w))
     }
