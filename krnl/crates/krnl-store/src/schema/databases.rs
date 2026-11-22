@@ -66,14 +66,6 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index databaseTemplates_by_databaseId on databaseTemplates (ix_databaseId_t, ix_databaseId_v, created, id);\n",
         ),
     }, Migration {
-        name: "databases/003-rank-vectors",
-        sql: search_ranking!("databaseRows", "search_text", "searchText", "workspaceId", "databaseId"),
-    },
-        Migration {
-            name: "databases/004-scoped-postings",
-            sql: scoped_search!("databaseRows", "search_text", "searchText", "workspaceId"),
-        },
-        Migration {
         name: "databases/003-local-clock-refresh",
         sql: "create table databaseRefreshLocal (
             databaseId text primary key,
@@ -109,6 +101,9 @@ pub(super) static SCHEMA: Schema = Schema {
         drop table clock_job_replacement;
         delete from ops where tbl = 10110 and field = 'timeRefreshAt';",
     }, Migration {
+        name: "databases/003-rank-vectors",
+        sql: search_ranking!("databaseRows", "search_text", "searchText", "workspaceId", "databaseId"),
+    }, Migration {
         name: "databases/004-clock-row-cursor",
         sql: "create table databaseRefreshCursorLocal (
             databaseId text primary key, generation integer not null, rowId text not null,
@@ -118,6 +113,9 @@ pub(super) static SCHEMA: Schema = Schema {
         select id, 1, doc ->> '$.timeRefreshAt', null from databases
         where json_type(doc, '$.timeRefreshAt') in ('integer', 'real') and doc ->> '$.timeRefreshAt' > 0
           and json_array_length(doc -> '$.storedComputed') > 0;",
+    }, Migration {
+        name: "databases/004-scoped-postings",
+        sql: scoped_search!("databaseRows", "search_text", "searchText", "workspaceId"),
     }],
     indexes: &[
         Index::new(Table::Databases, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
