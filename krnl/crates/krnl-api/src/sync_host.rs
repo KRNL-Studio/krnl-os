@@ -567,6 +567,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
         ) || call["kind"] == "mutation"
             && call["path"].as_str().and_then(crate::functions::QueueIntent::from_path).is_some()
             || release_feeds::is_project_purge(call)
+            || runner_move::is_host_move(call)
     };
     if !calls.iter().any(is_signed_call) {
         return crate::rpc::handle_as(app, caller, body).await;
@@ -631,6 +632,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             RELEASE_PATH | RELEASE_DEVICE_PATH => {
                 Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
             }
+            runner_move::PATH => Some(authority_transport::Command::RunnerHostMove { args: args.clone() }),
             path => crate::functions::QueueIntent::from_path(path)
                 .map(|intent| authority_transport::Command::Queue { args: args.clone(), intent }),
         };
@@ -1146,5 +1148,6 @@ pub(crate) use github_webhook::ingest_verified_github;
 mod knowledge_moves;
 mod release_feeds;
 mod runner_forward;
+mod runner_move;
 mod work_queue;
 pub(crate) use runner_forward::{accept_shared_queue_revision, forward as forward_agent};

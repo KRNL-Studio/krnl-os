@@ -3,6 +3,7 @@ mod github_import;
 mod github_webhook;
 mod queue;
 mod release_feeds;
+mod runner_move;
 
 use super::*;
 

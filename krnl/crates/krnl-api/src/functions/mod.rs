@@ -25,7 +25,7 @@ mod agent_hooks;
 mod agent_hooks_tests;
 mod agent_limits;
 mod agent_live;
-mod agents;
+pub(crate) mod agents;
 mod archive;
 mod board_comments;
 mod board_ops;
