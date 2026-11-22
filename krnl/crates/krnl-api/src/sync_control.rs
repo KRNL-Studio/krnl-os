@@ -22,10 +22,12 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::{sync_host::SyncHost, App, Identity};
 
 mod enrollment;
+mod removal;
 
 const SETTINGS: &str = "sync-shell/settings/2";
 const IDLE: Duration = Duration::from_millis(500);
@@ -164,6 +166,24 @@ struct Session {
 struct Run {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct PeerRetries(BTreeMap<EndpointId, (EndpointAddr, Instant)>);
+
+impl PeerRetries {
+    fn ready(&self, address: &EndpointAddr, now: Instant) -> bool {
+        self.0.get(&address.id).is_none_or(|(failed, retry_at)| failed != address || now >= *retry_at)
+    }
+
+    fn defer(&mut self, address: EndpointAddr, now: Instant) {
+        self.0.insert(address.id, (address, now + MAX_BACKOFF));
+    }
+}
+
+struct PullRound {
+    progress: RoundProgress,
+    peer_offline: bool,
 }
 
 type Withdrawal = Box<dyn Fn() + Send + Sync>;
@@ -371,6 +391,7 @@ impl Control {
         let Ok(host) = self.host() else { return };
         let mut failures = 0;
         let mut listening = false;
+        let mut retries = PeerRetries::default();
         while !*stopped.borrow() {
             if !listening {
                 match host.start_local_admission(net.clone()).await {
@@ -392,12 +413,19 @@ impl Control {
                     }
                 }
             }
-            match self.round(&mut settings, &mut stopped).await {
+            match self.round(&mut settings, &mut stopped, &mut retries).await {
                 Ok(None) => break,
-                Ok(Some(progress)) => {
+                Ok(Some(round)) => {
                     failures = 0;
-                    self.status.send_modify(|s| s.state = progress.state(s.state, s.active));
-                    if wait(&mut stopped, if progress.more { Duration::from_millis(25) } else { IDLE }).await {
+                    self.status.send_modify(|s| {
+                        let next = round.progress.state(s.state, s.active);
+                        s.state = if next == SyncState::UpToDate && round.peer_offline {
+                            SyncState::OfflineRetrying
+                        } else {
+                            next
+                        };
+                    });
+                    if wait(&mut stopped, if round.progress.more { Duration::from_millis(25) } else { IDLE }).await {
                         break;
                     }
                 }
@@ -429,7 +457,8 @@ impl Control {
         self: &Arc<Self>,
         settings: &mut Settings,
         stopped: &mut watch::Receiver<bool>,
-    ) -> Result<Option<RoundProgress>> {
+        retries: &mut PeerRetries,
+    ) -> Result<Option<PullRound>> {
         let _work = tokio::select! {
             lock = self.work.lock() => lock,
             _ = stopped.changed() => return Ok(None),
@@ -466,11 +495,15 @@ impl Control {
             settings.peers = current.peers;
         }
         let host = self.host()?;
-        let (mut round, mut error) = match sealed {
+        let (mut round, seal_error) = match sealed {
             Ok(progress) => (progress, None),
             Err(error) => (RoundProgress::default(), Some(error)),
         };
         round.more |= phase != Onboarding::Active;
+        let mut error = None;
+        let mut reached = false;
+        let multiple_peers = peers.len() > 1;
+        retries.0.retain(|peer, _| peers.contains(peer));
         for peer in peers {
             let addr = match settings.peers.get(&peer) {
                 Some(known) => known.clone(),
@@ -480,26 +513,43 @@ impl Control {
                 }
                 None => EndpointAddr::new(peer),
             };
+            // One stopped peer may use the whole round deadline. Let the other peers
+            // continue paging while its last known address cools down.
+            if multiple_peers && !retries.ready(&addr, Instant::now()) {
+                error.get_or_insert_with(|| anyhow::anyhow!("signed peer is waiting to retry"));
+                continue;
+            }
             let result = tokio::select! {
-                result = host.pull_next(addr) => result,
+                result = host.pull_with_imported_files(addr.clone()) => result,
                 _ = stopped.changed() => return Ok(None),
             };
             match result {
                 Ok(progress) => {
+                    retries.0.remove(&peer);
+                    reached = true;
                     round.changed |= progress.committed > 0;
                     round.more |= progress.more || progress.committed > 0;
                 }
-                Err(failed) => error = Some(failed),
+                Err(failed) => {
+                    if multiple_peers {
+                        retries.defer(addr, Instant::now());
+                    }
+                    error = Some(failed);
+                }
             }
             if let Some(terminal) = self.terminal(settings)? {
                 self.stopped(terminal, false);
                 return Ok(None);
             }
         }
-        if let Some(error) = error {
+        if let Some(error) = seal_error {
             return Err(error);
         }
-        Ok(Some(round))
+        let peer_offline = error.is_some();
+        if let Some(error) = error.filter(|_| !reached) {
+            return Err(error);
+        }
+        Ok(Some(PullRound { progress: round, peer_offline }))
     }
 
     pub fn serve_on(self: &Arc<Self>, listener: TcpListener) -> Result<(u16, JoinHandle<()>)> {
@@ -582,7 +632,7 @@ async fn control_request(
         return crate::json_answer(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
     }
     let Ok(action) = serde_json::from_slice::<enrollment::Action>(&body) else {
-        return crate::json_answer(StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
+        return removal::request(control, &body).await;
     };
     // Let an admitted operation finish even if its window closes before the reply.
     let request = control.clone();
@@ -741,5 +791,22 @@ mod tests {
         assert_eq!(backoff(2), Duration::from_secs(1));
         assert_eq!(backoff(3), Duration::from_secs(2));
         assert_eq!(backoff(1_000), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn sync_retry_defers_only_the_failed_address_while_the_relay_can_pull() {
+        let endpoint = |seed| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let a = EndpointAddr::new(endpoint(1)).with_ip_addr("127.0.0.1:1".parse().unwrap());
+        let fresh_a = EndpointAddr::new(a.id).with_ip_addr("127.0.0.1:2".parse().unwrap());
+        let b = EndpointAddr::new(endpoint(2));
+        let now = Instant::now();
+        let mut retries = PeerRetries::default();
+        retries.defer(a.clone(), now);
+        for elapsed in [Duration::ZERO, IDLE, MAX_BACKOFF - IDLE] {
+            assert!(!retries.ready(&a, now + elapsed));
+            assert!(retries.ready(&b, now + elapsed));
+            assert!(retries.ready(&fresh_a, now + elapsed));
+        }
+        assert!(retries.ready(&a, now + MAX_BACKOFF));
     }
 }

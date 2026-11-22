@@ -138,6 +138,7 @@ fn sync_admission_resumes_after_each_durable_stage_and_reuses_the_welcome() {
                     link.workspace,
                     &join,
                     &baseline.scopes,
+                    None,
                     |state, entries, device| {
                         let welcome = a.welcome_from_entries(state, device, entries)?;
                         let artifact = seal(device, state, &welcome)?;

@@ -39,7 +39,7 @@ use crate::seal::{self, Batch, BatchHeader, Refusal};
 use crate::store::SyncDb;
 
 pub mod welcome_v2;
-pub use v2::{ProfilePolicy, PullProgress, V2Profile};
+pub use v2::{ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
 
 pub struct Profile {
     pub store: Store,
@@ -1044,8 +1044,12 @@ impl Profile {
 }
 
 mod v2 {
+    pub(super) mod removal;
+    pub use removal::RemovalTarget;
+
     #[cfg(feature = "test-identities")]
     mod h4_inspection;
+    mod import_attachments;
 
     use super::welcome_v2::{Onboarding, WelcomeOnboarding, WelcomeV2};
     use super::*;
@@ -1190,6 +1194,7 @@ mod v2 {
                 }
                 let profile = weak.upgrade().context("v2 profile was closed")?;
                 let db = &profile.db;
+                ensure!(!db.has_pending_v2_removal()?, "signed removal is awaiting publication");
                 let (workspace, pending) = if let Some(bytes) = db.kv_get(MODE)? {
                     (postcard::from_bytes(&bytes)?, Vec::new())
                 } else if let Some(bytes) = db.kv_get(SOURCE_INTENT)? {
@@ -1243,6 +1248,7 @@ mod v2 {
         }
 
         pub(super) fn graph(&self) -> Result<(State, BTreeMap<Hash32, Entry>)> {
+            self.resume_removal()?;
             let log = self.profile.opened()?;
             Ok((replay_opened(&self.workspace()?, &log)?, log))
         }
@@ -1349,6 +1355,7 @@ mod v2 {
         fn stage_scoped_baseline(&self, tx: &krnl_store::Write<'_>, state: &State, pin: &WelcomeV2) -> Result<()> {
             let mut view = View::new(tx, state, self.policy.as_ref())?;
             view.protect_references = true;
+            view.source_seed = true;
             let mut groups = BTreeMap::<Scope, Vec<RowMutation>>::new();
             let mut references = BTreeMap::<Scope, Vec<ReferencePlan>>::new();
             let mut rows = Vec::new();
@@ -1549,7 +1556,8 @@ mod v2 {
             let _gate = self.profile.busy.lock().unwrap();
             let (state, log) = self.graph()?;
             let local = self.profile.device.id();
-            let signed = SignedBlobManifest::sign(
+            let signed = self.sign_source_blob(
+                &state,
                 BlobManifest {
                     format: FORMAT,
                     workspace: state.workspace,
@@ -1561,14 +1569,15 @@ mod v2 {
                     signer: local,
                     frontier: state.heads.clone(),
                 },
-                &self.profile.device,
             )?;
             self.authorize_blob(&state, &log, local, local, &signed)?;
             if let Some(existing) =
                 self.db().v2_blob_for_claim(&signed.body.scope, &signed.body.storage, &signed.body.claim)?
             {
                 ensure!(
-                    existing.body.size == signed.body.size && existing.body.sha256 == signed.body.sha256,
+                    existing.body.size == signed.body.size
+                        && existing.body.sha256 == signed.body.sha256
+                        && existing.import_origin() == signed.import_origin(),
                     "attachment bytes changed within one signed scope epoch"
                 );
                 return existing.id();
@@ -1646,6 +1655,7 @@ mod v2 {
         /// receive. Pause shared app publication if the new graph requires upgrade or cut proofs.
         pub fn retain_controls(&self, entries: &[SignedEntry]) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
+            self.resume_removal()?;
             let workspace = self.workspace()?;
             for signed in entries {
                 self.keep_control(workspace, signed)?;
@@ -2780,6 +2790,7 @@ mod v2 {
         overlay: BTreeMap<TypedRowId, Option<Doc>>,
         legacy_at: Option<i64>,
         protect_references: bool,
+        source_seed: bool,
         resolved_references: ResolvedReferences,
         blob_db: Option<&'a SyncDb>,
     }
@@ -2796,6 +2807,7 @@ mod v2 {
                 overlay: BTreeMap::new(),
                 legacy_at: None,
                 protect_references: false,
+                source_seed: false,
                 resolved_references: BTreeMap::new(),
                 blob_db: None,
             })
@@ -2932,14 +2944,16 @@ mod v2 {
             }
             if id.table() == Table::Members {
                 let doc = self.read.get(Table::Members, id.id())?;
+                let historical = super::welcome_v2::has_pinned_member(self.read, self.state, id)?;
                 return Ok(doc
                     .filter(|doc| {
                         doc.get("workspaceId").and_then(serde_json::Value::as_str) == Some(self.workspace.id())
-                            && doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
-                                self.state.devices.keys().any(|device| {
-                                    self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
-                                })
-                            })
+                            && (historical
+                                || doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
+                                    self.state.devices.keys().any(|device| {
+                                        self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
+                                    })
+                                }))
                     })
                     .map_or(RowState::Missing, RowState::Live));
             }
@@ -3008,6 +3022,9 @@ mod v2 {
         }
 
         fn attachment_scope_for(&self, id: &TypedRowId, claim: &TypedRowId, scope: &Scope) -> Result<Option<Scope>> {
+            if let Some(source) = self.source_attachment_scope(id, claim, scope)? {
+                return Ok(Some(source));
+            }
             if let Some(db) = self.blob_db {
                 if let Some(signed) = db.v2_blob_for_claim(scope, id, claim)? {
                     return Ok(Some(signed.body.scope));
@@ -3082,6 +3099,10 @@ mod v2 {
             let device = state.device_by_endpoint(endpoint.as_bytes()).context("unknown authenticated endpoint")?;
             ensure!(state.live_device(&device.card.device).is_some(), "peer is no longer enrolled");
             Ok(device.card.device)
+        }
+
+        fn removed_peer(&self, endpoint: iroh::EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
+            self.removal_for_endpoint(endpoint)
         }
 
         fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
@@ -3191,6 +3212,10 @@ mod v2 {
 
 #[cfg(test)]
 mod v2_tests {
+    mod removal_tests {
+        include!("profile/v2/removal/tests.rs");
+    }
+
     use std::future::Future;
     use std::path::PathBuf;
     use std::pin::Pin;
