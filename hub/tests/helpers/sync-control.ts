@@ -42,6 +42,11 @@ export const IMPORT_REPAIR_ERRORS = {
   import_repair_owner_required: 403,
 } as const;
 
+export const IMPORT_ATTACHMENT_REFUSAL = {
+  message: 'The export is missing the original bytes for this attachment or they do not match the bytes in this profile. Choose the original export with those bytes, or keep using this profile locally.',
+  row: { table: '_storage', id: 'legacy-attachment' },
+};
+
 export const HTTP_ERRORS = {
   unauthorized: 401,
   invalid_request: 400,
@@ -53,7 +58,8 @@ export const HTTP_ERRORS = {
 } as const;
 
 type ErrorCode = keyof typeof HTTP_ERRORS;
-type Answer = { status: number; body: SyncReply | { error: ErrorCode; row?: { table: string; id: string } } };
+type RowRefusal = { row: { table: string; id: string }; message?: string };
+type Answer = { status: number; body: SyncReply | ({ error: ErrorCode } & Partial<RowRefusal>) };
 
 export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = false, workspaceId = WORKSPACE) {
   const status: SyncStatus = {
@@ -61,12 +67,12 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
     recoveryWordsPending: false, address: null, ...overrides,
   };
   const calls: SyncRequest[] = [];
-  let failure: { code: ErrorCode; action?: SyncRequest['action'] } | undefined;
+  let failure: { code: ErrorCode; action?: SyncRequest['action']; detail?: RowRefusal } | undefined;
   let approvalShown = false;
   const ok = (fields: Omit<SyncReply, 'status'> = {}): Answer => ({ status: 200, body: { status: { ...status }, ...fields } });
-  const refuse = (error: ErrorCode): Answer => ({
+  const refuse = (error: ErrorCode, detail?: RowRefusal): Answer => ({
     status: HTTP_ERRORS[error],
-    body: error === 'import_row_unverified' ? { error, row: { table: 'issues', id: 'legacy-issue' } } : { error },
+    body: error === 'import_row_unverified' ? { error, ...(detail ?? { row: { table: 'issues', id: 'legacy-issue' } }) } : { error },
   });
   const complete = () => {
     Object.assign(status, { state: 'catching_up', workspaceId, personId: 'signed-person', userId: 'signed-user' });
@@ -77,12 +83,14 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
     status,
     calls,
     user: { _id: 'provisional-user', name: 'Local person' },
-    failNext: (code: ErrorCode, action?: SyncRequest['action']) => { failure = { code, action }; },
+    failNext: (code: ErrorCode, action?: SyncRequest['action'], detail?: RowRefusal) => {
+      failure = { code, action, detail };
+    },
     reply(body: SyncRequest, authorization = `Bearer ${TEST_TOKEN}`): Answer {
       calls.push(body);
       if (authorization !== `Bearer ${TEST_TOKEN}`) return refuse('unauthorized');
       if (failure && (!failure.action || failure.action === body.action)) {
-        const answer = refuse(failure.code);
+        const answer = refuse(failure.code, failure.detail);
         failure = undefined;
         return answer;
       }

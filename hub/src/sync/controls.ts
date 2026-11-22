@@ -71,8 +71,8 @@ export type GetSyncToken = () => Promise<string | null>;
 export class SyncControlError extends Error {
   readonly code: keyof typeof SYNC_ERRORS;
 
-  constructor(code: keyof typeof SYNC_ERRORS, row?: { table: string; id: string }) {
-    super(row ? `${SYNC_ERRORS[code]} Row ${row.table} (${row.id}).` : SYNC_ERRORS[code]);
+  constructor(code: keyof typeof SYNC_ERRORS, row?: { table: string; id: string }, message: string = SYNC_ERRORS[code]) {
+    super(row ? `${message} Row ${row.table} (${row.id}).` : message);
     this.code = code;
   }
 }
@@ -98,7 +98,7 @@ export async function syncControl(getToken: GetSyncToken, request: SyncRequest, 
   // The core can take longer to verify an original export than to handle a sync command.
   const deadline = request.action === 'repair_import' ? undefined : AbortSignal.timeout(15_000);
   let response: Response;
-  let body: Partial<SyncReply> & { error?: unknown; row?: unknown } | null;
+  let body: Partial<SyncReply> & { error?: unknown; message?: unknown; row?: unknown } | null;
   try {
     response = await fetch('/api/sync', {
       method: 'POST',
@@ -118,7 +118,9 @@ export async function syncControl(getToken: GetSyncToken, request: SyncRequest, 
     const code = body?.error;
     if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(SYNC_ERRORS, code)) {
       const row = request.action === 'repair_import' && code === 'import_row_unverified' ? importRow(body?.row) : undefined;
-      throw new SyncControlError(code as keyof typeof SYNC_ERRORS, row);
+      const attachmentMessage = response.status === 409 && row?.table === '_storage' &&
+        typeof body?.message === 'string' && body.message.trim() ? body.message : undefined;
+      throw new SyncControlError(code as keyof typeof SYNC_ERRORS, row, attachmentMessage);
     }
     throw new SyncControlError('unavailable');
   }

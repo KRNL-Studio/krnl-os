@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { chromium, expect } from '@playwright/test';
-import { ADMISSION_ERRORS, ARTIFACTS, fakeSync, HTTP_ERRORS, IMPORT_REPAIR_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
+import { ADMISSION_ERRORS, ARTIFACTS, fakeSync, HTTP_ERRORS, IMPORT_ATTACHMENT_REFUSAL, IMPORT_REPAIR_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
 import { SYNC_ERRORS } from '../src/sync/controls.ts';
 
 const { values } = parseArgs({
@@ -424,6 +424,11 @@ async function checkImportRepair(page, fake, take) {
     await expect(heading).toBeVisible();
     await take(page, `legacy-import-error-${code.replaceAll('_', '-')}`);
   }
+  fake.failNext('import_row_unverified', 'repair_import', IMPORT_ATTACHMENT_REFUSAL);
+  await press(page, choose);
+  await expect(alert).toHaveText(`${IMPORT_ATTACHMENT_REFUSAL.message} Row _storage (legacy-attachment).`);
+  await expect(heading).toBeVisible();
+  await take(page, 'legacy-import-error-attachment-unverified');
 
   let finishReply;
   const waitForTest = new Promise((resolve) => { finishReply = resolve; });

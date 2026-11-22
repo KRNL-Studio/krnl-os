@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { isDirectSyncAddress, syncArtifact, syncControl, SYNC_ERRORS, type SyncReply } from '../src/sync/controls';
-import { ARTIFACTS, fakeSync, fakeSyncFetch, HTTP_ERRORS, TEST_TOKEN, WORKSPACE } from './helpers/sync-control';
+import { ARTIFACTS, fakeSync, fakeSyncFetch, HTTP_ERRORS, IMPORT_ATTACHMENT_REFUSAL, TEST_TOKEN, WORKSPACE } from './helpers/sync-control';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -61,13 +61,25 @@ test('verifies the selected original archive locally before opt-in', async () =>
   expect(fetch.mock.calls[0][1]).toMatchObject({ mode: 'same-origin', signal: undefined });
 });
 
-test('shows the unverified row without using arbitrary response text', async () => {
+test('shows an ordinary unverified row without using arbitrary response text', async () => {
   vi.stubGlobal('fetch', async () => Response.json({
     error: 'import_row_unverified', message: 'untrusted response text', row: { table: 'issues', id: 'legacy-issue' },
   }, { status: 409 }));
   await expect(syncControl(token, {
     action: 'repair_import', workspaceId: WORKSPACE, archivePath: ARTIFACTS.originalExportPath,
   })).rejects.toThrow(`${SYNC_ERRORS.import_row_unverified} Row issues (legacy-issue).`);
+});
+
+test('shows the core’s exact attachment verification message and row', async () => {
+  const fake = fakeSync();
+  fake.failNext('import_row_unverified', 'repair_import', IMPORT_ATTACHMENT_REFUSAL);
+  vi.stubGlobal('fetch', fakeSyncFetch(fake));
+  await expect(syncControl(token, {
+    action: 'repair_import', workspaceId: WORKSPACE, archivePath: ARTIFACTS.originalExportPath,
+  })).rejects.toMatchObject({
+    code: 'import_row_unverified',
+    message: `${IMPORT_ATTACHMENT_REFUSAL.message} Row _storage (legacy-attachment).`,
+  });
 });
 
 test.each([
