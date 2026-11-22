@@ -267,7 +267,7 @@ class Case:
         self.record("old core refusal", "pass" if refusal and "newer KRNL OS" in refusal and unchanged else "fail",
                     listened=with_alive, message=refusal, unchanged=unchanged)
 
-    def crash_case(self, label, *, delay=None, after_commits=None):
+    def crash_case(self, label, *, delay=None, after_commits=None, pause_between_commits=False):
         copy = self.pristine.clone(self.root / label)
         core = Core(self.candidate, copy, self.logs / f"{label}.stderr.log", self.args.timeout)
         should_kill = False
@@ -278,17 +278,28 @@ class Case:
             else:
                 wal = WalProgress(copy)
                 deadline = time.monotonic() + min(15, self.args.timeout)
+                paused = False
                 while time.monotonic() < deadline:
                     if core.announced(0):
                         break
-                    if wal.count() >= after_commits:
+                    committed = wal.count()
+                    if committed >= after_commits:
                         should_kill = True
                         break
+                    if pause_between_commits and committed >= after_commits - 1:
+                        if paused:
+                            core.process.send_signal(signal.SIGCONT)
+                            time.sleep(0.00005)
+                        core.process.send_signal(signal.SIGSTOP)
+                        paused = True
                     time.sleep(0.00015)
+                if paused and not should_kill:
+                    core.process.send_signal(signal.SIGCONT)
             stopped = core.stop(kill=should_kill)
         finally:
             core.stop(kill=True)
         record = {"attempt": label, "delay_ms": delay, "target_wal_commits": after_commits,
+                  "paused_between_commits": pause_between_commits,
                   "killed": should_kill and stopped == -signal.SIGKILL}
         if not record["killed"]:
             return {**record, "status": "missed startup window"}
@@ -322,12 +333,13 @@ class Case:
         for delay in self.args.delay_ms:
             attempt(f"kill-at-{delay}ms", delay=delay)
         new_migrations = self.result["new_migrations"]
-        for round_ in range(3):
+        for round_ in range(4):
             for ordinal in range(1, len(new_migrations) + 1):
                 if any(len(item.get("durable_new_migrations", [])) == ordinal
                        for item in self.result["interruptions"]):
                     continue
-                attempt(f"kill-after-commit-{ordinal}-{round_ + 1}", after_commits=ordinal)
+                attempt(f"kill-after-commit-{ordinal}-{round_ + 1}", after_commits=ordinal,
+                        pause_between_commits=round_ >= 2)
         passes = sum(item["status"] == "pass" for item in self.result["interruptions"])
         failed = sum(item["status"] == "fail" for item in self.result["interruptions"])
         observed = {}
