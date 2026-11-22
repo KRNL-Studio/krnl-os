@@ -3638,6 +3638,47 @@ mod control_tests {
     }
 
     #[test]
+    fn a_v2_reader_stops_when_the_owner_sends_a_backup_opt_in() {
+        let owner = person("Owner");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        let signed = SignedEntry::sign_witnessed_control(
+            log.ws,
+            log.state().heads,
+            9000,
+            &ControlRecord {
+                predecessor: boot,
+                change: Control::Backup(Box::new(backup::Change::Activate(backup::OptIn {
+                    backup_id: Hash32([1; 32]),
+                    receipt_key: crate::crypto::SignSecret::from_seed(&crate::crypto::random32()).public(),
+                    acknowledgements: vec![],
+                }))),
+            },
+            &owner.keys,
+        );
+        let wire = signed.verified().unwrap();
+        assert_eq!(wire.format, BACKUP_FORMAT);
+        let legacy = Entry {
+            workspace: wire.workspace,
+            parents: wire.parents,
+            signer: wire.signer,
+            at_ms: wire.at_ms,
+            body: Body::Unknown { must_update: wire.format > CONTROL_FORMAT },
+            control: None,
+            witnessed: false,
+            receipt: None,
+        };
+        let mut entries: BTreeMap<_, _> =
+            log.entries.iter().map(|entry| (entry.hash(), entry.open().unwrap())).collect();
+        entries.insert(signed.hash(), legacy);
+        let old = replay_opened(&log.ws, &entries).unwrap();
+        assert!(!old.up_to_date());
+        assert!(old.shared_controls().is_none());
+        assert_eq!(old.too_new, [signed.hash()]);
+    }
+
+    #[test]
     fn legacy_reader_keeps_signed_bytes_and_blocks_on_controls() {
         let owner = person("Owner");
         let mut log = Log::new(&owner);

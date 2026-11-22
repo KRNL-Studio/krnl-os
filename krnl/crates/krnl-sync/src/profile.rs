@@ -1377,11 +1377,24 @@ mod v2 {
             if let Some(bytes) = self.db().kv_get("backup/control-pending/1")? {
                 let pending: crate::backup::Proposal = postcard::from_bytes(&bytes)?;
                 let transition = pending.transition()?;
+                if current.controls.head == Some(transition.predecessor) {
+                    ensure!(transition.change == change, "another backup control is pending");
+                    return Ok(pending);
+                }
                 ensure!(
-                    transition.change == change && current.controls.head == Some(transition.predecessor),
-                    "another backup control is pending"
+                    current.shared_controls().is_some()
+                        && current.waiting.is_empty()
+                        && current
+                            .controls
+                            .backup
+                            .as_ref()
+                            .is_some_and(|w| { current.controls.head == Some(w.receipt.successor) }),
+                    "backup control is pending without a witnessed successor"
                 );
-                return Ok(pending);
+                // The hosted CAS has already chosen a successor. Recover local publication
+                // before replacing the staged request, including after a crash before cleanup.
+                self.reconcile()?;
+                self.db().kv_delete("backup/control-pending/1")?;
             }
             let proposal = crate::backup::Proposal::prepare(&current, change, signer, at)?;
             proposal.preview(&current, &self.db().entries()?)?;
@@ -1529,6 +1542,10 @@ mod v2 {
         pub fn author_control(&self, change: Control, at: u64) -> Result<Hash32> {
             let _gate = self.profile.busy.lock().unwrap();
             let (current, _) = self.graph()?;
+            ensure!(
+                self.pending_backup_control()?.is_none(),
+                "a staged backup control must settle before authoring a native control"
+            );
             ensure!(
                 current
                     .shared_controls()
@@ -3256,6 +3273,29 @@ mod v2_tests {
                 .unwrap()
         };
         let captured = insert_issue("before frontier");
+        let local_reply = "local singleton result must stay on its device";
+        let resource = b"run:backup-fixture";
+        profile
+            .store
+            .write(|w| {
+                use krnl_store::sync_authority_store::{Action, AuthorityPin, Command};
+                let pin = AuthorityPin { workspace: workspace_id.0 .0, device: profile.device.id().0 .0, epoch: 1 };
+                w.activate_authority(pin, pin.device)?;
+                let mut command = Command {
+                    request: random32()[..16].try_into()?,
+                    claimant: *random32(),
+                    resource,
+                    intent: *random32(),
+                    action: Action::Reserve { expected_generation: 0 },
+                };
+                let reserved = w.execute_authority(pin, &command, |_, _| Ok(json!(local_reply)))?;
+                command.request = random32()[..16].try_into()?;
+                command.intent = *random32();
+                command.action = Action::Start(reserved.reply.reservation.unwrap().fence);
+                w.execute_authority(pin, &command, |_, _| Ok(json!(local_reply)))?;
+                Ok(())
+            })
+            .unwrap();
         let keys = BackupKeys::generate(&words, workspace_id);
         let (ciphertext, later) = std::thread::scope(|scope| {
             let (start, begin) = std::sync::mpsc::channel();
@@ -3279,6 +3319,11 @@ mod v2_tests {
         assert_eq!(opened.baseline().unwrap(), (pinned.clone(), vec![baseline]));
         assert_eq!(opened.history().len(), 1);
         assert_eq!(opened.frontier.streams[0].1.sequence, 1);
+        assert_eq!(opened.fences().len(), 1);
+        assert_eq!(opened.fences()[0].resource, resource);
+        assert_eq!(opened.fences()[0].reservation.phase, krnl_store::sync_authority_store::Phase::Started);
+        let plaintext = crate::backup::format::decrypt(target, &words, &ciphertext).unwrap();
+        assert!(!plaintext.payload.windows(local_reply.len()).any(|bytes| bytes == local_reply.as_bytes()));
 
         let restored_disk = Disk::new();
         let restored = restored_disk.open();
@@ -3323,6 +3368,29 @@ mod v2_tests {
             })
             .unwrap();
         assert_eq!(v2.seal_outbox().unwrap(), Some(1));
+        let change = |epoch, right| Control::SetPolicy {
+            policy: ScopePolicy { address: v2_address(&scope), epoch, grants: BTreeMap::from([(owner.id(), right)]) },
+            cuts: vec![],
+        };
+        let stale = v2.stage_backup_control(change(2, ScopeRight::Edit), &profile.device, now_ms()).unwrap();
+        let retry = v2.stage_backup_control(change(2, ScopeRight::Edit), &profile.device, now_ms()).unwrap();
+        assert_eq!(stale, retry);
+        let state = v2.graph().unwrap().0;
+        let winner =
+            crate::backup::Proposal::prepare(&state, change(2, ScopeRight::View), &profile.device, now_ms()).unwrap();
+        let mut witnessed = ControlReceipt {
+            kind: ReceiptKind::Control,
+            predecessor: receipt.successor,
+            successor: winner.successor(),
+            generation: 2,
+            request_id: winner.request_id,
+            ..receipt
+        };
+        witnessed.signature = signer.sign(Domain::BackupControlReceipt, &witnessed.signing_bytes());
+        v2.publish_backup_control(&winner, signer.public(), &witnessed).unwrap();
+        assert_eq!(v2.pending_backup_control().unwrap(), Some(stale));
+        let next = v2.stage_backup_control(change(3, ScopeRight::Edit), &profile.device, now_ms()).unwrap();
+        assert_eq!(next.transition().unwrap().predecessor, winner.successor());
     }
 
     #[test]
