@@ -1420,11 +1420,20 @@ mod tests {
                 stage_sync_blob_part(w, &spec, 0, b"fixture")?;
                 assert_eq!(publish_sync_blob(w, &test.app, &spec, Limits::default())?, SyncBlobProgress::Published);
                 assert_eq!(begin_sync_blob(w, &spec)?, SyncBlobProgress::Published);
+                imported_sync::keep(w, &spec)?;
+                let manifest: Vec<u8> = w.conn().query_row(
+                    "select manifest from sync_blob_import_receipts_v1 where storage = ?1",
+                    [&spec.storage_id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(manifest, spec.manifest);
                 let mut forged = spec.clone();
                 forged.import.as_mut().unwrap().origin.importer_plan += 1;
                 assert!(begin_sync_blob(w, &forged).is_err());
+                assert!(imported_sync::keep(w, &forged).is_err());
                 forged.import = None;
                 assert!(begin_sync_blob(w, &forged).is_err());
+                assert!(imported_sync::keep(w, &forged).is_err());
                 assert_eq!(read_sync_blob_part(w, &spec.storage_id, 0, 7)?, b"fixture");
                 Ok(())
             })
