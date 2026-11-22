@@ -389,6 +389,7 @@ class Case:
             wait("paired endpoint", timeout, lambda: b.status()["address"])
             for receiver, sender in ((a, b), (b, a)):
                 receiver.control("peer", address=sender.status()["address"])
+            deadline = time.monotonic() + timeout
             direct = {k: v for k, v in fixture.reads.items() if k in before["direct"] and k in SHARED_READS}
             latest = {}
 
@@ -415,10 +416,15 @@ class Case:
                 peer_direct = latest
             tables = {key: value for key, value in before["rows"].items() if key in SHARED}
             snapshot_input = {**before, "rows": tables, "direct": {}}
-            peer = fixture.snapshot(b, snapshot_input)
+            expected_export = {**snapshot_input, "attachments": {}, "files": {}}
+            while True:
+                peer = fixture.snapshot(b, snapshot_input)
+                differences_ = differences(expected_export, peer)
+                if not differences_ or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.3)
             peer["direct"] = peer_direct
             save(self.root / f"{prefix}paired-export.json", peer)
-            differences_ = differences({**snapshot_input, "attachments": {}, "files": {}}, peer)
             direct_differences = sorted(name for name, result in peer_direct.items()
                                         if result != pair_projection(direct[name][0], before["direct"][name]))
             files = {file_id: {"bytes": item["bytes"], "sha256": item["sha256"]}
