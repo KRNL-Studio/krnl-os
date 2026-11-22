@@ -6,12 +6,69 @@ import subprocess
 from faults import CATCH_UP_RESTARTS, REMOVAL_ORDERS, restart_after_checkpoint
 from profile_state import caught_up
 from support import (
-    H1, attach_pair, blob_restart, connect, control, eventually, issue, issue_row, opted_in,
+    H1, attach_invite, attach_pair, blob_restart, connect, control, eventually, issue, issue_row, opted_in,
     paired, provision, provision_seam, require, status, user_is, wait_issue,
 )
 
 
 def permissions_and_removal(run):
+    def invited_member():
+        with run.native() as harness:
+            a, b = harness.a, harness.b
+            _, workspace, project, _, _ = provision(harness)
+            user = attach_invite(harness, a, b)["_id"]
+            marker = "Invited member received the project Issues key"
+            wait_issue(b, issue(a, project, marker), marker, harness.timeout)
+
+            def membership(core):
+                rows = core.rpc("query", "members:list", {"workspaceId": workspace})
+                return next(row for row in rows if row["member"].get("userId") == user)
+
+            initial = membership(a)
+            member_id = initial["member"]["_id"]
+            require(initial["member"]["role"] == "member" and membership(b)["member"] == initial["member"],
+                    "the invited member did not start with the same signed role on both cores")
+            rights = next(row["perms"] for row in initial["grants"] if row["projectId"] == project)
+            require(rights["chat"] == "edit", "the invite did not grant Chat edit for the existing project")
+            channel = a.rpc("mutation", "channels:create", {
+                "workspaceId": workspace, "projectId": project, "name": "invited-member-chat",
+            })
+
+            def messages(core, timeout=None):
+                return core.rpc("query", "messages:list", {
+                    "channelId": channel, "paginationOpts": {"numItems": 20, "cursor": None},
+                }, timeout=timeout)
+
+            message = a.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat read"})
+            eventually("invited member to read the admitted Chat message",
+                       lambda left: message in json.dumps(messages(b, left)), harness.timeout)
+            probe = harness.profile_state
+            if probe:
+                require(probe.admitted_message(b, message, harness.timeout) > 0,
+                        "B read the message without materialized signed batch provenance")
+
+            try:
+                a.rpc("mutation", "members:setAccess", {
+                    "memberId": member_id, "projectId": project, "perms": {**rights, "chat": "view"},
+                })
+            except H1["RpcError"] as error:
+                require(error.data.get("code") == "unavailable" and "signed stream cut" in error.data.get("message", ""),
+                        "the unsupported reduction did not return the signed-cut requirement")
+            else:
+                raise AssertionError("production accepted a permission reduction without a signed-cut fixture")
+            require(membership(a) == initial, "a refused reduction changed the source's projected grants")
+            reply = b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat write"})
+            eventually("invited member's Chat write on A",
+                       lambda left: reply in json.dumps(messages(a, left)), harness.timeout)
+            a.rpc("mutation", "members:setRole", {"memberId": member_id, "role": "admin"})
+            eventually("B's signed role promotion", lambda _: membership(b)["member"]["role"] == "admin",
+                       harness.timeout)
+            require(membership(a)["member"] == membership(b)["member"], "the role promotion diverged")
+            return "real invitation granted Chat read and write; a cutless reduction was refused; promotion replicated"
+
+    run.check("invited member Chat grant, refused reduction and signed promotion", invited_member,
+              source="krnl-api/src/sync_host.rs:draft_grant")
+
     def permissions():
         with run.seam() as harness:
             a, b = harness.a, harness.b
@@ -169,9 +226,13 @@ def store_and_forward(run):
             c = harness.add_core("c")
             opted_in(harness, c)
             paired(a, c)
+            connect(c, a, harness.timeout)
+            user_is(c, owner, person, harness.timeout)
+            warmup = "C received the Issues key before A stopped"
+            wait_issue(c, issue(a, project, warmup), warmup, harness.timeout)
 
-            # The welcome includes A's endpoint. Hold C offline before A
-            # authors the marker, then resume C only after A is stopped.
+            # Establish C's recipient key while A is live, then hold C offline
+            # across the marker write and A's shutdown.
             control(c, "pause", paused=True)
             require(status(c)["address"] is None, "C still serves sync while paused")
             title = "Authored by A, retained by B, read by C"
@@ -206,6 +267,6 @@ def store_and_forward(run):
             return "C caught up through B after A stopped"
 
     run.check("three real cores, source offline before C catches up", offline_source,
-              source="krnl-sync/src/profile.rs:1487")
+              source="krnl-sync/src/profile.rs:pull_next")
     run.record("restricted C audience through intermediate B", "blocked",
-               "H3 cannot grant a new C principal; paired devices inherit the same signed user's grants")
+               "New-person admission exists; H2 still lacks signed restricted-folder permission mapping")

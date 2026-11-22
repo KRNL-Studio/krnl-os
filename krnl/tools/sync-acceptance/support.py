@@ -159,6 +159,21 @@ def attach_pair(harness, a, b, owner, person):
     assert_isolation(a, b)
 
 
+def attach_invite(harness, a, b):
+    opted_in(harness, b)
+    invitation = control(a, "invite")["invitation"]
+    request = control(b, "accept", invitation=invitation, personName="Invited member", deviceName=b.name)["request"]
+    welcome = control(a, "accept", request=request)["welcome"]
+    require(control(a, "accept", request=request)["welcome"] == welcome,
+            "an identical admission retry returned a different welcome")
+    control(b, "accept", welcome=welcome)
+    connect(a, b, harness.timeout)
+    connect(b, a, harness.timeout)
+    user = active_user(b, harness.timeout)
+    assert_isolation(a, b)
+    return user
+
+
 def provision_seam(harness):
     a, b = harness.a, harness.b
     a.sign_in()
@@ -208,7 +223,7 @@ def wait_issue(core, issue_id, title, timeout):
     return eventually(f"{core.name} issue {title!r}", read, timeout)
 
 
-def api_barrier(harness, project, label):
+def api_barrier(harness, project, label, *, compare_heads=True):
     """Cross causal markers, then wait for the signed heads and local work if observable."""
     a, b = harness.a, harness.b
     for core in (a, b):
@@ -221,7 +236,7 @@ def api_barrier(harness, project, label):
         eventually(f"{core.name} completed sync round",
                    lambda left: status(core, left)["state"] == "up_to_date", harness.timeout)
 
-    if harness.profile_state:
+    if compare_heads and harness.profile_state:
         def settled(left):
             states = [harness.profile_state.sample(core, left) for core in (a, b)]
             return states if caught_up(states) else None
@@ -250,7 +265,8 @@ class Run:
     def native(self, *, rollout=True):
         launcher = self.root / ("opted-in-core" if rollout else "rollout-off-core")
         launcher.write_text(
-            f'#!/bin/sh\nRUST_LOG=krnl_api::sync_control=debug KRNL_SYNC_ROLLOUT={int(rollout)} exec {shlex.quote(str(self.args.core))} "$@"\n',
+            f'#!/bin/sh\nRUST_LOG=error,krnl_api::sync_control=debug KRNL_SYNC_ROLLOUT={int(rollout)} '
+            f'exec {shlex.quote(str(self.args.core))} "$@"\n',
             encoding="utf-8",
         )
         launcher.chmod(0o700)

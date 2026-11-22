@@ -148,6 +148,12 @@ def editors_and_imports(run):
                 "databaseId": database, "rows": [{"title": "Offline row", "left": 1, "right": 2}],
             })["ids"][0]
             api_barrier(harness, project, "cell baseline")
+            for core in (a, b):
+                baseline = core.rpc("query", "databases:row", {"databaseId": database, "rowId": row})
+                require(baseline["_id"] == row and baseline["values"]["title"] == "Offline row",
+                        f"{core.name} did not read the native ordinary row and its title")
+            run.record("ordinary shared row origin and replication", "pass",
+                       "native rowsAdd returned an id and both paired cores rendered that row")
             partition(harness)
             for core, field, value in ((a, "left", 3), (b, "right", 4)):
                 core.rpc("mutation", "databases:rowsUpdate", {
@@ -254,10 +260,17 @@ def files_and_secrets(run):
             })
             a.rpc("mutation", "databaseForms:publish", {"databaseId": database, "formId": form, "enabled": True})
             api_barrier(harness, project, "form publication")
+            b.rpc("mutation", "databaseForms:save", {
+                "databaseId": database, "formId": form, "name": "Renamed through paired B",
+                "defaults": {}, "thankYou": "Thanks",
+                "fields": [{"propertyId": "title", "label": "Name", "help": "", "required": True}],
+            })
+            api_barrier(harness, project, "form edit")
             for core in (a, b):
                 shown = core.rpc("query", "databaseForms:list", {"databaseId": database})
                 form_row = next(row for row in shown if row["_id"] == form)
                 require(form_row["enabled"], f"{core.name} did not project the enabled publication")
+                require(form_row["name"] == "Renamed through paired B", f"{core.name} missed the native peer edit")
                 require(("token" in form_row) == (core is a), f"{core.name} form-token locality was wrong")
                 exported = core.rpc("query", "exports:page", {
                     "workspaceId": workspace, "table": "databaseForms", "cursor": None,
