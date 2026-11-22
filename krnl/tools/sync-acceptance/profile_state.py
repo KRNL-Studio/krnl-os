@@ -18,13 +18,17 @@ class ProfileState:
         self.probe = probe
         self.roots = roots
 
-    def query(self, path, mode, key, timeout):
+    def query(self, path, mode, key, timeout, *args):
         result = subprocess.run(
-            [self.probe, mode, path], input=key, text=True, capture_output=True, timeout=timeout, check=False,
+            [self.probe, mode, path, *args], input=key, text=True, capture_output=True, timeout=timeout, check=False,
         )
         if result.returncode:
             raise RuntimeError(f"{mode} profile probe exited {result.returncode}: {result.stderr.strip()}")
         return [line.split("\t") for line in result.stdout.splitlines()]
+
+    def admitted_message(self, core, message_id, timeout):
+        ((count,),) = self.query(core.db, "message", core._key, timeout, message_id)
+        return int(count)
 
     def secret_counts(self, core, timeout):
         (row,) = self.query(core.db, "secrets", core._key, timeout)

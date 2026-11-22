@@ -261,6 +261,7 @@ class Run:
         transport = HOST["Loopback"]()
         with H1["Harness"](self.args.seam_core, timeout=self.args.timeout, keep=True,
                            transport=transport, sync_profile=True) as harness:
+            harness.profile_state = ProfileState(self.args.profile_probe, {}) if self.args.profile_probe else None
             yield harness
 
     def record(self, name, state, detail=None, *, mode="production controls", source=None):

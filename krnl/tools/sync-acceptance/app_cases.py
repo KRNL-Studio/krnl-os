@@ -35,9 +35,9 @@ def standalone_workspace(run):
         yield harness, workspace, project
 
 
-def page(core, workspace, project, title, **args):
+def page(core, workspace, project, title):
     return core.rpc("mutation", "docs:create", {
-        "workspaceId": workspace, "projectId": project, "title": title, **args,
+        "workspaceId": workspace, "projectId": project, "title": title,
     })
 
 
@@ -78,9 +78,8 @@ def editors_and_imports(run):
             api_barrier(harness, project, "editor seed")
             base = seeded(harness.timeout)
             eventually("B's seeded editor", lambda left: editor(b, left) == base, harness.timeout)
-            rev_args = {"docId": doc, "paginationOpts": {"numItems": 10, "cursor": None}}
-            local = a.rpc("query", "docs:revisions", rev_args)["page"]
-            remote = b.rpc("query", "docs:revisions", rev_args)["page"]
+            local = a.rpc("query", "docs:revisions", {"docId": doc})
+            remote = b.rpc("query", "docs:revisions", {"docId": doc})
             require(local and not remote, "B projected editor content but must preserve its own revision history")
             partition(harness)
             session = "c" * 32
@@ -263,7 +262,7 @@ def files_and_secrets(run):
     run.check("enrolled upload after restart, digest and range", lambda: upload_and_range(shared=True))
     run.check("form publication locality and decoded records", publication)
     run.record("peer blob resume and offline attach versus detach/sweep", "blocked",
-               "H2 has no hosted v2 blob manifest authorization or transfer handler")
+               "H2 hosted attachment policy and byte-store callbacks are unwired")
     run.record("configured product credential export", "blocked",
                "H2 has no hosted integration forwarding and configured outbound stand-in for these cores")
 

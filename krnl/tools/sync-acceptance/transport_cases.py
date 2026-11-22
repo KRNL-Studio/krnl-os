@@ -48,6 +48,10 @@ def permissions_and_removal(run):
 
             require(message in json.dumps(messages(a)), "owner could not read the positive-control message")
             require(text not in json.dumps(messages(b)), "peer without Chat access could read its plaintext")
+            probe = harness.profile_state
+            if probe:
+                require(probe.admitted_message(b, message, harness.timeout) == 0,
+                        "peer without Chat access admitted the message body into decrypted storage")
             deny_send()
             for chat in ("view", "edit"):
                 a.rpc("mutation", "members:setAccess", {
@@ -59,6 +63,9 @@ def permissions_and_removal(run):
                 harness.wait_for_quiescence()
                 require(message in json.dumps(messages(b)), f"peer with Chat {chat} could not read the granted history")
                 if chat == "view":
+                    if probe:
+                        require(probe.admitted_message(b, message, harness.timeout) > 0,
+                                "grant did not admit the positive-control message body")
                     deny_send()
             sent_by_b = send_b()
             harness.flush()
@@ -72,6 +79,9 @@ def permissions_and_removal(run):
             require(projected["role"] == "admin", "B did not project its signed promotion")
 
     run.check("project feature grants and role promotion", permissions, mode="through the test seam")
+    if not run.args.profile_probe:
+        run.record("decrypted admission by feature grant", "blocked",
+                   "H3 has no admitted-operation diagnostics; run with --profile-probe")
     run.record("folder audience and read/write reductions", "blocked",
                "H2 has no signed bulk, workspace-wide, or restricted-folder permission mapping")
     for order in REMOVAL_ORDERS:
@@ -142,7 +152,7 @@ def bounded_catch_up(run):
     run.check("bounded data backlog, restart and writable replica", data_pages, mode="through the test seam")
     for phase, trigger in CATCH_UP_RESTARTS:
         if phase != "data":
-            detail = ("H2 blob manifest authorization and transport are unwired" if phase == "blob"
+            detail = ("H2 hosted attachment policy and byte-store callbacks are unwired" if phase == "blob"
                       else f"H3 has no control to {trigger}")
             run.record(f"restart in {phase} phase", "blocked", detail)
     run.record("long cut proof", "blocked", "H2 cannot issue a hosted cut with exact stream heads and key rotation")

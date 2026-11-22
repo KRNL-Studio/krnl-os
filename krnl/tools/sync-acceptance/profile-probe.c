@@ -22,6 +22,11 @@ static const char *secrets_query =
     "from sync_batch_ops_v2 b join sync_journal_v2 j on b.op_id = j.op_id "
     "join ops o on o.seq = j.seq";
 
+static const char *message_query =
+    "select count(distinct j.op_id) from sync_batch_ops_v2 b "
+    "join sync_journal_v2 j on b.op_id = j.op_id join ops o on j.seq = o.seq "
+    "where o.tbl = 10010 and o.id = ?1 and o.field = 'body'";
+
 static const char *sync_query =
     "select 0, position, 0, '', '' from v2_outbound_cursor "
     "union all select 1, bytes, 0, '', '' from v2_stage_total "
@@ -37,8 +42,9 @@ int main(int argc, char **argv) {
     int result = SQLITE_ERROR;
     const char *query;
 
-    if (argc != 3 || (strcmp(argv[1], "app") && strcmp(argv[1], "sync") && strcmp(argv[1], "secrets"))) {
-        fputs("usage: profile-probe [app|sync|secrets] PATH < hex-key\n", stderr);
+    int message = argc == 4 && !strcmp(argv[1], "message");
+    if (!message && (argc != 3 || (strcmp(argv[1], "app") && strcmp(argv[1], "sync") && strcmp(argv[1], "secrets")))) {
+        fputs("usage: profile-probe [app|sync|secrets] PATH < hex-key or profile-probe message PATH ID < hex-key\n", stderr);
         return 2;
     }
     if (fread(key, 1, 64, stdin) != 64 || strspn(key, "0123456789abcdef") != 64) {
@@ -48,6 +54,7 @@ int main(int argc, char **argv) {
     query = sync_query;
     if (!strcmp(argv[1], "app")) query = app_query;
     if (!strcmp(argv[1], "secrets")) query = secrets_query;
+    if (message) query = message_query;
     snprintf(pragma, sizeof(pragma), "pragma key = \"x'%s'\"", key);
     result = sqlite3_open_v2(argv[2], &db, SQLITE_OPEN_READONLY, NULL);
     if (result != SQLITE_OK) goto done;
@@ -56,6 +63,10 @@ int main(int argc, char **argv) {
     if (result != SQLITE_OK) goto done;
     result = sqlite3_prepare_v2(db, query, -1, &statement, NULL);
     if (result != SQLITE_OK) goto done;
+    if (message) {
+        result = sqlite3_bind_text(statement, 1, argv[3], -1, SQLITE_STATIC);
+        if (result != SQLITE_OK) goto done;
+    }
     while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
         const char *separator = "";
         for (int column = 0; column < sqlite3_column_count(statement); column++) {
