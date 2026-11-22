@@ -244,6 +244,7 @@ const tools = [
     add_labels: { type: 'array', items: { type: 'string' }, description: 'With ids: labels to add, keeping the others.' },
     remove_labels: { type: 'array', items: { type: 'string' }, description: 'With ids: labels to take off.' },
     claim: { type: 'boolean', description: 'Returns the project\'s working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead.' },
+    revision: { type: 'integer', minimum: 1, description: 'With claim on a queue job: the current revision from work_queue. Required on synced profiles.' },
     take_over: { type: 'boolean', description: 'With claim: take the issue from the person assigned to it. Only when they asked you to.' },
     reopen: { type: 'boolean', description: 'With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused.' },
     status,
@@ -285,7 +286,7 @@ const tools = [
     commit: { type: 'string', description: 'The commit reviewed.' },
   }, ['verdict']),
   T('review_list', 'The review rounds recorded on an issue, with the project\'s limit and how many rounds are allowed.', { ...issueRef }),
-  T('work_queue', 'Read a project work queue with dependencies, budgets, attempts, owners and independent review state. Claim a ready job with issue_update {id,claim:true}; configured ownership and dependencies are enforced. Read the new revision after claiming. This does not start a runner.', { project: { type: 'string' } }, ['project']),
+  T('work_queue', 'Read a project work queue with dependencies, budgets, attempts, owners and independent review state. Claim a ready job with issue_update {id,claim:true,revision}; configured ownership and dependencies are enforced. Read the new revision after claiming. This does not start a runner.', { project: { type: 'string' } }, ['project']),
   T('work_result', 'Submit your claimed queue job for human review within its time budget. Requires a PR and evidence link. Only its worker may submit. Read revision from work_queue after claiming. Review and recovery are human-only in KRNL OS. A run token attaches its verified run automatically.', {
     id: { type: 'string' }, revision: { type: 'integer' }, summary: { type: 'string' }, pull_request: { type: 'string' }, evidence_url: { type: 'string' },
   }, ['id', 'revision', 'summary', 'pull_request', 'evidence_url']),

@@ -402,14 +402,23 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
         let queued = open_queue_job(&i);
         let shared_queue_claim = (queued || (a.contains_key("revision") && i.contains_key("workQueue")))
             && shared_workspace(w, str_of(&i, "workspaceId"))?;
+        let revision = a
+            .get("revision")
+            .filter(|_| queued || shared_queue_claim)
+            .map(|revision| {
+                revision
+                    .as_f64()
+                    .filter(|r| r.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(r))
+                    .ok_or_else(|| bad("revision must be the current job revision"))
+            })
+            .transpose()?;
         if shared_queue_claim {
             if a.keys().any(|key| !matches!(key.as_str(), "id" | "key" | "claim" | "revision")) {
                 return Err(bad("Send a shared queue claim separately from other issue changes"));
             }
-            let revision = a.get("revision").and_then(Value::as_f64);
             claim_work_bound(ctx, w, me, &issue_id, revision, verified.run.as_deref())?;
         } else if queued {
-            claim_work(ctx, w, me, &issue_id, None)?;
+            claim_work(ctx, w, me, &issue_id, revision)?;
         } else {
             // Finished work is not picked up again by accident.
             let was = str_of(&i, "status");

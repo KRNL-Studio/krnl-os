@@ -1184,4 +1184,4 @@ mod runner_forward;
 mod runner_handoff;
 mod runner_move;
 mod work_queue;
-pub(crate) use runner_forward::{accept_shared_queue_revision, forward as forward_agent};
+pub(crate) use runner_forward::forward as forward_agent;

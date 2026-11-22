@@ -1828,8 +1828,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const sessionId = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
     const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
     if (claim) {
-      if (openQueueJob(i)) await claimWork(ctx, me, i._id);
-      else {
+      if (openQueueJob(i)) {
+        const revision = a.revision;
+        if (revision !== undefined && (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1))
+          fail('bad_request', 'revision must be the current job revision');
+        await claimWork(ctx, me, i._id, revision);
+      } else {
         // Finished work is not picked up again by accident.
         if ((i.status === 'done' || i.status === 'canceled') && !flag(a, 'reopen'))
           fail('conflict', `This issue is ${i.status === 'done' ? 'done' : 'canceled'}. Pass reopen: true to claim it and move it back to In progress.`);
