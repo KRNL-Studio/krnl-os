@@ -21,8 +21,8 @@ export const by = (person, s) => [...s.slice(0, 5), person];
 export const signIn = (person) =>
   by(person, m('users:ensure', (s) => ({ name: s.caller.name, email: s.caller.email }), `signedIn:${person}`));
 
-/** One call to the agent API as an agent makes it: POST /api/agent { agent, action, args }, with the
- *  key `args(state)` names as a bearer. `args(s)` gives { key, agent, args }; with no key, none is
+/** One call to the agent API as an agent makes it: POST /api/agent { agent, action, args, session }, with the
+ *  key `args(state)` names as a bearer. `args(s)` gives { key, agent, args, session }; with no key, none is
  *  sent. Counted under agentApi, and compared as { status, body }. */
 export const agent = (action, args, keep, pick) => step('agent', `agentApi:${action}`, args, keep, pick);
 /** One JSON-RPC request to the MCP server (POST /api/mcp), without a handshake, as a current client
@@ -85,6 +85,7 @@ export const NAMES = {
   10160: 'docEdits',
   10171: 'issueDescriptions',
   10194: 'issueViews',
+  10280: 'liveSessions',
 };
 
 export function tableOf(id) {
@@ -151,7 +152,7 @@ export const NO_MESSAGE = missing(10010);
 /* ------------------------------------------------------------------ normalising */
 
 // Clock readings: each backend stamps its own.
-const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen', 'createdAt', 'reviewedAt', 'revisionMaintenanceAt', 'restoredAt', 'lastUsedAt', 'aloneAt']);
+const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen', 'startedAt', 'lastSeenAt', 'createdAt', 'reviewedAt', 'revisionMaintenanceAt', 'restoredAt', 'lastUsedAt', 'aloneAt']);
 const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
 // A room code as it is shown (rooms:createCode, rooms:listCodes, the agent API's invites): random by design.
 const ROOM_CODE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
