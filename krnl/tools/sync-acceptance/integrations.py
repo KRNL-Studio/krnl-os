@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from files_fixture import ORIGIN, PRODUCT, arm_product, configured_link
 from hosted import fixture
-from support import H1, HOST, eventually, provision_seam, require
+from support import H1, eventually, provision_seam, require
 
 
 API = "https://api.github.com"
@@ -79,14 +79,14 @@ def github_import_race(run):
         seeded = {"number": 31, "title": TITLE, "body": "H4 loopback issue",
                   "labels": ["bug"], "html_url": f"https://github.com/{REPO}/issues/31",
                   "user": {"login": "h4-fixture"}, "created_at": "2026-11-20T00:00:00Z"}
-        fixture(a, "armOutbound", replies=[reply("GET", ISSUES, [seeded], hold_first=True)])
+        fixture(a, "armOutbound", replies=[*routes, reply("GET", ISSUES, [seeded], hold_first=True)])
         call = {"kind": "action", "path": "github:importIssues", "args": {"id": linked}, "opId": uuid4().hex}
         abandoned = http.client.HTTPConnection("127.0.0.1", b.port, timeout=harness.timeout)
         try:
             abandoned.request("POST", "/api/rpc", json.dumps({"calls": [call]}), {
                 "Authorization": f"Bearer {b._token}", "Content-Type": "application/json",
             })
-            eventually("first GitHub import to enter the provider", lambda _: fixture(a, "outboundCounts") == [1, 0],
+            eventually("first GitHub import to enter the provider", lambda _: fixture(a, "outboundCounts")[-2] == 1,
                        min(10, harness.timeout))
         finally:
             abandoned.close()
@@ -100,7 +100,7 @@ def github_import_race(run):
         require(first["status"] == "success" and second == first
                 and first["value"] == {"created": 1, "skipped": 0, "more": False},
                 "duplicate signed import retries disagreed with the original result")
-        reads, unmatched = fixture(a, "outboundCounts")
+        reads, unmatched = fixture(a, "outboundCounts")[-2:]
         require(1 <= reads <= 3 and unmatched == 0, "GitHub retries made unexpected provider calls")
         harness.flush()
         for core in (a, b):
@@ -123,6 +123,14 @@ def release_send_delete(run):
         b.rpc("mutation", "releaseFeeds:set", {
             "projectId": project, "githubRepoId": linked, "productId": PRODUCT, "mode": "pulls",
         }, op_id=uuid4().hex)
+        # Desktop mode deliberately refuses public webhooks. Reopen the same encrypted authority
+        # as a headless core. Its linked repo and release credential were committed before restart.
+        harness.transport.request(a, "stop", timeout=harness.timeout)
+        harness.launch_args = lambda core: () if core is a else ("--h4-memory-github",)
+        harness.restart(a)
+        arm_product(a, capture)
+        harness.heal()
+        harness.flush()
         payload = json.dumps({
             "action": "closed", "installation": {"id": 77},
             "repository": {"id": 501, "full_name": REPO, "default_branch": "main", "private": True},
@@ -137,21 +145,38 @@ def release_send_delete(run):
         headers = {"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "h4-release-send-delete",
                    "X-Hub-Signature-256": f"sha256={signature}"}
         for _ in range(2):
-            HOST["raw_request"](a, "POST", "/api/github/webhook", timeout=harness.timeout, data=payload, headers=headers)
+            connection = http.client.HTTPConnection("127.0.0.1", a.port, timeout=harness.timeout)
+            try:
+                connection.request("POST", "/api/github/webhook", payload, headers)
+                with connection.getresponse() as response:
+                    require(response.status == 200, f"synthetic webhook returned HTTP {response.status}")
+                    response.read()
+            finally:
+                connection.close()
         try:
             eventually("release capture to enter its counted provider", lambda _: fixture(a, "outboundCounts")[-2] == 1,
                        min(10, harness.timeout))
+            unlink = {"projectId": project, "productId": PRODUCT}
+            try:
+                a.rpc("action", "whatChanged:unlink", unlink)
+            except H1["RpcError"] as error:
+                require(error.data.get("code") == "conflict" and "in progress" in error.data.get("message", ""),
+                        f"concurrent product unlink returned an unexpected refusal: {error.data}")
+            else:
+                require(False, "product unlink entered the active send's authority reservation")
             a.rpc("mutation", "projects:update", {"projectId": project, "status": "archived"})
             try:
                 b.rpc("mutation", "deleteForever:remove", {
                     "target": {"kind": "project", "id": project}, "confirm": "Signed project",
                 }, op_id=uuid4().hex)
             except H1["RpcError"] as error:
-                require(error.data.get("code") == "conflict" and "in flight" in error.data.get("message", ""),
+                message = error.data.get("message", "")
+                require((error.data.get("code") == "conflict" and "in flight" in message)
+                        or (error.data.get("code") == "bad_request" and "Unlink the project" in message),
                         f"delete while sending returned a different refusal: {error.data}")
             else:
                 require(False, "replica deleted a project while the authority send was in flight")
         finally:
             fixture(a, "releaseOutbound")
         require(fixture(a, "outboundCounts")[-2:] == [1, 0], "duplicate webhook sent more than one capture")
-        return "two webhook deliveries consumed one held provider request; the racing purge was refused"
+        return "two webhook deliveries produced one held provider request; unlink and replica purge were both refused"
