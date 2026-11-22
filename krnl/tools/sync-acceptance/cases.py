@@ -125,7 +125,7 @@ def ambiguous_key(harness, workspace, project):
 
     def project_visible(left):
         view = b.rpc("query", "workspaces:get", {"workspaceId": workspace}, timeout=left)
-        return view and any(row["_id"] == project for row in view["projects"])
+        return view and any(row["project"]["_id"] == project for row in view["projects"])
 
     eventually("B's scoped project baseline before its first offline write", project_visible, harness.timeout)
     partition(harness)
