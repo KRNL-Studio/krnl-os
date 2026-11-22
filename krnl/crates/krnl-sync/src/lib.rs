@@ -8,13 +8,16 @@
 //! the desktop app and krnld do not use this crate yet, and the blockers left are on KOB-183.
 
 mod aead;
+pub mod cut_proof;
 pub mod invite;
 pub mod keys;
 pub mod net;
 pub mod profile;
+pub mod row_admission;
 pub mod scope;
 pub mod seal;
 pub mod store;
+pub mod sync_pages;
 
 pub use keys::{KeyId, KeyRecord, KeyView, Made, ScopeKey, SignedKeyRecord};
 pub use scope::Scope;

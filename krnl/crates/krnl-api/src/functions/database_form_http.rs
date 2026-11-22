@@ -1,6 +1,6 @@
 //! Public form HTTP controller. TS: hub/convex/databaseFormHttp.ts.
 //! The existing loopback listener and Host/person/HEAD boundaries still apply. Every form helper
-//! runs as nobody; token lookup and the current publisher's access decide what is available.
+//! runs as nobody; this profile's token lookup and the current publisher's access decide what is available.
 //! Loopback takes its address from the socket. The tunnel supplies a typed address and workspace scope
 //! after checking the request on its separate Unix socket.
 use std::future::Future;
@@ -488,3 +488,120 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod publication_upgrade_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request as HttpRequest;
+    use krnl_core::Table;
+    use krnl_store::Store;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    use crate::functions::{keys::sha256, world::World};
+
+    fn published(name: &str) -> (World, Value, Value, String) {
+        let world = World::new(name);
+        world.app.port.set(46831).unwrap();
+        let query = |path, args| world.ok(&world.owner, path, args);
+        let db = query(
+            "databases:create",
+            json!({"workspaceId":world.ws,"name":"Survey","properties":[
+                {"id":"title","name":"Name","type":"title"}
+            ]}),
+        );
+        let form = query(
+            "databaseForms:save",
+            json!({"databaseId":db,"name":"Contact us",
+            "fields":[{"propertyId":"title","label":"Your name","help":"","required":true}],
+            "defaults":{},"thankYou":"Thanks"}),
+        );
+        query("databaseForms:publish", json!({"databaseId":db,"formId":form,"enabled":true}));
+        let token = query("databaseForms:list", json!({"databaseId":db}))[0]["token"].as_str().unwrap().to_owned();
+        (world, db, form, token)
+    }
+
+    async fn fetch_form(app: Arc<App>, token: &str) -> (u16, String) {
+        let request = HttpRequest::builder()
+            .uri(format!("/api/forms/{token}"))
+            .header("host", "127.0.0.1:46831")
+            .extension(ConnectInfo("127.0.0.1:51432".parse::<SocketAddr>().unwrap()))
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::router(app).oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_hash_only_legacy_url_serves_after_upgrade_and_restart() {
+        let (world, db, form, token) = published("legacy-form-url");
+        let path = world.app.store.path().to_owned();
+        world
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute_batch(
+                    "drop trigger databaseFormPublications_delete;
+                 drop table databaseFormPublications;
+                 alter table databaseForms add column ix_tokenHash_t text;
+                 alter table databaseForms add column ix_tokenHash_v text;
+                 create index databaseForms_by_tokenHash on databaseForms(ix_tokenHash_t, ix_tokenHash_v, created, id);
+                 delete from migrations where name = 'database_forms/003-local-publication';",
+                )?;
+                w.conn().execute(
+                    "update databaseForms set doc = json_set(json_remove(doc, '$.publicationId'), '$.tokenHash', ?1)
+                 where id = ?2",
+                    (sha256(&token), form.as_str().unwrap()),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let World { app, owner, ws, general, me } = world;
+        drop(app);
+        for _ in 0..2 {
+            let app = App::new(Store::open(&path, &[6; 32]).unwrap(), owner.clone(), None);
+            app.port.set(46831).unwrap();
+            let world = World {
+                app: Arc::new(app),
+                owner: owner.clone(),
+                ws: ws.clone(),
+                general: general.clone(),
+                me: me.clone(),
+            };
+            let (status, body) = fetch_form(world.app.clone(), &token).await;
+            assert_eq!(status, 200);
+            assert!(body.contains("Contact us"));
+            assert!(world.ok(&owner, "databaseForms:list", json!({"databaseId":db}))[0].get("token").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_regenerate_creates_a_local_url_while_the_form_stays_disabled() {
+        let (world, db, form, previous) = published("regenerate-disabled-legacy-form");
+        let id = form.as_str().unwrap();
+        world.patch(Table::DatabaseForms, id, json!({"enabled":false}));
+        world
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from databaseFormPublications where formId = ?1", [id])?;
+                Ok(())
+            })
+            .unwrap();
+        world.ok(
+            &world.owner,
+            "databaseForms:publish",
+            json!({
+                "databaseId":db,"formId":form,"enabled":false,"regenerate":true
+            }),
+        );
+        let response = world.ok(&world.owner, "databaseForms:list", json!({"databaseId":db}));
+        let token = response[0]["token"].as_str().expect("regenerated local token");
+        assert_ne!(token, previous);
+        assert_eq!(response[0]["enabled"], false);
+        assert_eq!(fetch_form(world.app.clone(), token).await.0, 404);
+    }
+}

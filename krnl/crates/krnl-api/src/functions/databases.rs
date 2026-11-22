@@ -153,14 +153,46 @@ pub(crate) fn visible_view(view: &Value, me: &Doc) -> bool {
     field(view, "visibility") != "personal" || view.get("createdBy") == me.get("_id")
 }
 
+const VIEW_ALIASES: &str = "viewAliasTokensV2";
+
 /// All of a database's views: there are never more than MAX_VIEWS, so none is cut off. TS: databases.ts:78
 pub(crate) fn views_of(r: &Read, database_id: &str) -> AppResult<Vec<Value>> {
+    Ok(stored_views(r, database_id)?.into_iter().map(public_view).collect())
+}
+
+fn stored_views(r: &Read, database_id: &str) -> AppResult<Vec<Doc>> {
     let range = Index::get(Table::DatabaseViews, "by_databaseId")?.eq("databaseId", json!(database_id));
     Ok(r.walk(&range, Order::Asc, None)?
         .visible_take(&anyone(), &|_: &Viewer, _: &Doc| true, MAX_VIEWS)
         .into_iter()
-        .map(|d| Value::Object(Visible::into_inner(d)))
+        .map(Visible::into_inner)
         .collect())
+}
+
+fn public_view(mut view: Doc) -> Value {
+    view.remove(VIEW_ALIASES);
+    Value::Object(view)
+}
+
+/// A linked block can outlive a visibility change. An old ID only resolves to a view
+/// the reader may see, and its digest on the shared row does not disclose a personal ID.
+pub(crate) fn referenced_view(r: &Read, database_id: &str, view_id: &str, me: &Doc) -> AppResult<Option<Value>> {
+    if let Some(view) = r.get(Table::DatabaseViews, view_id)? {
+        return Ok((str_of(&view, "databaseId") == database_id).then(|| public_view(view)));
+    }
+    if r.sync_capture_device_v2()?.is_none() {
+        return Ok(None);
+    }
+    let alias = json!(super::keys::sha256(view_id));
+    Ok(stored_views(r, database_id)?.into_iter().find_map(|view| {
+        let has_alias =
+            view.get(VIEW_ALIASES).and_then(Value::as_array).is_some_and(|aliases| aliases.contains(&alias));
+        if !has_alias {
+            return None;
+        }
+        let view = public_view(view);
+        visible_view(&view, me).then_some(view)
+    }))
 }
 
 /// A database the member may reach (`need`), or "No such database". TS: databases.ts:80 databaseFor
@@ -1353,18 +1385,34 @@ pub(crate) fn save_view_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a:
         }
         assert_computed_visible(ctx, w, me, database, &references, false)?;
         store_computed(w, database, &references)?;
-        patch(
-            w,
-            Table::DatabaseViews,
-            &view_id,
-            json!({
-                "name": js_slice(&a.name, 100),
-                "type": a.r#type,
-                "config": config,
-                "visibility": visibility,
-                "createdBy": existing.get("createdBy").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| me["_id"].clone()),
-            }),
-        )?;
+        let update = json!({
+            "name": js_slice(&a.name, 100),
+            "type": a.r#type,
+            "config": config,
+            "visibility": visibility,
+            "createdBy": existing.get("createdBy").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| me["_id"].clone()),
+        });
+        let view_id = if (field(existing, "visibility") == "personal") != (visibility == "personal")
+            && w.sync_capture_device_v2()?.is_some()
+        {
+            let mut replacement = w.get(Table::DatabaseViews, &view_id)?.expect("database view was read above");
+            let mut aliases =
+                replacement.remove(VIEW_ALIASES).and_then(|saved| saved.as_array().cloned()).unwrap_or_default();
+            aliases.push(json!(super::keys::sha256(&view_id)));
+            replacement.insert(VIEW_ALIASES.into(), Value::Array(aliases));
+            replacement.remove("_id");
+            replacement.remove("_creationTime");
+            replacement.extend(fields(update));
+            if visibility == "personal" {
+                replacement.insert("createdBy".into(), me["_id"].clone());
+            }
+            let replacement = w.insert(Table::DatabaseViews, replacement)?;
+            w.delete(Table::DatabaseViews, &view_id)?;
+            replacement
+        } else {
+            patch(w, Table::DatabaseViews, &view_id, update)?;
+            view_id
+        };
         sync_stored_computed(w, &database_id)?;
         return Ok(view_id);
     }
@@ -1573,7 +1621,7 @@ pub(crate) fn properties_for(
     prune_presets(w, me, database_id, &properties)?;
     let removed = removed_options(&before, &after);
     let filled = automatic_to_fill(&before, &after);
-    let deleted: Vec<String> = before
+    let mut deleted: Vec<String> = before
         .iter()
         .filter(|p| !after.iter().any(|n| field(n, "id") == field(p, "id")))
         .map(|p| js_string(Some(field(p, "id"))))
@@ -1584,6 +1632,18 @@ pub(crate) fn properties_for(
         database_id,
         json!({ "properties": properties, "computedRelations": computed_relations(&after)? }),
     )?;
+    if w.sync_capture_device_v2()?.is_some() {
+        let local = before
+            .iter()
+            .filter(|p| computed(field(p, "type")))
+            .filter_map(|p| field(p, "id").as_str())
+            .filter(|id| deleted.iter().any(|gone| gone == id))
+            .collect::<Vec<_>>();
+        if !local.is_empty() {
+            w.project_locally(|w| Ok(super::database_runtime::clear_database_computed(w, database_id, &local)?))?;
+            deleted.retain(|id| !local.contains(&id.as_str()));
+        }
+    }
     if !removed.is_empty() || !filled.is_empty() || !deleted.is_empty() {
         let mut migrated = database.clone();
         migrated["properties"] = properties.clone();
@@ -1894,13 +1954,87 @@ fn discard_conversion(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+fn retire_clock_refresh(w: &Write, id: &str) -> AppResult<()> {
+    w.project_locally(|w| {
+        w.conn().execute("update databaseRefreshLocal set due = null, after = null where databaseId = ?1", [id])?;
+        w.conn().execute("delete from databaseRefreshCursorLocal where databaseId = ?1", [id])?;
+        patch(w, Table::Databases, id, json!({ "timeRefreshAt": null }))?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RefreshArgs {
     database_id: String,
     at: f64,
     #[serde(default, deserialize_with = "optional")]
+    generation: Option<i64>,
+    #[serde(default, deserialize_with = "optional")]
     after: Option<f64>,
+    #[serde(default, deserialize_with = "optional")]
+    after_id: Option<String>,
+}
+
+fn clock_cursor_id(r: &Read, database: &str, generation: i64) -> anyhow::Result<Option<String>> {
+    use krnl_store::rusqlite::OptionalExtension;
+    Ok(r.conn()
+        .query_row(
+            "select rowId from databaseRefreshCursorLocal where databaseId = ?1 and generation = ?2",
+            (database, generation),
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Recover a committed clock marker if its job was lost or stopped. The move-in
+/// cron calls this at startup and after the scheduler has processed due work.
+pub(super) fn recover_clock_jobs(w: &Write) -> AppResult<bool> {
+    let missing = {
+        let mut scan = w
+            .conn()
+            .prepare_cached(
+                "select m.databaseId, m.generation, m.due, m.after, c.rowId
+             from databaseRefreshLocal m left join databaseRefreshCursorLocal c
+               on c.databaseId = m.databaseId and c.generation = m.generation
+             where m.due is not null and not exists (
+                 select 1 from _scheduled_functions j
+                 where j.doc ->> '$.name' = 'databases:refreshTimeFormulas'
+                   and j.doc ->> '$.state.kind' in ('pending','inProgress')
+                   and j.doc ->> '$.args[0].databaseId' = m.databaseId
+                   and j.doc ->> '$.args[0].generation' = m.generation
+                   and j.doc ->> '$.args[0].at' = m.due
+                   and (j.doc ->> '$.args[0].after') is m.after
+                   and (j.doc ->> '$.args[0].afterId') is c.rowId
+             )
+             order by m.databaseId limit 201",
+            )
+            .map_err(anyhow::Error::from)?;
+        let rows = scan
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, Option<f64>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(anyhow::Error::from)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::from)?
+    };
+    for (database, generation, at, after, id) in missing.iter().take(200) {
+        let mut args = json!({"databaseId":database,"generation":generation,"at":js_number(*at)});
+        if let Some(after) = after {
+            args["after"] = js_number(*after);
+        }
+        if let Some(id) = id {
+            args["afterId"] = json!(id);
+        }
+        crate::scheduler::run_at(w, at.max(now_ms()), "databases:refreshTimeFormulas", args)?;
+    }
+    Ok(missing.len() > 200)
 }
 
 /// One round of computing again the stored values that read the clock, 200 rows at a time. A round that a newer one
@@ -1910,24 +2044,45 @@ fn refresh_time_formulas(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     let a: RefreshArgs = args(a)?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
     let Some(database) = w.get(Table::Databases, &a.database_id)?.map(Value::Object) else { return Ok(Value::Null) };
-    if database.get("timeRefreshAt").and_then(Value::as_f64) != Some(a.at) {
+    let marker = super::database_computed::sync_projection::refresh_marker(w, &a.database_id)?;
+    let generation = match (a.generation, marker) {
+        (Some(generation), Some(marker))
+            if marker.generation == generation && marker.due == Some(a.at) && marker.after == a.after =>
+        {
+            generation
+        }
+        // Admit a standalone continuation once. All queued legacy jobs are fenced by migration.
+        (None, None)
+            if w.sync_capture_device_v2()?.is_none()
+                && database.get("timeRefreshAt").and_then(Value::as_f64) == Some(a.at) =>
+        {
+            w.conn()
+                .execute("insert into databaseRefreshLocal values (?1, 1, ?2, ?3)", (&a.database_id, a.at, a.after))
+                .map_err(anyhow::Error::from)?;
+            1
+        }
+        _ => return Ok(Value::Null),
+    };
+    let saved_id = clock_cursor_id(w, &a.database_id, generation)?;
+    if saved_id.as_ref() != a.after_id.as_ref() {
         return Ok(Value::Null);
     }
     if truthy(database.get("archived")) || !reads_clock(w, &database)? {
-        patch(w, Table::Databases, &a.database_id, json!({ "timeRefreshAt": null }))?;
+        retire_clock_refresh(w, &a.database_id)?;
         return Ok(Value::Null);
     }
-    // .gt('_creationTime', after ?? -1).take(200), in creation order.
-    let after = a.after.unwrap_or(-1.0);
     let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", json!(a.database_id));
-    let later = |_: &Viewer, d: &Doc| d.get("_creationTime").and_then(Value::as_f64).is_some_and(|c| c > after);
-    // The walk starts at `after`, so a later page does not walk the earlier ones again; rows made at that very time
-    // are left out by `later`, as .gt does.
+    // An upgraded continuation with no row key replays its timestamp from the first row.
+    // An unversioned standalone call still uses an exclusive timestamp boundary.
+    let legacy_after = a.generation.is_none().then_some(a.after.unwrap_or(-1.0));
+    let later = |_: &Viewer, row: &Doc| {
+        legacy_after.is_none_or(|after| row["_creationTime"].as_f64().is_some_and(|created| created > after))
+    };
     let start = a.after.map(|after| {
         let mut at = Doc::new();
         at.insert("databaseId".into(), json!(a.database_id));
         at.insert("_creationTime".into(), json!(after));
-        at.insert("_id".into(), json!(""));
+        at.insert("_id".into(), json!(a.after_id.unwrap_or_default()));
         range.index().cursor(&at)
     });
     let rows: Vec<Value> = w
@@ -1938,16 +2093,29 @@ fn refresh_time_formulas(_: &App, w: &Write, a: Value) -> AppResult<Value> {
         .collect();
     store_computed_rows(w, &database, &rows)?;
     if rows.len() == 200 {
+        let row_id = field(&rows[199], "_id").as_str().expect("clock row ID");
         let last = field(&rows[199], "_creationTime").clone();
-        crate::scheduler::run_after(
-            w,
-            0.0,
-            "databases:refreshTimeFormulas",
-            json!({ "databaseId": a.database_id, "at": js_number(a.at), "after": last }),
-        )?;
+        w.project_locally(|w| {
+            w.conn().execute(
+                "update databaseRefreshLocal set after = ?2 where databaseId = ?1",
+                (&a.database_id, last.as_f64()),
+            )?;
+            w.conn().execute(
+                "insert into databaseRefreshCursorLocal values (?1, ?2, ?3)
+                 on conflict(databaseId) do update set generation = excluded.generation, rowId = excluded.rowId",
+                (&a.database_id, generation, row_id),
+            )?;
+            crate::scheduler::run_after(
+                w,
+                0.0,
+                "databases:refreshTimeFormulas",
+                json!({ "databaseId": a.database_id, "at": js_number(a.at), "after": last,
+                    "afterId": row_id, "generation": generation }),
+            )?;
+            Ok(())
+        })?;
     } else {
-        let mut database = database;
-        database.as_object_mut().unwrap().remove("timeRefreshAt");
+        retire_clock_refresh(w, &a.database_id)?;
         schedule_time_refresh(w, &database)?;
     }
     Ok(Value::Null)
@@ -2455,6 +2623,171 @@ fn open(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         "canComment": perms.get(Feature::Docs) >= Level::Comment,
     });
     shown(&me, &database, reply)
+}
+
+#[cfg(test)]
+#[test]
+fn clock_rounds_are_device_local_generation_fenced_and_restartable() {
+    use std::sync::Arc;
+
+    use super::database_computed::{schedule_time_refresh_at, sync_projection::refresh_marker};
+    use krnl_core::new_id;
+    use krnl_store::Store;
+
+    let scratch = std::env::temp_dir().join(new_id(Table::Workspaces));
+    std::fs::create_dir(&scratch).unwrap();
+    let a = Store::open(&scratch.join("a.db"), &[44; 32]).unwrap();
+    let path = scratch.join("b.db");
+    let b = Store::open(&path, &[45; 32]).unwrap();
+    let clock = json!({ "id": "clock", "name": "Clock", "type": "formula",
+        "settings": { "formula": { "expression": "dateAdd(now(), 1, \"days\")", "resultType": "date", "bindings": {} } } });
+    let (database, row) = a
+        .write(|w| {
+            let workspace = w.insert(Table::Workspaces, fields(json!({"name":"Local"})))?;
+            let database = w.insert(
+                Table::Databases,
+                fields(json!({"workspaceId": workspace, "name": "Clock", "storedComputed": ["clock"], "properties": [clock]})),
+            )?;
+            let row = w.insert(
+                Table::DatabaseRows,
+                fields(json!({
+                    "workspaceId":workspace, "databaseId":database, "values":{}
+                })),
+            )?;
+            w.enable_sync_capture_v2([44; 32])?;
+            Ok((database, row))
+        })
+        .unwrap();
+    let old = a.ops_since(0, 100).unwrap().0;
+    b.write(|w| {
+        w.apply(&old)?;
+        w.enable_sync_capture_v2([45; 32])
+    })
+    .unwrap();
+    let schedule = |store: &Store, now| {
+        store
+            .write(|w| {
+                let row = Value::Object(w.get(Table::Databases, &database)?.unwrap());
+                schedule_time_refresh_at(w, &row, now)?;
+                Ok(refresh_marker(w, &database)?.unwrap())
+            })
+            .unwrap()
+    };
+    let distant = 4_000_000_000_000.0;
+    let first = schedule(&a, distant);
+    b.write(|w| {
+        w.project_locally(|w| {
+            w.patch(Table::Databases, &database, fields(json!({"timeRefreshAt":first.due})))?;
+            Ok(())
+        })
+    })
+    .unwrap();
+    let now = now_ms();
+    let second = schedule(&b, now);
+    assert_ne!(first.due, second.due);
+    assert_eq!(a.ops_since(0, 100).unwrap().0, old);
+    drop(b);
+    let b = Store::open(&path, &[45; 32]).unwrap();
+    assert_eq!(schedule(&b, now + 100.0), second);
+    let count = b.read(|r| r.count(Table::ScheduledFunctions, &[])).unwrap();
+    assert_eq!(count, 1);
+    let owner = crate::Identity { token_identifier: "test|local".into(), name: "Owner".into(), email: String::new() };
+    let app = Arc::new(App::new(b, owner, None));
+    app.store
+        .write(|w| {
+            refresh_time_formulas(
+                &app,
+                w,
+                json!({"databaseId":database,"at":second.due,"generation":second.generation - 1}),
+            )?;
+            refresh_time_formulas(
+                &app,
+                w,
+                json!({"databaseId":database,"at":second.due,"generation":second.generation,"after":99}),
+            )?;
+            assert_eq!(refresh_marker(w, &database)?, Some(second));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(app.store.read(|r| r.count(Table::ScheduledFunctions, &[])).unwrap(), 1);
+    crate::scheduler::run_due(&app, second.due.unwrap()).unwrap();
+    app.store
+        .read(|r| {
+            let current = refresh_marker(r, &database)?.unwrap();
+            assert_eq!(current.generation, second.generation + 1);
+            assert!(current.due.is_some());
+            assert_eq!(current.after, None);
+            let row = r.get(Table::DatabaseRows, &row)?.unwrap();
+            assert!(!row["values"]["clock"].is_null());
+            assert!(r.sync_outbox_v2(0, 10)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(app.store.ops_since(0, 100).unwrap().0, old);
+    assert!(a.read(|r| r.sync_outbox_v2(0, 10)).unwrap().is_empty());
+    drop((a, app));
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn clock_recovery_replays_legacy_ties_and_resumes_the_saved_row_key() {
+    use super::world::World;
+    use krnl_store::Store;
+
+    let world = World::new("clock-recovery-ties");
+    let database = world.put(
+        Table::Databases,
+        json!({
+            "workspaceId":world.ws,"name":"Calendar","storedComputed":["clock"],
+            "properties":[{"id":"clock","name":"Clock","type":"formula",
+                "settings":{"formula":{"expression":"now()","resultType":"date","bindings":{}}}}]
+        }),
+    );
+    let (time, rows) = (100.0, (0..201).map(|_| krnl_core::new_id(Table::DatabaseRows)).collect::<Vec<_>>());
+    world
+        .app
+        .store
+        .write(|w| {
+            for id in &rows {
+                w.insert_moved(
+                    Table::DatabaseRows,
+                    id,
+                    time,
+                    fields(json!({
+                        "workspaceId":world.ws,"databaseId":database,"values":{}
+                    })),
+                )?;
+            }
+            // An upgraded marker can have the timestamp without the old last row.
+            w.conn().execute("insert into databaseRefreshLocal values (?1, 1, 1, ?2)", (&database, time))?;
+            assert!(!recover_clock_jobs(w)?);
+            assert!(!recover_clock_jobs(w)?);
+            assert_eq!(w.count(Table::ScheduledFunctions, &[("name", json!("databases:refreshTimeFormulas"))])?, 1);
+            refresh_time_formulas(&world.app, w, json!({"databaseId":database,"at":1,"generation":1,"after":time}))?;
+            assert!(clock_cursor_id(w, &database, 1)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let path = world.app.store.path().to_owned();
+    let identity = world.owner.clone();
+    drop(world);
+    let app = crate::App::new(Store::open(&path, &[6; 32]).unwrap(), identity, None);
+    app.store
+        .write(|w| {
+            let id = clock_cursor_id(w, &database, 1)?.expect("persisted row cursor");
+            refresh_time_formulas(
+                &app,
+                w,
+                json!({"databaseId":database,"at":1,"generation":1,"after":time,"afterId":id}),
+            )?;
+            for id in &rows {
+                let row = w.get(Table::DatabaseRows, id)?.unwrap();
+                assert!(!row["values"]["clock"].is_null(), "{id} was skipped");
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[cfg(test)]

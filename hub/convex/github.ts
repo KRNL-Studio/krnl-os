@@ -28,7 +28,7 @@ import {
   type Digest,
   type GitHubRepo,
 } from './lib/github';
-
+import { sha256 } from './keys';
 /* GitHub in Atlas (docs/github.md): connecting repositories to projects, linking pull requests
    and commits to issues, moving issues along, and the changelog. KRNL OS only reads GitHub. */
 
@@ -777,6 +777,7 @@ export const importBatch = internalMutation({
   returns: v.object({ created: v.number(), skipped: v.number() }),
   handler: async (ctx, { id, issues, caller: c }) => {
     const { repo, me } = await managedRepo(ctx, id, await agentMember(ctx, c));
+    const sourceProject = await sha256(repo.projectId);
     let created = 0;
     let skipped = 0;
     for (const i of issues) {
@@ -787,7 +788,7 @@ export const importBatch = internalMutation({
             q.eq('repoId', repo.repoId).eq('kind', 'issue').eq('number', i.number),
           ),
         1,
-        (l) => l.projectId === repo.projectId,
+        async (l) => l.workspaceId === repo.workspaceId && await importedIn(ctx, l, repo.projectId, sourceProject, me),
       );
       if (had.length) {
         skipped++;
@@ -811,6 +812,7 @@ export const importBatch = internalMutation({
         repoId: repo.repoId,
         repo: repo.fullName,
         kind: 'issue',
+        importSource: sourceProject,
         number: i.number,
         title: i.title,
         url: i.url,
@@ -823,7 +825,6 @@ export const importBatch = internalMutation({
     return { created, skipped };
   },
 });
-
 /* ------------------------------------------------------------------ agents (KOB-140) */
 
 /** The project an agent's GitHub call names, and, given `repo`, the repository connected to it by that full name. */
@@ -839,7 +840,6 @@ export const agentTarget = internalQuery({
     return { projectId: project._id, repoId: repo._id };
   },
 });
-
 /** A repository connected to a project, by its full name (owner/name) in any case. */
 export async function connectedRepo(ctx: QueryCtx, projectId: Id<'projects'>, name: string) {
   const want = name.trim().toLowerCase();
@@ -1414,3 +1414,17 @@ export const changelog = query({
     return { page, isDone: res.isDone, continueCursor: res.continueCursor };
   },
 });
+
+// A legacy link's first move after the import records the project it was filed in.
+async function importedIn(ctx: QueryCtx, link: Doc<'githubLinks'>, projectId: Id<'projects'>, source: string, me: Doc<'members'>) {
+  if (link.importSource !== undefined) {
+    if (link.importSource !== source) return false;
+  } else {
+    const { rows: [first] } = await takeVisible(ctx.db.query('issueMoves')
+      .withIndex('by_issueId', (q) => q.eq('issueId', link.issueId).gt('_creationTime', link._creationTime)),
+      1, (move) => move.workspaceId === link.workspaceId);
+    if ((first?.projectId ?? link.projectId) !== projectId) return false;
+  }
+  const issue = await ctx.db.get('issues', link.issueId);
+  return !!issue && issue.workspaceId === link.workspaceId && await access(ctx, me).can(issue, 'issues', 'view');
+}

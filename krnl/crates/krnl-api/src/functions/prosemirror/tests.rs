@@ -151,6 +151,274 @@ fn snapshot(w: &World, id: &str) -> Value {
     w.ok(&w.owner, "prosemirror:getSnapshot", json!({ "id": id }))
 }
 
+fn shared(name: &str) -> (World, String) {
+    let w = World::new(name);
+    w.app.store.write(|wr| doc_content::tests::activate_shared_baseline(wr, &w.ws, None, [], [1; 32])).unwrap();
+    let id = create(&w, "Shared page");
+    (w, id)
+}
+
+fn native_read_at(w: &World, id: &str, base: Option<&Value>) -> Value {
+    let mut args = json!({ "id": id });
+    if let Some(base) = base {
+        args["baseToken"] = base.clone();
+    }
+    w.ok(&w.owner, "prosemirror:nativeRead", args)
+}
+
+fn native_request(id: &str, base: &Value, nonce: u8, step: &str) -> Value {
+    json!({
+        "id": id, "baseToken": base["baseToken"], "requestId": format!("{nonce:032x}"),
+        "steps": [step], "clientId": "native",
+    })
+}
+
+#[test]
+fn native_linear_continuation_and_lost_reply_are_exact() {
+    let (w, id) = shared("native-linear");
+    let start = native_read_at(&w, &id, None);
+    assert_eq!(start["kind"], "snapshot");
+    let step = replace_text(start["content"].as_str().unwrap(), "First");
+    let request = native_request(&id, &start, 1, &step);
+    let first = w.ok(&w.owner, "prosemirror:nativeSubmit", request.clone());
+    let next = native_read_at(&w, &id, Some(&start["baseToken"]));
+    assert_eq!(
+        next,
+        json!({
+            "kind": "steps", "version": 2, "baseToken": first["baseToken"], "steps": [step], "clientIds": ["native"],
+        })
+    );
+    assert_eq!(native_read_at(&w, &id, Some(&first["baseToken"]))["steps"], json!([]));
+
+    let current = native_read_at(&w, &id, None);
+    let step2 = replace_text(current["content"].as_str().unwrap(), "Second");
+    let request2 = native_request(&id, &current, 2, &step2);
+    assert_eq!(w.ok(&w.owner, "prosemirror:nativeSubmit", request2)["kind"], "accepted");
+    assert_eq!(w.ok(&w.owner, "prosemirror:nativeSubmit", request.clone()), first);
+    assert_eq!(native_read_at(&w, &id, Some(&start["baseToken"]))["steps"], json!([step, step2]));
+    assert_eq!(native_read_at(&w, &id, None)["version"], 3);
+    let mut reused = request;
+    reused["steps"] = json!([step2]);
+    assert_error(
+        w.call(&w.owner, "prosemirror:nativeSubmit", reused),
+        "conflict",
+        "Document step request was already used",
+    );
+
+    assert_error(
+        w.call(&w.owner, "prosemirror:submitSteps", json!({"id": id, "version": 3, "clientId": "old", "steps": []})),
+        "conflict",
+        "This document requires a native editor base token",
+    );
+}
+
+#[test]
+fn native_same_count_forks_and_late_branch_require_a_snapshot() {
+    let (w, id) = shared("native-forks");
+    let initial = native_read_at(&w, &id, None);
+    let step = replace_text(initial["content"].as_str().unwrap(), "Left");
+    let left_req = native_request(&id, &initial, 1, &step);
+    let mut offline = None;
+    let aborted: anyhow::Result<()> = w.app.store.write(|wr| {
+        let ctx = Ctx::new(&w.app, &w.owner);
+        let left = native_submit(&ctx, wr, left_req)?;
+        let remote = wr
+            .sync_outbox_v2(0, 100)?
+            .into_values()
+            .flatten()
+            .find(|entry| {
+                entry.mutation.row.table() == Table::DocUpdates
+                    && entry.after.as_ref().is_some_and(|row| row.contains_key("syncStep"))
+            })
+            .unwrap()
+            .mutation;
+        offline = Some((left, remote));
+        anyhow::bail!("roll back the simulated offline peer's step");
+    });
+    assert_eq!(aborted.unwrap_err().to_string(), "roll back the simulated offline peer's step");
+    let (left, remote) = offline.unwrap();
+    let step = replace_text(initial["content"].as_str().unwrap(), "Right");
+    let right = w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &initial, 2, &step));
+    assert_ne!(left["baseToken"], right["baseToken"]);
+    let wrong = native_read_at(&w, &id, Some(&left["baseToken"]));
+    assert_eq!(wrong["kind"], "snapshot");
+    assert_eq!(wrong["version"], 2);
+    let pending = replace_text(wrong["content"].as_str().unwrap(), "Pending");
+    let stale = w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &left, 3, &pending));
+    assert_eq!(stale, wrong);
+
+    w.app.store.write(|wr| wr.apply_v2(&remote)).unwrap();
+    let stale = w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &right, 4, &pending));
+    assert_eq!(stale["kind"], "snapshot");
+    assert_eq!(stale["version"], 3);
+    assert!(!stale["content"].as_str().unwrap().contains("Pending"));
+    assert_eq!(native_read_at(&w, &id, Some(&initial["baseToken"])), stale);
+}
+
+#[test]
+fn native_document_write_and_restore_require_the_exact_read_base_at_the_same_count() {
+    let (w, id) = shared("native-write-same-count");
+    let initial = native_read_at(&w, &id, None);
+    let first = replace_text(initial["content"].as_str().unwrap(), "First branch");
+    w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &initial, 1, &first));
+    let previous = read(&w, &id);
+    assert_eq!(native_read_at(&w, &id, None)["version"], 2);
+    let base = parse_document(initial["content"].as_str().unwrap()).unwrap();
+    let other = replace_text(&base.to_json_string(), "New admitted branch");
+    w.app
+        .store
+        .write(|wr| {
+            let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", id.as_str());
+            let admitted = take_rows(wr.walk(&range, Order::Desc, None)?, 1).pop().unwrap();
+            wr.delete(Table::DocUpdates, str_of(&admitted, "_id"))?;
+            let ctx = Ctx::new(&w.app, &w.owner);
+            native_submit(&ctx, wr, native_request(&id, &initial, 2, &other))?;
+            Ok(())
+        })
+        .unwrap();
+    let current = read(&w, &id);
+    assert_eq!(native_read_at(&w, &id, None)["version"], 2);
+    assert_ne!(current["baseVersion"], previous["baseVersion"]);
+    assert_ne!(current["baseToken"], previous["baseToken"]);
+    let write = |base: &Value| json!({"docId":id,"baseVersion":base,"markdown":"Replacement"});
+    let restore = |base: &Value| json!({"docId":id,"baseVersion":base,"revision":1});
+    for (action, args) in [
+        ("docs:write", write(&previous["baseVersion"])),
+        ("docs:write", write(&json!(2))),
+        ("docs:restore", restore(&previous["baseVersion"])),
+        ("docs:write", json!({"docId":id,"expectedRevision":current["revision"],"markdown":"No verified base"})),
+    ] {
+        assert_error(w.call(&w.owner, action, args), "conflict", "Document changed; read it again before editing");
+    }
+    let written = w.ok(&w.owner, "docs:write", write(&current["baseVersion"]));
+    assert!(written["markdown"].as_str().unwrap().contains("Replacement"));
+    assert_ne!(written["baseToken"], current["baseToken"]);
+    let restored = w.ok(&w.owner, "docs:restore", restore(&written["baseVersion"]));
+    assert_ne!(restored["baseToken"], written["baseToken"]);
+    let appended = w.ok(&w.owner, "docs:write", json!({"docId":id,"mode":"append","markdown":"Append safely"}));
+    assert!(appended["markdown"].as_str().unwrap().contains("Append safely"));
+}
+
+#[test]
+fn native_read_waits_for_a_missing_yjs_dependency_and_recovers() {
+    use base64::Engine;
+    use krnl_docs::yjs::{Mapping, YDoc};
+
+    let (w, original) = shared("native-missing-yjs-dependency");
+    let page = w.ok(&w.owner, "docs:create", json!({ "workspaceId":w.ws,"title":"Dependency" }));
+    let id = page.as_str().unwrap();
+    let initial = native_read_at(&w, id, None);
+    let original = native_read_at(&w, &original, None);
+    let first = parse_document(original["content"].as_str().unwrap()).unwrap();
+    let next = transform_steps(&first, &[replace_text(&first.to_json_string(), "Dependent")]).unwrap();
+    let ydoc = YDoc::new(42);
+    let mut mapping = Mapping::default();
+    let prerequisite = ydoc.write(&first, &mut mapping);
+    let dependent = ydoc.write(&next, &mut mapping);
+    let add = |bytes: &[u8]| {
+        w.put(
+            Table::DocUpdates,
+            json!({
+                "docId":id, "workspaceId":w.ws, "steps":1,
+                "update":base64::engine::general_purpose::STANDARD.encode(bytes),
+            }),
+        )
+    };
+    // The update row exists, but the Yjs state is incomplete until the prerequisite arrives.
+    add(&dependent);
+    let waiting = native_read_at(&w, id, Some(&initial["baseToken"]));
+    assert_eq!(waiting["kind"], "waiting");
+    let step = replace_text(&first.to_json_string(), "Kept locally");
+    let mut pending = native_request(id, &initial, 3, &step);
+    pending["baseToken"] = waiting["baseToken"].clone();
+    assert_eq!(w.ok(&w.owner, "prosemirror:nativeSubmit", pending), waiting);
+    add(&prerequisite);
+    let ready = native_read_at(&w, id, Some(&initial["baseToken"]));
+    assert_eq!(ready["kind"], "snapshot");
+    assert!(ready["content"].as_str().unwrap().contains("Dependent"));
+}
+
+#[test]
+fn native_drafts_survive_a_core_restart_and_are_scoped_to_user_page_and_session() {
+    use std::sync::Arc;
+
+    let (mut w, id) = shared("native-profile-draft");
+    let other = create(&w, "Another page");
+    let path = w.app.store.path().to_owned();
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let raw = json!({"format":1, "draftContent":"unsaved", "request":{"requestId":"same after restart"}}).to_string();
+    for session in [a, b] {
+        w.ok(&w.owner, "prosemirror:nativeSaveDraft", json!({"id":id,"session":session,"draft":raw}));
+    }
+    w.ok(&w.owner, "prosemirror:nativeSaveDraft", json!({"id":id,"session":a,"draft":null}));
+    assert!(w
+        .app
+        .store
+        .read(|r| r.sync_outbox_v2(0, 100))
+        .unwrap()
+        .values()
+        .flatten()
+        .all(|e| { e.mutation.operations.iter().all(|op| !serde_json::to_string(op).unwrap().contains("unsaved")) }));
+    drop(w.app);
+    w.app = Arc::new(crate::App::new(krnl_store::Store::open(&path, &[6; 32]).unwrap(), w.owner.clone(), None));
+    let reopened = w.ok(&w.owner, "prosemirror:nativeDrafts", json!({"id":id,"session":b}));
+    assert_eq!(reopened["draft"], raw);
+    assert_eq!(w.ok(&w.owner, "prosemirror:nativeDrafts", json!({"id":id}))["sessions"], json!([b]));
+    assert!(w.ok(&w.owner, "prosemirror:nativeDrafts", json!({"id":other,"session":b}))["draft"].is_null());
+    let (peer, _) = w.join("owner");
+    assert!(w.ok(&peer, "prosemirror:nativeDrafts", json!({"id":id,"session":b}))["draft"].is_null());
+}
+
+#[test]
+fn native_history_respects_retention_and_never_fills_a_legacy_gap() {
+    let (w, id) = shared("native-retention");
+    let first = native_read_at(&w, &id, None);
+    let step = replace_text(first["content"].as_str().unwrap(), "One");
+    w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &first, 1, &step));
+    let second = native_read_at(&w, &id, None);
+    let step = replace_text(second["content"].as_str().unwrap(), "Two");
+    w.ok(&w.owner, "prosemirror:nativeSubmit", native_request(&id, &second, 2, &step));
+    let last = native_read_at(&w, &id, None);
+    let oldest = w
+        .app
+        .store
+        .read(|r| {
+            let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", id.as_str());
+            Ok(take_rows(r.walk(&range, Order::Asc, None)?, 10)
+                .into_iter()
+                .find(|r| r.get("syncStep").is_some())
+                .unwrap())
+        })
+        .unwrap();
+    w.backdate(Table::DocUpdates, str_of(&oldest, "_id"), doc_content::STEP_RETENTION_MS + DAY);
+    assert_eq!(native_read_at(&w, &id, Some(&first["baseToken"])), last);
+    assert_eq!(native_read_at(&w, &id, Some(&second["baseToken"]))["kind"], "steps");
+    w.patch(Table::DocUpdates, str_of(&oldest, "_id"), json!({ "syncStep": null }));
+    assert_eq!(native_read_at(&w, &id, Some(&second["baseToken"]))["kind"], "snapshot");
+}
+
+#[test]
+fn native_first_snapshot_cannot_be_replaced_with_numbered_steps() {
+    let (w, _) = shared("native-first-snapshot");
+    let page = w.ok(&w.owner, "docs:create", json!({ "workspaceId": w.ws, "title": "Initialising" }));
+    let id = page.as_str().unwrap();
+    let empty = native_read_at(&w, id, None);
+    assert!(empty["content"].is_null());
+    assert_eq!(empty["version"], 0);
+    due(&w, now_ms() + 1.0);
+    let first = native_read_at(&w, id, None);
+    assert_eq!(first["version"], 1);
+    assert_eq!(native_read_at(&w, id, Some(&empty["baseToken"])), first);
+}
+
+#[test]
+fn native_probe_preserves_standalone_replies() {
+    let (w, id) = typing("native-standalone");
+    assert_eq!(native_read_at(&w, &id, None), json!({"kind": "standalone"}));
+    assert_eq!(type_as(&w, &w.owner, &id, "Still standalone", &[]).unwrap(), synced());
+}
+
 // TS: documentTyping.test.ts:49. t.notices has no counterpart, so "nothing that lists or opens
 // pages is woken" is checked as the page row staying exactly as it was.
 #[test]

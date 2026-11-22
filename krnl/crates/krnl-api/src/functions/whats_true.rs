@@ -134,8 +134,10 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     if access(ctx, r, me.get()).perms(Some(&a.project_id))?.docs < Level::View {
         return Err(AppError::app("forbidden", "You need access to knowledge in this project"));
     }
-    let product = link_of(r, workspace, &a.project_id)?.as_ref().map(product).transpose()?;
-    let out = json!({ "product": product, "canManage": is_admin(me.get()), "available": lib::can_seal(workspace),
+    let link = link_of(r, workspace, &a.project_id)?;
+    let product = link.as_ref().map(product).transpose()?;
+    let available = lib::can_seal(ctx.app, r, workspace, link.as_ref())?;
+    let out = json!({ "product": product, "canManage": is_admin(me.get()), "available": available,
         "provisioning": null });
     Ok(me.map(|_| out))
 }

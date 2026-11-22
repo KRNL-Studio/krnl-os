@@ -6,9 +6,11 @@ use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sync_authority_store::{Action, AuthorityPin, AuthorityReceipt, Command, Refusal, Reservation};
 use krnl_store::{Doc, Order, Read, Write};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::args::{args, id_arg, optional};
 use super::js::{js_number, js_slice, js_trim, truthy};
@@ -62,6 +64,139 @@ fn agent_text<'d>(m: &'d Doc, field: &str) -> &'d str {
     agent_field(m, field).and_then(Value::as_str).unwrap_or_default()
 }
 
+/// Direct calls run only on the authority that the sync host activated for this profile's
+/// single shared workspace. H2 forwards remote commands and authenticates their signed callers.
+pub(super) fn local_authority(r: &Read, workspace: &str) -> AppResult<Option<AuthorityPin>> {
+    if !super::doc_content::shared_workspace(r, workspace)? {
+        return Ok(None);
+    }
+    fn activated(r: &Read, device: [u8; 32]) -> anyhow::Result<Option<AuthorityPin>> {
+        let installed: bool = r.conn().query_row(
+            "select exists (select 1 from sqlite_schema where name = 'sync_authority_epochs_v2')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !installed {
+            return Ok(None);
+        }
+        let mut query = r.conn().prepare_cached(
+            "select workspace, epoch from sync_authority_epochs_v2
+             where device = ?1 and state in ('active', 'draining') limit 2",
+        )?;
+        let mut rows = query.query([device])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let pin = AuthorityPin { workspace: row.get(0)?, device, epoch: row.get(1)? };
+        Ok(rows.next()?.is_none().then_some(pin))
+    }
+    let device = r.sync_capture_device_v2()?.ok_or_else(authority_unavailable)?;
+    activated(r, device)?.map(Some).ok_or_else(authority_unavailable)
+}
+
+pub(super) fn authority_unavailable() -> AppError {
+    fail("unavailable", "The shared workspace authority is unavailable")
+}
+
+pub(super) fn authority_digest(value: impl Serialize) -> AppResult<[u8; 32]> {
+    let mut value = serde_json::to_value(value)?;
+    value.sort_all_objects();
+    Ok(Sha256::digest(serde_json::to_vec(&value)?).into())
+}
+
+pub(super) fn authority_id(value: impl Serialize) -> AppResult<[u8; 16]> {
+    let digest = authority_digest(value)?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(id)
+}
+
+pub(super) fn parse_authority_id(id: &str) -> AppResult<[u8; 16]> {
+    let mut result = [0; 16];
+    if id.len() > 36 || hex::decode_to_slice(id.replace('-', ""), &mut result).is_err() {
+        return Err(fail("bad_request", "Expected a 128-bit authority request ID"));
+    }
+    Ok(result)
+}
+
+pub(super) fn authority_command(
+    w: &Write,
+    pin: AuthorityPin,
+    caller: ([u8; 16], [u8; 32]),
+    resource: &[u8],
+    action: Action,
+    parameters: impl Serialize,
+    effect: impl FnOnce(Option<Reservation>) -> AppResult<Value>,
+) -> AppResult<AuthorityReceipt> {
+    let (request, claimant) = caller;
+    let intent = authority_digest(("krnl native authority effect v2", resource, action, parameters))?;
+    w.execute_authority(pin, &Command { request, claimant, resource, intent, action }, |_, reservation| {
+        Ok(effect(reservation)?)
+    })
+    .map_err(|error| match error.downcast_ref::<Refusal>() {
+        Some(Refusal::Unavailable) => authority_unavailable(),
+        Some(Refusal::StaleFence) => fail("conflict", "The authority fence is stale"),
+        Some(Refusal::Busy) => fail("conflict", "The authority resource is held"),
+        Some(Refusal::RequestConflict) => fail("conflict", "The authority request ID was already used"),
+        None => crate::rpc::app_error(error),
+    })
+}
+
+pub(super) fn run_resource(run: &Doc) -> String {
+    format!("run:{}:{}", str_of(run, "agentId"), id(run))
+}
+
+/// An active ledger entry survives a missing or stale replicated run row.
+fn has_authority_hold(r: &Read, pin: AuthorityPin, agent: &Doc) -> AppResult<bool> {
+    let lower = format!("run:{}:", id(agent));
+    let upper = format!("run:{};", id(agent));
+    Ok(r.conn()
+        .query_row(
+            "select exists (select 1 from sync_authority_resources_v2
+                            where workspace = ?1 and epoch = ?2 and phase != 'finished'
+                              and resource >= ?3 and resource < ?4)",
+            (pin.workspace, pin.epoch, lower.as_bytes(), upper.as_bytes()),
+            |row| row.get(0),
+        )
+        .map_err(anyhow::Error::from)?)
+}
+
+/// R8's projection hook can also be called by H2 after an admitted run change.
+pub(super) fn reconcile_run_mentions(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
+    use super::agent_hooks::run_mentions;
+    use super::runs::{summon, text, SummonArgs};
+
+    let Some(pin) = local_authority(w, str_of(run, "workspaceId"))? else { return Ok(()) };
+    let resource = run_resource(run);
+    if w.authority_reservation(pin.workspace, resource.as_bytes())?.is_none() {
+        return Ok(());
+    }
+    run_mentions::follow_up(w, run, |mention| {
+        let Some(requester) = w
+            .get(Table::Members, &mention.requester)?
+            .filter(|member| member.get("workspaceId") == run.get("workspaceId") && !truthy(member.get("removed")))
+        else {
+            return Ok(None);
+        };
+        let args = SummonArgs {
+            agent_id: str_of(run, "agentId").to_owned(),
+            prompt: mention.prompt.clone(),
+            project_id: text(run, "projectId").map(str::to_owned),
+            issue_id: text(run, "issueId").map(str::to_owned),
+            channel_id: text(run, "channelId").map(str::to_owned),
+            thread_id: text(run, "threadId").map(str::to_owned),
+            after_run_id: Some(id(run).to_owned()),
+            ..SummonArgs::default()
+        };
+        match w.sync_atomic(|| Ok(summon(ctx, w, &requester, &args, None)?.map_err(|refusal| refusal.into_error())?)) {
+            Ok(id) => Ok(Some(id)),
+            Err(err) => match crate::rpc::app_error(err) {
+                AppError::App { .. } => Ok(None),
+                other => Err(other),
+            },
+        }
+    })?;
+    Ok(())
+}
+
 /// Rows of a walk as the store gives them, for the module's own decisions, never a reply.
 fn rows(walk: Walk<impl Iterator<Item = Doc>>, n: usize, keep: impl Fn(&Doc) -> bool) -> Vec<Doc> {
     let decides = Viewer { user_id: String::new(), memberships: HashMap::new() };
@@ -107,6 +242,11 @@ enum Hold {
 /// read reaches has a release secret and every row the others reach has not ended, so all are held
 /// unless queued, and the order only matters past `HOLD_SCAN` rows that are not held.
 fn holds_run(r: &Read, agent: &Doc) -> AppResult<Hold> {
+    if let Some(pin) = local_authority(r, str_of(agent, "workspaceId"))? {
+        if has_authority_hold(r, pin, agent)? {
+            return Ok(Hold::Held);
+        }
+    }
     let agent_id = json!(id(agent));
     let mut reads: Vec<(Vec<(&str, Value)>, bool)> =
         vec![(vec![("agentId", agent_id.clone()), ("releasedAt", Value::Null)], true)];
@@ -307,11 +447,19 @@ struct UpdateArgs {
     instructions: Option<String>,
     #[serde(default, deserialize_with = "optional")]
     host_id: Option<String>,
+    authority: Option<HostChange>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostChange {
+    request_id: String,
+    expected_host_id: String,
 }
 
 /// A named agent's instructions, or the device it runs on. TS: agents.ts:102 updateAgent
 fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let UpdateArgs { member_id, instructions, host_id } = args(a)?;
+    let UpdateArgs { member_id, instructions, host_id, authority } = args(a)?;
     id_arg(&member_id, Table::Members, "memberId")?;
     if let Some(h) = &host_id {
         id_arg(h, Table::Members, "hostId")?;
@@ -327,25 +475,60 @@ fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         Some(h) => Some(host_for(w, workspace_id, h)?),
         None => None,
     };
-    if let Some(host) = &host {
-        // A run still held on the old device cannot follow the agent to another device.
-        if agent_text(host, "keyId") != agent_text(&agent, "keyId") && holds_run(w, &agent)? != Hold::Free {
-            return Err(fail(
-                "conflict",
-                format!("{} is still running on its device. Let its run end before moving it.", str_of(&agent, "name")),
-            ));
+    let apply = || {
+        if let Some(host) = &host {
+            // A run still held on the old device cannot follow the agent to another device.
+            if agent_text(host, "keyId") != agent_text(&agent, "keyId") && holds_run(w, &agent)? != Hold::Free {
+                return Err(fail(
+                    "conflict",
+                    format!(
+                        "{} is still running on its device. Let its run end before moving it.",
+                        str_of(&agent, "name")
+                    ),
+                ));
+            }
         }
+        let mut next = agent.get("agent").and_then(Value::as_object).cloned().unwrap_or_default();
+        if let Some(instructions) = &instructions {
+            put_instructions(&mut next, instructions, &me);
+        }
+        if let Some(host) = &host {
+            next.insert("hostId".into(), json!(id(host)));
+            next.insert("keyId".into(), json!(agent_text(host, "keyId")));
+        }
+        w.patch(Table::Members, &member_id, fields(json!({ "agent": next })))?;
+        Ok(Value::Null)
+    };
+    if host.is_none() {
+        if authority.is_some() {
+            return Err(fail("bad_request", "Authority arguments require a host change"));
+        }
+        return apply();
     }
-    let mut next = agent.get("agent").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(instructions) = &instructions {
-        put_instructions(&mut next, instructions, &me);
-    }
-    if let Some(host) = &host {
-        next.insert("hostId".into(), json!(id(host)));
-        next.insert("keyId".into(), json!(agent_text(host, "keyId")));
-    }
-    w.patch(Table::Members, &member_id, fields(json!({ "agent": next })))?;
-    Ok(Value::Null)
+    let Some(pin) = local_authority(w, workspace_id)? else {
+        if authority.is_some() {
+            return Err(fail("bad_request", "Authority arguments require a shared workspace"));
+        }
+        return apply();
+    };
+    let request = authority.ok_or_else(|| fail("bad_request", "A shared host move requires authority arguments"))?;
+    id_arg(&request.expected_host_id, Table::Members, "expectedHostId")?;
+    let resource = format!("run-host:{member_id}");
+    let result = authority_command(
+        w,
+        pin,
+        (parse_authority_id(&request.request_id)?, authority_digest(("run-host-member", id(&me)))?),
+        resource.as_bytes(),
+        Action::Control,
+        (&request.expected_host_id, &host_id, &instructions),
+        |_| {
+            if agent_text(&agent, "hostId") != request.expected_host_id {
+                return Err(fail("conflict", "The agent's host has changed"));
+            }
+            apply()
+        },
+    )?;
+    Ok(result.reply.result)
 }
 
 #[derive(Deserialize)]

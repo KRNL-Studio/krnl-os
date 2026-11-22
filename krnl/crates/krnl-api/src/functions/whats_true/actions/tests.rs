@@ -128,6 +128,26 @@ fn a_server_without_a_sealing_key_offers_no_way_to_link_docs_and_refuses_one() {
     assert!(f.link().is_none());
 }
 
+#[test]
+fn a_native_profile_can_seal_but_provisioning_remains_disabled() {
+    let f = Fx::new("wt-local-key");
+    f.w.app
+        .store
+        .write(|w| crate::functions::doc_content::tests::activate_shared_baseline(w, &f.w.ws, None, [], [5; 32]))
+        .unwrap();
+    assert_eq!(
+        f.owner("whatsTrue:status", json!({})).unwrap(),
+        json!({ "product": null, "canManage": true, "available": true, "provisioning": null })
+    );
+    for path in ["whatsTrue:enable", "whatsTrue:products"] {
+        let args = if path == "whatsTrue:enable" { json!({"workspaceId":"ws_acme"}) } else { json!({}) };
+        assert_eq!(data(f.owner(path, args)), said("not_configured", messages::NOT_CONFIGURED));
+    }
+    assert!(f.project_row().get("whatsTrueLease").is_none());
+    assert!(f.routes.seen().is_empty());
+    assert!(f.link().is_none());
+}
+
 // TS: hub/convex/whatsTrue.test.ts:139-153.
 #[test]
 fn only_an_owner_or_admin_links_docs_and_someone_who_cannot_see_the_knowledge_sees_nothing() {
@@ -169,9 +189,8 @@ fn a_self_hosted_whats_true_links_with_a_token_for_one_product_and_a_token_it_do
     assert!(saved.get("tokenId").is_none());
     assert_eq!((&saved["origin"], &saved["name"], &saved["enabledBy"]), (&json!(TRUE), &json!("Docs"), &json!(f.w.me)));
     assert_eq!((&saved["workspaceId"], &saved["projectId"]), (&json!(f.w.ws), &json!(f.project)));
-    let credential = saved["credential"].as_str().unwrap();
-    assert_eq!(lib::unseal(&f.w.ws, credential, &f.project).unwrap(), token);
-    assert!(lib::unseal(&f.w.ws, credential, "another").is_err());
+    assert!(saved.get("credential").is_none());
+    assert_eq!(f.w.app.store.read(|r| Ok(lib::open_local(&f.w.app, r, &saved)?)).unwrap(), token);
     assert_eq!(f.owner("whatsTrue:status", json!({})).unwrap()["product"]["provisioned"], json!(false));
     assert_eq!(code(link(TRUE, &token)), "conflict");
     // Only the two links that got as far as asking were sent, each one command.
@@ -514,4 +533,165 @@ fn a_name_is_fitted_to_its_length_without_breaking_a_character() {
     assert_eq!(fit("a😀b", 2), "a");
     assert_eq!(fit("a😀b", 3), "a😀");
     assert_eq!(fit(" \u{feff} ", 100), "");
+}
+
+#[test]
+fn credential_stays_local_across_restart_and_the_peer_can_configure_its_own() {
+    use krnl_store::{sign_in, Store};
+
+    let mut f = Fx::new("wt-device-credential");
+    let _key = TestKey::set();
+    let product = f.standin.add_product("Docs", "docs-site");
+    let token = f.standin.add_token(&product);
+    f.owner("whatsTrue:link", json!({"origin":TRUE,"token":token})).unwrap();
+    let link = f.link().unwrap();
+    f.w.app
+        .store
+        .write(|w| {
+            Ok(w.conn().execute(
+                "update productCredentials set tokenId = 'local-token-id-fixture' where integration = 'docs' and ownerId = ?1",
+                [str_of(&link, "_id")],
+            )?)
+        })
+        .unwrap();
+    let exported =
+        f.w.ok(&f.w.owner, "exports:page", json!({"workspaceId":f.w.ws,"table":"whatsTrueLinks","cursor":null}));
+    assert!(exported["rows"].as_array().unwrap().iter().any(|row| row["_id"] == link["_id"]));
+    let exported = exported.to_string();
+    assert!(!exported.contains(&token) && !exported.contains("local-token-id-fixture"));
+
+    let peer = Fx::new("wt-peer-credential");
+    let (ops, _) = f.w.app.store.ops_since(0, 10_000).unwrap();
+    assert!(ops
+        .iter()
+        .filter(|op| op.table == Table::WhatsTrueLinks.number())
+        .all(|op| !matches!(op.field.as_str(), "credential" | "tokenId")));
+    peer.w.app.store.write(|w| w.apply(&ops)).unwrap();
+    let view = peer
+        .w
+        .app
+        .store
+        .read(|r| {
+            let saved = r.get(Table::WhatsTrueLinks, str_of(&link, "_id"))?.unwrap();
+            assert_eq!(saved["name"], "Docs");
+            Ok(lib::open_local(&peer.w.app, r, &saved).unwrap_err().to_result()["errorData"].clone())
+        })
+        .unwrap();
+    assert_eq!(view, said("not_configured", "Configure this what's true? link on this device"));
+    let sign_in::Binding::Bound { user_id, .. } =
+        f.w.app.store.read(|r| sign_in::bound_user(r, &f.w.owner.token_identifier)).unwrap()
+    else {
+        panic!("missing fixture identity")
+    };
+    let peer_owner = person("peer-owner");
+    peer.w.app.store.write(|w| sign_in::bind(w, &peer_owner.token_identifier, &user_id, sign_in::Via::Sync)).unwrap();
+    peer.w.app.outbound.route(f.standin.routes());
+    let other_token = f.standin.add_token(&product);
+    peer.w.ok(
+        &peer_owner,
+        "whatsTrue:link",
+        json!({
+            "projectId":f.project,"origin":TRUE,"token":other_token
+        }),
+    );
+    let [home_token, peer_token] =
+        [&f.w, &peer.w].map(|world| world.app.store.read(|r| Ok(lib::open_local(&world.app, r, &link)?)).unwrap());
+    assert_eq!(home_token, token);
+    assert_eq!(peer_token, other_token);
+
+    let path = f.w.app.store.path().to_owned();
+    let owner = f.w.owner.clone();
+    drop(f.w.app);
+    f.w.app = Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner, None));
+    f.w.app.outbound.route(f.standin.routes());
+    assert_eq!(f.owner("whatsTrue:overview", json!({})).unwrap()["product"]["name"], "Docs");
+    assert!(f.w.app.store.read(|r| Ok(lib::is_configured(&f.w.app, r, &link)?)).unwrap());
+    f.owner("whatsTrue:unlink", json!({})).unwrap();
+    assert!(f.link().is_none());
+    let remaining = f
+        .w
+        .app
+        .store
+        .read(|r| Ok(r.conn().query_row("select count(*) from productCredentials", [], |row| row.get::<_, u32>(0))?))
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[test]
+fn a_link_arriving_during_the_first_outbound_call_is_never_replaced() {
+    let f = Fx::new("wt-arriving-link");
+    let _key = TestKey::set();
+    let app = Arc::downgrade(&f.w.app);
+    let doc = json!({"workspaceId": f.w.ws, "projectId": f.project, "origin": TRUE,
+        "productId": "other-product", "name": "Peer docs", "slug": "peer-docs", "credentialMode": "device",
+        "enabledBy": f.w.me});
+    f.w.app.outbound.route(Routes::new().on(&format!("POST {TRUE}"), move |_| {
+        app.upgrade().unwrap().store.write(|w| w.insert(Table::WhatsTrueLinks, fields(doc.clone()))).unwrap();
+        Ok(Response::of_json(
+            200,
+            &json!({"ok":true,"data":{"products":[
+                {"id":"my-product","name":"My docs","slug":"my-docs"}
+            ]}}),
+        ))
+    }));
+    let result = f.owner("whatsTrue:link", json!({"origin":TRUE,"token":token_like('a')}));
+    assert_eq!(data(result), said("conflict", LINKED));
+    assert_eq!(f.link().unwrap()["productId"], "other-product");
+}
+
+#[test]
+fn overview_reseals_a_legacy_credential_with_an_unpadded_key_before_restart() {
+    use base64::Engine as _;
+    use krnl_store::Store;
+
+    let mut f = Fx::new("wt-legacy-reseal");
+    let project = f.standin.add_product("Migrated Docs", "migrated-docs");
+    let token = f.standin.add_token(&project);
+    let key = [29; 32];
+    let credential = lib::seal_legacy_fixture(key, &token, &f.project).unwrap();
+    f.w.put(
+        Table::WhatsTrueLinks,
+        json!({"workspaceId": f.w.ws, "projectId": f.project,
+        "origin": TRUE, "productId": project, "name": "Migrated Docs", "slug": "migrated-docs",
+        "enabledBy": f.w.me, "credential": credential, "tokenId":"legacy-id"}),
+    );
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute_batch(
+                "drop trigger productCredentials_deletedDocsLink;
+             drop trigger productCredentials_deletedProject;
+             drop table productCredentials;
+             drop table productSealingKey;
+             delete from migrations where name in (
+                'whats_true/002-local-product-credentials', 'whats_true/003-keep-legacy-release-reader'
+             );",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let path = f.w.app.store.path().to_owned();
+    let owner = f.w.owner.clone();
+    drop(f.w.app);
+    f.w.app = Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner.clone(), None));
+    f.w.app.outbound.route(f.standin.routes());
+    let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(key);
+    f.w.app.outbound.set_env(&[("WHATS_TRUE_ENCRYPTION_KEY", &unpadded)]);
+    assert_eq!(f.owner("whatsTrue:overview", json!({})).unwrap()["product"]["name"], "Migrated Docs");
+
+    drop(f.w.app);
+    f.w.app = Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner, None));
+    f.w.app.outbound.set_env(&[]);
+    f.w.app.outbound.route(f.standin.routes());
+    assert_eq!(f.owner("whatsTrue:overview", json!({})).unwrap()["product"]["name"], "Migrated Docs");
+    assert_eq!(
+        f.w.app
+            .store
+            .read(|r| Ok(r.conn().query_row("select tokenId, legacy from productCredentials", [], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?
+            )))?))
+            .unwrap(),
+        ("legacy-id".into(), 0)
+    );
 }

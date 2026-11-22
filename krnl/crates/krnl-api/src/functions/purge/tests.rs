@@ -49,6 +49,45 @@ fn a_partial_project_purge_takes_issues_in_the_hosted_index_order() {
         .unwrap();
 }
 
+#[test]
+fn purging_a_shared_database_deletes_local_edges_and_tracks_the_invalidation() {
+    use crate::functions::doc_content::tests::activate_shared_baseline;
+    use krnl_core::sync_types::TypedRowId;
+
+    let w = World::new("purge-sync-edges");
+    let database = w.put(Table::Databases, json!({"workspaceId":w.ws,"name":"Relations","properties":[]}));
+    let row = w.put(Table::DatabaseRows, json!({"workspaceId":w.ws,"databaseId":database,"values":{}}));
+    let edge = w.put(
+        Table::DatabaseRelationEdges,
+        json!({
+            "workspaceId":w.ws, "sourceId":row, "propertyId":"relation", "targetId":row
+        }),
+    );
+    let edge_row = TypedRowId::new(Table::DatabaseRelationEdges, edge.clone()).unwrap();
+    w.app.store.write(|tx| activate_shared_baseline(tx, &w.ws, None, [], [5; 32])).unwrap();
+
+    let (_, writes) = w
+        .app
+        .store
+        .write_tracked(|tx| {
+            assert!(pass(tx, &root(RootKind::Database, &database), &mut Counts::default(), 100, None, None)?);
+            assert!(tx.get(Table::DatabaseRelationEdges, &edge)?.is_none());
+            assert!(tx.get(Table::Databases, &database)?.is_none());
+            assert!(tx.accepted_operations_v2(&edge_row)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    assert!(writes.0[&format!("ws:{}", w.ws)].contains(Table::DatabaseRelationEdges.name()));
+    assert!(!w
+        .app
+        .store
+        .ops_since(0, 1000)
+        .unwrap()
+        .0
+        .iter()
+        .any(|op| op.table == Table::DatabaseRelationEdges.number()));
+}
+
 /// Every row, without the scheduler's own.
 fn snapshot(w: &World) -> Rows {
     w.app

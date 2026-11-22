@@ -54,23 +54,26 @@ fn refused(result: AppResult<Value>, code: &str, message: &str) {
     assert_eq!(result.unwrap_err().to_result()["errorData"], json!({ "code": code, "message": message }));
 }
 
-// TS: whatsTrue.test.ts:131-137 (unconfigured status only). The native server is never configured for
-// what's true?, so `available:false, provisioning:null` (TS :131-137) replaces TS :108-109 and :125-129.
+// TS: whatsTrue.test.ts:131-137 (configuration status). A native profile can hold a local token.
+// Hosted provisioning is unavailable on native.
 #[test]
 fn native_configuration_and_management_capability_are_independent() {
     let f = Fixture::new("true-config");
     assert!(matches!(find(PATH, "query"), Some(Run::Query(_))));
     assert!(find(PATH, "mutation").is_none());
     assert!(find(PATH, "action").is_none());
-    let empty = json!({ "product": null, "canManage": true, "available": false, "provisioning": null });
-    assert_eq!(f.read(&f.w.owner).unwrap(), empty);
+    let empty = |available| json!({ "product": null, "canManage": true, "available": available, "provisioning": null });
+    assert_eq!(f.read(&f.w.owner).unwrap(), empty(false));
     let (member, id, _) = f.member("editor", "none", "view");
     assert_eq!(
         f.read(&member).unwrap(),
         json!({ "product": null, "canManage": false, "available": false, "provisioning": null })
     );
     f.w.patch(Table::Members, &id, json!({ "role": "admin" }));
-    assert_eq!(f.read(&member).unwrap(), empty);
+    assert_eq!(f.read(&member).unwrap(), empty(false));
+    let _key = lib::TestKey::set();
+    assert_eq!(f.read(&f.w.owner).unwrap(), empty(true));
+    assert_eq!(f.read(&member).unwrap(), empty(true));
 }
 
 // TS: whatsTrue.ts:50-58 (rights), status validation :63. Native refusal/order regression controls.

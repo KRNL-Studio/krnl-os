@@ -1,0 +1,430 @@
+//! Immutable archive provenance and the second-pass inventory check for native imports.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{ensure, Result};
+use krnl_core::managed_refs::{ArchiveTarget, Inventory};
+use krnl_core::sync_types::{ImportOrigin, TypedRowId};
+use krnl_core::Table;
+use krnl_store::rusqlite::{params, OptionalExtension};
+use krnl_store::{Doc, Read, Write};
+use serde_json::Value;
+
+/// Increment when the importer's baseline classification or normalization changes.
+pub const IMPORTER_PLAN: u32 = 2;
+
+/// A profile imported before provenance was recorded answers None.
+pub fn workspace_origin(r: &Read, workspace_id: &str) -> Result<Option<ImportOrigin>> {
+    if !has_provenance(r)? {
+        return Ok(None);
+    }
+    Ok(r.conn()
+        .query_row("select digest, plan from sync_import_archives_v2 where workspace = ?1", [workspace_id], read_origin)
+        .optional()?)
+}
+
+/// Use this provenance when selecting a row for the signed baseline. Existing people
+/// reused from another workspace do not acquire a second creation origin.
+pub fn row_origin(r: &Read, row: &TypedRowId) -> Result<Option<ImportOrigin>> {
+    if !has_provenance(r)? {
+        return Ok(None);
+    }
+    Ok(r.conn()
+        .query_row(
+            "select a.digest, a.plan from sync_import_rows_v2 i
+             join sync_import_archives_v2 a on a.workspace = i.workspace
+             where i.tbl = ?1 and i.id = ?2",
+            (row.table().name(), row.id()),
+            read_origin,
+        )
+        .optional()?)
+}
+
+/// Called after comparing the signed control record to the profile's selected archive.
+pub fn require_matching_origin(local: Option<&ImportOrigin>, signed: Option<&ImportOrigin>) -> Result<()> {
+    ensure!(local == signed, "workspace import archive or importer plan does not match");
+    Ok(())
+}
+
+fn has_provenance(r: &Read) -> Result<bool> {
+    Ok(r.conn().query_row(
+        "select exists(select 1 from sqlite_schema where type = 'table' and name = 'sync_import_archives_v2')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn read_origin(row: &krnl_store::rusqlite::Row<'_>) -> krnl_store::rusqlite::Result<ImportOrigin> {
+    Ok(ImportOrigin { archive_sha256: row.get(0)?, importer_plan: row.get(1)? })
+}
+
+pub(super) fn record_archive(w: &Write, workspace: &str, origin: &ImportOrigin) -> Result<()> {
+    // These tables appear with the first verified import and commit with its app rows.
+    w.conn().execute_batch(
+        "create table if not exists sync_import_archives_v2 (
+             workspace text primary key, digest blob not null check(length(digest) = 32), plan integer not null
+         ) without rowid;
+         create table if not exists sync_import_rows_v2 (
+             tbl text not null, id text not null, workspace text not null, kept integer not null,
+             original text, primary key (tbl, id)
+         ) without rowid;",
+    )?;
+    w.conn().execute(
+        "insert into sync_import_archives_v2 values (?1, ?2, ?3)",
+        params![workspace, origin.archive_sha256.as_slice(), origin.importer_plan],
+    )?;
+    Ok(())
+}
+
+pub(super) fn record_row(
+    w: &Write,
+    workspace: &str,
+    table: &str,
+    id: &str,
+    kept: bool,
+    original: Option<String>,
+) -> Result<()> {
+    w.conn().execute(
+        "insert into sync_import_rows_v2 values (?1, ?2, ?3, ?4, ?5)",
+        params![table, id, workspace, kept, original],
+    )?;
+    Ok(())
+}
+
+pub(super) fn managed_payload(table: &str) -> bool {
+    matches!(table, "docs" | "docRevisions" | "prosemirrorSync/snapshots" | "prosemirrorSync/deltas")
+}
+
+pub(super) fn inventory<'a>(
+    workspace: &'a str,
+    ids: &HashMap<String, String>,
+    files: &HashSet<String>,
+) -> HashMap<String, ArchiveTarget<'a>> {
+    ids.iter()
+        .filter_map(|(id, name)| {
+            let (table, available) = match name.as_str() {
+                "docs" => (Table::Docs, true),
+                "_storage" => (Table::Storage, files.contains(id)),
+                _ => return None,
+            };
+            Some((id.clone(), ArchiveTarget { table, workspace, available }))
+        })
+        .collect()
+}
+
+pub(super) fn rewrite(table: &str, fields: &mut Doc, inventory: &Inventory) -> Result<()> {
+    if let Some(blocks) = fields.get_mut("blocks") {
+        *blocks = inventory.rewrite_blocks_where(blocks, managed_destination)?;
+    }
+    if let Some(id) = fields.get("parentId").and_then(Value::as_str) {
+        inventory.require(id, Table::Docs)?;
+    }
+    if let Some(Value::String(url)) = fields.get_mut("sourceUrl") {
+        rewrite_url(url, inventory)?;
+    }
+    if let Some(Value::String(markdown)) = fields.get_mut("markdown") {
+        *markdown = rewrite_markdown(markdown, inventory)?;
+    }
+    if table == "prosemirrorSync/snapshots" {
+        if let Some(Value::String(content)) = fields.get_mut("content") {
+            rewrite_editor(content, inventory)?;
+        }
+    }
+    if table == "prosemirrorSync/deltas" {
+        if let Some(Value::Array(steps)) = fields.get_mut("steps") {
+            for step in steps {
+                if let Value::String(content) = step {
+                    rewrite_editor(content, inventory)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_editor(content: &mut String, inventory: &Inventory) -> Result<()> {
+    // Legacy archives could retain an opaque editor payload. Such a value cannot
+    // be materialized as editor JSON. Keep it available for offline recovery.
+    let Ok(parsed) = serde_json::from_str(content.as_str()) else { return Ok(()) };
+    let checked = inventory.rewrite_blocks_where(&parsed, managed_destination)?;
+    if checked != parsed {
+        *content = checked.to_string();
+    }
+    Ok(())
+}
+
+// Version 1 hosted archives identify no source URL. Their canonical source is
+// os.krnl.studio. Explicit atlas links and local routes also travel in archives.
+fn managed_destination(value: &str) -> bool {
+    let value = value.trim();
+    if value.starts_with("atlas://") {
+        return true;
+    }
+    let mut normalized = value.replace('\\', "/");
+    normalized.retain(|c| !matches!(c, '\r' | '\n' | '\t'));
+    let host = if let Some(tail) = normalized.strip_prefix("//") {
+        tail
+    } else if let Some((scheme, tail)) = normalized.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return false;
+        }
+        tail
+    } else {
+        return !normalized.split(['/', '?', '#']).next().unwrap_or_default().contains(':');
+    };
+    let authority = host.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
+    authority.eq_ignore_ascii_case("os.krnl.studio")
+}
+
+fn rewrite_url(url: &mut String, inventory: &Inventory) -> Result<()> {
+    if managed_destination(url) {
+        if let Some(replacement) = inventory.rewrite_destination(url.trim())? {
+            *url = replacement;
+        }
+    }
+    Ok(())
+}
+
+/// Reads inline destinations and autolinks in the Markdown emitted by the editor.
+/// Copy code and escapes as source bytes, so imports retain the original formatting.
+fn rewrite_markdown(text: &str, inventory: &Inventory) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut fence = None;
+    let mut labels = 0usize;
+    while !rest.is_empty() {
+        if rest.len() == text.len() || text.as_bytes()[text.len() - rest.len() - 1] == b'\n' {
+            let end = rest.find('\n').map_or(rest.len(), |n| n + 1);
+            let line = &rest[..end];
+            if line.trim().is_empty() {
+                labels = 0;
+            }
+            let code = line.trim_start_matches(' ');
+            let mark = code.as_bytes().first().copied().filter(|b| matches!(b, b'`' | b'~'));
+            let open = mark.map(|mark| (mark, code.bytes().take_while(|b| *b == mark).count()));
+            if let Some((mark, width)) = fence {
+                if open.is_some_and(|(b, n)| b == mark && n >= width && code[n..].trim().is_empty()) {
+                    fence = None;
+                }
+                out.push_str(line);
+                rest = &rest[end..];
+                continue;
+            }
+            if let Some(open) = open.filter(|(_, n)| *n >= 3 && line.len() - code.len() <= 3) {
+                fence = Some(open);
+                out.push_str(line);
+                rest = &rest[end..];
+                continue;
+            }
+            if line.starts_with("    ") || line.starts_with('\t') {
+                out.push_str(line);
+                rest = &rest[end..];
+                continue;
+            }
+        }
+
+        let (first, tail) = rest.split_at(rest.chars().next().expect("nonempty Markdown").len_utf8());
+        let consumed = match first {
+            "\\" => first.len() + tail.chars().next().map_or(0, char::len_utf8),
+            "`" => {
+                let width = rest.bytes().take_while(|b| *b == b'`').count();
+                let close = rest[width..].match_indices('`').find_map(|(i, _)| {
+                    let at = width + i;
+                    (rest.as_bytes()[at - 1] != b'`'
+                        && rest.as_bytes()[at..].iter().take_while(|b| **b == b'`').count() == width)
+                        .then_some(at + width)
+                });
+                close.unwrap_or(width)
+            }
+            "<" if tail.find('>').is_some() => {
+                let end = tail.find('>').expect("autolink end");
+                let target = &tail[..end];
+                if !target.contains(char::is_whitespace) && target.contains("://") {
+                    let mut url = target.to_owned();
+                    rewrite_url(&mut url, inventory)?;
+                    out.push('<');
+                    out.push_str(&url);
+                    out.push('>');
+                    rest = &tail[end + 1..];
+                    continue;
+                }
+                1
+            }
+            "[" => {
+                labels += 1;
+                1
+            }
+            "]" if labels > 0 && tail.starts_with('(') => {
+                labels -= 1;
+                let body = &tail[1..];
+                let (prefix, body, stop) = body.strip_prefix('<').map_or(("](", body, ')'), |body| ("](<", body, '>'));
+                let end = body.find(|c: char| c == stop || c.is_ascii_whitespace());
+                if let Some(end) = end {
+                    let mut url = body[..end].to_owned();
+                    rewrite_url(&mut url, inventory)?;
+                    out.push_str(prefix);
+                    out.push_str(&url);
+                    rest = &body[end..];
+                    continue;
+                }
+                1
+            }
+            "]" => {
+                labels = labels.saturating_sub(1);
+                1
+            }
+            _ => first.len(),
+        };
+        out.push_str(&rest[..consumed]);
+        rest = &rest[consumed..];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use krnl_core::new_id;
+    use krnl_core::sync_types::{Change, Field, Operation, RowOrigin, WriteKind};
+    use krnl_store::Store;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    #[test]
+    fn full_digest_and_plan_define_the_origin_instead_of_legacy_clock_suffix() {
+        let mut origin = ImportOrigin { archive_sha256: [0; 32], importer_plan: IMPORTER_PLAN };
+        let mut other = origin.clone();
+        let row = TypedRowId::new(Table::DatabaseRows, new_id(Table::DatabaseRows)).unwrap();
+        let operation = Operation {
+            hlc: Operation::BASELINE_CLOCK,
+            kind: WriteKind::Baseline,
+            change: Change::Set { field: Field::Cell("cell".into()), value: json!(null) },
+        };
+        require_matching_origin(Some(&origin), Some(&other)).unwrap();
+        assert_eq!(
+            operation.id(&RowOrigin::Imported(origin.clone()), &row),
+            operation.id(&RowOrigin::Imported(other.clone()), &row)
+        );
+        other.importer_plan += 1;
+        assert!(require_matching_origin(Some(&origin), Some(&other)).is_err());
+        origin.archive_sha256[31] = 1;
+        other.importer_plan = IMPORTER_PLAN;
+        assert_eq!(origin.archive_sha256[..8], other.archive_sha256[..8]);
+        assert_ne!(operation.id(&RowOrigin::Imported(origin), &row), operation.id(&RowOrigin::Imported(other), &row));
+    }
+
+    #[test]
+    fn historical_doc_references_can_outlive_their_targets() {
+        let targets = HashMap::new();
+        let inventory = Inventory { workspace: "workspace", targets: &targets };
+        let missing = new_id(Table::Docs);
+        let mut page = json!({"supersededBy":missing,"archivedWith":missing}).as_object().unwrap().clone();
+        rewrite("docs", &mut page, &inventory).unwrap();
+        assert_eq!(page["supersededBy"], missing);
+        page.insert("parentId".into(), json!(missing));
+        assert!(rewrite("docs", &mut page, &inventory).is_err());
+    }
+
+    #[test]
+    fn external_routes_and_literal_markdown_are_preserved_in_live_and_kept_content() {
+        let targets = HashMap::new();
+        let inventory = Inventory { workspace: "workspace", targets: &targets };
+        let file = new_id(Table::Storage);
+        let markdown = format!(
+            "[external](https://example.com/docs/setup)\n`[example](atlas://doc/example)`\n```md\n[example](atlas://doc/example)\n```\n[local](https://os.krnl.studio/api/storage/blob?storageId={file})"
+        );
+        let mut page = json!({"markdown":markdown}).as_object().unwrap().clone();
+        rewrite("docs", &mut page, &inventory).unwrap();
+        let (literal, _) = markdown.rsplit_once("[local]").unwrap();
+        assert_eq!(page["markdown"], format!("{literal}[local](#attachment-unavailable)"));
+        let content =
+            json!({"type":"doc","content":[{"type":"link","attrs":{"href":"https://example.com/docs/setup"}}]})
+                .to_string();
+        let mut snapshot = json!({"content":content}).as_object().unwrap().clone();
+        rewrite("prosemirrorSync/snapshots", &mut snapshot, &inventory).unwrap();
+        assert_eq!(snapshot["content"], content);
+        assert!(rewrite_markdown("[missing](https://os.krnl.studio/docs/missing)", &inventory).is_err());
+    }
+
+    #[test]
+    fn archive_validation_and_provenance_commit_with_live_and_kept_rows() {
+        let dir = std::env::temp_dir().join(new_id(Table::Workspaces));
+        std::fs::create_dir(&dir).unwrap();
+        let workspace = new_id(Table::Workspaces);
+        let user = new_id(Table::Users);
+        let member = new_id(Table::Members);
+        let page = new_id(Table::Docs);
+        let file = new_id(Table::Storage);
+        let snapshot = krnl_core::id::new_id_numbered(30011);
+        let build = |href: String| {
+            let row = |table, id: &str, doc| json!({"kind":"row","table":table,"id":id,"creationTime":1750000000000.0,"doc":doc});
+            let data = [
+                json!({"kind":"header","format":"krnl-os-workspace","version":1,"exportedAt":"2025-06-15T00:00:00.000Z",
+                    "workspace":{"id":workspace,"name":"Docs"},
+                    "tables":["workspaces","users","members","docs","prosemirrorSync/snapshots"]}),
+                row("workspaces", &workspace, json!({"name":"Docs","color":"blue","createdBy":user})),
+                row("users", &user, json!({"name":"Owner","email":"owner@example.test"})),
+                row(
+                    "members",
+                    &member,
+                    json!({"workspaceId":workspace,"userId":user,"role":"owner","kind":"human","name":"Owner"}),
+                ),
+                row(
+                    "docs",
+                    &page,
+                    json!({"workspaceId":workspace,"title":"Page","markdown":format!("[file]({href})"),
+                    "createdBy":member,"updatedBy":member,"updatedAt":0,"archived":false,
+                    "blocks":[{"id":"media","type":"image","props":{"storageId":file,"url":href}}]}),
+                ),
+                row(
+                    "prosemirrorSync/snapshots",
+                    &snapshot,
+                    json!({"id":page,"version":1,
+                    "content":json!({"type":"doc","content":[{"type":"image","attrs":{"url":href}}]}).to_string()}),
+                ),
+                json!({"kind":"footer","rows":{"workspaces":1,"users":1,"members":1,"docs":1,"prosemirrorSync/snapshots":1},
+                    "files":0,"bytes":0,"missingFiles":[file]}),
+            ];
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            for line in data {
+                writeln!(gzip, "{line}").unwrap();
+            }
+            gzip.finish().unwrap()
+        };
+        let archive = dir.join("archive.gz");
+        let a = Store::open(&dir.join("a.db"), &[23; 32]).unwrap();
+        std::fs::write(&archive, build(format!("/w/old/DoCs/{}", new_id(Table::Docs)))).unwrap();
+        assert!(crate::import(&a, &archive, "owner@example.test").is_err());
+        assert!(a.ops_since(0, 100).unwrap().0.is_empty());
+        assert!(a.read(|r| workspace_origin(r, &workspace)).unwrap().is_none());
+        assert!(a.read(|r| Ok(r.get(Table::Docs, &page)?.is_none())).unwrap());
+
+        let bytes = build(format!("/api/%2e/storage/blob?%73torageId={file}"));
+        std::fs::write(&archive, &bytes).unwrap();
+        let b = Store::open(&dir.join("b.db"), &[24; 32]).unwrap();
+        b.write(|w| w.insert_moved(Table::Storage, &file, 1.0, Doc::new())).unwrap();
+        let expected = ImportOrigin { archive_sha256: Sha256::digest(bytes).into(), importer_plan: IMPORTER_PLAN };
+        for store in [&a, &b] {
+            crate::import(store, &archive, "owner@example.test").unwrap();
+            store.read(|r| {
+                assert_eq!(workspace_origin(r, &workspace)?, Some(expected.clone()));
+                assert_eq!(row_origin(r, &TypedRowId::new(Table::Docs, page.clone())?)?, Some(expected.clone()));
+                let live = r.get(Table::Docs, &page)?.unwrap();
+                assert_eq!(live["markdown"], "[file](#attachment-unavailable)");
+                assert_eq!(live["blocks"][0]["props"], json!({"url":"#attachment-unavailable"}));
+                let (doc, original): (String, String) = r.conn().query_row(
+                    "select k.doc, i.original from importedRows k join sync_import_rows_v2 i on i.id = k.id where k.id = ?1",
+                    [&snapshot], |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert!(doc.contains("#attachment-unavailable"));
+                assert!(original.contains(&file));
+                Ok(())
+            }).unwrap();
+        }
+        drop((a, b));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -21,7 +21,7 @@ use super::database_computed::prepare_local_computed;
 use super::database_shared::js_string;
 use super::database_values::validate_config;
 use super::databases::visible_view;
-use super::doc_content::{self, Live};
+use super::doc_content::{self, Live, NativeHistory, StepGroup};
 use super::files_access;
 use super::js::{js_number, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
@@ -35,6 +35,10 @@ pub const FUNCTIONS: Functions = &[
     ("prosemirror:getSteps", Run::Query(get_steps)),
     ("prosemirror:submitSnapshot", Run::Mutation(submit_snapshot)),
     ("prosemirror:submitSteps", Run::Mutation(submit_steps)),
+    ("prosemirror:nativeRead", Run::Query(native_read)),
+    ("prosemirror:nativeSubmit", Run::Mutation(native_submit)),
+    ("prosemirror:nativeDrafts", Run::Query(native_drafts)),
+    ("prosemirror:nativeSaveDraft", Run::Mutation(native_save_draft)),
 ];
 pub const JOBS: Jobs = &[("prosemirror:settle", Job::Mutation(settle))];
 
@@ -151,13 +155,65 @@ pub(crate) fn live_document(r: &Read, doc_id: &str) -> AppResult<Live> {
 pub(crate) struct DocumentResult {
     pub revision: i64,
     pub base_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_token: Option<String>,
     pub markdown: String,
     pub blocks: Vec<Value>,
 }
 
 // TS: hub/convex/prosemirror.ts:92 resultFor
 fn result_for(doc: &Node, revision: i64, base_version: i64) -> AppResult<DocumentResult> {
-    Ok(DocumentResult { revision, base_version, markdown: document_markdown(doc)?, blocks: document_blocks(doc)? })
+    Ok(DocumentResult {
+        revision,
+        base_version,
+        base_token: None,
+        markdown: document_markdown(doc)?,
+        blocks: document_blocks(doc)?,
+    })
+}
+
+/// The older action argument only carries a number. A shared read issues a profile-local
+/// handle for the exact digest so the same read/write/restore path can carry it through.
+fn shared_write_base(w: &Write, doc: &Doc) -> AppResult<Option<(String, i64)>> {
+    use krnl_store::rusqlite::OptionalExtension;
+
+    if !doc_content::shared_workspace(w, str_of(doc, "workspaceId"))? {
+        return Ok(None);
+    }
+    let token = NativeHistory::read(w, str_of(doc, "_id"))?.token;
+    let key = format!("native_doc_write_base_v1:{token}");
+    let handle = (|| -> anyhow::Result<i64> {
+        let existing = w
+            .conn()
+            .query_row("select cast(value as integer) from meta where key = ?1", [&key], |r| r.get(0))
+            .optional()?;
+        if let Some(handle) = existing {
+            return Ok(handle);
+        }
+        const COUNTER: &str = "native_doc_write_base_v1_next";
+        const MAX_SAFE: i64 = (1 << 53) - 1;
+        // Begin beyond any practical step count. Different profiles allocate independently.
+        let first = (1i64 << 51) + (rand::random::<i64>() & ((1i64 << 50) - 1));
+        let next: i64 = w.conn().query_row(
+            "insert into meta (key, value) values (?1, ?2)
+             on conflict (key) do update set value = cast(meta.value as integer) + 1
+             returning cast(value as integer)",
+            (COUNTER, first),
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(next <= MAX_SAFE, "native document base handles exhausted");
+        w.conn().execute("insert into meta (key, value) values (?1, ?2)", (&key, next))?;
+        Ok(next)
+    })()?;
+    Ok(Some((token, handle)))
+}
+
+fn is_append(doc: &Node, steps: &[String]) -> bool {
+    let [step] = steps else { return false };
+    let Some(group) = doc.first_child() else { return false };
+    let end = 1 + group.content.size();
+    serde_json::from_str::<Value>(step)
+        .is_ok_and(|step| step["stepType"] == "replace" && step["from"] == json!(end) && step["to"] == json!(end))
 }
 
 #[derive(Default)]
@@ -290,7 +346,11 @@ pub(crate) fn record_document(
     }
     w.patch(Table::Docs, doc_id, patch)?;
     if kind != RevisionKind::Status {
-        super::knowledge::refresh_links_for(w, doc_id, &markdown, Some(&blocks))?;
+        if doc_content::shared_workspace(w, str_of(&row, "workspaceId"))? {
+            w.project_locally(|w| Ok(super::knowledge::refresh_links_for(w, doc_id, &markdown, Some(&blocks))?))?;
+        } else {
+            super::knowledge::refresh_links_for(w, doc_id, &markdown, Some(&blocks))?;
+        }
     }
     Ok(revision)
 }
@@ -422,13 +482,11 @@ pub(crate) fn check_linked_blocks(
         };
         let view_id = js_string(prop("viewId"));
         let view = if krnl_core::id::is_id_of(&view_id, Table::DatabaseViews) {
-            w.get(Table::DatabaseViews, &view_id)?
+            super::databases::referenced_view(w, &id, &view_id, me)?
         } else {
             None
         };
-        if view
-            .is_none_or(|view| view.get("databaseId") != database.get("_id") || !visible_view(&Value::Object(view), me))
-        {
+        if view.is_none_or(|view| view.get("databaseId") != database.get("_id") || !visible_view(&view, me)) {
             return Err(AppError::app("not_found", "No such view"));
         }
         let text = match prop("config") {
@@ -655,7 +713,13 @@ pub(crate) fn authorize_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Va
         allowed.doc
     };
     let live = live_document(w, &a.doc_id)?;
-    let mut result = serde_json::to_value(result_for(&live.doc, revision_of(&doc).unwrap_or(0), live.version)?)?;
+    let mut document = result_for(&live.doc, revision_of(&doc).unwrap_or(0), live.version)?;
+    if let Some((token, handle)) = shared_write_base(w, &doc)? {
+        document.base_token = Some(token);
+        // The action's internal read supplies a base only for a true unguarded append.
+        document.base_version = if a.edit == Some(true) { -handle } else { handle };
+    }
+    let mut result = serde_json::to_value(document)?;
     result["doc"] = Value::Object(doc);
     result["content"] = json!(live.doc.to_json_string());
     Ok(result)
@@ -670,6 +734,8 @@ struct CommitArgs {
     #[serde(default, deserialize_with = "optional")]
     expected_revision: Option<f64>,
     base_version: f64,
+    #[serde(default, deserialize_with = "optional")]
+    base_token: Option<String>,
     steps: Vec<String>,
     content: String,
     #[serde(default, deserialize_with = "optional")]
@@ -688,8 +754,25 @@ pub(crate) fn commit_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value
     settle_edits(ctx, w, &a.doc_id)?;
     let doc = w.get(Table::Docs, &a.doc_id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?;
     let live = live_document(w, &a.doc_id)?;
-    expect_current(revision_of(&doc), live.version, a.expected_revision, Some(a.base_version))?;
-    Ok(serde_json::to_value(accept_steps(
+    if let Some((token, handle)) = shared_write_base(w, &doc)? {
+        let exact = match a.base_token.as_deref() {
+            Some(expected) => expected == token,
+            None => {
+                a.base_version == handle as f64
+                    || (a.expected_revision.is_none()
+                        && a.kind.is_none()
+                        && a.base_version == -handle as f64
+                        && is_append(&live.doc, &a.steps))
+            }
+        };
+        if !exact {
+            return Err(AppError::app("conflict", "Document changed; read it again before editing"));
+        }
+        expect_current(revision_of(&doc), live.version, a.expected_revision, None)?;
+    } else {
+        expect_current(revision_of(&doc), live.version, a.expected_revision, Some(a.base_version))?;
+    }
+    let mut written = accept_steps(
         ctx,
         w,
         &doc,
@@ -700,7 +783,12 @@ pub(crate) fn commit_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value
         Some(&a.content),
         &json!("agent"),
         RecordOptions { kind: a.kind.map(|_| RevisionKind::Restore), restored_from: a.restored_from },
-    )?)?)
+    )?;
+    if let Some((token, handle)) = shared_write_base(w, &doc)? {
+        written.base_token = Some(token);
+        written.base_version = handle;
+    }
+    Ok(serde_json::to_value(written)?)
 }
 
 // TS: hub/convex/prosemirror.ts:551 initialize
@@ -732,19 +820,11 @@ pub const SETTLE_MS: f64 = 2_000.0;
 // TS: hub/convex/prosemirror.ts:288 acceptTyping. A person's keystroke batch: checked and stored as
 // steps now, recorded in the page row and its history once the typing settles (SETTLE_MS). One
 // person's typing is recorded as theirs: another person's batch first records what is pending.
-fn accept_typing(
-    ctx: &Ctx,
-    w: &Write,
-    row: &Doc,
-    me: &Doc,
-    live: Live,
-    steps: &[String],
-    client_id: &Value,
-) -> AppResult<()> {
-    if steps.is_empty() {
+fn accept_typing(ctx: &Ctx, w: &Write, row: &Doc, me: &Doc, live: Live, group: StepGroup<'_>) -> AppResult<()> {
+    if group.steps.is_empty() {
         return Ok(());
     }
-    let accepted = transform_steps(&live.doc, steps)?;
+    let accepted = transform_steps(&live.doc, group.steps)?;
     let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
     check_linked_blocks(ctx, w, me, &blocks, &previous)?;
     let doc_id = str_of(row, "_id");
@@ -770,7 +850,7 @@ fn accept_typing(
     let from = live.version;
     // The component's submitSteps is always 'synced' here: the live read and this write share one
     // transaction.
-    doc_content::write_steps(w, doc_id, str_of(row, "workspaceId"), live, &accepted, steps, client_id)?;
+    doc_content::write_group(w, doc_id, str_of(row, "workspaceId"), live, &accepted, group)?;
     if pending.is_some() {
         return Ok(());
     }
@@ -787,9 +867,12 @@ fn accept_typing(
 /// TS: hub/convex/prosemirror.ts:456 checkRead, which the component's sync queries run before they
 /// answer: documentAccess for the signed-in member.
 fn check_read(ctx: &Ctx, r: &Read, id: &str) -> AppResult<Visible<()>> {
+    check_page(ctx, r, id).map(|seen| seen.map(|_| ()))
+}
+
+fn check_page(ctx: &Ctx, r: &Read, id: &str) -> AppResult<Visible<Doc>> {
     let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), None)?;
     check(&viewer_for(&allowed.me), allowed.doc, &in_workspace)
-        .map(|seen| seen.map(|_| ()))
         .ok_or_else(|| AppError::app("forbidden", "You are not in this workspace"))
 }
 
@@ -874,10 +957,11 @@ struct StepsArgs {
 // (src/client/index.ts:271), then its lib.ts:219 getSteps.
 fn get_steps(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: StepsArgs = args(a)?;
-    let seen = check_read(ctx, r, &a.id)?;
+    let seen = check_page(ctx, r, &a.id)?;
+    require_standalone(r, seen.get())?;
     let (steps, client_ids) = steps_after(r, &a.id, a.version)?;
     let version = js_number(a.version + steps.len() as f64);
-    Ok(seen.map(|()| json!({ "steps": steps, "clientIds": client_ids, "version": version })))
+    Ok(seen.map(|_| json!({ "steps": steps, "clientIds": client_ids, "version": version })))
 }
 
 #[derive(Deserialize)]
@@ -892,7 +976,8 @@ struct SubmitSnapshotArgs {
 // client's snapshot would only write the whole page again. It is checked and not stored.
 fn submit_snapshot(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: SubmitSnapshotArgs = args(a)?;
-    document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
+    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
+    require_standalone(w, &allowed.doc)?;
     let live = live_document(w, &a.id)?;
     if a.version != live.version as f64 || parse_document(&a.content)?.to_json_string() != live.doc.to_json_string() {
         return Err(AppError::app("conflict", "Snapshot does not match the live document"));
@@ -923,6 +1008,7 @@ struct SubmitStepsArgs {
 fn submit_steps(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: SubmitStepsArgs = args(a)?;
     let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
+    require_standalone(w, &allowed.doc)?;
     valid_version(Some(a.version))?;
     let live = live_document(w, &a.id)?;
     if a.version < 1.0 || a.version > live.version as f64 {
@@ -932,8 +1018,178 @@ fn submit_steps(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         let (steps, client_ids) = steps_after(w, &a.id, a.version)?;
         return Ok(json!({ "status": "needs-rebase", "steps": steps, "clientIds": client_ids }));
     }
-    accept_typing(ctx, w, &allowed.doc, &allowed.me, live, &a.steps, &a.client_id)?;
+    let group = StepGroup { steps: &a.steps, client_id: &a.client_id, request_id: None };
+    accept_typing(ctx, w, &allowed.doc, &allowed.me, live, group)?;
     Ok(json!({ "status": "synced" }))
+}
+
+fn require_standalone(r: &Read, doc: &Doc) -> AppResult<()> {
+    if doc_content::shared_workspace(r, str_of(doc, "workspaceId"))? {
+        return Err(AppError::app("conflict", "This document requires a native editor base token"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeReadArgs {
+    id: String,
+    #[serde(default, deserialize_with = "optional")]
+    base_token: Option<String>,
+}
+
+fn native_read(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: NativeReadArgs = args(a)?;
+    let page = check_page(ctx, r, &a.id)?;
+    let answer = if doc_content::shared_workspace(r, str_of(page.get(), "workspaceId"))? {
+        native_changes(&NativeHistory::read(r, &a.id)?, a.base_token.as_deref())?
+    } else {
+        json!({ "kind": "standalone" })
+    };
+    Ok(page.map(|_| answer))
+}
+
+fn native_changes(history: &NativeHistory, base: Option<&str>) -> AppResult<Value> {
+    let live = history.ready()?;
+    if live.is_none() && history.has_updates() {
+        return Ok(native_waiting(history));
+    }
+    if let (Some(live), Some(base)) = (&live, base) {
+        if let Some((steps, client_ids)) = history.continuation(base) {
+            return Ok(json!({
+                "kind": "steps", "baseToken": history.token, "version": live.version,
+                "steps": steps, "clientIds": client_ids,
+            }));
+        }
+    }
+    let (content, version) = live.map_or((None, 0), |live| (Some(live.doc.to_json_string()), live.version));
+    Ok(json!({ "kind": "snapshot", "baseToken": history.token, "version": version, "content": content }))
+}
+
+fn native_waiting(history: &NativeHistory) -> Value {
+    json!({ "kind": "waiting", "baseToken": history.token })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeSubmitArgs {
+    id: String,
+    base_token: String,
+    request_id: String,
+    #[serde(deserialize_with = "client_id")]
+    client_id: Value,
+    steps: Vec<String>,
+}
+
+fn native_submit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: NativeSubmitArgs = args(a)?;
+    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
+    if !doc_content::shared_workspace(w, str_of(&allowed.doc, "workspaceId"))? {
+        return Err(AppError::app("conflict", "This document uses the standalone editor"));
+    }
+    if !native_id(&a.request_id) || a.steps.is_empty() {
+        return Err(AppError::app("bad_request", "A native step request needs an ID and at least one step"));
+    }
+    let history = NativeHistory::read(w, &a.id)?;
+    if let Some(token) = history.receipt(&a.request_id, &a.base_token, &a.steps, &a.client_id)? {
+        return Ok(json!({ "kind": "accepted", "baseToken": token }));
+    }
+    if a.base_token != history.token {
+        return native_changes(&history, Some(&a.base_token));
+    }
+    let Some(live) = history.ready()? else {
+        return Ok(native_waiting(&history));
+    };
+    let group = StepGroup { steps: &a.steps, client_id: &a.client_id, request_id: Some(&a.request_id) };
+    accept_typing(ctx, w, &allowed.doc, &allowed.me, live, group)?;
+    let current = NativeHistory::read(w, &a.id)?;
+    Ok(json!({ "kind": "accepted", "baseToken": current.token }))
+}
+
+fn native_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn native_draft_prefix(ctx: &Ctx, r: &Read, id: &str) -> AppResult<(String, String)> {
+    let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), None)?;
+    if !doc_content::shared_workspace(r, str_of(&allowed.doc, "workspaceId"))? {
+        return Err(AppError::app("conflict", "This document uses the standalone editor"));
+    }
+    let user = str_of(&allowed.me, "userId").to_owned();
+    id_arg(&user, Table::Users, "userId")?;
+    Ok((format!("native_doc_draft_v1:{user}:{id}:"), user))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeDraftRead {
+    id: String,
+    #[serde(default, deserialize_with = "optional")]
+    session: Option<String>,
+}
+
+fn native_drafts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: NativeDraftRead = args(a)?;
+    let page = check_page(ctx, r, &a.id)?;
+    let (prefix, user) = native_draft_prefix(ctx, r, &a.id)?;
+    let data = (|| -> anyhow::Result<Value> {
+        if let Some(session) = &a.session {
+            use krnl_store::rusqlite::OptionalExtension;
+            anyhow::ensure!(native_id(session), "invalid native editing session");
+            let draft: Option<String> = r
+                .conn()
+                .query_row("select value from meta where key = ?1", [format!("{prefix}{session}")], |row| row.get(0))
+                .optional()?;
+            return Ok(json!({ "user": user, "draft": draft, "sessions": [] }));
+        }
+        let mut query = r.conn().prepare_cached("select key from meta where key >= ?1 and key < ?2 order by key")?;
+        let keys = query.query_map((&prefix, format!("{prefix}~")), |row| row.get::<_, String>(0))?;
+        let sessions = keys
+            .map(|key| {
+                let key = key?;
+                Ok(key[prefix.len()..].to_owned())
+            })
+            .collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({ "user": user, "sessions": sessions, "draft": null }))
+    })()?;
+    Ok(page.map(|_| data))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeDraftWrite {
+    id: String,
+    session: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    draft: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    previous: Option<String>,
+}
+
+fn native_save_draft(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: NativeDraftWrite = args(a)?;
+    let (prefix, _) = native_draft_prefix(ctx, w, &a.id)?;
+    if !native_id(&a.session) {
+        return Err(AppError::app("bad_request", "Invalid native editing session"));
+    }
+    let key = format!("{prefix}{}", a.session);
+    if let Some(draft) = a.draft {
+        let parsed: Value = serde_json::from_str(&draft)?;
+        if parsed.get("format") != Some(&json!(1)) {
+            return Err(AppError::app("bad_request", "Unknown document draft format"));
+        }
+        w.conn()
+            .execute(
+                "insert into meta (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value",
+                (key, draft),
+            )
+            .map_err(anyhow::Error::from)?;
+    } else {
+        w.conn()
+            .execute("delete from meta where key = ?1 and (?2 is null or value = ?2)", (key, a.previous))
+            .map_err(anyhow::Error::from)?;
+    }
+    Ok(Value::Null)
 }
 
 #[cfg(test)]

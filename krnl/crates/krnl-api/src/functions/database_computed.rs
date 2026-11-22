@@ -25,6 +25,9 @@ use super::now_ms;
 use crate::access::{access, Access, Feature, Level, Place};
 use crate::rpc::Ctx;
 
+#[path = "database_sync_projection.rs"]
+pub(crate) mod sync_projection;
+
 /// What JavaScript code throws as `new Error(message)`: a 500 in the hub.
 pub(super) fn thrown(message: impl Into<String>) -> AppError {
     AppError::Internal(anyhow::anyhow!(message.into()))
@@ -834,20 +837,64 @@ pub fn reads_clock(r: &Read, database: &Value) -> AppResult<bool> {
 /// Starts the refresh rounds for a database whose stored values read the clock, unless a round is already due.
 /// TS: databaseComputed.ts:405 scheduleTimeRefresh
 pub fn schedule_time_refresh(w: &Write, database: &Value) -> AppResult<()> {
+    schedule_time_refresh_at(w, database, now_ms())
+}
+
+pub(crate) fn schedule_time_refresh_at(w: &Write, database: &Value, now: f64) -> AppResult<()> {
+    if sync_projection::table_exists(w, "databaseRefreshLocal")? {
+        let id = string_of(database, "_id");
+        if truthy(database.get("archived")) || !reads_clock(w, database)? {
+            return Ok(());
+        }
+        let marker = sync_projection::refresh_marker(w, id)?;
+        if marker.and_then(|m| m.due).is_some_and(|at| at > now - TIME_REFRESH_MS) {
+            return Ok(());
+        }
+        let at = now + TIME_REFRESH_MS;
+        let generation = marker
+            .map_or(0, |m| m.generation)
+            .checked_add(1)
+            .ok_or_else(|| thrown("Database time refresh generation exhausted"))?;
+        w.project_locally(|w| {
+            w.conn().execute(
+                "insert into databaseRefreshLocal values (?1, ?2, ?3, null)
+                 on conflict(databaseId) do update set generation = excluded.generation, due = excluded.due, after = null",
+                (id, generation, at),
+            )?;
+            // Keep the legacy native API row shape. Only the local marker is authoritative.
+            w.patch(Table::Databases, id, super::fields(json!({"timeRefreshAt":js_number(at)})))?;
+            crate::scheduler::run_at(
+                w,
+                at,
+                "databases:refreshTimeFormulas",
+                json!({ "databaseId": id, "at": js_number(at), "generation": generation }),
+            )?;
+            Ok(())
+        })?;
+        return Ok(());
+    }
     if !reads_clock(w, database)? {
         return Ok(());
     }
     // A round that is more than one period overdue has stopped, so a new one starts.
     let due = database.get("timeRefreshAt").and_then(Value::as_f64);
-    if due.is_some_and(|at| at != 0.0 && at > now_ms() - TIME_REFRESH_MS) {
+    if due.is_some_and(|at| at != 0.0 && at > now - TIME_REFRESH_MS) {
         return Ok(());
     }
-    let at = now_ms() + TIME_REFRESH_MS;
+    let at = now + TIME_REFRESH_MS;
     let id = string_of(database, "_id");
     let mut fields = Doc::new();
     fields.insert("timeRefreshAt".into(), js_number(at));
-    w.patch(Table::Databases, id, fields)?;
-    crate::scheduler::run_at(w, at, "databases:refreshTimeFormulas", json!({ "databaseId": id, "at": js_number(at) }))?;
+    w.project_locally(|w| {
+        w.patch(Table::Databases, id, fields)?;
+        crate::scheduler::run_at(
+            w,
+            at,
+            "databases:refreshTimeFormulas",
+            json!({ "databaseId": id, "at": js_number(at) }),
+        )?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -890,7 +937,7 @@ fn store_rows(w: &Write, database: &Value, rows: &[Value]) -> AppResult<()> {
         }
     }
     if !changes.is_empty() {
-        replace_documents(w, Table::DatabaseRows, &changes)?;
+        w.project_locally(|w| Ok(replace_documents(w, Table::DatabaseRows, &changes)?))?;
     }
     Ok(())
 }
@@ -935,7 +982,7 @@ pub fn store_computed(w: &Write, database: &Value, requested: &[Value]) -> AppRe
     let id = string_of(database, "_id").to_owned();
     let mut fields = Doc::new();
     fields.insert("storedComputed".into(), json!(ids));
-    w.patch(Table::Databases, &id, fields)?;
+    w.project_locally(|w| w.patch(Table::Databases, &id, fields))?;
     let mut database = database.clone();
     database["storedComputed"] = json!(ids);
     schedule_time_refresh(w, &database)?;
@@ -999,6 +1046,7 @@ pub fn assert_computed_visible(
         a: &'w Access<'w>,
         me: &'w Doc,
         visited: HashSet<String>,
+        databases: HashSet<String>,
     }
     impl Walk<'_> {
         fn related(&mut self, db: &Value, relation_id: &Value, property_ref: Option<&Value>) -> AppResult<()> {
@@ -1014,6 +1062,7 @@ pub fn assert_computed_visible(
                 AppError::App { .. } => fail("forbidden", "Computed filter uses a restricted database"),
                 error => error,
             })?;
+            self.databases.insert(string_of(&target, "_id").to_owned());
             let input = properties(&target).iter().find(|p| {
                 property_ref.is_some_and(|reference| field(p, "id") == reference || field(p, "name") == reference)
             });
@@ -1061,17 +1110,47 @@ pub fn assert_computed_visible(
             Ok(())
         }
     }
-    let mut walk = Walk { r, a: &a, me, visited: HashSet::new() };
+    let mut walk = Walk {
+        r,
+        a: &a,
+        me,
+        visited: HashSet::new(),
+        databases: HashSet::from([string_of(database, "_id").to_owned()]),
+    };
     for id in ids {
         if let Some(property) = properties(database).iter().find(|p| field(p, "id") == id) {
             walk.visit(database, property)?;
         }
+    }
+    if require_stored {
+        sync_projection::assert_current_for(r, &walk.databases)?;
     }
     let stored = list(database.get("storedComputed"));
     if require_stored && ids.iter().any(|id| !stored.contains(id)) {
         return Err(fail("bad_request", "Save a view with this computed filter or sort first"));
     }
     Ok(())
+}
+
+fn read_local_leases(r: &Read, database: &Value, now: f64) -> AppResult<Vec<Value>> {
+    use krnl_store::rusqlite::OptionalExtension as _;
+    if sync_projection::table_exists(r, "databaseComputedLeasesLocal")? {
+        let stored: Option<String> = r
+            .conn()
+            .query_row(
+                "select leases from databaseComputedLeasesLocal where databaseId = ?1",
+                [string_of(database, "_id")],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(anyhow::Error::from)?;
+        if let Some(stored) = stored {
+            let mut database = database.clone();
+            database["computedLeases"] = serde_json::from_str(&stored).map_err(anyhow::Error::from)?;
+            return Ok(live_leases(&database, now));
+        }
+    }
+    Ok(live_leases(database, now))
 }
 
 /// Leases whose time has not run out, on computed properties the database still has.
@@ -1104,7 +1183,7 @@ pub fn prepare_local_computed(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, 
         Some((_, v)) => *v = at,
         None => leases.push((id, at)),
     };
-    for lease in live_leases(database, now) {
+    for lease in read_local_leases(w, database, now)? {
         set(field(&lease, "propertyId").clone(), field(&lease, "expiresAt").clone());
     }
     for id in &ids {
@@ -1113,7 +1192,22 @@ pub fn prepare_local_computed(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, 
     let leases: Vec<Value> = leases.into_iter().map(|(id, at)| json!({ "propertyId": id, "expiresAt": at })).collect();
     let mut fields = Doc::new();
     fields.insert("computedLeases".into(), json!(leases));
-    w.patch(Table::Databases, string_of(database, "_id"), fields)?;
+    let database_id = string_of(database, "_id");
+    w.project_locally(|w| {
+        w.conn().execute_batch(
+            "create table if not exists databaseComputedLeasesLocal (
+            databaseId text primary key, leases text not null
+        ) without rowid;
+        create trigger if not exists databaseComputedLeasesLocal_delete after delete on databases
+        begin delete from databaseComputedLeasesLocal where databaseId = old.id; end;",
+        )?;
+        w.conn().execute(
+            "insert into databaseComputedLeasesLocal values (?1, ?2)
+            on conflict(databaseId) do update set leases = excluded.leases",
+            (database_id, serde_json::to_string(&leases)?),
+        )?;
+        w.patch(Table::Databases, database_id, fields)
+    })?;
     store_computed(w, database, &ids)
 }
 
@@ -1128,15 +1222,14 @@ pub fn refresh_database_computed(w: &Write, database_id: &str) -> AppResult<()> 
 
 /// Stores the computed values a saved view or a live lease needs, and stops storing the others.
 /// TS: databaseComputed.ts:587 syncStoredComputed
-pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
-    let Some(database) = w.get(Table::Databases, database_id)?.map(Value::Object) else { return Ok(()) };
+fn stored_selection(w: &Write, database_id: &str, database: &Value) -> AppResult<Vec<Value>> {
     let range = Index::get(Table::DatabaseViews, "by_databaseId")?.eq("databaseId", json!(database_id));
     let views = walk_after(w, &range, None, 50)?;
-    let leases = live_leases(&database, now_ms());
+    let leases = read_local_leases(w, database, now_ms())?;
     let mut ids: Vec<Value> = Vec::new();
     let references = views
         .iter()
-        .flat_map(|view| computed_references(properties(&database), view.get("config").unwrap_or(&Value::Null)));
+        .flat_map(|view| computed_references(properties(database), view.get("config").unwrap_or(&Value::Null)));
     for id in references.chain(leases.iter().map(|lease| field(lease, "propertyId").clone())) {
         if !ids.contains(&id) {
             ids.push(id);
@@ -1145,8 +1238,14 @@ pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
     if leases.len() != list(database.get("computedLeases")).len() {
         let mut fields = Doc::new();
         fields.insert("computedLeases".into(), json!(leases));
-        w.patch(Table::Databases, database_id, fields)?;
+        w.project_locally(|w| w.patch(Table::Databases, database_id, fields))?;
     }
+    Ok(ids)
+}
+
+pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
+    let Some(database) = w.get(Table::Databases, database_id)?.map(Value::Object) else { return Ok(()) };
+    let ids = stored_selection(w, database_id, &database)?;
     store_computed(w, &database, &ids)?;
     let removed: Vec<String> = list(database.get("storedComputed"))
         .iter()
@@ -1154,10 +1253,11 @@ pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
         .map(|id| js_string(Some(id)))
         .collect();
     if !removed.is_empty() {
-        clear_database_computed(w, database_id, &removed.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let removed = removed.iter().map(String::as_str).collect::<Vec<_>>();
+        w.project_locally(|w| Ok(clear_database_computed(w, database_id, &removed)?))?;
         let mut fields = Doc::new();
         fields.insert("storedComputed".into(), json!(ids));
-        w.patch(Table::Databases, database_id, fields)?;
+        w.project_locally(|w| w.patch(Table::Databases, database_id, fields))?;
     }
     Ok(())
 }

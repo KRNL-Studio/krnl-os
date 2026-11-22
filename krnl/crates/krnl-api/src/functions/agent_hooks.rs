@@ -13,10 +13,12 @@ use serde_json::{json, Value};
 
 use super::agent_api::shapes::plain;
 use super::chat::note_reply;
+use super::doc_content::shared_workspace;
 use super::issue_bulk::BULK_MAX;
 use super::js::{js_len, js_number, js_number_text, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::people::mention_ids;
+use super::prosemirror::take_rows;
 use super::runs::{anyone, comes_before, id, order_of, summon, text, SummonArgs};
 use super::scan::take_visible;
 use super::session_route::may_push;
@@ -28,6 +30,9 @@ use crate::rpc::Ctx;
 /// The longest prompt a waiting run grows to as more is added to it.
 // TS: hub/convex/lib/agentHooks.ts:155
 const JOINED_MAX: usize = 40_000;
+
+#[path = "run_mentions.rs"]
+pub(crate) mod run_mentions;
 
 /// Where and how an agent was addressed (`onAgentAddressed`'s `a`, without `batch`).
 #[derive(Default)]
@@ -191,8 +196,10 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         None => a.issue_id.into_iter().collect(),
     };
     let channel_id = a.channel.map(id);
-    let ac = access(ctx, w, by);
-    let live = conversation_runs(ctx, w, id(agent), &issue_ids, a.root_id, a.channel, |r| ac.run_visible(r))?;
+    let workspace = str_of(agent, "workspaceId");
+    let shared = shared_workspace(w, workspace)?;
+    let event = if shared { mention_event(w, &a, by)? } else { None };
+    let live = conversation_runs(ctx, w, id(agent), by, &issue_ids, a.root_id, a.channel)?;
     // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their
     // order.
     let newest = |status: &str| {
@@ -223,7 +230,13 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         };
         notify(w, &viewer_for(by), id(by), notice)
     };
-    let join = queued.and_then(|queued| {
+    let shared_target = event
+        .as_ref()
+        .and_then(|_| {
+            queued.or_else(|| running.filter(|run| a.issue_id.is_none_or(|issue| text(run, "issueId") == Some(issue))))
+        })
+        .filter(|_| a.batch.is_none() && !fresh);
+    let join = queued.filter(|_| !shared).and_then(|queued| {
         // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
         let was = str_of(queued, "prompt");
         let joined = if !said.is_empty() && !was.ends_with(said.as_str()) {
@@ -243,7 +256,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         by,
         &SummonArgs {
             agent_id: id(agent).to_owned(),
-            prompt,
+            prompt: if shared_target.is_some() { prompt.clone() } else { std::mem::take(&mut prompt) },
             project_id: project_id
                 .clone()
                 .filter(|_| a.issue_id.is_some() || crate::access::sealed_run(ctx, by).is_none()),
@@ -255,10 +268,34 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             session: a.session.map(str::to_owned),
             ..SummonArgs::default()
         },
-        join.as_ref().map(|(r, prompt)| (*r, prompt.as_str())),
+        shared_target
+            .map(|run| (run, str_of(run, "prompt")))
+            .or_else(|| join.as_ref().map(|(r, prompt)| (*r, prompt.as_str()))),
     )?;
     let refused = match result {
         Ok(run_id) => {
+            if let (Some(event), Some(target)) = (&event, shared_target.filter(|target| id(target) == run_id)) {
+                let fragment = run_mentions::Mention {
+                    source: event.clone(),
+                    requester: id(by).to_owned(),
+                    addition: format!("\n\n{by_name} added:\n\n{said}"),
+                    prompt,
+                };
+                if run_mentions::append(w, target, &fragment)? {
+                    heard(
+                        &run_id,
+                        if queued.is_some() {
+                            "It was added to the run waiting to start."
+                        } else {
+                            "It will be picked up after the current run."
+                        },
+                    )?;
+                }
+                return Ok(true);
+            }
+            if let Some(event) = &event {
+                run_mentions::mark_source(w, &run_id, event)?;
+            }
             if join.is_some_and(|(r, _)| id(r) == run_id) {
                 heard(&run_id, "It was added to the run waiting to start.")?;
                 return Ok(true);
@@ -373,15 +410,16 @@ fn conversation_runs(
     ctx: &Ctx,
     w: &Write,
     agent_id: &str,
+    by: &Doc,
     issue_ids: &[&str],
     root_id: Option<&str>,
     channel: Option<&Doc>,
-    visible: impl Fn(&Doc) -> AppResult<bool>,
 ) -> AppResult<Vec<Doc>> {
+    let ac = access(ctx, w, by);
     let viewer = anyone();
     let failed = RefCell::new(None);
     let keep = |_: &Viewer, r: &Doc| {
-        visible(r).unwrap_or_else(|e| {
+        ac.run_visible(r).unwrap_or_else(|e| {
             failed.borrow_mut().get_or_insert(e);
             false
         })
@@ -392,6 +430,8 @@ fn conversation_runs(
             found.push(r);
         }
     };
+    let workspace_id = str_of(by, "workspaceId");
+    let shared = shared_workspace(w, workspace_id)?;
     for issue_id in issue_ids {
         for status in ["queued", "running"] {
             let runs = Index::get(Table::Runs, "by_issueId_and_agentId_and_status_and_order")?
@@ -402,6 +442,16 @@ fn conversation_runs(
             for r in take_visible(walk, &viewer, 50, &keep, Some(500)).0 {
                 add(r.into_inner());
             }
+        }
+        if shared {
+            for run in shared_live_links(w, workspace_id, agent_id, issue_id, None, 500)?
+                .into_iter()
+                .filter(|run| keep(&viewer, run))
+                .take(50)
+            {
+                add(run);
+            }
+            continue;
         }
         let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
             .eq("issueId", *issue_id)
@@ -505,6 +555,9 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
         })
     };
     let order = order_of(run);
+    let shared = shared_workspace(w, str_of(run, "workspaceId"))?;
+    // Shared redemption rechecks the same issues after reservation has marked this run running.
+    let other_running = |_: &Viewer, candidate: &Doc| !shared || id(candidate) != id(run);
     for issue_id in mine {
         let runs = |status: &str| {
             Ok::<_, AppError>(
@@ -514,7 +567,7 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
                     .eq("status", status),
             )
         };
-        if !w.walk(&runs("running")?, Order::Asc, None)?.visible_take(&viewer, &all, 1).is_empty() {
+        if !w.walk(&runs("running")?, Order::Asc, None)?.visible_take(&viewer, &other_running, 1).is_empty() {
             return Ok(true);
         }
         // Later runs wait for this one, so only runs and rows up to its order are read. Ended-run rows
@@ -532,6 +585,14 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
             return Ok(true);
         }
         read.set(0);
+        if shared {
+            let linked =
+                shared_live_links(w, str_of(run, "workspaceId"), str_of(run, "agentId"), &issue_id, Some(order), 501)?;
+            if linked.len() > 500 || linked.iter().any(|parent| ahead(Some(parent))) {
+                return Ok(true);
+            }
+            continue;
+        }
         let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
             .eq("issueId", issue_id.as_str())
             .eq("agentId", str_of(run, "agentId"))
@@ -630,6 +691,12 @@ fn on_any_run(w: &Write, agent_id: &str, issue_id: &str) -> AppResult<bool> {
             return Ok(true);
         }
     }
+    if let Some(issue) = w.get(Table::Issues, issue_id)? {
+        let workspace = str_of(&issue, "workspaceId");
+        if shared_workspace(w, workspace)? {
+            return Ok(!shared_live_links(w, workspace, agent_id, issue_id, None, 1)?.is_empty());
+        }
+    }
     // takeVisible(rows, 1, liveRunOf, 500): at most 500 rows are read, and the first live one ends it.
     let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
         .eq("issueId", issue_id)
@@ -704,6 +771,56 @@ pub(crate) fn tell_left(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
         ..Notice::default()
     };
     notify(w, &anyone(), str_of(run, "requestedBy"), notice)
+}
+
+/// Shared links remain durable while the parent is absent or terminal. SQL joins the live
+/// projection before the scan budget so dormant links cannot hide older live runs.
+pub(super) fn shared_live_links(
+    w: &Write,
+    workspace: &str,
+    agent: &str,
+    issue: &str,
+    bound: Option<f64>,
+    limit: usize,
+) -> anyhow::Result<Vec<Doc>> {
+    let mut select = w.conn().prepare_cached(
+        "select r.id from runIssues li
+         join runs r on r.id = li.doc ->> '$.runId'
+         where li.ix_issueId_t = 4 and li.ix_issueId_v = ?1
+           and li.ix_agentId_t = 4 and li.ix_agentId_v = ?2
+           and li.doc ->> '$.workspaceId' = ?3
+           and r.doc ->> '$.workspaceId' = ?3 and r.doc ->> '$.agentId' = ?2
+           and r.doc ->> '$.status' in ('queued', 'running')
+           and (?4 is null or li.ix_runOrder_v <= ?4)
+         group by r.id order by max(li.ix_runOrder_v) desc, r.id desc limit ?5",
+    )?;
+    let ids = select
+        .query_map((issue, agent, workspace, bound, limit), |row| row.get::<_, String>(0))?
+        .collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+    let mut runs = Vec::new();
+    for id in ids {
+        if let Some(run) = w.get(Table::Runs, &id)? {
+            runs.push(run);
+        }
+    }
+    Ok(runs)
+}
+
+fn mention_event(w: &Write, addressed: &Addressed<'_>, by: &Doc) -> AppResult<Option<String>> {
+    if let Some(message) = addressed.message_id {
+        return Ok(is_id_of(message, Table::Messages).then(|| message.to_owned()));
+    }
+    let (Some(issue), Some(comment)) = (addressed.issue_id, addressed.comment) else { return Ok(None) };
+    let range = Index::get(Table::IssueActivity, "by_issueId")?.eq("issueId", issue);
+    let event = take_rows(w.walk(&range, Order::Desc, None)?, 1).pop();
+    // Issue writes append the exact comment activity immediately before calling this hook.
+    Ok(event
+        .filter(|event| {
+            str_of(event, "kind") == "comment"
+                && str_of(event, "body") == comment
+                && str_of(event, "authorId") == id(by)
+        })
+        .map(|event| id(&event).to_owned()))
 }
 
 // TS: hub/convex/lib/agentHooks.ts:311

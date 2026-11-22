@@ -21,6 +21,13 @@ pub(super) static SCHEMA: Schema = Schema {
                   create view merge_ops as select * from ops
                     where not exists (select 1 from ignored_nul_ops where ignored_nul_ops.hlc = ops.hlc);",
         },
+        Migration {
+            name: "normalizeText/003-sync-exclusions-v2",
+            sql: "create table legacy_sync_exclusions (op_id blob primary key) without rowid;
+                  insert into legacy_sync_exclusions
+                    select op.op_id from ignored_nul_ops marker
+                      join legacy_sync_ops op on op.hlc = marker.hlc;",
+        },
     ],
     indexes: &[],
 };
@@ -93,6 +100,123 @@ pub(crate) fn run(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const JOURNAL: &str = "slice/004-sync-journal-v2";
+    const EXCLUSIONS: &str = "normalizeText/003-sync-exclusions-v2";
+
+    #[test]
+    fn encrypted_legacy_journal_preserves_normalized_cells_and_backfills_exclusions() {
+        for already_normalized in [false, true] {
+            let path = crate::temp_db("upgrade-sync-journal");
+            let key = [3u8; 32];
+            let old = crate::Store::open(&path, &key).unwrap();
+            let row_id = "zx700000000000000000000000000khk";
+            let created = "0000000000001-000000-0000000000000002";
+            let whole = "0000000000001-000001-0000000000000002";
+            let excluded = "0000000000001-000002-0000000000000002";
+            old.write(|w| {
+                w.conn().execute_batch(
+                    "drop view legacy_sync_origins;
+                     drop view legacy_sync_ops;
+                     drop table legacy_sync_exclusions;
+                     drop table sync_origins_v2;
+                     drop table sync_journal_v2;",
+                )?;
+                w.conn().execute("delete from migrations where name in (?1, ?2)", [JOURNAL, EXCLUSIONS])?;
+                let legacy_body = json!({"values":{"keep":null,"bad\0key":"legacy"}});
+                let clean_body = json!({"values":{"keep":null}});
+                let body = if already_normalized { clean_body } else { legacy_body };
+                w.conn().execute("insert into databaseRows values (?1, 1, ?2)", (row_id, body.to_string()))?;
+                let mut insert =
+                    w.conn().prepare("insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, ?4, ?5)")?;
+                for (hlc, field, value) in [
+                    (created, "_creationTime", "1"),
+                    (whole, "values", r#"{"keep":null}"#),
+                    (excluded, "values.bad\0key", r#""legacy""#),
+                ] {
+                    insert.execute((hlc, Table::DatabaseRows.number(), row_id, field, value))?;
+                }
+                if already_normalized {
+                    w.conn().execute("insert into ignored_nul_ops values (?1)", [excluded])?;
+                } else {
+                    w.conn().execute_batch("drop view merge_ops; drop table ignored_nul_ops;")?;
+                    w.conn().execute("delete from migrations where name in (?1, ?2)", [NAME, SKIP_KEYS])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let history = old.ops_since(0, 10).unwrap();
+            drop(old);
+
+            let mut migration_times = None;
+            for _ in 0..2 {
+                let store = crate::Store::open(&path, &key).unwrap();
+                assert_eq!(store.ops_since(0, 10).unwrap(), history);
+                store
+                    .read(|r| {
+                        let doc = r.get(Table::DatabaseRows, row_id)?.unwrap();
+                        assert_eq!(doc["values"], json!({"keep": null}));
+                        let hint: String = r.conn().query_row(
+                            "select creation_hlc from legacy_sync_origins where tbl = ?1 and id = ?2",
+                            (Table::DatabaseRows.number(), row_id),
+                            |row| row.get(0),
+                        )?;
+                        assert_eq!(hint, created);
+                        let id: Vec<u8> =
+                            r.conn().query_row("select op_id from legacy_sync_exclusions", [], |r| r.get(0))?;
+                        let golden =
+                            format!(r#"[1,"{excluded}",10111,"{row_id}","values.bad\u0000key","226C656761637922"]"#);
+                        assert_eq!(id, golden.as_bytes());
+                        let excluded_fields: Vec<String> = r
+                            .conn()
+                            .prepare("select field from legacy_sync_ops join legacy_sync_exclusions using (op_id)")?
+                            .query_map([], |row| row.get(0))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        assert_eq!(excluded_fields, ["values.bad\0key"]);
+                        let journal_size: u64 =
+                            r.conn().query_row("select count(*) from sync_journal_v2", [], |row| row.get(0))?;
+                        assert_eq!(journal_size, 0);
+                        let named_times = r
+                            .conn()
+                            .prepare("select at from migrations where name in (?1, ?2) order by name")?
+                            .query_map([JOURNAL, EXCLUSIONS], |row| row.get::<_, f64>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        assert_eq!(named_times.len(), 2);
+                        if let Some(times) = &migration_times {
+                            assert_eq!(&named_times, times);
+                        }
+                        migration_times = Some(named_times);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn journal_records_a_required_migration_for_older_readers() {
+        let path = crate::temp_db("sync-journal-reader-floor");
+        let key = [3u8; 32];
+        let store = crate::Store::open(&path, &key).unwrap();
+        store
+            .write(|w| {
+                // The previous reader runs the same unknown-name check, without this name in its
+                // registry. Use an unknown alias to exercise that refusal through the normal opener.
+                assert_eq!(
+                    w.conn().execute(
+                        "update migrations set name = ?1 where name = ?2",
+                        ["slice/999-sync-journal-required", JOURNAL]
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let error = crate::Store::open(&path, &key).err().expect("old reader accepted a newer journal");
+        assert!(error.to_string().starts_with(crate::WRITTEN_BY_NEWER), "{error}");
+        assert!(error.to_string().contains("slice/999-sync-journal-required"), "{error}");
+    }
 
     #[test]
     fn normalization_does_not_rewrite_a_literal_escape() {

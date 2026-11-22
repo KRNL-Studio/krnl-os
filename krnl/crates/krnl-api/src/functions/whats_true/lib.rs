@@ -1,9 +1,9 @@
 //! What a project's what's true? link needs (TS: hub/convex/lib/whatsTrue.ts): the deployment's settings, the
 //! seal, the commands KRNL OS may send with a product's token, and what each docs tool passes on.
 //!
-//! The seal's key is the one native seam (D5, krnl/DECISIONS.md): `sealing_key` has none for now, so sealing
-//! and opening answer `not_configured` as today's backend does with `WHATS_TRUE_ENCRYPTION_KEY` unset.
+//! Native seals credentials with a profile-local key and stores them outside the replicated link.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::time::Duration;
 
@@ -13,10 +13,13 @@ use base64::engine::general_purpose::{GeneralPurpose, NO_PAD, STANDARD};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use krnl_core::{AppError, AppResult};
+use krnl_store::rusqlite::{params, OptionalExtension};
+use krnl_store::{Doc, Read as StoreRead, Write};
 use serde_json::{Map, Value};
 use sha2::Sha256;
 
 use crate::functions::js::{js_len, js_slice, js_trim};
+use crate::functions::str_of;
 use crate::outbound::{Failure, Request, Response, ResponseFailure, MAX_BODY};
 use crate::App;
 
@@ -254,79 +257,38 @@ impl Drop for TestKey {
     }
 }
 
-#[cfg(test)]
-static WORKSPACE_TEST_KEYS: std::sync::Mutex<Vec<(String, [u8; 32])>> = std::sync::Mutex::new(Vec::new());
-
-/// A workspace's test key, also visible on the blocking threads that serve HTTP.
-#[cfg(test)]
-pub(crate) struct WorkspaceTestKey(String);
-
-#[cfg(test)]
-impl WorkspaceTestKey {
-    pub(crate) fn set(workspace: &str) -> Self {
-        let mut keys = WORKSPACE_TEST_KEYS.lock().unwrap();
-        assert!(!keys.iter().any(|(ws, _)| ws == workspace));
-        keys.push((workspace.to_owned(), rand::random()));
-        Self(workspace.to_owned())
+/// TS: lib/whatsTrue.ts:154 canSeal. Enrolled profiles can configure a device credential.
+pub(super) fn can_seal(app: &App, r: &StoreRead, workspace: &str, link: Option<&Doc>) -> AppResult<bool> {
+    if legacy_key(app).is_some() || crate::functions::doc_content::shared_workspace(r, workspace)? {
+        return Ok(true);
     }
+    link.map_or(Ok(false), |link| is_configured(app, r, link))
 }
 
-#[cfg(test)]
-impl Drop for WorkspaceTestKey {
-    fn drop(&mut self) {
-        WORKSPACE_TEST_KEYS.lock().unwrap().retain(|(ws, _)| ws != &self.0);
-    }
-}
-
-/// D5: the key that seals a workspace's what's true? tokens (TS: WHATS_TRUE_ENCRYPTION_KEY, one per
-/// deployment). None for now: a key is to come from the workspace's sync scope key, which every member device
-/// holds, so a link made on one device opens on another.
-fn sealing_key(_workspace: &str) -> Option<[u8; 32]> {
-    #[cfg(test)]
-    {
-        if let Some(key) = TEST_KEY.with(std::cell::Cell::get) {
-            return Some(key);
-        }
-        WORKSPACE_TEST_KEYS.lock().unwrap().iter().find(|(ws, _)| ws == _workspace).map(|(_, key)| *key)
-    }
-    #[cfg(not(test))]
-    None
-}
-
-/// TS: lib/whatsTrue.ts:154 canSeal. Whether this KRNL OS can hold a what's true? token at all. Until it can,
-/// no project can link docs.
-pub(crate) fn can_seal(workspace: &str) -> bool {
-    sealing_key(workspace).is_some()
-}
-
-/// TS: lib/whatsTrue.ts:157, what sealing or opening says with no key.
-fn no_key() -> AppError {
+pub(super) fn no_sealing_key() -> AppError {
     AppError::app("not_configured", "what's true? encryption is not configured on this KRNL OS")
-}
-
-/// TS: lib/whatsTrue.ts:155-159 encryptionKey.
-fn encryption_key(workspace: &str) -> AppResult<[u8; 32]> {
-    sealing_key(workspace).ok_or_else(no_key)
 }
 
 /// TS: lib/whatsTrue.ts:160-167 seal. The token, sealed to one project: a copy moved to another project does
 /// not open. `iv.tag.body`, each in base64.
-pub(crate) fn seal(workspace: &str, token: &str, project_id: &str) -> AppResult<String> {
-    let key = encryption_key(workspace)?;
+fn seal_with(key: [u8; 32], token: &str, binding: &str) -> AppResult<String> {
     let iv: [u8; 12] = rand::random();
     let sealed = Aes256Gcm::new(&key.into())
-        .encrypt(&iv.into(), Payload { msg: token.as_bytes(), aad: project_id.as_bytes() })
+        .encrypt(&iv.into(), Payload { msg: token.as_bytes(), aad: binding.as_bytes() })
         .map_err(|_| AppError::Internal(anyhow::anyhow!("sealing a what's true? token failed")))?;
     let (body, tag) = sealed.split_at(sealed.len() - 16);
     Ok([&iv[..], tag, body].map(|b| STANDARD.encode(b)).join("."))
 }
 
+#[cfg(test)]
+pub(super) fn seal_legacy_fixture(key: [u8; 32], token: &str, project: &str) -> AppResult<String> {
+    seal_with(key, token, project)
+}
+
 /// TS: lib/whatsTrue.ts:168-174 unseal. The decoder reads the seal, then the decipher authenticates
 /// it to this project and key.
-pub(crate) fn unseal(workspace: &str, value: &str, project_id: &str) -> AppResult<String> {
+fn unseal_with(key: [u8; 32], value: &str, binding: &str) -> AppResult<String> {
     let broken = || AppError::Internal(anyhow::anyhow!("a sealed what's true? token does not open"));
-    // Reading the value never fails in TS (`Buffer.from` is lenient), so a missing key is the first refusal.
-    let key = encryption_key(workspace)?;
     let mut parts = value.split('.').map(decode_node_base64);
     let mut next = || parts.next().ok_or_else(broken)?.map_err(|_| broken());
     let (iv, tag, body) = (next()?, next()?, next()?);
@@ -335,7 +297,7 @@ pub(crate) fn unseal(workspace: &str, value: &str, project_id: &str) -> AppResul
         return Err(broken());
     }
     let opened = Aes256Gcm::new(&key.into())
-        .decrypt(&iv.into(), Payload { msg: &[body.as_slice(), tag.as_slice()].concat(), aad: project_id.as_bytes() })
+        .decrypt(&iv.into(), Payload { msg: &[body.as_slice(), tag.as_slice()].concat(), aad: binding.as_bytes() })
         .map_err(|_| broken())?;
     Ok(String::from_utf8_lossy(&opened).into_owned())
 }
@@ -362,13 +324,121 @@ fn decode_node_base64(part: &str) -> Result<Vec<u8>, base64::DecodeError> {
     DECODER.decode(clean)
 }
 
-/// A link's token, opened from its credential (TS: `unseal(link.credential, projectId)`, whatsTrue.ts:466 and
-/// :558). A link an import brought has no credential (D6): it answers as a KRNL OS with no key does.
-pub(crate) fn open(workspace: &str, credential: Option<&str>, project_id: &str) -> AppResult<String> {
-    match credential {
-        Some(credential) => unseal(workspace, credential, project_id),
-        None => Err(no_key()),
+/// The agent authorization path identifies a project link before it dispatches a command.
+pub(crate) struct ProjectCredential<'a> {
+    workspace: &'a str,
+    project: &'a str,
+}
+
+pub(crate) fn open<'a>(
+    workspace: &'a str,
+    _inline_credential: Option<&str>,
+    project: &'a str,
+) -> AppResult<ProjectCredential<'a>> {
+    Ok(ProjectCredential { workspace, project })
+}
+
+pub(crate) trait CommandCredential {
+    fn resolve(&self, app: &App, origin: &str) -> AppResult<Cow<'_, str>>;
+}
+
+impl<T: AsRef<str> + ?Sized> CommandCredential for T {
+    fn resolve(&self, _app: &App, _origin: &str) -> AppResult<Cow<'_, str>> {
+        Ok(Cow::Borrowed(self.as_ref()))
     }
+}
+
+impl CommandCredential for ProjectCredential<'_> {
+    fn resolve(&self, app: &App, origin: &str) -> AppResult<Cow<'_, str>> {
+        app.store
+            .write(|w| {
+                let link = super::link_of(w, self.workspace, self.project)?
+                    .filter(|link| str_of(link, "workspaceId") == self.workspace && str_of(link, "origin") == origin)
+                    .ok_or_else(configure_here)?;
+                Ok(Cow::Owned(open_and_upgrade(app, w, &link)?))
+            })
+            .map_err(crate::rpc::app_error)
+    }
+}
+
+fn local_key(r: &StoreRead) -> anyhow::Result<[u8; 32]> {
+    Ok(r.conn().query_row("select secret from productSealingKey where singleton = 1", [], |row| row.get(0))?)
+}
+
+fn binding(link: &Doc) -> String {
+    serde_json::json!(["docs", link["_id"], link["projectId"], link["productId"], link["origin"]]).to_string()
+}
+
+pub(super) fn save_local(w: &Write, link: &Doc, token: &str, token_id: Option<&str>) -> AppResult<()> {
+    let credential = seal_with(local_key(w)?, token, &binding(link))?;
+    w.conn()
+        .execute(
+            "insert into productCredentials values ('docs', ?1, ?2, ?3, ?4, ?5, 0)
+         on conflict do update set credential = excluded.credential, tokenId = excluded.tokenId, legacy = 0",
+            params![str_of(link, "_id"), str_of(link, "productId"), str_of(link, "origin"), credential, token_id],
+        )
+        .map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+pub(super) fn open_local(app: &App, r: &StoreRead, link: &Doc) -> AppResult<String> {
+    Ok(read_credential(app, r, link)?.0)
+}
+
+pub(super) fn open_and_upgrade(app: &App, w: &Write, link: &Doc) -> AppResult<String> {
+    let (token, legacy, token_id) = read_credential(app, w, link)?;
+    if legacy {
+        save_local(w, link, &token, token_id.as_deref())?;
+    }
+    Ok(token)
+}
+
+fn read_credential(app: &App, r: &StoreRead, link: &Doc) -> AppResult<(String, bool, Option<String>)> {
+    let row: Option<(String, bool, Option<String>)> = r
+        .conn()
+        .query_row(
+            "select credential, legacy, tokenId from productCredentials
+         where integration = 'docs' and ownerId = ?1 and productId = ?2 and origin = ?3",
+            params![str_of(link, "_id"), str_of(link, "productId"), str_of(link, "origin")],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    let Some((credential, legacy, token_id)) = row else {
+        let device = str_of(link, "credentialMode") == "device"
+            || crate::functions::doc_content::shared_workspace(r, str_of(link, "workspaceId"))?;
+        return Err(if device { configure_here() } else { no_sealing_key() });
+    };
+    let token = if !legacy {
+        unseal_with(local_key(r)?, &credential, &binding(link)).map_err(|_| configure_here())?
+    } else if is_product_token(&credential) {
+        credential
+    } else {
+        let key = legacy_key(app).ok_or_else(configure_here)?;
+        unseal_with(key, &credential, str_of(link, "projectId")).map_err(|_| configure_here())?
+    };
+    Ok((token, legacy, token_id))
+}
+
+fn legacy_key(app: &App) -> Option<[u8; 32]> {
+    #[cfg(test)]
+    if let Some(key) = TEST_KEY.with(std::cell::Cell::get) {
+        return Some(key);
+    }
+    let raw = app.outbound.env("WHATS_TRUE_ENCRYPTION_KEY")?;
+    decode_node_base64(&raw).ok()?.try_into().ok()
+}
+
+pub(super) fn is_configured(app: &App, r: &StoreRead, link: &Doc) -> AppResult<bool> {
+    match open_local(app, r, link) {
+        Ok(_) => Ok(true),
+        Err(AppError::App { code: "not_configured", .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn configure_here() -> AppError {
+    AppError::app("not_configured", "Configure this what's true? link on this device")
 }
 
 /// TS: lib/whatsTrue.ts:176 Answer: what's true?'s own answer to a command. `Ok(None)` is an answer whose
@@ -418,10 +488,10 @@ fn decode_answer(response: &mut Response) -> Option<()> {
 /// TS: lib/whatsTrue.ts:179-210 remote. One command to a linked product, with its token, through what's
 /// true?'s own dispatcher (`POST {origin}/api/command`). The answer is what's true?'s, checked for shape: its
 /// errors are about the product's docs and are passed on as they are.
-pub(crate) fn remote(
+pub(crate) fn remote<T: CommandCredential + ?Sized>(
     app: &App,
     origin: &str,
-    token: &str,
+    token: &T,
     command: &str,
     args: Map<String, Value>,
 ) -> AppResult<Answer> {
@@ -432,6 +502,7 @@ pub(crate) fn remote(
     // device, so the origin is checked against this device's list at every send, as what changed?'s
     // `remote` does (krnl/DECISIONS.md, "a what's true? link's origin is checked at every send").
     let origin = service_origin(origin, &approved_origins(app.outbound.env("WHATS_TRUE_ORIGINS").as_deref()))?;
+    let token = token.resolve(app, &origin)?;
     let unreachable = || AppError::app("service_unreachable", messages::UNREACHABLE);
     let not_whats_true = || AppError::app("service_unreachable", messages::NOT_WHATS_TRUE);
     // `JSON.stringify({ command, args })`, `command` first.

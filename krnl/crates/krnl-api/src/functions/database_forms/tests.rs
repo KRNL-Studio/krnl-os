@@ -953,7 +953,7 @@ fn the_form_functions_refuse_an_unknown_form_and_too_many_watchers() {
     assert!(listed["token"].is_string());
     assert!(listed.get("tokenHash").is_none());
     let stored = f.w.app.store.read(|r| r.get(Table::DatabaseForms, &f.form)).unwrap().unwrap();
-    assert_eq!(stored["tokenHash"], json!(sha256(listed["token"].as_str().unwrap())));
+    assert!(stored.get("token").is_none() && stored.get("tokenHash").is_none());
 }
 
 // Not in TS: rows that name no workspace (an import's, say) are never the same workspace, so a publisher and

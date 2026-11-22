@@ -175,6 +175,13 @@ pub(super) fn project_or_new(ctx: &Ctx, w: &Write, me: &Doc, reference: &str, cr
 
 /// The issue a project's number names. TS: lib/issueKeys.ts:6 issueAt
 pub(crate) fn issue_at(r: &Read, project_id: &str, number: f64) -> AppResult<Option<Doc>> {
+    if r.sync_capture_device_v2()?.is_some() {
+        if number.fract() != 0.0 || !(1.0..=((1_u64 << 53) - 1) as f64).contains(&number) {
+            return Ok(None);
+        }
+        let Some(project) = r.get(Table::Projects, project_id)? else { return Ok(None) };
+        return Ok(r.shared_numbered_issue(&project, number as i64)?);
+    }
     let range = Index::get(Table::Issues, "by_projectId_and_number")?
         .eq("projectId", project_id)
         .eq("number", js_number(number));

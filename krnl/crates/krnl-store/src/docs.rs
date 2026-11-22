@@ -1,11 +1,18 @@
 //! Rows as JSON documents in the shape the UI already knows (`_id`, `_creationTime`, then fields),
 //! read by id or walked along an index, and written through the change log.
 
-use anyhow::{bail, Result};
+use std::collections::BTreeMap;
+
+use anyhow::{bail, ensure, Context, Result};
 use krnl_core::access::Walk;
+use krnl_core::sync_types::{
+    Change, Field, ImportOrigin, Operation, Placement, RowMutation, RowOrigin, TransactionId, TypedRowId, WriteKind,
+    FORMAT,
+};
 use krnl_core::{new_id, table_number_of, Table};
 use rusqlite::types::Value as Sql;
 use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::index::IndexScan;
@@ -13,6 +20,58 @@ use crate::ops::{key_field, merged_per_key, TOMBSTONE};
 use crate::{track, Read, Write};
 
 pub type Doc = Map<String, Value>;
+
+pub(crate) const OUTBOX_PLAN_MIGRATION: crate::schema::Migration = crate::schema::Migration {
+    name: "sync/005-outbox-plan-v2",
+    sql: "create table sync_outbox_plan_v2 (
+              seq integer primary key references sync_outbox_v2, plan blob not null
+          ) without rowid;",
+};
+
+/// Encrypted local outbox data. The sender resolves placement and filters each field through
+/// signed policy before building a wire envelope. These snapshots must stay on the device.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedV2Mutation {
+    format: u16,
+    pub mutation: RowMutation,
+    pub before: Option<Doc>,
+    pub after: Option<Doc>,
+}
+
+impl CapturedV2Mutation {
+    fn decode(text: &str) -> Result<Self> {
+        let record: Self = serde_json::from_str(text)?;
+        ensure!(record.format == FORMAT, "unsupported sync outbox format {}", record.format);
+        Ok(record)
+    }
+}
+
+/// Edges are rebuilt from relation cells. Keep the core table's archive classification
+/// so older exports can still be read and their kept rows can be promoted.
+pub(crate) fn local_write_table(table: Table) -> bool {
+    table.is_local() || table == Table::DatabaseRelationEdges
+}
+
+/// Translate a materialized document into the sync field vocabulary. A database row's cell
+/// object is structural, including when empty. Its individual cells carry values or clears.
+pub(crate) fn sync_fields(table: Table, doc: &Doc) -> Result<BTreeMap<Field, &Value>> {
+    let mut fields = BTreeMap::new();
+    for (key, value) in doc {
+        if merged_per_key(table, key) {
+            let cells = value.as_object().context("sync database row values must be an object")?;
+            fields.extend(cells.iter().map(|(key, value)| (Field::Cell(key.clone()), value)));
+        } else if !key.starts_with('_') || key == "_creationTime" {
+            fields.insert(Field::Column(key.clone()), value);
+        }
+    }
+    if table == Table::DatabaseRows {
+        static PRESENT: Value = Value::Bool(true);
+        static ABSENT: Value = Value::Bool(false);
+        fields.insert(Field::ValuesPresent, if doc.contains_key("values") { &PRESENT } else { &ABSENT });
+    }
+    Ok(fields)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
@@ -325,6 +384,108 @@ impl Iterator for Scan<'_, '_> {
 }
 
 impl<'c> Read<'c> {
+    /// Remove local computed state before a database image can enter the outbox or a seed.
+    pub(crate) fn portable_sync_image(&self, table: Table, doc: &Doc) -> Result<Doc> {
+        let mut portable = doc.clone();
+        match table {
+            Table::Databases => {
+                for field in ["storedComputed", "computedRelations", "computedLeases", "timeRefreshAt"] {
+                    portable.remove(field);
+                }
+            }
+            Table::DatabaseRows => {
+                portable.remove("computedErrors");
+                if let (Some(database), Some(cells)) = (
+                    doc.get("databaseId").and_then(Value::as_str),
+                    portable.get_mut("values").and_then(Value::as_object_mut),
+                ) {
+                    let database = self.get_untracked(Table::Databases, database)?;
+                    if let Some(properties) =
+                        database.as_ref().and_then(|d| d.get("properties")).and_then(Value::as_array)
+                    {
+                        let inputs: std::collections::BTreeSet<_> = properties
+                            .iter()
+                            .filter(|p| !matches!(p.get("type").and_then(Value::as_str), Some("formula" | "rollup")))
+                            .filter_map(|p| p.get("id").and_then(Value::as_str))
+                            .collect();
+                        // A removed property can still have a cache cell until the projector runs.
+                        cells.retain(|id, _| inputs.contains(id.as_str()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(portable)
+    }
+
+    pub fn sync_capture_device_v2(&self) -> Result<Option<[u8; 32]>> {
+        let encoded: Option<String> = self
+            .conn
+            .prepare_cached("select value from meta where key = 'sync_capture_v2'")?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        encoded
+            .map(|text| {
+                let mut device = [0; 32];
+                hex::decode_to_slice(text, &mut device)?;
+                Ok(device)
+            })
+            .transpose()
+    }
+
+    /// Page by committed transaction so a cursor can never split a multi-row write.
+    pub fn sync_outbox_v2(&self, after: i64, limit: u32) -> Result<BTreeMap<i64, Vec<CapturedV2Mutation>>> {
+        if self.sync_capture_device_v2()?.is_none() {
+            return Ok(BTreeMap::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "select seq, mutation from sync_outbox_rows_v2 where seq in
+               (select seq from sync_outbox_v2 where seq > ?1 order by seq limit ?2)
+             order by seq, tbl, id",
+        )?;
+        let mut query = stmt.query((after, limit))?;
+        let mut out = BTreeMap::<_, Vec<_>>::new();
+        while let Some(row) = query.next()? {
+            out.entry(row.get(0)?).or_default().push(CapturedV2Mutation::decode(&row.get::<_, String>(1)?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn sync_outbox_transaction_v2(&self, id: TransactionId) -> Result<Option<(i64, Vec<CapturedV2Mutation>)>> {
+        let seq: Option<i64> = self
+            .conn
+            .prepare_cached("select seq from sync_outbox_v2 where transaction_id = ?1")?
+            .query_row([id.0], |r| r.get(0))
+            .optional()?;
+        let Some(seq) = seq else { return Ok(None) };
+        let rows = self.sync_outbox_v2(seq - 1, 1)?.remove(&seq).unwrap_or_default();
+        Ok(Some((seq, rows)))
+    }
+
+    /// For an outbox transaction captured before routing plans existed, a dependency's
+    /// next captured before image can recover a later local update or deletion.
+    pub fn next_sync_before_v2(&self, after: i64, row: &TypedRowId) -> Result<Option<Option<Doc>>> {
+        let record: Option<String> = self
+            .conn
+            .prepare_cached(
+                "select mutation from sync_outbox_rows_v2 where seq > ?1 and tbl = ?2 and id = ?3 order by seq limit 1",
+            )?
+            .query_row((after, row.table().number(), row.id()), |r| r.get(0))
+            .optional()?;
+        record.as_deref().map(|text| Ok(CapturedV2Mutation::decode(text)?.before)).transpose()
+    }
+
+    pub fn sync_outbox_plan_v2(&self, seq: i64) -> Result<Option<Vec<u8>>> {
+        if !self.has_v2_migration(&OUTBOX_PLAN_MIGRATION)? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .prepare_cached("select plan from sync_outbox_plan_v2 where seq = ?1")?
+            .query_row([seq], |r| r.get(0))
+            .optional()?)
+    }
+
     /// One row by id, if it is in `table`.
     pub fn get(&self, table: Table, id: &str) -> Result<Option<Doc>> {
         let doc = self.get_untracked(table, id)?;
@@ -485,25 +646,249 @@ impl Iterator for Tracked<'_, '_> {
 }
 
 impl<'c> Write<'c> {
+    /// Enable capture after the caller has pinned the workspace and installed its baseline.
+    /// The identity is the enrolled device public ID, independent of the legacy HLC namespace.
+    pub fn enable_sync_capture_v2(&self, device: [u8; 32]) -> Result<()> {
+        self.ensure_baseline_writable_v2()?;
+        self.enable_sync_capture_after_baseline_v2(device)
+    }
+
+    pub(crate) fn enable_sync_capture_after_baseline_v2(&self, device: [u8; 32]) -> Result<()> {
+        if let Some(previous) = self.sync_capture_device_v2()? {
+            ensure!(previous == device, "sync capture is already bound to a different device");
+        } else {
+            self.sync_atomic(|| {
+                self.install_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)?;
+                self.conn
+                    .execute("insert into meta (key, value) values ('sync_capture_v2', ?1)", [hex::encode(device)])?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn save_sync_outbox_plan_v2(&self, seq: i64, plan: &[u8]) -> Result<()> {
+        self.install_v2_migration(&OUTBOX_PLAN_MIGRATION)?;
+        self.conn.prepare_cached("insert into sync_outbox_plan_v2 values (?1, ?2)")?.execute((seq, plan))?;
+        Ok(())
+    }
+
+    fn capture_sync_change(
+        &self,
+        table: Table,
+        id: &str,
+        before: Option<&Doc>,
+        after: Option<&Doc>,
+        import: Option<ImportOrigin>,
+    ) -> Result<()> {
+        if local_write_table(table) || self.local_projection.get() {
+            return Ok(());
+        }
+        let Some(device) = self.sync_capture_device_v2()? else { return Ok(()) };
+        let before = before.map(|doc| self.portable_sync_image(table, doc)).transpose()?;
+        let after = after.map(|doc| self.portable_sync_image(table, doc)).transpose()?;
+        let mut changes = Vec::new();
+        if let Some(after) = &after {
+            let old = before.as_ref().map(|doc| sync_fields(table, doc)).transpose()?.unwrap_or_default();
+            let new = sync_fields(table, after)?;
+            for (field, value) in &new {
+                if let Some(previous) = old.get(field) {
+                    if serde_json::to_string(previous)? == serde_json::to_string(value)? {
+                        continue;
+                    }
+                }
+                changes.push(Change::Set { field: field.clone(), value: (*value).clone() });
+            }
+            changes.extend(old.into_keys().filter(|key| !new.contains_key(key)).map(|field| Change::Clear { field }));
+        } else {
+            changes.push(Change::Delete);
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let row = TypedRowId::new(table, id.to_owned())?;
+        let transaction = *self.sync_transaction.get_or_init(|| TransactionId(rand::random()));
+        let origin = self.capture_origin(&row, device, transaction, before.is_none(), import)?;
+        let kind = if before.is_none() && matches!(origin, RowOrigin::Imported(_)) {
+            WriteKind::Baseline
+        } else {
+            WriteKind::User
+        };
+        let operations = changes
+            .into_iter()
+            .map(|change| Operation {
+                hlc: if kind == WriteKind::Baseline { Operation::BASELINE_CLOCK } else { self.tick() },
+                kind,
+                change,
+            })
+            .collect();
+        let mutation =
+            RowMutation { transaction, row, origin, placement: Placement { before: None, after: None }, operations };
+        ensure!(
+            matches!(self.record_v2_mutation(&mutation, false)?, crate::ops::V2Record::Recorded { waiting: false, .. }),
+            "local sync write needs a verified creation"
+        );
+        self.retain_sync_contribution_v2(&mutation, "local")?;
+        self.replace_sync_parent_links_v2(&mutation.row, after.as_ref())?;
+        let seq: i64 = self
+            .conn
+            .prepare_cached(
+                "insert into sync_outbox_v2 (transaction_id) values (?1)
+             on conflict (transaction_id) do update set transaction_id = excluded.transaction_id returning seq",
+            )?
+            .query_row([transaction.0], |r| r.get(0))?;
+        let stored: Option<String> = self
+            .conn
+            .prepare_cached("select mutation from sync_outbox_rows_v2 where seq = ?1 and tbl = ?2 and id = ?3")?
+            .query_row((seq, table.number(), id), |r| r.get(0))
+            .optional()?;
+        let captured = if let Some(stored) = stored {
+            let mut captured = CapturedV2Mutation::decode(&stored)?;
+            ensure!(captured.mutation.origin == mutation.origin, "sync write changed its row origin");
+            captured.mutation.operations.extend(mutation.operations);
+            captured.after = after;
+            captured
+        } else {
+            CapturedV2Mutation { format: FORMAT, mutation, before, after }
+        };
+        self.conn
+            .prepare_cached(
+                "insert into sync_outbox_rows_v2 values (?1, ?2, ?3, ?4)
+             on conflict (seq, tbl, id) do update set mutation = excluded.mutation",
+            )?
+            .execute((seq, table.number(), id, serde_json::to_string(&captured)?))?;
+        Ok(())
+    }
+
+    fn sync_promotion_blocked(&self, row: &TypedRowId) -> Result<bool> {
+        let eligible = self.eligible_operations_v2(row)?;
+        if !matches!(crate::ops::v2_creation(&eligible), crate::ops::V2Creation::Missing) {
+            return Ok(true);
+        }
+        let mut known = self.conn.prepare_cached(
+            "select exists(select 1 from sync_origins_v2 where tbl = ?1 and id = ?2 and origin = ?3)",
+        )?;
+        for entry in eligible.iter().filter(|entry| entry.operation.change == Change::Delete) {
+            if known.query_row((row.table().number(), row.id(), serde_json::to_string(&entry.origin)?), |r| {
+                r.get::<_, bool>(0)
+            })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn capture_origin(
+        &self,
+        row: &TypedRowId,
+        device: [u8; 32],
+        transaction: TransactionId,
+        creating: bool,
+        import: Option<ImportOrigin>,
+    ) -> Result<RowOrigin> {
+        if creating {
+            ensure!(!self.sync_promotion_blocked(row)?, "sync row already has an eligible creation origin");
+            let origin = import.map_or(RowOrigin::Created { device, transaction }, RowOrigin::Imported);
+            self.conn.prepare_cached("insert or ignore into sync_origins_v2 values (?1, ?2, ?3)")?.execute((
+                row.table().number(),
+                row.id(),
+                serde_json::to_string(&origin)?,
+            ))?;
+            Ok(origin)
+        } else {
+            let history = self.eligible_operations_v2(row)?;
+            let crate::ops::V2Creation::Established { origin, .. } = crate::ops::v2_creation(&history) else {
+                bail!("sync row needs one verified creation origin");
+            };
+            Ok(origin.clone())
+        }
+    }
+
+    fn sync_row_write<T>(&self, table: Table, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !local_write_table(table) {
+            self.ensure_baseline_writable_v2()?;
+        }
+        if !local_write_table(table) && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some() {
+            self.sync_atomic(f)
+        } else {
+            f()
+        }
+    }
+
+    fn note_row_change(
+        &self,
+        table: Table,
+        id: &str,
+        before: Option<&Doc>,
+        after: Option<&Doc>,
+        import: Option<ImportOrigin>,
+    ) -> Result<()> {
+        track::note_write(self, table, before, after)?;
+        self.capture_sync_change(table, id, before, after, import)
+    }
+
+    /// Restore shared field values hidden by device-local projections.
+    pub(crate) fn shared_before_v2(&self, table: Table, id: &str, doc: &Doc) -> Result<Doc> {
+        let mut shared = doc.clone();
+        if self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)? {
+            let mut query = self.conn.prepare_cached(
+                "select field, shared_value from sync_projection_fields_v2 where tbl = ?1 and id = ?2",
+            )?;
+            let mut rows = query.query((table.number(), id))?;
+            while let Some(row) = rows.next()? {
+                let field: String = row.get(0)?;
+                if let Some(value) = row.get::<_, Option<String>>(1)? {
+                    shared.insert(field, serde_json::from_str(&value)?);
+                } else {
+                    shared.remove(&field);
+                }
+            }
+        }
+        Ok(shared)
+    }
+
+    pub(crate) fn clear_projection_fields_v2(&self, table: Table, id: &str) -> Result<()> {
+        if self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)? {
+            self.conn
+                .prepare_cached("delete from sync_projection_fields_v2 where tbl = ?1 and id = ?2")?
+                .execute((table.number(), id))?;
+        }
+        Ok(())
+    }
+
+    fn remember_projection_fields_v2(&self, table: Table, id: &str, before: &Doc, after: &Doc) -> Result<()> {
+        if local_write_table(table) || !self.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)? {
+            return Ok(());
+        }
+        self.install_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)?;
+        let mut remember =
+            self.conn.prepare_cached("insert or ignore into sync_projection_fields_v2 values (?1, ?2, ?3, ?4)")?;
+        for key in before.keys().chain(after.keys().filter(|key| !before.contains_key(*key))) {
+            let old = before.get(key).map(serde_json::to_string).transpose()?;
+            if old != after.get(key).map(serde_json::to_string).transpose()? {
+                remember.execute((table.number(), id, key, old))?;
+            }
+        }
+        Ok(())
+    }
+
     /// A new row in `table` with these fields. Returns its id.
     pub fn insert(&self, table: Table, fields: Doc) -> Result<String> {
-        fields.keys().try_for_each(|k| own_field(table, k))?;
-        let id = new_id(table);
-        let created = self.created();
-        let mut body = body_of(&fields);
-        clean_fields(&mut body)?;
-        let text = Value::Object(body.clone()).to_string();
-        self.conn
-            .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
-            .execute(rusqlite::params![id, created, text])?;
-        let hlc = self.tick();
-        self.log(&hlc, table, &id, "_creationTime", Some(&created_value(created)))?;
-        for (k, v) in &body {
-            self.log_change(table, &id, k, None, Some(v))?;
-        }
-        let doc = row_to_doc(id.clone(), created, &text)?;
-        track::note_write(self, table, None, Some(&doc))?;
-        Ok(id)
+        self.sync_row_write(table, || {
+            fields.keys().try_for_each(|k| own_field(table, k))?;
+            let id = new_id(table);
+            let created = self.created();
+            let mut body = body_of(&fields);
+            clean_fields(&mut body)?;
+            let text = Value::Object(body.clone()).to_string();
+            self.conn
+                .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
+                .execute(rusqlite::params![id, created, text])?;
+            self.log_new_row(table, &id, created, &body)?;
+            let doc = row_to_doc(id.clone(), created, &text)?;
+            self.note_row_change(table, &id, None, Some(&doc), None)?;
+            Ok(id)
+        })
     }
 
     /// A row that moves into its table from elsewhere on this device, with the id and creation time it
@@ -513,31 +898,75 @@ impl<'c> Write<'c> {
     /// device moved in (and perhaps deleted since) arrives by sync, never twice. Everything is checked
     /// before anything is written.
     pub fn insert_moved(&self, table: Table, id: &str, created: f64, fields: Doc) -> Result<()> {
-        if table_number_of(id) != Some(table.number()) {
-            bail!("{id} is not an id of {}", table.name());
+        if !local_write_table(table) && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some() {
+            bail!("a shared kept row needs its verified import origin");
         }
-        fields.keys().try_for_each(|k| own_field(table, k))?;
-        if self.moved_in_already(id)? || self.read_untracked(table, id)?.is_some() {
-            bail!("{} {id} is here already", table.name());
+        self.insert_moved_as(table, id, created, fields, None)
+    }
+
+    /// Promote a kept row whose provenance was verified by the importer. Captured promotion
+    /// contributions use the same fixed baseline operation IDs on every device.
+    pub fn insert_moved_with_origin(
+        &self,
+        table: Table,
+        id: &str,
+        created: f64,
+        fields: Doc,
+        origin: ImportOrigin,
+    ) -> Result<()> {
+        ensure!(created.is_finite() && created >= 0.0, "invalid sync creation time");
+        self.insert_moved_as(table, id, created, fields, Some(origin))
+    }
+
+    fn insert_moved_as(
+        &self,
+        table: Table,
+        id: &str,
+        created: f64,
+        fields: Doc,
+        origin: Option<ImportOrigin>,
+    ) -> Result<()> {
+        self.sync_row_write(table, || {
+            if table_number_of(id) != Some(table.number()) {
+                bail!("{id} is not an id of {}", table.name());
+            }
+            fields.keys().try_for_each(|k| own_field(table, k))?;
+            if self.moved_in_already(id)? || self.read_untracked(table, id)?.is_some() {
+                bail!("{} {id} is here already", table.name());
+            }
+            let mut body = body_of(&fields);
+            clean_fields(&mut body)?;
+            let text = Value::Object(body.clone()).to_string();
+            self.conn
+                .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
+                .execute(rusqlite::params![id, created, text])?;
+            self.log_new_row(table, id, created, &body)?;
+            let doc = row_to_doc(id.to_owned(), created, &text)?;
+            self.note_row_change(table, id, None, Some(&doc), origin)?;
+            Ok(())
+        })
+    }
+
+    fn log_new_row(&self, table: Table, id: &str, created: f64, body: &Doc) -> Result<()> {
+        if !self.local_projection.get() {
+            self.log(&self.tick(), table, id, "_creationTime", Some(&created_value(created)))?;
+            for (key, value) in body {
+                self.log_change(table, id, key, None, Some(value))?;
+            }
         }
-        let mut body = body_of(&fields);
-        clean_fields(&mut body)?;
-        let text = Value::Object(body.clone()).to_string();
-        self.conn
-            .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
-            .execute(rusqlite::params![id, created, text])?;
-        let hlc = self.tick();
-        self.log(&hlc, table, id, "_creationTime", Some(&created_value(created)))?;
-        for (k, v) in &body {
-            self.log_change(table, id, k, None, Some(v))?;
-        }
-        let doc = row_to_doc(id.to_owned(), created, &text)?;
-        track::note_write(self, table, None, Some(&doc))?;
         Ok(())
     }
 
     /// Whether the change log has any change to the row `id`: it is here, or was and was deleted.
     pub fn moved_in_already(&self, id: &str) -> Result<bool> {
+        if self.sync_capture_device_v2()?.is_some() {
+            if let Some(table) = table_number_of(id).and_then(Table::from_number) {
+                let row = TypedRowId::new(table, id.to_owned())?;
+                if self.sync_has_origin_v2(&row)? {
+                    return self.sync_promotion_blocked(&row);
+                }
+            }
+        }
         Ok(self
             .conn
             .prepare_cached("select 1 from merge_ops where id = ?1 limit 1")?
@@ -558,50 +987,91 @@ impl<'c> Write<'c> {
     }
 
     fn write_fields(&self, table: Table, id: &str, fields: Doc, replace: bool) -> Result<Doc> {
-        let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
-        let mut after = before.clone();
-        let mut changed = Vec::new();
-        for (k, v) in &fields {
-            if k.starts_with('_') {
-                bail!("{k} cannot be changed");
-            }
-            own_field(table, k)?;
-            check_key(k)?;
-            let value = if v.is_null() && !replace {
-                None
+        self.sync_row_write(table, || {
+            let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
+            let capturing =
+                !local_write_table(table) && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some();
+            let shared_before = if !local_write_table(table)
+                && !self.local_projection.get()
+                && self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)?
+            {
+                self.shared_before_v2(table, id, &before)?
             } else {
-                refuse_nul(v, false)?;
-                let mut v = v.clone();
-                strip_nul(&mut v);
-                Some(v)
+                before.clone()
             };
-            if same_json(before.get(k), value.as_ref()) {
-                continue;
+            let mut after = before.clone();
+            if replace {
+                after.retain(|key, _| matches!(key.as_str(), "_id" | "_creationTime"));
             }
-            if let Some(v) = value {
-                after.insert(k.clone(), v);
+            for (k, v) in &fields {
+                if k.starts_with('_') {
+                    bail!("{k} cannot be changed");
+                }
+                own_field(table, k)?;
+                check_key(k)?;
+                let value = if v.is_null() && !replace {
+                    None
+                } else {
+                    refuse_nul(v, false)?;
+                    let mut v = v.clone();
+                    strip_nul(&mut v);
+                    Some(v)
+                };
+                if !capturing && same_json(before.get(k), value.as_ref()) {
+                    if let Some(value) = before.get(k) {
+                        after.insert(k.clone(), value.clone());
+                    }
+                } else if let Some(value) = value {
+                    after.insert(k.clone(), value);
+                } else {
+                    after.remove(k);
+                }
+            }
+            let mut shared_after = if replace { after.clone() } else { shared_before.clone() };
+            for key in fields.keys() {
+                if let Some(value) = after.get(key) {
+                    shared_after.insert(key.clone(), value.clone());
+                } else {
+                    shared_after.remove(key);
+                }
+            }
+            if after == before
+                && shared_after == shared_before
+                && (!capturing || serde_json::to_string(&after)? == serde_json::to_string(&before)?)
+            {
+                return Ok(after);
+            }
+            self.conn
+                .prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?
+                .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
+            if self.local_projection.get() {
+                self.remember_projection_fields_v2(table, id, &before, &after)?;
             } else {
-                after.remove(k);
+                for k in fields.keys() {
+                    if !same_json(shared_before.get(k), shared_after.get(k)) {
+                        self.log_change(table, id, k, shared_before.get(k), shared_after.get(k))?;
+                    }
+                }
+                if replace {
+                    for (key, value) in
+                        shared_before.iter().filter(|(k, _)| !k.starts_with('_') && !fields.contains_key(*k))
+                    {
+                        self.log_change(table, id, key, Some(value), None)?;
+                    }
+                    self.clear_projection_fields_v2(table, id)?;
+                } else if self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)? {
+                    let mut clear = self.conn.prepare_cached(
+                        "delete from sync_projection_fields_v2 where tbl = ?1 and id = ?2 and field = ?3",
+                    )?;
+                    for key in fields.keys() {
+                        clear.execute((table.number(), id, key))?;
+                    }
+                }
             }
-            changed.push(k);
-        }
-        if replace {
-            for k in before.keys().filter(|k| !k.starts_with('_') && !fields.contains_key(*k)) {
-                after.remove(k);
-                changed.push(k);
-            }
-        }
-        if changed.is_empty() {
-            return Ok(before);
-        }
-        self.conn
-            .prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?
-            .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
-        for k in changed {
-            self.log_change(table, id, k, before.get(k), after.get(k))?;
-        }
-        track::note_write(self, table, Some(&before), Some(&after))?;
-        Ok(after)
+            track::note_write(self, table, Some(&before), Some(&after))?;
+            self.capture_sync_change(table, id, Some(&shared_before), Some(&shared_after), None)?;
+            Ok(after)
+        })
     }
 
     /// Log `field` changing from `before` to `after` (None: not there). A field merged per key
@@ -646,10 +1116,17 @@ impl<'c> Write<'c> {
     /// Remove a row. Returns it as it was, or None when there was no such row. The change log keeps a
     /// tombstone, which wins over every change to the row from any device, earlier or later.
     pub fn delete(&self, table: Table, id: &str) -> Result<Option<Doc>> {
-        let Some(before) = self.remove_row(table, id)? else { return Ok(None) };
-        let hlc = self.tick();
-        self.log(&hlc, table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
-        Ok(Some(before))
+        self.sync_row_write(table, || {
+            let Some(before) = self.remove_row(table, id)? else { return Ok(None) };
+            if !self.local_projection.get() {
+                self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
+            }
+            // remove_row already tracks the before image.
+            let shared_before = self.shared_before_v2(table, id, &before)?;
+            self.clear_projection_fields_v2(table, id)?;
+            self.capture_sync_change(table, id, Some(&shared_before), None, None)?;
+            Ok(Some(before))
+        })
     }
 
     /// Takes a row out of its table and notes the write as a patch of it would be.
@@ -684,6 +1161,517 @@ mod tests {
 
     fn me() -> Viewer {
         Viewer { user_id: "u".into(), memberships: Default::default() }
+    }
+
+    #[test]
+    fn ordinary_edge_writes_track_invalidation_without_entering_either_log() {
+        let store = Store::open(&temp_db("sync-local-edge"), &[2; 32]).unwrap();
+        let table = Table::DatabaseRelationEdges;
+        let edge = store
+            .write(|w| {
+                w.insert(
+                    table,
+                    obj(json!({
+                        "workspaceId":"workspace", "sourceId":"source", "propertyId":"relation", "targetId":"target"
+                    })),
+                )
+            })
+            .unwrap();
+        let row = TypedRowId::new(table, edge.clone()).unwrap();
+        store.write(|w| w.enable_sync_capture_v2([3; 32])).unwrap();
+        let (_, writes) = store
+            .write_tracked(|w| {
+                assert!(!w.sync_has_origin_v2(&row)?);
+                w.patch(table, &edge, obj(json!({"targetId":"other"})))?;
+                let replacement = obj(json!({
+                    "workspaceId":"workspace", "sourceId":"source", "propertyId":"relation", "targetId":"last"
+                }));
+                w.replace(table, &edge, replacement.clone())?;
+                assert_eq!(w.delete(table, &edge)?.unwrap()["targetId"], "last");
+                let moved = new_id(table);
+                w.insert_moved(table, &moved, 1.0, replacement)?;
+                assert!(w.get(table, &moved)?.is_some());
+                assert!(w.get(table, &edge)?.is_none());
+                assert!(w.accepted_operations_v2(&row)?.is_empty());
+                assert!(w.sync_outbox_v2(0, 10)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert!(writes.0["ws:workspace"].contains(table.name()));
+        assert!(store.ops_since(0, 100).unwrap().0.iter().all(|op| op.table != table.number()));
+    }
+
+    #[test]
+    fn database_capture_excludes_computed_sets_clears_and_images() {
+        let store = Store::open(&temp_db("sync-computed-capture"), &[2; 32]).unwrap();
+        let (database, row) = store
+            .write(|w| {
+                w.enable_sync_capture_v2([3; 32])?;
+                let database = w.insert(
+                    Table::Databases,
+                    obj(json!({
+                        "properties":[
+                            {"id":"a","type":"text"}, {"id":"b","type":"text"},
+                            {"id":"formula","type":"formula"}, {"id":"rollup","type":"rollup"}
+                        ],
+                        "storedComputed":["formula"], "computedRelations":["relation"],
+                        "computedLeases":[{"id":"lease"}], "timeRefreshAt":100
+                    })),
+                )?;
+                let row = w.insert(
+                    Table::DatabaseRows,
+                    obj(json!({
+                        "databaseId":database, "values":{"a":"original","b":null,"formula":10,"rollup":20},
+                        "computedErrors":{"formula":"old error"}
+                    })),
+                )?;
+                Ok((database, row))
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                w.patch(
+                    Table::DatabaseRows,
+                    &row,
+                    obj(json!({
+                        "values":{"a":null,"formula":11,"rollup":21},
+                        "computedErrors":{"rollup":"changed error"}
+                    })),
+                )?;
+                w.patch(
+                    Table::Databases,
+                    &database,
+                    obj(json!({
+                        "properties":[{"id":"a","type":"text"},{"id":"b","type":"text"}],
+                        "storedComputed":null, "computedRelations":null, "computedLeases":null, "timeRefreshAt":null
+                    })),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                w.replace(
+                    Table::DatabaseRows,
+                    &row,
+                    obj(json!({
+                        "databaseId":database, "values":{"a":null,"formula":12}
+                    })),
+                )?;
+                assert_eq!(w.get(Table::DatabaseRows, &row)?.unwrap()["values"]["formula"], 12);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|r| {
+                let transactions = r.sync_outbox_v2(0, 10)?;
+                assert_eq!(transactions.len(), 2, "cache-only replace emitted an update");
+                let captured = transactions.values().flatten().collect::<Vec<_>>();
+                for capture in &captured {
+                    for image in capture.before.iter().chain(&capture.after) {
+                        for field in
+                            ["storedComputed", "computedRelations", "computedLeases", "timeRefreshAt", "computedErrors"]
+                        {
+                            assert!(!image.contains_key(field));
+                        }
+                        assert!(image.get("values").and_then(Value::as_object).is_none_or(|values| {
+                            !values.contains_key("formula") && !values.contains_key("rollup")
+                        }));
+                    }
+                }
+                let edit = captured
+                    .iter()
+                    .find(|capture| capture.mutation.row.id() == row && capture.before.is_some())
+                    .unwrap();
+                assert_eq!(
+                    edit.mutation.operations.iter().map(|op| op.change.clone()).collect::<Vec<_>>(),
+                    vec![
+                        Change::Set { field: Field::Cell("a".into()), value: Value::Null },
+                        Change::Clear { field: Field::Cell("b".into()) },
+                    ]
+                );
+                assert!(edit.after.as_ref().unwrap()["values"].as_object().unwrap().contains_key("a"));
+                assert!(!edit.after.as_ref().unwrap()["values"].as_object().unwrap().contains_key("b"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn sync_capture_rolls_back_rows_origins_and_outbox_and_stays_off_by_default() {
+        let store = Store::open(&temp_db("sync-capture-rollback"), &[2; 32]).unwrap();
+        let legacy = store.write(|w| w.insert(Table::Issues, obj(json!({"title":"standalone"})))).unwrap();
+        let legacy_history = store.ops_since(0, 100).unwrap();
+        assert!(store.read(|r| r.sync_outbox_v2(0, 10)).unwrap().is_empty());
+        store.write(|w| w.enable_sync_capture_v2([3; 32])).unwrap();
+        store
+            .write(|w| {
+                assert!(w.patch(Table::Issues, &legacy, obj(json!({"title":"unseeded"}))).is_err());
+                Ok(())
+            })
+            .unwrap();
+        let err: Result<()> = store.write(|w| {
+            let id = w.insert(Table::Issues, obj(json!({"title":"aborted"})))?;
+            w.patch(Table::Issues, &id, obj(json!({"title":"also aborted"})))?;
+            bail!("rollback")
+        });
+        assert!(err.is_err_and(|err: anyhow::Error| err.to_string() == "rollback"));
+        assert_eq!(store.ops_since(0, 100).unwrap(), legacy_history);
+        store
+            .read(|r| {
+                for table in ["sync_origins_v2", "sync_journal_v2", "sync_outbox_v2"] {
+                    let count: u32 = r.conn().query_row(&format!("select count(*) from {table}"), [], |r| r.get(0))?;
+                    assert_eq!(count, 0, "{table}");
+                }
+                assert_eq!(r.count(Table::Issues, &[])?, 1);
+                assert_eq!(r.get(Table::Issues, &legacy)?.unwrap()["title"], "standalone");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn sync_capture_groups_concurrent_writes_and_retains_their_origins_after_restart() {
+        let path = temp_db("sync-capture-restart");
+        let key = [2; 32];
+        let store = Store::open(&path, &key).unwrap();
+        store.write(|w| w.enable_sync_capture_v2([5; 32])).unwrap();
+        std::thread::scope(|scope| {
+            for label in ["first", "second"] {
+                let store = &store;
+                scope.spawn(move || {
+                    store
+                        .write(|w| {
+                            let row = w.insert(Table::DatabaseRows, obj(json!({"values":{"one":null,"two":2}})))?;
+                            w.patch(Table::DatabaseRows, &row, obj(json!({"values":{"one":null,"three":3}})))?;
+                            w.insert(Table::Issues, obj(json!({"title":label})))?;
+                            Ok(())
+                        })
+                        .unwrap()
+                });
+            }
+        });
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        let mut transactions = std::collections::BTreeSet::new();
+        let mut after = 0;
+        let mut edit = None;
+        for _ in 0..2 {
+            let page = store.read(|r| r.sync_outbox_v2(after, 1)).unwrap();
+            let [(seq, rows)] = page.into_iter().collect::<Vec<_>>().try_into().ok().unwrap();
+            assert_eq!(rows.len(), 2);
+            after = seq;
+            let transaction = rows[0].mutation.transaction;
+            assert!(transactions.insert(transaction));
+            for row in &rows {
+                assert_eq!(row.mutation.transaction, transaction);
+                assert_eq!(row.mutation.origin, RowOrigin::Created { device: [5; 32], transaction });
+                assert!(row.before.is_none());
+            }
+            let row = &rows.iter().find(|r| r.mutation.row.table() == Table::DatabaseRows).unwrap();
+            let changes: Vec<_> = row.mutation.operations.iter().map(|op| op.change.clone()).collect();
+            assert!(changes.contains(&Change::Set { field: Field::Cell("one".into()), value: Value::Null }));
+            assert!(changes.contains(&Change::Clear { field: Field::Cell("two".into()) }));
+            assert_eq!(row.after.as_ref().unwrap()["values"], json!({"one":null,"three":3}));
+            edit = Some((row.mutation.row.clone(), row.mutation.origin.clone()));
+        }
+        let (row, origin) = edit.unwrap();
+        store.write(|w| w.delete(row.table(), row.id())).unwrap();
+        let page = store.read(|r| r.sync_outbox_v2(after, 1)).unwrap();
+        let capture = &page.values().next().unwrap()[0];
+        assert_eq!(capture.mutation.origin, origin);
+        assert_eq!(capture.mutation.operations[0].change, Change::Delete);
+        assert!(capture.before.is_some() && capture.after.is_none());
+    }
+
+    #[test]
+    fn sync_capture_kept_promotion_has_stable_ids_and_projection_writes_are_silent() {
+        let id = new_id(Table::DatabaseRows);
+        let import = ImportOrigin { archive_sha256: [7; 32], importer_plan: 3 };
+        let mut keys = Vec::new();
+        for device in [[3; 32], [4; 32]] {
+            let store = Store::open(&temp_db("sync-capture-promote"), &[2; 32]).unwrap();
+            assert!(store.write(|w| w.enable_sync_capture_v2(device)).is_ok());
+            let row = TypedRowId::new(Table::DatabaseRows, id.clone()).unwrap();
+            let body = || obj(json!({"values":{"cell":null}}));
+            assert!(store.write(|w| w.insert_moved(row.table(), row.id(), 20.0, body())).is_err());
+            store.write(|w| w.insert_moved_with_origin(row.table(), row.id(), 20.0, body(), import.clone())).unwrap();
+            let legacy = store.ops_since(0, 20).unwrap();
+            let (_, writes) = store
+                .write_tracked(|w| {
+                    w.project_locally(|p| {
+                        p.patch(row.table(), row.id(), obj(json!({"calculated":5})))?;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            assert!(!writes.is_empty());
+            assert_eq!(store.ops_since(0, 20).unwrap(), legacy);
+            let outbox = store.read(|r| r.sync_outbox_v2(0, 10)).unwrap();
+            assert_eq!(outbox.len(), 1);
+            let capture = &outbox.values().next().unwrap()[0];
+            assert_eq!(capture.mutation.origin, RowOrigin::Imported(import.clone()));
+            assert!(capture.mutation.operations.iter().all(|o| o.kind == WriteKind::Baseline));
+            keys.push(
+                capture.mutation.operations.iter().map(|op| op.id(&capture.mutation.origin, &row)).collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(keys[0], keys[1]);
+    }
+
+    #[test]
+    fn sync_capture_batch_receipt_is_atomic_idempotent_and_restartable() {
+        use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope};
+        let path = temp_db("sync-capture-receipt");
+        let key = [2; 32];
+        let source = Store::open(&temp_db("sync-capture-sender"), &key).unwrap();
+        source
+            .write(|w| {
+                w.enable_sync_capture_v2([5; 32])?;
+                w.insert(Table::Issues, obj(json!({"title":"accepted"})))?;
+                Ok(())
+            })
+            .unwrap();
+        let mut outbox = source.read(|r| r.sync_outbox_v2(0, 1)).unwrap();
+        let mut mutation = outbox.first_entry().unwrap().get_mut().pop().unwrap().mutation;
+        for operation in &mut mutation.operations {
+            operation.hlc.millis += 60_000;
+        }
+        let incoming_clock = mutation.operations.iter().map(|op| op.hlc).max().unwrap();
+        let batch = BatchProvenance {
+            scope: Scope {
+                workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature: Feature::Issues,
+                epoch: 1,
+            },
+            author: [5; 32],
+            sequence: 1,
+            batch_hash: [9; 32],
+        };
+        let target = Store::open(&path, &key).unwrap();
+        let mut invalid = mutation.clone();
+        invalid.row = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
+        invalid.operations[0].change = Change::Set { field: Field::Column("_reserved".into()), value: Value::Null };
+        let (_, writes) = target
+            .write_tracked(|w| {
+                assert!(w.apply_batch_v2(&batch, &[mutation.clone(), invalid]).is_err());
+                assert!(w.apply_receipt_v2(&batch.batch_hash)?.is_none());
+                assert!(w.accepted_operations_v2(&mutation.row)?.is_empty());
+                assert!(w.pending_sync_dirty_v2(10)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert!(writes.is_empty());
+        let receipt = target.write(|w| w.apply_batch_v2(&batch, std::slice::from_ref(&mutation))).unwrap();
+        assert_eq!(receipt.dirty_rows.as_slice(), std::slice::from_ref(&mutation.row));
+        drop(target);
+        let target = Store::open(&path, &key).unwrap();
+        let (retry, writes) =
+            target.write_tracked(|w| w.apply_batch_v2(&batch, std::slice::from_ref(&mutation))).unwrap();
+        assert_eq!(retry, receipt);
+        assert!(writes.is_empty());
+        target
+            .write(|w| {
+                let [(generation, row)] = w.pending_sync_dirty_v2(10)?.try_into().ok().unwrap();
+                assert_eq!(row, mutation.row);
+                w.mark_sync_dirty([&row])?;
+                assert!(!w.acknowledge_sync_dirty_v2(generation)?);
+                assert_eq!(w.pending_sync_dirty_v2(10)?.len(), 1);
+                w.project_locally(|p| p.patch(Table::Issues, mutation.row.id(), obj(json!({"projection":5}))))?;
+                let reseal = BatchProvenance { batch_hash: [8; 32], sequence: 2, ..batch };
+                assert!(w.apply_batch_v2(&reseal, std::slice::from_ref(&mutation))?.dirty_rows.is_empty());
+                assert_eq!(w.get(Table::Issues, mutation.row.id())?.unwrap()["projection"], 5);
+                let contributions: usize =
+                    w.conn.query_row("select count(*) from sync_batch_ops_v2", [], |r| r.get(0))?;
+                assert_eq!(contributions, mutation.operations.len() * 2);
+                assert!(w.sync_outbox_v2(0, 1)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        target
+            .write(|w| {
+                w.enable_sync_capture_v2([6; 32])?;
+                w.patch(mutation.row.table(), mutation.row.id(), obj(json!({"title": "edited here"})))?;
+                let outbox = w.sync_outbox_v2(0, 1)?;
+                assert!(outbox.first_key_value().unwrap().1[0].mutation.operations[0].hlc > incoming_clock);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn sync_capture_receipts_retain_edits_that_arrived_before_creation() {
+        use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope};
+        use krnl_core::Hlc;
+
+        let store = Store::open(&temp_db("sync-capture-deferred"), &[2; 32]).unwrap();
+        let workspace = TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap();
+        let batch = BatchProvenance {
+            scope: Scope { workspace, place: Place::Workspace, feature: Feature::Issues, epoch: 1 },
+            author: [5; 32],
+            sequence: 2,
+            batch_hash: [8; 32],
+        };
+        let create_batch = BatchProvenance { sequence: 1, batch_hash: [7; 32], ..batch.clone() };
+        let row = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
+        let transaction = TransactionId([5; 16]);
+        let origin = RowOrigin::Created { device: batch.author, transaction };
+        let mutation = |name: &str, value: Value, counter| RowMutation {
+            transaction,
+            row: row.clone(),
+            origin: origin.clone(),
+            placement: Placement { before: None, after: Some(batch.scope.clone()) },
+            operations: vec![Operation {
+                hlc: Hlc { millis: 10, counter, device: 5 },
+                kind: WriteKind::User,
+                change: Change::Set { field: Field::Column(name.into()), value },
+            }],
+        };
+        let patch = mutation("title", json!("arrived first"), 1);
+        let create = mutation("_creationTime", json!(1), 0);
+        let receipt = store.write(|w| w.apply_batch_v2(&batch, &[patch])).unwrap();
+        assert!(receipt.dirty_rows.is_empty());
+        assert!(store.read(|r| r.get(Table::Issues, row.id())).unwrap().is_none());
+        assert_eq!(store.read(|r| r.eligible_operations_v2(&row)).unwrap().len(), 1);
+        let receipt = store.write(|w| w.apply_batch_v2(&create_batch, &[create])).unwrap();
+        assert_eq!(receipt.dirty_rows.as_slice(), std::slice::from_ref(&row));
+        assert_eq!(store.read(|r| r.get(Table::Issues, row.id())).unwrap().unwrap()["title"], "arrived first");
+    }
+
+    #[test]
+    fn sync_capture_caught_tracking_error_rolls_back_the_mutation() {
+        let store = Store::open(&temp_db("sync-capture-tracking"), &[2; 32]).unwrap();
+        let issue = store.write(|w| w.insert(Table::Issues, obj(json!({"workspaceId": 42})))).unwrap();
+        let legacy = store.ops_since(0, 100).unwrap();
+        let (_, writes) = store
+            .write_tracked(|w| {
+                w.enable_sync_capture_v2([3; 32])?;
+                assert!(w.insert(Table::IssueActivity, obj(json!({"issueId": issue}))).is_err());
+                assert_eq!(w.count(Table::IssueActivity, &[])?, 0);
+                assert!(w.sync_outbox_v2(0, 10)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert!(writes.is_empty());
+        assert_eq!(store.ops_since(0, 100).unwrap(), legacy);
+    }
+
+    #[test]
+    fn sync_capture_raw_seed_survives_batch_edit_and_absent_parent_transitions_are_dirty() {
+        use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope};
+        use krnl_core::Hlc;
+
+        let store = Store::open(&temp_db("sync-capture-seed-edit"), &[2; 32]).unwrap();
+        let row = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
+        let mut batch = BatchProvenance {
+            scope: Scope {
+                workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature: Feature::Issues,
+                epoch: 1,
+            },
+            author: [5; 32],
+            sequence: 1,
+            batch_hash: [1; 32],
+        };
+        let transaction = TransactionId([5; 16]);
+        let mutation = |row: TypedRowId, origin: RowOrigin, operation: Operation| RowMutation {
+            transaction,
+            row,
+            origin,
+            placement: Placement { before: None, after: None },
+            operations: vec![operation],
+        };
+        let set = |key: &str, value| Change::Set { field: Field::Column(key.into()), value };
+        let origin = RowOrigin::LegacyBaseline { manifest: [4; 32] };
+        let seed = mutation(
+            row.clone(),
+            origin.clone(),
+            Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: set("_creationTime", json!(1)),
+            },
+        );
+        let user =
+            |millis, change| Operation { hlc: Hlc { millis, counter: 0, device: 5 }, kind: WriteKind::User, change };
+        let edit = mutation(row.clone(), origin, user(2, set("title", json!("edited"))));
+        store
+            .write(|w| {
+                w.seed_v2(&seed)?;
+                w.apply_batch_v2(&batch, &[edit])?;
+                assert_eq!(w.get(row.table(), row.id())?.unwrap()["title"], "edited");
+                Ok(())
+            })
+            .unwrap();
+
+        let parent = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
+        let origin = RowOrigin::Created { device: batch.author, transaction };
+        let delete = mutation(parent.clone(), origin.clone(), user(4, Change::Delete));
+        let create = mutation(parent.clone(), origin, user(3, set("_creationTime", json!(3))));
+        batch.sequence = 2;
+        batch.batch_hash = [2; 32];
+        store
+            .write(|w| {
+                assert!(w.apply_batch_v2(&batch, &[delete])?.dirty_rows.is_empty());
+                assert!(w.get(parent.table(), parent.id())?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        batch.sequence = 3;
+        batch.batch_hash = [3; 32];
+        store
+            .write(|w| {
+                assert_eq!(w.apply_batch_v2(&batch, &[create])?.dirty_rows, vec![parent.clone()]);
+                assert!(w.get(parent.table(), parent.id())?.is_none());
+                assert!(w.pending_sync_dirty_v2(10)?.iter().any(|(_, row)| row == &parent));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn sync_capture_replace_does_not_log_projected_fields() {
+        let store = Store::open(&temp_db("sync-capture-projection-replace"), &[2; 32]).unwrap();
+        let id = store
+            .write(|w| {
+                w.enable_sync_capture_v2([3; 32])?;
+                w.insert(Table::Issues, obj(json!({"title":"shared", "description":"original"})))
+            })
+            .unwrap();
+        let before = store.ops_since(0, 100).unwrap();
+        store
+            .write(|w| {
+                w.project_locally(|p| {
+                    p.patch(
+                        Table::Issues,
+                        &id,
+                        obj(json!({
+                            "projection": 5, "description": "local"
+                        })),
+                    )
+                })
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                w.replace(
+                    Table::Issues,
+                    &id,
+                    obj(json!({
+                        "title": "edited", "description": "original"
+                    })),
+                )
+            })
+            .unwrap();
+        let after = store.ops_since(0, 100).unwrap();
+        assert_eq!(after.0[before.0.len()..].iter().map(|op| op.field.as_str()).collect::<Vec<_>>(), ["title"]);
+        let outbox = store.read(|r| r.sync_outbox_v2(0, 10)).unwrap();
+        let edit = &outbox.last_key_value().unwrap().1[0];
+        assert_eq!(edit.before.as_ref().unwrap()["description"], "original");
+        assert!(!edit.before.as_ref().unwrap().contains_key("projection"));
+        assert_eq!(edit.mutation.operations.len(), 1);
     }
 
     #[test]

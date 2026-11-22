@@ -11,17 +11,28 @@
 //! the scope key with the header's hash (which holds a random salt) as salt, so a crash that
 //! reseals a batch number never reuses a key and nonce.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{anyhow, Result};
-use krnl_identity::{DeviceCard, DeviceId, DeviceKeys, Domain, Hash32, Sig, State, WorkspaceId};
+use anyhow::{anyhow, ensure, Context, Result};
+use krnl_core::sync_types::{
+    BatchProvenance, Change, Feature, Field, Operation, RowMutation, RowOrigin, Scope as V2Scope, WriteKind, FORMAT,
+};
+use krnl_core::{AppError, Table};
+use krnl_identity::log::replay_at;
+use krnl_identity::{
+    Bootstrap, DeviceCard, DeviceId, DeviceKeys, Domain, Entry, Hash32, ScopeRight, Sig, State, WorkspaceId,
+};
 use krnl_store::Op;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::aead::{derive_for, open_once, seal_once};
+use crate::cut_proof::{eligibility, uncapped_stream, Eligibility};
 use crate::keys::{KeyId, ScopeKey};
-use crate::scope::Scope;
+use crate::scope::{
+    v2_address, v2_export_operation, v2_scope_needs_rotation, v2_signed_cuts, v2_table, Scope, V2Routing,
+};
+use crate::store::{SyncDb, V2Head, V2Link, V2Stream};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct BatchHeader {
@@ -216,6 +227,414 @@ pub fn open(batch: &Batch, state: &State, key_for: impl Fn(&KeyId) -> Option<Sco
         }
     }
     Ok(Opened { header, hash, ops })
+}
+
+const V2_BATCH_DOMAIN: &[u8] = b"\0krnl/sync/2 batch\0";
+const V2_HEADER_BYTES: usize = 256 * 1024;
+const V2_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn check_outbox(state: &State, local: DeviceId, groups: &BTreeMap<V2Scope, Vec<RowMutation>>) -> Result<()> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        !state.heads.is_empty() && state.heads.len() <= krnl_identity::log::MAX_PARENTS,
+        "invalid shared write frontier"
+    );
+    let bootstrap = v2_bootstrap(state).map_err(|error| anyhow!("shared write: {error:?}"))?;
+    let author = V2Author::at(state, local, bootstrap)?;
+    let mut total = 0;
+    for (scope, mutations) in groups {
+        for mutation in mutations {
+            author.validate_mutation(scope, mutation)?;
+        }
+        let wire = V2_HEADER_BYTES + serde_json::to_vec(mutations)?.len() + GCM_TAG_BYTES;
+        if wire > V2_BATCH_BYTES {
+            return Err(AppError::app("bad_request", "shared write exceeds the sync batch size limit").into());
+        }
+        // Postcard lengths and signature, in addition to signed header and ciphertext.
+        total += wire + 128;
+    }
+    if groups.len() > crate::store::V2_ROUND_ITEMS || total > crate::store::V2_PEER_STAGING_BYTES {
+        return Err(AppError::app("bad_request", "shared write exceeds the sync transaction size limit").into());
+    }
+    Ok(())
+}
+const GCM_TAG_BYTES: usize = 16;
+
+/// Scoped key material. Including the full scope in the ID prevents a valid key from being
+/// substituted for another place, feature, workspace or epoch.
+pub struct V2BatchKey {
+    scope: V2Scope,
+    id: KeyId,
+    secret: Zeroizing<[u8; 32]>,
+}
+
+impl V2BatchKey {
+    pub fn new(scope: V2Scope, secret: &[u8; 32]) -> Result<Self> {
+        scope.validate()?;
+        ensure!(scope.epoch > 0, "invalid v2 key epoch");
+        let identity = derive_for(secret, &serde_json::to_vec(&scope)?, "krnl scope key ID v2");
+        Ok(Self { scope, id: KeyId(*identity), secret: Zeroizing::new(*secret) })
+    }
+
+    pub fn scope(&self) -> &V2Scope {
+        &self.scope
+    }
+
+    pub fn id(&self) -> KeyId {
+        self.id
+    }
+
+    pub(crate) fn secret_bytes(&self) -> &[u8; 32] {
+        &self.secret
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2BatchHeader {
+    pub format: u16,
+    pub workspace: WorkspaceId,
+    pub scope: V2Scope,
+    pub author: DeviceId,
+    pub sequence: u64,
+    pub previous: Option<Hash32>,
+    pub key: KeyId,
+    /// Sorted unique membership and control DAG heads.
+    pub frontier: Vec<Hash32>,
+    pub salt: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2Batch {
+    pub header: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub signature: Sig,
+}
+
+impl V2Batch {
+    pub fn seal(
+        mut header: V2BatchHeader,
+        mutations: &[RowMutation],
+        key: &V2BatchKey,
+        author: &DeviceKeys,
+    ) -> Result<Self> {
+        ensure!(
+            header.scope == key.scope && header.key == key.id && header.author == author.id(),
+            "v2 batch header disagrees with its key or signer"
+        );
+        ensure!(header.format == FORMAT, "unsupported v2 batch format");
+        header.frontier.sort_unstable();
+        header.frontier.dedup();
+        header.salt = *krnl_identity::crypto::random32();
+        let header = serde_json::to_vec(&header)?;
+        let plain = Zeroizing::new(serde_json::to_vec(mutations)?);
+        ensure!(
+            header.len() <= V2_HEADER_BYTES && header.len() + plain.len() + GCM_TAG_BYTES <= V2_BATCH_BYTES,
+            "v2 batch exceeds size limit"
+        );
+        let ciphertext = seal_once(&batch_key_v2(key, &header), &header, &plain)?;
+        let signature = author.sign(Domain::Batch, &signed_v2_bytes(&header, &ciphertext));
+        Ok(Self { header, ciphertext, signature })
+    }
+
+    /// Verify signed routing metadata before looking up any encryption key. The authenticated
+    /// header can be retained as fork evidence even while opening it awaits dependencies.
+    pub fn authenticate<'a>(
+        &'a self,
+        current: &State,
+        log: &BTreeMap<Hash32, Entry>,
+    ) -> std::result::Result<AuthenticatedV2Batch<'a>, V2Refusal> {
+        if self.header.len() > V2_HEADER_BYTES
+            || self.ciphertext.len() < GCM_TAG_BYTES
+            || self.ciphertext.len() > V2_BATCH_BYTES - self.header.len()
+        {
+            return Err(V2Refusal::Rejected("invalid v2 batch size".into()));
+        }
+        let signed = signed_v2_bytes(&self.header, &self.ciphertext);
+        let header: V2BatchHeader = serde_json::from_slice(&self.header).map_err(V2Refusal::rejected)?;
+        header.author.0.verify(Domain::Batch, &signed, &self.signature).map_err(V2Refusal::rejected)?;
+        if header.format != FORMAT {
+            return Err(V2Refusal::Rejected("unsupported batch format".into()));
+        }
+        if serde_json::to_vec(&header).map_err(V2Refusal::rejected)? != self.header
+            || header.frontier.is_empty()
+            || header.frontier.len() > krnl_identity::log::MAX_PARENTS
+            || !header.frontier.windows(2).all(|heads| heads[0] < heads[1])
+        {
+            return Err(V2Refusal::Rejected("noncanonical v2 header or frontier".into()));
+        }
+        header.scope.validate().map_err(V2Refusal::rejected)?;
+        let link = V2Link { sequence: header.sequence, hash: Hash32::of(&signed), previous: header.previous };
+        link.validate().map_err(V2Refusal::rejected)?;
+        let bootstrap = v2_bootstrap(current)?;
+        if header.workspace != current.workspace || header.scope.workspace.id() != bootstrap.workspace_row {
+            return Err(V2Refusal::Rejected("batch belongs to another workspace".into()));
+        }
+        let past = replay_at(&header.workspace, log, &header.frontier)
+            .map_err(V2Refusal::rejected)?
+            .ok_or(V2Refusal::WaitingFrontier)?;
+        if v2_bootstrap(&past)? != bootstrap {
+            return Err(V2Refusal::Rejected("batch uses another bootstrap".into()));
+        }
+        let address = v2_address(&header.scope);
+        if past.scope_right(&header.author, &address, header.scope.epoch) != Some(ScopeRight::Edit) {
+            return Err(V2Refusal::Rejected("author had no edit grant at the signed frontier".into()));
+        }
+        let author = V2Author::at(&past, header.author, bootstrap).map_err(V2Refusal::rejected)?;
+        Ok(AuthenticatedV2Batch { batch: self, header, link, author })
+    }
+}
+
+#[derive(Debug)]
+pub enum V2Refusal {
+    WaitingFrontier,
+    WaitingKey,
+    WaitingRotation,
+    WaitingProof(V2Head),
+    Forked(u64),
+    UpgradeRequired,
+    ControlUnavailable,
+    Rejected(String),
+}
+
+impl V2Refusal {
+    fn rejected(error: impl std::fmt::Display) -> Self {
+        Self::Rejected(error.to_string())
+    }
+}
+
+fn v2_bootstrap(state: &State) -> std::result::Result<&Bootstrap, V2Refusal> {
+    if !state.up_to_date() || state.controls.bootstrap.as_ref().is_some_and(|b| b.protocol_floor > FORMAT) {
+        return Err(V2Refusal::UpgradeRequired);
+    }
+    state.shared_controls().and_then(|controls| controls.bootstrap.as_ref()).ok_or(V2Refusal::ControlUnavailable)
+}
+
+pub struct AuthenticatedV2Batch<'a> {
+    batch: &'a V2Batch,
+    header: V2BatchHeader,
+    link: V2Link,
+    author: V2Author,
+}
+
+pub struct OpenedV2Batch {
+    pub header: V2BatchHeader,
+    pub provenance: BatchProvenance,
+    /// Row admission must resolve and verify these mutations before any app-store apply.
+    pub mutations: Vec<RowMutation>,
+}
+
+impl AuthenticatedV2Batch<'_> {
+    pub fn header(&self) -> &V2BatchHeader {
+        &self.header
+    }
+
+    pub fn link(&self) -> V2Link {
+        self.link
+    }
+
+    pub fn stream(&self) -> V2Stream {
+        V2Stream { scope: self.header.scope.clone(), author: self.header.author }
+    }
+
+    /// Enforce current cuts independently of the historical write grant, then decrypt and
+    /// validate the operation vocabulary. Key lookup is deliberately after all policy checks.
+    pub fn open(
+        self,
+        current: &State,
+        log: &BTreeMap<Hash32, Entry>,
+        history: &SyncDb,
+        key_for: impl FnOnce(&V2Scope, KeyId) -> Option<V2BatchKey>,
+    ) -> std::result::Result<OpenedV2Batch, V2Refusal> {
+        if current.workspace != self.header.workspace || v2_bootstrap(current)? != &self.author.bootstrap {
+            return Err(V2Refusal::Rejected("batch bootstrap changed".into()));
+        }
+        let stream = self.stream();
+        match eligibility(history, current, &stream, self.link).map_err(V2Refusal::rejected)? {
+            Eligibility::Eligible => {}
+            Eligibility::Waiting(next) => return Err(V2Refusal::WaitingProof(next)),
+            Eligibility::OutsideCut => return Err(V2Refusal::Rejected("batch is outside the signed cut".into())),
+            Eligibility::PolicyBlocked => {
+                return Err(V2Refusal::Rejected("the stream no longer has an edit grant or signed cut".into()));
+            }
+            Eligibility::Forked { first_ambiguous } => return Err(V2Refusal::Forked(first_ambiguous)),
+        }
+        if uncapped_stream(current, &stream) == Some(stream.scope.epoch)
+            && v2_signed_cuts(current, &stream.scope, stream.author).is_empty()
+            && v2_scope_needs_rotation(current, log, &stream.scope).map_err(V2Refusal::rejected)?
+        {
+            return Err(V2Refusal::WaitingRotation);
+        }
+        self.open_payload(key_for)
+    }
+
+    // Local recovery must associate a retained envelope before applying its current cut.
+    pub(crate) fn open_payload(
+        self,
+        key_for: impl FnOnce(&V2Scope, KeyId) -> Option<V2BatchKey>,
+    ) -> std::result::Result<OpenedV2Batch, V2Refusal> {
+        let stream = self.stream();
+        let key = key_for(&stream.scope, self.header.key).ok_or(V2Refusal::WaitingKey)?;
+        if key.scope != stream.scope || key.id != self.header.key {
+            return Err(V2Refusal::Rejected("batch and key scope or ID disagree".into()));
+        }
+        let aad = &self.batch.header;
+        let payload = open_once(&batch_key_v2(&key, aad), aad, &self.batch.ciphertext).map_err(V2Refusal::rejected)?;
+        let mutations: Vec<RowMutation> = serde_json::from_slice(&payload).map_err(V2Refusal::rejected)?;
+        if mutations.is_empty() {
+            return Err(V2Refusal::Rejected("empty v2 batch".into()));
+        }
+        for mutation in &mutations {
+            self.author.validate_mutation(&stream.scope, mutation).map_err(V2Refusal::rejected)?;
+        }
+        Ok(OpenedV2Batch {
+            provenance: BatchProvenance {
+                scope: stream.scope,
+                author: stream.author.0 .0,
+                sequence: self.link.sequence,
+                batch_hash: self.link.hash.0,
+            },
+            header: self.header,
+            mutations,
+        })
+    }
+}
+
+struct V2Author {
+    device: DeviceId,
+    clock: u64,
+    is_authority: bool,
+    principal: String,
+    bootstrap: Bootstrap,
+}
+
+impl V2Author {
+    fn at(state: &State, device: DeviceId, bootstrap: &Bootstrap) -> Result<Self> {
+        let (card, _) = state.live_device(&device).context("batch author is not enrolled")?;
+        let (_, principal) = state.shared_principal(&device).context("batch author is not bound")?;
+        Ok(Self {
+            device,
+            clock: card.card.clock,
+            is_authority: state.controls.authority.is_some_and(|authority| authority.device == device),
+            principal: principal.into(),
+            bootstrap: bootstrap.clone(),
+        })
+    }
+
+    fn validate_mutation(&self, scope: &V2Scope, mutation: &RowMutation) -> Result<()> {
+        let table = mutation.row.table();
+        let routing = v2_table(table).context("device-local table in a v2 batch")?;
+        if table == Table::Users && mutation.row.id() != self.principal {
+            ensure!(
+                self.is_authority
+                    && (mutation.placement.before.is_none()
+                        || mutation.operations.iter().all(|op| op.kind == WriteKind::Baseline)),
+                "an author cannot publish another principal's app user data"
+            );
+        }
+        ensure!(
+            routing.feature == scope.feature || (routing.routing == V2Routing::Run && scope.feature == Feature::Chat),
+            "table does not use this v2 feature"
+        );
+        let placement = &mutation.placement;
+        ensure!(
+            placement.before.iter().chain(placement.after.iter()).all(|address| address == scope)
+                && placement.before.iter().chain(placement.after.iter()).next().is_some(),
+            "claimed placement disagrees with batch scope"
+        );
+        ensure!(!mutation.operations.is_empty(), "empty v2 row mutation");
+        let mut creation = false;
+        let mut deletion = false;
+        let mut fields = BTreeSet::new();
+        for op in &mutation.operations {
+            ensure!(v2_export_operation(table, op).as_ref() == Some(op), "device-local data in a v2 batch");
+            match op.kind {
+                WriteKind::User => ensure!(
+                    op.hlc != Operation::BASELINE_CLOCK
+                        && op.hlc.device == self.clock
+                        && op.hlc.millis < 10_000_000_000_000
+                        && op.hlc.counter <= 999_999,
+                    "invalid v2 user clock"
+                ),
+                WriteKind::Baseline => {
+                    ensure!(op.hlc == Operation::BASELINE_CLOCK && self.is_authority, "unauthorized baseline");
+                    let matches_pin = match &mutation.origin {
+                        RowOrigin::Imported(origin) => self.bootstrap.origin.as_ref().is_some_and(|pin| {
+                            pin.archive_sha256 == origin.archive_sha256 && pin.importer_plan == origin.importer_plan
+                        }),
+                        RowOrigin::LegacyBaseline { manifest } => self.bootstrap.baseline.0 == *manifest,
+                        RowOrigin::Created { .. } => false,
+                    };
+                    ensure!(matches_pin, "baseline does not match the signed workspace origin");
+                }
+            }
+            let (field, value) = match &op.change {
+                Change::Set { field, value } => (field, Some(value)),
+                Change::Clear { field } => (field, None),
+                Change::Delete => {
+                    ensure!(mutation.operations.len() == 1, "a deletion must be the only operation");
+                    deletion = true;
+                    continue;
+                }
+            };
+            ensure!(fields.insert(field), "v2 mutation repeats a field");
+            let key = match field {
+                Field::ValuesPresent => continue, // The export check above requires a database row and a boolean.
+                Field::Cell(key) => key,
+                Field::Column(key) if key == "_creationTime" => {
+                    ensure!(
+                        value.and_then(serde_json::Value::as_f64).is_some_and(|v| v.is_finite() && v >= 0.0),
+                        "invalid row creation marker"
+                    );
+                    creation = true;
+                    if op.kind == WriteKind::User {
+                        ensure!(
+                            matches!(&mutation.origin, RowOrigin::Created { device, transaction }
+                                if *device == self.device.0.0 && *transaction == mutation.transaction),
+                            "creation origin does not name its signer and transaction"
+                        );
+                    }
+                    key
+                }
+                Field::Column(key) => {
+                    ensure!(!key.starts_with('_'), "reserved column in a v2 batch");
+                    key
+                }
+            };
+            ensure!(!key.contains('\0'), "U+0000 in v2 field name");
+            if let Some(value) = value {
+                ensure!(!contains_v2_nul_key(value), "U+0000 in v2 object key");
+            }
+        }
+        ensure!(
+            creation == placement.before.is_none() && deletion == placement.after.is_none(),
+            "mutation kind disagrees with its placement"
+        );
+        Ok(())
+    }
+}
+
+fn signed_v2_bytes(header: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    let mut signed = V2_BATCH_DOMAIN.to_vec();
+    signed.extend(Batch::signed_bytes(header, ciphertext));
+    signed
+}
+
+fn batch_key_v2(key: &V2BatchKey, header: &[u8]) -> Zeroizing<[u8; 32]> {
+    derive_for(key.secret_bytes(), &Hash32::of(header).0, "krnl batch key v2")
+}
+
+fn contains_v2_nul_key(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.iter().any(|(key, value)| key.contains('\0') || contains_v2_nul_key(value))
+        }
+        serde_json::Value::Array(values) => values.iter().any(contains_v2_nul_key),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

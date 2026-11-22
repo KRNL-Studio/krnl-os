@@ -1836,11 +1836,20 @@ fn the_agents_forms_carry_neither_token_nor_hash() {
         json!({"databaseId":d.db,"name":"Website","fields":[{"propertyId":"title","label":"Name","help":"","required":true}],"defaults":{},"thankYou":"Thanks"}),
     );
     d.w.ui("databaseForms:publish", json!({"databaseId":d.db,"formId":form,"enabled":true}));
-    let stored = d.get(Table::DatabaseForms, &form);
-    let (token, hash) = (stored["token"].as_str().unwrap(), stored["tokenHash"].as_str().unwrap());
+    let (token, hash): (String, String) =
+        d.w.app
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select token, tokenHash from databaseFormPublications where formId = ?1",
+                    [form.as_str().unwrap()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
     let forms = d.call("db_forms", json!({}));
     assert_eq!((&forms[0]["id"], &forms[0]["public"]), (&form, &json!(true)));
     assert!(forms[0].get("token").is_none() && forms[0].get("tokenHash").is_none());
     let shown = forms.to_string();
-    assert!(!shown.contains(token) && !shown.contains(hash), "{shown}");
+    assert!(!shown.contains(&token) && !shown.contains(&hash), "{shown}");
 }

@@ -345,8 +345,15 @@ fn linked_nested_pages_hydrate_relations_errors_and_local_computed_keys() {
     f.w.ok(&f.w.owner, "databases:deleteView", json!({"databaseId":f.db,"viewId":personal}));
     check(&json!(f.view));
     assert_eq!(f.get()["views"][0]["config"], source["config"]);
-    f.w.patch(Table::Databases, &f.db, json!({"computedLeases":[{"propertyId":"score","expiresAt":0}]}));
-    f.transaction(|_, w| sync_stored_computed(w, &f.db));
+    f.transaction(|_, w| {
+        let expired = json!([{"propertyId":"score","expiresAt":0}]).to_string();
+        let changed = w
+            .conn()
+            .execute("update databaseComputedLeasesLocal set leases = ?2 where databaseId = ?1", (&f.db, expired))
+            .map_err(anyhow::Error::from)?;
+        assert_eq!(changed, 1);
+        sync_stored_computed(w, &f.db)
+    });
     assert_eq!(f.get()["database"]["storedComputed"], json!([]));
     f.prepare(config.clone());
     check(&json!(f.view));

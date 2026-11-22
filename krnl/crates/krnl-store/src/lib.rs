@@ -22,20 +22,28 @@ mod ops;
 mod schema;
 mod search;
 pub mod sign_in;
+pub mod sync_authority_store;
+pub mod sync_rebuild;
+pub mod sync_seed;
 pub mod track;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use krnl_core::sync_types::{ApplyReceipt, BatchProvenance, Change, Operation, RowMutation, TransactionId, TypedRowId};
 use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
 
-pub use docs::{refuse_nul, strip_nul, Doc, Order, Page, Tracked};
+pub use docs::{refuse_nul, strip_nul, CapturedV2Mutation, Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
-pub use ops::{Op, TOMBSTONE};
+pub use numbers::{
+    ASSIGNMENT as ISSUE_NUMBER_ASSIGNMENT, ISSUED as ISSUE_NUMBER_ISSUED, REDIRECT as ISSUE_NUMBER_REDIRECT,
+};
+use ops::V2Record;
+pub use ops::{AcceptedV2Operation, Op, V2Apply, TOMBSTONE};
 pub use rusqlite;
 pub use schema::{kept_field, KEPT_FIELDS};
 pub use search::{SearchIndex, SearchQuery, SEARCH_LIMIT};
@@ -71,6 +79,83 @@ impl<'c> Read<'c> {
     pub fn reads(&self) -> Scopes {
         self.reads.borrow().clone()
     }
+
+    pub fn apply_receipt_v2(&self, hash: &[u8; 32]) -> Result<Option<ApplyReceipt>> {
+        if !self.has_v2_migration(&SYNC_CAPTURE_MIGRATION)? {
+            return Ok(None);
+        }
+        let receipt: Option<String> = self
+            .conn()
+            .prepare_cached("select receipt from sync_receipts_v2 where batch_hash = ?1")?
+            .query_row([hash], |r| r.get(0))
+            .optional()?;
+        Ok(receipt.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    pub fn pending_sync_dirty_v2(&self, limit: u32) -> Result<Vec<(i64, TypedRowId)>> {
+        if !self.has_v2_migration(&SYNC_CAPTURE_MIGRATION)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt =
+            self.conn().prepare_cached("select generation, tbl, id from sync_dirty_v2 order by generation limit ?1")?;
+        let mut rows = stmt.query([limit])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            pending.push((row.get(0)?, sync_row_from_sql(row.get(1)?, row.get(2)?)?));
+        }
+        Ok(pending)
+    }
+
+    /// Contributions that survive the current cut, including local authoring and installed baselines.
+    pub fn eligible_operations_v2(&self, row: &TypedRowId) -> Result<Vec<AcceptedV2Operation>> {
+        if !self.has_v2_migration(&SYNC_CAPTURE_MIGRATION)? {
+            return Ok(Vec::new());
+        }
+        let eligible: HashSet<Vec<u8>> = self
+            .conn()
+            .prepare_cached(
+                "select j.op_id from sync_journal_v2 j where j.tbl = ?1 and j.id = ?2
+               and (exists (select 1 from sync_retained_ops_v2 r where r.op_id = j.op_id)
+                 or exists (select 1 from sync_batch_ops_v2 b where b.op_id = j.op_id
+                    and not exists (select 1 from sync_excluded_batches_v2 x where x.batch_hash = b.batch_hash)))",
+            )?
+            .query_map((row.table().number(), row.id()), |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut history = self.accepted_operations_v2(row)?;
+        history.retain(|entry| eligible.contains(&entry.identity));
+        Ok(history)
+    }
+
+    fn sync_has_origin_v2(&self, row: &TypedRowId) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached("select exists(select 1 from sync_origins_v2 where tbl = ?1 and id = ?2)")?
+            .query_row((row.table().number(), row.id()), |r| r.get(0))?)
+    }
+
+    fn sync_linked_rows_v2(&self, row: &TypedRowId) -> Result<BTreeSet<TypedRowId>> {
+        let mut stmt = self.conn().prepare_cached(
+            "select parent_tbl, parent_id from sync_parent_links_v2 where child_tbl = ?1 and child_id = ?2
+             union select child_tbl, child_id from sync_parent_links_v2 where parent_tbl = ?1 and parent_id = ?2",
+        )?;
+        let mut rows = stmt.query((row.table().number(), row.id()))?;
+        let mut linked = BTreeSet::new();
+        while let Some(found) = rows.next()? {
+            linked.insert(sync_row_from_sql(found.get(0)?, found.get(1)?)?);
+        }
+        Ok(linked)
+    }
+
+    fn has_v2_migration(&self, migration: &schema::Migration) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached("select exists(select 1 from migrations where name = ?1)")?
+            .query_row([migration.name], |r| r.get(0))?)
+    }
+}
+
+fn sync_row_from_sql(table: u32, id: String) -> Result<TypedRowId> {
+    TypedRowId::new(Table::from_number(table).context("unknown sync table")?, id)
 }
 
 /// A write transaction. Reads inside it see its own writes.
@@ -81,6 +166,8 @@ pub struct Write<'c> {
     /// What to put back outside the database if the transaction does not commit (`on_rollback`).
     undo: RefCell<Vec<Box<dyn FnOnce()>>>,
     committed: std::cell::Cell<bool>,
+    sync_transaction: std::cell::OnceCell<TransactionId>,
+    local_projection: std::cell::Cell<bool>,
 }
 
 impl Drop for Write<'_> {
@@ -104,6 +191,224 @@ impl<'c> std::ops::Deref for Write<'c> {
 }
 
 impl<'c> Write<'c> {
+    /// Apply a local projection with normal row/index tracking and without writing either log.
+    /// The caller owns projection fields and must use ordinary writes for shared facts.
+    pub fn project_locally<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<T> {
+        struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(&self.local_projection, self.local_projection.replace(true));
+        self.sync_atomic(|| f(self))
+    }
+
+    /// Let a helper fail inside a larger writer without leaving app rows, logs or invalidations.
+    pub fn sync_atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn().execute_batch("savepoint sync_atomic")?;
+        let writes = self.writes();
+        let undo_count = self.undo.borrow().len();
+        let result = f();
+        if result.is_err() {
+            self.conn().execute_batch("rollback to sync_atomic; release sync_atomic")?;
+            self.writes.replace(writes);
+            let undo = self.undo.borrow_mut().split_off(undo_count);
+            for undo in undo.into_iter().rev() {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(undo)).ok();
+            }
+        } else {
+            self.conn().execute_batch("release sync_atomic")?;
+        }
+        result
+    }
+
+    fn install_v2_migration(&self, migration: &schema::Migration) -> Result<()> {
+        if !self.has_v2_migration(migration)? {
+            self.conn().execute_batch(migration.sql)?;
+            self.conn().execute("insert into migrations (name, at) values (?1, ?2)", (migration.name, now_ms()))?;
+        }
+        Ok(())
+    }
+
+    /// Commit verified mutations, their signed batch provenance and dirty keys together.
+    /// Operations waiting for a creation remain in the journal and have no app-row effect.
+    pub fn apply_batch_v2(&self, batch: &BatchProvenance, mutations: &[RowMutation]) -> Result<ApplyReceipt> {
+        batch.scope.validate()?;
+        self.ensure_baseline_receivable_v2(&batch.scope.workspace)?;
+        if let Some(receipt) = self.apply_receipt_v2(&batch.batch_hash)? {
+            ensure!(receipt.batch == *batch, "sync batch hash has different provenance");
+            return Ok(receipt);
+        }
+        self.sync_atomic(|| {
+            self.install_v2_migration(&SYNC_CAPTURE_MIGRATION)?;
+            let eligible_batch: bool = self
+                .conn()
+                .prepare_cached("select not exists(select 1 from sync_excluded_batches_v2 where batch_hash = ?1)")?
+                .query_row([batch.batch_hash], |r| r.get(0))?;
+            let mut touched = BTreeMap::new();
+            let mut previously_eligible = self.conn().prepare_cached(
+                "select exists (select 1 from sync_retained_ops_v2 where op_id = ?1)
+                   or exists (select 1 from sync_batch_ops_v2 b where b.op_id = ?1
+                      and not exists (select 1 from sync_excluded_batches_v2 x where x.batch_hash = b.batch_hash))",
+            )?;
+            let mut contributions = self
+                .conn()
+                .prepare_cached("insert or ignore into sync_batch_ops_v2 (batch_hash, op_id) values (?1, ?2)")?;
+            self.conn()
+                .execute("insert into sync_receipts_v2 (batch_hash, receipt) values (?1, '')", [batch.batch_hash])?;
+            for mutation in mutations {
+                ensure!(
+                    matches!(self.record_v2_mutation(mutation, false)?, V2Record::Recorded { .. }),
+                    "sync batch row needs a verified baseline"
+                );
+                for op in &mutation.operations {
+                    let key = op.id(&mutation.origin, &mutation.row);
+                    if eligible_batch
+                        && !touched.contains_key(&mutation.row)
+                        && !previously_eligible.query_row([key.as_bytes()], |r| r.get::<_, bool>(0))?
+                    {
+                        touched.insert(&mutation.row, self.sync_row_state_v2(&mutation.row)?);
+                    }
+                    contributions.execute((batch.batch_hash, key.as_bytes()))?;
+                }
+            }
+            let mut dirty_rows = BTreeSet::new();
+            for (row, before) in touched {
+                if !self.reconcile_sync_row_v2(row, &mut dirty_rows)? && self.sync_row_state_v2(row)? != before {
+                    dirty_rows.insert(row.clone());
+                    dirty_rows.extend(self.sync_linked_rows_v2(row)?);
+                }
+            }
+            self.mark_sync_dirty(&dirty_rows)?;
+            let receipt = ApplyReceipt { batch: batch.clone(), dirty_rows: dirty_rows.into_iter().collect() };
+            self.conn().execute(
+                "update sync_receipts_v2 set receipt = ?2 where batch_hash = ?1",
+                (batch.batch_hash, serde_json::to_string(&receipt)?),
+            )?;
+            Ok(receipt)
+        })
+    }
+
+    /// Move the portable portion of a local transaction under its durable envelope.
+    /// Retain device-local fields and the full audit journal.
+    pub fn associate_outbound_v2(
+        &self,
+        batch: &BatchProvenance,
+        wire: &[RowMutation],
+        export: impl Fn(Table, &Operation) -> Option<Operation>,
+    ) -> Result<()> {
+        if let Some(receipt) = self.apply_receipt_v2(&batch.batch_hash)? {
+            ensure!(receipt.batch == *batch, "outbound batch provenance changed");
+            return Ok(());
+        }
+        let transaction = wire.first().context("empty outbound batch")?.transaction;
+        let (_, captured) = self.sync_outbox_transaction_v2(transaction)?.context("missing captured transaction")?;
+        let captured = captured
+            .into_iter()
+            .map(|row| (row.mutation.row.clone(), row.mutation))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let receipt = ApplyReceipt { batch: batch.clone(), dirty_rows: Vec::new() };
+        self.conn().execute(
+            "insert into sync_receipts_v2 (batch_hash, receipt) values (?1, ?2)",
+            (batch.batch_hash, serde_json::to_string(&receipt)?),
+        )?;
+        let mut attach = self.conn().prepare_cached("insert into sync_batch_ops_v2 values (?1, ?2)")?;
+        let mut release =
+            self.conn().prepare_cached("delete from sync_retained_ops_v2 where op_id = ?1 and source = 'local'")?;
+        for mutation in wire {
+            let local = captured.get(&mutation.row).context("missing captured outbound row")?;
+            ensure!(local.origin == mutation.origin, "outbound row origin changed");
+            let fields = mutation
+                .operations
+                .iter()
+                .map(|op| match &op.change {
+                    Change::Set { field, .. } | Change::Clear { field } => Some(field),
+                    Change::Delete => None,
+                })
+                .collect::<BTreeSet<_>>();
+            let mut attached = BTreeSet::new();
+            for original in &local.operations {
+                let Some(portable) = export(mutation.row.table(), original) else { continue };
+                let field = match &portable.change {
+                    Change::Set { field, .. } | Change::Clear { field } => Some(field),
+                    Change::Delete => None,
+                };
+                let key = original.id(&local.origin, &local.row);
+                if fields.contains(&None) || fields.contains(&field) {
+                    release.execute([key.as_bytes()])?;
+                }
+                if mutation.operations.contains(&portable) && attached.insert(key.clone()) {
+                    attach.execute((batch.batch_hash, key.as_bytes()))?;
+                }
+            }
+            ensure!(attached.len() == mutation.operations.len(), "outbound operation was not captured locally");
+        }
+        Ok(())
+    }
+
+    fn retain_sync_contribution_v2(&self, mutation: &RowMutation, source: &str) -> Result<()> {
+        let mut retain =
+            self.conn().prepare_cached("insert or ignore into sync_retained_ops_v2 (op_id, source) values (?1, ?2)")?;
+        for op in &mutation.operations {
+            retain.execute((op.id(&mutation.origin, &mutation.row).as_bytes(), source))?;
+        }
+        Ok(())
+    }
+
+    /// Materialize through the same reducer used for a cut. An unanchored edit on a legacy
+    /// row is retained without replacing the old row before verified baseline installation.
+    fn reconcile_sync_row_v2(&self, row: &TypedRowId, dirty: &mut BTreeSet<TypedRowId>) -> Result<bool> {
+        if !self.sync_has_origin_v2(row)? {
+            return Ok(false);
+        }
+        let history = self.eligible_operations_v2(row)?;
+        if !self.materialize_v2(row, &history)?.changed {
+            return Ok(false);
+        }
+        dirty.insert(row.clone());
+        dirty.extend(self.sync_linked_rows_v2(row)?);
+        let doc = self.read_untracked(row.table(), row.id())?;
+        self.replace_sync_parent_links_v2(row, doc.as_ref())?;
+        dirty.extend(self.sync_linked_rows_v2(row)?);
+        Ok(true)
+    }
+
+    fn replace_sync_parent_links_v2(&self, row: &TypedRowId, doc: Option<&Doc>) -> Result<()> {
+        let child = (row.table().number(), row.id());
+        self.conn()
+            .prepare_cached("delete from sync_parent_links_v2 where child_tbl = ?1 and child_id = ?2")?
+            .execute(child)?;
+        let Some(doc) = doc else { return Ok(()) };
+        let mut link =
+            self.conn().prepare_cached("insert or ignore into sync_parent_links_v2 values (?1, ?2, ?3, ?4)")?;
+        for (field, table_name) in krnl_core::parents::parents(row.table().name()) {
+            let Some(id) = doc.get(*field).and_then(serde_json::Value::as_str) else { continue };
+            let Some(parent) = krnl_core::table_number_of(id).and_then(Table::from_number) else { continue };
+            if parent.name() == *table_name && krnl_core::id::is_id_of(id, parent) {
+                link.execute((child.0, child.1, parent.number(), id))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_sync_dirty<'a>(&self, rows: impl IntoIterator<Item = &'a TypedRowId>) -> Result<()> {
+        self.install_v2_migration(&SYNC_CAPTURE_MIGRATION)?;
+        let mut stmt = self.conn().prepare_cached("insert or replace into sync_dirty_v2 (tbl, id) values (?1, ?2)")?;
+        for row in rows {
+            stmt.execute((row.table().number(), row.id()))?;
+        }
+        Ok(())
+    }
+
+    /// Acknowledge exactly the observed generation so a concurrent update remains pending.
+    pub fn acknowledge_sync_dirty_v2(&self, generation: i64) -> Result<bool> {
+        if !self.has_v2_migration(&SYNC_CAPTURE_MIGRATION)? {
+            return Ok(false);
+        }
+        Ok(self.conn().execute("delete from sync_dirty_v2 where generation = ?1", [generation])? > 0)
+    }
+
     /// Tells the readers of `doc` that it changed, without writing it: a value worked out when the row is read (a
     /// formula, a rollup) changes when what it reads changes. Shared store code: any module may call it.
     /// TS: hub/server/engine/runtime.ts:1664 announceDatabaseRows and :1672 announceRelationSources.
@@ -176,6 +481,8 @@ impl DbLock {
     }
 }
 
+type SyncWriteCheck = dyn Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync;
+
 pub struct Store {
     _lock: DbLock,
     path: PathBuf,
@@ -185,6 +492,7 @@ pub struct Store {
     last_created: Mutex<f64>,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
+    sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
 }
 
 const MAX_IDLE_READERS: usize = 4;
@@ -208,6 +516,9 @@ impl Store {
         if let Some(h) = newest.as_deref().and_then(Hlc::decode) {
             clock.observe(h);
         }
+        if let Some(h) = ops::sync_clock_v2(&writer)? {
+            clock.observe(h);
+        }
         // The newest creation time in any table, so a row made after a restart sorts after every other.
         let union = Table::ALL
             .iter()
@@ -226,6 +537,7 @@ impl Store {
             last_created: Mutex::new(last_created),
             writer: Mutex::new(writer),
             readers: Mutex::new(Vec::new()),
+            sync_write_check: Mutex::new(None),
         })
     }
 
@@ -270,6 +582,14 @@ impl Store {
         out.map(|v| (v, reads))
     }
 
+    /// Install the shared profile's precommit check. It runs in the app transaction.
+    pub fn set_sync_write_check(
+        &self,
+        check: impl Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync + 'static,
+    ) {
+        *self.sync_write_check.lock().unwrap() = Some(std::sync::Arc::new(check));
+    }
+
     /// Run `f` in a write transaction, committed if it returns Ok and rolled back otherwise.
     pub fn write<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<T> {
         self.write_tracked(f).map(|(v, _)| v)
@@ -292,8 +612,17 @@ impl Store {
             writes: RefCell::default(),
             undo: RefCell::default(),
             committed: std::cell::Cell::new(false),
+            sync_transaction: std::cell::OnceCell::new(),
+            local_projection: std::cell::Cell::new(false),
         };
-        let ran = f(&w);
+        let ran = f(&w).and_then(|value| {
+            if let (Some(id), Some(check)) = (w.sync_transaction.get(), self.sync_write_check.lock().unwrap().clone()) {
+                if let Some((seq, rows)) = w.sync_outbox_transaction_v2(*id)? {
+                    check(&w, seq, rows)?;
+                }
+            }
+            Ok(value)
+        });
         let ran = match w.read.broken.take() {
             Some(e) => Err(e),
             None => ran,
@@ -341,6 +670,67 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
 /// `user_version` (1 to 3) and refuses a file above its count, so it never misreads this one.
 const NAMED: i64 = 1000;
 
+const SYNC_CAPTURE_MIGRATION: schema::Migration = schema::Migration {
+    name: "sync/001-write-capture-v2",
+    sql: "create table sync_outbox_v2 (
+              seq integer primary key autoincrement,
+              transaction_id blob not null unique check (length(transaction_id) = 16)
+          );
+          create table sync_outbox_rows_v2 (
+              seq integer not null references sync_outbox_v2,
+              tbl integer not null,
+              id text not null,
+              mutation text not null,
+              primary key (seq, tbl, id)
+          ) without rowid;
+          create table sync_retained_ops_v2 (
+              op_id blob not null references sync_journal_v2 (op_id),
+              source text not null check (source in ('local', 'baseline')),
+              primary key (op_id, source)
+          ) without rowid;
+          create table sync_receipts_v2 (
+              batch_hash blob primary key check (length(batch_hash) = 32), receipt text not null
+          ) without rowid;
+          create table sync_batch_ops_v2 (
+              batch_hash blob not null references sync_receipts_v2,
+              op_id blob not null references sync_journal_v2 (op_id),
+              primary key (batch_hash, op_id)
+          ) without rowid;
+          create index sync_batch_ops_v2_by_op on sync_batch_ops_v2 (op_id, batch_hash);
+          create table sync_excluded_batches_v2 (
+              batch_hash blob primary key check (length(batch_hash) = 32)
+          ) without rowid;
+          create table sync_parent_links_v2 (
+              child_tbl integer not null, child_id text not null,
+              parent_tbl integer not null, parent_id text not null,
+              primary key (child_tbl, child_id, parent_tbl, parent_id)
+          ) without rowid;
+          create index sync_parent_links_v2_by_parent on sync_parent_links_v2 (parent_tbl, parent_id);
+          create table sync_dirty_v2 (
+              generation integer primary key autoincrement,
+              tbl integer not null,
+              id text not null,
+              unique (tbl, id)
+          );",
+};
+
+const SYNC_PROJECTION_MIGRATION: schema::Migration = schema::Migration {
+    name: "sync/004-projection-fields-v2",
+    sql: "create table sync_projection_fields_v2 (
+              tbl integer not null, id text not null, field text not null, shared_value text,
+              primary key (tbl, id, field)
+          ) without rowid;",
+};
+
+const SYNC_MIGRATIONS: &[&schema::Migration] = &[
+    &SYNC_CAPTURE_MIGRATION,
+    &sync_seed::MIGRATION,
+    &sync_rebuild::MIGRATION,
+    &SYNC_PROJECTION_MIGRATION,
+    &sync_authority_store::MIGRATION,
+    &docs::OUTBOX_PLAN_MIGRATION,
+];
+
 /// Runs every migration this database has not run yet, each with its record in one transaction.
 fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -362,7 +752,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     let ran: HashSet<String> =
         conn.prepare("select name from migrations")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let known: HashSet<&str> = schema::migrations().map(|m| m.name).collect();
+    let known: HashSet<&str> = schema::migrations().chain(SYNC_MIGRATIONS.iter().copied()).map(|m| m.name).collect();
     if let Some(name) = ran.iter().find(|n| !known.contains(n.as_str())) {
         bail!("{WRITTEN_BY_NEWER} (it has run {name}, which this build does not know)");
     }
@@ -587,6 +977,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(first, second, "a migration ran twice");
+    }
+
+    #[test]
+    fn a_profile_from_either_sync_branch_can_install_the_other_branchs_migration() {
+        for first in [&SYNC_PROJECTION_MIGRATION, &docs::OUTBOX_PLAN_MIGRATION] {
+            let path = temp_db("sync-merge-migrations");
+            let key = [6; 32];
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .write(|w| {
+                    w.install_v2_migration(&SYNC_CAPTURE_MIGRATION)?;
+                    w.install_v2_migration(first)
+                })
+                .unwrap();
+            drop(store);
+
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .write(|w| {
+                    assert!(w.has_v2_migration(first)?);
+                    for migration in [&SYNC_PROJECTION_MIGRATION, &docs::OUTBOX_PLAN_MIGRATION] {
+                        w.install_v2_migration(migration)?;
+                    }
+                    w.conn().prepare("select shared_value from sync_projection_fields_v2")?;
+                    w.conn().prepare("select plan from sync_outbox_plan_v2")?;
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 
     #[test]

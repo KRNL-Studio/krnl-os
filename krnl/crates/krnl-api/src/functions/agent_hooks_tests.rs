@@ -476,3 +476,99 @@ fn a_restart_is_the_first_mention_followed_by_new_as_a_word() {
     assert_eq!(at("<@abc> hi <@abc>\u{a0}/new"), Some((16, 22)));
     assert_eq!(at("<@abd> /new"), None);
 }
+
+#[test]
+fn shared_run_links_survive_missing_parents_and_terminal_cut_repair() {
+    use krnl_core::sync_types::{
+        BatchProvenance, Change, Feature, Field, Operation, Place, Placement, RowMutation, RowOrigin, Scope,
+        TransactionId, TypedRowId, WriteKind,
+    };
+    use krnl_core::{new_id, Hlc};
+    use krnl_store::sync_rebuild::BatchEligibilityV2;
+    use std::collections::BTreeMap;
+
+    use super::agent_hooks::shared_live_links;
+    use crate::functions::doc_content::tests::activate_shared_baseline;
+    use crate::functions::world::World as ApiWorld;
+    let world = ApiWorld::new("shared-run-link");
+    let agent = new_id(Table::Members);
+    let issue = new_id(Table::Issues);
+    let parent = new_id(Table::Runs);
+    world.put(
+        Table::RunIssues,
+        json!({
+            "workspaceId": world.ws, "agentId": agent, "issueId": issue, "runId": parent, "runOrder": 1,
+        }),
+    );
+    world
+        .app
+        .store
+        .write(|w| {
+            activate_shared_baseline(w, &world.ws, None, [], [8; 32])?;
+            let read = || shared_live_links(w, &world.ws, &agent, &issue, None, 10);
+            assert!(read()?.is_empty());
+            assert_eq!(w.count(Table::RunIssues, &[("issueId", json!(issue))])?, 1);
+
+            let scope = Scope {
+                workspace: TypedRowId::new(Table::Workspaces, world.ws.clone())?,
+                place: Place::Workspace,
+                feature: Feature::Issues,
+                epoch: 1,
+            };
+            let creation = TransactionId([8; 16]);
+            let row = TypedRowId::new(Table::Runs, parent.clone())?;
+            let origin = RowOrigin::Created { device: [7; 32], transaction: creation };
+            let change = |millis, field: &str, value| Operation {
+                kind: WriteKind::User,
+                hlc: Hlc { millis, counter: 0, device: 2 },
+                change: Change::Set { field: Field::Column(field.into()), value },
+            };
+            w.apply_batch_v2(
+                &BatchProvenance { scope: scope.clone(), author: [7; 32], sequence: 1, batch_hash: [1; 32] },
+                &[RowMutation {
+                    transaction: creation,
+                    row: row.clone(),
+                    origin: origin.clone(),
+                    placement: Placement { before: None, after: Some(scope.clone()) },
+                    operations: vec![
+                        change(1, "_creationTime", json!(1)),
+                        change(1, "workspaceId", json!(world.ws)),
+                        change(1, "agentId", json!(agent)),
+                        change(1, "status", json!("queued")),
+                    ],
+                }],
+            )?;
+            assert_eq!(read()?[0]["_id"], parent);
+            w.apply_batch_v2(
+                &BatchProvenance { scope: scope.clone(), author: [7; 32], sequence: 2, batch_hash: [2; 32] },
+                &[RowMutation {
+                    transaction: TransactionId([9; 16]),
+                    row: row.clone(),
+                    origin: origin.clone(),
+                    placement: Placement { before: Some(scope.clone()), after: Some(scope.clone()) },
+                    operations: vec![change(2, "status", json!("done"))],
+                }],
+            )?;
+            assert!(read()?.is_empty());
+            w.repair_sync_batches_v2(&BTreeMap::from([([2; 32], BatchEligibilityV2::Excluded)]))?;
+            assert_eq!(read()?[0]["_id"], parent);
+            w.apply_batch_v2(
+                &BatchProvenance { scope: scope.clone(), author: [7; 32], sequence: 3, batch_hash: [3; 32] },
+                &[RowMutation {
+                    transaction: TransactionId([10; 16]),
+                    row,
+                    origin,
+                    placement: Placement { before: Some(scope), after: None },
+                    operations: vec![Operation {
+                        hlc: Hlc { millis: 3, counter: 0, device: 2 },
+                        kind: WriteKind::User,
+                        change: Change::Delete,
+                    }],
+                }],
+            )?;
+            assert!(read()?.is_empty());
+            assert!(w.sync_outbox_v2(0, 10)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}

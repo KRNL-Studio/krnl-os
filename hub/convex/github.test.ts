@@ -921,3 +921,37 @@ test('an agent connects a repository by its name, imports its issues and settles
   expect((await call('github_unlink', { project: 'Atlas', repo: 'krnl/atlas' })).result).toEqual({ ok: true, repo: 'krnl/atlas', connected: false });
   expect((await owner.query(api.github.forProject, { projectId }))!.repos).toEqual([]);
 });
+
+test('moving an imported issue keeps its source project and does not consume the destination import', async () => {
+  const { t, owner, ws, projectId, connect } = await world();
+  const from = await connect();
+  const destination = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Destination' });
+  const to = await t.run(async (ctx) => {
+    const repo = (await ctx.db.get('githubRepos', from))!;
+    return ctx.db.insert('githubRepos', {
+      workspaceId: ws,
+      projectId: destination,
+      installationId: repo.installationId,
+      repoId: repo.repoId,
+      fullName: repo.fullName,
+      defaultBranch: repo.defaultBranch,
+      private: repo.private,
+      automation: repo.automation,
+      addedBy: repo.addedBy,
+    });
+  });
+  const issues = [{
+    number: 8, title: 'Imported eight', body: '', url: 'https://github.com/krnl/atlas/issues/8', labels: [], createdAt: 1,
+  }];
+  expect(await owner.mutation(internal.github.importBatch, { id: from, issues })).toEqual({ created: 1, skipped: 0 });
+  const imported = (await owner.query(api.issues.list, { projectId }))!.rows.find((r) => r.issue.title === issues[0].title)!.issue;
+  expect((await owner.mutation(api.issueBulk.move, { issueIds: [imported._id], projectId: destination })).moved).toHaveLength(1);
+  expect(await owner.mutation(internal.github.importBatch, { id: from, issues })).toEqual({ created: 0, skipped: 1 });
+  expect(await owner.mutation(internal.github.importBatch, { id: to, issues })).toEqual({ created: 1, skipped: 0 });
+  // A pre-existing link has the same source when the move history is available.
+  await t.run(async (ctx) => {
+    const link = (await ctx.db.query('githubLinks').withIndex('by_issueId', (q) => q.eq('issueId', imported._id)).first())!;
+    await ctx.db.patch('githubLinks', link._id, { importSource: undefined });
+  });
+  expect(await owner.mutation(internal.github.importBatch, { id: from, issues })).toEqual({ created: 0, skipped: 1 });
+});

@@ -56,7 +56,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
+use krnl_core::managed_refs::Inventory;
 use krnl_core::parents::parents;
+use krnl_core::sync_types::ImportOrigin;
 use krnl_core::{table_number_of, Hlc, Table};
 use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::sign_in::{self, Binding, Via};
@@ -64,6 +66,7 @@ use krnl_store::{Op, Store, Write};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+pub mod import_origin;
 mod row_schema;
 
 const FORMAT: &str = "krnl-os-workspace";
@@ -116,9 +119,10 @@ pub fn import(store: &Store, file: &Path, email: &str) -> Result<Report> {
     let mut opened = File::open(file).with_context(|| format!("opening {}", file.display()))?;
     // The file is read twice: first for the device id of its clock readings, then to import it. The
     // second reading is hashed too and must match, so what moves in is what the id was made from.
-    let digest = digest_of(&mut opened).with_context(|| format!("reading {}", file.display()))?;
+    let (digest, legacy_digest) = digest_of(&mut opened).with_context(|| format!("reading {}", file.display()))?;
     opened.seek(SeekFrom::Start(0))?;
-    let device = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+    let device = u64::from_be_bytes(legacy_digest[..8].try_into().expect("8 bytes"));
+    let origin = ImportOrigin { archive_sha256: digest, importer_plan: import_origin::IMPORTER_PLAN };
     store.write(|w| {
         let mut reader = BufReader::new(flate2::read::MultiGzDecoder::new(Hashing::new(opened)));
         let mut run = Run::new(w, token, email, device, now);
@@ -128,31 +132,31 @@ pub fn import(store: &Store, file: &Path, email: &str) -> Result<Report> {
             let value: Value = serde_json::from_str(&line).with_context(at)?;
             run.take(value).with_context(at)?;
         }
-        let report = run.finish().with_context(|| format!("importing {}", file.display()))?;
+        let report = run.finish(origin).with_context(|| format!("importing {}", file.display()))?;
         let mut rest = reader.into_inner().into_inner();
         io::copy(&mut rest, &mut io::sink()).with_context(|| format!("reading {}", file.display()))?;
-        ensure!(rest.finish() == digest, "{} changed while it was being imported", file.display());
+        ensure!(rest.finish() == (digest, legacy_digest), "{} changed while it was being imported", file.display());
         Ok(report)
     })
 }
 
-/// A reader that hashes what it reads, under the import's own tag. The first eight bytes of the
-/// file's hash are the device id of the import's clock readings: the same file always writes the
-/// same changes, wherever it is imported, and two different files never share a reading.
+/// Hash the exact export and retain its legacy clock namespace. The legacy tag
+/// and 64-bit device suffix stay readable by standalone profiles.
 struct Hashing<R> {
     inner: R,
     hash: Sha256,
+    legacy: Sha256,
 }
 
 impl<R> Hashing<R> {
     fn new(inner: R) -> Self {
         let mut hash = Sha256::new();
         hash.update(b"krnl-import\0");
-        Hashing { inner, hash }
+        Hashing { inner, hash: Sha256::new(), legacy: hash }
     }
 
-    fn finish(self) -> [u8; 32] {
-        self.hash.finalize().into()
+    fn finish(self) -> ([u8; 32], [u8; 32]) {
+        (self.hash.finalize().into(), self.legacy.finalize().into())
     }
 }
 
@@ -160,11 +164,12 @@ impl<R: Read> Read for Hashing<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.hash.update(&buf[..n]);
+        self.legacy.update(&buf[..n]);
         Ok(n)
     }
 }
 
-fn digest_of(file: &mut File) -> io::Result<[u8; 32]> {
+fn digest_of(file: &mut File) -> io::Result<([u8; 32], [u8; 32])> {
     let mut hashing = Hashing::new(file);
     io::copy(&mut hashing, &mut io::sink())?;
     Ok(hashing.finish())
@@ -183,7 +188,7 @@ struct Header {
     tables: HashSet<String>,
     /// The fields the export left out of each table (its header's `removed`).
     removed: HashMap<String, HashSet<String>>,
-    /// Whether the header named this build's validators (`schemaDigest`). An older exporter names none.
+    /// Whether the header named compatible validators (`schemaDigest`). An older exporter names none.
     digested: bool,
     millis: u64,
 }
@@ -210,6 +215,8 @@ struct Run<'a, 'c> {
     ids: HashMap<String, String>,
     identities: row_schema::Identities,
     placed: Vec<(Place, String, String)>,
+    reused_people: HashSet<String>,
+    relation_edges: HashSet<(String, String, String)>,
     counts: BTreeMap<String, Count>,
     /// Each member's person, and whether they are still a member.
     members: HashMap<String, bool>,
@@ -247,6 +254,8 @@ impl<'a, 'c> Run<'a, 'c> {
             ids: HashMap::new(),
             identities: row_schema::Identities::default(),
             placed: Vec::new(),
+            reused_people: HashSet::new(),
+            relation_edges: HashSet::new(),
             counts: BTreeMap::new(),
             members: HashMap::new(),
             member_rows: HashMap::new(),
@@ -349,6 +358,12 @@ impl<'a, 'c> Run<'a, 'c> {
             let fields = r["fields"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             Some((r["table"].as_str()?.to_owned(), fields))
         });
+        self.w.conn().execute_batch(
+            "create table sync_import_pending_refs_v2 (
+                seq integer primary key, tbl text not null, tableNumber integer, id text not null,
+                created real not null, doc text not null, firstClock integer not null
+             )",
+        )?;
         self.header = Some(Header {
             name,
             workspace,
@@ -378,7 +393,20 @@ impl<'a, 'c> Run<'a, 'c> {
             // export, and here it could act.
             bail!("{table} {id} has {field}, which an export never carries");
         }
-        let place = place(&table, &doc)?;
+        let mut place = place(&table, &doc)?;
+        if table == "databaseRelationEdges" {
+            // An older export may contain two rows for one logical edge. Keep
+            // the extra ID as provenance until native projection consumes it.
+            if let (Some(source), Some(property), Some(target)) = (
+                doc.get("sourceId").and_then(Value::as_str),
+                doc.get("propertyId").and_then(Value::as_str),
+                doc.get("targetId").and_then(Value::as_str),
+            ) {
+                if !self.relation_edges.insert((source.to_owned(), property.to_owned(), target.to_owned())) {
+                    place = Place::Kept;
+                }
+            }
+        }
         // Of this workspace, and no other.
         let named = doc.get("workspaceId");
         match place {
@@ -403,7 +431,9 @@ impl<'a, 'c> Run<'a, 'c> {
                 );
             }
         }
-        self.ensure_points_inside(&table, &id, &doc)?;
+        if !import_origin::managed_payload(&table) {
+            self.ensure_points_inside(&table, &id, &doc)?;
+        }
         row_schema::validate(&table, &id, &doc, digested)?;
         self.identities.check(self.w, &table, &id, &doc)?;
         let person_here = table == "users" && self.person_here(&id, &doc)?;
@@ -449,25 +479,59 @@ impl<'a, 'c> Run<'a, 'c> {
             }
             _ => {}
         }
+        if import_origin::managed_payload(&table) {
+            let first_clock = self.seq;
+            if matches!(place, Place::Store(_)) {
+                self.seq += doc.len() as u64 + 1;
+            }
+            let number = match place {
+                Place::Store(table) => Some(table.number()),
+                Place::Kept => None,
+            };
+            self.w
+                .conn()
+                .prepare_cached(
+                    "insert into sync_import_pending_refs_v2 (tbl, tableNumber, id, created, doc, firstClock)
+                 values (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![table, number, id, created, serde_json::to_string(&doc)?, first_clock])?;
+        } else {
+            self.land(place, &table, &id, created, doc, person_here)?;
+        }
+        self.placed.push((place, table, id));
+        Ok(())
+    }
+
+    fn land(
+        &mut self,
+        place: Place,
+        name: &str,
+        id: &str,
+        created: f64,
+        doc: krnl_store::Doc,
+        person_here: bool,
+    ) -> Result<()> {
         match place {
+            Place::Store(Table::DatabaseRelationEdges) => {
+                // Keep subsequent archive stamps stable. The edge itself is a local projection.
+                self.seq += doc.len() as u64 + 1;
+                self.w.insert_moved(Table::DatabaseRelationEdges, id, created, doc)?;
+            }
             Place::Store(t) => {
-                ensure!(table_number_of(&id) == Some(t.number()), "{table} {id} is not an id of that table");
-                // A person here already keeps their row, but their fields still take their clock
-                // readings: every device importing the file gives each reading to the same change,
-                // whoever it had already.
-                let mut ops = vec![self.op(t, &id, "_creationTime", Value::from(created))];
+                ensure!(table_number_of(id) == Some(t.number()), "{name} {id} is not an id of that table");
+                let mut ops = vec![self.op(t, id, "_creationTime", Value::from(created))];
                 for (field, value) in doc {
-                    ops.push(self.op(t, &id, &field, value));
+                    ops.push(self.op(t, id, &field, value));
                 }
                 if person_here {
                     self.people_here += 1;
+                    self.reused_people.insert(id.to_owned());
                 } else {
                     self.w.apply(&ops)?;
                 }
             }
-            Place::Kept => self.keep(&id, &table, created, &doc)?,
+            Place::Kept => self.keep(id, name, created, &doc)?,
         }
-        self.placed.push((place, table, id));
         Ok(())
     }
 
@@ -621,10 +685,11 @@ impl<'a, 'c> Run<'a, 'c> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Report> {
+    fn finish(mut self, origin: ImportOrigin) -> Result<Report> {
         self.end_file()?;
         let footer = self.footer.take().context("the file ends before its footer: it was cut short")?;
-        let header = self.header.take().context("the file is empty")?;
+        let header = self.header.as_ref().context("the file is empty")?;
+        let (workspace, archive_name) = (header.workspace.clone(), header.name.clone());
         let rows = footer["rows"].as_object().context("the footer counts no rows")?;
         for (table, n) in rows {
             let here = self.counts.get(table).map_or(0, |c| c.in_file);
@@ -657,12 +722,46 @@ impl<'a, 'c> Run<'a, 'c> {
             header.workspace
         );
 
+        import_origin::record_archive(self.w, &workspace, &origin)?;
+        let targets = import_origin::inventory(&workspace, &self.ids, &self.files_seen);
+        let inventory = Inventory { workspace: &workspace, targets: &targets };
+        let w = self.w;
+        {
+            let mut scan = w.conn().prepare(
+                "select tbl, tableNumber, id, created, doc, firstClock from sync_import_pending_refs_v2 order by seq",
+            )?;
+            let mut rows = scan.query([])?;
+            while let Some(row) = rows.next()? {
+                let table: String = row.get(0)?;
+                let place = match row.get::<_, Option<u32>>(1)? {
+                    Some(n) => Place::Store(Table::from_number(n).context("invalid staged import table")?),
+                    None => Place::Kept,
+                };
+                let id: String = row.get(2)?;
+                let created = row.get(3)?;
+                let original: String = row.get(4)?;
+                let mut doc = serde_json::from_str(&original)?;
+                import_origin::rewrite(&table, &mut doc, &inventory).with_context(|| format!("{table} {id}"))?;
+                let kept = place == Place::Kept;
+                let backup = (kept && serde_json::to_string(&doc)? != original).then_some(original);
+                self.ensure_points_inside(&table, &id, &doc)?;
+                self.seq = row.get(5)?;
+                self.land(place, &table, &id, created, doc, false)?;
+                import_origin::record_row(w, &workspace, &table, &id, kept, backup)?;
+            }
+        }
+        w.conn().execute_batch("drop table sync_import_pending_refs_v2")?;
+        for (place, table, id) in &self.placed {
+            if !self.reused_people.contains(id) && !import_origin::managed_payload(table) {
+                import_origin::record_row(w, &workspace, table, id, *place == Place::Kept, None)?;
+            }
+        }
         let outside: Vec<_> = self.needed.iter().filter(|(_, other, _)| !self.ids.contains_key(other)).collect();
         if let Some((row, other, _)) = outside.first() {
             bail!(
                 "{row} points at {other}, which is not in the export of {}: an import only adds a workspace \
                  of its own ({} such links)",
-                header.name,
+                archive_name,
                 outside.len()
             );
         }
@@ -672,6 +771,8 @@ impl<'a, 'c> Run<'a, 'c> {
                 ensure!(of == parent, "{row} has {other} as its parent, which is a row of {of}, not of {parent}");
             }
         }
+
+        let header = self.header.take().expect("checked");
 
         self.check_forms()?;
 

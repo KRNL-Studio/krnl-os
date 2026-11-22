@@ -1,7 +1,8 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
+import { restoredAttachmentMetadata } from './knowledgeRestore';
 import { blocksNode, documentBlocks } from './lib/document';
 import { recordUpload } from '../server/engine/runtime';
 import { setup, signIn } from '../tests/setup';
@@ -425,14 +426,14 @@ test('attachment mapping requires exclusive ownership by the current target and 
       {
         id: 'download',
         type: 'paragraph',
-        content: [{ type: 'link', href: 'atlas://file/oldStorage', content: text('Download') }],
+        content: [{ type: 'link', href: 'atlas://file/%6FldStorage', content: text('Download') }],
       },
     ],
   };
   const target = await restore({ document: source, mode: 'copy', phase: 'content', ...scope });
   expect((await read(target.documentId)).doc.archived).toBe(false);
   const other = await create('Other page');
-  const storageId = await t.withEngine(() => recordUpload({ path: 'restored-image', store: 'postgres', key: 'restored-image', workspaceId, owner: 'unused-owner', size: 3, contentType: 'image/png', sha256: 'abc' }));
+  const storageId = await t.withEngine(() => recordUpload({ path: 'restored-image', store: 'postgres', key: 'restored-image', workspaceId, owner: 'unused-owner', size: 3, contentType: 'image/png', sha256: 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=' }));
   const member = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'Rohit')!.member
     ._id;
   const mediaId = await t.run((ctx) =>
@@ -464,7 +465,15 @@ test('attachment mapping requires exclusive ownership by the current target and 
   await expect(
     restore({ ...links, storageMap: { oldStorage: { storageId, url: 'https://example.com/unrelated' } } }),
   ).rejects.toThrow(/does not address/);
-  const restored = await restore({ ...links, storageMap: { oldStorage: { storageId, url: validUrl } } });
+  const mapped = { ...links, storageMap: { oldStorage: { storageId, url: validUrl } } };
+  await t.run((ctx) => ctx.db.patch('docMedia', mediaId, { removedAt: Date.now() }));
+  await expect(restore(mapped)).rejects.toThrow(/does not belong/);
+  await t.run((ctx) => ctx.db.patch('docMedia', mediaId, { removedAt: undefined }));
+  await expect(restore({
+    ...mapped,
+    document: { ...source, attachments: [{ ...source.attachments[0], sha256: '00'.repeat(32) }] },
+  })).rejects.toThrow(/metadata differs/);
+  const restored = await restore(mapped);
   // Restored content keeps the stable file reference, never the uploader's short-lived link.
   expect((await read(target.documentId)).blocks).toMatchObject([
     { id: 'image', props: { url: `atlas://file/${storageId}`, caption: `Literal ${oldUrl}` } },
@@ -475,4 +484,130 @@ test('attachment mapping requires exclusive ownership by the current target and 
   const exported = await owner.action(api.knowledge.exportPage, { docId: target.documentId });
   expect(exported.doc.archived).toBe(true);
   expect(exported.attachments).toMatchObject([{ storageId, docId: target.documentId }]);
+});
+
+test.each(['blocks', 'markdown'] as const)('content and revisions hide source attachment capabilities from %s', async (format) => {
+  const { t, owner, read, create, restore, workspaceId } = await world();
+  const sourcePage = await create('Source attachment');
+  const sourceId = await t.withEngine(() => recordUpload({
+    path: 'source-file', key: 'source-file', store: 'postgres', workspaceId, owner: 'unused-owner',
+    size: 3, contentType: 'image/png', sha256: 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=',
+  })) as Id<'_storage'>;
+  const member = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'Rohit')!.member._id;
+  await t.run((ctx) => ctx.db.insert('docMedia', {
+    workspaceId, docId: sourcePage, storageId: sourceId, createdBy: member,
+    name: 'source.png', size: 3, contentType: 'image/png',
+  }));
+  const encoded = `%${sourceId.charCodeAt(0).toString(16)}${sourceId.slice(1)}`;
+  const original = `atlas://file/${encoded}`;
+  const content = format === 'blocks' ? {
+    blocks: [{ type: 'image', props: { url: original, caption: 'Source image' } }],
+  } : { markdown: `[Source image](${original})` };
+  const document = {
+    _id: sourcePage, title: 'Restored attachment', ...content,
+    attachments: [{
+      storageId: sourceId, size: 3, contentType: 'image/png', sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    }],
+  };
+  const copied = await restore({ document, mode: 'copy', phase: 'content', ...scope });
+  const current = await read(copied.documentId);
+  const history = await owner.query(api.docs.revisions, { docId: copied.documentId });
+  expect(current.markdown).toContain('#attachment-unavailable');
+  expect(JSON.stringify([current.blocks, history])).not.toContain(original);
+  await owner.mutation(api.filesAccess.detach, { docId: sourcePage, storageId: sourceId });
+  expect(await t.run((ctx) => ctx.db.system.get('_storage', sourceId))).toBeNull();
+  expect((await read(copied.documentId)).blocks).toEqual(current.blocks);
+});
+
+test('line terminators in managed URLs still require a destination mapping', async () => {
+  const { read, restore } = await world();
+  for (const [href, placeholder, message] of [
+    ['/docs/oldOther?x\ry', '#document-unavailable', 'Missing document mapping for oldOther'],
+    ['atlas://doc/oldOther#a\u2028b', '#document-unavailable', 'Missing document mapping for oldOther'],
+    ['atlas://file/oldFile?\u2029', '#attachment-unavailable', 'Missing attachment mapping for oldFile'],
+  ]) {
+    const document = {
+      _id: 'oldPage', title: 'Managed URL',
+      blocks: [{ id: 'link', type: 'paragraph', content: [{ type: 'link', href, content: text('Other') }] }],
+    };
+    const copied = await restore({ document, mode: 'copy', phase: 'content', ...scope });
+    const before = await read(copied.documentId);
+    expect(before.markdown).toContain(placeholder);
+    await expect(restore({
+      document, mode: 'copy', phase: 'links', ...scope,
+      idMap: { oldPage: copied.documentId }, expectedRevision: copied.revision,
+    })).rejects.toThrow(message);
+    expect((await read(copied.documentId)).blocks).toEqual(before.blocks);
+  }
+});
+
+
+test('Links checks the destination claim before reading any storage metadata', async () => {
+  const { t, create, workspaceId } = await world();
+  const target = await create('Target');
+  const storageId = await t.withEngine(() => recordUpload({
+    path: 'unclaimed', store: 'postgres', key: 'unclaimed', workspaceId, owner: 'unused',
+    size: 3, contentType: 'image/png', sha256: 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=',
+  }));
+  const read = vi.fn(() => { throw new Error('unexpected storage read'); });
+  await t.run(async (ctx) => {
+    const db = { ...ctx.db, system: { ...ctx.db.system, get: read } };
+    const id = db.system.normalizeId('_storage', storageId);
+    expect(id).not.toBeNull();
+    await expect(restoredAttachmentMetadata({ ...ctx, db }, id, target, workspaceId)).rejects.toMatchObject({
+      data: { code: 'forbidden', message: 'Mapped attachment does not belong to the restored document' },
+    });
+  });
+  expect(read).not.toHaveBeenCalled();
+});
+
+test('Content replaces normalized storage and page destinations in the saved revision', async () => {
+  const { owner, read, restore } = await world();
+  const document = {
+    _id: 'copy',
+    title: 'Managed references',
+    markdown: '[Attachment](/api/%2e/storage/blob?%73torageId=sourceFile) [Page](/w/old/DoCs/sourceDoc) [Docs](/w/old/docs/)',
+  };
+  const copied = await restore({ document, mode: 'copy', phase: 'content', ...scope });
+  const live = await read(copied.documentId);
+  const revisions = await owner.query(api.docs.revisions, { docId: copied.documentId });
+  for (const payload of [live.blocks, revisions[0].blocks]) {
+    const saved = JSON.stringify(payload);
+    expect(saved).toContain('#attachment-unavailable');
+    expect(saved).toContain('#document-unavailable');
+    expect(saved).toContain('/w/old/docs/');
+    expect(saved).not.toMatch(/sourceFile|sourceDoc/);
+  }
+});
+
+test('Links resolves document mappings in the order of the saved blocks', async () => {
+  const { t, restore, create } = await world();
+  const inaccessible = await create('Inaccessible');
+  await t.run((ctx) => ctx.db.patch('docs', inaccessible, { archived: true }));
+  const document = {
+    _id: 'copy',
+    title: 'Link order',
+    markdown: '[First](atlas://doc/first) [Second](atlas://doc/second)',
+  };
+  const copied = await restore({ document, mode: 'copy', phase: 'content', ...scope });
+  await expect(restore({
+    document,
+    mode: 'copy',
+    phase: 'links',
+    expectedRevision: copied.revision,
+    idMap: { copy: copied.documentId, first: inaccessible },
+    ...scope,
+  })).rejects.toMatchObject({ data: { code: 'not_found', message: 'No such restore document' } });
+});
+
+test('Links can resolve an archived page copied from the same archive', async () => {
+  const { read, restore } = await world();
+  const first = { _id: 'first', workspaceId: 'old', title: 'Archived page', markdown: 'First', archived: true };
+  const second = { _id: 'second', workspaceId: 'old', title: 'Linking page', markdown: '[First](atlas://doc/first)' };
+  const a = await restore({ document: first, mode: 'copy', phase: 'content', ...scope });
+  const b = await restore({ document: second, mode: 'copy', phase: 'content', ...scope });
+  const idMap = { first: a.documentId, second: b.documentId };
+  await restore({ document: first, mode: 'copy', phase: 'links', expectedRevision: a.revision, idMap, ...scope });
+  await restore({ document: second, mode: 'copy', phase: 'links', expectedRevision: b.revision, idMap, ...scope });
+  expect((await read(b.documentId)).markdown).toContain(a.documentId);
 });

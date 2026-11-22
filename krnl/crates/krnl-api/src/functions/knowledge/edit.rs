@@ -1,24 +1,40 @@
 //! A page's details and review status (knowledge.ts:770 updateMetadataFor), and where it sits in
 //! the page tree (knowledge.ts:858 moveFor).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
+use krnl_core::access::{check, Viewer};
+use krnl_core::sync_types::{
+    Change, Feature as SyncFeature, Field, Place as SyncPlace, RowOrigin, Scope, TransactionId, TypedRowId,
+};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::knowledge::{review_date, tags, MAX_DOCUMENT_DEPTH};
 use krnl_docs::revisions::RevisionKind;
-use krnl_store::{Doc, Index, Order, Write};
+use krnl_store::sync_rebuild::SyncRowStateV2;
+use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::super::args::{args, id_arg, nullable, optional, required};
+use super::super::doc_content::{self, active_sync_manifest, shared_workspace};
+use super::super::doc_move_in::doc_projection;
+use super::super::docs::{create_doc, CreateDocArgs};
 use super::super::js::{js_len, js_number, truthy};
 use super::super::prosemirror::{record_document, settle_edits, take_rows, RecordOptions};
 use super::super::{fields, now_ms, str_of};
 use super::page::{DocType, Status};
 use super::search::shown_status;
+use super::sync_metadata::{
+    intent_id, replay_metadata, IntentBase, IntentFormat, IntentId, MetadataChange, MetadataField, MetadataIntent,
+    MetadataReplay,
+};
+use super::sync_placement::{
+    replay_placements, DocumentPlacement, PlacementFolder, PlacementIntent, PlacementNode, PlacementReplay,
+    PlacementTree,
+};
 use super::{doc_human, editable, safe_integer, visible};
 use crate::access::{access, assert_can_at, audience_of, is_admin, Feature, Level, Place};
-use crate::rpc::Ctx;
+use crate::rpc::{Ctx, Reply};
 
 fn bad(message: &str) -> AppError {
     AppError::app("bad_request", message)
@@ -64,7 +80,23 @@ pub(crate) struct MetadataArgs {
 
 /// TS: knowledge.ts:770 updateMetadataFor
 pub(crate) fn update_metadata_for(ctx: &Ctx, w: &Write, me: &Doc, a: MetadataArgs) -> AppResult<Value> {
-    editable(ctx, w, me, &a.doc_id)?;
+    update_metadata_inner(ctx, w, me, a, None)
+}
+
+fn update_metadata_inner(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: MetadataArgs,
+    native: Option<MetadataEdit>,
+) -> AppResult<Value> {
+    let initial = editable(ctx, w, me, &a.doc_id)?;
+    let shared = shared_workspace(w, str_of(&initial, "workspaceId"))?;
+    match (shared, native.is_some()) {
+        (true, false) => return Err(AppError::app("conflict", "Read the current metadata base token before editing")),
+        (false, true) => return Err(AppError::app("unavailable", "Document sync is off")),
+        _ => {}
+    }
     // Typing not yet recorded is recorded first, so the revision guard covers it. The person who
     // typed it has seen it: their view from just before still counts as current.
     let settled = settle_edits(ctx, w, &a.doc_id)?;
@@ -133,6 +165,9 @@ pub(crate) fn update_metadata_for(ctx: &Ctx, w: &Write, me: &Doc, a: MetadataArg
                 Some(s) if successor_id != str_of(&doc, "_id") && !truthy(s.get("archived")) => s,
                 _ => return Err(bad("Invalid successor document")),
             };
+            if shared && ac.doc_place(&successor, None)? != ac.doc_place(&doc, None)? {
+                return Err(bad("The successor must be in the same shared location"));
+            }
             let mut seen: HashSet<String> = HashSet::from([str_of(&doc, "_id").to_owned()]);
             let mut node = successor;
             for depth in 0.. {
@@ -195,15 +230,25 @@ pub(crate) fn update_metadata_for(ctx: &Ctx, w: &Write, me: &Doc, a: MetadataArg
         patch.insert("status".into(), json!(next));
     }
     if next != old {
-        record_document(
-            ctx,
-            w,
-            str_of(&doc, "_id"),
-            me_id,
-            Some(&format!("Status: {old} → {next}")),
-            None,
-            RecordOptions { kind: Some(RevisionKind::Status), ..Default::default() },
-        )?;
+        let record = || {
+            record_document(
+                ctx,
+                w,
+                str_of(&doc, "_id"),
+                me_id,
+                Some(&format!("Status: {old} → {next}")),
+                None,
+                RecordOptions { kind: Some(RevisionKind::Status), ..Default::default() },
+            )
+        };
+        if shared {
+            w.project_locally(|_| Ok(record()?))?;
+        } else {
+            record()?;
+        }
+    }
+    if let Some(edit) = native {
+        return record_metadata_intent(w, MetadataHistory::read(w, &doc)?, edit, patch);
     }
     w.patch(Table::Docs, str_of(&doc, "_id"), patch)?;
     Ok(json!({ "metadataVersion": js_number(metadata_version) }))
@@ -212,10 +257,7 @@ pub(crate) fn update_metadata_for(ctx: &Ctx, w: &Write, me: &Doc, a: MetadataArg
 // TS: hub/convex/knowledge.ts:851 updateMetadata
 pub(crate) fn update_metadata(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: MetadataArgs = args(a)?;
-    id_arg(&a.doc_id, Table::Docs, "docId")?;
-    if let Some(Some(id)) = &a.superseded_by {
-        id_arg(id, Table::Docs, "supersededBy")?;
-    }
+    check_metadata_target(&a)?;
     let me = doc_human(ctx, w, &a.doc_id)?;
     update_metadata_for(ctx, w, &me, a)
 }
@@ -233,6 +275,16 @@ pub(crate) struct MoveArgs {
 
 /// TS: knowledge.ts:858 moveFor
 pub(crate) fn move_for(ctx: &Ctx, w: &Write, me: &Doc, a: MoveArgs) -> AppResult<Value> {
+    move_with_scopes(ctx, w, me, a, None)
+}
+
+pub(super) fn move_with_scopes(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: MoveArgs,
+    signed_scope: Option<&MoveScope<'_>>,
+) -> AppResult<Value> {
     let doc = editable(ctx, w, me, &a.doc_id)?;
     if truthy(doc.get("databaseRowId")) || truthy(doc.get("databaseTemplateId")) {
         return Err(bad("A database page stays in its database"));
@@ -294,12 +346,14 @@ pub(crate) fn move_for(ctx: &Ctx, w: &Write, me: &Doc, a: MoveArgs) -> AppResult
     // Check the whole subtree before changing its inherited location/depth. The cap is explicit.
     let mut queue = VecDeque::from([(str_of(&doc, "_id").to_owned(), parent_depth)]);
     let mut seen: HashSet<String> = HashSet::new();
+    let mut subtree = Vec::new();
     let too_large = || bad("This subtree is too large to move at once");
     while let Some((id, depth)) = queue.pop_front() {
         if seen.contains(&id) {
             return Err(bad("The document hierarchy contains a cycle"));
         }
         seen.insert(id.clone());
+        subtree.push(id.clone());
         if seen.len() > 1000 {
             return Err(too_large());
         }
@@ -318,6 +372,42 @@ pub(crate) fn move_for(ctx: &Ctx, w: &Write, me: &Doc, a: MoveArgs) -> AppResult
             queue.push_back((str_of(&child, "_id").to_owned(), depth + 1));
         }
     }
+    if shared_workspace(w, str_of(&doc, "workspaceId"))? {
+        let resolve =
+            signed_scope.ok_or_else(|| AppError::app("unavailable", "Signed placement policy is unavailable"))?;
+        let from = resolve(&origin)?;
+        let to = resolve(&destination)?;
+        for scope in [&from, &to] {
+            scope.validate()?;
+            if scope.epoch == 0
+                || scope.feature != SyncFeature::Docs
+                || scope.workspace.id() != str_of(&doc, "workspaceId")
+            {
+                return Err(AppError::app("unavailable", "Signed document placement is unavailable"));
+            }
+        }
+        if from.place != to.place {
+            if !is_admin(me) {
+                return Err(AppError::app(
+                    "forbidden",
+                    "Ask an owner or admin to move a page between different audiences",
+                ));
+            }
+            return copy_across_scopes(ctx, w, me, &subtree, &destination, parent_id.as_deref());
+        }
+        if from != to {
+            return Err(AppError::app("conflict", "The document scope changed"));
+        }
+        let new_location = DocumentPlacement {
+            parent: parent_id.as_deref().map(|id| typed(Table::Docs, id)).transpose()?,
+            folder: folder_id
+                .as_deref()
+                .filter(|_| parent_id.is_none())
+                .map(|id| typed(Table::Folders, id))
+                .transpose()?,
+        };
+        return write_placement(w, &doc, &destination, new_location, to, resolve);
+    }
     let json_id = |id: &Option<String>| id.as_ref().map(|s| json!(s)).unwrap_or(Value::Null);
     w.patch(
         Table::Docs,
@@ -334,6 +424,10 @@ pub(crate) fn move_for(ctx: &Ctx, w: &Write, me: &Doc, a: MoveArgs) -> AppResult
 
 // TS: hub/convex/knowledge.ts:923 move
 pub(crate) fn move_doc(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    move_rpc(ctx, w, a, None)
+}
+
+pub(super) fn move_rpc(ctx: &Ctx, w: &Write, a: Value, scope: Option<&MoveScope<'_>>) -> AppResult<Value> {
     let a: MoveArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
     if let Some(p) = &a.parent_id {
@@ -343,5 +437,646 @@ pub(crate) fn move_doc(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         id_arg(f, Table::Folders, "folderId")?;
     }
     let me = doc_human(ctx, w, &a.doc_id)?;
-    move_for(ctx, w, &me, a)
+    move_with_scopes(ctx, w, &me, a, scope)
+}
+
+const METADATA_INTENT: &str = "syncMetadataV1:";
+const METADATA_FIELDS: [(MetadataField, &str); 8] = [
+    (MetadataField::DocType, "docType"),
+    (MetadataField::Status, "status"),
+    (MetadataField::Tags, "tags"),
+    (MetadataField::ReviewDueAt, "reviewDueAt"),
+    (MetadataField::SupersededBy, "supersededBy"),
+    (MetadataField::SourceUrl, "sourceUrl"),
+    (MetadataField::ReviewedAt, "reviewedAt"),
+    (MetadataField::ReviewedBy, "reviewedBy"),
+];
+
+fn typed(table: Table, id: &str) -> AppResult<TypedRowId> {
+    Ok(TypedRowId::new(table, id.to_owned())?)
+}
+
+/// The store retains shared columns independently of the displayed local projection. Read
+/// eligible history so repair can recompute this checkpoint even when a cut removes a winner.
+fn shared_columns(r: &Read, doc: &TypedRowId, names: &[&str]) -> AppResult<(RowOrigin, Doc)> {
+    let SyncRowStateV2::Live(origin) = r.sync_row_state_v2(doc)? else {
+        return Err(AppError::app("unavailable", "Document sync history is incomplete"));
+    };
+    let history = r.eligible_operations_v2(doc)?;
+    let mut winners = BTreeMap::new();
+    for entry in history.iter().filter(|entry| entry.origin == origin) {
+        let (field, value) = match &entry.operation.change {
+            Change::Set { field: Field::Column(field), value } => (field.as_str(), Some(value)),
+            Change::Clear { field: Field::Column(field) } => (field.as_str(), None),
+            _ => continue,
+        };
+        if names.contains(&field) {
+            let rank = (entry.operation.kind, entry.operation.hlc, entry.identity.as_slice());
+            if winners.get(field).is_none_or(|(old, _)| rank > *old) {
+                winners.insert(field, (rank, value));
+            }
+        }
+    }
+    Ok((origin, winners.into_iter().filter_map(|(key, (_, val))| Some((key.into(), val?.clone()))).collect()))
+}
+
+fn read_intents<'a, T: serde::de::DeserializeOwned>(
+    row: &'a Doc,
+    prefix: &'static str,
+) -> impl Iterator<Item = AppResult<(&'a str, T)>> {
+    row.iter().filter_map(move |(key, value)| {
+        let id = key.strip_prefix(prefix)?;
+        Some(serde_json::from_value(value.clone()).map(|intent| (id, intent)).map_err(Into::into))
+    })
+}
+
+struct MetadataHistory {
+    row: TypedRowId,
+    checkpoint: IntentId,
+    initial: BTreeMap<MetadataField, MetadataChange>,
+    intents: Vec<MetadataIntent>,
+}
+
+impl MetadataHistory {
+    fn read(r: &Read, doc: &Doc) -> AppResult<Self> {
+        let row = typed(Table::Docs, str_of(doc, "_id"))?;
+        let names = METADATA_FIELDS.map(|(_, name)| name);
+        let (origin, baseline) = shared_columns(r, &row, &names)?;
+        let checkpoint = intent_id(b"krnl-doc-metadata-checkpoint-v1\0", &(&row, origin, &baseline))?;
+        let initial = METADATA_FIELDS
+            .into_iter()
+            .filter_map(|(field, name)| Some((field, MetadataChange::Set(baseline.get(name)?.clone()))))
+            .collect();
+        let mut intents = Vec::new();
+        for entry in read_intents::<MetadataIntent>(doc, METADATA_INTENT) {
+            let (id, intent) = entry?;
+            if intent.doc != row || hex::encode(intent.id()?) != id {
+                return Err(AppError::app("conflict", "Document has an invalid metadata intent"));
+            }
+            if intent.base.checkpoint == checkpoint {
+                intents.push(intent);
+            }
+        }
+        Ok(Self { row, checkpoint, initial, intents })
+    }
+
+    fn replay(&self) -> AppResult<MetadataReplay> {
+        Ok(replay_metadata(&self.row, self.checkpoint, &self.initial, self.intents.iter().cloned())?)
+    }
+}
+
+fn base_token(base: &IntentBase) -> AppResult<String> {
+    Ok(hex::encode(intent_id(b"krnl-doc-intent-base-v1\0", base)?))
+}
+
+struct MetadataEdit {
+    token: String,
+    resolve: BTreeSet<MetadataField>,
+}
+
+pub(super) fn native_metadata_state(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Target {
+        doc_id: String,
+    }
+    let target: Target = args(a)?;
+    id_arg(&target.doc_id, Table::Docs, "docId")?;
+    let me = doc_human(ctx, r, &target.doc_id)?;
+    let doc = editable(ctx, r, &me, &target.doc_id)?;
+    if !shared_workspace(r, str_of(&doc, "workspaceId"))? {
+        return Err(AppError::app("unavailable", "Document sync is off"));
+    }
+    let replay = MetadataHistory::read(r, &doc)?.replay()?;
+    let mut conflicts = Doc::new();
+    for (field, name) in METADATA_FIELDS {
+        if let Some(candidates) = replay.conflicts.get(&field) {
+            conflicts.insert(
+                name.into(),
+                json!(candidates
+                    .iter()
+                    .map(|candidate| { json!({"intent":hex::encode(candidate.intent),"change":candidate.change}) })
+                    .collect::<Vec<_>>()),
+            );
+        }
+    }
+    let response = json!({
+        "baseToken": base_token(&replay.base)?,
+        "conflicts": conflicts,
+        "waiting": !replay.waiting.is_empty(),
+    });
+    let shown = check(&ctx.viewer(r)?, doc, &|_: &Viewer, _: &Doc| true).ok_or_else(AppError::forbidden)?;
+    Ok(shown.map(|_| response))
+}
+
+fn check_metadata_target(a: &MetadataArgs) -> AppResult<()> {
+    id_arg(&a.doc_id, Table::Docs, "docId")?;
+    if let Some(Some(id)) = &a.superseded_by {
+        id_arg(id, Table::Docs, "supersededBy")?;
+    }
+    Ok(())
+}
+
+pub(super) fn native_metadata_write(ctx: &Ctx, w: &Write, mut a: Value) -> AppResult<Value> {
+    let obj = a.as_object_mut().ok_or_else(|| bad("Expected metadata arguments"))?;
+    let token = obj
+        .remove("baseToken")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| bad("Pass the current metadata base token"))?;
+    let resolve = obj.remove("resolve").map(serde_json::from_value).transpose()?.unwrap_or_default();
+    let a: MetadataArgs = args(a)?;
+    check_metadata_target(&a)?;
+    let me = doc_human(ctx, w, &a.doc_id)?;
+    update_metadata_inner(ctx, w, &me, a, Some(MetadataEdit { token, resolve }))
+}
+
+fn publish_metadata(w: &Write, row: &str, replay: &MetadataReplay, extra: Doc) -> AppResult<()> {
+    let mut patch = extra;
+    patch.extend(METADATA_FIELDS.into_iter().map(|(field, name)| {
+        (
+            name.into(),
+            match replay.fields.get(&field) {
+                Some(MetadataChange::Set(value)) => value.clone(),
+                _ => Value::Null,
+            },
+        )
+    }));
+    w.project_locally(|w| w.patch(Table::Docs, row, patch))?;
+    Ok(())
+}
+
+fn record_metadata_intent(
+    w: &Write,
+    mut history: MetadataHistory,
+    edit: MetadataEdit,
+    mut patch: Doc,
+) -> AppResult<Value> {
+    let replay = history.replay()?;
+    let conflict = || AppError::app("conflict", "Metadata changed; read the current details and conflicts");
+    if !replay.waiting.is_empty() || edit.token != base_token(&replay.base)? {
+        return Err(conflict());
+    }
+    let changed = METADATA_FIELDS
+        .into_iter()
+        .filter_map(|(field, name)| {
+            let value = patch.remove(name)?;
+            let change = if value.is_null() { MetadataChange::Clear } else { MetadataChange::Set(value) };
+            Some((field, change))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if changed.is_empty() && edit.resolve.is_empty() {
+        let version = patch["metadataVersion"].clone();
+        w.project_locally(|w| w.patch(Table::Docs, history.row.id(), patch))?;
+        return Ok(json!({"baseToken":base_token(&replay.base)?,"metadataVersion":version}));
+    }
+    let intent = MetadataIntent {
+        format: IntentFormat::V1,
+        transaction: TransactionId(rand::random()),
+        doc: history.row.clone(),
+        base: replay.base,
+        fields: changed,
+        resolve: edit.resolve,
+    };
+    let id = intent.id()?;
+    history.intents.push(intent.clone());
+    let replay = history.replay()?;
+    if replay.rejected.contains(&id) || replay.waiting.contains(&id) {
+        return Err(conflict());
+    }
+    let version = patch.get("metadataVersion").cloned().unwrap_or(Value::Null);
+    w.sync_atomic(|| {
+        w.patch(
+            Table::Docs,
+            history.row.id(),
+            fields(json!({(format!("{METADATA_INTENT}{}", hex::encode(id))):intent})),
+        )?;
+        publish_metadata(w, history.row.id(), &replay, patch)?;
+        Ok(())
+    })?;
+    Ok(json!({"baseToken":base_token(&replay.base)?,"metadataVersion":version}))
+}
+
+/// H2 invokes this after accepting or cutting metadata operations, before publishing reads.
+pub(super) fn replay_document_metadata(w: &Write, id: &str) -> AppResult<()> {
+    if let Some(doc) = w.get(Table::Docs, id)? {
+        let history = MetadataHistory::read(w, &doc)?;
+        let replay = history.replay()?;
+        publish_metadata(w, id, &replay, Doc::new())?;
+    }
+    Ok(())
+}
+
+const PLACEMENT_INTENT: &str = "syncPlacementV1:";
+const PLACEMENT_LIMIT: usize = 2048;
+
+/// The sync host resolves the current signed scope for an API place. A request cannot supply
+/// this scope or choose its epoch. Both application and signed policy must allow a move.
+pub(super) type MoveScope<'a> = dyn Fn(&Place) -> AppResult<Scope> + 'a;
+
+fn placement_of(doc: &Doc) -> AppResult<DocumentPlacement> {
+    Ok(DocumentPlacement {
+        parent: doc.get("parentId").and_then(Value::as_str).map(|id| typed(Table::Docs, id)).transpose()?,
+        folder: doc.get("folderId").and_then(Value::as_str).map(|id| typed(Table::Folders, id)).transpose()?,
+    })
+}
+
+struct PlacementHistory {
+    checkpoint: IntentId,
+    tree: PlacementTree,
+    intents: Vec<PlacementIntent>,
+    current: BTreeMap<TypedRowId, DocumentPlacement>,
+}
+
+fn placement_history(
+    r: &Read,
+    destination: &Place,
+    scope: &Scope,
+    resolve_scope: &MoveScope<'_>,
+) -> AppResult<PlacementHistory> {
+    let manifest = active_sync_manifest(r)?.ok_or_else(|| AppError::app("unavailable", "Document sync is off"))?;
+    let checkpoint = intent_id(b"krnl-doc-placement-checkpoint-v1\0", &(&manifest, &scope.place))?;
+    let project = destination.project_id.as_deref();
+    let docs = Index::get(Table::Docs, "by_workspaceId_and_projectId")?
+        .eq("workspaceId", scope.workspace.id())
+        .eq("projectId", project.map_or(Value::Null, |id| json!(id)));
+    let rows = take_rows(r.walk(&docs, Order::Asc, None)?, PLACEMENT_LIMIT + 1);
+    if rows.len() > PLACEMENT_LIMIT {
+        return Err(AppError::app("unavailable", "Too many documents to replay placement in this project"));
+    }
+    let project = project.map(|id| typed(Table::Projects, id)).transpose()?;
+    let mut tree =
+        PlacementTree { workspace: scope.workspace.clone(), documents: BTreeMap::new(), folders: BTreeMap::new() };
+    let mut intents = Vec::new();
+    let mut current = BTreeMap::new();
+    for row in rows {
+        if truthy(row.get("databaseRowId")) || truthy(row.get("databaseTemplateId")) {
+            continue;
+        }
+        let id = typed(Table::Docs, str_of(&row, "_id"))?;
+        let location = placement_of(&row)?;
+        current.insert(id.clone(), location);
+        let (_, shared) = shared_columns(r, &id, &["parentId", "folderId"])?;
+        let location = placement_of(&shared)?;
+        if let Some(folder) = &location.folder {
+            let folder_place = resolve_scope(&Place {
+                project_id: destination.project_id.clone(),
+                folder_id: Some(folder.id().to_owned()),
+                row_id: None,
+            })?;
+            tree.folders.insert(
+                folder.clone(),
+                PlacementFolder { project: project.clone(), effective_place: folder_place.place },
+            );
+        }
+        for entry in read_intents::<PlacementIntent>(&row, PLACEMENT_INTENT) {
+            let (field, intent) = entry?;
+            if intent.doc != id || hex::encode(intent.id()?) != field {
+                return Err(AppError::app("conflict", "Document has an invalid placement intent"));
+            }
+            if intent.base.checkpoint == checkpoint && intent.scope.place == scope.place {
+                if let Some(folder) = &intent.destination.folder {
+                    let folder_place = resolve_scope(&Place {
+                        project_id: destination.project_id.clone(),
+                        folder_id: Some(folder.id().to_owned()),
+                        row_id: None,
+                    })?;
+                    tree.folders.insert(
+                        folder.clone(),
+                        PlacementFolder { project: project.clone(), effective_place: folder_place.place },
+                    );
+                }
+                intents.push(intent);
+            }
+        }
+        tree.documents.insert(id, PlacementNode { project: project.clone(), location, movable: true });
+    }
+    // Replaying one signed scope must not reset a projection in a different audience.
+    // Use the displayed parent chain so a previously projected move can be rolled back
+    // even after its last admitted intent disappears.
+    let matches_scope = |id: &TypedRowId| -> AppResult<bool> {
+        let mut location = id;
+        for _ in 0..MAX_DOCUMENT_DEPTH {
+            let Some(placement) = current.get(location) else { return Ok(false) };
+            if let Some(parent) = &placement.parent {
+                location = parent;
+                continue;
+            }
+            let place = if let Some(folder) = &placement.folder {
+                resolve_scope(&Place {
+                    project_id: destination.project_id.clone(),
+                    folder_id: Some(folder.id().to_owned()),
+                    row_id: None,
+                })?
+                .place
+            } else {
+                project.clone().map_or(SyncPlace::Workspace, SyncPlace::Project)
+            };
+            return Ok(place == scope.place);
+        }
+        Ok(false)
+    };
+    let included = current
+        .keys()
+        .filter_map(|id| match matches_scope(id) {
+            Ok(true) => Some(Ok(id.clone())),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<AppResult<BTreeSet<_>>>()?;
+    current.retain(|id, _| included.contains(id));
+    Ok(PlacementHistory { checkpoint, tree, intents, current })
+}
+
+fn publish_placements(
+    w: &Write,
+    replay: PlacementReplay,
+    current: &BTreeMap<TypedRowId, DocumentPlacement>,
+) -> AppResult<()> {
+    w.project_locally(|w| {
+        for (row, placement) in replay.placements {
+            if current.get(&row).is_some_and(|before| before != &placement) {
+                w.patch(
+                    Table::Docs,
+                    row.id(),
+                    fields(json!({
+                        "parentId": placement.parent.as_ref().map(TypedRowId::id),
+                        "folderId": placement.folder.as_ref().map(TypedRowId::id),
+                    })),
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub(super) fn replay_document_placements(
+    w: &Write,
+    location: &Place,
+    scope: &Scope,
+    resolve_scope: &MoveScope<'_>,
+) -> AppResult<Value> {
+    let history = placement_history(w, location, scope, resolve_scope)?;
+    let replay = replay_placements(history.tree, history.checkpoint, history.intents)?;
+    let rejected = replay
+        .rejected
+        .iter()
+        .map(|(id, reason)| json!({"intent": hex::encode(id), "reason": format!("{reason:?}")}))
+        .collect::<Vec<_>>();
+    publish_placements(w, replay, &history.current)?;
+    Ok(json!(rejected))
+}
+
+fn write_placement(
+    w: &Write,
+    doc: &Doc,
+    destination: &Place,
+    new_location: DocumentPlacement,
+    scope: Scope,
+    resolve_scope: &MoveScope<'_>,
+) -> AppResult<Value> {
+    let PlacementHistory { checkpoint, mut tree, mut intents, current } =
+        placement_history(w, destination, &scope, resolve_scope)?;
+    if let Some(folder) = &new_location.folder {
+        let project = destination.project_id.as_deref().map(|id| typed(Table::Projects, id)).transpose()?;
+        tree.folders.insert(folder.clone(), PlacementFolder { project, effective_place: scope.place.clone() });
+    }
+    let previous = replay_placements(tree.clone(), checkpoint, intents.iter().cloned())?;
+    let intent = PlacementIntent {
+        format: IntentFormat::V1,
+        transaction: TransactionId(rand::random()),
+        doc: typed(Table::Docs, str_of(doc, "_id"))?,
+        scope,
+        base: previous.base,
+        destination: new_location,
+    };
+    let id = intent.id()?;
+    intents.push(intent.clone());
+    let replay = replay_placements(tree, checkpoint, intents)?;
+    if replay.waiting.contains(&id) || replay.rejected.contains_key(&id) {
+        return Err(AppError::app("conflict", "Document placement changed; read the current hierarchy"));
+    }
+    w.sync_atomic(|| {
+        w.patch(
+            Table::Docs,
+            intent.doc.id(),
+            fields(json!({(format!("{PLACEMENT_INTENT}{}", hex::encode(id))):intent})),
+        )?;
+        publish_placements(w, replay, &current)?;
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+fn has_managed_reference(text: &str) -> bool {
+    // URL query decoding also recognises percent-encoded paths and managed schemes.
+    let decoded = url::form_urlencoded::parse(text.as_bytes())
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ["atlas:", "/docs/", "/api/storage", "storageid=", "\"storageid\"", "\"databaseid\"", "\"docid\""]
+        .iter()
+        .any(|prefix| decoded.contains(prefix))
+}
+
+fn copy_across_scopes(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    subtree: &[String],
+    destination: &Place,
+    parent_id: Option<&str>,
+) -> AppResult<Value> {
+    let mut copies = BTreeMap::<String, String>::new();
+    Ok(w.sync_atomic(|| {
+        for original in subtree {
+            let row = editable(ctx, w, me, original)?;
+            let claims = Index::get(Table::DocMedia, "by_docId")?.eq("docId", original.as_str());
+            if !take_rows(w.walk(&claims, Order::Asc, None)?, 1).is_empty() {
+                return Err(AppError::app(
+                    "conflict",
+                    "Remove attachments before moving this page to another audience",
+                )
+                .into());
+            }
+            let live = doc_content::live_content(w, original)?;
+            let content = live.as_ref().map(|live| live.doc.to_json());
+            let markdown = str_of(&row, "markdown");
+            if content.as_ref().is_some_and(|value| has_managed_reference(&value.to_string()))
+                || has_managed_reference(markdown)
+                || row.get("blocks").is_some_and(|value| has_managed_reference(&value.to_string()))
+            {
+                return Err(AppError::app(
+                    "conflict",
+                    "Remove managed links before moving this page to another audience",
+                )
+                .into());
+            }
+            if live.is_none() && (!markdown.is_empty() || row.get("blocks").is_some()) {
+                return Err(AppError::app("unavailable", "Document content is still being initialized").into());
+            }
+            let new_parent = if copies.is_empty() {
+                parent_id.map(str::to_owned)
+            } else {
+                let old_parent = str_of(&row, "parentId");
+                Some(copies.get(old_parent).ok_or_else(|| bad("Invalid document hierarchy"))?.clone())
+            };
+            let id = create_doc(
+                ctx,
+                w,
+                me,
+                CreateDocArgs {
+                    project_id: destination.project_id.clone(),
+                    parent_id: new_parent,
+                    folder_id: destination.folder_id.clone(),
+                    title: row.get("title").and_then(Value::as_str).map(str::to_owned),
+                    icon: row.get("icon").and_then(Value::as_str).map(str::to_owned),
+                    markdown: None,
+                },
+                live.is_none(),
+            )?;
+            if let Some(live) = live {
+                doc_content::write_content(w, &id, str_of(&row, "workspaceId"), None, &live.doc, 1)?;
+                doc_projection::project(w, &id, &live.doc)?;
+            }
+            copies.insert(original.clone(), id);
+        }
+        for original in subtree.iter().rev() {
+            w.delete(Table::Docs, original)?;
+        }
+        Ok(json!({"docId":copies[&subtree[0]]}))
+    })?)
+}
+
+#[cfg(test)]
+mod sync_writer_tests {
+    use super::*;
+    use crate::functions::doc_content::tests::activate_shared_baseline;
+    use crate::functions::world::World;
+
+    fn page(world: &World, project: Option<&str>, title: &str) -> String {
+        let mut row = fields(json!({"workspaceId":world.ws,"title":title,"createdBy":world.me,"archived":false}));
+        if let Some(project) = project {
+            row.insert("projectId".into(), json!(project));
+        }
+        world.put(Table::Docs, Value::Object(row))
+    }
+
+    fn enable(world: &World) {
+        world.app.store.write(|w| activate_shared_baseline(w, &world.ws, None, [], [7; 32])).unwrap();
+    }
+
+    #[test]
+    fn shared_metadata_rejects_a_stale_token_and_resolves_a_replayed_conflict() {
+        let world = World::new("metadata-intent-writer");
+        let id = page(&world, None, "Metadata");
+        enable(&world);
+        let query = || world.ok(&world.owner, "knowledge:nativeMetadataState", json!({"docId":id}));
+        let update = |token: &Value, tags: &str| {
+            world.call(
+                &world.owner,
+                "knowledge:nativeMetadataWrite",
+                json!({"docId":id,"baseToken":token,"tags":[tags]}),
+            )
+        };
+        let first = query();
+        let competing = world
+            .app
+            .store
+            .read(|r| {
+                let row = r.get(Table::Docs, &id)?.unwrap();
+                let history = MetadataHistory::read(r, &row)?;
+                Ok(MetadataIntent {
+                    format: IntentFormat::V1,
+                    transaction: TransactionId([3; 16]),
+                    doc: history.row.clone(),
+                    base: history.replay()?.base,
+                    fields: BTreeMap::from([(MetadataField::Tags, MetadataChange::Set(json!(["offline"])))]),
+                    resolve: BTreeSet::new(),
+                })
+            })
+            .unwrap();
+        update(&first["baseToken"], "online").unwrap();
+        assert!(matches!(update(&first["baseToken"], "stale"), Err(AppError::App { code: "conflict", .. })));
+        world
+            .app
+            .store
+            .write(|w| {
+                w.patch(
+                    Table::Docs,
+                    &id,
+                    fields(json!({(format!("{METADATA_INTENT}{}",hex::encode(competing.id()?))):competing})),
+                )?;
+                replay_document_metadata(w, &id)?;
+                Ok(())
+            })
+            .unwrap();
+        let conflict = query();
+        assert_eq!(conflict["conflicts"]["tags"].as_array().unwrap().len(), 2);
+        world.ok(
+            &world.owner,
+            "knowledge:nativeMetadataWrite",
+            json!({
+                "docId":id,"baseToken":conflict["baseToken"],"tags":["settled"],"resolve":["tags"],
+            }),
+        );
+        assert_eq!(query()["conflicts"], json!({}));
+        let outbox = world.app.store.read(|r| r.sync_outbox_v2(0, 10)).unwrap();
+        assert!(outbox.values().flatten().all(|record| record.mutation.operations.iter().all(|op| {
+            matches!(&op.change, Change::Set { field: Field::Column(name), .. } if name.starts_with(METADATA_INTENT))
+        })));
+    }
+
+    #[test]
+    fn signed_moves_emit_an_intent_or_disjoint_source_and_destination_mutations() {
+        let world = World::new("placement-intent-writer");
+        let project = world.ok(&world.owner, "projects:create", json!({"workspaceId":world.ws,"name":"Project"}));
+        let project = project.as_str().unwrap();
+        let restricted = world.ok(&world.owner, "folders:create", json!({"projectId":project,"name":"Private"}));
+        let restricted = restricted.as_str().unwrap();
+        let a = page(&world, Some(project), "Move me");
+        let b = page(&world, Some(project), "Parent");
+        enable(&world);
+        let scope_for = |place: &Place| {
+            Ok(Scope {
+                workspace: typed(Table::Workspaces, &world.ws)?,
+                place: match &place.folder_id {
+                    Some(folder) if folder == restricted => SyncPlace::RestrictedFolder(typed(Table::Folders, folder)?),
+                    _ => SyncPlace::Project(typed(Table::Projects, project)?),
+                },
+                feature: SyncFeature::Docs,
+                epoch: 1,
+            })
+        };
+        let move_page = |parent: Option<String>, folder: Option<String>| {
+            world.app.store.write(|w| {
+                let ctx = Ctx::new(&world.app, &world.owner);
+                let me = doc_human(&ctx, w, &a)?;
+                Ok(move_with_scopes(
+                    &ctx,
+                    w,
+                    &me,
+                    MoveArgs { doc_id: a.clone(), parent_id: parent, folder_id: Some(folder) },
+                    Some(&scope_for),
+                )?)
+            })
+        };
+        move_page(Some(b), None).unwrap();
+        let outbox = world.app.store.read(|r| r.sync_outbox_v2(0, 10)).unwrap();
+        assert!(outbox.values().flatten().any(|record| record.mutation.operations.iter().any(|op| {
+            matches!(&op.change, Change::Set { field: Field::Column(name), .. } if name.starts_with(PLACEMENT_INTENT))
+        })));
+        let result = move_page(None, Some(restricted.to_owned())).unwrap();
+        let id = result["docId"].as_str().unwrap();
+        assert_ne!(id, a);
+        let outbox = world.app.store.read(|r| r.sync_outbox_v2(0, 10)).unwrap();
+        let (_, change) = outbox.last_key_value().unwrap();
+        let source = change.iter().find(|record| record.mutation.row.id() == a).unwrap();
+        let copy = change.iter().find(|record| record.mutation.row.id() == id).unwrap();
+        assert!(matches!(source.mutation.operations.as_slice(), [op] if op.change == Change::Delete));
+        assert!(source.after.is_none());
+        assert!(copy.before.is_none());
+        assert_eq!(copy.after.as_ref().unwrap()["folderId"], restricted);
+        assert!(!serde_json::to_string(copy.after.as_ref().unwrap()).unwrap().contains(&a));
+    }
 }

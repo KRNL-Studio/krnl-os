@@ -7,6 +7,8 @@
 //! `not_configured` as today's backend does when it is not set up.
 
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::OptionalExtension;
+use krnl_store::sync_authority_store::{Action, Fence};
 use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,6 +23,10 @@ use crate::access::{access, decider_for, live_project, Decision, Feature, Level,
 use crate::functions::agent_caller::{agent_member, Caller};
 use crate::functions::args::{args, id_arg, optional};
 use crate::functions::database_relations::random_uuid;
+use crate::functions::delete_forever::{
+    drop_release_feed_at_authority, release_authority, release_authority_for_finish, release_authority_step,
+    release_resource,
+};
 use crate::functions::github_store::drop_product_feeds;
 use crate::functions::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
 use crate::functions::{fields, now_ms, str_of};
@@ -105,12 +111,12 @@ fn is_product(link: &Value, product_id: Option<&str>) -> bool {
 
 // TS: schema.ts:147-158 whatChangedLink, as claim's returns validator (whatChanged.ts:156) checks the
 // links it hands back.
-fn check_links(links: &[Value]) -> AppResult<()> {
+fn check_links(links: &[Value], shared: bool) -> AppResult<()> {
     const REQUIRED: [&str; 3] = ["origin", "productId", "credential"];
     const OPTIONAL: [&str; 5] = ["tokenId", "workspaceId", "name", "slug", "change"];
     let valid = |link: &Value| {
         link.as_object().is_some_and(|l| {
-            REQUIRED.iter().all(|k| l.get(*k).is_some_and(Value::is_string))
+            REQUIRED.iter().all(|k| (shared && *k == "credential") || l.get(*k).is_some_and(Value::is_string))
                 && l.iter()
                     .all(|(k, v)| REQUIRED.contains(&k.as_str()) || (OPTIONAL.contains(&k.as_str()) && v.is_string()))
         })
@@ -120,6 +126,24 @@ fn check_links(links: &[Value]) -> AppResult<()> {
     } else {
         Err(AppError::Internal(anyhow::anyhow!("a saved what changed? link does not match whatChangedLink")))
     }
+}
+
+fn shared_lease_key(project: &str) -> String {
+    format!("whatChanged:lease:{project}")
+}
+
+fn current_lease(r: &Read, project: &Doc) -> AppResult<Option<Value>> {
+    let local: Option<String> = r
+        .conn()
+        .query_row("select value from meta where key = ?1", [shared_lease_key(str_of(project, "_id"))], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    if let Some(local) = local {
+        return Ok(Some(serde_json::from_str(&local).map_err(anyhow::Error::from)?));
+    }
+    Ok(project.get("whatChangedLease").cloned())
 }
 
 // TS: whatChanged.ts:154-167 claim: starts a change to the project's links. One goes at a time per
@@ -137,7 +161,8 @@ fn claim(
         let r = rights(ctx, w, project_id, me.as_ref())?;
         must_manage(ctx, w, &r, MANAGE)?;
         let now = now_ms();
-        let held = r.project.get("whatChangedLease");
+        let held = current_lease(w, &r.project)?;
+        let held = held.as_ref();
         if truthy(held) && until(held).is_some_and(|u| u > now) {
             return Err(fail("conflict", BUSY));
         }
@@ -145,12 +170,39 @@ fn claim(
         if adds && links.len() >= MAX_PRODUCTS && !links.iter().any(|l| is_product(l, product_id)) {
             return Err(bad(TOO_MANY));
         }
-        check_links(&links)?;
+        let pin = release_authority(w, str_of(&r.project, "workspaceId"))?;
+        if pin.is_some() {
+            if let Some(expired) = held.filter(|held| held.get("fence").is_some()).and_then(|held| held["id"].as_str()) {
+                release(w, project_id, expired)?;
+            }
+        }
+        check_links(&links, pin.is_some())?;
         let mut lease = json!({ "id": lease, "until": js_number(now + LEASE_MS) });
         if let Some(p) = product_id {
             lease["productId"] = json!(p);
         }
-        w.patch(Table::Projects, project_id, fields(json!({ "whatChangedLease": lease })))?;
+        if let Some(pin) = pin {
+            let resource = release_resource(project_id);
+            let generation = w.authority_reservation(pin.workspace, &resource)?.map_or(0, |r| r.fence.generation);
+            release_authority_step(
+                w,
+                pin,
+                &resource,
+                lease["id"].as_str().expect("lease ID"),
+                Action::Reserve { expected_generation: generation },
+                |w, reservation| {
+                    let mut row = lease.clone();
+                    row["fence"] = json!(reservation.expect("reserved project").fence);
+                    w.conn().execute(
+                        "insert into meta (key,value) values (?1,?2) on conflict(key) do update set value = excluded.value",
+                        (shared_lease_key(project_id), row.to_string()),
+                    ).map_err(anyhow::Error::from)?;
+                    Ok(Value::Null)
+                },
+            )?;
+        } else {
+            w.patch(Table::Projects, project_id, fields(json!({ "whatChangedLease": lease })))?;
+        }
         Ok(links)
     })
 }
@@ -163,7 +215,8 @@ pub(super) fn proceed(ctx: &ActionCtx, project_id: &str, lease: &str, by: Option
         let me = agent_member(ctx, r, by)?;
         let rights = rights(ctx, r, project_id, me.as_ref())?;
         must_manage(ctx, r, &rights, MANAGE)?;
-        let held = rights.project.get("whatChangedLease");
+        let held = current_lease(r, &rights.project)?;
+        let held = held.as_ref();
         let ours = held.and_then(|h| h.get("id")).and_then(Value::as_str) == Some(lease);
         if !ours || until(held).is_some_and(|u| u < now_ms() + CALLS_MS) {
             return Err(fail("conflict", BUSY));
@@ -175,9 +228,30 @@ pub(super) fn proceed(ctx: &ActionCtx, project_id: &str, lease: &str, by: Option
 // TS: whatChanged.ts:183-191 release
 pub(crate) fn release(w: &Write, project_id: &str, lease: &str) -> AppResult<()> {
     let project = w.get(Table::Projects, project_id)?;
-    let held = project.as_ref().and_then(|p| p.get("whatChangedLease")).and_then(|l| l.get("id"));
-    if held.and_then(Value::as_str) == Some(lease) {
-        w.patch(Table::Projects, project_id, fields(json!({ "whatChangedLease": null })))?;
+    let Some(project) = project else { return Ok(()) };
+    let held = current_lease(w, &project)?;
+    let held = held.as_ref();
+    if held.and_then(|l| l["id"].as_str()) == Some(lease) {
+        if let Some(fence) = held.and_then(|l| l.get("fence")) {
+            let pin = release_authority_for_finish(w, str_of(&project, "workspaceId"))?
+                .ok_or_else(|| fail("unavailable", "This change needs the workspace authority"))?;
+            let fence: Fence = serde_json::from_value(fence.clone()).map_err(anyhow::Error::from)?;
+            release_authority_step(
+                w,
+                pin,
+                &release_resource(project_id),
+                lease,
+                Action::CancelUnstarted(fence),
+                |w, _| {
+                    w.conn()
+                        .execute("delete from meta where key = ?1", [shared_lease_key(project_id)])
+                        .map_err(anyhow::Error::from)?;
+                    Ok(Value::Null)
+                },
+            )?;
+        } else {
+            w.patch(Table::Projects, project_id, fields(json!({ "whatChangedLease": null })))?;
+        }
     }
     Ok(())
 }
@@ -234,14 +308,28 @@ pub(crate) fn save(ctx: &ActionCtx, s: Save, by: Option<&Caller>) -> AppResult<(
             Some(r) => r.project,
             None => live_project(w, s.project_id)?.ok_or_else(|| fail("not_found", "No such project"))?,
         };
-        let held = project.get("whatChangedLease");
+        let held = current_lease(w, &project)?;
+        let held = held.as_ref();
         let ours = held.and_then(|h| h.get("id")).and_then(Value::as_str) == Some(s.lease);
         if !ours || until(held).is_some_and(|u| u <= now_ms()) {
             return Err(fail("conflict", BUSY));
         }
+        let pin = release_authority(w, str_of(&project, "workspaceId"))?;
+        if let Some(pin) = pin {
+            let active = w.authority_reservation(pin.workspace, &release_resource(s.project_id))?;
+            let fence = held.and_then(|l| l.get("fence"));
+            if active.is_none_or(|r| {
+                r.phase != krnl_store::sync_authority_store::Phase::Reserved || fence != Some(&json!(r.fence))
+            }) {
+                return Err(fail("conflict", BUSY));
+            }
+        }
         let mut links: Vec<Value> = links_of(&project).iter().filter(|l| !is_product(l, s.drop)).cloned().collect();
         if let Some(mut saved) = s.put {
             saved["change"] = json!(s.lease);
+            if pin.is_some() {
+                store_release_credential(w, s.project_id, &mut saved)?;
+            }
             let same = |l: &Value| l.get("productId") == saved.get("productId");
             match links.iter().position(same) {
                 Some(_) => links = links.iter().map(|l| if same(l) { saved.clone() } else { l.clone() }).collect(),
@@ -250,6 +338,11 @@ pub(crate) fn save(ctx: &ActionCtx, s: Save, by: Option<&Caller>) -> AppResult<(
         }
         if links.len() > MAX_PRODUCTS {
             return Err(bad(TOO_MANY));
+        }
+        if pin.is_some() {
+            for link in &mut links {
+                store_release_credential(w, s.project_id, link)?;
+            }
         }
         let mut change = fields(json!({ "whatChanged": if links.is_empty() { Value::Null } else { json!(links) } }));
         if let Some(settles) = s.settles {
@@ -262,16 +355,94 @@ pub(crate) fn save(ctx: &ActionCtx, s: Save, by: Option<&Caller>) -> AppResult<(
         }
         w.patch(Table::Projects, s.project_id, change)?;
         if let Some(drop) = s.drop.filter(|d| !links.iter().any(|l| is_product(l, Some(d)))) {
-            drop_product_feeds(w, s.project_id, drop)?;
+            if pin.is_some() {
+                w.conn().execute(
+                    "delete from productCredentials where integration = 'releases' and ownerId = ?1 and productId = ?2",
+                    (s.project_id, drop),
+                ).map_err(anyhow::Error::from)?;
+                let feeds = krnl_store::Index::get(Table::ReleaseFeeds, "by_projectId_and_productId")?
+                    .eq("projectId", s.project_id)
+                    .eq("productId", drop);
+                let feeds = crate::functions::github_store::take(w, &feeds, krnl_store::Order::Asc, usize::MAX)?;
+                for feed in feeds {
+                    drop_release_feed_at_authority(w, &feed)?;
+                }
+            } else {
+                drop_product_feeds(w, s.project_id, drop)?;
+            }
         }
         Ok(())
     })
+}
+
+fn seal_release_local(r: &Read, token: &str, project: &str) -> AppResult<String> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use base64::prelude::{Engine, BASE64_STANDARD};
+    use rand::RngCore;
+    let secret: [u8; 32] = r
+        .conn()
+        .query_row("select secret from productSealingKey where singleton = 1", [], |row| row.get(0))
+        .map_err(anyhow::Error::from)?;
+    let cipher = aes_gcm::Aes256Gcm::new((&secret).into());
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let sealed = cipher
+        .encrypt((&nonce).into(), Payload { msg: token.as_bytes(), aad: project.as_bytes() })
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("sealing a what changed? token failed")))?;
+    let (body, tag) = sealed.split_at(sealed.len() - 16);
+    Ok(format!("local:{}", [&nonce[..], tag, body].map(|part| BASE64_STANDARD.encode(part)).join(".")))
+}
+
+fn store_release_credential(w: &Write, project: &str, link: &mut Value) -> AppResult<()> {
+    let Some(link) = link.as_object_mut() else { return Ok(()) };
+    let credential = link.remove("credential");
+    let token_id = link.remove("tokenId");
+    if let Some(credential) = credential.as_ref().and_then(Value::as_str) {
+        w.conn()
+            .execute(
+                "insert into productCredentials values ('releases', ?1, ?2, ?3, ?4, ?5, ?6)
+             on conflict(integration, ownerId, productId, origin) do update set
+               credential = excluded.credential, tokenId = excluded.tokenId, legacy = excluded.legacy",
+                (
+                    project,
+                    str_of(link, "productId"),
+                    str_of(link, "origin"),
+                    credential,
+                    token_id.as_ref().and_then(Value::as_str),
+                    i64::from(!credential.starts_with("local:")),
+                ),
+            )
+            .map_err(anyhow::Error::from)?;
+    }
+    Ok(())
+}
+
+fn read_release_credential(r: &Read, project: &str, link: &Value) -> AppResult<String> {
+    if let Some(credential) = link.get("credential").and_then(Value::as_str) {
+        return Ok(credential.to_owned());
+    }
+    let sealed = r
+        .conn()
+        .query_row(
+            "select credential from productCredentials where integration = 'releases'
+         and ownerId = ?1 and productId = ?2 and origin = ?3",
+            (project, link["productId"].as_str(), link["origin"].as_str()),
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    sealed.ok_or_else(|| fail("not_configured", "Configure this what changed? link on this device"))
 }
 
 // TS: whatChanged.ts:246-257 named: keeps a link's name and address as what changed? last gave them.
 // A link that has gone since is left gone.
 fn named(w: &Write, project_id: &str, product_id: &str, name: &str, slug: &str) -> AppResult<()> {
     let Some(project) = w.get(Table::Projects, project_id)? else { return Ok(()) };
+    if w.sync_capture_device_v2()?.is_some() {
+        // A command response may have come from a replica or from an older
+        // link incarnation. Shared metadata changes through the link writer.
+        return Ok(());
+    }
     let links = links_of(&project);
     let ours = |l: &Value| l.get("productId").and_then(Value::as_str) == Some(product_id);
     let stale = |l: &Value| {
@@ -444,8 +615,14 @@ pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
             return Err(fail("token_scope", TOKEN_OTHER_PRODUCT));
         }
         // Nothing was changed in what changed?, so the person's rights are checked again in the write.
-        let mut put = json!({ "origin": origin, "productId": a.product_id,
-            "credential": seal(ctx.app, &workspace, &a.token, &a.project_id)? });
+        let credential = ctx.query(|_, r| {
+            if r.sync_capture_device_v2()?.is_some() {
+                seal_release_local(r, &a.token, &a.project_id)
+            } else {
+                seal(ctx.app, &workspace, &a.token, &a.project_id)
+            }
+        })?;
+        let mut put = json!({ "origin": origin, "productId": a.product_id, "credential": credential });
         if let Some((name, slug)) = name_of(result.get("data"), &a.product_id) {
             put["name"] = json!(name);
             put["slug"] = json!(slug);
@@ -594,11 +771,8 @@ pub(super) fn dispatch(
         return Err(bad("Invalid command arguments"));
     }
     let origin = link.get("origin").and_then(Value::as_str).unwrap_or_default();
-    let credential = link
-        .get("credential")
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("a link with no credential")))?;
-    let token = unseal(ctx.app, str_of(&r.project, "workspaceId"), credential, project_id)?;
+    let credential = ctx.query(|_, r| read_release_credential(r, project_id, &link))?;
+    let token = unseal(ctx.app, str_of(&r.project, "workspaceId"), &credential, project_id)?;
     let linked = link.get("productId").and_then(Value::as_str).unwrap_or_default();
     let body = json!({ "command": command, "args": bound_args(given, linked)?, "productId": linked,
         "maxRole": r.role, "actor": actor(r.member.get()) });
@@ -699,4 +873,34 @@ pub(super) fn capture_issue(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     let entry = issue_capture(ctx, &a.project_id, &a.issue_id, None)?;
     dispatch(ctx, &a.project_id, a.product_id.as_deref(), "entry.create", &entry, None)
+}
+
+#[cfg(test)]
+#[test]
+fn concurrent_unlinks_remove_the_shared_link_once() {
+    use crate::functions::{delete_forever::test_activate_release_authority, world::World};
+    let world = World::new("release-link-unlink");
+    world.app.store.write(|w| test_activate_release_authority(w, &world.ws, true)).unwrap();
+    let project = world.put(
+        Table::Projects,
+        json!({
+            "workspaceId":world.ws,"name":"Release","key":"REL","status":"active","order":0,
+            "whatChanged":[{"productId":"p","origin":"https://changes.example.test"}]
+        }),
+    );
+    let unlink = || world.call(&world.owner, "whatChanged:unlink", json!({"projectId":project,"productId":"p"}));
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(unlink);
+        let b = unlink();
+        (a.join().unwrap(), b)
+    });
+    assert_eq!([a, b].iter().filter(|result| result.as_ref().is_ok_and(|v| v["notice"].is_string())).count(), 1);
+    world
+        .app
+        .store
+        .read(|r| {
+            assert!(links_of(&r.get(Table::Projects, &project)?.unwrap()).is_empty());
+            Ok(())
+        })
+        .unwrap();
 }

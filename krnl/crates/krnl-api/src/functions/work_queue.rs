@@ -1,5 +1,5 @@
 //! The work queue: a bounded view of existing issues, each with a time budget, an attempt limit, dependencies and an
-//! independent human reviewer. It does not start or schedule runners. A port of hub/convex/workQueue.ts; the states
+//! independent human reviewer. Shared attempts can queue an associated run through the authority. The states
 //! that still hold an issue are in `work_queue_state` (lib/workQueueState.ts).
 //!
 //! `list_work`, `claim_work` and `submit_work` take the member acting, for the agent API (agentApi.ts) to call as
@@ -10,14 +10,17 @@ use std::collections::{HashMap, HashSet};
 
 use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sync_authority_store::{Action, AuthorityPin, Phase};
 use krnl_store::{Doc, Order, Read, Write};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::agents::{authority_command, authority_digest, authority_id, local_authority, run_resource};
 use super::args::{args, id_arg, optional};
 use super::issues::{add_activity, update_issue, UpdateIssueArgs};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::notify::{notify, Notice};
+use super::runs::{summon, SummonArgs};
 use super::scan::take_visible;
 use super::work_queue_state::{queue_state, OPEN_JOB_STATES};
 use super::{fields, now_ms, str_of, Functions, Run};
@@ -42,6 +45,60 @@ const CLOSED_JOB_STATES: [&str; 2] = ["accepted", "canceled"];
 
 fn fail<T>(code: &'static str, message: impl Into<String>) -> AppResult<T> {
     Err(AppError::app(code, message))
+}
+
+/// The working revision identifies one attempt, including one authority reservation.
+fn attempt_resource(issue: &str, revision: u64) -> String {
+    format!("work-queue:{issue}:attempt:{revision}")
+}
+
+fn authority_revision(revision: Option<f64>) -> AppResult<u64> {
+    revision
+        .filter(|n| whole(*n) && (1.0..9_007_199_254_740_991.0).contains(n))
+        .map(|n| n as u64)
+        .ok_or_else(|| AppError::app("bad_request", "A shared queue call requires a valid job revision"))
+}
+
+struct QueueRequest<'a> {
+    issue: &'a str,
+    operation: &'static str,
+    revision: u64,
+    resource: &'a str,
+    action: Action,
+}
+
+impl<'a> QueueRequest<'a> {
+    fn control(issue: &'a str, operation: &'static str, revision: u64) -> Self {
+        Self { issue, operation, revision, resource: "", action: Action::Control }
+    }
+
+    fn execute(
+        self,
+        w: &Write,
+        pin: AuthorityPin,
+        me: &Doc,
+        parameters: impl Serialize,
+        effect: impl FnOnce() -> AppResult<Value>,
+    ) -> AppResult<Value> {
+        let Self { issue, operation, revision, resource, action } = self;
+        let control;
+        let resource = if resource.is_empty() {
+            control = format!("work-queue:{issue}");
+            control.as_str()
+        } else {
+            resource
+        };
+        let member = str_of(me, "_id");
+        let caller = authority_digest(("queue-member", member))?;
+        // The old human and agent APIs already supply the expected revision. It is also
+        // the stable idempotency key for one operation by that authenticated member.
+        let request = authority_id(("work-queue", operation, issue, revision, member))?;
+        let result =
+            authority_command(w, pin, (request, caller), resource.as_bytes(), action, (operation, parameters), |_| {
+                effect()
+            })?;
+        Ok(result.reply.result)
+    }
 }
 
 fn opt_str<'d>(d: &'d Doc, field: &str) -> Option<&'d str> {
@@ -281,7 +338,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 /* ------------------------------------------------------------------ joining the queue */
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConfigureArgs {
     issue_id: String,
@@ -311,7 +368,16 @@ pub fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     human(&me)?;
     let issue_id = str_of(&issue, "_id");
     issue_for(ctx, w, &me, issue_id, true)?;
-    if truthy(issue.get("workQueue")) || !["todo", "backlog"].contains(&str_of(&issue, "status")) {
+    let apply = || configure_job(ctx, w, &me, &issue, &a);
+    if let Some(pin) = local_authority(w, str_of(&issue, "workspaceId"))? {
+        return QueueRequest::control(issue_id, "configure", 0).execute(w, pin, &me, &a, apply);
+    }
+    apply()
+}
+
+fn configure_job(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, a: &ConfigureArgs) -> AppResult<Value> {
+    let issue_id = str_of(issue, "_id");
+    if truthy(issue.get("workQueue")) || !["todo", "backlog"].contains(&str_of(issue, "status")) {
         return fail("conflict", "Only an unstarted issue can join the queue, once");
     }
     if !whole(a.budget_minutes) || a.budget_minutes < 5.0 || a.budget_minutes > 240.0 {
@@ -327,7 +393,7 @@ pub fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     // Only open jobs use capacity. Closed jobs stay listed but never block new work.
     let mut open = 0;
     for state in OPEN_JOB_STATES {
-        open += take_jobs(w, str_of(&issue, "projectId"), state, JOBS - open + 1)?.len();
+        open += take_jobs(w, str_of(issue, "projectId"), state, JOBS - open + 1)?.len();
         if open >= JOBS {
             return fail(
                 "bad_request",
@@ -335,17 +401,17 @@ pub fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             );
         }
     }
-    participant(ctx, w, &issue, &a.reviewer_id, true)?;
-    let worker_id = a.worker_id.clone().or_else(|| opt_str(&issue, "assigneeId").map(str::to_owned));
+    participant(ctx, w, issue, &a.reviewer_id, true)?;
+    let worker_id = a.worker_id.clone().or_else(|| opt_str(issue, "assigneeId").map(str::to_owned));
     if let Some(id) = &worker_id {
-        participant(ctx, w, &issue, id, false)?;
+        participant(ctx, w, issue, id, false)?;
     }
     if worker_id.as_deref() == Some(a.reviewer_id.as_str()) {
         return fail("bad_request", "Worker and reviewer must be different people");
     }
     // Dependencies already exist in the queue. Immutable edges cannot form cycles.
     for id in &a.depends_on {
-        let dependency = issue_for(ctx, w, &me, id, false)?;
+        let dependency = issue_for(ctx, w, me, id, false)?;
         if !truthy(dependency.get("workQueue"))
             || dependency.get("projectId") != issue.get("projectId")
             || dependency.get("folderId") != issue.get("folderId")
@@ -364,12 +430,12 @@ pub fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     });
     w.patch(Table::Issues, issue_id, fields(json!({ "workQueue": job })))?;
     // The patch comes first, so the job is open when the issue moves: `from_queue` lets the move through.
-    update_issue(ctx, w, &me, &change(issue_id, json!({ "status": "todo", "assigneeId": worker_id }))?, true, None)?;
+    update_issue(ctx, w, me, &change(issue_id, json!({ "status": "todo", "assigneeId": worker_id }))?, true, None)?;
     let budget = js_number_text(a.budget_minutes);
     let attempts = js_number_text(a.max_attempts);
     activity(
         w,
-        &me,
+        me,
         issue_id,
         &format!("added to the work queue: {budget} minutes per attempt, at most {attempts} attempts"),
     )?;
@@ -381,13 +447,97 @@ pub fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 /// The worker takes a queued job for one attempt, which ends when its time budget does.
 // TS: hub/convex/workQueue.ts:192
 pub(crate) fn claim_work(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, revision: Option<f64>) -> AppResult<Value> {
+    claim_work_bound(ctx, w, me, issue_id, revision, None)
+}
+
+pub(crate) fn claim_work_bound(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    issue_id: &str,
+    revision: Option<f64>,
+    run: Option<&str>,
+) -> AppResult<Value> {
     let issue = issue_for(ctx, w, me, issue_id, true)?;
-    let job = job_of(&issue, revision)?;
+    let Some(pin) = local_authority(w, str_of(&issue, "workspaceId"))? else {
+        return claim_job(ctx, w, me, &issue, revision, || Ok(None));
+    };
+    let revision = authority_revision(revision)?;
+    claim_at_authority(ctx, w, me, &issue, pin, revision, run.map_or(ClaimBinding::Manual, ClaimBinding::Run))
+}
+
+#[derive(Clone, Copy, Serialize)]
+enum ClaimBinding<'a> {
+    Manual,
+    Run(&'a str),
+    StartAgent,
+}
+
+fn claim_at_authority(
+    ctx: &Ctx,
+    w: &Write,
+    caller: &Doc,
+    issue: &Doc,
+    pin: AuthorityPin,
+    revision: u64,
+    binding: ClaimBinding<'_>,
+) -> AppResult<Value> {
+    let issue_id = str_of(issue, "_id");
+    let resource = attempt_resource(issue_id, revision + 1);
+    QueueRequest {
+        issue: issue_id, operation: "claim", revision, resource: &resource,
+        action: Action::Reserve { expected_generation: 0 },
+    }.execute(w, pin, caller, binding, || {
+        let worker = if matches!(binding, ClaimBinding::StartAgent) {
+            human(caller)?;
+            let assignee = opt_str(issue, "assigneeId")
+                .ok_or_else(|| AppError::app("bad_request", "Assign the job to an agent first"))?;
+            let worker = participant(ctx, w, issue, assignee, false)?;
+            if str_of(&worker, "kind") != "agent" {
+                return fail("bad_request", "Assign the job to an agent first");
+            }
+            worker
+        } else {
+            caller.clone()
+        };
+        claim_job(ctx, w, &worker, issue, Some(revision as f64), || match binding {
+            ClaimBinding::Manual => Ok(None),
+            ClaimBinding::Run(id) => {
+                let run = w.get(Table::Runs, id)?;
+                if !run.is_some_and(|run| run_belongs(&run, issue, &worker)) {
+                    return fail("bad_request", "The run must belong to this worker and issue");
+                }
+                Ok(Some(id.to_owned()))
+            }
+            ClaimBinding::StartAgent => {
+                let run = summon(ctx, w, caller, &SummonArgs {
+                    agent_id: str_of(&worker, "_id").to_owned(),
+                    project_id: opt_str(issue, "projectId").map(str::to_owned),
+                    issue_id: Some(issue_id.to_owned()),
+                    prompt: format!("This queue attempt is reserved. Use work_result with revision {} to submit the result for independent review.", revision + 1),
+                    ..SummonArgs::default()
+                }, None)?.map_err(|refusal| refusal.into_error())?;
+                Ok(Some(run))
+            }
+        })
+    })
+}
+
+fn claim_job(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    issue: &Doc,
+    revision: Option<f64>,
+    bind: impl FnOnce() -> AppResult<Option<String>>,
+) -> AppResult<Value> {
+    let issue_id = str_of(issue, "_id");
+    let job = job_of(issue, revision)?;
     let me_id = str_of(me, "_id");
     if str_of(&job, "state") != "queued" {
         return fail("conflict", "This job is already claimed or awaiting review");
     }
-    if opt_str(&issue, "assigneeId").is_some_and(|a| !a.is_empty() && a != me_id) {
+    if opt_str(issue, "assigneeId").is_some_and(|a| !a.is_empty() && a != me_id) {
         return fail("conflict", "This job belongs to another worker");
     }
     if opt_str(&job, "reviewerId") == Some(me_id) {
@@ -396,10 +546,11 @@ pub(crate) fn claim_work(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, revisio
     if num(&job, "attempts") >= num(&job, "maxAttempts") {
         return fail("conflict", "Attempt limit reached. A person must cancel this job and scope a new issue");
     }
-    participant(ctx, w, &issue, str_of(&job, "reviewerId"), true)?;
-    if blocked(ctx, w, me, &issue, &job)? {
+    participant(ctx, w, issue, str_of(&job, "reviewerId"), true)?;
+    if blocked(ctx, w, me, issue, &job)? {
         return fail("conflict", "Dependencies must pass independent review first");
     }
+    let run = bind()?;
     let expires_at = now_ms() + num(&job, "budgetMinutes") * 60_000.0;
     update_issue(ctx, w, me, &change(issue_id, json!({ "assigneeId": me_id, "status": "in_progress" }))?, true, None)?;
     let (revision, attempt) = (num(&job, "revision") + 1.0, num(&job, "attempts") + 1.0);
@@ -414,7 +565,7 @@ pub(crate) fn claim_work(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, revisio
             "summary": null,
             "pullRequest": null,
             "evidenceUrl": null,
-            "runId": null,
+            "runId": run,
             "reviewNote": null,
             "reviewedAt": null,
         }),
@@ -422,7 +573,11 @@ pub(crate) fn claim_work(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, revisio
     w.patch(Table::Issues, issue_id, fields(json!({ "workQueue": next })))?;
     let ends = iso_string(expires_at);
     activity(w, me, issue_id, &format!("claimed work queue attempt {}; budget ends {ends}", js_number_text(attempt)))?;
-    Ok(json!({ "revision": js_number(revision), "expiresAt": js_number(expires_at) }))
+    let mut reply = json!({ "revision": js_number(revision), "expiresAt": js_number(expires_at) });
+    if let Some(run) = run {
+        reply["runId"] = json!(run);
+    }
+    Ok(reply)
 }
 
 #[derive(Deserialize)]
@@ -430,6 +585,8 @@ pub(crate) fn claim_work(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, revisio
 struct ClaimArgs {
     issue_id: String,
     revision: f64,
+    #[serde(default)]
+    start_agent: bool,
 }
 
 // TS: hub/convex/workQueue.ts:228
@@ -437,7 +594,16 @@ pub fn claim(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: ClaimArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     let Some(issue) = w.get(Table::Issues, &a.issue_id)? else { return fail("not_found", "No such issue") };
-    claim_work(ctx, w, &require_member(ctx, w, str_of(&issue, "workspaceId"))?, &a.issue_id, Some(a.revision))
+    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    if !a.start_agent {
+        return claim_work(ctx, w, &me, &a.issue_id, Some(a.revision));
+    }
+    let issue = issue_for(ctx, w, &me, &a.issue_id, true)?;
+    human(&me)?;
+    let pin = local_authority(w, str_of(&issue, "workspaceId"))?
+        .ok_or_else(|| AppError::app("bad_request", "Starting a queue agent requires a shared workspace"))?;
+    let revision = authority_revision(Some(a.revision))?;
+    claim_at_authority(ctx, w, &me, &issue, pin, revision, ClaimBinding::StartAgent)
 }
 
 /* ------------------------------------------------------------------ submitting */
@@ -497,7 +663,7 @@ fn github_pull(link: &str) -> bool {
 }
 
 /// What the worker hands in: a summary, the pull request and a link to the evidence, and the run that did it if any.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SubmitArgs {
     pub(crate) issue_id: String,
@@ -513,11 +679,36 @@ pub(crate) struct SubmitArgs {
 // TS: hub/convex/workQueue.ts:249
 pub(crate) fn submit_work(ctx: &Ctx, w: &Write, me: &Doc, a: &SubmitArgs) -> AppResult<Value> {
     let issue = issue_for(ctx, w, me, &a.issue_id, true)?;
-    let job = job_of(&issue, Some(a.revision))?;
+    let Some(pin) = local_authority(w, str_of(&issue, "workspaceId"))? else {
+        return submit_job(ctx, w, me, &issue, a, false);
+    };
+    let revision = authority_revision(Some(a.revision))?;
+    let resource = attempt_resource(&a.issue_id, revision);
+    let held = w
+        .authority_reservation(pin.workspace, resource.as_bytes())?
+        .ok_or_else(|| AppError::app("conflict", "This queue attempt is stale"))?;
+    QueueRequest {
+        issue: &a.issue_id,
+        operation: "submit",
+        revision,
+        resource: &resource,
+        action: Action::CancelUnstarted(held.fence),
+    }
+    .execute(w, pin, me, a, || submit_job(ctx, w, me, &issue, a, true))
+}
+
+fn run_belongs(run: &Doc, issue: &Doc, worker: &Doc) -> bool {
+    run.get("workspaceId") == issue.get("workspaceId")
+        && run.get("issueId") == issue.get("_id")
+        && run.get("agentId") == worker.get("_id")
+}
+
+fn submit_job(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, a: &SubmitArgs, shared: bool) -> AppResult<Value> {
+    let job = job_of(issue, Some(a.revision))?;
     let me_id = str_of(me, "_id");
     if str_of(&job, "state") != "working"
         || opt_str(&job, "claimedBy") != Some(me_id)
-        || opt_str(&issue, "assigneeId") != Some(me_id)
+        || opt_str(issue, "assigneeId") != Some(me_id)
     {
         return fail("forbidden", "Only the current worker can submit this result");
     }
@@ -533,18 +724,17 @@ pub(crate) fn submit_work(ctx: &Ctx, w: &Write, me: &Doc, a: &SubmitArgs) -> App
         return fail("bad_request", "Use a GitHub pull request link");
     }
     let evidence_url = https(&a.evidence_url)?;
+    if shared && a.run_id.as_deref() != opt_str(&job, "runId") {
+        return fail("conflict", "The submitted run must match this attempt");
+    }
     if let Some(run_id) = a.run_id.as_deref().filter(|id| !id.is_empty()) {
         let run = w.get(Table::Runs, run_id)?;
-        let theirs = run.is_some_and(|run| {
-            run.get("workspaceId") == issue.get("workspaceId")
-                && run.get("issueId") == issue.get("_id")
-                && run.get("agentId") == me.get("_id")
-        });
+        let theirs = run.is_some_and(|run| run_belongs(&run, issue, me));
         if !theirs {
             return fail("bad_request", "The run must belong to this worker and issue");
         }
     }
-    let issue_id = str_of(&issue, "_id");
+    let issue_id = str_of(issue, "_id");
     update_issue(ctx, w, me, &change(issue_id, json!({ "status": "in_review" }))?, true, None)?;
     let next = with(
         &job,
@@ -562,14 +752,14 @@ pub(crate) fn submit_work(ctx: &Ctx, w: &Write, me: &Doc, a: &SubmitArgs) -> App
     activity(w, me, issue_id, &body)?;
     // `(await ctx.db.get('projects', issue.projectId))!`: today's backend fails here, as a server error, for an issue
     // whose project has gone.
-    let Some(project) = w.get(Table::Projects, str_of(&issue, "projectId"))? else {
+    let Some(project) = w.get(Table::Projects, str_of(issue, "projectId"))? else {
         return Err(AppError::Internal(anyhow::anyhow!("Cannot read properties of null (reading 'key')")));
     };
     let notice = Notice {
-        workspace_id: str_of(&issue, "workspaceId").to_owned(),
+        workspace_id: str_of(issue, "workspaceId").to_owned(),
         kind: "comment",
         actor_id: Some(me_id.to_owned()),
-        title: format!("{} ready for review", key_of(&project, &issue)),
+        title: format!("{} ready for review", key_of(&project, issue)),
         preview: Some(js_slice(summary, 300).to_owned()),
         issue_id: Some(issue_id.to_owned()),
         ..Notice::default()
@@ -591,7 +781,7 @@ pub fn submit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 
 /* ------------------------------------------------------------------ reviewing and recovering */
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReviewArgs {
     issue_id: String,
@@ -611,8 +801,26 @@ pub fn review(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     human(&me)?;
     let issue_id = str_of(&issue, "_id");
     issue_for(ctx, w, &me, issue_id, true)?;
-    let job = job_of(&issue, Some(a.revision))?;
-    let me_id = str_of(&me, "_id");
+    let pin = local_authority(w, str_of(&issue, "workspaceId"))?;
+    let apply = || review_job(ctx, w, &me, &issue, &a, pin);
+    if let Some(pin) = pin {
+        let revision = authority_revision(Some(a.revision))?;
+        return QueueRequest::control(issue_id, "review", revision).execute(w, pin, &me, &a, apply);
+    }
+    apply()
+}
+
+fn review_job(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    issue: &Doc,
+    a: &ReviewArgs,
+    pin: Option<AuthorityPin>,
+) -> AppResult<Value> {
+    let issue_id = str_of(issue, "_id");
+    let job = job_of(issue, Some(a.revision))?;
+    let me_id = str_of(me, "_id");
     if str_of(&job, "state") != "in_review"
         || Some(me_id) != opt_str(&job, "reviewerId")
         || Some(me_id) == opt_str(&job, "claimedBy")
@@ -623,11 +831,14 @@ pub fn review(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if note.is_empty() || js_len(note) > 2000 {
         return fail("bad_request", "Give a review note of at most 2,000 characters");
     }
-    if a.accept && blocked(ctx, w, &me, &issue, &job)? {
+    if a.accept && blocked(ctx, w, me, issue, &job)? {
         return fail("conflict", "Dependencies no longer pass review");
     }
+    if let Some(pin) = pin {
+        settle_attempt_run(w, pin, me, issue, &job)?;
+    }
     let status = if a.accept { "done" } else { "todo" };
-    update_issue(ctx, w, &me, &change(issue_id, json!({ "status": status }))?, true, None)?;
+    update_issue(ctx, w, me, &change(issue_id, json!({ "status": status }))?, true, None)?;
     let next = with(
         &job,
         json!({
@@ -639,11 +850,11 @@ pub fn review(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     );
     w.patch(Table::Issues, issue_id, fields(json!({ "workQueue": next })))?;
     let what = if a.accept { "accepted the result" } else { "requested changes" };
-    activity(w, &me, issue_id, &format!("{what}: {note}"))?;
+    activity(w, me, issue_id, &format!("{what}: {note}"))?;
     Ok(Value::Null)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RecoverArgs {
     issue_id: String,
@@ -662,7 +873,43 @@ pub fn recover(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     human(&me)?;
     let issue_id = str_of(&issue, "_id");
     issue_for(ctx, w, &me, issue_id, true)?;
-    let job = job_of(&issue, Some(a.revision))?;
+    let pin = local_authority(w, str_of(&issue, "workspaceId"))?;
+    let Some(pin) = pin else {
+        return recover_job(ctx, w, &me, &issue, &a, None);
+    };
+    let revision = authority_revision(Some(a.revision))?;
+    let resource = attempt_resource(issue_id, revision);
+    let reservation = w.authority_reservation(pin.workspace, resource.as_bytes())?;
+    let operation = "recover";
+    let request = if let Some(held) = reservation {
+        QueueRequest {
+            issue: issue_id,
+            operation,
+            revision,
+            resource: &resource,
+            action: Action::CancelUnstarted(held.fence),
+        }
+    } else {
+        QueueRequest::control(issue_id, operation, revision)
+    };
+    request.execute(w, pin, &me, &a, || {
+        if reservation.is_none() && str_of(&job_of(&issue, Some(a.revision))?, "state") == "working" {
+            return fail("conflict", "This queue attempt has no authority fence");
+        }
+        recover_job(ctx, w, &me, &issue, &a, Some(pin))
+    })
+}
+
+fn recover_job(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    issue: &Doc,
+    a: &RecoverArgs,
+    pin: Option<AuthorityPin>,
+) -> AppResult<Value> {
+    let issue_id = str_of(issue, "_id");
+    let job = job_of(issue, Some(a.revision))?;
     let state = str_of(&job, "state");
     if state == "accepted" || state == "canceled" {
         return fail("conflict", "This job is closed");
@@ -674,8 +921,11 @@ pub fn recover(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if note.is_empty() || js_len(note) > 2000 {
         return fail("bad_request", "Give a recovery note of at most 2,000 characters");
     }
+    if let Some(pin) = pin {
+        settle_attempt_run(w, pin, me, issue, &job)?;
+    }
     let status = if a.cancel { "canceled" } else { "todo" };
-    update_issue(ctx, w, &me, &change(issue_id, json!({ "status": status }))?, true, None)?;
+    update_issue(ctx, w, me, &change(issue_id, json!({ "status": status }))?, true, None)?;
     let next = with(
         &job,
         json!({
@@ -686,8 +936,60 @@ pub fn recover(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     );
     w.patch(Table::Issues, issue_id, fields(json!({ "workQueue": next })))?;
     let what = if a.cancel { "canceled the work queue job" } else { "recovered the expired attempt" };
-    activity(w, &me, issue_id, &format!("{what}: {note}"))?;
+    activity(w, me, issue_id, &format!("{what}: {note}"))?;
     Ok(Value::Null)
+}
+
+/// Cancel an unstarted associated run in the queue command's transaction. A started
+/// reservation is held until the runner has confirmed stop through R2.
+fn settle_attempt_run(w: &Write, pin: AuthorityPin, me: &Doc, issue: &Doc, job: &Doc) -> AppResult<()> {
+    let Some(id) = opt_str(job, "runId") else { return Ok(()) };
+    let run = w.get(Table::Runs, id)?.ok_or_else(|| AppError::app("conflict", "The attempt's run is unavailable"))?;
+    if run.get("workspaceId") != issue.get("workspaceId")
+        || run.get("issueId") != issue.get("_id")
+        || opt_str(&run, "agentId") != opt_str(job, "claimedBy")
+    {
+        return fail("conflict", "The attempt's run no longer matches its job");
+    }
+    let resource = run_resource(&run);
+    let cancel = || {
+        let now = js_number(now_ms());
+        w.patch(
+            Table::Runs,
+            id,
+            fields(json!({
+                "status": "cancelled", "endedAt": now, "releasedAt": now,
+                "unstarted": null, "heldOn": null, "tokenHash": null, "releaseHash": null,
+            })),
+        )?;
+        Ok(Value::Null)
+    };
+    match w.authority_reservation(pin.workspace, resource.as_bytes())? {
+        Some(held) if held.phase == Phase::Started => {
+            return fail("conflict", "The attempt's runner must confirm that it stopped first");
+        }
+        Some(held) if held.phase == Phase::Reserved => {
+            let request = authority_id(("queue-cancel-run", &resource, held.fence))?;
+            let claimant = authority_digest(("queue-member", str_of(me, "_id")))?;
+            authority_command(
+                w,
+                pin,
+                (request, claimant),
+                resource.as_bytes(),
+                Action::CancelUnstarted(held.fence),
+                (),
+                |_| cancel(),
+            )?;
+        }
+        Some(_) | None if str_of(&run, "status") == "queued" => {
+            cancel()?;
+        }
+        None if !truthy(run.get("endedAt")) || crate::access::held_run(&run) => {
+            return fail("conflict", "The attempt's runner must confirm that it stopped first");
+        }
+        Some(_) | None => {}
+    }
+    Ok(())
 }
 
 /// hub/convex/workQueue.test.ts, case by case, on the functions as the UI calls them. People join the workspace as an
@@ -1237,5 +1539,222 @@ mod tests {
         assert_eq!(iso_string(-1.0), "1969-12-31T23:59:59.999Z");
         assert_eq!(iso_string(253_402_300_799_999.0), "9999-12-31T23:59:59.999Z");
         assert_eq!(iso_string(1e15), "+033658-09-27T01:46:40.000Z");
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use crate::access::Perms;
+    use crate::functions::agent_api::tests::{Studio, World};
+    use crate::functions::doc_content::tests::activate_shared_baseline;
+    use crate::functions::world::person;
+    use crate::Identity;
+
+    const BOT: &str = "codex@queue";
+    const PIN: AuthorityPin = AuthorityPin { workspace: [11; 32], device: [12; 32], epoch: 1 };
+
+    struct Fixture {
+        w: World,
+        s: Studio,
+        key: String,
+        bot: String,
+        project: String,
+        worker: Identity,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let w = World::new(name);
+            let s = w.studio("Queue test");
+            let project = w.project(&s, "Queue");
+            let (_, key) = w.key(&s, "Queue runner");
+            w.ok(&key, BOT, "checkin", json!({}));
+            let bot = w.member(&s, BOT);
+            let code = w.ui("rooms:createCode", json!({"workspaceId":s.ws,"perms":Perms::ALL_EDIT}));
+            let worker = person("worker");
+            w.ui_as(&worker, "users:ensure", json!({})).unwrap();
+            w.ui_as(&worker, "rooms:enter", json!({"code":code["display"]})).unwrap();
+            Self { w, s, key, bot, project, worker }
+        }
+
+        fn activate(&self, authority: bool) {
+            self.w
+                .app
+                .store
+                .write(|tx| {
+                    activate_shared_baseline(tx, &self.s.ws, None, [], PIN.device)?;
+                    if authority {
+                        tx.activate_authority(PIN, PIN.device)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        fn issue(&self, assigned: bool) -> String {
+            let issue = self.w.issue(&self.s, json!({"projectId": self.project, "title":"Ship the queue"}));
+            let id = issue["id"].as_str().unwrap();
+            let mut configure = json!({
+                "issueId":id, "reviewerId":self.s.owner, "dependsOn":[], "budgetMinutes":5, "maxAttempts":3,
+            });
+            if assigned {
+                configure["workerId"] = json!(self.bot);
+            }
+            self.w.ui("workQueue:configure", configure);
+            id.to_owned()
+        }
+
+        fn human_claim(&self, issue: &str, revision: u64) -> AppResult<Value> {
+            self.w.ui_as(&self.worker, "workQueue:claim", json!({"issueId":issue,"revision":revision}))
+        }
+
+        fn agent_claim(&self, issue: &str, revision: u64) -> AppResult<Value> {
+            self.w.call(&self.key, BOT, "issue_update", json!({"id":issue,"claim":true,"revision":revision}))
+        }
+
+        fn row(&self, table: Table, id: &str) -> Doc {
+            self.w.app.store.read(|r| r.get(table, id)).unwrap().unwrap()
+        }
+
+        fn reconcile(&self, issue: &str, revision: u64, cancel: bool) -> AppResult<Value> {
+            self.w.ui_as(
+                &self.w.app.identity,
+                "workQueue:recover",
+                json!({
+                    "issueId":issue, "revision":revision, "cancel":cancel, "note":"Operator decision",
+                }),
+            )
+        }
+
+        fn give_agent_work(&self, issue: &str) -> Value {
+            self.w.ui("workQueue:claim", json!({"issueId":issue,"revision":1,"startAgent":true}))
+        }
+
+        fn run_claim(&self, run: &str, nonce: &str) -> Value {
+            self.w.ok(
+                &self.key,
+                BOT,
+                "run_claim",
+                json!({
+                    "id":run, "nonce":nonce, "authorityEpoch":PIN.epoch, "generation":0,
+                    "hold":true, "levels":true, "device":"queue",
+                }),
+            )
+        }
+
+        fn run_update(&self, run: &str, nonce: &str, fence: &Value, request: u8, values: Value) -> AppResult<Value> {
+            let mut a = fields(values);
+            a.extend(fields(json!({
+                "id":run, "nonce":nonce, "fence":fence, "requestId":hex::encode([request;16]),
+            })));
+            self.w.call(&self.key, BOT, "run_update", Value::Object(a))
+        }
+    }
+
+    fn refuses(result: AppResult<Value>, wanted: &str) {
+        assert!(matches!(result, Err(AppError::App { code, .. }) if code == wanted), "{result:?}");
+    }
+
+    fn work_result(issue: &str, revision: u64) -> Value {
+        json!({
+            "id":issue, "revision":revision, "summary":"Checked",
+            "pull_request":"https://github.com/example/repo/pull/5", "evidence_url":"https://example.com/evidence",
+        })
+    }
+
+    #[test]
+    fn human_and_agent_use_one_attempt_and_stale_recovery_and_submission_refuse() {
+        let f = Fixture::new("shared-queue-race");
+        f.activate(true);
+        let issue = f.issue(false);
+        let [human, agent] = std::thread::scope(|scope| {
+            let human = scope.spawn(|| f.human_claim(&issue, 1));
+            let agent = scope.spawn(|| f.agent_claim(&issue, 1));
+            [human.join().unwrap(), agent.join().unwrap()]
+        });
+        assert_ne!(human.is_ok(), agent.is_ok());
+        let claim_again = |revision| {
+            if human.is_ok() {
+                f.human_claim(&issue, revision)
+            } else {
+                f.agent_claim(&issue, revision)
+            }
+        };
+        claim_again(1).unwrap();
+        let first = f.row(Table::Issues, &issue)["workQueue"].clone();
+        assert_eq!(first["attempts"], 1);
+        let mut expired = first;
+        expired["expiresAt"] = json!(1);
+        f.w.patch(Table::Issues, &issue, json!({"workQueue":expired}));
+        f.reconcile(&issue, 2, false).unwrap();
+        f.reconcile(&issue, 2, false).unwrap();
+        claim_again(3).unwrap();
+        refuses(f.reconcile(&issue, 2, true), "conflict");
+        refuses(f.w.call(&f.key, BOT, "work_result", work_result(&issue, 2)), "conflict");
+        assert_eq!(f.row(Table::Issues, &issue)["workQueue"]["revision"], 4);
+    }
+
+    #[test]
+    fn a_lost_attempt_reply_creates_one_run_and_cancellation_retires_its_unredeemed_fence() {
+        let f = Fixture::new("shared-queue-cancel");
+        f.activate(true);
+        let issue = f.issue(true);
+        let claim = f.give_agent_work(&issue);
+        assert_eq!(f.give_agent_work(&issue), claim);
+        let run = claim["runId"].as_str().unwrap();
+        assert_eq!(f.w.app.store.read(|r| r.count(Table::Runs, &[("issueId", json!(issue))])).unwrap(), 1);
+        let nonce = "c1954d31-7ecb-4b75-b8a3-a8bc160dcbb6";
+        let granted = f.run_claim(run, nonce);
+        f.reconcile(&issue, 2, true).unwrap();
+        f.reconcile(&issue, 2, true).unwrap();
+        assert_eq!(f.row(Table::Runs, run)["status"], "cancelled");
+        assert_eq!(f.row(Table::Issues, &issue)["workQueue"]["state"], "canceled");
+        refuses(f.run_update(run, nonce, &granted["fence"], 6, json!({"operation":"redeem"})), "conflict");
+    }
+
+    #[test]
+    fn the_bound_run_submits_once_and_the_reviewer_waits_for_its_stop() {
+        let f = Fixture::new("shared-queue-submit");
+        f.activate(true);
+        let issue = f.issue(true);
+        let claim = f.give_agent_work(&issue);
+        let run = claim["runId"].as_str().unwrap();
+        let nonce = "6a5ae64a-bce4-4575-ab9d-bdd51f060403";
+        let granted = f.run_claim(run, nonce);
+        let fence = &granted["fence"];
+        let started = f.run_update(run, nonce, fence, 7, json!({"operation":"redeem"})).unwrap();
+        refuses(f.reconcile(&issue, 2, true), "conflict");
+        let evidence = work_result(&issue, 2);
+        refuses(f.w.call(&f.key, BOT, "work_result", evidence.clone()), "conflict");
+        let token = crate::functions::keys::sha256(started["token"].as_str().unwrap());
+        f.w.ok(&token, BOT, "work_result", evidence.clone());
+        f.w.ok(&token, BOT, "work_result", evidence);
+        let review = || {
+            f.w.ui_as(
+                &f.w.app.identity,
+                "workQueue:review",
+                json!({
+                    "issueId":issue, "revision":3, "accept":true, "note":"Independent review",
+                }),
+            )
+        };
+        refuses(review(), "conflict");
+        f.run_update(run, nonce, fence, 8, json!({"status":"done","stopped":true})).unwrap();
+        review().unwrap();
+        assert_eq!(f.row(Table::Issues, &issue)["workQueue"]["state"], "accepted");
+    }
+
+    #[test]
+    fn an_offline_shared_profile_refuses_both_claim_paths_and_keeps_ordinary_edits() {
+        let f = Fixture::new("shared-queue-offline");
+        let issue = f.issue(false);
+        f.activate(false);
+        refuses(f.human_claim(&issue, 1), "unavailable");
+        refuses(f.agent_claim(&issue, 1), "unavailable");
+        f.w.ui("issues:update", json!({"issueId":issue,"priority":2}));
+        let row = f.row(Table::Issues, &issue);
+        assert_eq!(row["workQueue"]["revision"], 1);
+        assert_eq!(row["priority"], 2);
     }
 }

@@ -17,7 +17,10 @@ use super::agent_api::shapes::template;
 use super::args::{args, id_arg};
 use super::github_lib::{has_done_when, hosted_config};
 use super::github_management::managed;
-use super::github_store::{drop_repo, installations, project_repos, take, REPOS_PER_PROJECT};
+use super::github_store::{
+    drop_repo, installations, project_repo, project_repos, standalone_write, take, workspace_installation,
+    REPOS_PER_PROJECT,
+};
 use super::issues::{
     add_activity_by, create_issue, move_from_github, By, CreateIssueArgs, Created, GitHubCause, LABELS_MAX, LABEL_MAX,
 };
@@ -280,6 +283,10 @@ pub(crate) struct Installed<'a> {
 /// Called from /api/github/setup once GitHub has said the person may use this installation.
 // TS: github.ts:185-218 (saveInstallation)
 pub(crate) fn save_installation(w: &Write, a: &Installed) -> AppResult<()> {
+    save_installation_in(w, a, false)
+}
+
+fn save_installation_in(w: &Write, a: &Installed, shared: bool) -> AppResult<()> {
     let workspace_id = is_id_of(a.workspace_id, Table::Workspaces).then_some(a.workspace_id);
     let me = if is_id_of(a.member_id, Table::Members) { w.get(Table::Members, a.member_id)? } else { None };
     let me = me.filter(|me| {
@@ -288,7 +295,12 @@ pub(crate) fn save_installation(w: &Write, a: &Installed) -> AppResult<()> {
     let (Some(workspace_id), Some(me)) = (workspace_id, me) else {
         return Err(AppError::app("forbidden", "Only an owner or admin can connect GitHub"));
     };
-    let had = unique(w, Table::GithubInstallations, &[("installationId", js_number(a.installation_id))])?;
+    let had = if shared {
+        workspace_installation(w, workspace_id, a.installation_id)?
+    } else {
+        standalone_write(w)?;
+        unique(w, Table::GithubInstallations, &[("installationId", js_number(a.installation_id))])?
+    };
     if had.as_ref().is_some_and(|had| str_of(had, "workspaceId") != workspace_id) {
         let taken = format!("KRNL OS on {} is already connected to another workspace", a.account);
         return Err(AppError::app("conflict", taken));
@@ -322,14 +334,34 @@ pub(crate) struct RepoToSave<'a> {
 /// Connects a repository to a project: its id, and whether it is newly connected. `as_member` is an agent over the
 /// API. TS: github.ts:328-371 (saveRepo)
 pub(crate) fn save_repo(ctx: &Ctx, w: &Write, a: &RepoToSave, as_member: Option<&Doc>) -> AppResult<(String, bool)> {
+    save_repo_in(ctx, w, a, as_member, false)
+}
+
+fn save_repo_in(
+    ctx: &Ctx,
+    w: &Write,
+    a: &RepoToSave,
+    as_member: Option<&Doc>,
+    shared: bool,
+) -> AppResult<(String, bool)> {
     let (project, me) = managed(ctx, w, a.project_id, as_member)?;
-    let inst = unique(w, Table::GithubInstallations, &[("installationId", js_number(a.installation_id))])?;
+    let inst = if shared {
+        workspace_installation(w, str_of(&project, "workspaceId"), a.installation_id)?
+    } else {
+        standalone_write(w)?;
+        unique(w, Table::GithubInstallations, &[("installationId", js_number(a.installation_id))])?
+    };
     if inst.is_none_or(|i| str_of(&i, "workspaceId") != str_of(&project, "workspaceId")) {
         return Err(AppError::app("forbidden", "That GitHub account is not connected to this workspace"));
     }
     let repos = project_repos(w, a.project_id)?;
-    if let Some(had) = repos.iter().find(|r| r.get("repoId").and_then(Value::as_f64) == Some(a.repo_id)) {
-        return Ok((str_of(had, "_id").to_owned(), false));
+    let had = if shared {
+        project_repo(w, a.project_id, a.repo_id)?
+    } else {
+        repos.iter().find(|r| r.get("repoId").and_then(Value::as_f64) == Some(a.repo_id)).cloned()
+    };
+    if let Some(had) = had {
+        return Ok((str_of(&had, "_id").to_owned(), false));
     }
     if repos.len() >= REPOS_PER_PROJECT {
         return Err(AppError::app(
@@ -380,6 +412,7 @@ fn unlink_repo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 // TS: github.ts:390-394 (unlinkRepoFor)
 pub(crate) fn unlink_repo_for(ctx: &Ctx, w: &Write, id: &str, as_member: Option<&Doc>) -> AppResult<()> {
     managed_repo(ctx, w, id, as_member)?;
+    standalone_write(w)?;
     drop_repo(w, id)
 }
 
@@ -400,6 +433,11 @@ pub(crate) fn set_automation_for(
     as_member: Option<&Doc>,
 ) -> AppResult<()> {
     managed_repo(ctx, w, id, as_member)?;
+    standalone_write(w)?;
+    patch_automation(w, id, automation)
+}
+
+fn patch_automation(w: &Write, id: &str, automation: bool) -> AppResult<()> {
     w.patch(Table::GithubRepos, id, fields(json!({ "automation": automation })))?;
     Ok(())
 }
@@ -417,7 +455,12 @@ fn dismiss_stray(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 // TS: github.ts:437-440 (dismissStrayFor)
 pub(crate) fn dismiss_stray_for(ctx: &Ctx, w: &Write, stray: &Doc, as_member: Option<&Doc>) -> AppResult<()> {
     managed(ctx, w, str_of(stray, "projectId"), as_member)?;
-    w.patch(Table::GithubStrays, str_of(stray, "_id"), fields(json!({ "dismissed": true })))?;
+    standalone_write(w)?;
+    patch_dismissed(w, str_of(stray, "_id"))
+}
+
+fn patch_dismissed(w: &Write, id: &str) -> AppResult<()> {
+    w.patch(Table::GithubStrays, id, fields(json!({ "dismissed": true })))?;
     Ok(())
 }
 
@@ -620,6 +663,8 @@ pub(crate) fn merged_from_github(w: &Write, issue: &Doc, cause: &GitHubCause) ->
 /* ------------------------------------------------------------------ import */
 
 /// An open GitHub issue to copy into the project. TS: github.ts:709-717 (imported)
+#[derive(serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Imported {
     pub(crate) number: f64,
     pub(crate) title: String,
@@ -643,22 +688,34 @@ pub(crate) fn import_batch(
     as_member: Option<&Doc>,
 ) -> AppResult<(usize, usize)> {
     let (repo, me) = managed_repo(ctx, w, id, as_member)?;
-    let full_name = str_of(&repo, "fullName");
-    let project_id = str_of(&repo, "projectId");
+    standalone_write(w)?;
+    import_into(ctx, w, &repo, &me, issues)
+}
+
+// TS: github.ts:775-827 (importBatch)
+fn import_into(ctx: &Ctx, w: &Write, repo: &Doc, me: &Doc, issues: &[Imported]) -> AppResult<(usize, usize)> {
+    let full_name = str_of(repo, "fullName");
+    let project_id = str_of(repo, "projectId");
+    let source_project = super::keys::sha256(project_id);
+    let ac = access(ctx, w, me);
     let (mut created, mut skipped) = (0, 0);
     for i in issues {
         let range = Index::get(Table::GithubLinks, "by_repoId_and_kind_and_number")?
-            .eq("repoId", field(&repo, "repoId"))
+            .eq("repoId", field(repo, "repoId"))
             .eq("kind", "issue")
             .eq("number", js_number(i.number));
-        if !take_where(w.walk(&range, Order::Asc, None)?, 1, |l| str_of(l, "projectId") == project_id).is_empty() {
+        let (had, _) = super::release_feeds::take_kept(w, &range, 1, |link| {
+            Ok(link.get("workspaceId") == repo.get("workspaceId")
+                && imported_in(w, link, project_id, &source_project, &ac)?)
+        })?;
+        if !had.is_empty() {
             skipped += 1;
             continue;
         }
         let mut labels: Vec<String> = Vec::new();
         let mut split_label = false;
         for l in &i.labels {
-            // TS: hub/convex/github.ts:797-798. Only the first distinct labels reach the insert.
+            // TS: hub/convex/github.ts:797-799. Only the first distinct labels reach the insert.
             if labels.len() == LABELS_MAX {
                 break;
             }
@@ -684,23 +741,24 @@ pub(crate) fn import_batch(
             labels: Some(labels),
             ..CreateIssueArgs::default()
         };
-        let Created { id: issue_id, .. } = create_issue(ctx, w, &me, &a)?;
+        let Created { id: issue_id, .. } = create_issue(ctx, w, me, &a)?;
         // TS: hub/convex/github.ts:797 can leave a lone surrogate. The jsonb insert fails after
         // issue validation (hub/server/engine/runtime.ts:1458), rolling back the page.
         if split_label {
             return Err(AppError::Internal(anyhow::anyhow!("invalid Unicode surrogate pair in GitHub issue label")));
         }
-        // TS: github.ts:803 leaves a lone surrogate when slice cuts a pair. The jsonb insert
+        // TS: github.ts:804 leaves a lone surrogate when slice cuts a pair. The jsonb insert
         // (hub/server/engine/runtime.ts:1458) fails after issue validation, rolling back the page.
         if body.len() < i.body.len() && js_len(body) < IMPORTED_BODY {
             return Err(AppError::Internal(anyhow::anyhow!("invalid Unicode surrogate pair in GitHub issue body")));
         }
         w.patch(Table::Issues, &issue_id, fields(json!({ "createdAt": js_number(i.created_at) })))?;
-        let mut link = pick(&repo, &["workspaceId", "projectId", "repoId"]);
+        let mut link = pick(repo, &["workspaceId", "projectId", "repoId"]);
         link.extend(fields(json!({
             "issueId": issue_id,
             "repo": full_name,
             "kind": "issue",
+            "importSource": source_project,
             "number": js_number(i.number),
             "title": i.title,
             "url": i.url,
@@ -714,4 +772,608 @@ pub(crate) fn import_batch(
         created += 1;
     }
     Ok((created, skipped))
+}
+
+// TS: github.ts:1419 (importedIn). The first move after a legacy link is its original project.
+fn imported_in(w: &Read, link: &Doc, project_id: &str, source: &str, ac: &Access<'_>) -> AppResult<bool> {
+    let issue_id = str_of(link, "issueId");
+    if let Some(origin) = link.get("importSource").and_then(Value::as_str) {
+        if origin != source {
+            return Ok(false);
+        }
+    } else {
+        let range = Index::get(Table::IssueMoves, "by_issueId")?.eq("issueId", issue_id);
+        let imported_at = link.get("_creationTime").and_then(Value::as_f64).unwrap_or_default();
+        let first = take_where(w.walk(&range, Order::Asc, None)?, 1, |row| {
+            row.get("workspaceId") == link.get("workspaceId")
+                && row.get("_creationTime").and_then(Value::as_f64).is_some_and(|at| at > imported_at)
+        })
+        .pop();
+        if first.as_ref().map_or_else(|| str_of(link, "projectId"), |row| str_of(row, "projectId")) != project_id {
+            return Ok(false);
+        }
+    }
+    let Some(issue) = w.get(Table::Issues, issue_id)? else { return Ok(false) };
+    Ok(issue.get("workspaceId") == link.get("workspaceId")
+        && ac.can(&Place::of(&issue), Feature::Issues, Level::View)?)
+}
+
+// H2 registers these handlers with the signed authority host. The regular RPCs above are standalone entry points.
+#[allow(dead_code, reason = "registered by the H2 authority host")]
+pub(crate) mod authority {
+    use super::super::github_store::{preflight, VerifiedRepository};
+    use super::*;
+
+    /// Workspace comes from signed policy. Project and upstream IDs name the same resource on both devices.
+    /// A row ID protects delete/recreate from a late command targeting the retired row.
+    #[derive(serde::Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+    pub(crate) enum Mutation {
+        Preflight,
+        Install {
+            installation: u64,
+            account: String,
+            account_type: String,
+        },
+        Connect {
+            project: String,
+            repo: u64,
+            installation: u64,
+            full_name: String,
+            default_branch: String,
+            private: bool,
+        },
+        Unlink {
+            project: String,
+            repo: u64,
+            row: String,
+        },
+        SetAutomation {
+            project: String,
+            repo: u64,
+            row: String,
+            automation: bool,
+        },
+        DismissStray {
+            project: String,
+            repo: u64,
+            row: String,
+        },
+        Import {
+            project: String,
+            repo: u64,
+            row: String,
+            issues: Vec<Imported>,
+        },
+    }
+
+    impl Mutation {
+        pub(crate) fn resource(&self, workspace: &str) -> AppResult<Vec<u8>> {
+            let (namespace, project, upstream) = match self {
+                Self::Preflight => ("preflight", None, None),
+                Self::Install { installation, .. } => ("installation", None, Some(*installation)),
+                Self::Connect { project, repo, .. }
+                | Self::Unlink { project, repo, .. }
+                | Self::SetAutomation { project, repo, .. }
+                | Self::DismissStray { project, repo, .. }
+                | Self::Import { project, repo, .. } => {
+                    id_arg(project, Table::Projects, "project")?;
+                    let namespace = match self {
+                        Self::DismissStray { .. } => "stray",
+                        Self::Import { .. } => "issue-import",
+                        _ => "repository",
+                    };
+                    (namespace, Some(project), Some(*repo))
+                }
+            };
+            id_arg(workspace, Table::Workspaces, "workspace")?;
+            if let Some(id) = upstream {
+                github_id(id)?;
+            }
+            Ok(serde_json::to_vec(&("github/2", workspace, namespace, project, upstream))
+                .map_err(anyhow::Error::from)?)
+        }
+
+        /// R1 calls this on both execute and replay, using the signed principal's current identity.
+        pub(crate) fn authorize(&self, ctx: &Ctx, r: &Read, workspace: &str, member: Option<&Doc>) -> AppResult<()> {
+            match self {
+                Self::Preflight | Self::Install { .. } => {
+                    let me = require_member(ctx, r, workspace)?;
+                    if !is_admin(&me) {
+                        return Err(AppError::app("forbidden", "Only an owner or admin can connect GitHub"));
+                    }
+                }
+                Self::Connect { project, .. }
+                | Self::Unlink { project, .. }
+                | Self::SetAutomation { project, .. }
+                | Self::DismissStray { project, .. }
+                | Self::Import { project, .. } => {
+                    let (project, me) = managed(ctx, r, project, member)?;
+                    if str_of(&project, "workspaceId") != workspace {
+                        return Err(AppError::forbidden());
+                    }
+                    if matches!(self, Self::Import { .. }) {
+                        let project_id = str_of(&project, "_id").to_owned();
+                        let place =
+                            Place { project_id: Some(project_id.clone()), folder_id: None, row_id: Some(project_id) };
+                        assert_can_at(ctx, r, &me, &place, Feature::Issues, Level::Edit, "item")?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// An R1 Control effect. The host authenticates, builds the resource and intent from this command,
+        /// and checks current rights before dispatch. External I/O supplies the bounded import page first.
+        pub(crate) fn apply(
+            &self,
+            ctx: &Ctx,
+            w: &Write,
+            workspace: &str,
+            member: Option<&Doc>,
+            verified: &[VerifiedRepository],
+        ) -> AppResult<Value> {
+            match self {
+                Self::Preflight => preflight(w, workspace, verified)?,
+                Self::Install { installation, account, account_type } => {
+                    let me = require_member(ctx, w, workspace)?;
+                    save_installation_in(
+                        w,
+                        &Installed {
+                            workspace_id: workspace,
+                            member_id: str_of(&me, "_id"),
+                            installation_id: github_id(*installation)?,
+                            account,
+                            account_type,
+                        },
+                        true,
+                    )?;
+                }
+                Self::Connect { project, repo, installation, full_name, default_branch, private } => {
+                    let (id, created) = save_repo_in(
+                        ctx,
+                        w,
+                        &RepoToSave {
+                            project_id: project,
+                            repo_id: github_id(*repo)?,
+                            installation_id: github_id(*installation)?,
+                            full_name,
+                            default_branch,
+                            private: *private,
+                        },
+                        member,
+                        true,
+                    )?;
+                    return Ok(json!({"id": id, "created": created}));
+                }
+                Self::Unlink { project, repo, row } => {
+                    if let Some(target) = project_repo(w, project, github_id(*repo)?)? {
+                        check_row(&target, row, workspace)?;
+                        drop_repo(w, row)?;
+                    }
+                }
+                Self::SetAutomation { project, repo, row, automation } => {
+                    let target = target_repo(w, workspace, project, *repo, row)?;
+                    patch_automation(w, str_of(&target, "_id"), *automation)?;
+                }
+                Self::DismissStray { project, repo, row } => {
+                    let at = Index::get(Table::GithubStrays, "by_projectId_and_repoId")?
+                        .eq("projectId", project.as_str())
+                        .eq("repoId", js_number(github_id(*repo)?));
+                    if let Some(target) = take(w, &at, Order::Asc, 1)?.pop() {
+                        check_row(&target, row, workspace)?;
+                        patch_dismissed(w, row)?;
+                    }
+                }
+                Self::Import { project, repo, row, issues } => {
+                    if issues.len() > 100
+                        || issues.iter().any(|issue| {
+                            !(1.0..=MAX_EXACT_ID as f64).contains(&issue.number) || issue.number.fract() != 0.0
+                        })
+                    {
+                        return Err(AppError::app("bad_request", "Invalid GitHub issue page"));
+                    }
+                    let repo = target_repo(w, workspace, project, *repo, row)?;
+                    let (_, me) = managed(ctx, w, project, member)?;
+                    let (created, skipped) = import_into(ctx, w, &repo, &me, issues)?;
+                    return Ok(json!({"created": created, "skipped": skipped}));
+                }
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    const MAX_EXACT_ID: u64 = (1 << 53) - 1;
+
+    fn github_id(id: u64) -> AppResult<f64> {
+        if !(1..=MAX_EXACT_ID).contains(&id) {
+            return Err(AppError::app("bad_request", "Invalid GitHub ID"));
+        }
+        Ok(id as f64)
+    }
+
+    fn check_row(target: &Doc, row: &str, workspace: &str) -> AppResult<()> {
+        if str_of(target, "_id") != row || str_of(target, "workspaceId") != workspace {
+            return Err(AppError::app("not_found", "That GitHub connection was replaced"));
+        }
+        Ok(())
+    }
+
+    fn target_repo(w: &Write, workspace: &str, project: &str, repo: u64, row: &str) -> AppResult<Doc> {
+        let target = project_repo(w, project, github_id(repo)?)?
+            .ok_or_else(|| AppError::app("not_found", "That repository is not connected"))?;
+        check_row(&target, row, workspace)?;
+        Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::authority::Mutation;
+    use super::tests::G;
+    use super::*;
+    use krnl_store::sync_authority_store::{Action, AuthorityPin, AuthorityReceipt, Command};
+    use sha2::{Digest as _, Sha256};
+
+    const PIN: AuthorityPin = AuthorityPin { workspace: [2; 32], device: [3; 32], epoch: 1 };
+
+    fn commit(ctx: &Ctx, workspace: &str, device: u8, request: u8, op: &Mutation) -> anyhow::Result<AuthorityReceipt> {
+        commit_verified(ctx, workspace, device, request, op, &[])
+    }
+
+    fn commit_verified(
+        ctx: &Ctx,
+        workspace: &str,
+        device: u8,
+        request: u8,
+        op: &Mutation,
+        verified: &[super::super::github_store::VerifiedRepository],
+    ) -> anyhow::Result<AuthorityReceipt> {
+        let resource = op.resource(workspace)?;
+        let parameters = serde_json::to_vec(op)?;
+        let command = Command {
+            request: [request; 16],
+            claimant: [device; 32],
+            resource: &resource,
+            intent: Sha256::digest([resource.as_slice(), parameters.as_slice()].concat()).into(),
+            action: Action::Control,
+        };
+        ctx.app.store.write(|w| {
+            op.authorize(ctx, w, workspace, None)?;
+            w.execute_authority(PIN, &command, |w, _| Ok(op.apply(ctx, w, workspace, None, verified)?))
+        })
+    }
+
+    fn imported(number: f64, title: &str) -> Imported {
+        Imported {
+            number,
+            title: title.into(),
+            body: String::new(),
+            url: format!("https://github.com/example/repo/issues/{number}"),
+            author: None,
+            labels: Vec::new(),
+            created_at: 1_791_626_400_000.0,
+        }
+    }
+
+    fn import(project: &str, repo: u64, row: &str, issues: Vec<Imported>) -> Mutation {
+        Mutation::Import { project: project.into(), repo, row: row.into(), issues }
+    }
+
+    fn install(installation: u64) -> Mutation {
+        Mutation::Install { installation, account: "krnl".into(), account_type: "Organization".into() }
+    }
+
+    fn connect(project: &str, installation: u64, repo: u64) -> Mutation {
+        Mutation::Connect {
+            project: project.into(),
+            repo,
+            installation,
+            full_name: format!("krnl/repo-{repo}"),
+            default_branch: "main".into(),
+            private: true,
+        }
+    }
+
+    #[test]
+    fn two_devices_import_once_and_recover_a_lost_reply() {
+        let g = G::new("github-authority-import");
+        let row = g.connect(&g.project, true);
+        let app = &g.w.app;
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+
+        let submit = |device| {
+            let ctx = Ctx::new(app, &app.identity);
+            commit(&ctx, &g.s.ws, device, device, &import(&g.project, 501, &row, vec![imported(8.0, "One")])).unwrap()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| submit(4));
+            let b = scope.spawn(|| submit(5));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(a.reply.result["created"].as_u64().unwrap() + b.reply.result["created"].as_u64().unwrap(), 1);
+        assert_eq!(a.reply.result["skipped"].as_u64().unwrap() + b.reply.result["skipped"].as_u64().unwrap(), 1);
+        assert!(!a.replayed && !b.replayed);
+        let retry = submit(4);
+        assert!(retry.replayed);
+        assert_eq!(retry.reply, a.reply);
+        let count = app.store.read(|r| r.count(Table::GithubLinks, &[("kind", json!("issue"))])).unwrap();
+        assert_eq!(count, 1);
+        let issues = app.store.read(|r| r.count(Table::Issues, &[("projectId", json!(g.project))])).unwrap();
+        assert_eq!(issues, 3);
+    }
+
+    #[test]
+    fn sources_are_project_and_repo_scoped_and_an_aborted_page_can_retry() {
+        let g = G::new("github-authority-namespace");
+        let row = g.connect(&g.project, true);
+        let app = &g.w.app;
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+        let run = |request, op: &Mutation| commit(&Ctx::new(app, &app.identity), &g.s.ws, 4, request, op);
+        let invalid = " ";
+        let page = |title: &str| vec![imported(8.0, "Good"), imported(9.0, title)];
+        assert!(run(7, &import(&g.project, 501, &row, page(invalid))).is_err());
+        assert_eq!(app.store.read(|r| r.count(Table::GithubLinks, &[])).unwrap(), 0);
+        assert_eq!(
+            run(7, &import(&g.project, 501, &row, page("Good too"))).unwrap().reply.result,
+            json!({"created": 2, "skipped": 0})
+        );
+        let another = g.w.project(&g.s, "Another");
+        for (project, repo, n) in [(&g.project, 502, 10), (&another, 501, 12)] {
+            let connected = run(n, &connect(project, 77, repo)).unwrap().reply.result;
+            let row = connected["id"].as_str().unwrap();
+            assert_eq!(
+                run(n + 1, &import(project, repo, row, vec![imported(8.0, "Another source")])).unwrap().reply.result,
+                json!({"created": 1, "skipped": 0})
+            );
+        }
+    }
+
+    // TS: github.test.ts:910 moving an imported issue keeps its source project.
+    #[test]
+    fn authority_import_deduplicates_by_source_after_an_issue_moves() {
+        let g = G::new("github-import-after-move");
+        let app = &g.w.app;
+        let source = g.connect(&g.project, true);
+        let destination = g.w.project(&g.s, "Destination");
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+        let run = |request, op: &Mutation| {
+            commit(&Ctx::new(app, &app.identity), &g.s.ws, 4, request, op).unwrap().reply.result
+        };
+        let target = run(7, &connect(&destination, 77, 501));
+        let import_at = |project, id| import(project, 501, id, vec![imported(8.0, "Moved import")]);
+        assert_eq!(run(8, &import_at(&g.project, &source)), json!({"created":1,"skipped":0}));
+        let link = app.store.read(|r| r.first(Table::GithubLinks, &[("kind", json!("issue"))])).unwrap().unwrap();
+        let issue = str_of(&link, "issueId");
+        assert_eq!(
+            g.w.ui("issueBulk:move", json!({"issueIds":[issue], "projectId":destination}))["moved"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(run(9, &import_at(&g.project, &source)), json!({"created":0,"skipped":1}));
+        assert_eq!(run(10, &import_at(&destination, target["id"].as_str().unwrap())), json!({"created":1,"skipped":0}));
+    }
+
+    #[test]
+    fn preflight_merges_a_product_feed_without_discarding_pending_work_or_live_sends() {
+        let g = G::new("github-preflight-feeds");
+        let app = &g.w.app;
+        let repo = g.connect(&g.project, true);
+        let duplicate = g.w.put(
+            Table::GithubRepos,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"repoId":501,"installationId":77
+            }),
+        );
+        let (keep, remove) = (
+            g.w.put(
+                Table::ReleaseFeeds,
+                json!({
+                    "workspaceId":g.s.ws,"projectId":g.project,"productId":"notes","githubRepoId":repo,
+                    "mode":"pulls","last":{"at":1,"ok":true,"message":"Sent"}
+                }),
+            ),
+            g.w.put(
+                Table::ReleaseFeeds,
+                json!({
+                    "workspaceId":g.s.ws,"projectId":g.project,"productId":"notes","githubRepoId":duplicate,
+                    "mode":"pushes","last":{"at":2,"ok":false,"message":"Try again"}
+                }),
+            ),
+        );
+        let until = super::super::now_ms() + 60_000.0;
+        let send = g.w.put(
+            Table::ReleaseSends,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"until":until
+            }),
+        );
+        let waiting = g.w.put(Table::ReleaseFeedQueue, json!({
+            "workspaceId":g.s.ws,"projectId":g.project,"feedId":remove,"state":"waiting","tries":2,"due":1,"sendId":send
+        }));
+        let stopped = g.w.put(
+            Table::ReleaseFeedQueue,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"feedId":keep,"state":"stopped","tries":5,"due":2
+            }),
+        );
+        let unrecorded = g.w.put(
+            Table::ReleaseFeedQueue,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"feedId":remove,
+                "state":"waiting","tries":1,"due":until + 60_000.0
+            }),
+        );
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+        commit(&Ctx::new(app, &app.identity), &g.s.ws, 4, 8, &Mutation::Preflight).unwrap();
+        app.store
+            .read(|r| {
+                let queue = r.get(Table::ReleaseFeedQueue, &waiting)?.unwrap();
+                assert_eq!(queue["feedId"], keep);
+                assert_eq!(queue["sendId"], send);
+                assert_eq!(queue["tries"], 2);
+                assert_eq!(queue["due"], until);
+                assert_eq!(queue["mergeHoldUntil"], until);
+                assert_eq!(r.get(Table::ReleaseFeedQueue, &unrecorded)?.unwrap()["mergeHoldUntil"], until + 60_000.0);
+                assert_eq!(r.get(Table::ReleaseFeedQueue, &stopped)?.unwrap()["tries"], 5);
+                assert!(r.get(Table::ReleaseSends, &send)?.is_some());
+                assert!(r.get(Table::ReleaseFeeds, &remove)?.is_none());
+                assert_eq!(r.get(Table::ReleaseFeeds, &keep)?.unwrap()["last"]["message"], "Try again");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn preflight_pins_live_installation_and_ignores_removal_of_the_retired_one() {
+        let g = G::new("github-preflight-installation");
+        let app = &g.w.app;
+        let oldest = g.connect(&g.project, true);
+        let newer = g.w.put(
+            Table::GithubRepos,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"repoId":501,"installationId":88,"fullName":"new/repo"
+            }),
+        );
+        let feed = g.w.put(
+            Table::ReleaseFeeds,
+            json!({
+                "workspaceId":g.s.ws,"projectId":g.project,"githubRepoId":newer,"repoId":501,"productId":"notes"
+            }),
+        );
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+        let ctx = Ctx::new(app, &app.identity);
+        commit(&ctx, &g.s.ws, 4, 7, &install(88)).unwrap();
+        assert!(commit(&ctx, &g.s.ws, 4, 8, &Mutation::Preflight).is_err());
+        let _routes = app.outbound.route(
+            crate::outbound::Routes::new()
+                .json("GET https://api.github.com/user/installations/77/repositories", json!({"repositories":[]}))
+                .json(
+                    "GET https://api.github.com/user/installations/88/repositories",
+                    json!({"repositories":[
+                        {"id":501,"full_name":"new/verified","default_branch":"trunk","private":true}
+                    ]}),
+                ),
+        );
+        let verify = |id| {
+            super::super::github_store::verify_repository_installation(&app.outbound, "stub-token", id, 501.0).unwrap()
+        };
+        assert!(verify(77.0).is_none());
+        commit_verified(&ctx, &g.s.ws, 4, 8, &Mutation::Preflight, &[verify(88.0).unwrap()]).unwrap();
+        app.store
+            .write(|w| {
+                let event =
+                    crate::functions::github_lib::Digest::Installation { installation_id: 77.0, action: "deleted" };
+                super::super::github_ingest::ingest_authoritative(w, &g.s.ws, "stale-77", &event)?;
+                let kept = w.get(Table::GithubRepos, &oldest)?.unwrap();
+                assert_eq!(kept["installationId"], 88);
+                assert_eq!(kept["fullName"], "new/verified");
+                assert_eq!(kept["defaultBranch"], "trunk");
+                assert!(w.get(Table::GithubRepos, &newer)?.is_none());
+                assert_eq!(w.get(Table::ReleaseFeeds, &feed)?.unwrap()["githubRepoId"], oldest);
+                let event =
+                    crate::functions::github_lib::Digest::Installation { installation_id: 88.0, action: "deleted" };
+                super::super::github_ingest::ingest_authoritative(w, &g.s.ws, "active-88", &event)?;
+                assert!(w.get(Table::GithubRepos, &oldest)?.is_none());
+                assert!(w.get(Table::ReleaseFeeds, &feed)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn singleton_preflight_preserves_children_and_authority_isolates_upstream_namespaces() {
+        let g = G::new("github-authority-singletons");
+        let app = &g.w.app;
+        let other = g.w.studio("Second workspace");
+        let other_project = g.w.project(&other, "Other");
+        app.store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
+
+        let run = |workspace: &str, device, request, op: &Mutation| {
+            commit(&Ctx::new(app, &app.identity), workspace, device, request, op).unwrap()
+        };
+        let (workspace, project) = (&g.s.ws, &g.project);
+        run(workspace, 4, 1, &install(77));
+        run(workspace, 5, 2, &install(77));
+        run(&other.ws, 5, 3, &install(77));
+        let connect_here = connect(project, 77, 501);
+        let connected = run(workspace, 4, 4, &connect_here).reply.result;
+        let keep = connected["id"].as_str().unwrap();
+        assert_eq!(run(workspace, 5, 5, &connect_here).reply.result, json!({"id": keep, "created": false}));
+        let other_repo = run(&other.ws, 5, 6, &connect(&other_project, 77, 501)).reply.result;
+        let duplicate = g.w.put(
+            Table::GithubRepos,
+            json!({
+                "workspaceId": workspace, "projectId": project, "repoId": 501, "installationId": 77,
+            }),
+        );
+        let feed = g.w.put(
+            Table::ReleaseFeeds,
+            json!({
+                "workspaceId": workspace, "projectId": project, "githubRepoId": duplicate, "repoId": 501,
+                "productId": "product",
+            }),
+        );
+        let link = g.w.put(
+            Table::GithubLinks,
+            json!({
+                "workspaceId": workspace, "projectId": project, "issueId": g.one, "repoId": 501,
+            }),
+        );
+        let dismissed =
+            g.w.put(Table::GithubStrays, json!({"workspaceId": workspace, "projectId": project, "repoId": 777}));
+        g.w.put(
+            Table::GithubStrays,
+            json!({"workspaceId": workspace, "projectId": project, "repoId": 777, "dismissed":true}),
+        );
+
+        g.w.put(Table::GithubInstallations, json!({"workspaceId": workspace, "installationId": 77, "suspended": true}));
+        run(workspace, 4, 8, &Mutation::Preflight);
+        app.store
+            .read(|r| {
+                assert!(r.get(Table::GithubRepos, &duplicate)?.is_none());
+                assert_eq!(workspace_installation(r, workspace, 77.0)?.unwrap()["suspended"], true);
+                assert_eq!(r.get(Table::ReleaseFeeds, &feed)?.unwrap()["githubRepoId"], keep);
+                assert_eq!(r.get(Table::GithubLinks, &link)?.unwrap()["issueId"], g.one);
+                assert_eq!(r.get(Table::GithubStrays, &dismissed)?.unwrap()["dismissed"], true);
+                assert_eq!(r.count(Table::GithubStrays, &[("projectId", json!(project))])?, 1);
+                assert_eq!(r.count(Table::GithubInstallations, &[])?, 2);
+                Ok(())
+            })
+            .unwrap();
+        let uninstall = crate::functions::github_lib::Digest::Installation { installation_id: 77.0, action: "deleted" };
+        let poll = |workspace| {
+            app.store
+                .write(|w| Ok(super::super::github_ingest::ingest_authoritative(w, workspace, "poll-77", &uninstall)?))
+                .unwrap()
+        };
+        poll(workspace);
+        assert!(app.store.read(|r| r.get(Table::GithubRepos, keep)).unwrap().is_none());
+        let other_row = other_repo["id"].as_str().unwrap();
+        assert!(app.store.read(|r| r.get(Table::GithubRepos, other_row)).unwrap().is_some());
+        poll(&other.ws);
+        assert!(app.store.read(|r| r.get(Table::GithubRepos, other_row)).unwrap().is_none());
+        let reconnected = run(workspace, 4, 9, &install(77));
+        assert!(!reconnected.replayed);
+        let new = run(workspace, 4, 10, &connect_here).reply.result;
+        assert_ne!(new["id"], keep);
+        let stale = Mutation::Unlink { project: project.clone(), repo: 501, row: keep.into() };
+        assert!(commit(&Ctx::new(app, &app.identity), workspace, 5, 11, &stale).is_err());
+        let unlink = Mutation::Unlink { project: project.clone(), repo: 501, row: new["id"].as_str().unwrap().into() };
+        run(workspace, 5, 12, &unlink);
+        let final_repo = run(workspace, 4, 13, &connect_here).reply.result;
+        assert!(run(workspace, 5, 12, &unlink).replayed);
+        assert!(app.store.read(|r| r.get(Table::GithubRepos, final_repo["id"].as_str().unwrap())).unwrap().is_some());
+
+        app.store.write(|w| w.enable_sync_capture_v2([9; 32])).unwrap();
+        let legacy = app.store.write(|w| {
+            Ok(unlink_repo_for(&Ctx::new(app, &app.identity), w, final_repo["id"].as_str().unwrap(), None)?)
+        });
+        assert!(matches!(
+            legacy.unwrap_err().downcast_ref::<AppError>(),
+            Some(AppError::App { code: "unavailable", .. })
+        ));
+    }
 }
