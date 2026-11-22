@@ -18,8 +18,7 @@ pub(crate) fn ingest_verified_github(app: &App, delivery: &str, fingerprint: Has
     let host = app.sync.0.lock().unwrap().upgrade().ok_or_else(authority_unavailable)?;
     let local = host.profile.device.id().0 .0;
     let committed = host
-        .sync
-        .with_active_policy(|state| {
+        .with_native_authority(|state| {
             let (pin, workspace) = authority(state)?;
             ensure!(pin.device == local, authority_unavailable());
             let resource = b"verified-github-delivery";

@@ -86,8 +86,7 @@ impl SyncHost {
         github_actions::import_with_authority(&action, &id, |repo, issues, validate| {
             let ctx = Ctx::new(&app, &app.identity);
             let committed = self
-                .sync
-                .with_active_policy(|state| {
+                .with_native_authority(|state| {
                     let (pin, workspace) = authority(state)?;
                     ensure!(pin.device == local && pin.epoch == epoch, authority_unavailable());
                     let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;

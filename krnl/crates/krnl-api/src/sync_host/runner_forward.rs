@@ -139,51 +139,51 @@ impl SyncHost {
     pub(super) fn agent_on_authority(&self, peer: EndpointId, epoch: u64, agent_call: AgentCall) -> AppResult<Value> {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         self.with_native_authority(|state| {
-                let (pin, workspace) = authority(state)?;
-                ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
-                let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
-                let (_, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
-                app.store.read(|r| {
-                    if agent_call.action.runner() {
-                        check_runner_key(r, workspace, user, &agent_call.bearer_hash)?;
-                    } else {
-                        let member = peer_member(r, workspace, user)?;
-                        let ctx = Ctx::new(&app, &app.identity);
-                        let actor = crate::functions::agent_api::caller_for(
-                            &ctx,
-                            r,
-                            &agent_call.bearer_hash,
-                            &agent_call.agent,
-                            false,
-                        )?;
-                        ensure!(
-                            actor.key.get("workspaceId") == member.get("workspaceId")
-                                && actor.key.get("createdBy") == member.get("_id"),
-                            AppError::Unauthenticated
-                        );
-                        ensure!(
-                            !matches!(agent_call.action, AgentOperation::QueueClaim)
-                                || AgentOperation::queue_claim(&agent_call.args),
-                            AppError::BadArgs("Send a shared queue claim separately from other issue changes".into())
-                        );
-                    }
-                    Ok(())
-                })?;
-                let arg_keys = agent_call.args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
-                let call = Dispatch {
-                    token_hash: &agent_call.bearer_hash,
-                    agent: &agent_call.agent,
-                    action: agent_call.action.path(),
-                    args: &agent_call.args,
-                    arg_keys,
-                    grant_token_hash: None,
-                    session: agent_call.session,
-                };
-                // The existing R3 ledger owns retry and launch-permit semantics. The transport
-                // never replays a cached permit after the authority stops returning it.
-                Ok(serde_json::to_value(agent_dispatch::dispatch(&app, &call))?)
-            })
-            .map_err(crate::rpc::app_error)
+            let (pin, workspace) = authority(state)?;
+            ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
+            let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
+            let (_, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
+            app.store.read(|r| {
+                if agent_call.action.runner() {
+                    check_runner_key(r, workspace, user, &agent_call.bearer_hash)?;
+                } else {
+                    let member = peer_member(r, workspace, user)?;
+                    let ctx = Ctx::new(&app, &app.identity);
+                    let actor = crate::functions::agent_api::caller_for(
+                        &ctx,
+                        r,
+                        &agent_call.bearer_hash,
+                        &agent_call.agent,
+                        false,
+                    )?;
+                    ensure!(
+                        actor.key.get("workspaceId") == member.get("workspaceId")
+                            && actor.key.get("createdBy") == member.get("_id"),
+                        AppError::Unauthenticated
+                    );
+                    ensure!(
+                        !matches!(agent_call.action, AgentOperation::QueueClaim)
+                            || AgentOperation::queue_claim(&agent_call.args),
+                        AppError::BadArgs("Send a shared queue claim separately from other issue changes".into())
+                    );
+                }
+                Ok(())
+            })?;
+            let arg_keys = agent_call.args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
+            let call = Dispatch {
+                token_hash: &agent_call.bearer_hash,
+                agent: &agent_call.agent,
+                action: agent_call.action.path(),
+                args: &agent_call.args,
+                arg_keys,
+                grant_token_hash: None,
+                session: agent_call.session,
+            };
+            // The existing R3 ledger owns retry and launch-permit semantics. The transport
+            // never replays a cached permit after the authority stops returning it.
+            Ok(serde_json::to_value(agent_dispatch::dispatch(&app, &call))?)
+        })
+        .map_err(crate::rpc::app_error)
     }
 }
 

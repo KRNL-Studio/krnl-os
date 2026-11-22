@@ -73,8 +73,7 @@ impl SyncHost {
         github_actions::link_with_authority(&action, &args, |proof, validate| {
             let ctx = Ctx::new(&app, &app.identity);
             let committed = self
-                .sync
-                .with_active_policy(|state| {
+                .with_native_authority(|state| {
                     let (pin, workspace) = authority(state)?;
                     ensure!(pin.device == local && pin.epoch == epoch, authority_unavailable());
                     ensure!(workspace == proof.installed.workspace_id, AppError::forbidden());
