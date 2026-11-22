@@ -230,7 +230,8 @@ class Scenario:
         self.mode = mode
         self.relay = relay
         self.result = {"head": args.head, "case": label, "source": source.side, "join": mode,
-                       "network": "forced-relay" if relay else "native-auto", "checks": []}
+                       "network": "forced-relay" if relay else "native-auto",
+                       "workloads": args.workload or ["app", "attachments", "restart", "burst"], "checks": []}
 
     def check(self, name, operation):
         start = time.monotonic()
@@ -310,14 +311,14 @@ class Scenario:
         self.check("up to date", up_to_date)
         if not self.check("signed app seed", seed):
             return
-        workloads = self.args.workload or ("app", "attachments", "restart", "burst")
+        workloads = self.result["workloads"]
         for sender, receiver in ((a, b), (b, a)):
             direction = f"{sender.side}-to-{receiver.side}"
             if "app" in workloads:
                 self.check(f"bidirectional work/{direction}", lambda: self.app_work(sender, receiver))
             if "attachments" in workloads:
                 self.check(f"small attachment/{direction}", lambda: self.attachment(sender, receiver, 32 * 1024))
-        if "attachments" in workloads:
+        if "attachments" in workloads or "large" in workloads:
             self.check(f"20 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 20 * 1024 * 1024))
         if "restart" in workloads:
             self.check("pause and restart", self.pause_and_restart)
@@ -387,7 +388,7 @@ class Scenario:
             return value and value["doc"]["title"] == title_
 
         upload = time.monotonic()
-        result = sender.request("upload", doc=doc, size=size, marker=marker)
+        result = sender.request("upload", doc=doc, size=size, marker=marker, timeout=self.args.blob_timeout)
         storage = result["file"]
         begin = time.monotonic()
         expected = {"ready": True, "size": size, "sha256": result["sha256"]}
@@ -491,7 +492,7 @@ def main():
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
     parser.add_argument("--admission", action="append", choices=("pair", "invite"))
-    parser.add_argument("--workload", action="append", choices=("app", "attachments", "restart", "burst"),
+    parser.add_argument("--workload", action="append", choices=("app", "attachments", "large", "restart", "burst"),
                         help="Recheck only the selected workload after full native enrollment. Repeatable.")
     parser.add_argument("--skip-case", action="append", default=[],
                         choices=[f"{mode}-{source}-{admission}"
