@@ -240,3 +240,89 @@ test('an old device that learns the signed recovery shows it was replaced', asyn
   expect(host.textContent).toContain('This device was replaced by a backup restore');
   expect(host.textContent).toContain('Continue using the device that restored this workspace.');
 });
+
+test('confirmation revokes a waiting device and discards the former approval draft', async () => {
+  const primary = { deviceId: 'a'.repeat(64), name: 'This Mac', state: 'local' };
+  const lost = { deviceId: 'b'.repeat(64), name: 'Lost Mac', state: 'waiting' };
+  const requests: Array<{ url: string; body: BackupRequest | { action: 'revoke_device'; deviceId: string } }> = [];
+  let removed = false;
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as typeof requests[number]['body'];
+    expect(new Headers(init.headers).get('authorization')).toBe('Bearer local-test-token');
+    requests.push({ url, body });
+    if (body.action === 'revoke_device') {
+      expect(url).toBe('/api/sync');
+      expect(body.deviceId).toBe(lost.deviceId);
+      removed = true;
+      return Response.json({ status: { state: 'up_to_date', optedIn: true, rolloutEnabled: true, paused: false, restartRequired: false } });
+    }
+    expect(url).toBe('/api/backup');
+    const status = { ...off, devices: [primary, { ...lost, state: removed ? 'retired' : 'waiting' }] };
+    if (body.action === 'enable' && removed) {
+      expect(body.approvals).toBeUndefined();
+      return Response.json({ status: { ...status, state: 'ready', canEnable: false }, kit: 'synthetic kit' });
+    }
+    if (body.action === 'enable') {
+      return Response.json({ status, approvalDraft: { request: 'signed request', waitingDevices: [lost.name], devices: status.devices } });
+    }
+    return Response.json({ status });
+  }));
+  await show();
+  expect(host.textContent).toContain('This device');
+  await press('Turn on backup');
+  await type('Recovery words', 'synthetic words');
+  await submit();
+  await type('Signed approvals, one per line', 'old reply');
+  await press('Remove this device');
+  const dialog = document.body.querySelector('[role="alertdialog"]');
+  expect(dialog?.textContent).toContain('Work on it that never reached another device will be lost.');
+  expect(removed).toBe(false);
+  await act(() => {
+    const confirm = [...(dialog?.querySelectorAll('button') ?? [])].find((item) => item.textContent === 'Remove this device');
+    if (!confirm) throw new Error('The loss confirmation did not open');
+    confirm.click();
+  });
+  expect(removed).toBe(true);
+  expect(host.textContent).toContain('Retired');
+  expect(host.textContent).not.toContain('Signed approvals, one per line');
+  expect(requests.filter(({ body }) => body.action === 'enable')).toHaveLength(1);
+  await submit();
+  expect(host.textContent).toContain('I saved the kit');
+});
+
+test('a stale checkpoint opens a dated read-only copy with separate local content reads', async () => {
+  const empty = { ...off, canEnable: false, canRestore: true, workspaceId: null };
+  const checkpoint = { generation: 4, digest: 'a'.repeat(64) };
+  const checkpointAt = 1_750_000_000_000;
+  const requests: BackupRequest[] = [];
+  mockControl((request) => {
+    requests.push(request);
+    const status = request.action === 'status' ? empty : { ...empty, state: 'restoring' };
+    if (request.action === 'preview_restore')
+      return Response.json({ status, recoveryPreview: { checkpoint, checkpointAt, canDeclareLoss: false } });
+    if (request.action === 'open_recovered_copy')
+      return Response.json({ status, recoveredCopy: { workspaceId: workspace.id, checkpointAt } });
+    if (request.action === 'read_recovered_copy' && request.read.kind === 'query')
+      return Response.json({ status, recoveredValue: { rows: [], files: [{ path: 'test.md', text: 'Recovered text' }], cursor: null } });
+    if (request.action === 'read_recovered_copy' && request.read.kind === 'files')
+      return Response.json({ status, recoveredValue: [{ storageId: 'example', size: 8, name: 'Recovered invoice' }] });
+    return Response.json({ status });
+  });
+  await show(null);
+  await press('Restore from a kit');
+  await type('Device name', 'Fresh Mac');
+  await type('Recovery kit', 'synthetic kit');
+  await submit();
+  await press('Open read-only copy');
+  expect(host.textContent).toContain('Read-only recovered copy');
+  expect(host.textContent).toContain('Recovered text');
+  expect(host.querySelector('time')?.dateTime).toBe(new Date(checkpointAt).toISOString());
+  expect(host.textContent).not.toContain('Restore this checkpoint');
+  await press('Attachments');
+  expect(host.textContent).toContain('Recovered invoice');
+  expect(host.textContent).toContain('Read-only recovered copy');
+  expect(requests.some((request) => request.action === 'declare_total_loss')).toBe(false);
+  await press('Close copy');
+  expect(requests.at(-1)).toEqual({ action: 'close_recovered_copy' });
+  expect(host.textContent).not.toContain('Read-only recovered copy');
+});

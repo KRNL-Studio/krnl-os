@@ -5,7 +5,7 @@ use krnl_store::Write;
 use krnl_sync::backup::{
     export::Attachment,
     format::Reference,
-    restore::{RecoveryPreview, RestoreTrust},
+    restore::{ReadOnlyCheckpoint, RecoveryPreview, RestoreTrust},
 };
 use serde_json::json;
 
@@ -21,6 +21,22 @@ impl<T: Transport> BackupHost<'_, T> {
             &self.client,
             RestoreTrust { pin: self.pin, activation },
             words,
+        )
+        .await
+    }
+
+    pub async fn read_only_checkpoint(
+        &self,
+        activation: Hash32,
+        words: &RecoveryWords,
+        checkpoint: Reference,
+    ) -> Result<ReadOnlyCheckpoint> {
+        krnl_sync::backup::restore::open_read_only(
+            self.host.enrollment(),
+            &self.client,
+            RestoreTrust { pin: self.pin, activation },
+            words,
+            checkpoint,
         )
         .await
     }
@@ -52,7 +68,7 @@ impl<T: Transport> BackupHost<'_, T> {
     }
 }
 
-fn project_restored_owner(write: &Write<'_>, state: &State) -> Result<()> {
+pub(super) fn project_restored_owner(write: &Write<'_>, state: &State) -> Result<()> {
     let controls = state.shared_controls().context("restored workspace policy is unavailable")?;
     let workspace = &controls.bootstrap.as_ref().context("restored workspace pin is missing")?.workspace_row;
     let owner = controls.backup.as_ref().context("restored backup witness is missing")?.owner;
@@ -84,7 +100,7 @@ fn project_restored_owner(write: &Write<'_>, state: &State) -> Result<()> {
     })
 }
 
-fn publish_attachments(write: &Write<'_>, state: &State, files: &[Attachment]) -> Result<()> {
+pub(super) fn publish_attachments(write: &Write<'_>, state: &State, files: &[Attachment]) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }

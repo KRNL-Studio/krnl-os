@@ -22,6 +22,7 @@ pub(super) enum Progress {
 pub(super) struct BackupTasks {
     pub(super) entry: OnceLock<BackupEntry>,
     pub(super) work: Mutex<()>,
+    pub(super) recovered_copy: std::sync::Mutex<Option<crate::backup_host::recovered_copy::RecoveredCopy>>,
     pub(super) progress: watch::Sender<Progress>,
     unlocked: watch::Sender<bool>,
     task: std::sync::Mutex<Option<JoinHandle<Result<()>>>>,
@@ -31,7 +32,14 @@ impl Default for BackupTasks {
     fn default() -> Self {
         let (unlocked, _) = watch::channel(false);
         let (progress, _) = watch::channel(Progress::Idle);
-        Self { entry: OnceLock::new(), work: Mutex::new(()), progress, unlocked, task: Default::default() }
+        Self {
+            entry: OnceLock::new(),
+            work: Mutex::new(()),
+            recovered_copy: Default::default(),
+            progress,
+            unlocked,
+            task: Default::default(),
+        }
     }
 }
 

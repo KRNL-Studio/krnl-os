@@ -62,10 +62,11 @@ pub(crate) async fn enable(
     };
     let backup_id = Hash32(keys.backup_id().0);
     if !pending {
-        if approvals.is_empty() && state.sealing_to().count() > 1 {
-            return acknowledgements::prepare(host, &state, backup_id, pin).map(EnableOutcome::Approvals);
+        let approved =
+            acknowledgements::check_approvals(&state, host.profile().device.id(), backup_id, pin, &approvals)?;
+        if approved.len() + 1 < state.sealing_to().count() {
+            return acknowledgements::prepare(host, &state, backup_id, pin, &approved).map(EnableOutcome::Approvals);
         }
-        acknowledgements::check_approvals(&state, host.profile().device.id(), backup_id, pin, &approvals)?;
     }
     let client = BackupHost::new(host, HostedTransport, keys.locator(), state.workspace, pin);
     client.activate(&words, approvals).await?;

@@ -29,6 +29,15 @@ pub fn claim_scope(read: &Read<'_>, state: &State, claim: &TypedRowId, storage: 
     routed_scope(&view, claim, &doc).map_err(|error| anyhow::anyhow!("backup attachment route: {error:?}"))
 }
 
+/// A checkpoint keeps the current manifest. Older admitted claims for the same file
+/// may name the previous epoch of that route, for example after retiring a device.
+pub(crate) fn covers_historical_scope(staged: &Scope, claim: &Scope) -> bool {
+    staged.workspace == claim.workspace
+        && staged.place == claim.place
+        && staged.feature == claim.feature
+        && claim.epoch <= staged.epoch
+}
+
 struct ClaimView<'a, 'db> {
     read: &'a Read<'db>,
     state: &'a State,

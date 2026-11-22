@@ -515,9 +515,83 @@ async fn backup_total_loss_cannot_replace_controls_missing_from_the_checkpoint()
     let preview = restore.preview_restore(anchor, &source.words).await?;
     assert_eq!(preview.checkpoint, receipt.checkpoint);
     assert!(!preview.can_declare_loss);
+    use crate::backup_host::recovered_copy::{RecoveredCopy, SnapshotRead};
+    let verified = restore.read_only_checkpoint(anchor, &source.words, preview.checkpoint).await?;
+    let recovered = RecoveredCopy::open(&empty.dir, verified, &source.words)?;
+    let workspace = recovered.info.workspace_id.clone();
+    assert_eq!(recovered.info.checkpoint_at, preview.checkpoint_at);
+    let plan =
+        recovered.read(SnapshotRead::Query { path: "exports:plan".into(), args: json!({"workspaceId":workspace}) })?;
+    assert!(plan["tables"].as_array().unwrap().contains(&json!("boards")));
+    let boards = recovered.read(SnapshotRead::Query {
+        path: "exports:page".into(),
+        args: json!({"workspaceId":workspace,"table":"boards", "cursor":null}),
+    })?;
+    assert!(boards["rows"].as_array().unwrap().iter().any(|row| row["_id"] == source.board));
+    let files = recovered.read(SnapshotRead::Files)?;
+    assert_eq!(files[0]["storageId"], source.storage);
+    let part = recovered.read(SnapshotRead::Part { storage_id: source.storage.clone(), offset: 0 })?;
+    assert_eq!(part, json!({"data":"dmVyaWZpZWQgYm9hcmQgZmlsZQ==","done":true}));
+    assert!(recovered.read(SnapshotRead::Part { storage_id: "some-other-file".into(), offset: 0 }).is_err());
+    assert!(recovered
+        .read(SnapshotRead::Query { path: "exports:plan".into(), args: json!({"workspaceId":"other-workspace"}) })
+        .is_err());
     let error = restore.restore_checkpoint(anchor, &source.words, "Replacement", preview.checkpoint).await.unwrap_err();
     assert!(error.to_string().contains("behind the witnessed"));
     assert_eq!(client.refresh().await?.context("old authority was replaced")?.receipt(), &next);
     assert!(app.store.read(|read| read.sync_capture_device_v2())?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_hosted_can_enable_after_lost_owner_device_removal() -> Result<()> {
+    let service = Hosted::start()?;
+    let transport = LocalTransport {
+        port: service.port,
+        lose_reply: Mutex::new(None),
+        before_commit: Mutex::new(None),
+        truncate_download: Mutex::new(false),
+    };
+    let disk = Disk::new()?;
+    let (app, host) = disk.open()?;
+    let source = source(&host, None)?;
+    let peer_root = DeviceRoot::generate();
+    let peer = krnl_identity::DeviceKeys::from_root(peer_root);
+    let state = host.profile().state()?;
+    let following = state.follow_all(&host.profile().device, now_ms());
+    let mut log = following.merges;
+    log.push(SignedEntry::sign(
+        Some(source.workspace),
+        following.parents,
+        now_ms(),
+        &krnl_identity::Body::EnrolDevice {
+            device: krnl_identity::SignedCard::new(&peer, UserKeys::from_words(&source.words).id(), "Lost device"),
+        },
+        &host.profile().device,
+    ));
+    host.enrollment().retain_controls(&log)?;
+    assert!(host.profile().state()?.live_device(&peer.id()).is_some());
+
+    let locator = Locator::generate();
+    let copy = locator.kit_value();
+    let client = BackupHost::new(&host, &transport, locator, source.workspace, service.pin);
+    assert!(client.activate(&source.words, vec![]).await.is_err());
+    host.revoke_shared_device(&app.identity, peer.id())?;
+    assert!(host.profile().state()?.live_device(&peer.id()).is_none());
+    let activation = client.activate(&source.words, vec![]).await?;
+    let keys = BackupKeys::generate(&source.words, source.workspace);
+    let point = client.checkpoint(&keys).await?.context("backup checkpoint is missing")?;
+    let staging = Disk::new()?;
+    let (restored, staging_host) = staging.open()?;
+    let recovery = BackupHost::new(&staging_host, &transport, Locator::from_kit(&copy)?, source.workspace, service.pin);
+    let preview = recovery.preview_restore(activation.successor, &source.words).await?;
+    assert_eq!(preview.checkpoint, point.checkpoint);
+    recovery.restore_checkpoint(activation.successor, &source.words, "Replacement", preview.checkpoint).await?;
+    let board_args = json!({"boardId": source.board});
+    assert_eq!(
+        query(&restored, "boards:load", board_args.clone()).await?,
+        query(&app, "boards:load", board_args).await?
+    );
+    assert!(staging_host.profile().state()?.live_device(&peer.id()).is_none());
     Ok(())
 }

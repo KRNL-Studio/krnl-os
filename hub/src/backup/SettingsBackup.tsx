@@ -7,8 +7,10 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { SettingsSection } from '@/pages/SettingsSection';
-import type { GetSyncToken } from '@/sync/controls';
-import { backupControl, backupError, type BackupReply, type BackupRequest, type BackupStatus, type RecoveryPreview } from './controls';
+import { syncControl, type GetSyncToken } from '@/sync/controls';
+import { BackupDevices } from './BackupDevices';
+import { RecoveredCopy } from './RecoveredCopy';
+import { backupControl, backupError, type BackupReply, type BackupRequest, type BackupStatus, type CopyInfo, type RecoveryPreview } from './controls';
 import { BackupApprovalReply, CollectBackupApprovals, type ApprovalDraft } from './BackupApprovals';
 import { RecoveredWorkReview, type RecoveredWork } from './RecoveredWorkReview';
 import { RecoveryConfirmation } from './RecoveryConfirmation';
@@ -25,6 +27,7 @@ const titles = {
   restored: 'Workspace restored',
   disabled: 'Backup is off',
   superseded: 'This device was replaced by a backup restore',
+  removed: 'This device was removed from the workspace',
 } satisfies Record<BackupStatus['state'], string>;
 
 type Surface = 'settings' | 'welcome' | 'restore';
@@ -44,6 +47,7 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
   const [secret, setSecret] = useState('');
   const [deviceName, setDeviceName] = useState('');
   const [preview, setPreview] = useState<RecoveryPreview>();
+  const [copy, setCopy] = useState<CopyInfo>();
   const [confirmed, setConfirmed] = useState(false);
   const [work, setWork] = useState<RecoveredWork | null>();
   const [approvalDraft, setApprovalDraft] = useState<ApprovalDraft>();
@@ -51,7 +55,7 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
   const [signedApproval, setSignedApproval] = useState('');
   const [kit, setKit] = useState('');
   const [error, setError] = useState('');
-  const [operation, setOperation] = useState<BackupRequest['action']>();
+  const [operation, setOperation] = useState<BackupRequest['action'] | 'revoke_device'>();
   const busy = operation !== undefined;
   const revision = useRef(0);
   const heading = useId();
@@ -93,12 +97,13 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
   if (surface === 'restore' && !status.canRestore && !openingRestoredWorkspace) {
     return <p role="status">Restore requires an empty profile.</p>;
   }
-  const showingForm = form && !status.restartRequired && !openingRestoredWorkspace;
+  const showingForm = form && !copy && !status.restartRequired && !openingRestoredWorkspace;
   const canManage = !openingRestoredWorkspace && (!workspace || workspace.owner);
   const on = ['ready', 'uploading', 'retrying', 'restored'].includes(status.state);
   const waitingForRestore = !workspace && status.canRestore;
   let headline = titles[status.state];
   if (operation === 'preview_restore') headline = 'Checking recovery kit…';
+  else if (operation === 'open_recovered_copy') headline = 'Opening the recovered copy…';
   else if (operation === 'checkpoint') headline = 'Backing up now';
   else if (operation === 'declare_total_loss') headline = 'Restore in progress';
   else if (preview) headline = 'Review checkpoint';
@@ -116,6 +121,32 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
       apply?.(reply);
     } catch (cause) {
       setError(backupError(cause));
+    } finally {
+      revision.current += 1;
+      setOperation(undefined);
+    }
+  };
+
+  const removeDevice = async (deviceId: string) => {
+    if (revision.current % 2 !== 0) return;
+    revision.current += 1;
+    setOperation('revoke_device');
+    setError('');
+    try {
+      await syncControl(getToken, { action: 'revoke_device', deviceId });
+      setApprovalDraft(undefined);
+      setApprovals('');
+      // The signed removal succeeded. A failed status read can be retried by the poll.
+      try {
+        const { status: next } = await backupControl(getToken, { action: 'status' });
+        setStatus(next);
+      } catch {
+        setStatus((current) => current && {
+          ...current,
+          devices: current.devices?.map((device) => device.deviceId === deviceId
+            ? { ...device, state: 'retired' } : device),
+        });
+      }
     } finally {
       revision.current += 1;
       setOperation(undefined);
@@ -167,8 +198,8 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
     });
   };
 
-  const card = (
-    <Card variant="padded" className="min-w-0 space-y-4 text-base">
+  const normalControls = (
+    <>
       <div role="status" className="space-y-1">
         {(surface !== 'restore' || headline !== 'Restore workspace') && <p className="text-md font-medium">{headline}</p>}
         {status.checkpointAt !== null ? (
@@ -177,6 +208,7 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
           </p>
         ) : on && <p className="text-muted-foreground">There is no complete checkpoint yet.</p>}
         {status.state === 'superseded' && <p>Continue using the device that restored this workspace.</p>}
+        {status.state === 'removed' && <p>This device can no longer sync or read new work.</p>}
         {status.restartRequired && <p>Quit and reopen this profile, then return here to finish restoring.</p>}
       </div>
       {kit && (
@@ -191,6 +223,9 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
       )}
       {signedApproval && !form && (
         <BackupApprovalReply approval={signedApproval} onError={setError} />
+      )}
+      {canManage && status.canEnable && status.devices && (
+        <BackupDevices devices={approvalDraft?.devices ?? status.devices} busy={busy} onRemove={removeDevice} />
       )}
       {showingForm && (
         <form className="max-w-lg space-y-3" onSubmit={(event) => { event.preventDefault(); submit(); }}>
@@ -228,14 +263,24 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
             </>
           )}
           <div className="flex flex-wrap gap-2">
-            <Button
-              type="submit"
-              variant={form === 'disable' || (form === 'restore' && preview) ? 'destructive' : 'default'}
-              disabled={busy || !secret.trim() || (form === 'enable' && !!approvalDraft && !approvals.trim()) || (form === 'restore' && (!deviceName.trim()
-                || (preview !== undefined && (!confirmed || !preview.canDeclareLoss))))}
-            >
-              {{ approve_backup: 'Approve backup', enable: approvalDraft ? 'Turn on backup with approvals' : 'Turn on backup', show_kit: 'Show recovery kit', disable: 'Turn off backup', restore: preview ? 'Restore this checkpoint' : 'Review checkpoint' }[form]}
-            </Button>
+            {form === 'restore' && preview && !preview.canDeclareLoss ? (
+              <Button
+                type="button"
+                disabled={busy}
+                onClick={() => void run({ action: 'open_recovered_copy', kit: secret, checkpoint: preview.checkpoint }, (reply) => setCopy(reply.recoveredCopy))}
+              >
+                Open read-only copy
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                variant={form === 'disable' || (form === 'restore' && preview) ? 'destructive' : 'default'}
+                disabled={busy || !secret.trim() || (form === 'enable' && !!approvalDraft && !approvals.trim()) || (form === 'restore' && (!deviceName.trim()
+                  || (preview !== undefined && (!confirmed || !preview.canDeclareLoss))))}
+              >
+                {{ approve_backup: 'Approve backup', enable: approvalDraft ? 'Check approvals and turn on backup' : 'Turn on backup', show_kit: 'Show recovery kit', disable: 'Turn off backup', restore: preview ? 'Restore this checkpoint' : 'Review checkpoint' }[form]}
+              </Button>
+            )}
             <Button variant="outline" type="button" disabled={busy} onClick={() => choose()}>Cancel</Button>
           </div>
         </form>
@@ -270,6 +315,18 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
           )}
         </div>
       )}
+    </>
+  );
+  const card = (
+    <Card variant="padded" className="min-w-0 space-y-4 text-base">
+      {copy ? (
+        <RecoveredCopy copy={copy} getToken={getToken} onClose={() => {
+          void run({ action: 'close_recovered_copy' }, () => {
+            setCopy(undefined);
+            choose('restore');
+          });
+        }} />
+      ) : normalControls}
       {error && <p role="alert" className="text-destructive">{error}</p>}
     </Card>
   );

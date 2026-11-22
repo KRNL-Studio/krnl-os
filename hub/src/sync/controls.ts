@@ -63,7 +63,8 @@ export type SyncRequest =
   | { action: 'pair_accept'; approval: string }
   | { action: 'recover'; recovery: string; recoveryWords: string; deviceName: string }
   | { action: 'pause'; paused: boolean }
-  | { action: 'peer'; address: unknown };
+  | { action: 'peer'; address: unknown }
+  | { action: 'revoke_device'; deviceId: string };
 
 export type Artifact = 'invitation' | 'request' | 'welcome' | 'offer' | 'challenge' | 'answer' | 'code' | 'approval' | 'recovery' | 'recoveryWords';
 type ImportRepair = { state: 'verified'; workspaceId: string; verifiedRows: number; nativeRows: number; alreadyVerified: boolean };
