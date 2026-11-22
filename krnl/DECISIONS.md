@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: batch admission pins exact baseline envelopes
+
+A v2 batch can contribute baseline operations only when an accepted
+`PinBaselineBatch` authority control names its exact signed envelope hash and
+matches the authority epoch at the batch frontier. Pre-handoff pins survive the
+handoff. Batch writes require distinct typed row IDs, and changing workspace
+`agentTriage` requires an owner or admin at the signed write frontier.
+
 ## 22 Nov 2026: sync capture and scoped keys fail closed across rotation
 
 Capture rolls back shared writes while their signed scope requires rotation. Sealing

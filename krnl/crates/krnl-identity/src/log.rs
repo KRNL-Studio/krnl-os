@@ -280,6 +280,7 @@ pub enum Control {
     SetPolicy { policy: ScopePolicy, cuts: Vec<ScopeCut> },
     AdvanceAuthority(AuthorityEpoch),
     ResolveStream(ScopeCut),
+    PinBaselineBatch(Hash32),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -299,6 +300,7 @@ pub struct Controls {
     grant_admissions: BTreeMap<PolicyAddress, BTreeMap<UserId, Hash32>>,
     edit_admissions: BTreeMap<(PolicyAddress, u64), BTreeMap<UserId, Hash32>>,
     pub cuts: BTreeMap<CutStream, ScopeCut>,
+    pub baseline_batches: BTreeMap<Hash32, AuthorityEpoch>,
     /// Valid siblings freeze activation at their common predecessor.
     pub fork: Vec<Hash32>,
 }
@@ -360,6 +362,12 @@ impl Controls {
                 );
             }
             Control::ResolveStream(cut) => self.check_cut(cut)?,
+            Control::PinBaselineBatch(batch) => {
+                ensure!(
+                    *batch != Hash32([0; 32]) && !self.baseline_batches.contains_key(batch),
+                    "invalid baseline batch pin"
+                );
+            }
         }
         Ok(())
     }
@@ -432,6 +440,9 @@ impl Controls {
                 self.cuts.extend(cuts.iter().map(|cut| (cut.stream.clone(), cut.clone())));
             }
             Control::AdvanceAuthority(next) => self.authority = Some(*next),
+            Control::PinBaselineBatch(batch) => {
+                self.baseline_batches.insert(*batch, self.authority.expect("validated authority"));
+            }
             Control::ResolveStream(cut) => {
                 self.cuts.insert(cut.stream.clone(), cut.clone());
             }
@@ -1860,6 +1871,7 @@ fn control_admissions(
             ensure!(state.live_device(&next.device).is_some(), "successor is not enrolled at the handoff");
         }
         Control::ResolveStream(cut) => check_cut(cut)?,
+        Control::PinBaselineBatch(_) => {}
     }
     Ok(admissions)
 }

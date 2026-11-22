@@ -2089,6 +2089,7 @@ mod v2 {
                     let mut view = View::new(tx, &past, self.policy.as_ref())?;
                     let mut pending =
                         opened.mutations.iter().map(|mutation| (&mutation.row, mutation)).collect::<BTreeMap<_, _>>();
+                    let mut admitted_rows = BTreeSet::new();
                     while !pending.is_empty() {
                         let count = pending.len();
                         for mutation in
@@ -2107,6 +2108,7 @@ mod v2 {
                             }) {
                                 Ok(Some(other)) => {
                                     pending.remove(&other);
+                                    admitted_rows.insert(other);
                                     true
                                 }
                                 Ok(None) => {
@@ -2122,6 +2124,7 @@ mod v2 {
                             };
                             if admitted {
                                 pending.remove(&mutation.row);
+                                admitted_rows.insert(mutation.row.clone());
                             }
                         }
                         if count == pending.len() {
@@ -2129,7 +2132,9 @@ mod v2 {
                         }
                     }
                     self.record_apply_intent(stream, link)?;
-                    tx.apply_batch_v2(&opened.provenance, &opened.mutations)?;
+                    let mutations: Vec<_> =
+                        opened.mutations.into_iter().filter(|mutation| admitted_rows.contains(&mutation.row)).collect();
+                    tx.apply_batch_v2(&opened.provenance, &mutations)?;
                     Ok(true)
                 })?;
                 if !applied {

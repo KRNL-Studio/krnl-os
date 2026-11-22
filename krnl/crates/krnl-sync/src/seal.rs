@@ -245,9 +245,7 @@ pub(crate) fn check_outbox(state: &State, local: DeviceId, groups: &BTreeMap<V2S
     let author = V2Author::at(state, local, bootstrap)?;
     let mut total = 0;
     for (scope, mutations) in groups {
-        for mutation in mutations {
-            author.validate_mutation(scope, mutation)?;
-        }
+        author.validate_batch(scope, mutations, false)?;
         let wire = V2_HEADER_BYTES + serde_json::to_vec(mutations)?.len() + GCM_TAG_BYTES;
         if wire > V2_BATCH_BYTES {
             return Err(AppError::app("bad_request", "shared write exceeds the sync batch size limit").into());
@@ -315,6 +313,10 @@ pub struct V2Batch {
 }
 
 impl V2Batch {
+    pub fn hash(&self) -> Hash32 {
+        Hash32::of(&signed_v2_bytes(&self.header, &self.ciphertext))
+    }
+
     pub fn seal(
         mut header: V2BatchHeader,
         mutations: &[RowMutation],
@@ -384,7 +386,12 @@ impl V2Batch {
             return Err(V2Refusal::Rejected("author had no edit grant at the signed frontier".into()));
         }
         let author = V2Author::at(&past, header.author, bootstrap).map_err(V2Refusal::rejected)?;
-        Ok(AuthenticatedV2Batch { batch: self, header, link, author })
+        let pinned_baseline = current
+            .controls
+            .baseline_batches
+            .get(&link.hash)
+            .is_some_and(|pin| Some(*pin) == author.authority && pin.device == header.author);
+        Ok(AuthenticatedV2Batch { batch: self, header, link, author, pinned_baseline })
     }
 }
 
@@ -418,6 +425,7 @@ pub struct AuthenticatedV2Batch<'a> {
     header: V2BatchHeader,
     link: V2Link,
     author: V2Author,
+    pinned_baseline: bool,
 }
 
 pub struct OpenedV2Batch {
@@ -484,12 +492,7 @@ impl AuthenticatedV2Batch<'_> {
         let aad = &self.batch.header;
         let payload = open_once(&batch_key_v2(&key, aad), aad, &self.batch.ciphertext).map_err(V2Refusal::rejected)?;
         let mutations: Vec<RowMutation> = serde_json::from_slice(&payload).map_err(V2Refusal::rejected)?;
-        if mutations.is_empty() {
-            return Err(V2Refusal::Rejected("empty v2 batch".into()));
-        }
-        for mutation in &mutations {
-            self.author.validate_mutation(&stream.scope, mutation).map_err(V2Refusal::rejected)?;
-        }
+        self.author.validate_batch(&stream.scope, &mutations, self.pinned_baseline).map_err(V2Refusal::rejected)?;
         Ok(OpenedV2Batch {
             provenance: BatchProvenance {
                 scope: stream.scope,
@@ -506,30 +509,42 @@ impl AuthenticatedV2Batch<'_> {
 struct V2Author {
     device: DeviceId,
     clock: u64,
-    is_authority: bool,
+    authority: Option<krnl_identity::AuthorityEpoch>,
+    role: krnl_identity::Role,
     principal: String,
     bootstrap: Bootstrap,
 }
 
 impl V2Author {
     fn at(state: &State, device: DeviceId, bootstrap: &Bootstrap) -> Result<Self> {
-        let (card, _) = state.live_device(&device).context("batch author is not enrolled")?;
+        let (card, member) = state.live_device(&device).context("batch author is not enrolled")?;
         let (_, principal) = state.shared_principal(&device).context("batch author is not bound")?;
         Ok(Self {
             device,
             clock: card.card.clock,
-            is_authority: state.controls.authority.is_some_and(|authority| authority.device == device),
+            authority: state.controls.authority,
+            role: member.role,
             principal: principal.into(),
             bootstrap: bootstrap.clone(),
         })
     }
 
-    fn validate_mutation(&self, scope: &V2Scope, mutation: &RowMutation) -> Result<()> {
+    fn validate_batch(&self, scope: &V2Scope, mutations: &[RowMutation], pinned_baseline: bool) -> Result<()> {
+        ensure!(!mutations.is_empty(), "empty v2 batch");
+        let mut rows = BTreeSet::new();
+        for mutation in mutations {
+            ensure!(rows.insert(&mutation.row), "v2 batch repeats a typed row ID");
+            self.validate_mutation(scope, mutation, pinned_baseline)?;
+        }
+        Ok(())
+    }
+
+    fn validate_mutation(&self, scope: &V2Scope, mutation: &RowMutation, pinned_baseline: bool) -> Result<()> {
         let table = mutation.row.table();
         let routing = v2_table(table).context("device-local table in a v2 batch")?;
         if table == Table::Users && mutation.row.id() != self.principal {
             ensure!(
-                self.is_authority
+                self.authority.is_some_and(|authority| authority.device == self.device)
                     && (mutation.placement.before.is_none()
                         || mutation.operations.iter().all(|op| op.kind == WriteKind::Baseline)),
                 "an author cannot publish another principal's app user data"
@@ -560,7 +575,7 @@ impl V2Author {
                     "invalid v2 user clock"
                 ),
                 WriteKind::Baseline => {
-                    ensure!(op.hlc == Operation::BASELINE_CLOCK && self.is_authority, "unauthorized baseline");
+                    ensure!(op.hlc == Operation::BASELINE_CLOCK && pinned_baseline, "baseline batch has no signed pin");
                     let matches_pin = match &mutation.origin {
                         RowOrigin::Imported(origin) => self.bootstrap.origin.as_ref().is_some_and(|pin| {
                             pin.archive_sha256 == origin.archive_sha256 && pin.importer_plan == origin.importer_plan
@@ -601,6 +616,9 @@ impl V2Author {
                 }
                 Field::Column(key) => {
                     ensure!(!key.starts_with('_'), "reserved column in a v2 batch");
+                    if table == Table::Workspaces && key == "agentTriage" && op.kind == WriteKind::User {
+                        ensure!(self.role.can_admin(), "only an owner or admin can change Triage");
+                    }
                     key
                 }
             };

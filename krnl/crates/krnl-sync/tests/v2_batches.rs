@@ -342,12 +342,49 @@ fn previous_authority_cannot_stamp_a_new_baseline_after_handoff() {
     edit.operations[0].kind = WriteKind::Baseline;
     edit.operations[0].hlc = Operation::BASELINE_CLOCK;
     let previous = fixture.batch(&fixture.owner, 1, None, std::slice::from_ref(&edit));
+    let stale = fixture.batch(&fixture.owner, 2, Some(previous.hash()), std::slice::from_ref(&edit));
+    fixture.control(Control::PinBaselineBatch(previous.hash()));
     fixture.control(Control::AdvanceAuthority(AuthorityEpoch { device: fixture.guest.device.id(), epoch: 2 }));
-    let forged = fixture.batch(&fixture.owner, 2, Some(Hash32([5; 32])), &[edit]);
+    let forged = fixture.batch(&fixture.owner, 2, Some(previous.hash()), &[edit]);
     let now = fixture.log.state();
     let db = db();
     assert_eq!(open(&previous, &fixture, &now, &db).unwrap(), 1);
     assert!(matches!(open(&forged, &fixture, &now, &db), Err(V2Refusal::Rejected(_))));
+    assert!(matches!(open(&stale, &fixture, &now, &db), Err(V2Refusal::Rejected(_))));
+}
+
+#[test]
+fn a_v2_batch_admits_at_most_one_mutation_per_typed_row() {
+    let f = Fixture::new(ScopeRight::Edit);
+    let allowed = f.edit(&f.guest, Table::DatabaseRows);
+    let mut repeated = allowed.clone();
+    repeated.operations[0].change =
+        Change::Set { field: Field::Cell("computed".into()), value: json!("inadmissible cached value") };
+    let db = db();
+    let now = f.log.state();
+    let valid = f.batch(&f.guest, 1, None, std::slice::from_ref(&allowed));
+    assert_eq!(open(&valid, &f, &now, &db).unwrap(), 1);
+    let batch = f.batch(&f.guest, 1, None, &[allowed, repeated]);
+    assert!(matches!(open(&batch, &f, &now, &db), Err(V2Refusal::Rejected(reason)) if reason.contains("repeats")));
+}
+
+#[test]
+fn a_scope_edit_grant_does_not_authorize_triage_before_a_role_promotion() {
+    let mut f = Fixture::new(ScopeRight::Edit);
+    f.scope.place = Place::Workspace;
+    f.scope.feature = Feature::Workspace;
+    f.policy(ScopeRight::Edit, vec![]);
+    f.log.add(&f.owner, Body::SetRole { user: f.guest.keys.id(), role: krnl_identity::Role::Member });
+    let mut mutation = f.edit(&f.guest, Table::Workspaces);
+    mutation.row = f.scope.workspace.clone();
+    mutation.operations[0].change = Change::Set { field: Field::Column("agentTriage".into()), value: json!(true) };
+    let ordinary = f.batch(&f.guest, 1, None, std::slice::from_ref(&mutation));
+    f.log.add(&f.owner, Body::SetRole { user: f.guest.keys.id(), role: krnl_identity::Role::Admin });
+    let elevated = f.batch(&f.guest, 1, None, &[mutation]);
+    let now = f.log.state();
+    let db = db();
+    assert!(matches!(open(&ordinary, &f, &now, &db), Err(V2Refusal::Rejected(reason)) if reason.contains("Triage")));
+    assert_eq!(open(&elevated, &f, &now, &db).unwrap(), 1);
 }
 
 #[test]
