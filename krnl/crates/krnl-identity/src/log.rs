@@ -3477,6 +3477,43 @@ mod control_tests {
     }
 
     #[test]
+    fn a_combined_role_cannot_take_effect_when_the_scope_cut_is_refused() {
+        let owner = person("Owner");
+        let editor = person("Editor");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        log.admit_after(vec![boot], 5_000, &owner, &editor, Role::Member);
+        let bound = control(&mut log, &owner, boot, bind(&editor, USER));
+        let first = policy(&editor, ScopeRight::Edit, 1);
+        let original = control(&mut log, &owner, bound, Control::SetPolicy { policy: first.clone(), cuts: vec![] });
+        let change = |cuts| Control::SetMemberAccess {
+            user: editor.keys.id(),
+            role: Some(Role::Guest),
+            grants: MemberGrants::default(),
+            policies: vec![PolicyUpdate { policy: policy(&editor, ScopeRight::View, 2), cuts }],
+            operation: None,
+        };
+        let invalid = control(&mut log, &owner, original, change(vec![]));
+        let state = log.state();
+        assert_eq!(state.member(&editor.keys.id()).unwrap().role, Role::Member);
+        assert_eq!(state.scope_right(&editor.device.id(), &first.address, 1), Some(ScopeRight::Edit));
+        assert!(state.refused.iter().any(|(hash, reason)| *hash == invalid && reason.contains("signed cut")));
+
+        let cut = ScopeCut {
+            stream: CutStream { address: first.address.clone(), epoch: 1, device: editor.device.id() },
+            sequence: 0,
+            head: Hash32([0; 32]),
+        };
+        let valid = control(&mut log, &owner, original, change(vec![cut]));
+        let state = log.state();
+        assert_eq!(state.controls.head, Some(valid));
+        assert_eq!(state.member(&editor.keys.id()).unwrap().role, Role::Guest);
+        assert_eq!(state.scope_right(&editor.device.id(), &first.address, 2), Some(ScopeRight::View));
+        assert_eq!(state.controls.cuts.len(), 1);
+    }
+
+    #[test]
     fn concurrent_guest_leave_does_not_undo_an_unrelated_revocation() {
         let owner = person("Owner");
         let guest = person("Guest");

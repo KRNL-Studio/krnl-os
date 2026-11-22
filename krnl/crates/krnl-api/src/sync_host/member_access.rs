@@ -247,8 +247,10 @@ impl SyncHost {
                 let member = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?;
                 let after = role.unwrap_or(member.role);
                 let authority = state.controls.authority.ok_or_else(authority_unavailable)?;
+                let retains_authority_role =
+                    if member.role == Role::Owner { after == Role::Owner } else { after.can_admin() };
                 ensure!(
-                    after.can_admin()
+                    retains_authority_role
                         || state.devices.get(&authority.device).is_none_or(|device| device.card.user != user),
                     AppError::app("unavailable", "Hand off authority before lowering its role")
                 );
