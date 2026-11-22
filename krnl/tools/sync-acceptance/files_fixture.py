@@ -68,12 +68,13 @@ def secrets_in_history(run):
             require(local["privateProductCredentials"].get("releases", 0) == int(core is a)
                     and local["localSignIns"] > 0 and not local["markers"][4]["privateProductValue"],
                     f"{core.name} had the wrong device-local credential rows or stored a plaintext product credential")
-            for table, positive in (("databaseForms", name), ("projects", PRODUCT)):
+            for table, positive in (("databaseForms", name), ("projects", project)):
                 page = core.rpc("query", "exports:page", {"workspaceId": workspace, "table": table, "cursor": None})
                 exported = json.dumps(page["rows"])
-                require(positive in exported and all(value not in exported for value in needles[2:])
+                require(positive in exported, f"{core.name} returned no positive-control row from {table} export")
+                require(all(value not in exported for value in needles[2:])
                         and '"credential"' not in exported and '"tokenId"' not in exported and "local|" not in exported,
-                        f"{core.name} exported missing metadata or a credential in {table}")
+                        f"{core.name} exported a credential in {table}")
 
         harness.restart(a)
         arm_product(a)
