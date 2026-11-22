@@ -26,6 +26,7 @@ use anyhow::{Context, Result};
 use krnl_api::{sync_control, App, Identity};
 use krnl_keys::{KeySource, WalkProfile};
 use krnl_store::{DbLock, Store};
+use krnl_sync::net::Net;
 use startup::{At, Failure, Step};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
@@ -340,6 +341,53 @@ fn open_github_browser(url: &'static str) -> bool {
 struct WalkShell {
     profile: WalkProfile,
     data: PathBuf,
+    options: walk_profile::Options,
+}
+
+enum SyncProfile<'a> {
+    Standard(&'a str),
+    Walk(&'a WalkShell),
+}
+
+impl SyncProfile<'_> {
+    fn network(&self, standard_rollout: impl FnOnce() -> bool) -> (Net, bool) {
+        match self {
+            Self::Standard(_) => (Net::default(), standard_rollout()),
+            Self::Walk(walk) => (Net::loopback(), walk.options.sync),
+        }
+    }
+
+    fn root_keys(&self, directory: &Path) -> Result<KeySource> {
+        match self {
+            Self::Standard(profile) => Ok(KeySource::Keychain { profile: (*profile).to_owned() }),
+            Self::Walk(walk) => {
+                anyhow::ensure!(
+                    directory == sync_control::profile_dir(&walk.data.join("krnl.db")),
+                    "sync attempted to open a directory outside the walk profile"
+                );
+                Ok(walk.profile.key_source())
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Publication {
+    Standard(PathBuf),
+    Walk { config: PathBuf, directory: PathBuf },
+}
+
+#[cfg(unix)]
+fn publication_for(walk: Option<&WalkShell>, standard: impl FnOnce() -> Option<String>) -> Result<Option<Publication>> {
+    match walk {
+        None => Ok(standard().map(|path| Publication::Standard(path.into()))),
+        Some(walk) if walk.options.tunnel => {
+            let (config, directory) = walk_profile::ingress_paths(&walk.data)?;
+            Ok(Some(Publication::Walk { config, directory }))
+        }
+        Some(_) => Ok(None),
+    }
 }
 
 fn open_profile_database(
@@ -371,7 +419,8 @@ fn start_core(
     store: Store,
     ui: Option<PathBuf>,
     started: Instant,
-    profile: Option<&str>,
+    profile: SyncProfile<'_>,
+    root_keys: impl FnOnce(KeySource, &Path) -> Result<KeySource>,
     configure: impl FnOnce(&mut App, &str),
     before_serve: impl FnOnce(&Core, &Arc<sync_control::Control>) -> Result<()>,
 ) -> Result<Running, Failure> {
@@ -381,32 +430,21 @@ fn start_core(
     let mut core = Core::start()?;
     let (listener, port) = core.block_on(listen(store.path()))?;
     let origin = format!("http://127.0.0.1:{port}");
-    let mut app = match profile {
-        Some(profile) => sync_control::build_app(store, identity, ui, |dir, create| {
-            let keys = KeySource::Keychain { profile: profile.to_owned() };
-            sync_control::device_root(&keys, dir, create)
-        })?,
-        None => App::new(store, identity, ui),
-    };
+    let mut app = sync_control::build_app(store, identity, ui, |dir, create| {
+        let keys = root_keys(profile.root_keys(dir)?, dir)?;
+        sync_control::device_root(&keys, dir, create)
+    })?;
     app.started = started;
     // MCP connections on this computer are bound to this address (D7).
     app.set_mcp_origin(&origin);
     configure(&mut app, &origin);
     let app = Arc::new(app);
     // The server task runs until the core stops (`Core`); its handle is not needed.
-    if profile.is_some() {
-        let control = core.block_on(sync_control::Control::open(
-            app.clone(),
-            Default::default(),
-            true,
-            sync_control::rollout_enabled(),
-        ))?;
-        core.sync = Some(control.clone());
-        before_serve(&core, &control)?;
-        core.block_on(async { control.serve_on(listener) })?;
-    } else {
-        core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
-    }
+    let (network, rollout) = profile.network(sync_control::rollout_enabled);
+    let control = core.block_on(sync_control::Control::open(app.clone(), network, true, rollout))?;
+    core.sync = Some(control.clone());
+    before_serve(&core, &control)?;
+    core.block_on(async { control.serve_on(listener) })?;
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     Ok(Running { core, app, origin, name })
 }
@@ -458,7 +496,8 @@ fn start(
         store,
         Some(ui),
         started,
-        walk.is_none().then_some(profile.as_str()),
+        walk.map_or(SyncProfile::Standard(&profile), SyncProfile::Walk),
+        |keys, _| Ok(keys),
         |app, origin| {
             if let Err(error) = window_theme::allow(&handle, origin) {
                 tracing::warn!(%error, "could not enable the native window theme");
@@ -474,11 +513,17 @@ fn start(
         },
         |_core, _control| {
             #[cfg(unix)]
-            if let Some(config) = arg("--public-ingress") {
-                tauri_app.manage(_core.block_on(krnl_api::public_ingress::DesktopPublication::start(
-                    Path::new(&config),
-                    _control.clone(),
-                ))?);
+            if let Some(publication) = publication_for(walk, || arg("--public-ingress"))? {
+                use krnl_api::public_ingress::DesktopPublication;
+                let publication = match publication {
+                    Publication::Standard(config) => {
+                        _core.block_on(DesktopPublication::start(&config, _control.clone()))?
+                    }
+                    Publication::Walk { config, directory } => {
+                        _core.block_on(DesktopPublication::start_walk(&config, &directory, _control.clone()))?
+                    }
+                };
+                tauri_app.manage(publication);
             }
             Ok(())
         },
@@ -555,16 +600,17 @@ fn init_walk_tracing(data: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn walk_shell(profile: WalkProfile, started: Instant) -> Result<()> {
+fn walk_shell(profile: WalkProfile, options: walk_profile::Options, started: Instant) -> Result<()> {
     let active = walk_profile::acquire(&macos::account_home()?, &profile)?;
     init_walk_tracing(&active.data)?;
-    run_shell(Some(WalkShell { profile, data: active.data.clone() }), 1, started)
+    run_shell(Some(WalkShell { profile, data: active.data.clone(), options }), 1, started)
 }
 
 #[cfg(target_os = "macos")]
 fn remove_walk(profile: &WalkProfile) -> Result<()> {
     walk_profile::remove(&macos::account_home()?, profile, |profile, db| {
         profile.remove_database_key()?;
+        profile.remove_device_root()?;
         krnl_keys::GitHubEntry::new(profile.name(), db)
             .remove()
             .map_err(|e| anyhow::anyhow!("could not remove the walk profile's GitHub credential: {e:?}"))
@@ -577,7 +623,7 @@ fn remove_walk(profile: &WalkProfile) -> Result<()> {
 fn walk_headless(profile: WalkProfile, home: &Path, started: Instant) -> Result<(), Failure> {
     let active = walk_profile::acquire(home, &profile)?;
     init_walk_tracing(&active.data)?;
-    let walk = WalkShell { profile, data: active.data.clone() };
+    let walk = WalkShell { profile, data: active.data.clone(), options: Default::default() };
     let (opened, _) = open_profile_database(
         Some(&walk),
         || panic!("headless walk reached the standard profile"),
@@ -591,7 +637,15 @@ fn walk_headless(profile: WalkProfile, home: &Path, started: Instant) -> Result<
             krnl_keys::database_key_for(&KeySource::Hex("19".repeat(32)), db)
         },
     )?;
-    let running = start_core(opened.store, None, started, None, |_, _| {}, |_, _| Ok(()))?;
+    let running = start_core(
+        opened.store,
+        None,
+        started,
+        SyncProfile::Walk(&walk),
+        |_, _| anyhow::bail!("headless isolation check must start before sync opt-in"),
+        |_, _| {},
+        |_, _| Ok(()),
+    )?;
     println!("{}: {} at {}", walk.profile.name(), opened.db.display(), running.origin);
     Ok(())
 }
@@ -608,7 +662,7 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "macos")]
     match launch {
-        Launch::Walk(profile) => return walk_shell(profile, started),
+        Launch::Walk(profile, options) => return walk_shell(profile, options, started),
         Launch::Remove(profile) => return remove_walk(&profile),
         #[cfg(feature = "smoke")]
         Launch::Headless(profile, home) => {
@@ -626,6 +680,9 @@ fn main() -> Result<()> {
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
     run_shell(None, windows, started)
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod walk_tests;
 
 #[cfg(test)]
 mod tests {
@@ -666,11 +723,20 @@ mod tests {
         let home = Scratch::new("walk-core");
         let fake_standard = home.path().join("standard.db");
         let standard = open(&fake_standard, 2).unwrap();
-        let standard = start_core(standard.store, None, Instant::now(), None, |_, _| {}, |_, _| Ok(())).unwrap();
+        let standard = start_core(
+            standard.store,
+            None,
+            Instant::now(),
+            SyncProfile::Standard("walk-control"),
+            |_, _| panic!("a fresh test app asked for a device root"),
+            |_, _| {},
+            |_, _| Ok(()),
+        )
+        .unwrap();
         let profile = WalkProfile::parse("walk-core").unwrap();
         let active = walk_profile::acquire(home.path(), &profile).unwrap();
         assert!(walk_profile::acquire(home.path(), &profile).is_err());
-        let walk = WalkShell { profile, data: active.data.clone() };
+        let walk = WalkShell { profile, data: active.data.clone(), options: Default::default() };
         let (opened, account) = open_profile_database(
             Some(&walk),
             || panic!("the walk opened the standard profile"),
@@ -683,7 +749,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(account, "walk-core");
-        let running = start_core(opened.store, None, Instant::now(), None, |_, _| {}, |_, _| Ok(())).unwrap();
+        let running = start_core(
+            opened.store,
+            None,
+            Instant::now(),
+            SyncProfile::Walk(&walk),
+            |_, _| panic!("a walk without opt-in asked for a device root"),
+            |_, _| {},
+            |_, _| Ok(()),
+        )
+        .unwrap();
         assert_ne!(running.origin, standard.origin);
         assert!(walk.data.join("krnl.db.krnl-lock").is_file());
         assert!(walk.data.join("krnl.db.port").is_file());
@@ -710,6 +785,14 @@ mod tests {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let dir = std::env::temp_dir().join(format!("krnl-desktop-{}-{name}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(crate) fn short_for_socket() -> Self {
+            // macOS sockaddr_un has room for at most 103 path bytes.
+            let dir = std::env::temp_dir().join(format!("s{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
             Scratch(dir)
         }
 

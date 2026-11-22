@@ -74,11 +74,20 @@ impl WalkProfile {
 
     /// Delete only the database key for this walk profile. A missing entry counts as removed.
     pub fn remove_database_key(&self) -> Result<()> {
-        self.remove_database_key_with(|account| OsKeychain::for_account(account)?.remove())
+        self.remove_key(Secret::DatabaseKey)
     }
 
-    fn remove_database_key_with(&self, remove: impl FnOnce(&str) -> Result<()>) -> Result<()> {
-        remove(&Secret::DatabaseKey.account(self.name()))
+    /// Delete only the sync device root for this walk profile.
+    pub fn remove_device_root(&self) -> Result<()> {
+        self.remove_key(Secret::DeviceRoot)
+    }
+
+    fn remove_key(&self, secret: Secret) -> Result<()> {
+        self.remove_key_with(secret, |account| OsKeychain::for_account(account)?.remove())
+    }
+
+    fn remove_key_with(&self, secret: Secret, remove: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        remove(&secret.account(self.name()))
     }
 }
 
@@ -140,10 +149,19 @@ pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
 /// Call it while holding a lock no other launch under this profile can take, so two launches never
 /// both make a root: the keychain would keep whichever was written last.
 pub fn device_root(source: &KeySource, folder: &Path, may_create: bool) -> Result<[u8; 32]> {
+    device_root_with(source, folder, may_create, OsKeychain::for_account)
+}
+
+fn device_root_with<S: Store>(
+    source: &KeySource,
+    folder: &Path,
+    may_create: bool,
+    open_keychain: impl FnOnce(&str) -> Result<S>,
+) -> Result<[u8; 32]> {
     match source {
         KeySource::Hex(hex) => Secret::DeviceRoot.decode(hex),
         KeySource::Keychain { profile } => {
-            let keychain = OsKeychain::new(Secret::DeviceRoot, profile)?;
+            let keychain = open_keychain(&Secret::DeviceRoot.account(profile))?;
             #[cfg(target_os = "linux")]
             let (credential, marker) = systemd_creds::device_root(folder, profile);
             #[cfg(target_os = "linux")]
@@ -468,7 +486,7 @@ impl OsKeychain {
     fn remove(&self) -> Result<()> {
         match self.0.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error).context("removing the walk profile's database key"),
+            Err(error) => Err(error).context("removing a walk profile key"),
         }
     }
 }
@@ -698,11 +716,29 @@ mod tests {
         .unwrap();
         assert_eq!(key, A);
         profile
-            .remove_database_key_with(|account| {
+            .remove_key_with(Secret::DatabaseKey, |account| {
                 check(account);
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn walk_sync_opens_and_removes_only_its_device_root_account() {
+        let walk = WalkProfile::parse("walk-root").unwrap();
+        let check = |account: &str| assert_eq!(account, "device-root-hex:77616c6b2d726f6f74");
+        let root = device_root_with(&walk.key_source(), Path::new("/unused"), true, |account| {
+            check(account);
+            Ok(Fake::new(Some(A), Reach::Up))
+        })
+        .unwrap();
+        assert_eq!(root, A);
+        walk.remove_key_with(Secret::DeviceRoot, |account| {
+            check(account);
+            Ok(())
+        })
+        .unwrap();
     }
 
     fn run(keychain: &Fake, fallback: &Fake, may_create: bool) -> Result<[u8; 32]> {

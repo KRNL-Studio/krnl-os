@@ -1,14 +1,16 @@
 //! The Mac walk bundle's launch arguments and private filesystem namespace.
 
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::fs;
 #[cfg(target_os = "macos")]
-use std::fs::{self, File};
-#[cfg(target_os = "macos")]
+use std::fs::File;
+#[cfg(unix)]
 use std::path::Path;
-#[cfg(any(target_os = "macos", feature = "smoke"))]
+#[cfg(any(unix, feature = "smoke"))]
 use std::path::PathBuf;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use anyhow::Context;
 use anyhow::{bail, ensure, Result};
 use krnl_keys::WalkProfile;
@@ -16,11 +18,19 @@ use krnl_keys::WalkProfile;
 pub const BUNDLE_ID: &str = "studio.krnl.os.walk";
 #[cfg(target_os = "macos")]
 const ROOT: &str = ".krnl-os-walk";
+#[cfg(unix)]
+const INGRESS_DIR: &str = "ingress";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub sync: bool,
+    pub tunnel: bool,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Launch {
     Standard,
-    Walk(WalkProfile),
+    Walk(WalkProfile, Options),
     Remove(WalkProfile),
     #[cfg(feature = "smoke")]
     Headless(WalkProfile, PathBuf),
@@ -31,7 +41,7 @@ pub enum Launch {
 pub fn parse(args: &[OsString]) -> Result<Launch> {
     let is_profile_option = |arg: &OsStr| {
         let arg = arg.as_encoded_bytes();
-        [b"--profile".as_slice(), b"--remove-profile", b"--walk-headless"]
+        [b"--profile".as_slice(), b"--remove-profile", b"--walk-headless", b"--walk-sync", b"--walk-tunnel"]
             .into_iter()
             .any(|option| arg.strip_prefix(option).is_some_and(|rest| rest.is_empty() || rest.starts_with(b"=")))
     };
@@ -41,15 +51,24 @@ pub fn parse(args: &[OsString]) -> Result<Launch> {
 
     let profile = |name: &OsStr| WalkProfile::parse(name.to_str().unwrap_or_default());
     match args {
-        [flag, name] if flag == "--profile" => Ok(Launch::Walk(profile(name)?)),
         [flag, name] if flag == "--remove-profile" => Ok(Launch::Remove(profile(name)?)),
         #[cfg(feature = "smoke")]
         [flag, name, headless, home] if flag == "--profile" && headless == "--walk-headless" => {
             Ok(Launch::Headless(profile(name)?, PathBuf::from(home)))
         }
-        _ => {
-            bail!("use --profile NAME or --remove-profile NAME on its own, with a name matching walk-[a-z0-9-]{{1,32}}")
+        [flag, name, rest @ ..] if flag == "--profile" => {
+            let profile = profile(name)?;
+            let options = match rest {
+                [] => Options::default(),
+                [sync] if sync == "--walk-sync" => Options { sync: true, tunnel: false },
+                [sync, tunnel] if sync == "--walk-sync" && tunnel == "--walk-tunnel" => {
+                    Options { sync: true, tunnel: true }
+                }
+                _ => bail!("use --profile NAME [--walk-sync [--walk-tunnel]] without other options"),
+            };
+            Ok(Launch::Walk(profile, options))
         }
+        _ => bail!("use --profile NAME or --remove-profile NAME, with a name matching walk-[a-z0-9-]{{1,32}}"),
     }
 }
 
@@ -58,7 +77,7 @@ pub fn check_bundle(launch: &Launch, id: Option<&str>, has_associations: bool) -
     let walk_bundle = id == Some(BUNDLE_ID);
     match launch {
         Launch::Standard => ensure!(!walk_bundle, "the KRNL OS Walk bundle needs an explicit --profile walk-NAME"),
-        Launch::Walk(_) | Launch::Remove(_) => {
+        Launch::Walk(..) | Launch::Remove(_) => {
             ensure!(walk_bundle, "use the separately signed KRNL OS Walk bundle for a walk profile");
             ensure!(!has_associations, "the KRNL OS Walk bundle must have no URL or file associations");
         }
@@ -80,7 +99,7 @@ pub struct Active {
 }
 
 /// Make or open a private directory without first following an existing symlink.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -92,6 +111,17 @@ fn private_dir(path: &Path) -> Result<()> {
         }
         Err(error) => Err(error).with_context(|| format!("making {}", path.display())),
     }
+}
+
+#[cfg(unix)]
+pub fn ingress_paths(data: &Path) -> Result<(PathBuf, PathBuf)> {
+    let config = data.join("public-ingress.json");
+    let meta = config.symlink_metadata().context("the walk profile needs its own public-ingress.json")?;
+    use std::os::unix::fs::MetadataExt;
+    ensure!(meta.is_file() && meta.nlink() == 1, "walk ingress config must be a regular, unlinked file");
+    let directory = data.join(INGRESS_DIR);
+    private_dir(&directory)?;
+    Ok((config, directory))
 }
 
 #[cfg(target_os = "macos")]
@@ -122,19 +152,21 @@ fn lock_profile(data: &Path) -> Result<File> {
 
 /// Reject database aliases, sidecars and any other entries that could lead outside the walk.
 #[cfg(target_os = "macos")]
-fn check_tree(data: &Path, device: u64) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
+fn check_tree(data: &Path, device: u64, socket: &Path) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     for entry in data.read_dir()? {
         let entry = entry?;
         let path = entry.path();
         let meta = entry.metadata()?; // DirEntry::metadata does not follow symlinks.
         ensure!(
-            meta.dev() == device && (meta.is_dir() || (meta.is_file() && meta.nlink() == 1)),
+            meta.dev() == device
+                && (meta.is_dir()
+                    || (meta.nlink() == 1 && (meta.is_file() || (path == socket && meta.file_type().is_socket())))),
             "{} is linked outside the walk profile or is a special file",
             path.display()
         );
         if meta.is_dir() {
-            check_tree(&path, device)?;
+            check_tree(&path, device, socket)?;
         }
     }
     Ok(())
@@ -149,7 +181,7 @@ pub fn acquire(home: &Path, profile: &WalkProfile) -> Result<Active> {
     let device = root.metadata()?.dev();
     ensure!(data.symlink_metadata()?.dev() == device, "{} must be on the walk profile's filesystem", data.display());
     let held = lock_profile(&data)?;
-    check_tree(&data, device)?;
+    check_tree(&data, device, &data.join(INGRESS_DIR).join("public.sock"))?;
     Ok(Active { data, _held: held })
 }
 
@@ -170,7 +202,7 @@ pub fn remove(
                 data.display()
             );
             let _held = lock_profile(&data)?;
-            check_tree(&data, meta.dev())?;
+            check_tree(&data, meta.dev(), &data.join(INGRESS_DIR).join("public.sock"))?;
             fs::remove_dir_all(&data).with_context(|| format!("removing {}", data.display()))?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -194,8 +226,12 @@ mod tests {
         let profile = || WalkProfile::parse("walk-42-rc").unwrap();
         assert_eq!(parse(&[]).unwrap(), Launch::Standard);
         assert_eq!(parse(&args(&["--windows", "3"])).unwrap(), Launch::Standard);
-        assert_eq!(parse(&args(&["--profile", "walk-42-rc"])).unwrap(), Launch::Walk(profile()));
+        assert_eq!(parse(&args(&["--profile", "walk-42-rc"])).unwrap(), Launch::Walk(profile(), Options::default()));
         assert_eq!(parse(&args(&["--remove-profile", "walk-42-rc"])).unwrap(), Launch::Remove(profile()));
+        assert_eq!(
+            parse(&args(&["--profile", "walk-42-rc", "--walk-sync", "--walk-tunnel"])).unwrap(),
+            Launch::Walk(profile(), Options { sync: true, tunnel: true })
+        );
         for bad in [
             &["--profile"][..],
             &["--profile", "default"],
@@ -211,6 +247,10 @@ mod tests {
             &["--profile", "walk-x", "--smoke", "smoke-a"],
             &["--remove-profile", "walk-x", "--profile", "walk-y"],
             &["--walk-headless", "/tmp"],
+            &["--walk-sync"],
+            &["--profile", "walk-x", "--walk-tunnel"],
+            &["--profile", "walk-x", "--walk-sync", "--walk-sync"],
+            &["--profile", "walk-x", "--walk-sync", "--public-ingress", "other.json"],
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
@@ -223,7 +263,7 @@ mod tests {
         assert!(check_bundle(&standard, Some("studio.krnl.os"), true).is_ok());
         assert!(check_bundle(&standard, Some(BUNDLE_ID), false).is_err());
         let profile = || WalkProfile::parse("walk-id").unwrap();
-        for launch in [Launch::Walk(profile()), Launch::Remove(profile())] {
+        for launch in [Launch::Walk(profile(), Options::default()), Launch::Remove(profile())] {
             assert!(check_bundle(&launch, Some(BUNDLE_ID), false).is_ok());
             assert!(check_bundle(&launch, Some(BUNDLE_ID), true).is_err());
             assert!(check_bundle(&launch, Some("studio.krnl.os"), false).is_err());
@@ -274,6 +314,12 @@ mod tests {
         let two = acquire(home, &sibling).unwrap();
         let first = one.data.clone();
         fs::write(first.join("krnl.db"), "fixture").unwrap();
+        let sync = first.join("krnl.db.sync");
+        fs::create_dir(&sync).unwrap();
+        fs::write(sync.join("sync.db"), "fixture").unwrap();
+        fs::write(first.join("public-ingress.json"), "{}").unwrap();
+        let (_, ingress) = ingress_paths(&first).unwrap();
+        fs::write(ingress.join("connector.conf"), "fixture").unwrap();
         assert!(remove(home, &profile, |_, _| panic!("an open walk reached key removal")).is_err());
         assert!(first.join("krnl.db").is_file());
         drop(one);

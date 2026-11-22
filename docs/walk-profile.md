@@ -22,6 +22,21 @@ Choose a fresh name for each candidate. Names start with `walk-`, followed by 1 
 - The companion has no URL or file associations and no updater. Its startup and timing logs, when written, are in the profile directory. Keep the walkthrough on scratch data and test accounts.
 - The desktop does not start or attach to the installed `krnld`. Leave the installed runner alone during a desktop walk. A separate runner walkthrough requires a disposable environment with its own home, kit, daemon `--dir` and explicit `--config`, paired to the walk instance.
 
+## Walk device sync
+
+Launch two companion processes with different walk names and the explicit sync switch.
+
+```sh
+"$app/Contents/MacOS/$exe" --profile walk-sync-a --walk-sync
+"$app/Contents/MacOS/$exe" --profile walk-sync-b --walk-sync
+```
+
+Each profile starts with sync off. Opt in separately and reopen each with the same arguments. Use a scratch workspace in the first profile. Enrol it as the source, then use the pairing offer, request, challenge and comparison code to enrol the second profile as another device. The two profiles use distinct device roots and bind sync on loopback. They use no public relay or address lookup. When exercising the local sync API, exchange each profile's direct address with the other using its authenticated `peer` action. The device that accepts the pairing already receives the source address. Keep launch tokens and recovery words in the app. After catch-up, create one issue on the first profile and check it reaches the second.
+
+## Walk the member tunnel
+
+With an enrolled scratch workspace, put a private `public-ingress.json` in the walk profile directory. Set only `hostname` and `workspace`, using a dedicated test hostname and the scratch workspace's ID. Open that named walk profile with `--walk-sync --walk-tunnel`. It binds `ingress/public.sock` under that profile. The desktop supervises that attachment. The connector runs separately and must use its own test tunnel and configuration under the same walk directory. Stop that connector before removing the profile.
+
 ## Remove it
 
 Quit the walk app first. From the same Terminal, run one command with the exact name.
@@ -30,4 +45,4 @@ Quit the walk app first. From the same Terminal, run one command with the exact 
 "$app/Contents/MacOS/$exe" --remove-profile walk-rc-1
 ```
 
-This removes that profile's data directory, its database key and its GitHub device credential if it has one. If the keychain refuses a deletion, rerun the command with the same name after restoring access. The command refuses names outside the walk pattern and refuses to remove an open profile.
+This removes that profile's data directory, its database key, sync device root and GitHub device credential if it has one. If the keychain refuses a deletion, rerun the command with the same name after restoring access. The command refuses names outside the walk pattern and refuses to remove an open profile.

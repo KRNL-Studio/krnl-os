@@ -11,6 +11,13 @@ struct Config {
     workspace: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalkConfig {
+    hostname: String,
+    workspace: String,
+}
+
 /// Owns the attached ingress for as long as the desktop profile can serve.
 pub struct DesktopPublication(JoinHandle<()>);
 
@@ -24,7 +31,18 @@ impl DesktopPublication {
     pub async fn start(config: &Path, control: Arc<Control>) -> Result<Self> {
         let Config { directory, hostname, workspace } = serde_json::from_slice(&tokio::fs::read(config).await?)
             .context("Invalid desktop publication configuration")?;
-        let ingress = Arc::new(Mutex::new((PublicIngress::bind(&directory, &hostname, &workspace)?, false)));
+        Self::bind(&directory, &hostname, workspace, control)
+    }
+
+    /// The walk shell supplies its own runtime directory. Its JSON cannot redirect the socket.
+    pub async fn start_walk(config: &Path, directory: &Path, control: Arc<Control>) -> Result<Self> {
+        let WalkConfig { hostname, workspace } = serde_json::from_slice(&tokio::fs::read(config).await?)
+            .context("Invalid walk publication configuration. Set only hostname and workspace")?;
+        Self::bind(directory, &hostname, workspace, control)
+    }
+
+    fn bind(directory: &Path, hostname: &str, workspace: String, control: Arc<Control>) -> Result<Self> {
+        let ingress = Arc::new(Mutex::new((PublicIngress::bind(directory, hostname, &workspace)?, false)));
         let weak = Arc::downgrade(&ingress);
         control.on_withdraw(move || {
             if let Some(ingress) = weak.upgrade() {
