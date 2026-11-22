@@ -1,13 +1,12 @@
 """Local soak and evidence required for the two-device release gate."""
 
-import json
+import os
 import re
-import time
 from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
 
-from app_cases import paired_workspace
-from faults import heal, partition
-from support import Blocked, api_barrier, control, eventually, issue, issue_row, opted_in, require, status, wait_issue
+from support import Blocked, control, eventually, opted_in, require, status
 
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -55,39 +54,51 @@ def relay_flag_refuses_loopback(run):
         return "native startup recognized the forced-relay switch and refused incompatible loopback transport"
 
 
+def soak_folder(run, leg, folder):
+    from soak_evidence import freeze, validate
+    from soak_state import digest, read
+
+    manifest = os.getenv("KRNL_SYNC_SOAK_MANIFEST")
+    if not run.args.build_head or not manifest or not run.args.profile_probe:
+        raise Blocked("G6 evidence requires --build-head, --profile-probe and KRNL_SYNC_SOAK_MANIFEST")
+    mac = {"head": run.args.build_head, "core_sha256": digest(run.args.core),
+           "probe_sha256": digest(run.args.profile_probe),
+           "queue_probe_sha256": digest(run.args.profile_probe.with_name("soak-queue-probe"))}
+    frozen = read(Path(manifest))
+    require(mac == freeze(frozen["mac"], run.args.build_head), "release invocation differs from the frozen Mac build")
+    other = mac if leg == "local" else freeze(frozen["rog"], run.args.build_head)
+    return validate(Path(folder), leg, {"mac": mac, "mac-b" if leg == "local" else "rog": other})
+
+
 def local_soak(run):
+    if folder := os.getenv("KRNL_SYNC_SOAK_LOCAL_EVIDENCE"):
+        return soak_folder(run, "local", folder)
     if not run.args.soak_seconds:
-        raise Blocked("run --case release-evidence --soak-seconds 86400 for the local restart and network-drop leg")
-    if not run.args.profile_probe:
-        raise Blocked("the soak needs --profile-probe to verify accepted heads and drained queues")
-    with paired_workspace(run, trace_path=True) as (harness, _, project):
-        a, b = harness.a, harness.b
-        api_barrier(harness, project, "soak initial sync")
-        start = time.monotonic()
-        deadline = start + run.args.soak_seconds
-        rounds = 0
-        while time.monotonic() < deadline:
-            rounds += 1
-            partition(harness)
-            title = f"Soak commit {rounds:04}"
-            new = issue(a, project, title)
-            require(issue_row(b, new) is None, f"soak cycle {rounds} leaked across the partition")
-            harness.restart(b)
-            heal(harness)
-            wait_issue(b, new, title, harness.timeout)
-            evidence = api_barrier(harness, project, f"soak cycle {rounds:04}")
-            with (run.root / "soak-progress.jsonl").open("a", encoding="utf-8") as output:
-                output.write(json.dumps({
-                    "cycle": rounds, "elapsed_seconds": round(time.monotonic() - start, 3),
-                    "matched_heads": len(evidence[0]["heads"]),
-                }) + "\n")
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                # Pace the soak only after observing both barriers.
-                time.sleep(min(run.args.soak_interval, remaining))
-        direct = committed_paths((a.log, b.log))["direct"]
-        require(direct > 0, "local soak produced no successful direct-path framing trace")
-        return f"{rounds} network-drop/restart cycles in {time.monotonic() - start:.1f} seconds; {direct} direct pulls committed"
+        raise Blocked("supply KRNL_SYNC_SOAK_LOCAL_EVIDENCE or request --soak-seconds 86400")
+    if not run.args.profile_probe or not run.args.build_head:
+        raise Blocked("the local soak requires --profile-probe and --build-head")
+    from soak_run import execute, prepare
+
+    root = run.root / "local-soak"
+    args = SimpleNamespace(
+        leg="local", core=run.args.core, profile_probe=run.args.profile_probe,
+        build_head=run.args.build_head, scratch=run.root, findings=run.args.findings,
+        duration=run.args.soak_seconds, interval=run.args.soak_interval, timeout=run.args.timeout,
+        startup_timeout=max(150, run.args.timeout), hold=4,
+    )
+    result = execute(root, prepare(root, args))
+    require(result["completed"] and result["cleanup_confirmed"] and result["cycles_passed"]
+            and not result["cycles_failed"] and not result["failures"], f"local soak failed, see {root}")
+    if run.args.soak_seconds >= 86400:
+        return soak_folder(run, "local", root)
+    return f"{result['cycles_passed']} passed local rehearsal cycles; evidence {root}"
+
+
+def physical_soak(run):
+    folder = os.getenv("KRNL_SYNC_SOAK_PHYSICAL_EVIDENCE")
+    if not folder:
+        raise Blocked("supply KRNL_SYNC_SOAK_PHYSICAL_EVIDENCE from the completed two-machine soak")
+    return soak_folder(run, "physical", folder)
 
 
 def release_evidence(run):
@@ -96,6 +107,7 @@ def release_evidence(run):
     run.check("local network-drop/restart soak", lambda: local_soak(run))
     if 0 < run.args.soak_seconds < 86400:
         run.record("24-hour soak duration", "blocked", "the requested local run was shorter than G6's 86400 seconds")
+    run.check("G6 two-machine soak", lambda: physical_soak(run))
     run.check("G5 Mac and ROG direct and forced relay", lambda: supplied_path_logs(run))
     run.record("supported platforms", "blocked", "same-head results from the other supported platforms are outstanding")
     run.record("migration, 36 issue records and independent review", "blocked",
