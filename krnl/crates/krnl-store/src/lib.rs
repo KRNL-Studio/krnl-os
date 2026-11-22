@@ -235,7 +235,7 @@ impl<'c> Write<'c> {
     /// Operations waiting for a creation remain in the journal and have no app-row effect.
     pub fn apply_batch_v2(&self, batch: &BatchProvenance, mutations: &[RowMutation]) -> Result<ApplyReceipt> {
         batch.scope.validate()?;
-        self.ensure_baseline_writable_v2()?;
+        self.ensure_baseline_receivable_v2(&batch.scope.workspace)?;
         if let Some(receipt) = self.apply_receipt_v2(&batch.batch_hash)? {
             ensure!(receipt.batch == *batch, "sync batch hash has different provenance");
             return Ok(receipt);

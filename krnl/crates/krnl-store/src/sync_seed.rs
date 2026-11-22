@@ -254,6 +254,22 @@ impl Read<'_> {
         Ok(())
     }
 
+    pub(crate) fn ensure_baseline_receivable_v2(&self, workspace: &TypedRowId) -> Result<()> {
+        // The replica may need the signed user row from catch-up before it can activate.
+        if self.sync_capture_device_v2()?.is_some() {
+            return Ok(());
+        }
+        if let Some(baseline) = self.installed_baseline_v2()? {
+            ensure!(
+                baseline.source_head.is_none()
+                    && baseline.progress.complete()
+                    && &baseline.manifest.workspace == workspace,
+                "shared writes wait for baseline activation"
+            );
+        }
+        Ok(())
+    }
+
     /// Read an authority-selected row. The caller proves import provenance and selects the
     /// permitted shared fields from its scope policy. Creation metadata always accompanies a live row.
     pub fn baseline_row_v2(
@@ -909,24 +925,48 @@ mod tests {
         let page = BaselinePageV2::new(0, rows);
         let pin = manifest(workspace.clone(), None, std::slice::from_ref(&page));
         let id = pin.digest(test_hash).unwrap();
+        let batch = BatchProvenance {
+            scope: Scope {
+                workspace: workspace.clone(),
+                place: Place::Workspace,
+                feature: Feature::Workspace,
+                epoch: 1,
+            },
+            author: [7; 32],
+            sequence: 1,
+            batch_hash: [8; 32],
+        };
+        let received = [RowMutation {
+            transaction: TransactionId([9; 16]),
+            row: workspace.clone(),
+            origin: RowOrigin::LegacyBaseline { manifest: id },
+            placement: Placement { before: None, after: None },
+            operations: vec![Operation {
+                hlc: Hlc { millis: 1, counter: 0, device: 7 },
+                kind: WriteKind::User,
+                change: Change::Set { field: Field::Column("name".into()), value: json!("Received") },
+            }],
+        }];
         for (store, target) in
             [(&source, BaselineTargetV2::Source { legacy_head }), (&replica, BaselineTargetV2::Replica)]
         {
-            store
-                .write(|w| {
-                    w.begin_baseline_v2(id, &pin, target, test_hash)?;
-                    w.install_baseline_page_v2(id, &page, test_hash)?;
-                    Ok(())
-                })
-                .unwrap();
+            store.write(|w| w.begin_baseline_v2(id, &pin, target, test_hash)).unwrap();
+            let error = store.write(|w| w.apply_batch_v2(&batch, &received)).unwrap_err();
+            assert!(error.to_string().contains("wait for baseline activation"));
+            store.write(|w| w.install_baseline_page_v2(id, &page, test_hash)).unwrap();
             let error = store
                 .write(|w| w.patch(workspace.table(), workspace.id(), obj(json!({"name":"Blocked"}))))
                 .unwrap_err();
             assert!(error.to_string().contains("wait for baseline activation"));
             assert!(store.write(|w| w.enable_sync_capture_v2([3; 32])).is_err());
         }
+        let error = source.write(|w| w.apply_batch_v2(&batch, &received)).unwrap_err();
+        assert!(error.to_string().contains("wait for baseline activation"));
         replica
             .write(|w| {
+                w.apply_batch_v2(&batch, &received)?;
+                assert_eq!(w.get(workspace.table(), workspace.id())?.unwrap()["name"], "Received");
+                assert!(w.sync_capture_device_v2()?.is_none());
                 w.activate_baseline_v2(id, [4; 32])?;
                 w.patch(workspace.table(), workspace.id(), obj(json!({"name":"Captured"})))?;
                 assert_eq!(w.sync_outbox_v2(0, 10)?.len(), 1);
