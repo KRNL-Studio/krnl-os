@@ -97,8 +97,15 @@ def scenario(harness, device_only, removal_control):
         sees(owner, retained, retained_title) and sees(remaining, retained, retained_title)), harness.timeout)
     print("PASS: all three cores activated and the removed author's accepted write reached both peers")
 
-    # Seal on the isolated author; only the remaining device can apply the competing suffix.
+    # A paused endpoint cannot pull the suffix. Restart the other endpoints with
+    # an empty hint for A, so stale loopback sockets cannot delay every B–C round.
+    owner_endpoint = status(owner)["address"]["id"]
     control(owner, "pause", paused=True)
+    for peer in (remaining, removed):
+        control(peer, "peer", address={"id": owner_endpoint, "addrs": []})
+        harness.restart(peer)
+    exchange_addrs(remaining, removed, harness.timeout)
+    eventually("isolated author's API to reactivate", lambda: removed.rpc("query", "users:me"), harness.timeout)
     removed.rpc("mutation", "issues:update", {"issueId": retained, "title": speculative_title})
     eventually("speculative suffix applied on the remaining core",
                lambda: sees(remaining, retained, speculative_title), harness.timeout)
