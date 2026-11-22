@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 23 Nov 2026 · Forwarded runner host moves keep a receipt
+
+A signed host move binds the forwarded operation ID to the signed person and
+the exact arguments. The authority commits the receipt with the host change
+and checks the named agent's current access before replay. Older callers can
+still use their host-change request ID. The standalone host move remains the
+same.
+
 ## 23 Nov 2026 · Signed release-link receipts
 
 An enrolled link or unlink returns the original receipt when its signed caller

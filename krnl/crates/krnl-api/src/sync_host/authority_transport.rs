@@ -143,7 +143,7 @@ impl SyncHost {
                     .unwrap_or_else(|error| error.to_result());
             }
             Command::Agent { call } => self.agent_on_authority(peer, request.epoch, call),
-            Command::RunnerHostMove { args } => self.move_runner_on_authority(peer, request.epoch, args),
+            Command::RunnerHostMove { args } => self.move_runner_on_authority(peer, request.id, request.epoch, args),
             Command::Release { args, all } => self.release_on_authority(peer, request.id, request.epoch, args, all),
             Command::Move { args, plan } => self.move_on_authority(peer, request.id, request.epoch, args, plan),
             Command::Queue { args, intent } => self.queue_on_authority(peer, request.id, request.epoch, intent, args),
