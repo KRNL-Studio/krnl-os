@@ -1134,7 +1134,8 @@ mod v2 {
     };
     use crate::scope::{v2_address, v2_export_operation, v2_scope_needs_rotation, v2_table};
     use crate::seal::{
-        AuthenticatedV2Batch, ReferencePlan, ResolvedReferences, V2Batch, V2BatchHeader, V2BatchKey, V2Refusal,
+        AuthenticatedV2Batch, OpenedV2Batch, ReferencePlan, ResolvedReferences, V2Batch, V2BatchHeader, V2BatchKey,
+        V2Refusal,
     };
     use crate::store::{
         V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_APPLY_INTENT, V2_OUTBOUND_INTENT,
@@ -2292,6 +2293,7 @@ mod v2 {
             let written_at =
                 self.frontier(state.workspace, &plan.frontier)?.context("missing captured write frontier")?;
             let mut sealed = Vec::new();
+            let mut receipts = Vec::new();
             let mut baseline_hashes = Vec::new();
             let mut proposed = state.clone();
             for (scope, mut mutations) in plan.groups {
@@ -2355,7 +2357,10 @@ mod v2 {
                 }
                 let authenticated = self.authenticate(&proposed, &batch).map_err(batch_error)?;
                 let link = authenticated.link();
-                authenticated.open(&proposed, &log, self.db(), |_, _| Some(key)).map_err(batch_error)?;
+                let mut opened =
+                    authenticated.open(&proposed, &log, self.db(), |_, _| Some(key)).map_err(batch_error)?;
+                opened.resolve_references(|_| true, |scope, id| self.batch_key(scope, id)).map_err(batch_error)?;
+                receipts.push(opened);
                 sealed.push((stream, link, postcard::to_stdvec(&batch)?));
             }
             let batches = sealed
@@ -2369,10 +2374,31 @@ mod v2 {
                 *self.profile.opened.lock().unwrap() = None;
             }
             self.boundary(Boundary::AfterOutbox)?;
-            // Local materialization already committed with F4's transaction, so restart can
-            // publish the durable local envelope without generating an apply receipt for itself.
-            self.reconcile()?;
+            // Publish this transaction before the next seal reads its stream heads.
+            // A bounded general sweep can end before reaching these streams. The
+            // intent remains durable until every association and head is published.
+            if !receipts.is_empty() {
+                self.profile.store.write(|tx| {
+                    for receipt in receipts {
+                        Self::associate_local_receipt(tx, &receipt)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            for (stream, link, _) in &sealed {
+                self.publish_outbound_head(stream, *link)?;
+            }
+            if !sealed.is_empty() {
+                self.db().kv_delete(V2_OUTBOUND_INTENT)?;
+            }
             Ok(Some(batches.len()))
+        }
+
+        fn publish_outbound_head(&self, stream: &V2Stream, link: V2Link) -> Result<()> {
+            if self.db().v2_accepted_head(stream)?.hash != Some(link.hash) {
+                ensure!(self.db().accept_v2_head(stream, link)?, "local outbound head changed during publication");
+            }
+            Ok(())
         }
 
         fn protect_references(
@@ -2458,16 +2484,18 @@ mod v2 {
             }
             let mut opened = opened.map_err(batch_error)?;
             opened.resolve_references(|_| true, |scope, id| self.batch_key(scope, id)).map_err(batch_error)?;
-            self.profile.store.write(|tx| {
-                if opened.mutations.iter().flat_map(|row| &row.operations).all(|op| op.kind == WriteKind::Baseline)
-                    && tx.sync_outbox_transaction_v2(opened.mutations[0].transaction)?.is_none()
-                {
-                    tx.apply_batch_v2(&opened.provenance, &opened.mutations)?;
-                    Ok(())
-                } else {
-                    tx.associate_outbound_v2(&opened.provenance, &opened.mutations, v2_export_operation)
-                }
-            })
+            self.profile.store.write(|tx| Self::associate_local_receipt(tx, &opened))
+        }
+
+        fn associate_local_receipt(tx: &krnl_store::Write<'_>, opened: &OpenedV2Batch) -> Result<()> {
+            if opened.mutations.iter().flat_map(|row| &row.operations).all(|op| op.kind == WriteKind::Baseline)
+                && tx.sync_outbox_transaction_v2(opened.mutations[0].transaction)?.is_none()
+            {
+                tx.apply_batch_v2(&opened.provenance, &opened.mutations)?;
+                Ok(())
+            } else {
+                tx.associate_outbound_v2(&opened.provenance, &opened.mutations, v2_export_operation)
+            }
         }
 
         fn reconcile(&self) -> Result<()> {
@@ -2542,7 +2570,9 @@ mod v2 {
                 }
             }
             for (stream, link) in outbound.iter().flatten() {
-                if eligibility(self.db(), &state, stream, *link)? != Eligibility::Eligible {
+                if self.key_conflicted(&stream.scope)?
+                    || eligibility(self.db(), &state, stream, *link)? != Eligibility::Eligible
+                {
                     repair.insert(link.hash.0, BatchEligibilityV2::Excluded);
                 }
             }
@@ -2569,7 +2599,12 @@ mod v2 {
                 }
                 writes.merge(affected);
             }
-            if outbound.is_some() {
+            if let Some(outbound) = outbound {
+                for (stream, link) in outbound {
+                    if !repair.contains_key(&link.hash.0) {
+                        self.publish_outbound_head(&stream, link)?;
+                    }
+                }
                 self.db().kv_delete(V2_OUTBOUND_INTENT)?;
             }
             if let Some((stream, link)) = intent.filter(|_| !exclude_intent) {
@@ -3810,6 +3845,31 @@ mod v2_tests {
             transfer_route(&restarted, &f.b, V2HistoryRoute::Batch(stream)).unwrap();
             assert!(f.b_profile.store.read(|r| r.get(Table::Issues, &id)).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn v2_profile_seals_and_recovers_a_stream_beyond_the_reconcile_page() {
+        let f = Fixture::new(true);
+        f.retain_ungranted_streams(40);
+        let reconcile_cursor = "reconcile-cursor/3";
+        f.a.db().kv_delete(reconcile_cursor).unwrap();
+        let id = f.issue(&f.a_profile, "first edit");
+        let stream = f.stream(&f.a_profile);
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        assert_eq!(f.a.db().v2_accepted_head(&stream).unwrap().sequence, 1, "seal left its stream unpublished");
+
+        f.a_profile.store.write(|w| w.patch(Table::Issues, &id, doc(json!({"title":"second edit"})))).unwrap();
+        *f.a.interrupt.lock().unwrap() = Some(Boundary::AfterOutbox);
+        assert!(f.a.seal_outbox().is_err());
+        assert_eq!(f.a.db().v2_accepted_head(&stream).unwrap().sequence, 1);
+        f.a.db().kv_delete(reconcile_cursor).unwrap();
+        drop(f.a);
+        drop(f.a_profile);
+        let restarted = f.a_disk.reopen(f.a_pub.clone());
+        assert_eq!(restarted.recover().unwrap(), Onboarding::Active);
+        assert_eq!(restarted.db().v2_accepted_head(&stream).unwrap().sequence, 2);
+        transfer_route(&restarted, &f.b, V2HistoryRoute::Batch(stream)).unwrap();
+        assert_eq!(f.b_profile.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["title"], "second edit");
     }
 
     #[test]
