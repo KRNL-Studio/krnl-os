@@ -25,6 +25,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::{sync_host::SyncHost, App, Identity};
 
@@ -149,6 +150,24 @@ struct Session {
 struct Run {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct PeerRetries(BTreeMap<EndpointId, (EndpointAddr, Instant)>);
+
+impl PeerRetries {
+    fn ready(&self, address: &EndpointAddr, now: Instant) -> bool {
+        self.0.get(&address.id).is_none_or(|(failed, retry_at)| failed != address || now >= *retry_at)
+    }
+
+    fn defer(&mut self, address: EndpointAddr, now: Instant) {
+        self.0.insert(address.id, (address, now + MAX_BACKOFF));
+    }
+}
+
+struct PullRound {
+    more: bool,
+    peer_offline: bool,
 }
 
 type Withdrawal = Box<dyn Fn() + Send + Sync>;
@@ -356,6 +375,7 @@ impl Control {
         let Ok(host) = self.host() else { return };
         let mut failures = 0;
         let mut listening = false;
+        let mut retries = PeerRetries::default();
         while !*stopped.borrow() {
             if !listening {
                 match host.start(net.clone(), Arc::new(LocalAdmission)).await {
@@ -377,13 +397,19 @@ impl Control {
                     }
                 }
             }
-            match self.round(&mut settings, &mut stopped).await {
+            match self.round(&mut settings, &mut stopped, &mut retries).await {
                 Ok(None) => break,
-                Ok(Some(more)) => {
+                Ok(Some(round)) => {
                     failures = 0;
-                    let state = if more || !self.status().active { SyncState::CatchingUp } else { SyncState::UpToDate };
+                    let state = if round.more || !self.status().active {
+                        SyncState::CatchingUp
+                    } else if round.peer_offline {
+                        SyncState::OfflineRetrying
+                    } else {
+                        SyncState::UpToDate
+                    };
                     self.status.send_modify(|s| s.state = state);
-                    if wait(&mut stopped, if more { Duration::from_millis(25) } else { IDLE }).await {
+                    if wait(&mut stopped, if round.more { Duration::from_millis(25) } else { IDLE }).await {
                         break;
                     }
                 }
@@ -415,7 +441,8 @@ impl Control {
         self: &Arc<Self>,
         settings: &mut Settings,
         stopped: &mut watch::Receiver<bool>,
-    ) -> Result<Option<bool>> {
+        retries: &mut PeerRetries,
+    ) -> Result<Option<PullRound>> {
         let _work = tokio::select! {
             lock = self.work.lock() => lock,
             _ = stopped.changed() => return Ok(None),
@@ -452,11 +479,15 @@ impl Control {
             settings.peers = current.peers;
         }
         let host = self.host()?;
-        let (mut more, mut error) = match sealed {
+        let (mut more, seal_error) = match sealed {
             Ok(more) => (more, None),
             Err(error) => (false, Some(error)),
         };
         more |= phase != Onboarding::Active;
+        let mut error = None;
+        let mut reached = false;
+        let multiple_peers = peers.len() > 1;
+        retries.0.retain(|peer, _| peers.contains(peer));
         for peer in peers {
             let addr = match settings.peers.get(&peer) {
                 Some(known) => known.clone(),
@@ -466,23 +497,42 @@ impl Control {
                 }
                 None => EndpointAddr::new(peer),
             };
+            // One stopped peer may use the whole round deadline. Let the other peers
+            // continue paging while its last known address cools down.
+            if multiple_peers && !retries.ready(&addr, Instant::now()) {
+                error.get_or_insert_with(|| anyhow::anyhow!("signed peer is waiting to retry"));
+                continue;
+            }
             let result = tokio::select! {
-                result = host.pull_next(addr) => result,
+                result = host.pull_next(addr.clone()) => result,
                 _ = stopped.changed() => return Ok(None),
             };
             match result {
-                Ok(progress) => more |= progress.more || progress.committed > 0,
-                Err(failed) => error = Some(failed),
+                Ok(progress) => {
+                    retries.0.remove(&peer);
+                    reached = true;
+                    more |= progress.more || progress.committed > 0;
+                }
+                Err(failed) => {
+                    if multiple_peers {
+                        retries.defer(addr, Instant::now());
+                    }
+                    error = Some(failed);
+                }
             }
             if let Some(terminal) = self.terminal(settings)? {
                 self.stopped(terminal, false);
                 return Ok(None);
             }
         }
-        if let Some(error) = error {
+        if let Some(error) = seal_error {
             return Err(error);
         }
-        Ok(Some(more))
+        let peer_offline = error.is_some();
+        if let Some(error) = error.filter(|_| !reached) {
+            return Err(error);
+        }
+        Ok(Some(PullRound { more, peer_offline }))
     }
 
     pub fn serve_on(self: &Arc<Self>, listener: TcpListener) -> Result<(u16, JoinHandle<()>)> {
@@ -707,5 +757,22 @@ mod tests {
         assert_eq!(backoff(2), Duration::from_secs(1));
         assert_eq!(backoff(3), Duration::from_secs(2));
         assert_eq!(backoff(1_000), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn sync_retry_defers_only_the_failed_address_while_the_relay_can_pull() {
+        let endpoint = |seed| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let a = EndpointAddr::new(endpoint(1)).with_ip_addr("127.0.0.1:1".parse().unwrap());
+        let fresh_a = EndpointAddr::new(a.id).with_ip_addr("127.0.0.1:2".parse().unwrap());
+        let b = EndpointAddr::new(endpoint(2));
+        let now = Instant::now();
+        let mut retries = PeerRetries::default();
+        retries.defer(a.clone(), now);
+        for elapsed in [Duration::ZERO, IDLE, MAX_BACKOFF - IDLE] {
+            assert!(!retries.ready(&a, now + elapsed));
+            assert!(retries.ready(&b, now + elapsed));
+            assert!(retries.ready(&fresh_a, now + elapsed));
+        }
+        assert!(retries.ready(&a, now + MAX_BACKOFF));
     }
 }
