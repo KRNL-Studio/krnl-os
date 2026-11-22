@@ -1056,8 +1056,9 @@ mod v2 {
     use krnl_core::Table;
     use krnl_identity::log::replay_at;
     use krnl_identity::{Control, ControlFeature, ControlPlace, ControlRecord, ScopeRight};
+    use krnl_store::import_provenance::{require_matching_origin, source_seed_origin, workspace_origin};
     use krnl_store::sync_rebuild::{BatchEligibilityV2, SyncRowStateV2};
-    use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
+    use krnl_store::sync_seed::{BaselineManifestV2, BaselinePageV2, BaselineTargetV2};
     use krnl_store::{CapturedV2Mutation, Doc, Read, Scopes};
     use sha2::{Digest, Sha256};
 
@@ -1302,6 +1303,7 @@ mod v2 {
             self.db().kv_set(SOURCE_INTENT, &postcard::to_stdvec(&intent)?)?;
             self.boundary(Boundary::BeforeSource)?;
             let installed = self.profile.store.write(|tx| {
+                require_matching_origin(workspace_origin(tx, pin.workspace_row.id())?.as_ref(), pin.origin.as_ref())?;
                 WelcomeOnboarding::begin_pinned_baseline(
                     tx,
                     &pin,
@@ -1364,7 +1366,7 @@ mod v2 {
                 rows.push(row);
             }
             for row in rows {
-                let origin = if pin.origin.is_some() { BaselineOriginV2::Imported } else { BaselineOriginV2::Legacy };
+                let origin = source_seed_origin(tx, &row, pin.origin.as_ref())?;
                 let mut seed =
                     tx.baseline_row_v2(row.clone(), origin, |_| true)?.context("missing scoped baseline row")?;
                 seed.operations =
@@ -3327,6 +3329,19 @@ mod v2_tests {
                         Table::Projects,
                         w.insert(Table::Projects, doc(json!({"workspaceId":workspace.id(),"name":"Sync"})))?,
                     )?;
+                    if let Some(origin) = &import {
+                        krnl_store::import_provenance::record_archive(w, workspace.id(), origin)?;
+                        for row in [&workspace, &project] {
+                            krnl_store::import_provenance::record_row(
+                                w,
+                                workspace.id(),
+                                row.table().name(),
+                                row.id(),
+                                false,
+                                None,
+                            )?;
+                        }
+                    }
                     Ok((workspace, a_user, b_user, project))
                 })
                 .unwrap();
