@@ -145,7 +145,12 @@ timers are recorded on pairing runs. The attachment-only rerun uses `--workload 
 window. A start refusal copies the response body, request ID and the same-host sync status into its own
 fixture receipt. A receiver deadline after a completed upload has a separate result.
 
-A follow-up burst can use `--late-seed-timeout 180` to give a slow signed seed another window.
+A native attachment backlog recheck uses `--admission pair --workload attachments
+--workload attachment-backlog --backlog-timeout 1800`. It queues 300 files from 100 KiB to 5 MiB
+while the peer is paused. After resuming, the receiving host checks every digest and reads a database
+row edited while files are still pending. The file manifest and result survive profile cleanup.
+
+A follow-up workload can use `--late-seed-timeout 180` to give a slow signed seed another window.
 The original seed deadline remains a separate assertion. The burst still measures 90 seconds
 from the source's last commit. Add `--burst-both-ways` to measure both sources within one pair.
 
