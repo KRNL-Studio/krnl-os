@@ -1136,17 +1136,19 @@ mod v2 {
     use crate::seal::{
         AuthenticatedV2Batch, ReferencePlan, ResolvedReferences, V2Batch, V2BatchHeader, V2BatchKey, V2Refusal,
     };
-    use crate::store::{V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_OUTBOUND_INTENT};
+    use crate::store::{
+        V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_APPLY_INTENT, V2_OUTBOUND_INTENT,
+    };
 
     const MODE: &str = "workspace/2";
     const CONTROL: V2HistoryRoute = V2HistoryRoute::Control;
     const SOURCE_INTENT: &str = "source-intent/2";
     const SCOPED_SEED_CURSOR: &str = "scoped-seed-cursor/2";
-    const APPLY_INTENT: &str = "apply-intent/2";
     const RECONCILE_CURSOR: &str = "reconcile-cursor/3";
     const STREAMS_PER_STEP: usize = 16;
     const PROOF_NODES_PER_STEP: usize = 16;
-    const EMPTY_PAGES_PER_PULL: usize = 32;
+    const PAGES_PER_PULL: usize = 32;
+    const _: () = assert!((PAGES_PER_PULL + 1) * crate::store::V2_ROUND_ITEMS <= u16::MAX as usize);
 
     /// App-specific admission facts. These reads share the same app snapshot as batch admission.
     /// Attachments and optional data need separately verified scope evidence.
@@ -1869,16 +1871,16 @@ mod v2 {
             PageRequest { targets: vec![Target::History(CONTROL)], start_at: 0 }
         }
 
-        /// Pull controls before payloads. Empty payload pages share a deadline and a
-        /// page limit, so a quiescent peer can finish an empty sweep in one call.
-        /// The first page with data ends this call. After finishing the sweep the
-        /// next poll checks the inventory again, including scopes already visited.
-        /// The host serializes calls per peer and schedules the next call when `more` is true.
+        /// Pull controls before payloads. Fully drained pages share a deadline and
+        /// a page limit. A bounded partial page leaves its continuation for the
+        /// next poll. Each wire page retains its own frame and byte limits.
         pub async fn pull_next(self: &Arc<Self>, node: &V2Node, address: iroh::EndpointAddr) -> Result<PullProgress> {
-            let control = node.pull(address.clone(), Self::control_request()).await?;
-            if control.more || control.committed != 0 {
+            let deadline = tokio::time::Instant::now() + crate::net::ROUND;
+            let control = node.pull_until(address.clone(), Self::control_request(), deadline).await?;
+            if control.more {
                 return Ok(PullProgress { committed: control.committed, more: true });
             }
+            let mut committed = control.committed;
             let local = self.clone();
             let endpoint = address.id;
             let (peer, key, mut checkpoint, resume_local) = tokio::task::spawn_blocking(move || {
@@ -1896,8 +1898,7 @@ mod v2 {
                 Ok::<_, anyhow::Error>((peer, key, checkpoint, resume_local))
             })
             .await??;
-            let deadline = tokio::time::Instant::now() + crate::net::ROUND;
-            for empty_pages in 0..EMPTY_PAGES_PER_PULL {
+            for _ in 0..PAGES_PER_PULL {
                 if checkpoint.scope.is_none() {
                     break;
                 }
@@ -1907,19 +1908,20 @@ mod v2 {
                 };
                 let end = match node.pull_until(address.clone(), request, deadline).await {
                     Ok(end) => end,
-                    Err(error) if empty_pages != 0 && error.is::<tokio::time::error::Elapsed>() => break,
+                    Err(error)
+                        if error.is::<tokio::time::error::Elapsed>() && tokio::time::Instant::now() >= deadline =>
+                    {
+                        break;
+                    }
                     Err(error) => return Err(error),
                 };
+                committed += end.committed;
                 if end.more {
                     checkpoint.request.as_mut().expect("request retained").start_at = end.next_route;
-                } else {
-                    checkpoint.request = None;
+                    break;
                 }
-                if end.committed != 0 || end.more {
-                    self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-                    return Ok(PullProgress { committed: end.committed, more: true });
-                }
-                // Empty pages can be scanned again after interruption. Receipts,
+                checkpoint.request = None;
+                // Completed pages can be scanned again after interruption. Receipts,
                 // history cursors and partial fragments persist independently.
                 let local = self.clone();
                 checkpoint = tokio::task::spawn_blocking(move || {
@@ -1931,10 +1933,10 @@ mod v2 {
             }
             if checkpoint.scope.is_none() {
                 self.db().kv_delete(&key)?;
-                return Ok(PullProgress { committed: 0, more: resume_local });
+                return Ok(PullProgress { committed, more: resume_local });
             }
             self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-            Ok(PullProgress { committed: 0, more: true })
+            Ok(PullProgress { committed, more: true })
         }
 
         pub(super) fn plan_pull(&self, peer: DeviceId, checkpoint: &mut PullCheckpoint) -> Result<()> {
@@ -2486,7 +2488,7 @@ mod v2 {
             }
             let mut repair = BTreeMap::new();
             let intent: Option<(V2Stream, V2Link)> =
-                self.db().kv_get(APPLY_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+                self.db().kv_get(V2_APPLY_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
             let mut heads = Vec::new();
             for stream in &streams {
                 let cuts = cut_heads(&state, stream)?;
@@ -2552,7 +2554,7 @@ mod v2 {
                     ensure!(self.db().replace_v2_head(stream, before, after)?, "accepted head changed during repair");
                 }
                 if exclude_intent {
-                    self.db().kv_delete(APPLY_INTENT)?;
+                    self.db().kv_delete(V2_APPLY_INTENT)?;
                 }
                 writes.merge(affected);
             }
@@ -2564,7 +2566,7 @@ mod v2 {
                 if head.hash == Some(link.hash)
                     || self.profile.store.read(|r| r.apply_receipt_v2(&link.hash.0))?.is_none()
                 {
-                    self.db().kv_delete(APPLY_INTENT)?;
+                    self.db().kv_delete(V2_APPLY_INTENT)?;
                 } else if let Some(affected) = self.apply_next(&state, &log, &stream)? {
                     writes.merge(affected);
                 } else {
@@ -2750,16 +2752,18 @@ mod v2 {
                 self.boundary(Boundary::AfterApply)?;
                 writes
             };
-            let next = V2Head::checked(link.sequence, Some(link.hash))?;
-            ensure!(self.db().replace_v2_head(stream, head, next)?, "accepted head changed during apply");
-            if stream.author != self.profile.device.id() {
-                self.db().kv_delete(APPLY_INTENT)?;
-            }
+            let updated = if stream.author == self.profile.device.id() {
+                let next = V2Head::checked(link.sequence, Some(link.hash))?;
+                self.db().replace_v2_head(stream, head, next)?
+            } else {
+                self.db().finish_v2_apply(stream, head, link)?
+            };
+            ensure!(updated, "accepted head changed during apply");
             Ok(Some(writes))
         }
 
         fn record_apply_intent(&self, stream: &V2Stream, link: V2Link) -> Result<()> {
-            self.db().kv_set(APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
+            self.db().kv_set(V2_APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
             self.boundary(Boundary::BeforeApply)
         }
 
@@ -4884,6 +4888,29 @@ mod v2_tests {
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
         assert_eq!(progress, PullProgress { committed: 0, more: false });
+    }
+
+    #[tokio::test]
+    async fn v2_profile_drains_a_new_stream_after_its_inventory_in_one_poll() {
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+
+        let issue = f.issue(&f.a_profile, "issue on a newly advertised stream");
+        f.a.seal_outbox().unwrap();
+        let peer = f.a_profile.device.id();
+        let key = format!("pull-page/3/{}", hex::encode(peer.0 .0));
+        let checkpoint =
+            v2::PullCheckpoint { scope: Some((v2_address(&f.issues), f.issues.epoch)), ..Default::default() };
+        f.b.db().kv_set(&key, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let progress = f.b.pull_next(&b, a.addr()).await.unwrap();
+        let received = f.b_profile.store.read(|r| r.get(Table::Issues, &issue)).unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        assert!(progress.committed >= 2, "inventory and its batch should commit in the same poll");
+        assert_eq!(received.unwrap()["title"], "issue on a newly advertised stream");
     }
 
     #[tokio::test]
