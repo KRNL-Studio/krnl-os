@@ -10,12 +10,13 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use krnl_core::sync_types::Scope as V2Scope;
+use krnl_core::sync_types::{Scope as V2Scope, TypedRowId};
 use krnl_identity::{DeviceId, Hash32, SignedEntry};
 use krnl_store::rusqlite::{self, params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::blob_transfer::SignedBlobManifest;
 use crate::keys::{ScopeKey, SignedKeyRecord};
 use crate::scope::Scope;
 use crate::seal::{Batch, BatchHeader, V2BatchKey};
@@ -183,6 +184,10 @@ const V2_STORE_SCHEMA: &str = "
         seq integer not null default 0, hash blob, fork integer
     );
     create index if not exists v2_stream_scope on v2_streams(scope, position);
+    create table if not exists v2_blob_manifests (
+        hash blob primary key, route blob not null, storage text not null, claim text not null, body blob not null,
+        unique (route, storage, claim)
+    ) without rowid;
     create table if not exists v2_peer_inventory (
         peer blob not null, scope blob not null, position integer not null, author blob not null,
         primary key (peer, scope, position),
@@ -636,6 +641,69 @@ impl SyncDb {
         Ok(())
     }
 
+    pub(crate) fn keep_v2_blob_manifest(&self, manifest: &SignedBlobManifest) -> Result<()> {
+        let body = &manifest.body;
+        let route = V2HistoryRoute::Blob(body.scope.clone());
+        let key = route.encoded()?;
+        let hash = manifest.id()?;
+        let bytes = serde_json::to_vec(manifest)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "select hash from v2_blob_manifests where route = ?1 and storage = ?2 and claim = ?3",
+                params![key, body.storage.id(), body.claim.id()],
+                |row| v2_hash(row, 0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            ensure!(existing == hash, "attachment claim has competing signed manifests");
+            return Ok(());
+        }
+        tx.execute(
+            "insert into v2_blob_manifests values (?1, ?2, ?3, ?4, ?5)",
+            params![hash.0, key, body.storage.id(), body.claim.id(), bytes],
+        )?;
+        Self::put_v2_history(&tx, &route, hash, &bytes, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn v2_blob_manifest(&self, scope: &V2Scope, hash: Hash32) -> Result<Option<SignedBlobManifest>> {
+        let route = V2HistoryRoute::Blob(scope.clone()).encoded()?;
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "select body from v2_blob_manifests where hash = ?1 and route = ?2",
+                params![hash.0, route],
+                |row| row.get(0),
+            )
+            .optional()?;
+        bytes.map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)).transpose()
+    }
+
+    pub(crate) fn v2_blob_for_claim(
+        &self,
+        scope: &V2Scope,
+        storage: &TypedRowId,
+        claim: &TypedRowId,
+    ) -> Result<Option<SignedBlobManifest>> {
+        let route = V2HistoryRoute::Blob(scope.clone()).encoded()?;
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "select body from v2_blob_manifests where route = ?1 and storage = ?2 and claim = ?3",
+                params![route, storage.id(), claim.id()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        bytes.map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)).transpose()
+    }
+
     pub fn v2_outbound_cursor(&self) -> Result<u64> {
         let db = self.db.lock().unwrap();
         Ok(db.query_row("select position from v2_outbound_cursor where singleton = 1", [], |r| r.get(0))?)
@@ -644,6 +712,16 @@ impl SyncDb {
     /// Publish all batches for a local scan and its exact continuation together. A racing or
     /// retried scan with a stale cursor publishes no competing envelopes.
     pub fn keep_v2_outbound(&self, expected: u64, next: u64, batches: &[V2OutboundBatch<'_>]) -> Result<bool> {
+        self.keep_v2_outbound_with_controls(expected, next, batches, &[])
+    }
+
+    pub(crate) fn keep_v2_outbound_with_controls(
+        &self,
+        expected: u64,
+        next: u64,
+        batches: &[V2OutboundBatch<'_>],
+        controls: &[SignedEntry],
+    ) -> Result<bool> {
         ensure!(next > expected && next <= i64::MAX as u64, "invalid v2 outbound cursor");
         ensure!(
             batches.len() <= V2_ROUND_ITEMS
@@ -662,6 +740,7 @@ impl SyncDb {
         if !updated {
             return Ok(false);
         }
+        Self::put_v2_controls(&tx, controls)?;
         for batch in batches {
             Self::put_v2_history(
                 &tx,
@@ -677,6 +756,41 @@ impl SyncDb {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Keep a scoped source seed's exact signed pin and envelope together.
+    pub(crate) fn keep_v2_scoped_baseline(
+        &self,
+        position_key: &str,
+        position: i64,
+        entries: &[SignedEntry],
+        batch: &V2OutboundBatch<'_>,
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::put_v2_controls(&tx, entries)?;
+        Self::put_v2_history(
+            &tx,
+            &V2HistoryRoute::Batch(batch.stream.clone()),
+            batch.link.hash,
+            batch.bytes,
+            Some(batch.link),
+        )?;
+        tx.execute(
+            "insert into kv (k, v) values (?1, ?2) on conflict(k) do update set v = excluded.v",
+            (position_key, postcard::to_stdvec(&position)?),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn put_v2_controls(tx: &rusqlite::Transaction<'_>, entries: &[SignedEntry]) -> Result<()> {
+        for signed in entries {
+            let bytes = postcard::to_stdvec(signed)?;
+            tx.execute("insert or ignore into entries values (?1, ?2)", (signed.hash().0, &bytes))?;
+            Self::put_v2_history(tx, &V2HistoryRoute::Control, signed.hash(), &bytes, None)?;
+        }
+        Ok(())
     }
 
     fn put_v2_history(

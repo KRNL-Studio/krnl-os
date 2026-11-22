@@ -122,6 +122,35 @@ const fn same_container(field: &'static str, table: Table, container: &'static s
     SyncRelation { field, table, dependency: SyncDependency::WhenPresent, same_container: Some(container) }
 }
 
+/// Typed parents that must remain materialized for an admitted sync row. Optional
+/// placeholders preserve a row when their target is unavailable.
+pub fn sync_material_parents(table: Table) -> impl Iterator<Item = (&'static str, Table)> {
+    let routed: &[(&str, Table)] = match table {
+        Table::Docs => &[("databaseRowId", Table::DatabaseRows), ("databaseTemplateId", Table::DatabaseTemplates)],
+        Table::DocUpdates => &[("docId", Table::Docs)],
+        Table::GithubStrays => &[("projectId", Table::Projects)],
+        Table::GithubProposals => &[("issueId", Table::Issues)],
+        Table::ReleaseSends => &[("projectId", Table::Projects)],
+        Table::RunIssues => &[("issueId", Table::Issues)],
+        _ => &[],
+    };
+    let relations = sync_relations(table);
+    parents(table.name())
+        .iter()
+        .filter_map(move |&(field, name)| {
+            let target = Table::from_number(number_of(name)?)?;
+            (!relations
+                .iter()
+                .any(|relation| relation.field == field && relation.dependency == SyncDependency::Placeholder))
+            .then_some((field, target))
+        })
+        .chain(routed.iter().copied())
+        .chain(relations.iter().filter_map(|relation| {
+            (relation.dependency != SyncDependency::Placeholder && relation.table != Table::Storage)
+                .then_some((relation.field, relation.table))
+        }))
+}
+
 /// Row links with independent admission rules. This is separate from the export cascade,
 /// which also lists local projection tables and legacy kept rows.
 pub fn sync_relations(table: Table) -> &'static [SyncRelation] {

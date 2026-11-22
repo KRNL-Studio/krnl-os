@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::scope::{v2_address, v2_scope_needs_rotation};
 
 const DOMAIN: &[u8] = b"krnl attachment manifest v2\0";
-const MAX_SIZE: u64 = 100 * 1024 * 1024;
+pub(crate) const MAX_SIZE: u64 = 100 * 1024 * 1024;
+pub(crate) const BLOB_MANIFEST_BYTES: usize = 64 * 1024;
 pub const BLOB_PART_BYTES: usize = 240 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +93,24 @@ impl SignedBlobManifest {
         receiving: DeviceId,
         admitted_scope: impl FnOnce(&TypedRowId, &TypedRowId) -> Result<Option<Scope>>,
     ) -> Result<VerifiedBlob<'a>> {
+        let verified = self.verify_readers(state, log, sending, receiving)?;
+        let body = verified.manifest();
+        ensure!(
+            admitted_scope(&body.storage, &body.claim)?.as_ref() == Some(&body.scope),
+            "attachment claim is not in the signed scope"
+        );
+        Ok(verified)
+    }
+
+    /// Validate candidate scope evidence before the corresponding claim row can be received.
+    /// The range transfer separately requires the actual independently admitted claim.
+    pub(crate) fn verify_readers<'a>(
+        &'a self,
+        state: &State,
+        log: &BTreeMap<Hash32, Entry>,
+        sending: DeviceId,
+        receiving: DeviceId,
+    ) -> Result<VerifiedBlob<'a>> {
         let body = &self.body;
         body.validate()?;
         ensure!(body.workspace == state.workspace, "attachment belongs to a different workspace");
@@ -112,12 +131,16 @@ impl SignedBlobManifest {
             ensure!(state.scope_right(&peer, &address, body.scope.epoch).is_some(), "attachment scope denied");
         }
         ensure!(!v2_scope_needs_rotation(state, log, &body.scope)?, "attachment scope needs rotation");
-        ensure!(
-            admitted_scope(&body.storage, &body.claim)?.as_ref() == Some(&body.scope),
-            "attachment claim is not in the signed scope"
-        );
         Ok(VerifiedBlob { manifest: self })
     }
+}
+
+pub(crate) fn part_hash(manifest: Hash32, offset: u64, bytes: &[u8]) -> Hash32 {
+    let mut signed = b"krnl attachment part v2\0".to_vec();
+    signed.extend(manifest.0);
+    signed.extend(offset.to_le_bytes());
+    signed.extend(bytes);
+    Hash32::of(&signed)
 }
 
 pub struct VerifiedBlob<'a> {

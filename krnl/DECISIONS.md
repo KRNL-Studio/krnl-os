@@ -4,6 +4,31 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: attachment metadata and parts travel under verified scope
+
+The Blob history route carries signed manifests. A manifest can prove the exact
+storage ID and claim's scope during row admission. An exact range request needs
+a live claim on both profiles and current read grants. The receiver hands each
+bounded part and the verified manifest to the storage adapter. The adapter
+publishes only after checking the whole signed digest.
+
+## 22 Nov 2026: onboarding separates public seed rows and encrypted scope history
+
+The common signed manifest carries the pinned workspace descriptor and signed
+public user profiles. Source construction and replica installation filter fields
+and validate typed parents before materialization. Account email is outside the
+portable field matrix because the Workspace key also goes to non-admin readers.
+The source snapshots existing
+scoped rows through ordinary portable routing and queues bounded dependency-ordered
+pages in its encrypted profile database. The sync database commits each encrypted seed and its exact
+signed baseline pin together. Readers request these batches and their keys under
+the signed scope grants.
+
+A cross-scope typed reference is sealed as a separate value authenticated to the
+source row, field and write clock. The target epoch key protects the target ID.
+A reader without that grant receives a placeholder for an optional link. A
+required link waits for its target. Plain cross-scope references fail admission.
+
 ## 22 Nov 2026: pending batch storage and sync work have separate limits
 
 Signed batches awaiting chain, keys or row admission remain charged to author
@@ -43,7 +68,8 @@ durable refusal and advances with its transaction's remaining groups.
 
 Format 2 requires the exact canonical envelope and body. Readers refuse malformed records
 before considering the protocol floor. The founding device pins that floor at bootstrap.
-The control chain validates grants, principal bindings and device references against the
+On a bootstrapped workspace, an opaque required entry needs the pinned authority
+at its causal frontier. The control chain validates grants, principal bindings and device references against the
 membership visible to each signer. Current membership and the admission hash still govern
 whether a device can exercise a grant today.
 

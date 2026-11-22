@@ -1765,6 +1765,7 @@ impl Run {
             }
         }
         let mut frontiers = BTreeMap::new();
+        let mut authorities = Vec::new();
         let mut predecessor = self.state.workspace.0;
         while let Some(candidates) = successors.remove(&predecessor) {
             let mut valid = Vec::new();
@@ -1791,6 +1792,9 @@ impl Run {
             }
             let Some((hash, change, admissions)) = valid.pop() else { break };
             self.state.controls.apply(hash, change, admissions);
+            if matches!(change, Control::Bootstrap(_) | Control::AdvanceAuthority(_)) {
+                authorities.push((hash, self.state.controls.authority.expect("applied authority change").device));
+            }
             predecessor = hash;
         }
         self.state.refused.extend(
@@ -1798,9 +1802,24 @@ impl Run {
         );
         let state = &mut self.state;
         state.refused.extend(voided);
-        let still: Vec<Hash32> =
-            state.too_new.iter().filter(|h| state.author(&graph.opened[*h].signer).is_some()).copied().collect();
-        state.too_new = still;
+        let required = std::mem::take(&mut state.too_new);
+        for hash in required {
+            let signer = &graph.opened[&hash].signer;
+            if state.author(signer).is_none() {
+                continue;
+            }
+            let authorized = authorities.is_empty()
+                || authorities
+                    .iter()
+                    .rev()
+                    .find(|(installed, _)| graph.follows(&hash, installed))
+                    .is_some_and(|(_, device)| signer == &Signer::Device(*device));
+            if authorized {
+                state.too_new.push(hash);
+            } else {
+                state.refused.push((hash, "required format was not signed by the pinned authority".into()));
+            }
+        }
         let named: BTreeSet<Hash32> =
             graph.order.iter().flat_map(|h| graph.opened[h].parents.iter().copied()).collect();
         state.heads = graph.order.iter().filter(|h| !named.contains(h)).copied().collect();
@@ -3337,6 +3356,8 @@ mod control_tests {
             log.entries.push(forged);
         }
         refused.push(write_control(&mut log, &guest, vec![bound], 8_001, bound, record.change.clone()));
+        refused.push(log.add(&guest, Body::Unknown { must_update: true }));
+        refused.push(log.add_too_new(&guest.device));
         let installed = write_control(&mut log, &owner, vec![bound], 8_002, bound, record.change);
         let state = log.state();
         assert!(state.up_to_date());
@@ -3348,6 +3369,10 @@ mod control_tests {
         for hash in refused {
             assert!(state.refused.iter().any(|(entry, _)| *entry == hash));
         }
+        let required = log.add_too_new(&owner.device);
+        let state = log.state();
+        assert_eq!(state.too_new, [required]);
+        assert!(state.shared_controls().is_none());
     }
 
     #[test]

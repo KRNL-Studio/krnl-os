@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use krnl_core::parents::{sync_relations, SyncDependency};
+use krnl_core::parents::sync_material_parents;
 use krnl_core::sync_types::{Change, RowOrigin, TypedRowId};
-use krnl_core::Table;
 
 use crate::ops::{v2_creation, V2Creation};
 use crate::schema::Migration;
@@ -161,15 +160,8 @@ impl Write<'_> {
                 }
                 let Some(doc) = self.get(child.table(), child.id())? else { continue };
                 let mut available = true;
-                for (field, name) in krnl_core::parents::parents(child.table().name()) {
-                    let Some(id) = doc.get(*field).and_then(serde_json::Value::as_str) else { continue };
-                    let Some(table) = Table::ALL.into_iter().find(|table| table.name() == *name) else { continue };
-                    if sync_relations(child.table())
-                        .iter()
-                        .any(|relation| relation.field == *field && relation.dependency == SyncDependency::Placeholder)
-                    {
-                        continue;
-                    }
+                for (field, table) in sync_material_parents(child.table()) {
+                    let Some(id) = doc.get(field).and_then(serde_json::Value::as_str) else { continue };
                     let parent = self.get(table, id)?;
                     if parent.is_none_or(|parent| {
                         doc.get("workspaceId").zip(parent.get("workspaceId")).is_some_and(|(a, b)| a != b)

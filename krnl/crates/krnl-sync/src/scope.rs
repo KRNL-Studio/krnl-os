@@ -376,9 +376,17 @@ pub fn v2_export_operation(table: Table, operation: &Operation) -> Option<Operat
 
 fn v2_local_column(table: Table, field: &str) -> bool {
     match table {
+        // TS: hub/convex/members.ts only exposes account email to admins. The
+        // workspace stream's key is also available to non-admin readers.
         Table::Users => matches!(
             field,
-            "tokenIdentifier" | "previousTokenIdentifier" | "historyWatch" | "lastWorkspaceId" | "deletion" | "terms"
+            "email"
+                | "tokenIdentifier"
+                | "previousTokenIdentifier"
+                | "historyWatch"
+                | "lastWorkspaceId"
+                | "deletion"
+                | "terms"
         ),
         Table::Workspaces => field == "deletion",
         Table::Projects => matches!(
@@ -587,7 +595,7 @@ mod v2_tests {
         for (table, keys) in [
             (Table::DatabaseForms, &["token", "tokenHash"][..]),
             (Table::WhatsTrueLinks, &["credential", "tokenId", "remoteWorkspaceId"][..]),
-            (Table::Users, &["tokenIdentifier", "previousTokenIdentifier"][..]),
+            (Table::Users, &["email", "tokenIdentifier", "previousTokenIdentifier"][..]),
             (Table::Databases, &["timeRefreshAt", "computedLeases"][..]),
             (Table::DatabaseRows, &["computedErrors", "values"][..]),
         ] {
