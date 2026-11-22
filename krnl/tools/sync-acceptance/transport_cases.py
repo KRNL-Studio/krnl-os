@@ -226,7 +226,9 @@ def store_and_forward(run):
             c = harness.add_core("c")
             opted_in(harness, c)
             paired(a, c)
-            connect(c, a, harness.timeout)
+            for peer in (a, b):
+                connect(c, peer, harness.timeout)
+                connect(peer, c, harness.timeout)
             user_is(c, owner, person, harness.timeout)
             warmup = "C received the Issues key before A stopped"
             wait_issue(c, issue(a, project, warmup), warmup, harness.timeout)
