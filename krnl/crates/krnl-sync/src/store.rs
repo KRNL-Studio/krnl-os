@@ -321,6 +321,14 @@ impl SyncDb {
             .optional()?)
     }
 
+    pub(crate) fn kv_has(&self, key: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .query_row("select exists(select 1 from kv where k = ?1)", [key], |row| row.get(0))?)
+    }
+
     /// Write a setting, replacing the value already kept for its name.
     pub fn kv_set(&self, k: &str, v: &[u8]) -> Result<()> {
         self.db

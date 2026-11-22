@@ -31,6 +31,18 @@ impl V2Profile {
         ])
     }
 
+    /// The last complete checkpoint remains visible when a control advance needs a new one.
+    pub fn backup_checkpoint_progress(&self) -> Result<(u64, Option<u64>, bool)> {
+        let _gate = self.profile.busy.lock().unwrap();
+        let journal = Journal(self.db());
+        let floor = journal.floor()?;
+        let obsolete = match floor.as_ref() {
+            Some(receipt) => self.graph()?.0.controls.head != Some(Hash32(receipt.head.0)),
+            None => false,
+        };
+        Ok((journal.completed_outbox()?, floor.map(|receipt| receipt.at_ms), obsolete || journal.has_pending()?))
+    }
+
     pub fn backup_kit_pending(&self, activation: Hash32) -> Result<bool> {
         Ok(self.db().kv_get(KIT_ACKNOWLEDGED)?.is_none_or(|saved| saved.as_slice() != activation.0))
     }

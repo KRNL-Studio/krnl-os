@@ -298,6 +298,9 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let checkpoint = client.checkpoint(&keys).await?.context("upload did not resume")?;
     assert_eq!(checkpoint.checkpoint.generation, 1);
     assert!(host.enrollment().pending_backup_upload()?.is_none());
+    let (completed_outbox, _, checkpoint_needed) = host.enrollment().backup_checkpoint_progress()?;
+    assert!(!checkpoint_needed);
+    assert!(completed_outbox < app.store.read(|read| read.backup_outbox_head_v2())?);
     app.store.write(|write| {
         write.conn().execute("delete from fileChunks where id = ?1", [&source.path])?;
         Ok(())
@@ -324,6 +327,7 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let restore = BackupHost::new(&stage_host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
     restore.restore_into_stage(activation.successor, &source.words, "Fresh device").await?;
     assert!(!stage_host.enrollment().backup_kit_pending(activation.successor)?);
+    assert!(stage_host.enrollment().backup_checkpoint_progress()?.2);
     let board =
         stage_app.store.read(|read| read.get(Table::Boards, &source.board))?.context("restored board missing")?;
     assert_eq!(board["name"], json!("Checkpoint name"));

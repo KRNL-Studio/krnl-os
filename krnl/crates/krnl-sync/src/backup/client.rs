@@ -297,6 +297,8 @@ impl Upload {
 }
 
 const UPLOAD_PENDING: &str = "backup/upload-pending/1";
+const PENDING_OUTBOX: &str = "backup/pending-outbox/1";
+const COMPLETED_OUTBOX: &str = "backup/completed-outbox/1";
 const CHECKPOINT_FLOOR: &str = "backup/checkpoint-floor/1";
 
 /// The profile gate serializes journal updates with native control publication.
@@ -314,10 +316,10 @@ impl Journal<'_> {
             .transpose()
     }
 
-    pub fn stage(&self, upload: &Upload) -> Result<()> {
+    pub fn stage(&self, upload: &Upload, outbox: u64) -> Result<()> {
         ensure!(self.pending()?.is_none(), "another backup upload is already staged");
         upload.validate()?;
-        self.0.kv_set(UPLOAD_PENDING, &postcard::to_stdvec(upload)?)
+        self.0.kv_set_all(&[(UPLOAD_PENDING, &postcard::to_stdvec(upload)?), (PENDING_OUTBOX, &outbox.to_le_bytes())])
     }
 
     pub fn floor(&self) -> Result<Option<CheckpointReceipt>> {
@@ -334,15 +336,38 @@ impl Journal<'_> {
         self.0.kv_set(CHECKPOINT_FLOOR, &postcard::to_stdvec(receipt)?)
     }
 
+    pub fn has_pending(&self) -> Result<bool> {
+        self.0.kv_has(UPLOAD_PENDING)
+    }
+
+    pub fn completed_outbox(&self) -> Result<u64> {
+        self.0
+            .kv_get(COMPLETED_OUTBOX)?
+            .map(|bytes| Ok(u64::from_le_bytes(bytes.as_slice().try_into()?)))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn remember_completed(&self, receipt: &CheckpointReceipt) -> Result<()> {
+        self.remember(receipt)?;
+        if let Some(outbox) = self.0.kv_get(PENDING_OUTBOX)? {
+            self.0.kv_set(COMPLETED_OUTBOX, &outbox)?;
+        }
+        Ok(())
+    }
+
     pub fn disable(&self) -> Result<()> {
         self.0.kv_delete(UPLOAD_PENDING)?;
+        self.0.kv_delete(PENDING_OUTBOX)?;
+        self.0.kv_delete(COMPLETED_OUTBOX)?;
         self.0.kv_delete(CHECKPOINT_FLOOR)
     }
 
     pub fn clear(&self, upload_id: Hex<16>) -> Result<()> {
         let Some(staged) = self.pending()? else { return Ok(()) };
         ensure!(staged.ciphertext.manifest.upload_id == upload_id, "another backup upload is staged");
-        self.0.kv_delete(UPLOAD_PENDING)
+        self.0.kv_delete(UPLOAD_PENDING)?;
+        self.0.kv_delete(PENDING_OUTBOX)
     }
 }
 
@@ -1271,7 +1296,7 @@ mod tests {
         let db_path = folder.join("sync.db");
         let db_key = krnl_identity::crypto::random32();
         let db = crate::store::SyncDb::open(&db_path, &db_key)?;
-        Journal(&db).stage(&upload)?;
+        Journal(&db).stage(&upload, 0)?;
         assert!(client.upload(&upload, &owner.device, floor).await.unwrap_err().to_string().contains("unavailable"));
         drop(db);
         let db = crate::store::SyncDb::open(&db_path, &db_key)?;

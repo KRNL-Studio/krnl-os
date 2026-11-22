@@ -3,6 +3,7 @@
 mod attachments;
 pub mod keys;
 mod restore;
+pub(crate) mod schedule;
 mod transport;
 
 use anyhow::{ensure, Context, Result};
@@ -213,10 +214,10 @@ impl<'a, T: Transport> BackupHost<'a, T> {
             }
             sync.discard_backup_upload(manifest.upload_id)?;
         }
-        let ciphertext = sync.capture_backup(self.client.target(), base, keys, |read, state| {
+        let (ciphertext, outbox) = sync.capture_backup(self.client.target(), base, keys, |read, state| {
             attachments::capture(read, state, device)
         })?;
-        let staged = sync.stage_backup_upload(base, ciphertext)?;
+        let staged = sync.stage_backup_upload(base, ciphertext, outbox)?;
         let receipt = self.client.upload(&staged, device, sync.backup_floors()?).await?;
         sync.finish_backup_upload(&receipt)?;
         Ok(Some(receipt))

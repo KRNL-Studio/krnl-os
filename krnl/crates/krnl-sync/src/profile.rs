@@ -1755,6 +1755,7 @@ mod v2 {
             &self,
             base: Option<krnl_identity::backup::CheckpointRef>,
             ciphertext: crate::backup::format::Ciphertext,
+            outbox: u64,
         ) -> Result<crate::backup::client::Upload> {
             use crate::backup::client::{Journal, Upload};
             let _gate = self.profile.busy.lock().unwrap();
@@ -1768,7 +1769,7 @@ mod v2 {
                 "checkpoint or upload base is behind the verified backup state"
             );
             let upload = Upload::new(base, ciphertext)?;
-            journal.stage(&upload)?;
+            journal.stage(&upload, outbox)?;
             Ok(upload)
         }
 
@@ -1791,7 +1792,7 @@ mod v2 {
             upload.verify_receipt(target, w.receipt_key, receipt)?;
             // Save the verified floor first. A crash before clearing the stage replays the
             // exact commit and observes the same floor.
-            journal.remember(receipt)?;
+            journal.remember_completed(receipt)?;
             journal.clear(upload.ciphertext.manifest.upload_id)
         }
 
@@ -2277,7 +2278,7 @@ mod v2 {
             base: Option<krnl_identity::backup::CheckpointRef>,
             keys: &crate::backup::format::BackupKeys,
             attachments: impl FnOnce(&Read<'_>, &State) -> Result<Vec<crate::backup::export::Attachment>>,
-        ) -> Result<crate::backup::format::Ciphertext> {
+        ) -> Result<(crate::backup::format::Ciphertext, u64)> {
             use crate::backup::export::{AcceptedBatch, CapturedApp, ReplayKey, Snapshot};
             use crate::backup::format::{PART_BYTES, PART_COUNT};
 
@@ -2397,7 +2398,8 @@ mod v2 {
                     "backup signed cut is missing accepted history"
                 );
             }
-            Snapshot::from_capture(
+            let outbox = app.outbox_head;
+            let ciphertext = Snapshot::from_capture(
                 &state,
                 self.db().entries()?,
                 streams,
@@ -2405,7 +2407,8 @@ mod v2 {
                 replay_keys.into_values().collect(),
                 app,
             )?
-            .encrypt(target, base, keys)
+            .encrypt(target, base, keys)?;
+            Ok((ciphertext, outbox))
         }
 
         /// Seal one complete captured local transaction. Repeating after interruption either
@@ -4022,7 +4025,7 @@ mod v2_tests {
                 done.send(insert_issue("after frontier")).unwrap();
             });
             let mut later = None;
-            let ciphertext = v2
+            let (ciphertext, _) = v2
                 .capture_backup(target, None, &keys, |_, _| {
                     start.send(()).unwrap();
                     later = Some(complete.recv().unwrap());
