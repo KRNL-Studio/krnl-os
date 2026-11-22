@@ -50,16 +50,22 @@ def ssh(command, **options):
     return subprocess.run([*SSH, shlex.join(command)], check=True, **options)
 
 
+def rog_cache_root():
+    result = ssh(["python3", "-c", "from pathlib import Path; print(Path.home() / '.cache/m-g5')"],
+                 capture_output=True, text=True, timeout=20)
+    return Path(result.stdout.strip())
+
+
 class Client:
-    def __init__(self, side, folder, binary, relay, logs, startup_timeout=150):
+    def __init__(self, side, folder, binary, relay, logs, startup_timeout=150, *, rog_helper=None):
         self.side = side
         self.folder = folder
         self.startup_timeout = startup_timeout
         command = [sys.executable, str(PEER), str(folder), str(binary), side, str(int(relay))]
         if side == "rog":
             ssh(["mkdir", "-m", "700", str(folder)], timeout=25)
-            command = [*SSH, shlex.join(["python3", str(folder.parent / "g5-peer.py"), str(folder),
-                                         str(binary), side, str(int(relay))])]
+            helper = rog_helper or folder.parent / "g5-peer.py"
+            command = [*SSH, shlex.join(["python3", str(helper), str(folder), str(binary), side, str(int(relay))])]
         else:
             folder.mkdir(mode=0o700)
         with (logs / f"{side}-control.stderr.log").open("wb") as stderr:
@@ -245,7 +251,8 @@ class Scenario:
             owner, source = SOURCES[name.split("/")[0]]
             with (self.args.logs.parent / "findings.txt").open("a") as log:
                 print(f"{self.args.head[:8]} | {self.label} | {name} | {result['detail']} | owner {owner} "
-                      f"| suspect {source} | logs {self.logs}", file=log)
+                      f"| suspect {source} | logs {self.logs}"
+                      f"{' | NVMe profile' if getattr(self.args, 'rog_runtime', None) else ''}", file=log)
         result["elapsed_seconds"] = round(time.monotonic() - start if elapsed is None else elapsed, 3)
         self.result["checks"].append(result)
         print(f"{self.label} {result['status'].upper()} {name} {result.get('detail', '')}", flush=True)
@@ -534,7 +541,9 @@ def run_case(args, run_root, label, source_side, mode, relay):
     with ExitStack() as stack:
         mac = Client("mac", scratch / "mac", args.mac_core, relay, logs, args.startup_timeout)
         stack.callback(mac.close)
-        rog = Client("rog", run_root / label, args.rog_core, relay, logs, args.startup_timeout)
+        rog_runtime = getattr(args, "rog_runtime", None)
+        helper = rog_runtime / "g5-peer.py" if rog_runtime else None
+        rog = Client("rog", run_root / label, args.rog_core, relay, logs, args.startup_timeout, rog_helper=helper)
         stack.callback(rog.close)
         a, b = (mac, rog) if source_side == "mac" else (rog, mac)
         scenario = Scenario(args, label, logs, a, b, mode, relay)
@@ -604,8 +613,9 @@ def main():
     if any(not 0 < limit < float("inf") for limit in deadlines) or not 0 <= args.late_seed_timeout < float("inf"):
         parser.error("timeouts must be finite and positive, with zero allowed for the extra seed wait")
     args.mac_core = args.mac_core.resolve(strict=True)
-    if ROG_ROOT not in args.rog_core.parents or ".." in args.rog_core.parts:
-        parser.error("ROG binary must be inside its assigned fixture root")
+    rog_cache = rog_cache_root()
+    if rog_cache / "bin" not in args.rog_core.parents or ".." in args.rog_core.parts:
+        parser.error("ROG binary must be staged under ~/.cache/m-g5/bin")
     args.scratch = args.scratch.resolve()
     args.logs = args.logs.resolve()
     stamp = time.strftime("g5-%Y%m%dT%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
@@ -616,12 +626,18 @@ def main():
     args.scratch.mkdir(parents=True, mode=0o700)
     args.logs.mkdir(mode=0o700)
     rog_root = ROG_ROOT / stamp
+    args.rog_runtime = rog_cache / stamp
     ssh(["mkdir", "-p", str(ROG_ROOT)], timeout=25)
-    ssh(["mkdir", "-m", "700", str(rog_root)], timeout=25)
+    ssh(["mkdir", "-m", "700", str(rog_root), str(args.rog_runtime)], timeout=25)
+    filesystems = ssh(["df", "-Th", str(args.rog_runtime), str(rog_root)],
+                      capture_output=True, text=True, timeout=20)
+    (args.logs / "rog-filesystems.txt").write_text(filesystems.stdout)
+    profile_device = filesystems.stdout.splitlines()[1].split()[0]
+    require(profile_device.startswith("/dev/nvme"), f"ROG profile directory is on {profile_device}")
     with PEER.open("rb") as source:
-        # This private directory belongs to this rehearsal. Only the small helper is copied.
-        subprocess.run([*SSH, f"umask 077; cat > {shlex.quote(str(rog_root / 'g5-peer.py'))}"],
-                       stdin=source, check=True, timeout=25)
+        # The helper and profiles use the NVMe runtime. Redirected core traces stay on the log volume.
+        target = shlex.quote(str(args.rog_runtime / "g5-peer.py"))
+        subprocess.run([*SSH, f"umask 077; cat > {target}"], stdin=source, check=True, timeout=25)
     rows, paths = [], {"direct": [], "relay": []}
     for network in args.mode or ("direct", "relay"):
         for source in args.source or ("mac", "rog"):
@@ -640,7 +656,10 @@ def main():
                 rows.append(result)
                 paths[network].extend(logs)
                 temp = results.with_suffix(".next")
-                temp.write_text(json.dumps({"head": args.head, "run": stamp, "cases": rows}, indent=2) + "\n")
+                temp.write_text(json.dumps({
+                    "head": args.head, "run": stamp, "cases": rows,
+                    "rog_profile_root": str(args.rog_runtime), "rog_profile_device": profile_device,
+                }, indent=2) + "\n")
                 temp.replace(results)
     if all(paths.values()):
         try:

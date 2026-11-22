@@ -110,15 +110,16 @@ fi
 mac_target=$(cd krnl && "$handoff/tools/mac-build" --target-dir)
 cp "$mac_target/debug/krnl-serve" "$scratch/bin/$head/krnl-serve"
 
-rog_root=/mnt/rog-data/Media/krnl-build/m-g5
+rog_cache=$(ssh -o BatchMode=yes rog-workstation 'printf "%s/.cache/m-g5\n" "$HOME"')
 ROG_LANE=b TMPDIR="$scratch" "$handoff/tools/rog-build" sh "
   set -eu
-  mkdir -p '$rog_root/bin/$head' '$rog_root/tmp'
-  export TMPDIR='$rog_root/tmp'
+  umask 077
+  mkdir -p '$rog_cache/bin/$head' '$rog_cache/tmp'
+  export TMPDIR='$rog_cache/tmp'
   test \"\$(git rev-parse 'HEAD^')\" = '$head'
   test \"\$(git rev-parse 'HEAD^{tree}')\" = '$tree'
   cargo build -p krnl-api --bin krnl-serve --locked
-  cp \"\$CARGO_TARGET_DIR/debug/krnl-serve\" '$rog_root/bin/$head/krnl-serve'
+  cp \"\$CARGO_TARGET_DIR/debug/krnl-serve\" '$rog_cache/bin/$head/krnl-serve'
 "
 ```
 
@@ -126,7 +127,7 @@ The lane uses a temporary commit to ship the source. The parent and tree checks 
 
 ```sh
 python3 krnl/tools/sync-acceptance/g5.py \
-  --mac-core "$scratch/bin/$head/krnl-serve" --rog-core "$rog_root/bin/$head/krnl-serve" \
+  --mac-core "$scratch/bin/$head/krnl-serve" --rog-core "$rog_cache/bin/$head/krnl-serve" \
   --head "$head" --scratch "$scratch" --logs "$logs" --startup-timeout 240 \
   --lan 192.168.1.140 192.168.1.86 fdb6:22cd:6c5b:40f4:18ea:2995:a1a2:8875 fdb6:22cd:6c5b:40f4:6bda:8acb:6931:c8bf \
   --tailscale 100.80.52.85 100.104.83.65
@@ -156,6 +157,11 @@ python3 krnl/tools/sync-acceptance/g5-link.py \
   fdb6:22cd:6c5b:40f4:18ea:2995:a1a2:8875 fdb6:22cd:6c5b:40f4:6bda:8acb:6931:c8bf
 python3 krnl/tools/sync-acceptance/g5-link.py 100.80.52.85 100.104.83.65
 ```
+
+The workstation keeps each profile, SQLCipher database, launch scratch and staged executable under
+`~/.cache/m-g5` on NVMe. Only the rotated stderr traces, failure receipts and PID records go to
+`/mnt/rog-data/Media/krnl-build/m-g5`. Each run records both filesystems from the workstation.
+Earlier timings from NTFS profiles are retained as storage-dependent observations.
 
 Each case retains redirection logs, its result, and a file of owned PIDs and exit codes. The ROG helper stops its owned core and removes the generated profile after recording evidence. The Mac helper stops its core and leaves the generated profile in the assigned scratch folder. The first ROG starts can exceed 45 seconds. Keep the 240-second cold startup and enrollment-control deadline separate from the join-to-ready deadline. At the end, verify the leftover-process checks on both machines.
 

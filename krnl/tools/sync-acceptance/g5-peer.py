@@ -32,8 +32,9 @@ class Peer:
         self.core = core
         self.side = side
         self.relay = relay
-        self.profile = scratch / "profile"
-        self.profile.mkdir(mode=0o700)
+        runtime = Path.home() / ".cache/m-g5" / scratch.parent.name / scratch.name if side == "rog" else scratch
+        self.profile = runtime / "profile"
+        self.profile.mkdir(mode=0o700, parents=True)
         self.db = self.profile / "krnl.db"
         self.keys = (secrets.token_hex(32), secrets.token_hex(32))
         self.token = secrets.token_urlsafe(32)
@@ -268,8 +269,10 @@ def main():
     scratch, binary = Path(scratch).resolve(strict=True), Path(binary).resolve(strict=True)
     if side not in ("mac", "rog"):
         raise FixtureError("unknown fixture host")
-    if side == "rog" and (ROG_ROOT not in scratch.parents or ROG_ROOT not in binary.parents):
-        raise FixtureError("ROG fixture or binary was outside its assigned root")
+    if side == "rog":
+        cache = (Path.home() / ".cache/m-g5").resolve()
+        if ROG_ROOT not in scratch.parents or all(root not in binary.parents for root in (ROG_ROOT, cache)):
+            raise FixtureError("ROG logs or binary were outside the assigned roots")
     fixture = Peer(scratch, binary, side, relay == "1")
     try:
         for line in sys.stdin:
