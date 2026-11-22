@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! krnld [serve] [--runner --config FILE]   run the daemon (a service manager starts it)
+//! krnld member-sync --db PATH         run an enrolled member profile without a window
 //! krnld pipe                          join stdin and stdout to the local daemon (for SSH)
 //! krnld ls                            list sessions
 //! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
@@ -36,6 +37,9 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context};
 use krnld::paths::Dirs;
+
+#[cfg(unix)]
+mod member_sync;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -78,7 +82,7 @@ impl Args {
                     break;
                 }
                 "--dir" => a.dir = Some(it.next().context("--dir needs a folder")?.into()),
-                "--watch" | "--force" | "--check" | "--runner" => a.flags.push((arg, None)),
+                "--watch" | "--force" | "--check" | "--runner" | "--sync-loopback" => a.flags.push((arg, None)),
                 f if f.starts_with("--") => {
                     let value = it.next().with_context(|| format!("{f} needs a value"))?;
                     a.flags.push((arg, Some(value)));
@@ -124,6 +128,8 @@ async fn run(raw: Vec<String>) -> anyhow::Result<()> {
             println!("krnld {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        #[cfg(unix)]
+        "member-sync" => member_sync::run(&a).await,
         #[cfg(unix)]
         _ => unix::run(word, &a).await,
         #[cfg(not(unix))]

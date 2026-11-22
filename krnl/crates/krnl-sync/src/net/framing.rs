@@ -13,7 +13,7 @@ use iroh::EndpointId;
 use krnl_core::sync_types::Scope;
 use krnl_identity::{DeviceId, Hash32};
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 use super::{CONFIRM, NOT_TAKEN, ROUND, TAKEN};
 use crate::blob_transfer::{part_hash, BLOB_PART_BYTES, MAX_SIZE as MAX_BLOB_SIZE};
@@ -409,7 +409,14 @@ impl Transport {
             ensure!(chunk.offset == 0, "v2 transfer has no staged prefix");
             self.discard_stage(&mut stages, peer)?;
             if stages.len() == STAGE_RESERVATIONS {
-                let active = self.slots.active.lock().unwrap().iter().copied().collect::<Vec<_>>();
+                let active = self
+                    .slots
+                    .active
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|(endpoint, kind)| (*kind == RoundKind::Pull).then_some(*endpoint))
+                    .collect::<Vec<_>>();
                 let active =
                     active.into_iter().filter_map(|endpoint| self.host.member(endpoint).ok()).collect::<BTreeSet<_>>();
                 let abandoned = stages
@@ -480,6 +487,8 @@ impl Transport {
     }
 
     async fn serve(self: &Arc<Self>, conn: &Connection, lease: &Arc<RoundLease>) -> Result<()> {
+        // Leave time for End/Done and the close after the last acknowledged item.
+        let yield_at = Instant::now() + ROUND * 3 / 4;
         let remote = conn.remote_id();
         self.blocking(Some(lease), move |t| {
             t.host.ready()?;
@@ -497,7 +506,7 @@ impl Transport {
         let mut active = targets.len();
         let mut index = usize::from(start_at);
         let mut committed = 0;
-        while active != 0 && channel.can_send_item() {
+        while active != 0 && channel.can_send_item() && (committed == 0 || Instant::now() < yield_at) {
             if !exhausted[index] {
                 let target = targets[index].clone();
                 let requested = target.clone();
@@ -537,6 +546,26 @@ impl Transport {
         conn: &Connection,
         lease: &Arc<RoundLease>,
         request: PageRequest,
+        deadline: Instant,
+    ) -> Result<Continuation> {
+        let mut checkpoint = None;
+        match timeout_at(deadline, self.pull_page(conn, lease, request, &mut checkpoint)).await {
+            Ok(result) => result,
+            Err(elapsed) => {
+                conn.close(NOT_TAKEN.into(), b"page deadline");
+                // Our receipts and fragments are durable. If the last ACK was lost,
+                // the sender can replay from its earlier cursor against those receipts.
+                checkpoint.ok_or_else(|| elapsed.into())
+            }
+        }
+    }
+
+    async fn pull_page(
+        self: &Arc<Self>,
+        conn: &Connection,
+        lease: &Arc<RoundLease>,
+        request: PageRequest,
+        checkpoint: &mut Option<Continuation>,
     ) -> Result<Continuation> {
         request.validate()?;
         let remote = conn.remote_id();
@@ -556,6 +585,8 @@ impl Transport {
                     receive_progress(&mut partial, route, &item)?;
                     progress(target, &item);
                     self.blocking(Some(lease), move |t| t.receive(remote, &requested, &item)).await?;
+                    let next_route = if partial.is_some() { route } else { (route + 1) % targets.len() as u16 };
+                    *checkpoint = Some(Continuation { more: true, next_route, committed: committed + 1 });
                     channel.write(Packet::Ack(committed)).await?;
                     committed += 1;
                 }
@@ -663,29 +694,43 @@ fn progress(target: &mut Target, item: &PageItem) -> Progress {
     }
 }
 
-/// One gate per core, shared by sync and admission on the same endpoint. A blocking
-/// database step keeps its lease on cancellation until it has finished.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RoundKind {
+    Pull,
+    Serve,
+    Admission,
+}
+
+/// Four rounds per core. A peer can pull and serve concurrently, since only pulls
+/// write to its receive staging. Admission remains exclusive for that peer.
+/// A blocking database step keeps its lease on cancellation until it has finished.
 #[derive(Default)]
 pub struct RoundSlots {
-    active: Mutex<BTreeSet<EndpointId>>,
+    active: Mutex<BTreeSet<(EndpointId, RoundKind)>>,
 }
 
 pub(super) struct RoundLease {
     slots: Arc<RoundSlots>,
     peer: EndpointId,
+    kind: RoundKind,
 }
 
 impl RoundSlots {
-    pub(super) fn start(self: &Arc<Self>, peer: EndpointId) -> Result<Arc<RoundLease>> {
+    pub(super) fn start(self: &Arc<Self>, peer: EndpointId, kind: RoundKind) -> Result<Arc<RoundLease>> {
         let mut active = self.active.lock().unwrap();
-        ensure!(active.len() < 4 && active.insert(peer), "v2 round capacity exceeded");
-        Ok(Arc::new(RoundLease { slots: self.clone(), peer }))
+        let exclusive = if kind == RoundKind::Admission {
+            active.iter().any(|(endpoint, _)| *endpoint == peer)
+        } else {
+            active.contains(&(peer, RoundKind::Admission))
+        };
+        ensure!(active.len() < 4 && !exclusive && active.insert((peer, kind)), "v2 round capacity exceeded");
+        Ok(Arc::new(RoundLease { slots: self.clone(), peer, kind }))
     }
 }
 
 impl Drop for RoundLease {
     fn drop(&mut self) {
-        self.slots.active.lock().unwrap().remove(&self.peer);
+        self.slots.active.lock().unwrap().remove(&(self.peer, self.kind));
     }
 }
 
@@ -697,7 +742,8 @@ pub(super) struct Handler {
 impl Handler {
     async fn serve(&self, conn: &Connection) -> Result<()> {
         let peer = conn.remote_id();
-        let lease = self.transport.slots.start(peer)?;
+        let kind = if self.admission.is_some() { RoundKind::Admission } else { RoundKind::Serve };
+        let lease = self.transport.slots.start(peer, kind)?;
         if let Some((kind, hook)) = &self.admission {
             self.transport.blocking(Some(&lease), |t| t.host.ready()).await?;
             let (send, recv) = conn.accept_bi().await?;
@@ -744,7 +790,7 @@ pub async fn admission_round<T>(
     kind: AdmissionKind,
     exchange: impl for<'a> FnOnce(&'a mut AdmissionChannel) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
 ) -> Result<T> {
-    let _lease = slots.start(peer.id)?;
+    let _lease = slots.start(peer.id, RoundKind::Admission)?;
     timeout(kind.deadline(), async {
         let conn = endpoint.connect(peer, kind.alpn()).await?;
         let (send, recv) = conn.open_bi().await?;
@@ -769,14 +815,15 @@ mod tests {
     fn four_endpoint_leases_include_cancelled_rounds_with_unfinished_work() {
         let slots = Arc::new(RoundSlots::default());
         let peers = std::array::from_fn::<_, 5, _>(|n| SecretKey::from_bytes(&[(n + 1) as u8; 32]).public());
-        let mut active = peers[..4].iter().map(|peer| slots.start(*peer).unwrap()).collect::<Vec<_>>();
-        assert!(slots.start(peers[0]).is_err());
-        assert!(slots.start(peers[4]).is_err());
+        let mut active = peers[..4].iter().map(|peer| slots.start(*peer, RoundKind::Pull).unwrap()).collect::<Vec<_>>();
+        assert!(slots.start(peers[0], RoundKind::Pull).is_err());
+        assert!(slots.start(peers[0], RoundKind::Serve).is_err());
+        assert!(slots.start(peers[4], RoundKind::Pull).is_err());
         let unfinished = active[0].clone();
         active.remove(0);
-        assert!(slots.start(peers[4]).is_err());
+        assert!(slots.start(peers[4], RoundKind::Pull).is_err());
         drop(unfinished);
-        assert!(slots.start(peers[4]).is_ok());
+        assert!(slots.start(peers[4], RoundKind::Pull).is_ok());
     }
 
     #[test]
@@ -877,7 +924,7 @@ mod tests {
         }
         drop(transport);
         let transport = open();
-        let _active = transport.slots.start(peers[0]).unwrap();
+        let _active = transport.slots.start(peers[0], RoundKind::Pull).unwrap();
         transport.receive(peers[4], &route, &first()).unwrap();
         let first_peer = transport.host.member(peers[0]).unwrap();
         let abandoned = transport.host.member(peers[1]).unwrap();

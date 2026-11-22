@@ -24,6 +24,7 @@ pub mod scheduler;
 mod side_by_side;
 pub mod storage;
 pub mod sync_authority;
+pub mod sync_control;
 pub mod sync_host;
 
 use std::path::{Path, PathBuf};
