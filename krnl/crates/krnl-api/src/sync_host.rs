@@ -26,6 +26,8 @@ use crate::functions::{database_computed, database_shared, doc_content, doc_move
 use crate::rpc::Ctx;
 use crate::{scheduler, sync_authority, App, Identity};
 
+mod membership_projection;
+
 const DIRTY_PAGE: u32 = 128;
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
 const ROLE_PATH: &str = "members:setRole";
@@ -656,12 +658,7 @@ fn project_grants(w: &Write, state: &State, workspace: &str, member: &str, user:
                 w.delete(Table::Grants, id)?;
             }
         } else {
-            w.insert(
-                Table::Grants,
-                crate::functions::fields(json!({
-                    "workspaceId": workspace, "memberId": member, "projectId": project, "perms": next,
-                })),
-            )?;
+            membership_projection::insert_grant(w, workspace, member, project, next)?;
         }
     }
     Ok(())
@@ -670,12 +667,11 @@ fn project_grants(w: &Write, state: &State, workspace: &str, member: &str, user:
 fn project_memberships(w: &Write, state: &State, workspace: &str) -> Result<()> {
     w.project_locally(|w| {
         for (user, row) in &state.controls.bindings {
-            let Some(member) =
-                crate::access::unique(w, Table::Members, &[("workspaceId", json!(workspace)), ("userId", json!(row))])?
-            else {
+            let signed = state.member(user);
+            let Some(member) = membership_projection::find_or_create(w, workspace, row, signed)? else {
                 continue;
             };
-            let role = state.member(user).map(|member| role_name(member.role));
+            let role = signed.map(|member| role_name(member.role));
             let id = crate::functions::str_of(&member, "_id");
             let mut patch = Doc::new();
             if let Some(role) = role {
