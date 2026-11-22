@@ -892,24 +892,9 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 pub(super) fn test_activate_release_authority(w: &Write, workspace: &str, local: bool) -> anyhow::Result<()> {
-    use krnl_core::sync_types::TypedRowId;
-    use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2, BaselineTargetV2};
-
-    let hash = |bytes: &[u8]| Sha256::digest(bytes).into();
-    let row = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
-    let baseline = w.baseline_row_v2(row.clone(), BaselineOriginV2::Legacy, |_| true)?.expect("workspace baseline");
-    let page = BaselinePageV2::new(0, vec![baseline]);
-    let manifest = BaselineManifestV2::new(row, None, vec![page.digest(hash)?]);
-    let digest = manifest.digest(hash)?;
-    w.begin_baseline_v2(
-        digest,
-        &manifest,
-        BaselineTargetV2::Source { legacy_head: w.baseline_legacy_head_v2()? },
-        hash,
-    )?;
-    w.install_baseline_page_v2(digest, &page, hash)?;
     let pin = AuthorityPin { workspace: [43; 32], device: [44; 32], epoch: 1 };
-    w.activate_baseline_v2(digest, if local { pin.device } else { [45; 32] })?;
+    let device = if local { pin.device } else { [45; 32] };
+    super::doc_content::tests::activate_shared_baseline(w, workspace, None, [], device)?;
     if local {
         w.activate_authority(pin, pin.device)?;
     }
