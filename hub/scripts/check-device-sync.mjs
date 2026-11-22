@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { chromium, expect } from '@playwright/test';
-import { ARTIFACTS, fakeSync, HTTP_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
+import { ADMISSION_ERRORS, ARTIFACTS, fakeSync, HTTP_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
 import { SYNC_ERRORS } from '../src/sync/controls.ts';
 
 const { values } = parseArgs({
@@ -37,10 +37,38 @@ function core(name) {
   let url;
   let port = '0';
   const retries = new Set();
+  const replies = [];
+  const record = (route, body, status, reply) => {
+    if (!values.real) return;
+    let call;
+    let answer;
+    if (route === '/api/sync' && body.action !== 'status') {
+      call = Object.fromEntries(Object.entries(body).map(([key, value]) =>
+        [key, ['action', 'workspaceId', 'deviceName', 'personName', 'paused'].includes(key) ? value : '[redacted]']));
+      answer = !reply?.status ? { error: codeOf(reply?.error) } : Object.fromEntries(Object.entries(reply).map(([key, value]) =>
+        [key, key === 'status' ? publicStatus(value) : value === null ? null : '[redacted]']));
+    } else if (route === '/api/rpc') {
+      // Keep the exact method and error code on failed app requests. The args may contain user text.
+      const failures = body.calls.flatMap(({ kind, path, args }, index) => {
+        const result = reply?.results?.[index];
+        return status >= 400 || result?.status === 'error' ? [{
+          call: { kind, path, args: Object.fromEntries(Object.keys(args ?? {}).map((key) => [key, '[redacted]'])) },
+          answer: { error: codeOf(result?.errorData?.code ?? result?.code ?? reply?.error) },
+        }] : [];
+      });
+      if (!failures.length) return;
+      call = failures.map((entry) => entry.call);
+      answer = failures.map((entry) => entry.answer);
+    } else return;
+    replies.push(JSON.stringify({ device: name, route, call, http: status, answer }));
+    if (replies.length > 30) replies.shift();
+  };
   return {
     get url() { return url; },
     token,
     retries,
+    replies,
+    record,
     async start() {
       await mkdir(folder, { recursive: true });
       process = spawn(values.core, [
@@ -55,7 +83,10 @@ function core(name) {
       stderr.on('line', (line) => {
         // Report only known diagnostic categories. Never save the core's raw stderr.
         if (!line.includes('sync round will retry')) return;
-        const categories = ['missing direct endpoint', 'could not connect', 'timed out', 'connection closed', 'permission denied', 'signed peer'];
+        const categories = [
+          'missing direct endpoint', 'could not connect', 'timed out', 'deadline has elapsed',
+          'connection closed', 'permission denied', 'signed peer', 'busy', 'already running',
+        ];
         retries.add(categories.find((category) => line.includes(category)) ?? 'sync round failed');
       });
       // The startup announcement contains the launch credential. Never write it to a log.
@@ -89,10 +120,21 @@ function core(name) {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(10_000),
       });
-      if (!response.ok) throw new Error(`${name}: ${route} refused a request (${response.status})`);
-      return response.json();
+      const reply = await response.json().catch(() => null);
+      record(route, body, response.status, reply);
+      if (!response.ok || !reply) throw new Error(`${name}: ${route} refused a request (${response.status})`);
+      return reply;
     },
   };
+}
+
+function codeOf(value) {
+  return typeof value === 'string' && /^[a-z_]{1,64}$/.test(value) ? value : 'no_remote_error_code';
+}
+
+function publicStatus({ address, state, optedIn, rolloutEnabled, paused, restartRequired, recoveryWordsPending, workspaceId, personId, userId }) {
+  return { state, optedIn, rolloutEnabled, paused, restartRequired, recoveryWordsPending, workspaceId, personId, userId,
+    address: address ? '[redacted]' : null };
 }
 
 async function rpc(core, kind, method, args) {
@@ -108,6 +150,18 @@ async function tab(browser, profile, width) {
     Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token, name: 'Device test' } });
     Object.defineProperty(navigator.clipboard, 'writeText', { value: async (value) => { window.syncFixtureClipboard = value; } });
   }, profile.token);
+  if (values.real) page.on('response', async (response) => {
+    const route = new URL(response.url()).pathname;
+    const request = response.request();
+    if (!['/api/sync', '/api/rpc'].includes(route) || request.method() !== 'POST') return;
+    try {
+      const call = request.postDataJSON();
+      if (call?.action === 'status') return;
+      profile.record(route, call, response.status(), await response.json().catch(() => null));
+    } catch {
+      // The browser can close between the response notification and reading its body.
+    }
+  });
   return page;
 }
 
@@ -129,6 +183,15 @@ async function mock(page, fake, core) {
     const result = fake.reply(route.request().postDataJSON(), token === `Bearer ${core.token}` ? `Bearer ${TEST_TOKEN}` : '');
     return route.fulfill({ status: result.status, json: result.body });
   });
+  let accountReads = 0;
+  await page.route('**/api/rpc', (route) => {
+    const { calls } = route.request().postDataJSON();
+    if (fake.status.state !== 'up_to_date' || !fake.status.userId ||
+        !calls.every((call) => call.kind === 'query' && call.path === 'users:me')) return route.continue();
+    accountReads++;
+    return route.fulfill({ json: { results: calls.map(() => ({ status: 'success', value: fake.user })) } });
+  });
+  return () => accountReads;
 }
 
 async function settingsFromWelcome(page, profile) {
@@ -191,6 +254,9 @@ async function shot(page, width, name, requiredStatus) {
 const screenContents = {
   create: 'Turn on device sync',
   'save-recovery-words': 'Save your recovery words',
+  'recovery-words-pending-after-relaunch': 'Recovery words still need to be saved',
+  'recovery-words-pending-while-paused': 'Recovery words still need to be saved',
+  'recovery-words-read-after-relaunch': 'Save your recovery words',
   'empty-profile': 'Device sync',
   'join-invitation': 'Join with an invitation',
   'join-request': 'Join the workspace',
@@ -252,7 +318,7 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
     const right = fakeSync({}, false, workspaceId);
     try {
       await mock(a, left, aCore);
-      await mock(b, right, bCore);
+      const accountReads = await mock(b, right, bCore);
       await a.goto(aCore.url + `/w/${workspaceId}/inbox`);
       await expect(a.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
       if (left.calls.length) throw new Error('Sync was consulted outside Settings');
@@ -275,8 +341,20 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await fill(a, 'Device name', 'First device');
       await press(a, 'Turn on sync');
       await take(a, 'save-recovery-words');
+      await a.reload();
+      await take(a, 'recovery-words-pending-after-relaunch');
+      await expect(a.getByRole('button', { name: 'Copy recovery words', exact: true })).toHaveCount(0);
+      if (left.calls.some(({ action }) => action === 'read_pending_words')) throw new Error('Words read before asking');
+      Object.assign(left.status, { paused: true, state: 'off' });
+      await a.reload();
+      await status(a, 'Paused');
+      await take(a, 'recovery-words-pending-while-paused');
+      await press(a, 'Show recovery words');
+      await take(a, 'recovery-words-read-after-relaunch');
       await copy(a, 'recovery words');
       await press(a, 'I’ve saved my recovery words');
+      await expect.poll(() => left.status.recoveryWordsPending).toBe(false);
+      Object.assign(left.status, { paused: false, state: 'catching_up' });
       await status(a, 'Catching up');
       await take(a, 'catching-up');
 
@@ -291,8 +369,10 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       }
 
       await press(a, 'Invite a person');
-      for (const code of Object.keys(HTTP_ERRORS)) {
-        left.failNext(code);
+      const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in ADMISSION_ERRORS) ||
+        code === 'admission_authority_required' || code === 'invitation_role_forbidden');
+      for (const code of inviteErrors) {
+        left.failNext(code, 'invite');
         await press(a, 'Make invitation');
         await expect(a.getByRole('region', { name: 'Device sync' }).getByRole('alert')).toHaveText(SYNC_ERRORS[code]);
         await take(a, `error-${code.replaceAll('_', '-')}`);
@@ -309,12 +389,35 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await press(b, 'Make join request');
       await press(b, 'I’ve saved my recovery words');
       await take(b, 'join-request');
-      await fill(a, 'Join request', await copy(b, 'join request'));
+      const request = await copy(b, 'join request');
+      await fill(a, 'Join request', request);
+      for (const code of Object.keys(ADMISSION_ERRORS).filter((code) => !inviteErrors.includes(code))) {
+        left.failNext(code, 'accept');
+        await press(a, 'Make welcome message');
+        await expect(a.getByRole('region', { name: 'Device sync' }).getByRole('alert')).toHaveText(SYNC_ERRORS[code]);
+        await take(a, `error-${code.replaceAll('_', '-')}`);
+      }
       await press(a, 'Make welcome message');
       await take(a, 'welcome-message');
+      const welcome = await copy(a, 'welcome message');
+      const retry = a.waitForResponse((response) => response.url().endsWith('/api/sync') && response.ok() &&
+        response.request().postDataJSON().request === request);
+      await press(a, 'Get the same welcome message');
+      await retry;
+      if (await copy(a, 'welcome message') !== welcome) throw new Error('The same request gave a different welcome');
+      await take(a, 'welcome-message-retried');
       await fill(b, 'Welcome message', await copy(a, 'welcome message'));
       await press(b, 'Join workspace');
       await status(b, 'Catching up');
+      await take(b, 'join-catching-up');
+      right.status.state = 'up_to_date';
+      await expect.poll(accountReads).toBeGreaterThan(0);
+      await status(b, 'Catching up');
+      await take(b, 'join-awaiting-signed-account');
+      right.user = { _id: 'signed-user', name: 'New person' };
+      await status(b, 'Up to date');
+      await expect(b.getByText('Signed in as New person.', { exact: true })).toBeVisible();
+      await take(b, 'join-signed-in');
       await press(a, 'Done');
 
       Object.assign(right.status, { state: 'off', workspaceId: null });
@@ -371,105 +474,241 @@ async function enroll(page, profile, route, action) {
   await press(page, action);
 }
 
-async function real(browser, aCore, bCore, workspaceId, projectId) {
-  const a = await tab(browser, aCore, 1280);
-  let b = await tab(browser, bCore, 1280);
-  let receiving = bCore;
-  const ownerRoute = `/w/${workspaceId}/settings`;
-  let phase = 'opt in and create';
-  try {
-    await a.goto(aCore.url + ownerRoute);
-    await enroll(a, aCore, ownerRoute, 'Turn on device sync');
-    await fill(a, 'Device name', 'First device');
-    await press(a, 'Turn on sync');
-    const words = await copy(a, 'recovery words');
-    if (words.split(/\s+/).length !== 24) throw new Error('Expected 24 recovery words from the core');
-    await press(a, 'I’ve saved my recovery words');
-    await status(a, 'Up to date');
-    console.log('PASS: native browser opt-in, relaunch, workspace creation and word acknowledgement');
+const read = (profile) => profile.request('/api/sync', { action: 'status' }).then((reply) => reply.status);
+const ownerSettings = (workspaceId) => `/w/${workspaceId}/settings`;
+const memberName = 'New Member';
 
-    phase = 'member invitation';
+async function enableSource(page, profile, workspaceId) {
+  const route = ownerSettings(workspaceId);
+  await page.goto(profile.url + route);
+  await enroll(page, profile, route, 'Turn on device sync');
+  await fill(page, 'Device name', 'First device');
+  await press(page, 'Turn on sync');
+  await expect(page.getByRole('heading', { name: 'Save your recovery words' })).toBeVisible();
+  if (!(await read(profile)).recoveryWordsPending) throw new Error('The core omitted the pending recovery words flag');
+  await profile.stop();
+  await profile.start();
+  await page.goto(profile.url + route);
+  await expect(button(page, 'Show recovery words')).toBeVisible();
+  await expect(button(page, 'Copy recovery words')).toHaveCount(0);
+  await press(page, 'Show recovery words');
+  const words = await copy(page, 'recovery words');
+  if (words.split(/\s+/).length !== 24) throw new Error('Expected 24 recovery words from the core');
+  await press(page, 'I’ve saved my recovery words');
+  await expect.poll(async () => (await read(profile)).recoveryWordsPending).toBe(false);
+  await status(page, 'Up to date');
+}
+
+async function exchangeAddresses(profiles) {
+  const addresses = new Map();
+  for (const profile of profiles) {
+    await expect.poll(async () => !!(await read(profile)).address, { timeout: 30_000 }).toBe(true);
+    addresses.set(profile, (await read(profile)).address);
+  }
+  for (const profile of profiles) {
+    for (const peer of profiles) {
+      if (peer === profile) continue;
+      // An existing member can need a round to learn about a newly paired device.
+      await expect.poll(async () => {
+        try {
+          await profile.request('/api/sync', { action: 'peer', address: addresses.get(peer) });
+          return true;
+        } catch {
+          return false;
+        }
+      }, { timeout: 20_000 }).toBe(true);
+    }
+  }
+}
+
+async function failure(phase, error, devices) {
+  // Playwright exceptions can include pasted values and the page snapshot. Only log the phase
+  // and the redacted HTTP exchanges, never the exception message or the core's raw output.
+  console.log(`FAIL: ${phase} (${error.name})`);
+  for (const [name, profile] of devices) {
+    const result = await read(profile).catch(() => null);
+    console.log(JSON.stringify({ device: name, route: '/api/sync', call: { action: 'status' },
+      http: result ? 200 : null, answer: { status: result ? publicStatus(result) : null }, retries: [...profile.retries] }));
+    for (const reply of profile.replies) console.log(reply);
+  }
+  process.exitCode = 2;
+}
+
+async function createIssue(page, profile, workspaceId, projectId, title) {
+  const route = `/w/${workspaceId}/p/${projectId}/issues`;
+  await page.goto(profile.url + route);
+  await page.getByRole('button', { name: /New issue/ }).first().click();
+  const input = page.getByPlaceholder('Issue title');
+  await input.fill(title);
+  await input.press('Enter');
+  await expect(page.getByText(title, { exact: true }).first()).toBeVisible();
+  return route;
+}
+
+const issueIdByTitle = async (profile, projectId, title) => (await rpc(profile, 'query', 'issues:list', { projectId }))?.rows
+  .find(({ issue }) => issue.title === title)?.issue._id;
+
+async function distinctMember(a, b, aCore, bCore, workspaceId, projectId) {
+  let phase = 'turn on sync and read pending words after relaunch';
+  try {
+    await enableSource(a, aCore, workspaceId);
+    console.log('PASS: opt-in, core relaunch, explicit pending-word read and acknowledgement');
+
+    phase = 'create invitation and receiving join request';
     await press(a, 'Invite a person');
     await press(a, 'Make invitation');
     const invitation = await copy(a, 'invitation');
     await settingsFromWelcome(b, bCore);
     await enroll(b, bCore, '/settings', 'Join with an invitation');
     await fill(b, 'Invitation', invitation);
-    await fill(b, 'Your name', 'New person');
+    await fill(b, 'Your name', memberName);
     await fill(b, 'Device name', 'Second device');
     await press(b, 'Make join request');
     await press(b, 'I’ve saved my recovery words');
-    await fill(a, 'Join request', await copy(b, 'join request'));
+    const request = await copy(b, 'join request');
+
+    phase = 'issuer accepts and retries the same signed request';
+    await fill(a, 'Join request', request);
     await press(a, 'Make welcome message');
-    const refusal = a.getByText('This workspace cannot add a new person with device sync yet.', { exact: true });
-    const welcome = button(a, 'Copy welcome message');
-    await expect(refusal.or(welcome)).toBeVisible();
-    const invited = await welcome.isVisible();
-    if (invited) {
-      await fill(b, 'Welcome message', await copy(a, 'welcome message'));
-      await press(b, 'Join workspace');
-      await press(a, 'Done');
-      console.log('PASS: the invited person completed browser admission');
-    } else {
-      console.log('BLOCKED: the real inviter returned principal_unavailable after the receiving browser made its join request');
-      phase = 'same-person pairing';
-      await press(a, 'Cancel');
-      await b.close();
-      await bCore.stop();
-      receiving = core('paired-receiving');
-      await receiving.start();
-      b = await tab(browser, receiving, 1280);
-      await settingsFromWelcome(b, receiving);
-      await enroll(b, receiving, '/settings', 'Pair this device');
-      await press(b, 'Cancel');
-      await pairPages(a, b);
-      console.log('PASS: the same-person browser pairing completed with matching codes');
+    const welcome = await copy(a, 'welcome message');
+    const retry = a.waitForResponse((response) => response.url().endsWith('/api/sync') && response.ok() &&
+      response.request().postDataJSON().request === request);
+    await press(a, 'Get the same welcome message');
+    await retry;
+    if (await copy(a, 'welcome message') !== welcome) throw new Error('Replaying the signed request changed the welcome');
+    console.log('PASS: issuer admitted the signed request and an identical retry returned the same welcome');
+
+    phase = 'receiving device installs the welcome';
+    await fill(b, 'Welcome message', welcome);
+    await press(b, 'Join workspace');
+    await status(b, 'Catching up');
+    await press(a, 'Done');
+    phase = 'register signed loopback peer addresses';
+    await exchangeAddresses([aCore, bCore]);
+    phase = 'both members catch up after peer registration';
+    await Promise.all([status(a, 'Up to date'), status(b, 'Up to date')]);
+    phase = 'verify the new member’s signed sign-in';
+    await expect(b.getByText(`Signed in as ${memberName}.`, { exact: true })).toBeVisible();
+    const [owner, member] = await Promise.all([rpc(aCore, 'query', 'users:me', {}), rpc(bCore, 'query', 'users:me', {})]);
+    const [left, right] = await Promise.all([read(aCore), read(bCore)]);
+    if (!owner?._id || !member?._id || owner._id === member._id || member._id !== right.userId ||
+        !left.personId || !right.personId || left.personId === right.personId || member.name !== memberName) {
+      throw new Error('The activated app user is not the newly invited person');
+    }
+    await shot(b, 1280, 'real-distinct-member-signed-in', 'Up to date');
+    console.log('PASS: both devices caught up and B signed in with a distinct signed person and app user');
+
+    phase = 'issue from A appears on B';
+    const title = 'Change from the first device';
+    const issuePage = await createIssue(a, aCore, workspaceId, projectId, title);
+    const findIssue = () => issueIdByTitle(bCore, projectId, title);
+    await expect.poll(findIssue, { timeout: 40_000 }).toBeTruthy();
+    const issueRoute = `${issuePage}/${await findIssue()}`;
+    await b.goto(bCore.url + issueRoute);
+    await expect(b.getByText(title, { exact: true }).first()).toBeVisible();
+
+    phase = 'comment from B appears on A under B’s name';
+    const activity = (page) => page.getByRole('region', { name: 'Activity' });
+    const composer = activity(b).getByRole('textbox', { name: 'Leave a comment. @mention a person or an agent' });
+    const comment = 'New member reply from the second device';
+    await composer.fill(comment);
+    await press(activity(b), 'Send');
+    await expect(activity(b).getByText(comment, { exact: true })).toBeVisible();
+    await expect.poll(async () => {
+      const { page } = await rpc(aCore, 'query', 'issues:activity', {
+        issueId: await findIssue(), paginationOpts: { cursor: null, numItems: 20 },
+      });
+      return page.some(({ entry, author }) => entry.body === comment && author?.name === memberName);
+    }, { timeout: 45_000 }).toBe(true);
+    await a.goto(aCore.url + issueRoute);
+    const row = activity(a).getByRole('listitem').filter({ hasText: comment });
+    await expect(row.getByText(memberName, { exact: true })).toBeVisible();
+    await a.screenshot({ path: path.join(values.out, '1280-real-comment-from-b.png'), animations: 'disabled' });
+    console.log('PASS: A’s browser-created issue appeared on B and B’s browser-authored comment appeared on A under New Member');
+    return true;
+  } catch (error) {
+    await failure(phase, error, [['A', aCore], ['B', bCore]]);
+    return false;
+  }
+}
+
+async function samePersonPairing(browser, a, aCore, workspaceId, projectId, joinedCore) {
+  const pairCore = core('paired-receiving');
+  let c;
+  let phase = 'start fresh same-person pairing profile';
+  try {
+    await pairCore.start();
+    c = await tab(browser, pairCore, 1280);
+    await a.goto(aCore.url + ownerSettings(workspaceId));
+    await status(a, 'Up to date');
+    await settingsFromWelcome(c, pairCore);
+    await enroll(c, pairCore, '/settings', 'Pair this device');
+    await press(c, 'Cancel');
+    phase = 'pair the device and compare codes';
+    await pairPages(a, c);
+    phase = 'same-person pair catch-up';
+    await exchangeAddresses([aCore, pairCore, ...(joinedCore ? [joinedCore] : [])]);
+    await Promise.all([status(a, 'Up to date'), status(c, 'Up to date')]);
+    const [left, right] = await Promise.all([read(aCore), read(pairCore)]);
+    if (!left.personId || left.personId !== right.personId || !left.userId || left.userId !== right.userId) {
+      throw new Error('Pairing changed the signed person or app user');
+    }
+    await Promise.all([
+      shot(a, 1280, 'real-a-up-to-date', 'Up to date'),
+      shot(c, 1280, 'real-paired-device-up-to-date', 'Up to date'),
+    ]);
+    console.log('PASS: same-person pairing matched codes, caught up and retained A’s signed person and app user');
+    phase = 'issue from the paired source appears on the paired device';
+    const title = 'Change for the paired device';
+    const route = await createIssue(a, aCore, workspaceId, projectId, title);
+    await expect.poll(() => issueIdByTitle(pairCore, projectId, title), { timeout: 45_000 }).toBeTruthy();
+    await c.goto(pairCore.url + route);
+    await expect(c.getByText(title, { exact: true }).first()).toBeVisible();
+    console.log('PASS: the paired device showed a new issue from A');
+  } catch (error) {
+    const devices = [['pairing source', aCore], ['paired device', pairCore]];
+    if (joinedCore) devices.push(['invited member', joinedCore]);
+    await failure(phase, error, devices);
+  } finally {
+    await Promise.all([c?.close(), pairCore.stop()]);
+  }
+}
+
+async function seed(profile) {
+  await rpc(profile, 'mutation', 'users:ensure', { name: 'Sync Owner' });
+  const workspaceId = await rpc(profile, 'mutation', 'workspaces:create', { name: 'Studio workspace' });
+  const projectId = await rpc(profile, 'mutation', 'projects:create', { workspaceId, name: 'Follow-ups' });
+  return { workspaceId, projectId };
+}
+
+async function real(browser, aCore, bCore, workspaceId, projectId) {
+  const a = await tab(browser, aCore, 1280);
+  const b = await tab(browser, bCore, 1280);
+  try {
+    const admitted = await distinctMember(a, b, aCore, bCore, workspaceId, projectId);
+    if (admitted) {
+      await samePersonPairing(browser, a, aCore, workspaceId, projectId, bCore);
+      return;
     }
 
-    phase = 'loopback address exchange and catch-up';
-    const read = (core) => core.request('/api/sync', { action: 'status' }).then((reply) => reply.status);
-    for (const [profile, peer] of [[aCore, receiving], [receiving, aCore]]) {
-      await expect.poll(async () => !!(await read(peer)).address, { timeout: 30_000 }).toBe(true);
-      await profile.request('/api/sync', { action: 'peer', address: (await read(peer)).address });
+    // A failed admission can already have reserved a member and a peer on A. Test pairing on an
+    // independent source, with fresh local state, so the failed admission cannot block this check.
+    await Promise.all([a.close(), b.close(), aCore.stop(), bCore.stop()]);
+    const source = core('pair-only-source');
+    let page;
+    try {
+      await source.start();
+      const { workspaceId: pairWorkspace, projectId: pairProject } = await seed(source);
+      page = await tab(browser, source, 1280);
+      await enableSource(page, source, pairWorkspace);
+      await samePersonPairing(browser, page, source, pairWorkspace, pairProject);
+    } catch (error) {
+      await failure('prepare an independent pairing source', error, [['pairing source', source]]);
+    } finally {
+      await Promise.all([page?.close(), source.stop()]);
     }
-    await Promise.all([status(a, 'Up to date'), status(b, 'Up to date')]);
-    const [left, right] = await Promise.all([read(aCore), read(receiving)]);
-    if (!left.personId || !right.personId || (left.personId === right.personId) === invited) {
-      throw new Error('The activated identity did not match the type of admission');
-    }
-    const issuePage = `/w/${workspaceId}/p/${projectId}/issues`;
-    phase = 'create an issue and read it on the other device';
-    await a.goto(aCore.url + issuePage);
-    await a.getByRole('button', { name: /New issue/ }).first().click();
-    const title = 'Change from the first device';
-    await a.getByPlaceholder('Issue title').fill(title);
-    await a.getByPlaceholder('Issue title').press('Enter');
-    await expect(a.getByText(title, { exact: true }).first()).toBeVisible();
-    // Wait for a normal app query to agree before opening the same issues list on B.
-    await expect.poll(async () => {
-      try {
-        const list = await rpc(receiving, 'query', 'issues:list', { projectId });
-        return JSON.stringify(list).includes(title);
-      } catch {
-        return false;
-      }
-    }, { timeout: 40_000 }).toBe(true);
-    await b.goto(receiving.url + issuePage);
-    await expect(b.getByText(title, { exact: true }).first()).toBeVisible();
-    await Promise.all([a.goto(aCore.url + ownerRoute), b.goto(receiving.url + '/settings')]);
-    await Promise.all([status(a, 'Up to date'), status(b, 'Up to date')]);
-    await Promise.all([shot(a, 1280, 'real-a-up-to-date', 'Up to date'), shot(b, 1280, 'real-b-up-to-date', 'Up to date')]);
-    console.log('PASS: both browser profiles caught up and B showed a new issue entered on A');
-    if (!invited) process.exitCode = 2;
-  } catch (error) {
-    // Playwright's exception can quote a pasted value or include the page's text snapshot.
-    for (const [name, profile] of [['A', aCore], ['B', receiving]]) {
-      const reply = await profile.request('/api/sync', { action: 'status' }).catch(() => null);
-      console.log(`${name}: ${reply?.status.state ?? 'no status'} (${[...profile.retries].join(', ') || 'no sync retries'})`);
-    }
-    throw new Error(`Real sync journey failed during ${phase} (${error.name})`);
   } finally {
-    await Promise.all([a.close(), b.close(), receiving === bCore ? undefined : receiving.stop()]);
+    await Promise.all([a.close(), b.close()]);
   }
 }
 
@@ -478,9 +717,7 @@ const b = core('receiving');
 let browser;
 try {
   await Promise.all([a.start(), b.start()]);
-  await rpc(a, 'mutation', 'users:ensure', { name: 'Sync Owner' });
-  const workspaceId = await rpc(a, 'mutation', 'workspaces:create', { name: 'Studio workspace' });
-  const projectId = await rpc(a, 'mutation', 'projects:create', { workspaceId, name: 'Follow-ups' });
+  const { workspaceId, projectId } = await seed(a);
   browser = await chromium.launch({ headless: true });
   await (values.real ? real : screenshots)(browser, a, b, workspaceId, projectId);
 } finally {
