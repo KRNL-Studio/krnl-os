@@ -41,6 +41,12 @@ pub enum Domain {
     /// A key record: a scope key sealed to member devices, signed by the device that sealed it
     /// (krnl-sync).
     KeyRecord,
+    BackupControlReceipt,
+    BackupCheckpointReceipt,
+    BackupChallenge,
+    BackupRequest,
+    BackupAcknowledgement,
+    BackupAuthorityRetirement,
 }
 
 impl Domain {
@@ -55,6 +61,12 @@ impl Domain {
             Domain::PairApproval => b"krnl v1 pairing approval",
             Domain::Batch => b"krnl v1 sync batch",
             Domain::KeyRecord => b"krnl v1 key record",
+            Domain::BackupControlReceipt => b"krnl backup v1 control receipt",
+            Domain::BackupCheckpointReceipt => b"krnl backup v1 checkpoint receipt",
+            Domain::BackupChallenge => b"krnl backup v1 challenge",
+            Domain::BackupRequest => b"krnl backup v1 request",
+            Domain::BackupAuthorityRetirement => b"krnl native backup authority retirement v1",
+            Domain::BackupAcknowledgement => b"krnl native backup upgrade acknowledgement v1",
         }
     }
 }

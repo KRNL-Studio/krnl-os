@@ -3,7 +3,7 @@ use super::*;
 use krnl_identity::ScopePolicy;
 
 impl SyncHost {
-    pub(super) fn reduce_project_grant(&self, ctx: &Ctx, args: Value) -> AppResult<bool> {
+    pub(super) fn reduce_project_grant(&self, ctx: &Ctx, args: Value, epoch: u64) -> AppResult<bool> {
         let changed =
             self.sync
                 .author_scope_reduction(|state| {
@@ -11,7 +11,9 @@ impl SyncHost {
                     let (pin, workspace) = authority(state)?;
                     let (actor, actor_row) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
                     ensure!(
-                        pin.device == local.0 .0 && state.member(&actor).is_some_and(|m| m.role.can_admin()),
+                        pin.device == local.0 .0
+                            && pin.epoch == epoch
+                            && state.member(&actor).is_some_and(|m| m.role.can_admin()),
                         authority_unavailable()
                     );
                     let (user, project, before, after) = check_grant_change(ctx, workspace, actor_row, args)?;

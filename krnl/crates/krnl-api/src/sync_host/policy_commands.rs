@@ -76,7 +76,7 @@ impl SyncHost {
                 if found {
                     return Ok(Value::Null);
                 }
-                if self.reduce_project_grant(&ctx, args.clone())? {
+                if self.reduce_project_grant(&ctx, args.clone(), epoch)? {
                     super::save_member_change(&app, super::MemberChange::default(), owner, ACCESS_PATH, op.as_deref())?;
                     return Ok(Value::Null);
                 }

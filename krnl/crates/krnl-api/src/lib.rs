@@ -29,6 +29,8 @@ pub mod sync_authority;
 pub mod sync_control;
 pub mod sync_host;
 
+pub mod backup_host;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

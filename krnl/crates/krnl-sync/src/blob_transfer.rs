@@ -34,13 +34,63 @@ pub struct BlobManifest {
     pub frontier: Vec<Hash32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SignedBlobManifest {
     pub body: BlobManifest,
     pub signature: Sig,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     import_origin: Option<ImportOrigin>,
+}
+
+impl<'de> Deserialize<'de> for SignedBlobManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        if decoder.is_human_readable() {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Fields {
+                body: BlobManifest,
+                signature: Sig,
+                import_origin: Option<ImportOrigin>,
+            }
+            let Fields { body, signature, import_origin } = Fields::deserialize(decoder)?;
+            return Ok(Self { body, signature, import_origin });
+        }
+
+        // Postcard's sequences have no end marker. A native V2 record has two fields
+        // and the next byte already belongs to the next object in the checkpoint.
+        struct BinaryManifest;
+
+        impl<'de> serde::de::Visitor<'de> for BinaryManifest {
+            type Value = SignedBlobManifest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a signed V2 or V3 attachment manifest")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut fields: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                use serde::de::Error;
+
+                let body: BlobManifest = fields.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let signature = fields.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let import_origin = match body.format {
+                    krnl_core::sync_types::FORMAT => None,
+                    imported::IMPORTED_FORMAT => Some(
+                        fields
+                            .next_element::<Option<ImportOrigin>>()?
+                            .flatten()
+                            .ok_or_else(|| A::Error::custom("missing imported attachment origin"))?,
+                    ),
+                    _ => return Err(A::Error::custom("unsupported attachment manifest format")),
+                };
+                Ok(SignedBlobManifest { body, signature, import_origin })
+            }
+        }
+
+        decoder.deserialize_tuple(3, BinaryManifest)
+    }
 }
 
 fn signed_bytes(body: &BlobManifest, origin: Option<&ImportOrigin>) -> Result<Vec<u8>> {
@@ -349,6 +399,14 @@ mod tests {
             SignedBlobManifest::sign_with_origin(imported.clone(), Some(archive.clone()), &owner.device).unwrap();
         let encoded = serde_json::to_vec(&signed).unwrap();
         let parsed: SignedBlobManifest = serde_json::from_slice(&encoded).unwrap();
+        let legacy = postcard::to_stdvec(&(&manifest.body, &manifest.signature)).unwrap();
+        assert_eq!(postcard::to_stdvec(&manifest).unwrap(), legacy);
+        assert_eq!(postcard::from_bytes::<SignedBlobManifest>(&legacy).unwrap(), manifest);
+        let mixed = (vec![manifest.clone(), signed, manifest.clone()], [4u8, 5, 6]);
+        assert_eq!(
+            postcard::from_bytes::<(Vec<SignedBlobManifest>, [u8; 3])>(&postcard::to_stdvec(&mixed).unwrap()).unwrap(),
+            mixed
+        );
         assert_eq!(
             parsed
                 .authorize(&state, &opened, owner.device.id(), viewer.device.id(), claim_scope)

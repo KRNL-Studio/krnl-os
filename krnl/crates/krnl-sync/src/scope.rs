@@ -280,14 +280,18 @@ pub fn v2_stream(scope: &V2Scope) -> Vec<u8> {
 pub fn v2_signed_cuts(state: &State, scope: &V2Scope, author: DeviceId) -> Vec<(u64, Hash32)> {
     let mut cuts: Vec<_> =
         state.membership_cuts(author, v2_stream(scope)).iter().map(|cut| (cut.seq, cut.head)).collect();
-    if cuts.is_empty() && state.devices.get(&author).is_some_and(|device| device.removed) {
-        // Removal is permanent for this device. A signed removal that observed no prefix
-        // does not authorize any contribution from that stream.
+    let control_cut = state.shared_controls().and_then(|controls| {
+        controls.cuts.get(&CutStream { address: v2_address(scope), epoch: scope.epoch, device: author })
+    });
+    if cuts.is_empty()
+        && state.devices.get(&author).is_some_and(|device| device.removed)
+        && (control_cut.is_none() || !state.witnessed_device_removal(&author))
+    {
+        // An ordinary removal without a membership cut accepts no history, even
+        // when unrelated controls pinned this stream before removal.
         cuts.push((0, Hash32([0; 32])));
     }
-    if let Some(cut) = state.shared_controls().and_then(|controls| {
-        controls.cuts.get(&CutStream { address: v2_address(scope), epoch: scope.epoch, device: author })
-    }) {
+    if let Some(cut) = control_cut {
         let head = (cut.sequence, cut.head);
         if !cuts.contains(&head) {
             cuts.push(head);

@@ -512,6 +512,9 @@ fn start(
             app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
         },
         |_core, _control| {
+            if walk.is_none() {
+                _core.block_on(async { _control.install_backup(&profile) })?;
+            }
             #[cfg(unix)]
             if let Some(publication) = publication_for(walk, || arg("--public-ingress"))? {
                 use krnl_api::public_ingress::DesktopPublication;
@@ -611,6 +614,7 @@ fn remove_walk(profile: &WalkProfile) -> Result<()> {
     walk_profile::remove(&macos::account_home()?, profile, |profile, db| {
         profile.remove_database_key()?;
         profile.remove_device_root()?;
+        krnl_keys::BackupEntry::for_canonical_database(profile.name(), db)?.clear()?;
         krnl_keys::GitHubEntry::new(profile.name(), db)
             .remove()
             .map_err(|e| anyhow::anyhow!("could not remove the walk profile's GitHub credential: {e:?}"))

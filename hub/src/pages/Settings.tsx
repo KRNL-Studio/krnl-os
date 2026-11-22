@@ -43,6 +43,7 @@ import { Card } from '@/components/ui/card';
 import { SettingsSection as Section } from '@/pages/SettingsSection';
 import { WalkProfileAccount } from '@/pages/WalkProfileAccount';
 import { SettingsSync } from '@/sync/SettingsSync';
+import { SettingsBackup } from '@/backup/SettingsBackup';
 
 const TABS = [
   { key: 'general', label: 'General' },
@@ -144,6 +145,7 @@ function General() {
       )}
       {isAdmin(w) && <AgentTriage />}
       <SettingsSync workspace={{ id: w.workspace._id, owner: w.me.role === 'owner', admin: isAdmin(w) }} />
+      <SettingsBackup workspace={{ id: w.workspace._id, owner: w.me.role === 'owner' }} />
       <LeaveWorkspace />
       <DeleteWorkspace />
       <DeleteAccount />

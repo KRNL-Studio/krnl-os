@@ -26,6 +26,8 @@ use tokio::time::Instant;
 
 use crate::{sync_host::SyncHost, App, Identity};
 
+mod backup_controls;
+mod backup_tasks;
 mod enrollment;
 mod peer_sweep;
 mod removal;
@@ -67,6 +69,10 @@ struct Settings {
     opted_in: bool,
     paused: bool,
     left: bool,
+    #[serde(default)]
+    backup_restoring: bool,
+    #[serde(default)]
+    backup_restored: bool,
     #[serde(default)]
     workspace: Option<krnl_identity::WorkspaceId>,
     #[serde(default)]
@@ -195,6 +201,7 @@ type Withdrawal = Box<dyn Fn() + Send + Sync>;
 pub struct Control {
     pub app: Arc<App>,
     host: Option<Arc<SyncHost>>,
+    backup: backup_tasks::BackupTasks,
     status: watch::Sender<Status>,
     session: Mutex<Session>,
     work: Mutex<()>,
@@ -208,7 +215,12 @@ impl Control {
     /// a sync endpoint. Paused and terminal profiles remain inspectable through local controls.
     pub async fn open(app: Arc<App>, net: Net, configured: bool, rollout: bool) -> Result<Arc<Self>> {
         let settings: Settings = read_meta(&app.store, SETTINGS)?.unwrap_or_default();
-        let host = if settings.opted_in && !settings.left { Some(SyncHost::prepare(&app)?) } else { None };
+        let loopback = matches!(net.relays, Relays::Loopback);
+        let host = if settings.opted_in && !settings.left {
+            Some(SyncHost::prepare_with_hosted_backup(&app, !loopback)?)
+        } else {
+            None
+        };
         let (status, _) = watch::channel(Status {
             state: if settings.left { SyncState::Removed } else { SyncState::Off },
             opted_in: settings.opted_in,
@@ -220,21 +232,23 @@ impl Control {
             workspace_id: None,
             person_id: None,
             user_id: None,
-            active: !settings.left && settings.workspace.is_none(),
+            active: !settings.left && !settings.backup_restoring && settings.workspace.is_none(),
         });
         let control = Arc::new(Self {
             app,
             host,
+            backup: Default::default(),
             status,
             work: Mutex::new(()),
             requests: RwLock::new(()),
-            loopback: matches!(net.relays, Relays::Loopback),
+            loopback,
             withdrawal: Default::default(),
             session: Mutex::new(Session { settings, net, run: None, exchange: Default::default() }),
         });
         {
             let mut session = control.session.lock().await;
-            if control.host.is_some() {
+            control.resume_backup_shell(&mut session.settings)?;
+            if control.host.is_some() && !session.settings.backup_restoring {
                 let job = control.clone();
                 let mut settings = session.settings.clone();
                 session.settings = tokio::task::spawn_blocking(move || {
@@ -383,6 +397,7 @@ impl Control {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        self.stop_backup().await?;
         let mut session = self.session.lock().await;
         if session.settings.opted_in {
             self.status.send_modify(|s| s.active = false);
@@ -574,6 +589,7 @@ impl Control {
         let app_routes = crate::router(self.app.clone()).layer(middleware::from_fn_with_state(self.clone(), guard));
         let controls = Router::new()
             .route("/api/sync", post(control_request))
+            .route("/api/backup", post(backup_controls::request))
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(self.app.clone(), crate::local_only))

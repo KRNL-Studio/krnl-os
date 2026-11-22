@@ -17,6 +17,10 @@ pub struct BlobImportReceipt {
 }
 
 pub(super) fn check(w: &Read<'_>, spec: &SyncBlobSpec) -> Result<()> {
+    check_receipt(w, &spec.storage_id, &spec.workspace_id, spec.import.as_ref())
+}
+
+fn check_receipt(w: &Read<'_>, storage: &str, workspace: &str, expected: Option<&BlobImportReceipt>) -> Result<()> {
     let present: bool = w.conn().query_row(
         "select exists(select 1 from sqlite_schema where name = 'sync_blob_import_receipts_v1' and type = 'table')",
         [],
@@ -26,7 +30,7 @@ pub(super) fn check(w: &Read<'_>, spec: &SyncBlobSpec) -> Result<()> {
         w.conn()
             .query_row(
                 "select receipt from sync_blob_import_receipts_v1 where storage = ?1 and workspace = ?2",
-                [&spec.storage_id, &spec.workspace_id],
+                [storage, workspace],
                 |row| row.get::<_, String>(0),
             )
             .optional()?
@@ -35,12 +39,23 @@ pub(super) fn check(w: &Read<'_>, spec: &SyncBlobSpec) -> Result<()> {
     } else {
         None
     };
-    ensure!(saved == spec.import, "attachment import provenance differs from the published receipt");
+    ensure!(saved.as_ref() == expected, "attachment import provenance differs from the published receipt");
     Ok(())
 }
 
 pub(super) fn keep(w: &Write<'_>, spec: &SyncBlobSpec) -> Result<()> {
-    let Some(receipt) = &spec.import else { return check(w, spec) };
+    remember_blob_import(w, &spec.storage_id, &spec.workspace_id, &spec.manifest, spec.import.as_ref())
+}
+
+/// Persist archive provenance with bytes already authenticated by normal sync or checkpoint replay.
+pub(crate) fn remember_blob_import(
+    w: &Write<'_>,
+    storage: &str,
+    workspace: &str,
+    manifest: &[u8; 32],
+    receipt: Option<&BlobImportReceipt>,
+) -> Result<()> {
+    let Some(receipt) = receipt else { return check_receipt(w, storage, workspace, None) };
     ensure!(
         [Table::DocMedia, Table::IssueMedia, Table::BoardMedia].iter().any(|table| is_id_of(&receipt.claim, *table)),
         "invalid imported attachment claim"
@@ -53,7 +68,7 @@ pub(super) fn keep(w: &Write<'_>, spec: &SyncBlobSpec) -> Result<()> {
     )?;
     w.conn().execute(
         "insert into sync_blob_import_receipts_v1 values (?1, ?2, ?3, ?4) on conflict(storage) do nothing",
-        (&spec.storage_id, &spec.workspace_id, spec.manifest.as_slice(), serde_json::to_string(receipt)?),
+        (storage, workspace, manifest.as_slice(), serde_json::to_string(receipt)?),
     )?;
-    check(w, spec)
+    check_receipt(w, storage, workspace, Some(receipt))
 }

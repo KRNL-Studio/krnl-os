@@ -17,8 +17,7 @@ impl SyncHost {
     pub(super) fn move_runner_on_authority(&self, peer: EndpointId, epoch: u64, args: Value) -> AppResult<Value> {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let (value, writes) = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 ensure!(pin.device == self.profile.device.id().0 .0 && pin.epoch == epoch, authority_unavailable());
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;

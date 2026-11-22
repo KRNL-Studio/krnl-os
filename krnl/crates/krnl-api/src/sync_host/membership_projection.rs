@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::role_name;
 use crate::{access, functions::fields};
 
-pub(super) fn find_or_create(
+pub(crate) fn find_or_create(
     w: &Write,
     workspace: &str,
     user_row: &str,

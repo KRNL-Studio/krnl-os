@@ -33,7 +33,7 @@ use crate::functions::js::js_trim;
 use crate::{App, Identity};
 
 mod imported_sync;
-pub(crate) use imported_sync::BlobImportReceipt;
+pub(crate) use imported_sync::{remember_blob_import, BlobImportReceipt};
 
 // TS: hub/server/files.ts:12-21; hub/server/blobs.ts:16-20,239
 pub const SMALL_MAX_BYTES: usize = 4 * 1024 * 1024;

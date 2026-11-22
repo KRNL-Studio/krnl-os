@@ -47,8 +47,7 @@ impl SyncHost {
         .ok_or_else(|| AppError::BadArgs("Missing project ID".into()))?;
         let project = TypedRowId::new(Table::Projects, project.to_owned())?;
         let committed = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (principal, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;

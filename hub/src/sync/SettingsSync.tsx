@@ -3,6 +3,7 @@ import { Link, Navigate, useLocation } from 'react-router';
 import { useConvex } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import { useAuth } from '@/auth';
+import { SettingsBackup } from '@/backup/SettingsBackup';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
@@ -272,6 +273,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
     <AuthFrame className="max-w-lg">
       <div className="mb-6"><AuthHeading title="Settings" mark={false} /></div>
       {content}
+      <SettingsBackup />
       <Button variant="outline" render={<Link to={back} />}>{back === '/welcome' ? 'Back to welcome' : 'Back'}</Button>
     </AuthFrame>
   );
