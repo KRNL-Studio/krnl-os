@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from io import StringIO
+import runpy
 import time
 
 from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
@@ -12,7 +13,7 @@ from integrations import github_import_race, release_send_delete
 from release import release_evidence
 from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
 from support import (
-    HOST, api_barrier, assert_isolation, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
+    HOST, TOOLS, api_barrier, assert_isolation, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
     opted_in, provision, provision_seam, refused, require, status, user_is, wait_issue,
 )
 
@@ -141,11 +142,19 @@ def ambiguous_key(harness, workspace, project):
     wait_issue(a, second["id"], "Overlapping claim", harness.timeout)
     wait_issue(b, first["id"], "First claim", harness.timeout)
     api_barrier(harness, project, "ambiguous key")
+
+    def replacement(left):
+        keys = [core.rpc("query", "issues:get", {"issueId": second["id"]}, timeout=left)["key"]
+                for core in (a, b)]
+        return keys[0] if keys[0] == keys[1] and keys[0] != first["key"] else None
+
+    new_key = eventually("both replicas to project the signed replacement issue number", replacement, harness.timeout)
     for core in (a, b):
-        resolved = core.rpc("query", "keys:resolveIssue", {"workspaceId": workspace, "key": first["key"]})
-        require(resolved == first["id"],
-                f"{core.name} keys:resolveIssue expected the original claimant, got {resolved!r}")
-    return first["key"]
+        for key, wanted in ((first["key"], first["id"]), (new_key, second["id"]),
+                            (f"{first['key']}~{second['id']}", second["id"])):
+            resolved = core.rpc("query", "keys:resolveIssue", {"workspaceId": workspace, "key": key})
+            require(resolved == wanted, f"{core.name} keys:resolveIssue did not preserve {key}")
+    return first["key"], new_key
 
 
 def offline_convergence(run):
@@ -154,8 +163,9 @@ def offline_convergence(run):
             a, b = harness.a, harness.b
             owner, workspace, project, person, _ = provision(harness)
             attach_pair(harness, a, b, owner, person)
-            key = ambiguous_key(harness, workspace, project)
-            run.record("ambiguous bare issue key", "pass", f"both replicas resolved {key} to the original claimant")
+            old_key, new_key = ambiguous_key(harness, workspace, project)
+            run.record("signed issue key settlement", "pass",
+                       f"both replicas kept {old_key} with the original claimant and moved its rival to {new_key}")
             common = issue(a, project, "Common issue")
             page = a.rpc("mutation", "docs:create", {"workspaceId": workspace, "projectId": project, "title": "Metadata"})
             api_barrier(harness, project, "baseline")
@@ -225,7 +235,6 @@ def offline_convergence(run):
     if not run.args.profile_probe:
         run.record("accepted heads and outbox", "blocked",
                    "H3 status exposes neither signed stream heads nor outbox counters; run with --profile-probe")
-    run.record("issue key settlement", "blocked", "m-h2: issue-number settlement has no authority trigger")
     run.check("both placement delivery directions", ordered_placement, mode="through the test seam")
 
 
@@ -236,8 +245,9 @@ def exactly_one_start(run):
               source="krnl-api/src/sync_host/runner_move.rs")
     run.check("replica runner claim with its own device-local credential", lambda: replica_owned_runner(run),
               source="krnl-api/src/sync_host/runner_forward.rs:check_runner_key")
-    run.record("stale sweep and host handoff", "blocked",
-               "m-h2: runner authority handoff does not yet transfer the retired ledger for stale-sweep recovery")
+    handoff = runpy.run_path(str(TOOLS / "sync-native-authority-acceptance.py"))["transfer_runner_authority"]
+    run.check("signed runner authority handoff and retired ledger", lambda: handoff(run),
+              source="krnl-api/src/sync_host/runner_handoff.rs")
     run.check("human queue authority race, stable retry and stale rejection", lambda: human_queue_race(run),
               source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.check("human and agent work-queue attempt race", lambda: mixed_queue_race(run),

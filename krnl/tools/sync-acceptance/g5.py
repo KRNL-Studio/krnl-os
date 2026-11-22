@@ -99,7 +99,8 @@ class Client:
 
     def control(self, action, **args):
         # Enrollment creates and validates a new encrypted replica before returning.
-        timeout = self.startup_timeout if action in {"create", "pair_accept", "accept"} else 20
+        enrollment = action in {"create", "invite", "accept"} or action.startswith("pair_")
+        timeout = self.startup_timeout if enrollment else 20
         start = time.monotonic()
         try:
             http, body = self.request("http", method="POST", path="/api/sync", timeout=timeout,
@@ -163,7 +164,14 @@ def ready(core):
 
 def active(core):
     state = core.status()
-    return state["userId"] and state["address"]
+    if not state["userId"] or not state["address"]:
+        return False
+    try:
+        return core.rpc("query", "users:me")["_id"] == state["userId"]
+    except CheckError as error:
+        if "503 sync_profile_unavailable" in str(error):
+            return False
+        raise
 
 
 def title(core, row):
@@ -305,27 +313,21 @@ class Scenario:
         for sender, receiver in ((a, b), (b, a)):
             direction = f"{sender.side}-to-{receiver.side}"
             self.check(f"bidirectional work/{direction}", lambda: self.app_work(sender, receiver))
-        self.check("pause and restart", self.pause_and_restart)
         for sender, receiver in ((a, b), (b, a)):
             direction = f"{sender.side}-to-{receiver.side}"
             self.check(f"small attachment/{direction}", lambda: self.attachment(sender, receiver, 32 * 1024))
         self.check(f"500 edits/{a.side}-to-{b.side}", lambda: self.burst(a, b))
+        self.check("pause and restart", self.pause_and_restart)
         self.check(f"20 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 20 * 1024 * 1024))
 
     def app_work(self, sender, receiver):
         timeout = self.args.timeout
         marker = f"G5 authored by {sender.side}"
         issue = make_issue(sender, self.project, marker)
-        poll("issue on receiver", timeout, lambda: title(receiver, issue) == marker)
         updated = marker + " edited"
         sender.rpc("mutation", "issues:update", issueId=issue, title=updated)
-        poll("ordinary edit on receiver", timeout, lambda: title(receiver, issue) == updated)
         comment = marker + " comment"
         sender.rpc("mutation", "issues:comment", issueId=issue, body=comment)
-        poll("comment on receiver", timeout, lambda: any(
-            item["entry"].get("body") == comment
-            for item in receiver.rpc("query", "issues:activity", issueId=issue, paginationOpts=PAGE)["page"]
-        ))
         database = sender.rpc("mutation", "databases:create", workspaceId=self.workspace, projectId=self.project,
                               name=marker, properties=[{"id": "title", "name": "Name", "type": "title"}])
         row = sender.rpc("mutation", "databases:rowsAdd", databaseId=database, rows=[{"title": marker}])["ids"][0]
@@ -339,6 +341,12 @@ class Scenario:
                 raise
             return value and value["_id"] == row and value["values"]["title"] == marker
 
+        # Let these writes catch up together before checking each projection.
+        poll("ordinary edit on receiver", timeout, lambda: title(receiver, issue) == updated)
+        poll("comment on receiver", timeout, lambda: any(
+            item["entry"].get("body") == comment
+            for item in receiver.rpc("query", "issues:activity", issueId=issue, paginationOpts=PAGE)["page"]
+        ))
         poll("database row on receiver", timeout, reader)
 
     def pause_and_restart(self):
@@ -352,10 +360,15 @@ class Scenario:
             b.restart()
         finally:
             a.control("pause", paused=False)
-        poll("receiver sign-in after restart", timeout, lambda: active(b))
-        poll("source pause write reaches receiver", timeout, lambda: title(b, left) == "G5 paused source write")
-        poll("receiver pause write reaches source", timeout, lambda: title(a, right) == "G5 paused receiver write")
-        a.restart()
+        try:
+            poll("both authenticated app routes after the receiver restart and source resume",
+                 self.args.startup_timeout, lambda: active(a) and active(b))
+            poll("source pause write reaches receiver", timeout, lambda: title(b, left) == "G5 paused source write")
+            poll("receiver pause write reaches source", timeout, lambda: title(a, right) == "G5 paused receiver write")
+        finally:
+            a.restart()
+            poll("both authenticated app routes after the source restart",
+                 self.args.startup_timeout, lambda: active(a) and active(b))
         poll("both devices up to date after both restarts", timeout, lambda: ready(a) and ready(b))
         require(title(b, left) == "G5 paused source write" and title(a, right) == "G5 paused receiver write",
                 "a partition marker was lost after restart")
@@ -369,7 +382,6 @@ class Scenario:
             value = receiver.rpc("query", "docs:get", docId=doc)
             return value and value["doc"]["title"] == title_
 
-        poll("attachment page on receiver", self.args.timeout, page)
         result = sender.request("upload", doc=doc, size=size, marker=marker)
         storage = result["file"]
         begin = time.monotonic()
@@ -381,7 +393,9 @@ class Scenario:
             last = receiver.request("download", storage=storage)
             if last.get("ready"):
                 require(last == expected, "attachment bytes differed at the receiving host")
-                return {"bytes": size, "receipt_to_digest_seconds": round(time.monotonic() - begin, 3)}
+                require(page(), "the receiving host read bytes without their attachment page")
+                return {"bytes": size, "sha256": result["sha256"],
+                        "receipt_to_digest_seconds": round(time.monotonic() - begin, 3)}
             time.sleep(0.5)
         raise CheckError(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
                          f"within {self.args.blob_timeout:g}s after source finish; last {last}")
@@ -422,13 +436,16 @@ def run_case(args, run_root, label, source_side, mode, relay):
         stack.callback(rog.close)
         a, b = (mac, rog) if source_side == "mac" else (rog, mac)
         scenario = Scenario(args, label, logs, a, b, mode, relay)
-        before = time.time_ns()
-        remote = rog.request("clock")
-        after = time.time_ns()
-        scenario.result["clock_offset"] = {
-            "rog_minus_mac_ms": round((remote - (before + after) / 2) / 1e6, 3),
-            "uncertainty_ms": round((after - before) / 2e6, 3),
-        }
+        samples = []
+        for _ in range(5):
+            before = time.time_ns()
+            remote = rog.request("clock")
+            after = time.time_ns()
+            samples.append({
+                "rog_minus_mac_ms": round((remote - (before + after) / 2) / 1e6, 3),
+                "uncertainty_ms": round((after - before) / 2e6, 3),
+            })
+        scenario.result["clock_offset"] = min(samples, key=lambda sample: sample["uncertainty_ms"])
         scenario.exercise()
         for client in (mac, rog):
             client.request("stop")
@@ -466,6 +483,10 @@ def main():
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
     parser.add_argument("--admission", action="append", choices=("pair", "invite"))
+    parser.add_argument("--skip-case", action="append", default=[],
+                        choices=[f"{mode}-{source}-{admission}"
+                                 for mode in ("direct", "relay") for source in ("mac", "rog")
+                                 for admission in ("pair", "invite")])
     args = parser.parse_args()
     args.mac_core = args.mac_core.resolve(strict=True)
     if ROG_ROOT not in args.rog_core.parents or ".." in args.rog_core.parts:
@@ -491,6 +512,8 @@ def main():
         for source in args.source or ("mac", "rog"):
             for admission in args.admission or ("pair", "invite"):
                 label = f"{network}-{source}-{admission}"
+                if label in args.skip_case:
+                    continue
                 try:
                     result, logs = run_case(args, rog_root, label, source, admission, network == "relay")
                 except (CheckError, OSError, subprocess.SubprocessError, ValueError) as error:
@@ -512,7 +535,7 @@ def main():
             gate = f"FAIL {error}"
         (args.logs / "release-path-check.txt").write_text(gate + "\n")
         print(gate, flush=True)
-    return int(any(check["status"] != "pass" for row in rows for check in row["checks"]))
+    return int(not rows or any(check["status"] != "pass" for row in rows for check in row["checks"]))
 
 
 if __name__ == "__main__":

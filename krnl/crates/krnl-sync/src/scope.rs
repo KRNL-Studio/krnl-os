@@ -9,7 +9,7 @@ use krnl_core::sync_types::{Change, Feature, Field, Operation, Place, Scope as V
 use krnl_core::Table;
 use krnl_identity::log::replay_at;
 use krnl_identity::{
-    Control, ControlFeature, ControlPlace, CutStream, DeviceId, Entry, Hash32, PolicyAddress, Role, Signer, State,
+    ControlFeature, ControlPlace, CutStream, DeviceId, Entry, Hash32, PolicyAddress, Role, Signer, State,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -308,13 +308,10 @@ pub fn v2_epoch_birth(state: &State, log: &BTreeMap<Hash32, Entry>, scope: &V2Sc
     while hash != state.workspace.0 {
         let entry = log.get(&hash)?;
         let control = entry.control.as_ref()?;
-        match (entry.signer, &control.change) {
-            (Signer::Device(author), Control::SetPolicy { policy, .. })
-                if policy.address == address && policy.epoch == scope.epoch =>
-            {
+        if let Signer::Device(author) = entry.signer {
+            if control.change.policies().any(|policy| policy.address == address && policy.epoch == scope.epoch) {
                 birth = Some((hash, author));
             }
-            _ => {}
         }
         hash = control.predecessor;
     }

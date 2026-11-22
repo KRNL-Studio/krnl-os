@@ -40,7 +40,7 @@ use crate::store::SyncDb;
 
 mod imported_source;
 pub mod welcome_v2;
-pub use v2::{ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
+pub use v2::{MemberAccessChange, ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
 
 pub struct Profile {
     pub store: Store,
@@ -1064,7 +1064,7 @@ mod v2 {
     mod import_attachments;
     pub(super) mod removal;
 
-    pub use removal::RemovalTarget;
+    pub use removal::{MemberAccessChange, RemovalTarget};
 
     use super::welcome_v2::{Onboarding, WelcomeOnboarding, WelcomeV2};
     use super::*;
@@ -2293,31 +2293,7 @@ mod v2 {
                 "v2 profile is not active"
             );
             ensure!(!self.key_conflicted(scope)?, "scope epoch has competing keys; rotate to a new epoch");
-            let key = match make_v2_epoch_key(&state, &log, scope, &self.profile.device) {
-                Ok(key) => key,
-                Err(error) => {
-                    let route = V2HistoryRoute::Key(scope.clone(), self.profile.device.id());
-                    let Some(mut chunk) =
-                        self.db().v2_chunk(&route, Default::default(), crate::store::V2_FRAME_BYTES)?
-                    else {
-                        return Err(error);
-                    };
-                    let mut bytes = std::mem::take(&mut chunk.bytes);
-                    while bytes.len() < chunk.total {
-                        let part = self
-                            .db()
-                            .v2_chunk_by_hash(&route, chunk.hash, bytes.len(), crate::store::V2_FRAME_BYTES)?
-                            .context("historical wrap is missing a fragment")?;
-                        bytes.extend_from_slice(&part.bytes);
-                    }
-                    let wrap: SignedScopedWrap = postcard::from_bytes(&bytes)?;
-                    wrap.verify(&state, &log)?.context("historical wrap lacks its signed frontier")?.open(
-                        &state,
-                        &log,
-                        &self.profile.device,
-                    )?
-                }
-            };
+            let key = self.scope_key_for_publication(&state, &log, scope)?;
             let mut after = None;
             loop {
                 let page = wrap_v2_page(&state, &log, &key, &self.profile.device, after, 64)?;
@@ -2476,6 +2452,39 @@ mod v2 {
             )?
             .encrypt(target, base, keys)?;
             Ok((ciphertext, outbox))
+        }
+
+        fn scope_key_for_publication(
+            &self,
+            state: &State,
+            log: &BTreeMap<Hash32, Entry>,
+            scope: &Scope,
+        ) -> Result<crate::keys::ScopedEpochKey> {
+            Ok(match make_v2_epoch_key(state, log, scope, &self.profile.device) {
+                Ok(key) => key,
+                Err(error) => {
+                    let route = V2HistoryRoute::Key(scope.clone(), self.profile.device.id());
+                    let Some(mut chunk) =
+                        self.db().v2_chunk(&route, Default::default(), crate::store::V2_FRAME_BYTES)?
+                    else {
+                        return Err(error);
+                    };
+                    let mut bytes = std::mem::take(&mut chunk.bytes);
+                    while bytes.len() < chunk.total {
+                        let part = self
+                            .db()
+                            .v2_chunk_by_hash(&route, chunk.hash, bytes.len(), crate::store::V2_FRAME_BYTES)?
+                            .context("historical wrap is missing a fragment")?;
+                        bytes.extend_from_slice(&part.bytes);
+                    }
+                    let wrap: SignedScopedWrap = postcard::from_bytes(&bytes)?;
+                    wrap.verify(state, log)?.context("historical wrap lacks its signed frontier")?.open(
+                        state,
+                        log,
+                        &self.profile.device,
+                    )?
+                }
+            })
         }
 
         /// Seal one complete captured local transaction. Repeating after interruption either

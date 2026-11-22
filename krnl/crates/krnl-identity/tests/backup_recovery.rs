@@ -60,7 +60,8 @@ fn only_the_receipted_owner_transition_can_replace_the_authority() {
         20,
         &ControlRecord { predecessor, change: Control::Backup(Box::new(Change::Activate(opt_in))) },
         &owner.keys,
-    );
+    )
+    .unwrap();
     let activation_receipt = receipt(&state, &activate, ReceiptKind::Activate, &service);
     let witness = SignedEntry::from_backup_receipt(service.public(), activation_receipt.clone()).unwrap();
     log.entries.push(activate.clone());
@@ -94,7 +95,8 @@ fn only_the_receipted_owner_transition_can_replace_the_authority() {
             })),
         },
         &owner.keys,
-    );
+    )
+    .unwrap();
     let loser = new_device();
     let competing = SignedEntry::sign_witnessed_control(
         log.ws,
@@ -109,7 +111,8 @@ fn only_the_receipted_owner_transition_can_replace_the_authority() {
             })),
         },
         &owner.keys,
-    );
+    )
+    .unwrap();
     log.entries.extend([recovery.clone(), competing]);
     assert_eq!(log.state().controls.head, Some(activate.hash()));
     let mut recovered = receipt(&active, &recovery, ReceiptKind::Recover, &service);
@@ -171,7 +174,8 @@ fn a_terminal_disable_reopens_only_its_causal_legacy_frontier() {
             at,
             &ControlRecord { predecessor, change: Control::Backup(Box::new(Change::Activate(opt_in))) },
             &owner.keys,
-        );
+        )
+        .unwrap();
         let mut signed = receipt(state, &control, ReceiptKind::Activate, &service);
         signed.backup_id = backup_id;
         signed.generation = 1;
@@ -197,7 +201,8 @@ fn a_terminal_disable_reopens_only_its_causal_legacy_frontier() {
             )))),
         },
         &owner.device,
-    );
+    )
+    .unwrap();
     let verified = receipt(&active, &enrolled, ReceiptKind::Control, &service);
     log.entries.extend([enrolled, SignedEntry::from_backup_receipt(service.public(), verified).unwrap()]);
     let active = log.state();
@@ -212,7 +217,8 @@ fn a_terminal_disable_reopens_only_its_causal_legacy_frontier() {
             change: Control::Backup(Box::new(Change::Disable)),
         },
         &owner.keys,
-    );
+    )
+    .unwrap();
     let mut terminal = receipt(&active, &disable, ReceiptKind::Disable, &service);
     terminal.authority = None;
     terminal.signature = service.sign(Domain::BackupControlReceipt, &terminal.signing_bytes());

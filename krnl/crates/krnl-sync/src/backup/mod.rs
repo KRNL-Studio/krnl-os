@@ -61,7 +61,7 @@ impl Proposal {
             now_ms,
             &ControlRecord { predecessor, change },
             key,
-        );
+        )?;
         following.merges.push(successor);
         let request_id = krnl_identity::crypto::random32()[..16].try_into()?;
         Ok(Self { entries: following.merges, request_id })

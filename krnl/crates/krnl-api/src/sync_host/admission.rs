@@ -150,14 +150,18 @@ impl SyncHost {
             ensure!(invite.used_by.is_none(), replay_error(invite.used_by, join));
             ensure!(invite.expires_ms >= now_ms(), AdmissionError::Expired);
             ensure!(
-                !state.devices.contains_key(&recipient) && !state.members.contains_key(&join.user.user),
+                !state.devices.contains_key(&recipient) && state.member(&join.user.user).is_none(),
                 AdmissionError::DeviceReplay
             );
-            let user_row = match historical_member {
-                Some(member) => app.store.read(|r| historical::user_row(r, state, member))?,
-                None => TypedRowId::new(Table::Users, new_id(Table::Users))?,
+            let rejoining = state.controls.bindings.get(&join.user.user);
+            let user_row = match (historical_member, rejoining) {
+                (None, Some(row)) => TypedRowId::new(Table::Users, row.clone())?,
+                (Some(member), None) => app.store.read(|r| historical::user_row(r, state, member))?,
+                (None, None) => TypedRowId::new(Table::Users, new_id(Table::Users))?,
+                (Some(_), Some(_)) => return Err(AdmissionError::HistoricalMember.into()),
             };
-            let target = AdmissionTarget { request, user_row, historical: historical_member.is_some() };
+            let target =
+                AdmissionTarget { request, user_row, historical: historical_member.is_some() || rejoining.is_some() };
             let (receipt, change) = self.draft_admission(state, entries, join, baseline_scopes, target, welcome)?;
             app.store.write(|w| {
                 receipt.save(w, &key)?;
@@ -249,7 +253,9 @@ impl SyncHost {
             predecessor = previous_entry;
             entries.push(signed);
         };
-        append(Control::BindPrincipal { user: join.user.user, user_row: user_row.id().to_owned() });
+        if !state.controls.bindings.contains_key(&join.user.user) {
+            append(Control::BindPrincipal { user: join.user.user, user_row: user_row.id().to_owned() });
+        }
         for scope in scopes {
             let address = v2_address(scope);
             ensure!(

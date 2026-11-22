@@ -18,6 +18,7 @@ pub(super) enum PolicyIntent {
     Role,
     ProjectAccess,
     FolderAccess,
+    Leave,
 }
 
 impl PolicyIntent {
@@ -26,6 +27,7 @@ impl PolicyIntent {
             ROLE_PATH => Some(Self::Role),
             ACCESS_PATH => Some(Self::ProjectAccess),
             folder_access::PATH => Some(Self::FolderAccess),
+            super::removal::LEAVE_PATH => Some(Self::Leave),
             _ => None,
         }
     }
@@ -35,6 +37,7 @@ impl PolicyIntent {
             Self::Role => ROLE_PATH,
             Self::ProjectAccess => ACCESS_PATH,
             Self::FolderAccess => folder_access::PATH,
+            Self::Leave => super::removal::LEAVE_PATH,
         }
     }
 }
@@ -43,15 +46,15 @@ pub(super) fn valid_op_id(op: &str) -> bool {
     (16..=64).contains(&op.len()) && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-struct PolicyCaller<'a> {
-    workspace: &'a str,
-    row: &'a str,
+pub(super) struct PolicyCaller<'a> {
+    pub(super) workspace: &'a str,
+    pub(super) row: &'a str,
     device: DeviceId,
-    receipt_owner: String,
+    pub(super) receipt_owner: String,
 }
 
 impl SyncHost {
-    fn authorize_policy_caller<'a>(
+    pub(super) fn authorize_policy_caller<'a>(
         &self,
         app: &App,
         state: &'a State,
@@ -126,31 +129,12 @@ impl SyncHost {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let _membership = self.membership.lock().unwrap();
         self.finish_member_change(&app)?;
-        if matches!(intent, PolicyIntent::ProjectAccess) {
-            let is_local = self
-                .sync
-                .with_active_policy(|state| {
-                    let (pin, _) = authority(state)?;
-                    let local = self.profile.device.id();
-                    Ok(pin.device == local.0 .0
-                        && pin.epoch == epoch
-                        && state.device_by_endpoint(peer.as_bytes()).is_some_and(|peer| peer.card.device == local))
-                })
-                .map_err(crate::rpc::app_error)?;
-            if is_local {
-                let owner = &app.identity.token_identifier;
-                let found = app
-                    .store
-                    .read(|r| op.as_deref().map_or(Ok(false), |op| member_receipt(r, owner, op, ACCESS_PATH)))?;
-                let ctx = Ctx::new(&app, &app.identity);
-                if found {
-                    return Ok(Value::Null);
-                }
-                if self.reduce_project_grant(&ctx, args.clone(), epoch)? {
-                    super::save_member_change(&app, super::MemberChange::default(), owner, ACCESS_PATH, op.as_deref())?;
-                    return Ok(Value::Null);
-                }
+        match intent {
+            PolicyIntent::Role | PolicyIntent::ProjectAccess => {
+                return self.change_member_access(&app, peer, epoch, intent.path(), op.as_deref(), args);
             }
+            PolicyIntent::Leave => return self.leave_on_authority(&app, peer, epoch, op.as_deref(), args),
+            PolicyIntent::FolderAccess => {}
         }
         if matches!(intent, PolicyIntent::FolderAccess)
             && self.reduce_folder_grant(&app, peer, epoch, op.as_deref(), args.clone())?
@@ -164,13 +148,8 @@ impl SyncHost {
                     return Ok(());
                 };
                 let ctx = Ctx::new(&app, &app.identity).with_signed_user(caller.row);
-                let change = match intent {
-                    PolicyIntent::Role => self.draft_role(state, &ctx, caller.workspace, caller.row, args)?,
-                    PolicyIntent::ProjectAccess => self.draft_grant(state, &ctx, caller.workspace, caller.row, args)?,
-                    PolicyIntent::FolderAccess => {
-                        self.draft_folder_access(state, &ctx, caller.workspace, caller.row, caller.device, args)?
-                    }
-                };
+                let change =
+                    self.draft_folder_access(state, &ctx, caller.workspace, caller.row, caller.device, args)?;
                 super::save_member_change(&app, change, &caller.receipt_owner, path, op.as_deref())
             })
             .map_err(crate::rpc::app_error)?;

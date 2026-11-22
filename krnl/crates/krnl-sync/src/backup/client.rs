@@ -1169,7 +1169,7 @@ mod tests {
             1234,
             &ControlRecord { predecessor: receipt.predecessor, change: Control::Backup(Box::new(Change::Disable)) },
             &owner,
-        );
+        )?;
         let proposal = Proposal { entries: vec![transition], request_id: id.0 };
         assert_eq!(
             hex::encode(sha256(&postcard::to_stdvec(&proposal)?)),
