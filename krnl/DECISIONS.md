@@ -1696,3 +1696,13 @@ the route answers `unavailable` and both schedules refuse with `reauth`.
 
 Deleting the local profile deletes only what is on this computer. The hosted account and its sign-in
 stay, so `accountDeletion:deleteLogin` and the WorkOS call it makes are left out of the core.
+
+## 22 Nov 2026: two-device sync release evidence
+
+The opt-in gate uses the production `krnl-serve` controls to exercise isolated
+encrypted profiles. The H2 test seam can supply a missing control for a named
+check. Cases with missing prerequisites remain blocked and the gate exits
+nonzero. A passing transport smoke or single-device comparison cannot clear an
+unverified hosted scenario. D9's device-local queues remain part of the local
+projection assertions. The release procedure and external evidence requirements
+are in `krnl/tools/sync-acceptance/RELEASE.md`.

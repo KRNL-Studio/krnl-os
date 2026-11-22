@@ -127,6 +127,24 @@ pub enum SyncState {
     UpgradeRequired,
 }
 
+#[derive(Default)]
+struct RoundProgress {
+    more: bool,
+    changed: bool,
+}
+
+impl RoundProgress {
+    fn state(&self, previous: SyncState, active: bool) -> SyncState {
+        // An empty continuation is part of polling. Keep the result of the last complete
+        // sweep visible until this sweep actually starts delivering or sealing changes.
+        if !active || (self.more && (self.changed || previous != SyncState::UpToDate)) {
+            SyncState::CatchingUp
+        } else {
+            SyncState::UpToDate
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -380,7 +398,7 @@ impl Control {
                         tracing::warn!(%error, "could not start the sync endpoint");
                         self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
                         failures += 1;
-                        if wait(&mut stopped, backoff(failures)).await {
+                        if wait(&mut stopped, retry_delay(failures, rand::random())).await {
                             break;
                         }
                         continue;
@@ -389,11 +407,10 @@ impl Control {
             }
             match self.round(&mut settings, &mut stopped).await {
                 Ok(None) => break,
-                Ok(Some(more)) => {
+                Ok(Some(progress)) => {
                     failures = 0;
-                    let state = if more || !self.status().active { SyncState::CatchingUp } else { SyncState::UpToDate };
-                    self.status.send_modify(|s| s.state = state);
-                    if wait(&mut stopped, if more { Duration::from_millis(25) } else { IDLE }).await {
+                    self.status.send_modify(|s| s.state = progress.state(s.state, s.active));
+                    if wait(&mut stopped, if progress.more { Duration::from_millis(25) } else { IDLE }).await {
                         break;
                     }
                 }
@@ -404,7 +421,7 @@ impl Control {
                     }
                     self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
                     failures = failures.saturating_add(1);
-                    if wait(&mut stopped, backoff(failures)).await {
+                    if wait(&mut stopped, retry_delay(failures, rand::random())).await {
                         break;
                     }
                 }
@@ -425,7 +442,7 @@ impl Control {
         self: &Arc<Self>,
         settings: &mut Settings,
         stopped: &mut watch::Receiver<bool>,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<RoundProgress>> {
         let _work = tokio::select! {
             lock = self.work.lock() => lock,
             _ = stopped.changed() => return Ok(None),
@@ -435,7 +452,7 @@ impl Control {
         let (phase, peers, sealed) = tokio::task::spawn_blocking(move || {
             let phase = job.refresh(&snapshot)?;
             if matches!(job.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
-                return Ok::<_, anyhow::Error>((phase, Vec::new(), Ok(false)));
+                return Ok::<_, anyhow::Error>((phase, Vec::new(), Ok(RoundProgress::default())));
             }
             let host = job.host()?;
             let state = job.signed(&snapshot)?.context("signed workspace is missing")?;
@@ -449,7 +466,7 @@ impl Control {
                 crate::scheduler::start(&job.app);
                 seal_round(host)
             } else {
-                Ok(false)
+                Ok(RoundProgress::default())
             };
             Ok((phase, peers, sealed))
         })
@@ -462,11 +479,11 @@ impl Control {
             settings.peers = current.peers;
         }
         let host = self.host()?;
-        let (mut more, mut error) = match sealed {
-            Ok(more) => (more, None),
-            Err(error) => (false, Some(error)),
+        let (mut round, mut error) = match sealed {
+            Ok(progress) => (progress, None),
+            Err(error) => (RoundProgress::default(), Some(error)),
         };
-        more |= phase != Onboarding::Active;
+        round.more |= phase != Onboarding::Active;
         for peer in peers {
             let addr = match settings.peers.get(&peer) {
                 Some(known) => known.clone(),
@@ -481,7 +498,10 @@ impl Control {
                 _ = stopped.changed() => return Ok(None),
             };
             match result {
-                Ok(progress) => more |= progress.more || progress.committed > 0,
+                Ok(progress) => {
+                    round.changed |= progress.committed > 0;
+                    round.more |= progress.more || progress.committed > 0;
+                }
                 Err(failed) => error = Some(failed),
             }
             if let Some(terminal) = self.terminal(settings)? {
@@ -492,7 +512,7 @@ impl Control {
         if let Some(error) = error {
             return Err(error);
         }
-        Ok(Some(more))
+        Ok(Some(round))
     }
 
     pub fn serve_on(self: &Arc<Self>, listener: TcpListener) -> Result<(u16, JoinHandle<()>)> {
@@ -519,17 +539,27 @@ impl Control {
     }
 }
 
-fn seal_round(host: &SyncHost) -> Result<bool> {
-    for _ in 0..BUDGET {
+fn seal_round(host: &SyncHost) -> Result<RoundProgress> {
+    for sealed in 0..BUDGET {
         if host.seal_next()?.is_none() {
-            return Ok(false);
+            return Ok(RoundProgress { more: false, changed: sealed != 0 });
         }
     }
-    Ok(true)
+    Ok(RoundProgress { more: true, changed: true })
 }
 
 fn backoff(failures: u32) -> Duration {
     IDLE.saturating_mul(1 << failures.saturating_sub(1).min(6)).min(MAX_BACKOFF)
+}
+
+// Both sides can try to acquire the same peer lease at once. Vary the bounded retry delay
+// so two profiles in that state do not repeatedly dial on the same schedule.
+fn retry_delay(failures: u32, entropy: u64) -> Duration {
+    let base = backoff(failures);
+    let first = base.min(MAX_BACKOFF / 2);
+    let last = base.saturating_mul(2).min(MAX_BACKOFF);
+    let range_ms = (last - first).as_millis() as u64;
+    first + Duration::from_millis(entropy % (range_ms + 1))
 }
 
 async fn wait(stopped: &mut watch::Receiver<bool>, duration: Duration) -> bool {
@@ -710,6 +740,27 @@ mod tests {
         assert!(control.session.lock().await.run.is_none());
         assert!(control.status().address.is_none());
         assert_eq!(control.status().state, SyncState::Off);
+    }
+
+    #[test]
+    fn sync_empty_poll_pages_keep_an_active_profile_up_to_date() {
+        let empty_continuation = RoundProgress { more: true, changed: false };
+        let changed_continuation = RoundProgress { more: true, changed: true };
+        assert_eq!(empty_continuation.state(SyncState::UpToDate, true), SyncState::UpToDate);
+        assert_eq!(empty_continuation.state(SyncState::OfflineRetrying, true), SyncState::CatchingUp);
+        assert_eq!(changed_continuation.state(SyncState::UpToDate, true), SyncState::CatchingUp);
+        assert_eq!(RoundProgress::default().state(SyncState::CatchingUp, true), SyncState::UpToDate);
+        assert_eq!(RoundProgress::default().state(SyncState::CatchingUp, false), SyncState::CatchingUp);
+    }
+
+    #[test]
+    fn sync_retry_jitter_separates_peers_even_at_the_retry_cap() {
+        assert_eq!(retry_delay(1, 0), Duration::from_millis(500));
+        assert_eq!(retry_delay(1, 500), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, 0), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, 1_000), Duration::from_secs(2));
+        assert_eq!(retry_delay(u32::MAX, 0), Duration::from_secs(15));
+        assert_eq!(retry_delay(u32::MAX, 15_000), MAX_BACKOFF);
     }
 
     #[test]

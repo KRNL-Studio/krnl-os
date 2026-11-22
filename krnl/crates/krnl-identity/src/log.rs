@@ -930,6 +930,8 @@ pub struct Member {
     /// The entry that let them in last (the first entry, or an admit). Everything they write must
     /// follow it.
     pub admitted_by: Hash32,
+    /// The signed creation time of that membership.
+    pub admitted_at_ms: u64,
     /// The entry since which they have been an owner or admin without a break, if they are one.
     /// What they do as one must follow it, so nothing signed before a promotion counts after it.
     pub admin_since: Option<Hash32>,
@@ -1819,6 +1821,7 @@ impl Run {
                 role: Role::Owner,
                 removed: false,
                 admitted_by: *hash,
+                admitted_at_ms: entry.at_ms,
                 admin_since: Some(*hash),
                 owner_since: Some(*hash),
             };
@@ -1922,6 +1925,7 @@ impl Run {
                     role: invited,
                     removed: false,
                     admitted_by: *hash,
+                    admitted_at_ms: entry.at_ms,
                     admin_since: invited.can_admin().then_some(*hash),
                     owner_since: None,
                 };

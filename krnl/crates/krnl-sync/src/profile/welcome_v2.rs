@@ -23,13 +23,15 @@ use crate::invite::InviteLink;
 use crate::scope::v2_export_operation;
 use crate::store::SyncDb;
 
-/// The shared welcome carries only the workspace descriptor and bound public user profiles.
+/// The shared welcome carries the workspace descriptor, bound public user profiles and native owner projection.
 pub fn common_baseline_row(
     read: &Read<'_>,
     row: TypedRowId,
     origin: BaselineOriginV2,
 ) -> Result<Option<BaselineRowV2>> {
-    if !matches!(row.table(), Table::Workspaces | Table::Users) {
+    if !(matches!(row.table(), Table::Workspaces | Table::Users)
+        || row.table() == Table::Members && origin == BaselineOriginV2::Legacy)
+    {
         return Ok(None);
     }
     let Some(mut row) = read.baseline_row_v2(row, origin, |_| true)? else { return Ok(None) };
@@ -38,6 +40,16 @@ pub fn common_baseline_row(
 }
 
 fn common_field(table: Table, op: &Operation) -> bool {
+    if table == Table::Members {
+        return match &op.change {
+            Change::Set { field: Field::Column(field), value } => match field.as_str() {
+                "_creationTime" => value.as_f64().is_some_and(|time| time >= 0.0),
+                "workspaceId" | "userId" | "kind" | "role" | "name" => value.is_string(),
+                _ => false,
+            },
+            _ => false,
+        };
+    }
     v2_export_operation(table, op).as_ref() == Some(op)
         && match &op.change {
             Change::Set { field: Field::Column(field), value } => match (table, field.as_str()) {
@@ -64,10 +76,17 @@ pub(super) fn validate_common_baseline(
             Change::Set { field: Field::Column(field), .. } if field == column)
         })
     };
+    let mut saw_member = false;
     for row in &page.rows {
         let common = match row.row.table() {
             Table::Workspaces => row.row == pin.workspace_row,
             Table::Users => state.controls.bindings.values().any(|bound| bound == row.row.id()),
+            Table::Members => {
+                ensure!(!saw_member, "common baseline repeats the native owner projection");
+                saw_member = true;
+                check_native_owner_projection(read, state, pin, row)?;
+                true
+            }
             _ => false,
         };
         ensure!(common, "row is outside the common onboarding scope");
@@ -92,6 +111,38 @@ pub(super) fn validate_common_baseline(
             }
         }
     }
+    Ok(())
+}
+
+// Projects and data use encrypted scope seeds. The original owner's Members ID must travel
+// with the common descriptor: existing issue authors and assignees already reference it.
+fn check_native_owner_projection(read: &Read<'_>, state: &State, pin: &WelcomeV2, row: &BaselineRowV2) -> Result<()> {
+    ensure!(pin.origin.is_none() && row.origin == BaselineOriginV2::Legacy, "owner projection must be native");
+    let owner = state
+        .members
+        .values()
+        .find(|member| member.admitted_by == state.workspace.0)
+        .context("common baseline has no signed genesis owner")?;
+    let user = state.controls.bindings.get(&owner.card.user).context("genesis owner has no signed binding")?;
+    let field = |name: &str| {
+        row.operations.iter().find_map(|op| match &op.change {
+            Change::Set { field: Field::Column(field), value } if field == name => value.as_str(),
+            _ => None,
+        })
+    };
+    ensure!(
+        field("workspaceId") == Some(pin.workspace_row.id())
+            && field("userId") == Some(user.as_str())
+            && field("kind") == Some("human")
+            && field("role") == Some("owner")
+            && field("name").is_some(),
+        "common owner projection differs from the signed workspace or owner"
+    );
+    let local = read.first(
+        Table::Members,
+        &[("workspaceId", serde_json::json!(pin.workspace_row.id())), ("userId", serde_json::json!(user))],
+    )?;
+    ensure!(local.is_none_or(|doc| doc["_id"] == row.row.id()), "common baseline repeats the native owner projection");
     Ok(())
 }
 

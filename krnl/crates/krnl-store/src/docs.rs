@@ -891,6 +891,23 @@ impl<'c> Write<'c> {
         })
     }
 
+    /// Create the display row for a new signed principal at its reserved Users ID.
+    /// The host verifies the signed binding before calling this captured native write.
+    pub fn insert_admitted_user(&self, row: &TypedRowId, name: &str) -> Result<()> {
+        ensure!(row.table() == Table::Users, "an admitted principal needs a Users ID");
+        ensure!(
+            !self.local_projection.get() && self.sync_capture_device_v2()?.is_some(),
+            "principal creation requires native sync capture"
+        );
+        self.insert_moved_as(
+            Table::Users,
+            row.id(),
+            self.created(),
+            Doc::from_iter([("name".to_owned(), Value::String(name.to_owned()))]),
+            None,
+        )
+    }
+
     /// A row that moves into its table from elsewhere on this device, with the id and creation time it
     /// had there: a row krnl-import kept aside in `importedRows` before the core had its table. It is
     /// written and logged as `insert` writes a new row, so sync sends it on like any other. Refused when
@@ -2165,6 +2182,42 @@ mod tests {
         assert_eq!(stored, r#"{"archivedAt":null,"values":{"cell":[1,"ab"]}}"#);
         store.write(|w| w.replace(table, &id, fields)).unwrap();
         assert_eq!(store.ops_since(0, 100).unwrap(), after);
+    }
+
+    #[test]
+    fn admitted_user_is_captured_without_opening_the_import_guard() {
+        let store = Store::open(&temp_db("admitted-user"), &rand::random()).unwrap();
+        let user = TypedRowId::new(Table::Users, new_id(Table::Users)).unwrap();
+        let issue = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
+        assert!(store.write(|w| w.insert_admitted_user(&user, "New person")).is_err());
+        let device = rand::random();
+        store.write(|w| w.enable_sync_capture_v2(device)).unwrap();
+        store
+            .write(|w| {
+                for row in [&user, &issue] {
+                    let refused = w.insert_moved(row.table(), row.id(), 1.0, obj(json!({"name":"Kept"})));
+                    assert!(refused.unwrap_err().to_string().contains("verified import origin"));
+                }
+                assert!(w.insert_admitted_user(&issue, "Wrong table").is_err());
+                assert!(w.project_locally(|w| w.insert_admitted_user(&user, "Not captured")).is_err());
+                w.insert_admitted_user(&user, "New person")?;
+                assert!(w.insert_admitted_user(&user, "Duplicate").is_err());
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|r| {
+                let row = r.get(Table::Users, user.id())?.unwrap();
+                assert_eq!(row["name"], "New person");
+                let txs = r.sync_outbox_v2(0, 10)?;
+                let mutations: Vec<_> = txs.values().flatten().collect();
+                assert_eq!(mutations.len(), 1);
+                assert_eq!(mutations[0].mutation.row, user);
+                assert!(matches!(mutations[0].mutation.origin, RowOrigin::Created { .. }));
+                assert!(mutations[0].before.is_none());
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// A row with no U+0000 is stored byte for byte as before, and nothing in it is rewritten.
