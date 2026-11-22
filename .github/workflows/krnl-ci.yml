@@ -97,6 +97,10 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --workspace --exclude krnl-desktop --all-targets --locked -- -D warnings
+      # The runner's release builds it by itself, so a feature another crate happens to switch on for the
+      # whole workspace is not there. The workspace build above cannot see that.
+      - name: The runner alone, as its release builds it
+        run: cargo check -p krnld --locked
       - name: Test
         run: cargo test --workspace --exclude krnl-desktop --locked
       - name: The side-by-side build, which serves several people
