@@ -12,6 +12,9 @@ krnl-store.workspace = true
 krnl-keys.workspace = true
 krnl-mcp.workspace = true
 krnl-docs.workspace = true
+krnl-identity = { path = "../krnl-identity" }
+krnl-sync = { path = "../krnl-sync" }
+iroh = "1.4"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -56,7 +59,7 @@ nix = { version = "=0.31.3", default-features = false, features = ["time"] }
 [features]
 # Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).
 # Off by default; krnl-desktop refuses to compile with it.
-test-identities = []
+test-identities = ["krnl-sync/test-identities"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

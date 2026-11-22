@@ -1,6 +1,6 @@
 //! Resolve native v2 mutations using independently admitted rows and signed policy.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use krnl_core::parents::{sync_relations, SyncDependency};
@@ -27,10 +27,20 @@ pub trait AdmissionView {
     fn epoch(&self, place: &Place, feature: Feature) -> Option<u64>;
     fn restricted_folder(&self, folder: &TypedRowId) -> bool;
     fn is_bound_user(&self, user: &TypedRowId) -> bool;
-    /// True if every reader of `source` can also read `target` at this frontier.
-    fn audience_can_read(&self, source: &Scope, target: &Scope) -> bool;
+    /// Outbound planning can protect a reference. Receive permits it only with matching
+    /// independently authenticated target-scope protection.
+    fn allows_protected_reference(&self, _row: &TypedRowId, _field: &str, _scope: &Scope) -> bool {
+        false
+    }
+    fn protected_target_scope(&self, _row: &TypedRowId, _field: &str) -> Option<Scope> {
+        None
+    }
     /// The scope of an admitted attachment manifest. The v2 data stream never routes _storage rows.
     fn attachment_scope(&self, id: &TypedRowId) -> Option<Scope>;
+    fn attachment_scope_for(&self, id: &TypedRowId, _claim: &TypedRowId, _scope: &Scope) -> Result<Option<Scope>> {
+        Ok(self.attachment_scope(id))
+    }
+
     /// Computed cells are device-local projections. The database schema decides which keys they use.
     fn computed_cell(&self, candidate: &Doc, key: &str) -> Result<bool>;
     /// Proof of an optional target's audience, even if its body is unavailable on this replica.
@@ -53,6 +63,7 @@ pub struct AdmittedRoute {
     pub scope: Scope,
     /// Optional targets that may be shown only as unavailable until they arrive locally.
     pub unavailable: Vec<&'static str>,
+    pub(crate) protected: BTreeMap<&'static str, Scope>,
 }
 
 type Decision<T> = std::result::Result<T, AdmissionError>;
@@ -161,6 +172,10 @@ fn inherited(
 
 fn resolve(view: &impl AdmissionView, row: &TypedRowId, doc: &Doc) -> Decision<Route> {
     resolve_at(view, row, doc, 0, row)
+}
+
+pub(crate) fn routed_scope(view: &impl AdmissionView, row: &TypedRowId, doc: &Doc) -> Decision<Scope> {
+    resolve(view, row, doc)?.scope(view)
 }
 
 fn resolve_at(
@@ -291,8 +306,10 @@ fn relations(
     doc: &Doc,
     route: &Route,
     scope: &Scope,
-) -> Decision<Vec<&'static str>> {
+    mutation: &RowMutation,
+) -> Decision<(Vec<&'static str>, BTreeMap<&'static str, Scope>)> {
     let mut unavailable = Vec::new();
+    let mut protected = BTreeMap::new();
     for relation in sync_relations(row.table()) {
         let target = link(doc, relation.field, relation.table)?;
         let Some(target) = target else {
@@ -304,52 +321,68 @@ fn relations(
         if target == *row {
             return Err(AdmissionError::Refused("row is its own parent"));
         }
+        let will_export = mutation.operations.iter().any(|op| {
+            matches!(
+                &op.change, Change::Set { field: Field::Column(field), .. } if field == relation.field
+            )
+        });
         let target_scope = if target.table() == Table::Storage {
-            view.attachment_scope(&target).ok_or(AdmissionError::MissingRow(target))?
+            view.attachment_scope_for(&target, row, scope)
+                .map_err(AdmissionError::Store)?
+                .ok_or(AdmissionError::MissingRow(target))?
         } else {
             let parent = match view.row(&target).map_err(AdmissionError::Store)? {
-                RowState::Live(doc) => doc,
+                RowState::Live(doc) => Ok(doc),
                 RowState::Missing | RowState::Tombstoned if relation.dependency == SyncDependency::Placeholder => {
                     let expected = view
-                        .optional_target_scope(&target)
+                        .protected_target_scope(row, relation.field)
+                        .or_else(|| view.optional_target_scope(&target))
                         .ok_or_else(|| AdmissionError::MissingRow(target.clone()))?;
-                    if expected.workspace != scope.workspace || !view.audience_can_read(scope, &expected) {
-                        return Err(AdmissionError::Refused("optional reference targets a different audience"));
-                    }
                     unavailable.push(relation.field);
-                    continue;
+                    Err(expected)
                 }
                 RowState::Missing => return Err(AdmissionError::MissingRow(target)),
                 RowState::Tombstoned => return Err(AdmissionError::Refused("required relation was deleted")),
             };
-            if relation.same_container.is_some_and(|field| doc.get(field) != parent.get(field)) {
-                return Err(AdmissionError::Refused("reference belongs to another container"));
+            match parent {
+                Ok(parent) => {
+                    if relation.same_container.is_some_and(|field| doc.get(field) != parent.get(field)) {
+                        return Err(AdmissionError::Refused("reference belongs to another container"));
+                    }
+                    if matches!(row.table(), Table::BoardComments | Table::Messages)
+                        && relation.field == if row.table() == Table::BoardComments { "threadId" } else { "parentId" }
+                        && link(&parent, relation.field, relation.table)?.is_some()
+                    {
+                        return Err(AdmissionError::Refused("reply references another reply"));
+                    }
+                    if matches!(row.table(), Table::DatabaseRows | Table::Issues) && relation.field == "parentId" {
+                        check_parent_chain(view, row, doc, (&target, &parent), relation.same_container)?;
+                    }
+                    if target.table() == Table::Members {
+                        // This is an admitted projection of a signed principal, with no data-stream scope.
+                        workspace_ok(view, &target, &parent)?;
+                        continue;
+                    }
+                    let parent = resolve(view, &target, &parent)?;
+                    if row.table() == Table::Pins && route.project != parent.project {
+                        return Err(AdmissionError::Refused("pin and site belong to different projects"));
+                    }
+                    parent.scope(view)?
+                }
+                Err(expected) => expected,
             }
-            if matches!(row.table(), Table::BoardComments | Table::Messages)
-                && relation.field == if row.table() == Table::BoardComments { "threadId" } else { "parentId" }
-                && link(&parent, relation.field, relation.table)?.is_some()
-            {
-                return Err(AdmissionError::Refused("reply references another reply"));
-            }
-            if matches!(row.table(), Table::DatabaseRows | Table::Issues) && relation.field == "parentId" {
-                check_parent_chain(view, row, doc, (&target, &parent), relation.same_container)?;
-            }
-            if target.table() == Table::Members {
-                // This is an admitted projection of a signed principal, with no data-stream scope.
-                workspace_ok(view, &target, &parent)?;
-                continue;
-            }
-            let parent = resolve(view, &target, &parent)?;
-            if row.table() == Table::Pins && route.project != parent.project {
-                return Err(AdmissionError::Refused("pin and site belong to different projects"));
-            }
-            parent.scope(view)?
         };
-        if target_scope.workspace != scope.workspace || !view.audience_can_read(scope, &target_scope) {
-            return Err(AdmissionError::Refused("reference targets a different audience"));
+        if target_scope.workspace != scope.workspace {
+            return Err(AdmissionError::Refused("reference targets a different workspace"));
+        }
+        if target_scope != *scope && will_export {
+            if !view.allows_protected_reference(row, relation.field, &target_scope) {
+                return Err(AdmissionError::Refused("cross-scope reference needs separate protection"));
+            }
+            protected.insert(relation.field, target_scope);
         }
     }
-    Ok(unavailable)
+    Ok((unavailable, protected))
 }
 
 /// Apply only placement-affecting column operations to the candidate. The caller supplies the
@@ -477,11 +510,11 @@ pub fn admit_row(
     {
         return Err(AdmissionError::Refused("row placement does not match its scope claims"));
     }
-    let unavailable = match (after, next) {
-        (Some(doc), Some(route)) => relations(view, row, &doc, &route, envelope)?,
-        _ => Vec::new(),
+    let (unavailable, protected) = match (after, next) {
+        (Some(doc), Some(route)) => relations(view, row, &doc, &route, envelope, mutation)?,
+        _ => (Vec::new(), BTreeMap::new()),
     };
-    Ok(AdmittedRoute { scope: envelope.clone(), unavailable })
+    Ok(AdmittedRoute { scope: envelope.clone(), unavailable, protected })
 }
 
 #[cfg(test)]
@@ -500,7 +533,7 @@ mod tests {
         gone: BTreeSet<TypedRowId>,
         restricted: BTreeSet<TypedRowId>,
         known_optional: BTreeMap<TypedRowId, Scope>,
-        readable: BTreeSet<(Scope, Scope)>,
+        protected_target: Option<Scope>,
     }
 
     impl View {
@@ -513,7 +546,7 @@ mod tests {
                 gone: BTreeSet::new(),
                 restricted: BTreeSet::new(),
                 known_optional: BTreeMap::new(),
-                readable: BTreeSet::new(),
+                protected_target: None,
             }
         }
 
@@ -548,9 +581,11 @@ mod tests {
         fn is_bound_user(&self, _: &TypedRowId) -> bool {
             false
         }
-        fn audience_can_read(&self, source: &Scope, target: &Scope) -> bool {
-            source == target || self.readable.contains(&(source.clone(), target.clone()))
+
+        fn allows_protected_reference(&self, _: &TypedRowId, _: &str, target: &Scope) -> bool {
+            self.protected_target.as_ref() == Some(target)
         }
+
         fn attachment_scope(&self, _: &TypedRowId) -> Option<Scope> {
             None
         }
@@ -687,7 +722,7 @@ mod tests {
         record.insert("folderId".into(), json!(folder.id()));
         view.rows.insert(site, record);
         assert!(matches!(admit_row(&view, &pin, None, &scope), Err(AdmissionError::Refused(_))));
-        view.readable.insert((scope.clone(), nested));
+        view.protected_target = Some(nested);
         assert!(admit_row(&view, &pin, None, &scope).is_ok());
     }
 

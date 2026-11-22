@@ -1,9 +1,11 @@
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowDownWideNarrow,
+  ArrowLeft,
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Columns3,
   Eye,
@@ -717,6 +719,19 @@ function PanelButton({
   );
 }
 
+// The toolbar's end (New and the template chooser) gives its room to search below 640px (tableViews.css).
+const narrowToolbar = '(max-width: 639px)';
+function useNarrowToolbar() {
+  return useSyncExternalStore(
+    (change) => {
+      const query = window.matchMedia(narrowToolbar);
+      query.addEventListener('change', change);
+      return () => query.removeEventListener('change', change);
+    },
+    () => window.matchMedia(narrowToolbar).matches,
+  );
+}
+
 export function ViewControls({
   properties,
   members,
@@ -727,6 +742,7 @@ export function ViewControls({
   setSearch,
   type = 'table',
   actions,
+  templateChoices,
   trailing,
   matched,
   totalRows,
@@ -737,7 +753,8 @@ export function ViewControls({
   /** Adds a property to the database, from the Properties panel. Only for someone who may change its properties. */
   onAddProperty?: () => void;
   type?: ViewType;
-  actions?: ReactNode;
+  actions?: (templates: ReactNode) => ReactNode;
+  templateChoices?: ReactNode;
   trailing?: ReactNode;
   /**
    * On a phone, the bottom bar: Filter and Sort move there, and this node (New row) sits beside them.
@@ -757,6 +774,12 @@ export function ViewControls({
   totalRows?: number;
 }) {
   const [panel, setPanel] = useState<string | null>(null);
+  const [actionsPage, setActionsPage] = useState<'templates' | 'actions' | null>(null);
+  const actionPageItem = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (actionsPage) actionPageItem.current?.focus();
+  }, [actionsPage]);
+  const narrowToolbar = useNarrowToolbar();
   const mobile = useIsMobile();
   const visible = config.visibleProperties ?? properties.map((p) => p.id);
   const filterCount = countConditions(config.filters);
@@ -841,7 +864,11 @@ export function ViewControls({
               />
             )}
           </PanelButton>
-          <DropdownMenu>
+          <DropdownMenu
+            onOpenChange={(open) => {
+              if (!open) setActionsPage(null);
+            }}
+          >
             <DropdownMenuTrigger
               render={<Button variant="outline" size="icon-sm" />}
               aria-label="Database actions"
@@ -850,12 +877,30 @@ export function ViewControls({
               <MoreHorizontal />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-56">
-              <DropdownMenuItem onClick={() => setPanel('View settings')}>
-                <Settings2 />
-                View settings
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              {actions}
+              {actionsPage === 'templates' && narrowToolbar && templateChoices ? (
+                <>
+                  <DropdownMenuItem ref={actionPageItem} closeOnClick={false} onClick={() => setActionsPage('actions')}>
+                    <ArrowLeft />
+                    Back to database actions
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  {templateChoices}
+                </>
+              ) : (
+                <>
+                  <DropdownMenuItem onClick={() => setPanel('View settings')}>
+                    <Settings2 />
+                    View settings
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  {actions?.(narrowToolbar && templateChoices ? (
+                    <DropdownMenuItem ref={actionPageItem} closeOnClick={false} onClick={() => setActionsPage('templates')}>
+                      Templates
+                      <ChevronRight className="ml-auto" />
+                    </DropdownMenuItem>
+                  ) : null)}
+                </>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>

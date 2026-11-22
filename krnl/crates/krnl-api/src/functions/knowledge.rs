@@ -22,7 +22,7 @@ pub(crate) use edit::{move_for, update_metadata_for};
 mod page;
 pub(crate) use page::{page_for, PageArgs};
 pub(crate) mod search;
-mod transfer;
+pub(crate) mod transfer;
 pub(crate) use transfer::{export_page_for, import_document_for, ImportArgs};
 #[cfg(test)]
 pub(crate) use transfer::{AFTER_EXPORT_LIVE, AFTER_IMPORT_MEMBER};
@@ -216,6 +216,25 @@ pub(crate) fn refresh_links_for(w: &Write, doc_id: &str, markdown: &str, blocks:
 #[allow(dead_code)]
 pub(crate) fn move_in_signed_scope(ctx: &Ctx, w: &Write, args: Value, scope: &edit::MoveScope<'_>) -> AppResult<Value> {
     edit::move_rpc(ctx, w, args, Some(scope))
+}
+
+/// The authority host supplies the member from its authenticated signed principal.
+pub(crate) fn move_in_signed_scope_for_member(
+    ctx: &Ctx,
+    w: &Write,
+    member: &Doc,
+    raw: Value,
+    scope: &edit::MoveScope<'_>,
+) -> AppResult<Value> {
+    let a: edit::MoveArgs = args(raw)?;
+    id_arg(&a.doc_id, Table::Docs, "docId")?;
+    if let Some(parent) = &a.parent_id {
+        id_arg(parent, Table::Docs, "parentId")?;
+    }
+    if let Some(Some(folder)) = &a.folder_id {
+        id_arg(folder, Table::Folders, "folderId")?;
+    }
+    edit::move_with_scopes(ctx, w, member, a, Some(scope))
 }
 
 /// Rebuild the local metadata projection after committed sync apply or cut repair.

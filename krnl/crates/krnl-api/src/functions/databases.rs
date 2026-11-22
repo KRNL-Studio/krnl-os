@@ -1029,6 +1029,7 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     let mut changes: Vec<Value> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     let mut originals: HashMap<String, Map<String, Value>> = HashMap::new();
+    let shared = w.sync_capture_device_v2()?.is_some();
     let batch_time = now_ms();
     let now = js_number(batch_time);
     let row_count = row_count(&database);
@@ -1052,11 +1053,7 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
                 }
                 validate_cell(&title, &input[&title_id])?;
                 let sequence = next_sequence + fresh.len() as f64;
-                let id = krnl_core::new_id(Table::DatabaseRows);
-                let row = json!({
-                    "_id": id,
-                    // TS: hub/convex/databases.ts:502
-                    "_creationTime": js_number(batch_time + i as f64 / 1000.0),
+                let mut row = json!({
                     "workspaceId": me["workspaceId"],
                     "databaseId": database_id,
                     "values": {},
@@ -1068,6 +1065,19 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
                     "archived": false,
                     "searchText": "",
                 });
+                // Shared rows need a native origin. Allocate it inside this write so a later
+                // validation failure rolls back the row and its captured mutation together.
+                let id = if shared {
+                    let id = w.insert(Table::DatabaseRows, fields(row))?;
+                    row = Value::Object(w.get(Table::DatabaseRows, &id)?.expect("just inserted a row"));
+                    id
+                } else {
+                    let id = krnl_core::new_id(Table::DatabaseRows);
+                    row["_id"] = json!(id);
+                    // TS: hub/convex/databases.ts:502
+                    row["_creationTime"] = js_number(batch_time + i as f64 / 1000.0);
+                    id
+                };
                 fresh.push(id.clone());
                 changes.push(json!({
                     "workspaceId": me["workspaceId"], "databaseId": database_id, "rowId": id, "propertyId": "__created",
@@ -1117,18 +1127,20 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         rows_by_id.insert(id.clone(), row);
         ids.push(id);
     }
-    // TS: hub/convex/databases.ts:554-557. Carry the staged id and creation time into the store and sync.
-    for id in &fresh {
-        let row = rows_by_id[id].as_object().expect("a staged row");
-        let created = row["_creationTime"].as_f64().expect("a staged creation time");
-        w.insert_moved(Table::DatabaseRows, id, created, row.clone())?;
+    // TS: hub/convex/databases.ts:554-557. Standalone rows keep their staged creation times.
+    if !shared {
+        for id in &fresh {
+            let row = rows_by_id[id].as_object().expect("a staged row");
+            let created = row["_creationTime"].as_f64().expect("a staged creation time");
+            w.insert_moved(Table::DatabaseRows, id, created, row.clone())?;
+        }
     }
-    let existing: Vec<Doc> = staged
+    let replacements: Vec<Doc> = staged
         .iter()
-        .filter(|id| !fresh.contains(id))
+        .filter(|id| shared || !fresh.contains(id))
         .map(|id| rows_by_id[id].as_object().cloned().unwrap_or_default())
         .collect();
-    replace_documents(w, Table::DatabaseRows, &existing)?;
+    replace_documents(w, Table::DatabaseRows, &replacements)?;
     for id in &staged {
         let row = &rows_by_id[id];
         let empty = Map::new();

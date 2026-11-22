@@ -463,6 +463,9 @@ pub(crate) fn set_folder_access(
     if !is_admin(&decider_for(ctx, w, me, Decision::Decide)?) {
         return Err(forbidden("Only an owner or admin can choose who sees a folder"));
     }
+    if super::doc_content::shared_workspace(w, str_of(&f, "workspaceId"))? {
+        return Err(AppError::app("unavailable", "Changing a shared folder's audience requires signed scope grants"));
+    }
     let Some(members) = members else {
         w.patch(Table::Folders, folder_id, fields(json!({ "restrictedTo": null })))?;
         return Ok(());

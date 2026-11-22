@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use krnl_api::{App, Identity};
+use krnl_api::{sync_control, App, Identity};
 use krnl_keys::{KeySource, WalkProfile};
 use krnl_store::{DbLock, Store};
 use startup::{At, Failure, Step};
@@ -250,7 +250,10 @@ async fn show_in_window(handle: tauri::AppHandle, origin: String, path: String) 
 /// The core's own async runtime, so a start that fails once the core is serving can stop it: dropping
 /// this ends its tasks (the server, the scheduler), which lets go of the database, its lock and the
 /// port. On Tauri's runtime they would run on until the process ends.
-struct Core(Option<tokio::runtime::Runtime>);
+struct Core {
+    runtime: Option<tokio::runtime::Runtime>,
+    sync: Option<Arc<sync_control::Control>>,
+}
 
 impl Core {
     fn start() -> Result<Self> {
@@ -259,11 +262,19 @@ impl Core {
             .thread_name("krnl-core")
             .build()
             .context("starting the core's threads")?;
-        Ok(Core(Some(runtime)))
+        Ok(Self { runtime: Some(runtime), sync: None })
     }
 
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
-        self.0.as_ref().expect("the runtime goes only when the core is dropped").block_on(future)
+        self.runtime.as_ref().expect("the runtime goes only when the core is dropped").block_on(future)
+    }
+
+    fn stop_sync(&self) {
+        if let Some(control) = &self.sync {
+            if let Err(error) = self.block_on(control.shutdown()) {
+                tracing::warn!(%error, "could not stop the sync profile");
+            }
+        }
     }
 }
 
@@ -273,7 +284,10 @@ impl Drop for Core {
     /// to finish, so the database is closed rather than cut off mid-write when the failed app exits. One
     /// that takes longer is left to run.
     fn drop(&mut self) {
-        let Some(runtime) = self.0.take() else { return };
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.stop_sync();
+        }
+        let Some(runtime) = self.runtime.take() else { return };
         // The wait blocks the thread, which tokio refuses inside async code: there it lets go at once.
         let in_async = tokio::runtime::Handle::try_current().is_ok();
         if in_async {
@@ -357,22 +371,40 @@ fn start_core(
     store: Store,
     ui: Option<PathBuf>,
     started: Instant,
+    profile: Option<&str>,
     configure: impl FnOnce(&mut App, &str),
 ) -> Result<Running, Failure> {
     let identity =
         Identity { token_identifier: format!("local|{}", store.device()), name: os_name(), email: String::new() };
     let name = identity.name.clone();
-    let core = Core::start()?;
+    let mut core = Core::start()?;
     let (listener, port) = core.block_on(listen(store.path()))?;
     let origin = format!("http://127.0.0.1:{port}");
-    let mut app = App::new(store, identity, ui);
+    let mut app = match profile {
+        Some(profile) => sync_control::build_app(store, identity, ui, |dir, create| {
+            let keys = KeySource::Keychain { profile: profile.to_owned() };
+            sync_control::device_root(&keys, dir, create)
+        })?,
+        None => App::new(store, identity, ui),
+    };
     app.started = started;
     // MCP connections on this computer are bound to this address (D7).
     app.set_mcp_origin(&origin);
     configure(&mut app, &origin);
     let app = Arc::new(app);
     // The server task runs until the core stops (`Core`); its handle is not needed.
-    let (_, _task) = core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
+    if profile.is_some() {
+        let control = core.block_on(sync_control::Control::open(
+            app.clone(),
+            Default::default(),
+            true,
+            sync_control::rollout_enabled(),
+        ))?;
+        core.sync = Some(control.clone());
+        core.block_on(async { control.serve_on(listener) })?;
+    } else {
+        core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
+    }
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     Ok(Running { core, app, origin, name })
 }
@@ -397,6 +429,9 @@ fn start(
     let (Opened { db, store, link }, profile) =
         open_profile_database(walk, standard, started, krnl_keys::database_key_for)?;
     if let Some(file) = walk.is_none().then(|| arg("--import")).flatten() {
+        if sync_control::has_opted_in(&store)? {
+            return Err(anyhow::anyhow!("import before opting in to sync").into());
+        }
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
         let report = krnl_import::import(&store, Path::new(&file), &email).at(Step::Files(PathBuf::from(&file)))?;
         print!("{report}");
@@ -417,19 +452,20 @@ fn start(
     } else {
         "the UI is not built: run `npm run build:desktop` in hub/"
     })?;
-    let Running { core, app, origin, name } = start_core(store, Some(ui), started, |app, origin| {
-        if let Err(error) = window_theme::allow(&handle, origin) {
-            tracing::warn!(%error, "could not enable the native window theme");
-        }
-        native_auth::install(app);
-        app.install_github_device(
-            option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
-            krnl_keys::GitHubEntry::new(&profile, &db),
-            open_github_browser,
-        );
-        let (opener_handle, opener_origin) = (handle.clone(), origin.to_owned());
-        app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
-    })?;
+    let Running { core, app, origin, name } =
+        start_core(store, Some(ui), started, walk.is_none().then_some(profile.as_str()), |app, origin| {
+            if let Err(error) = window_theme::allow(&handle, origin) {
+                tracing::warn!(%error, "could not enable the native window theme");
+            }
+            native_auth::install(app);
+            app.install_github_device(
+                option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
+                krnl_keys::GitHubEntry::new(&profile, &db),
+                open_github_browser,
+            );
+            let (opener_handle, opener_origin) = (handle.clone(), origin.to_owned());
+            app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
+        })?;
     #[cfg(feature = "smoke")]
     if walk.is_none() {
         smoke::announce(&origin, &app.token);
@@ -478,7 +514,14 @@ fn run_shell(walk: Option<WalkShell>, windows: usize, started: Instant) -> Resul
         })
         .build(context)
         .context("building the app")?;
-    app.run(|handle, event| startup::on_event(handle, &event));
+    app.run(|handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(core) = handle.try_state::<Core>() {
+                core.stop_sync();
+            }
+        }
+        startup::on_event(handle, &event);
+    });
     Ok(())
 }
 
@@ -531,7 +574,7 @@ fn walk_headless(profile: WalkProfile, home: &Path, started: Instant) -> Result<
             krnl_keys::database_key_for(&KeySource::Hex("19".repeat(32)), db)
         },
     )?;
-    let running = start_core(opened.store, None, started, |_, _| {})?;
+    let running = start_core(opened.store, None, started, None, |_, _| {})?;
     println!("{}: {} at {}", walk.profile.name(), opened.db.display(), running.origin);
     Ok(())
 }
@@ -606,7 +649,7 @@ mod tests {
         let home = Scratch::new("walk-core");
         let fake_standard = home.path().join("standard.db");
         let standard = open(&fake_standard, 2).unwrap();
-        let standard = start_core(standard.store, None, Instant::now(), |_, _| {}).unwrap();
+        let standard = start_core(standard.store, None, Instant::now(), None, |_, _| {}).unwrap();
         let profile = WalkProfile::parse("walk-core").unwrap();
         let active = walk_profile::acquire(home.path(), &profile).unwrap();
         assert!(walk_profile::acquire(home.path(), &profile).is_err());
@@ -623,7 +666,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(account, "walk-core");
-        let running = start_core(opened.store, None, Instant::now(), |_, _| {}).unwrap();
+        let running = start_core(opened.store, None, Instant::now(), None, |_, _| {}).unwrap();
         assert_ne!(running.origin, standard.origin);
         assert!(walk.data.join("krnl.db.krnl-lock").is_file());
         assert!(walk.data.join("krnl.db.port").is_file());

@@ -115,7 +115,8 @@ fn a_service_file_krnld_did_not_write_is_left_alone() {
         return;
     }
     let exe = Path::new(env!("CARGO_BIN_EXE_krnld"));
-    let home = temp_dir("service-home");
+    // Leave room for k/krnld.sock within Darwin's 103-byte socket path.
+    let home = temp_dir("svc");
     let name = service_name("alien");
     let file = if cfg!(target_os = "macos") {
         home.join(format!("Library/LaunchAgents/studio.krnl.{name}.plist"))

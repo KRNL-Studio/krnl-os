@@ -389,11 +389,23 @@ fn target_of(w: &Write, member_id: &str) -> AppResult<Doc> {
 
 // TS: hub/convex/members.ts:180
 pub fn set_role(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    set_role_rpc(ctx, w, a, false)
+}
+
+pub(crate) fn validate_member_role(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    set_role_rpc(ctx, w, a, true)
+}
+
+fn set_role_rpc(ctx: &Ctx, w: &Write, a: Value, signed_trial: bool) -> AppResult<Value> {
     let SetRoleArgs { member_id, role: to } = args(a)?;
     id_arg(&member_id, Table::Members, "memberId")?;
     let target = target_of(w, &member_id)?;
     let me = require_member(ctx, w, str_of(&target, "workspaceId"))?;
-    set_role_for(ctx, w, &me, &target, to)?;
+    if signed_trial {
+        apply_role_for(ctx, w, &me, &target, to)?;
+    } else {
+        set_role_for(ctx, w, &me, &target, to)?;
+    }
     Ok(Value::Null)
 }
 
@@ -410,6 +422,14 @@ struct SetAccessArgs {
 /// Set what a member can do in one room (no project: the whole workspace).
 // TS: hub/convex/members.ts:192
 pub fn set_access(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    set_access_rpc(ctx, w, a, false)
+}
+
+pub(crate) fn validate_member_access(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    set_access_rpc(ctx, w, a, true)
+}
+
+fn set_access_rpc(ctx: &Ctx, w: &Write, a: Value, signed_trial: bool) -> AppResult<Value> {
     let SetAccessArgs { member_id, project_id, perms } = args(a)?;
     id_arg(&member_id, Table::Members, "memberId")?;
     if let Some(p) = &project_id {
@@ -417,7 +437,11 @@ pub fn set_access(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let target = target_of(w, &member_id)?;
     let me = require_member(ctx, w, str_of(&target, "workspaceId"))?;
-    set_access_for(ctx, w, &me, &target, project_id.as_deref(), perms.map(Perms::from))?;
+    if signed_trial {
+        apply_access_for(ctx, w, &me, &target, project_id.as_deref(), perms.map(Perms::from))?;
+    } else {
+        set_access_for(ctx, w, &me, &target, project_id.as_deref(), perms.map(Perms::from))?;
+    }
     Ok(Value::Null)
 }
 
@@ -548,6 +572,11 @@ fn decider_over(ctx: &Ctx, r: &Read, me: &Doc, target: &Doc, refused: &str) -> A
 
 // TS: hub/convex/members.ts:261
 pub(crate) fn set_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Role) -> AppResult<()> {
+    require_signed_change(w, target, "Changing a shared role requires a signed membership change")?;
+    apply_role_for(ctx, w, me, target, to)
+}
+
+fn apply_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Role) -> AppResult<()> {
     let decider = decider_over(ctx, w, me, target, "Only an owner or admin can change roles")?;
     if (to == Role::Owner || role(target) == "owner") && role(&decider) != "owner" {
         return Err(forbidden("Only an owner can make or unmake owners"));
@@ -564,6 +593,18 @@ pub(crate) fn set_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Rol
 
 // TS: hub/convex/members.ts:269
 pub(crate) fn set_access_for(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    target: &Doc,
+    project_id: Option<&str>,
+    perms: Option<Perms>,
+) -> AppResult<()> {
+    require_signed_change(w, target, "Changing shared access requires signed scope grants")?;
+    apply_access_for(ctx, w, me, target, project_id, perms)
+}
+
+fn apply_access_for(
     ctx: &Ctx,
     w: &Write,
     me: &Doc,
@@ -708,6 +749,7 @@ pub(crate) fn merge_agents(
 /// dev mode sign-ins; and runs they asked for that have not started.
 // TS: hub/convex/members.ts:367
 fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
+    require_signed_change(w, m, "Removing a shared member requires signed stream cuts")?;
     let member_id = id(m);
     mark_removed(w, m)?;
     let now = js_number(now_ms());
@@ -785,6 +827,13 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
         }
     }
     fail_asked(w, m, now)
+}
+
+fn require_signed_change(w: &Write, target: &Doc, message: &'static str) -> AppResult<()> {
+    if kind(target) == "human" && super::doc_content::shared_workspace(w, str_of(target, "workspaceId"))? {
+        return Err(AppError::app("unavailable", message));
+    }
+    Ok(())
 }
 
 /// Fails queued runs the departing member requested or started. TS: hub/convex/members.ts:434

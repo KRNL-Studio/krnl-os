@@ -38,7 +38,7 @@ use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
 
 pub use docs::{refuse_nul, strip_nul, CapturedV2Mutation, Doc, Order, Page, Tracked};
-pub use index::{Cursor, Index, IndexRange};
+pub use index::{held_run, Cursor, Index, IndexRange};
 pub use numbers::{
     ASSIGNMENT as ISSUE_NUMBER_ASSIGNMENT, ISSUED as ISSUE_NUMBER_ISSUED, REDIRECT as ISSUE_NUMBER_REDIRECT,
 };
@@ -382,10 +382,12 @@ impl<'c> Write<'c> {
         let Some(doc) = doc else { return Ok(()) };
         let mut link =
             self.conn().prepare_cached("insert or ignore into sync_parent_links_v2 values (?1, ?2, ?3, ?4)")?;
-        for (field, table_name) in krnl_core::parents::parents(row.table().name()) {
-            let Some(id) = doc.get(*field).and_then(serde_json::Value::as_str) else { continue };
-            let Some(parent) = krnl_core::table_number_of(id).and_then(Table::from_number) else { continue };
-            if parent.name() == *table_name && krnl_core::id::is_id_of(id, parent) {
+        let legacy = krnl_core::parents::parents(row.table().name())
+            .iter()
+            .filter_map(|&(field, name)| Some((field, Table::from_number(krnl_core::parents::number_of(name)?)?)));
+        for (field, parent) in legacy.chain(krnl_core::parents::sync_material_parents(row.table())) {
+            let Some(id) = doc.get(field).and_then(serde_json::Value::as_str) else { continue };
+            if krnl_core::id::is_id_of(id, parent) {
                 link.execute((child.0, child.1, parent.number(), id))?;
             }
         }

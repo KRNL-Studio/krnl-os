@@ -17,6 +17,7 @@ use axum::routing::post;
 use axum::Router;
 use krnl_core::{AppError, AppResult};
 use krnl_mcp::{header_text, js_space, CallError, OAuthOperation, Principal};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -57,7 +58,8 @@ const RICH: [&str; 6] =
 const DOCS_TOOLS: [&str; 6] = ["docs_list", "docs_get", "docs_check", "stale_list", "facts_get", "facts_usage"];
 
 /// The calling Claude Code or Codex session, as the MCP server on a device sends it (liveSessions.ts `SESSION`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Session {
     pub cli: String,
     pub id: String,
@@ -79,7 +81,7 @@ pub struct Dispatch<'a> {
 }
 
 /// What the dispatcher answers (TS `Reply`): a result, or the app's refusal with its HTTP status.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum Reply {
     Result(Value),
     Refused {
@@ -98,7 +100,7 @@ fn refused(code: &str, message: impl Into<String>, status: u16) -> Reply {
 
 /// A ConvexError as the dispatcher answers it. A path not ported yet answers 501, so an agent is told
 /// plainly rather than seeing a crash. Anything else is a crash.
-fn reply_of(e: AppError) -> Reply {
+pub(crate) fn reply_of(e: AppError) -> Reply {
     match e {
         // Only the code and message reach the agent: the rest of a ConvexError's data, such as an
         // import conflict's docId and revision, stays behind. TS: agentDispatch.ts:129
@@ -172,7 +174,13 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     // A misspelt field is refused before anything is done, never ignored (KOB-69).
     if let Some(tool) = tool_of(action) {
         if d.args.is_object() {
-            let unknown = krnl_mcp::unknown_api_arguments(tool, d.arg_keys.iter().map(String::as_str));
+            let mut unknown = krnl_mcp::unknown_api_arguments(tool, d.arg_keys.iter().map(String::as_str));
+            if action == "issue_update"
+                && unknown == ["revision"]
+                && crate::sync_host::accept_shared_queue_revision(app, d.args)
+            {
+                unknown.clear();
+            }
             if !unknown.is_empty() {
                 return Ok(refused("bad_request", krnl_mcp::unknown_arguments_error(tool, &unknown), 400));
             }
@@ -347,6 +355,9 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
 
 /// Dispatch on a blocking thread.
 async fn dispatch_off(app: Arc<App>, d: Owned) -> Reply {
+    if let Some(reply) = crate::sync_host::forward_agent(&app, d.as_dispatch()).await {
+        return reply;
+    }
     tokio::task::spawn_blocking(move || dispatch(&app, &d.as_dispatch())).await.unwrap_or_else(|e| {
         tracing::error!("agent API: call panicked: {e}");
         Reply::Crashed

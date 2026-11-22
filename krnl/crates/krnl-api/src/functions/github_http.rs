@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 use super::agent_api::args::string_to_number;
 use super::github::{project_args, save_installation, Installed};
 use super::github_actions::NOT_SET_UP;
-use super::github_ingest::ingest;
 use super::github_lib::{
     digest, gh, hosted_config, read_state, setup_cookie_value, sign_state, user_token, verify_setup_cookie,
     verify_signature, GitHubConfig, Init, State as Sent,
@@ -316,15 +315,10 @@ async fn webhook(app: Arc<App>, req: Request) -> Response {
         return reply(202, &json!({ "result": "ignored" }));
     };
     let delivery = js_slice(&delivery, 100).to_owned();
-    let ran = tokio::task::spawn_blocking(move || {
-        let ((), writes) = app
-            .store
-            .write_tracked(|w| ingest(w, &delivery, &d).map_err(anyhow::Error::from))
-            .map_err(crate::rpc::app_error)?;
-        crate::scheduler::announce(&app, &writes);
-        Ok::<_, AppError>(())
-    })
-    .await;
+    let fingerprint = krnl_identity::Hash32::of(body.as_bytes());
+    let ran =
+        tokio::task::spawn_blocking(move || crate::sync_host::ingest_verified_github(&app, &delivery, fingerprint, &d))
+            .await;
     match ran {
         Ok(Ok(())) => reply(200, &json!({ "result": "ok" })),
         Ok(Err(e)) => server_error(e),

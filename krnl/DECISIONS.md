@@ -4,6 +4,101 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: attachment metadata and parts travel under verified scope
+
+The Blob history route carries signed manifests. A manifest can prove the exact
+storage ID and claim's scope during row admission. An exact range request needs
+a live claim on both profiles and current read grants. The receiver hands each
+bounded part and the verified manifest to the storage adapter. The adapter
+publishes only after checking the whole signed digest.
+
+## 22 Nov 2026: onboarding separates public seed rows and encrypted scope history
+
+The common signed manifest carries the pinned workspace descriptor and signed
+public user profiles. Source construction and replica installation filter fields
+and validate typed parents before materialization. Account email is outside the
+portable field matrix because the Workspace key also goes to non-admin readers.
+The source snapshots existing
+scoped rows through ordinary portable routing and queues bounded dependency-ordered
+pages in its encrypted profile database. The sync database commits each encrypted seed and its exact
+signed baseline pin together. Readers request these batches and their keys under
+the signed scope grants.
+
+A cross-scope typed reference is sealed as a separate value authenticated to the
+source row, field and write clock. The target epoch key protects the target ID.
+A reader without that grant receives a placeholder for an optional link. A
+required link waits for its target. Plain cross-scope references fail admission.
+
+## 22 Nov 2026: pending batch storage and sync work have separate limits
+
+Signed batches awaiting chain, keys or row admission remain charged to author
+and profile quotas. Exact proof and fork evidence have a separate limit.
+Ordinary history exposes a received batch when its app receipt and accepted
+head are durable. The history cursor assigns it a new position at publication.
+Pull planning resumes from indexed scope and inventory positions. Reconciliation
+checkpoints stream scans and advances bounded proof and apply steps. Repairs
+withdraw dependent materializations while their admitted parent is unavailable.
+
+## 22 Nov 2026: batch admission pins exact baseline envelopes
+
+A v2 batch can contribute baseline operations only when an accepted
+`PinBaselineBatch` authority control names its exact signed envelope hash and
+matches the authority epoch at the batch frontier. Pre-handoff pins survive the
+handoff. Batch writes require distinct typed row IDs, and changing workspace
+`agentTriage` requires an owner or admin at the signed write frontier.
+
+## 22 Nov 2026: sync capture and scoped keys fail closed across rotation
+
+Capture rolls back shared writes while their signed scope requires rotation. Sealing
+checks the persisted capture frontier as well, including plans created by older
+builds. The encrypted sync database commits a conflict marker and the competing
+verified wraps together. A conflicted epoch has no usable key or materialized
+batch prefix. A signed rotation makes the new epoch independently eligible.
+
+## 22 Nov 2026: retiring sync write streams preserves their cuts
+
+A policy that takes Edit away must advance the epoch and explicitly cut each affected
+live device's historical edit streams that already lack a signed cut. A zero sequence
+and hash name an empty prefix. Replay retains the distinct cuts from the membership
+entry that retired the device. A missing prefix on that entry is empty. V2 intersects
+membership and scope-control cuts. An outbox group fenced before sealing records a
+durable refusal and advances with its transaction's remaining groups.
+
+## 22 Nov 2026: signed controls use causal membership and canonical bytes
+
+Format 2 requires the exact canonical envelope and body. Readers refuse malformed records
+before considering the protocol floor. The founding device pins that floor at bootstrap.
+On a bootstrapped workspace, an opaque required entry needs the pinned authority
+at its causal frontier. The control chain validates grants, principal bindings and device references against the
+membership visible to each signer. Current membership and the admission hash still govern
+whether a device can exercise a grant today.
+
+## 22 Nov 2026 · Cross-audience moves copy page settings
+
+The signed KOB-466 move copies the live document, title, icon, typeface, document type,
+tags, review due date and source metadata to the new page. A page in review stays in
+review. Approval belongs to the original revision and audience, so the destination
+starts in draft. A successor moving in the same subtree is remapped to its new ID.
+A successor outside the subtree stays in the old audience. A page superseded by
+such a successor starts in draft.
+
+The new page has fresh creation, revision and edit metadata. Import baselines and
+archive provenance describe the old page. A move that carries a source key runs at
+the workspace authority so imports can continue to find the moved page.
+
+## 22 Nov 2026 · Shared source imports use the workspace authority
+
+The sync plan for KOB-464 serializes each workspace and source at its active authority.
+A shared device that cannot reach the authority receives an unavailable response. A source
+retry returns the canonical page at its unedited baseline. A conflicting candidate with
+a different source hash is saved as an editable draft under the authorised destination,
+with its ID returned in the conflict. The draft carries its origin as recovery metadata.
+
+On the next authorised import of a legacy duplicate source, the authority keeps the
+oldest page as canonical, breaking creation-time ties by row ID. It frees the lookup key
+on the other pages and keeps their content, IDs, history and original audience. The
+standalone and hosted source import contract continues to apply outside shared workspaces.
+
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 
 Decided for KOB-437 after review. Both restore implementations normalize route names
@@ -1601,3 +1696,13 @@ the route answers `unavailable` and both schedules refuse with `reauth`.
 
 Deleting the local profile deletes only what is on this computer. The hosted account and its sign-in
 stay, so `accountDeletion:deleteLogin` and the WorkOS call it makes are left out of the core.
+
+## 22 Nov 2026: two-device sync release evidence
+
+The opt-in gate uses the production `krnl-serve` controls to exercise isolated
+encrypted profiles. The H2 test seam can supply a missing control for a named
+check. Cases with missing prerequisites remain blocked and the gate exits
+nonzero. A passing transport smoke or single-device comparison cannot clear an
+unverified hosted scenario. D9's device-local queues remain part of the local
+projection assertions. The release procedure and external evidence requirements
+are in `krnl/tools/sync-acceptance/RELEASE.md`.

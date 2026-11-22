@@ -1,0 +1,762 @@
+//! Local profile lifecycle. The public forms ingress never uses this router.
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context, Result};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::{routing::post, Router};
+use iroh::{EndpointAddr, EndpointId};
+use krnl_identity::{replay, DeviceRoot, State as SignedState};
+use krnl_store::rusqlite::OptionalExtension;
+use krnl_store::Store;
+use krnl_sync::net::framing::{AdmissionChannel, AdmissionKind, V2Admission};
+use krnl_sync::net::{Net, Relays};
+use krnl_sync::profile::welcome_v2::Onboarding;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Mutex, RwLock};
+use tokio::task::JoinHandle;
+
+use crate::{sync_host::SyncHost, App, Identity};
+
+mod enrollment;
+
+const SETTINGS: &str = "sync-shell/settings/2";
+const IDLE: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const BUDGET: usize = 8;
+
+/// A database has one sync directory, even when there are several databases in its parent.
+pub fn profile_dir(database: &Path) -> PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push(".sync");
+    name.into()
+}
+
+pub fn device_root(source: &krnl_keys::KeySource, dir: &Path, may_create: bool) -> Result<DeviceRoot> {
+    Ok(DeviceRoot::from_bytes(krnl_keys::device_root(source, dir, may_create)?))
+}
+
+/// Both the shell and a service manager can request a clean shutdown.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+pub fn rollout_enabled() -> bool {
+    std::env::var_os("KRNL_SYNC_ROLLOUT").is_some_and(|value| value == "1")
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Settings {
+    opted_in: bool,
+    paused: bool,
+    left: bool,
+    #[serde(default)]
+    workspace: Option<krnl_identity::WorkspaceId>,
+    #[serde(default)]
+    peers: BTreeMap<EndpointId, EndpointAddr>,
+}
+
+fn read_meta<T: serde::de::DeserializeOwned>(store: &Store, key: &str) -> Result<Option<T>> {
+    let value: Option<String> = store
+        .read(|r| Ok(r.conn().query_row("select value from meta where key = ?1", [key], |r| r.get(0)).optional()?))?;
+    value.map(|value| serde_json::from_str(&value).map_err(Into::into)).transpose()
+}
+
+fn write_meta(store: &Store, key: &str, value: &impl Serialize) -> Result<()> {
+    let value = serde_json::to_string(value)?;
+    store.write(|w| {
+        w.conn().execute("insert or replace into meta (key, value) values (?1, ?2)", (key, value))?;
+        Ok(())
+    })
+}
+
+/// Read opt-in before asking the keychain for a root. For an existing sync DB the root must
+/// already exist. The caller holds the app database lock during the callback.
+pub fn has_opted_in(store: &Store) -> Result<bool> {
+    Ok(read_meta::<Settings>(store, SETTINGS)?.is_some_and(|settings| settings.opted_in))
+}
+
+pub fn build_app(
+    store: Store,
+    identity: Identity,
+    ui: Option<PathBuf>,
+    root: impl FnOnce(&Path, bool) -> Result<DeviceRoot>,
+) -> Result<App> {
+    let settings: Settings = read_meta(&store, SETTINGS)?.unwrap_or_default();
+    if !settings.opted_in || settings.left {
+        return Ok(App::new(store, identity, ui));
+    }
+    let dir = profile_dir(store.path());
+    std::fs::create_dir_all(&dir)?;
+    let may_create = !dir.join("sync.db").try_exists()?;
+    ensure!(settings.workspace.is_none() || !may_create, "enrolled profile is missing its sync database");
+    let root = root(&dir, may_create)?;
+    App::with_sync(store, identity, ui, &dir, root)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    Off,
+    Starting,
+    CatchingUp,
+    UpToDate,
+    OfflineRetrying,
+    Removed,
+    UpgradeRequired,
+}
+
+#[derive(Default)]
+struct RoundProgress {
+    more: bool,
+    changed: bool,
+}
+
+impl RoundProgress {
+    fn state(&self, previous: SyncState, active: bool) -> SyncState {
+        // An empty continuation is part of polling. Keep the result of the last complete
+        // sweep visible until this sweep actually starts delivering or sealing changes.
+        if !active || (self.more && (self.changed || previous != SyncState::UpToDate)) {
+            SyncState::CatchingUp
+        } else {
+            SyncState::UpToDate
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub state: SyncState,
+    pub opted_in: bool,
+    rollout_enabled: bool,
+    paused: bool,
+    restart_required: bool,
+    recovery_words_pending: bool,
+    pub address: Option<EndpointAddr>,
+    pub workspace_id: Option<String>,
+    person_id: Option<String>,
+    user_id: Option<String>,
+    /// Activation gates local writes and attachment to the public ingress.
+    #[serde(skip)]
+    pub active: bool,
+}
+
+struct Session {
+    settings: Settings,
+    net: Net,
+    run: Option<Run>,
+    exchange: enrollment::Exchange,
+}
+
+struct Run {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+type Withdrawal = Box<dyn Fn() + Send + Sync>;
+
+/// The launch owns this handle and awaits shutdown before releasing the profile.
+pub struct Control {
+    pub app: Arc<App>,
+    host: Option<Arc<SyncHost>>,
+    status: watch::Sender<Status>,
+    session: Mutex<Session>,
+    work: Mutex<()>,
+    requests: RwLock<()>,
+    loopback: bool,
+    withdrawal: std::sync::Mutex<Option<Withdrawal>>,
+}
+
+impl Control {
+    /// Finish disk recovery before serving the application. Only opted-in enrolled profiles start
+    /// a sync endpoint. Paused and terminal profiles remain inspectable through local controls.
+    pub async fn open(app: Arc<App>, net: Net, configured: bool, rollout: bool) -> Result<Arc<Self>> {
+        let settings: Settings = read_meta(&app.store, SETTINGS)?.unwrap_or_default();
+        let host = if settings.opted_in && !settings.left { Some(SyncHost::prepare(&app)?) } else { None };
+        let (status, _) = watch::channel(Status {
+            state: if settings.left { SyncState::Removed } else { SyncState::Off },
+            opted_in: settings.opted_in,
+            rollout_enabled: rollout && configured,
+            paused: settings.paused,
+            restart_required: false,
+            recovery_words_pending: false,
+            address: None,
+            workspace_id: None,
+            person_id: None,
+            user_id: None,
+            active: !settings.left && settings.workspace.is_none(),
+        });
+        let control = Arc::new(Self {
+            app,
+            host,
+            status,
+            work: Mutex::new(()),
+            requests: RwLock::new(()),
+            loopback: matches!(net.relays, Relays::Loopback),
+            withdrawal: Default::default(),
+            session: Mutex::new(Session { settings, net, run: None, exchange: Default::default() }),
+        });
+        {
+            let mut session = control.session.lock().await;
+            if control.host.is_some() {
+                let job = control.clone();
+                let mut settings = session.settings.clone();
+                session.settings = tokio::task::spawn_blocking(move || {
+                    job.resume(&mut settings)?;
+                    job.refresh_pending_words()?;
+                    Ok::<_, anyhow::Error>(settings)
+                })
+                .await??;
+                control.start(&mut session).await?;
+                if session.settings.workspace.is_some() && control.status().address.is_none() {
+                    control.status.send_modify(|s| s.active = false);
+                }
+            }
+        }
+        Ok(control)
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Status> {
+        self.status.subscribe()
+    }
+
+    fn host(&self) -> Result<&Arc<SyncHost>> {
+        self.host.as_ref().context("sync opt-in needs a restart")
+    }
+
+    fn signed(&self, settings: &Settings) -> Result<Option<SignedState>> {
+        let Some(workspace) = settings.workspace else { return Ok(None) };
+        Ok(Some(replay(&workspace, &self.host()?.profile().entries()?)?))
+    }
+
+    fn terminal(&self, settings: &Settings) -> Result<Option<SyncState>> {
+        if settings.left {
+            return Ok(Some(SyncState::Removed));
+        }
+        let Some(state) = self.signed(settings)? else { return Ok(None) };
+        let device = self.host()?.profile().device.id();
+        if !state.up_to_date()
+            || state.controls.bootstrap.as_ref().is_some_and(|pin| pin.protocol_floor > krnl_core::sync_types::FORMAT)
+        {
+            Ok(Some(SyncState::UpgradeRequired))
+        } else if state.waiting.is_empty()
+            && state.devices.contains_key(&device)
+            && state.live_device(&device).is_none()
+        {
+            Ok(Some(SyncState::Removed))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn refresh(&self, settings: &Settings) -> Result<Onboarding> {
+        if let Some(terminal) = self.terminal(settings)? {
+            self.stopped(terminal, false);
+            return Ok(Onboarding::NotStarted);
+        }
+        let result = self.host()?.enrollment().recover()?;
+        if let Some(state) = self.signed(settings)? {
+            let device = self.host()?.profile().device.id();
+            let principal = state.shared_principal(&device);
+            self.status.send_modify(|s| {
+                s.workspace_id = state.controls.bootstrap.as_ref().map(|pin| pin.workspace_row.clone());
+                s.person_id = principal.map(|(person, _)| person.0.hex());
+                s.user_id = principal.map(|(_, user)| user.to_owned());
+                s.active = result == Onboarding::Active;
+            });
+        }
+        Ok(result)
+    }
+
+    /// Register the member ingress withdrawal that must finish before shutdown or removal.
+    pub fn on_withdraw(&self, callback: impl Fn() + Send + Sync + 'static) {
+        *self.withdrawal.lock().unwrap() = Some(Box::new(callback));
+    }
+
+    fn withdraw(&self) {
+        if let Some(callback) = self.withdrawal.lock().unwrap().as_ref() {
+            callback();
+        }
+    }
+
+    fn stopped(&self, state: SyncState, active: bool) {
+        self.status.send_modify(|s| {
+            s.state = state;
+            s.address = None;
+            s.active = active;
+        });
+        self.withdraw();
+    }
+
+    async fn start(self: &Arc<Self>, session: &mut Session) -> Result<()> {
+        if session.run.as_ref().is_some_and(|run| !run.task.is_finished()) {
+            return Ok(());
+        }
+        if let Some(run) = session.run.take() {
+            run.task.await?;
+        }
+        if session.settings.workspace.is_none() {
+            self.stopped(SyncState::Off, true);
+            return Ok(());
+        }
+        let job = self.clone();
+        let settings = session.settings.clone();
+        let phase = tokio::task::spawn_blocking(move || job.refresh(&settings)).await??;
+        if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
+            return Ok(());
+        }
+        if session.settings.paused || !self.status().rollout_enabled {
+            self.stopped(SyncState::Off, phase == Onboarding::Active);
+            return Ok(());
+        }
+        if !matches!(phase, Onboarding::Active | Onboarding::CatchingUp) {
+            self.stopped(SyncState::CatchingUp, false);
+            return Ok(());
+        }
+        self.status.send_modify(|s| {
+            s.state = SyncState::Starting;
+            s.active = false;
+        });
+        let (stop, stopped) = watch::channel(false);
+        let job = self.clone();
+        let settings = session.settings.clone();
+        let net = session.net.clone();
+        session.run = Some(Run { stop, task: tokio::spawn(async move { job.run(settings, net, stopped).await }) });
+        // The transport's own recovery and the first bind attempt finish before enabling writes.
+        let mut status = self.subscribe();
+        let _ = status.wait_for(|status| status.state != SyncState::Starting).await;
+        Ok(())
+    }
+
+    async fn stop(&self, session: &mut Session) -> Result<()> {
+        if let Some(run) = session.run.take() {
+            let status = self.status();
+            let state = match status.state {
+                SyncState::Removed | SyncState::UpgradeRequired => status.state,
+                _ => SyncState::Off,
+            };
+            self.stopped(state, status.active);
+            run.stop.send_replace(true);
+            run.task.await?;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        let mut session = self.session.lock().await;
+        if session.settings.opted_in {
+            self.status.send_modify(|s| s.active = false);
+        }
+        self.stop(&mut session).await
+    }
+
+    async fn run(self: Arc<Self>, mut settings: Settings, net: Net, mut stopped: watch::Receiver<bool>) {
+        let Ok(host) = self.host() else { return };
+        let mut failures = 0;
+        let mut listening = false;
+        while !*stopped.borrow() {
+            if !listening {
+                match host.start(net.clone(), Arc::new(LocalAdmission)).await {
+                    Ok(address) => {
+                        listening = true;
+                        self.status.send_modify(|s| {
+                            s.address = Some(address);
+                            s.state = SyncState::CatchingUp;
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not start the sync endpoint");
+                        self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
+                        failures += 1;
+                        if wait(&mut stopped, retry_delay(failures, rand::random())).await {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            match self.round(&mut settings, &mut stopped).await {
+                Ok(None) => break,
+                Ok(Some(progress)) => {
+                    failures = 0;
+                    self.status.send_modify(|s| s.state = progress.state(s.state, s.active));
+                    if wait(&mut stopped, if progress.more { Duration::from_millis(25) } else { IDLE }).await {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "sync round will retry");
+                    if matches!(self.terminal(&settings), Ok(Some(_))) {
+                        break;
+                    }
+                    self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
+                    failures = failures.saturating_add(1);
+                    if wait(&mut stopped, retry_delay(failures, rand::random())).await {
+                        break;
+                    }
+                }
+            }
+        }
+        let terminal = if self.status().state == SyncState::Removed {
+            Some(SyncState::Removed)
+        } else {
+            self.terminal(&settings).ok().flatten()
+        };
+        self.stopped(terminal.unwrap_or(SyncState::Off), terminal.is_none() && self.status().active);
+        if let Err(error) = host.stop().await {
+            tracing::warn!(%error, "could not close the sync endpoint cleanly");
+        }
+    }
+
+    async fn round(
+        self: &Arc<Self>,
+        settings: &mut Settings,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> Result<Option<RoundProgress>> {
+        let _work = tokio::select! {
+            lock = self.work.lock() => lock,
+            _ = stopped.changed() => return Ok(None),
+        };
+        let job = self.clone();
+        let snapshot = settings.clone();
+        let (phase, peers, sealed) = tokio::task::spawn_blocking(move || {
+            let phase = job.refresh(&snapshot)?;
+            if matches!(job.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
+                return Ok::<_, anyhow::Error>((phase, Vec::new(), Ok(RoundProgress::default())));
+            }
+            let host = job.host()?;
+            let state = job.signed(&snapshot)?.context("signed workspace is missing")?;
+            let peers = state
+                .devices
+                .iter()
+                .filter(|(id, _)| **id != host.profile().device.id() && state.live_device(id).is_some())
+                .map(|(_, device)| EndpointId::from_bytes(&device.card.endpoint))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let sealed = if phase == Onboarding::Active {
+                crate::scheduler::start(&job.app);
+                seal_round(host)
+            } else {
+                Ok(RoundProgress::default())
+            };
+            Ok((phase, peers, sealed))
+        })
+        .await??;
+        if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
+            return Ok(None);
+        }
+        // Addresses are hints only. The paged transport verifies the remote signed device.
+        if let Some(current) = read_meta::<Settings>(&self.app.store, SETTINGS)? {
+            settings.peers = current.peers;
+        }
+        let host = self.host()?;
+        let (mut round, mut error) = match sealed {
+            Ok(progress) => (progress, None),
+            Err(error) => (RoundProgress::default(), Some(error)),
+        };
+        round.more |= phase != Onboarding::Active;
+        for peer in peers {
+            let addr = match settings.peers.get(&peer) {
+                Some(known) => known.clone(),
+                None if self.loopback => {
+                    error = Some(anyhow::anyhow!("missing direct endpoint for signed peer"));
+                    continue;
+                }
+                None => EndpointAddr::new(peer),
+            };
+            let result = tokio::select! {
+                result = host.pull_next(addr) => result,
+                _ = stopped.changed() => return Ok(None),
+            };
+            match result {
+                Ok(progress) => {
+                    round.changed |= progress.committed > 0;
+                    round.more |= progress.more || progress.committed > 0;
+                }
+                Err(failed) => error = Some(failed),
+            }
+            if let Some(terminal) = self.terminal(settings)? {
+                self.stopped(terminal, false);
+                return Ok(None);
+            }
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        Ok(Some(round))
+    }
+
+    pub fn serve_on(self: &Arc<Self>, listener: TcpListener) -> Result<(u16, JoinHandle<()>)> {
+        let port = listener.local_addr()?.port();
+        self.app.port.set(port).ok();
+        if self.status().active {
+            crate::scheduler::start(&self.app);
+        }
+        let app_routes = crate::router(self.app.clone()).layer(middleware::from_fn_with_state(self.clone(), guard));
+        let controls = Router::new()
+            .route("/api/sync", post(control_request))
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+            .with_state(self.clone())
+            .layer(middleware::from_fn_with_state(self.app.clone(), crate::local_only))
+            .layer(middleware::from_fn(crate::request_id));
+        let routes = controls.fallback_service(app_routes).into_make_service_with_connect_info::<SocketAddr>();
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, routes).await {
+                tracing::error!(%error, "server stopped");
+            }
+        });
+        Ok((port, task))
+    }
+}
+
+fn seal_round(host: &SyncHost) -> Result<RoundProgress> {
+    for sealed in 0..BUDGET {
+        if host.seal_next()?.is_none() {
+            return Ok(RoundProgress { more: false, changed: sealed != 0 });
+        }
+    }
+    Ok(RoundProgress { more: true, changed: true })
+}
+
+fn backoff(failures: u32) -> Duration {
+    IDLE.saturating_mul(1 << failures.saturating_sub(1).min(6)).min(MAX_BACKOFF)
+}
+
+// Both sides can try to acquire the same peer lease at once. Vary the bounded retry delay
+// so two profiles in that state do not repeatedly dial on the same schedule.
+fn retry_delay(failures: u32, entropy: u64) -> Duration {
+    let base = backoff(failures);
+    let first = base.min(MAX_BACKOFF / 2);
+    let last = base.saturating_mul(2).min(MAX_BACKOFF);
+    let range_ms = (last - first).as_millis() as u64;
+    first + Duration::from_millis(entropy % (range_ms + 1))
+}
+
+async fn wait(stopped: &mut watch::Receiver<bool>, duration: Duration) -> bool {
+    if *stopped.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = stopped.changed() => true,
+        _ = tokio::time::sleep(duration) => false,
+    }
+}
+
+/// Enrollment travels through local, explicit handoff controls. Remote peers cannot invoke it.
+struct LocalAdmission;
+
+impl V2Admission for LocalAdmission {
+    fn serve<'a>(
+        &'a self,
+        _: AdmissionKind,
+        _: EndpointId,
+        _: &'a mut AdmissionChannel,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { bail!("admission requires the local sync controls") })
+    }
+}
+
+async fn guard(State(control): State<Arc<Control>>, request: Request, next: Next) -> Response {
+    let _gate = control.requests.read().await;
+    let path = request.uri().path();
+    if control.status().active
+        || (matches!(*request.method(), Method::GET | Method::HEAD)
+            && ((path == "/"
+                || (!path.starts_with("/api") && !path.starts_with("/.") && !path.starts_with("/realtime")))
+                || matches!(path, "/api/config" | "/api/health")))
+    {
+        return next.run(request).await;
+    }
+    crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "sync_profile_unavailable"}))
+}
+
+async fn control_request(
+    State(control): State<Arc<Control>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !peer.ip().is_loopback() || headers.contains_key(crate::PERSON) || !crate::authorized(&control.app, &headers) {
+        return crate::json_answer(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+    }
+    let Ok(action) = serde_json::from_slice::<enrollment::Action>(&body) else {
+        return crate::json_answer(StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
+    };
+    // Let an admitted operation finish even if its window closes before the reply.
+    let request = control.clone();
+    let result = tokio::spawn(async move { request.execute(action).await }).await;
+    match result {
+        Ok(Ok(mut result)) => {
+            result["status"] = json!(control.status());
+            crate::json_answer(StatusCode::OK, result)
+        }
+        Ok(Err((status, code))) => crate::json_answer(status, json!({"error": code})),
+        Err(_) => crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "unavailable"})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::functions::fields;
+    use krnl_core::Table;
+    use krnl_identity::{Body, Domain, SignedEntry};
+    use krnl_store::sign_in;
+
+    fn profile() -> (PathBuf, Store, Identity) {
+        let path = std::env::temp_dir().join(format!("krnl-lifecycle-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&path).unwrap();
+        let db = path.join("krnl.db");
+        let store = Store::open(&db, &[11; 32]).unwrap();
+        let identity = Identity {
+            token_identifier: format!("local|{}", store.device()),
+            name: "Owner".into(),
+            email: String::new(),
+        };
+        (db, store, identity)
+    }
+
+    async fn enrolled() -> Arc<Control> {
+        let (_, store, identity) = profile();
+        write_meta(&store, SETTINGS, &Settings { opted_in: true, ..Settings::default() }).unwrap();
+        let workspace = store
+            .write(|w| {
+                let user = w.insert(Table::Users, fields(json!({"name":"Owner"})))?;
+                sign_in::bind(w, &identity.token_identifier, &user, sign_in::Via::Ensure)?;
+                let workspace = w.insert(Table::Workspaces, fields(json!({"name":"Workspace","createdBy":user})))?;
+                w.insert(
+                    Table::Members,
+                    fields(json!({"workspaceId":workspace,"userId":user,"name":"Owner","role":"owner","kind":"human"})),
+                )?;
+                Ok(workspace)
+            })
+            .unwrap();
+        let app = build_app(store, identity, None, |_, _| Ok(DeviceRoot::from_bytes([12; 32]))).unwrap();
+        let control = Control::open(Arc::new(app), Net::loopback(), true, true).await.unwrap();
+        control
+            .execute(enrollment::Action::Create { workspace_id: workspace, device_name: "Owner's device".into() })
+            .await
+            .unwrap();
+        await_state(&control, SyncState::UpToDate).await;
+        control
+    }
+
+    async fn await_state(control: &Control, wanted: SyncState) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut subscription = control.subscribe();
+            subscription.wait_for(|status| status.state == wanted).await.unwrap();
+        })
+        .await
+        .expect("sync did not reach the expected state");
+    }
+
+    #[tokio::test]
+    async fn sync_does_not_open_a_device_root_or_endpoint_before_opt_in() {
+        let (db, store, identity) = profile();
+        let app = build_app(store, identity, None, |_, _| panic!("off profile asked for a key")).unwrap();
+        let control = Control::open(Arc::new(app), Net::loopback(), true, false).await.unwrap();
+        assert_eq!(control.status().state, SyncState::Off);
+        assert_eq!(control.execute(enrollment::Action::OptIn).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert!(control.status().address.is_none());
+        assert!(control.host.is_none());
+        assert!(!profile_dir(&db).exists());
+        control.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_terminal_profiles_stop_and_withdraw_before_shutdown() {
+        for terminal in [SyncState::Removed, SyncState::UpgradeRequired] {
+            let control = enrolled().await;
+            let host = control.host().unwrap();
+            let profile = host.profile();
+            let settings = control.session.lock().await.settings.clone();
+            let state = control.signed(&settings).unwrap().unwrap();
+            let device = profile.device.id();
+            let body =
+                if terminal == SyncState::Removed { Body::RemoveDevice { device, cuts: vec![] } } else { Body::Merge };
+            let mut entry = SignedEntry::sign(
+                Some(state.workspace),
+                state.heads,
+                krnl_sync::profile::now_ms(),
+                &body,
+                &profile.device,
+            );
+            if terminal == SyncState::UpgradeRequired {
+                // The wire format is the first postcard integer. This fixture signs a future entry
+                // with our enrolled key while keeping the rest of the envelope valid.
+                entry.bytes[0] = 127;
+                entry.sig = profile.device.sign(Domain::LogEntry, &entry.bytes);
+            }
+            let withdrawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = withdrawn.clone();
+            control.on_withdraw(move || flag.store(true, std::sync::atomic::Ordering::Release));
+            host.enrollment().retain_controls(&[entry]).unwrap();
+            await_state(&control, terminal).await;
+            control.shutdown().await.unwrap();
+            assert!(withdrawn.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(control.status().state, terminal);
+            assert!(control.status().address.is_none());
+            assert!(!control.status().active);
+            let port = control.app.port.get();
+            assert!(port.is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_shutdown_joins_the_loop_and_closes_the_endpoint() {
+        let control = enrolled().await;
+        assert!(control.status().address.is_some());
+        control.shutdown().await.unwrap();
+        assert!(control.session.lock().await.run.is_none());
+        assert!(control.status().address.is_none());
+        assert_eq!(control.status().state, SyncState::Off);
+    }
+
+    #[test]
+    fn sync_empty_poll_pages_keep_an_active_profile_up_to_date() {
+        let empty_continuation = RoundProgress { more: true, changed: false };
+        let changed_continuation = RoundProgress { more: true, changed: true };
+        assert_eq!(empty_continuation.state(SyncState::UpToDate, true), SyncState::UpToDate);
+        assert_eq!(empty_continuation.state(SyncState::OfflineRetrying, true), SyncState::CatchingUp);
+        assert_eq!(changed_continuation.state(SyncState::UpToDate, true), SyncState::CatchingUp);
+        assert_eq!(RoundProgress::default().state(SyncState::CatchingUp, true), SyncState::UpToDate);
+        assert_eq!(RoundProgress::default().state(SyncState::CatchingUp, false), SyncState::CatchingUp);
+    }
+
+    #[test]
+    fn sync_retry_jitter_separates_peers_even_at_the_retry_cap() {
+        assert_eq!(retry_delay(1, 0), Duration::from_millis(500));
+        assert_eq!(retry_delay(1, 500), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, 0), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, 1_000), Duration::from_secs(2));
+        assert_eq!(retry_delay(u32::MAX, 0), Duration::from_secs(15));
+        assert_eq!(retry_delay(u32::MAX, 15_000), MAX_BACKOFF);
+    }
+
+    #[test]
+    fn sync_retry_delay_has_a_floor_and_a_ceiling() {
+        assert_eq!(backoff(1), Duration::from_millis(500));
+        assert_eq!(backoff(2), Duration::from_secs(1));
+        assert_eq!(backoff(3), Duration::from_secs(2));
+        assert_eq!(backoff(1_000), Duration::from_secs(30));
+    }
+}

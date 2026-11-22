@@ -11,11 +11,13 @@ use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sync_authority_store::{Action, Phase};
 use krnl_store::{Doc, IndexRange, Order, Read, Write};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::agents::{authority_command, authority_digest, authority_id, local_authority, run_resource};
 use super::args::{args, id_arg, optional};
 use super::chat::{post_message, Kind, PostArgs};
 use super::folders::channel_within;
@@ -27,9 +29,9 @@ use super::scan::take_visible;
 use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFor};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
-    access, active_deletion, assert_can, device_for, device_release_runs, foreign_run, held_run, in_workspace, lets,
-    live_project, perms_at, require_member, run_lineage, sealed_run, seen_member, starter_for, unique,
-    workspace_key_of, Feature, Level, Place,
+    access, active_deletion, assert_can, can_release_device, device_for, device_release_runs, foreign_run, held_run,
+    in_workspace, lets, live_project, perms_at, release_key_of, require_member, run_lineage, sealed_run, seen_member,
+    starter_for, unique, workspace_key_of, Feature, Level, Place,
 };
 use crate::rpc::{ActionCtx, Ctx, Reply};
 use crate::scheduler::run_after;
@@ -916,11 +918,15 @@ pub(crate) fn cancel_run(ctx: &Ctx, w: &Write, me: &Doc, run: &Doc) -> AppResult
 /// nothing the run started is still going on that device. A run not yet ended is cancelled too.
 /// TS: hub/convex/runs.ts:374
 pub fn release(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    release_as(ctx, w, a, None)
+}
+
+fn release_as(ctx: &Ctx, w: &Write, a: Value, signed_member: Option<&Doc>) -> AppResult<Value> {
     let run_id = run_arg(a)?;
     let Some(run) = w.get(Table::Runs, &run_id)? else { return Err(fail("not_found", "No such run")) };
-    let Some(key_id) = text(&run, "deviceKeyId") else { return Err(fail("not_found", "That run holds no device")) };
-    own_device(ctx, w, key_id)?;
-    let_go(w, &run)?;
+    let Some(key_id) = release_key_of(&run) else { return Err(fail("not_found", "That run holds no device")) };
+    let me = own_device(ctx, w, key_id, signed_member)?;
+    release_hold(w, &me, &run)?;
     Ok(Value::Null)
 }
 
@@ -928,38 +934,127 @@ pub fn release(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeviceArgs {
     key_id: String,
+    #[serde(default, deserialize_with = "optional")]
+    run_ids: Option<Vec<String>>,
 }
 
-/// Release every run a device is held to, a batch at a time: for when there are more than Atlas reads,
-/// and the device reaches nothing restricted until they are gone. Returns how many were let go of.
-/// TS: hub/convex/runs.ts:389
+/// Release the confirmed runs, or the legacy device batch. TS: hub/convex/runs.ts releaseDevice.
 pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let DeviceArgs { key_id } = args(a)?;
+    release_device_as(ctx, w, a, None)
+}
+
+fn release_device_as(ctx: &Ctx, w: &Write, a: Value, signed_member: Option<&Doc>) -> AppResult<Value> {
+    let DeviceArgs { key_id, run_ids } = args(a)?;
     id_arg(&key_id, Table::ApiKeys, "keyId")?;
-    own_device(ctx, w, &key_id)?;
-    let rows = device_release_runs(w, &key_id, 100)?;
-    // Clear old marks on already-ended runs without counting them as releases.
-    let range = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
-    for run in rows_of(w.walk(&range, Order::Asc, None)?, 100).iter().filter(|run| !held_run(run)) {
-        let_go(w, run)?;
-    }
+    let me = own_device(ctx, w, &key_id, signed_member)?;
+    let rows = if let Some(run_ids) = run_ids {
+        if run_ids.len() > 100 {
+            return Err(fail("bad_request", "Release at most 100 runs at a time"));
+        }
+        let mut rows = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for run_id in run_ids {
+            id_arg(&run_id, Table::Runs, "runIds")?;
+            if seen.insert(run_id.clone()) {
+                rows.extend(w.get(Table::Runs, &run_id)?);
+            }
+        }
+        rows
+    } else {
+        let rows = device_release_runs(w, &key_id, 100)?;
+        // Clear old marks on already-ended runs without counting them as releases.
+        let range = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
+        for run in rows_of(w.walk(&range, Order::Asc, None)?, 100)
+            .iter()
+            .filter(|run| release_key_of(run) == Some(key_id.as_str()) && !held_run(run))
+        {
+            let_go(w, run)?;
+        }
+        rows
+    };
     let mut n = 0;
     for run in &rows {
-        if let_go(w, run)? {
+        if release_key_of(run) == Some(key_id.as_str()) && release_hold(w, &me, run)? {
             n += 1;
         }
     }
     Ok(json!(n))
 }
 
-/// TS: hub/convex/runs.ts:404
-fn own_device(ctx: &Ctx, w: &Write, key_id: &str) -> AppResult<Doc> {
-    let Some(key) = w.get(Table::ApiKeys, key_id)? else { return Err(fail("not_found", "No such device")) };
-    let me = require_member(ctx, w, str_of(&key, "workspaceId"))?;
-    if str_of(&me, "kind") != "human" || key.get("createdBy") != me.get("_id") {
+pub(crate) fn release_from_signed_member(
+    ctx: &Ctx,
+    w: &Write,
+    args: Value,
+    member: &Doc,
+    all: bool,
+) -> AppResult<Value> {
+    if all {
+        release_device_as(ctx, w, args, Some(member))
+    } else {
+        release_as(ctx, w, args, Some(member))
+    }
+}
+
+pub(crate) fn authorize_signed_release(ctx: &Ctx, r: &Read, raw: Value, member: &Doc, all: bool) -> AppResult<()> {
+    let key = if all {
+        let args: DeviceArgs = args(raw)?;
+        id_arg(&args.key_id, Table::ApiKeys, "keyId")?;
+        args.key_id
+    } else {
+        let run = r.get(Table::Runs, &run_arg(raw)?)?.ok_or_else(|| fail("not_found", "No such run"))?;
+        release_key_of(&run).ok_or_else(|| fail("not_found", "That run holds no device"))?.to_owned()
+    };
+    own_device(ctx, r, &key, Some(member))?;
+    Ok(())
+}
+
+/// TS: hub/convex/runs.ts ownDevice
+fn own_device(ctx: &Ctx, r: &Read, key_id: &str, signed_member: Option<&Doc>) -> AppResult<Doc> {
+    let Some(key) = r.get(Table::ApiKeys, key_id)? else { return Err(fail("not_found", "No such device")) };
+    let me = match signed_member {
+        Some(member) => member.clone(),
+        None => require_member(ctx, r, str_of(&key, "workspaceId"))?,
+    };
+    if !can_release_device(r, &me, &key)? {
         return Err(fail("forbidden", "Only the person who owns this device can release its runs"));
     }
-    Ok(key)
+    Ok(me)
+}
+
+/// Native enrolled profiles settle the exact authority fence with the signed-in release.
+/// Standalone profiles use the same local release as hub/convex/runs.ts.
+fn release_hold(w: &Write, me: &Doc, run: &Doc) -> AppResult<bool> {
+    if !held_run(run) {
+        return let_go(w, run);
+    }
+    let Some(pin) = local_authority(w, str_of(run, "workspaceId"))? else {
+        return let_go(w, run);
+    };
+    let release = || {
+        let mut patch = fields(json!({ "releasedAt": js_number(now_ms()), "heldOn": null }));
+        if !truthy(run.get("endedAt")) {
+            patch.insert("status".into(), json!("cancelled"));
+            patch.insert("endedAt".into(), patch["releasedAt"].clone());
+        }
+        w.patch(Table::Runs, id(run), patch)?;
+        Ok(json!(true))
+    };
+    let resource = run_resource(run);
+    if let Some(reservation) = w.authority_reservation(pin.workspace, resource.as_bytes())? {
+        let action = match reservation.phase {
+            Phase::Reserved => Some(Action::CancelUnstarted(reservation.fence)),
+            Phase::Started => Some(Action::FinishConfirmed(reservation.fence)),
+            Phase::Finished => None,
+        };
+        if let Some(action) = action {
+            let claimant = authority_digest(("signed-in run release", id(me)))?;
+            let request = authority_id(("signed-in run release", claimant, &resource, reservation.fence))?;
+            authority_command(w, pin, (request, claimant), resource.as_bytes(), action, id(me), |_| release())?;
+            return Ok(true);
+        }
+    }
+    release()?;
+    Ok(true)
 }
 
 /// TS: hub/convex/runs.ts:412

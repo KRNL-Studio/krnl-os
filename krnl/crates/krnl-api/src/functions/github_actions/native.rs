@@ -1,7 +1,7 @@
 //! Desktop user-token access for GitHub actions. The hosted and agent actions use their own
 //! installation-token path. The writes here are for the single-device store.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Read};
@@ -9,14 +9,14 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{fail, import_open_issues, recent_merges, Available};
+use super::{fail, import_open_issues, recent_merges, Available, ImportCommitCheck, NativeLinkProof};
 use crate::access::unique;
 use crate::functions::github::{
-    import_batch, managed_repo, save_installation, save_proposals, save_repo, Installed, RepoToSave,
+    import_batch, managed_repo, save_installation, save_proposals, save_repo, Imported, Installed, RepoToSave,
 };
 use crate::functions::github_device::{api, Device, TIMEOUT};
 use crate::functions::github_management::managed;
-use crate::functions::github_store::{installations, project_repos};
+use crate::functions::github_store::{installations, project_repos, verify_repository_installation};
 use crate::functions::js::{js_number, truthy};
 use crate::functions::{fields, now_ms, str_of};
 use crate::rpc::ActionCtx;
@@ -238,6 +238,31 @@ pub(super) fn link(
     installation: f64,
     repo: f64,
 ) -> AppResult<String> {
+    link_with_commit(ctx, device, project_id, installation, repo, false, |proof, validate| {
+        ctx.mutation(|ctx, w| {
+            validate(ctx, w)?;
+            let (_, me) = managed(ctx, w, project_id, None)?;
+            let installed = Installed { member_id: str_of(&me, "_id"), ..proof.installed };
+            save_installation(w, &installed)?;
+            let (id, fresh) = save_repo(ctx, w, &proof.repository, None)?;
+            if fresh {
+                w.patch(Table::GithubRepos, &id, fields(json!({ "automation": false })))?;
+                save_proposals(w, &id, proof.proposals)?;
+            }
+            Ok(id)
+        })
+    })
+}
+
+pub(super) fn link_with_commit(
+    ctx: &ActionCtx,
+    device: &Device,
+    project_id: &str,
+    installation: f64,
+    repo: f64,
+    preflight: bool,
+    commit: impl Fn(NativeLinkProof<'_>, &ImportCommitCheck<'_>) -> AppResult<String>,
+) -> AppResult<String> {
     let installation_id = github_id(installation)?;
     let repo_id = github_id(repo)?;
     device.with_token(ctx, project_id, |token, owner| {
@@ -246,7 +271,7 @@ pub(super) fn link(
             let (project, _) = managed(ctx, r, project_id, None)?;
             owner.check(ctx, r)?;
             let workspace = str_of(&project, "workspaceId");
-            check_claim(r, workspace, installation_id)?;
+            check_link_claim(r, workspace, installation_id, preflight)?;
             let already_linked = project_repos(r, project_id)?.iter().any(|r| r["repoId"].as_f64() == Some(repo));
             Ok((workspace.to_owned(), already_linked))
         })?;
@@ -268,45 +293,83 @@ pub(super) fn link(
         if latest.safe_name()? != full_name {
             return Err(inaccessible());
         }
-        // Recheck local authority and the installation claim inside the transaction that writes.
-        ctx.mutation(|ctx, w| {
-            let (project, me) = managed(ctx, w, project_id, None)?;
-            owner.check(ctx, w)?;
+        let mut verified = Vec::new();
+        if preflight {
+            let candidates = ctx.query(|_, r| duplicate_installations(r, &workspace))?;
+            for (repo, installation) in candidates {
+                if let Some(proof) =
+                    verify_repository_installation(github.out, token, installation as f64, repo as f64)?
+                {
+                    verified.push(proof);
+                }
+            }
+        }
+        let proof = NativeLinkProof {
+            installed: Installed {
+                workspace_id: &workspace,
+                member_id: "",
+                installation_id: installation,
+                account: &installation_row.account.login,
+                account_type: &installation_row.account.kind,
+            },
+            repository: RepoToSave {
+                project_id,
+                installation_id: installation,
+                repo_id: repo,
+                full_name: &latest.full_name,
+                default_branch: &latest.default_branch,
+                private: latest.private,
+            },
+            proposals: &pulls,
+            verified: &verified,
+        };
+        commit(proof, &|ctx, read| {
+            let (project, _) = managed(ctx, read, project_id, None)?;
+            owner.check(ctx, read)?;
             if str_of(&project, "workspaceId") != workspace {
                 return Err(AppError::forbidden());
             }
-            check_claim(w, &workspace, installation_id)?;
-            save_installation(
-                w,
-                &Installed {
-                    workspace_id: &workspace,
-                    member_id: str_of(&me, "_id"),
-                    installation_id: installation,
-                    account: &installation_row.account.login,
-                    account_type: &installation_row.account.kind,
-                },
-            )?;
-            let (id, fresh) = save_repo(
-                ctx,
-                w,
-                &RepoToSave {
-                    project_id,
-                    installation_id: installation,
-                    repo_id: repo,
-                    full_name: &latest.full_name,
-                    default_branch: &latest.default_branch,
-                    private: latest.private,
-                },
-                None,
-            )?;
-            if fresh {
-                // Until the desktop has a poller, merges do not move issues automatically.
-                w.patch(Table::GithubRepos, &id, fields(json!({ "automation": false })))?;
-                save_proposals(w, &id, &pulls)?;
-            }
-            Ok(id)
+            check_link_claim(read, &workspace, installation_id, preflight)
         })
     })
+}
+
+fn check_link_claim(r: &Read, workspace: &str, installation: u64, preflight: bool) -> AppResult<()> {
+    if !preflight {
+        return check_claim(r, workspace, installation);
+    }
+    // The authority preflight can collapse legacy duplicates only when every row
+    // already belongs to this workspace. A foreign or suspended claim still refuses.
+    let rows = r.scan(
+        Table::GithubInstallations,
+        &[("installationId", js_number(installation as f64))],
+        krnl_store::Order::Asc,
+        None,
+    )?;
+    for row in crate::access::take(rows, usize::MAX, |_| true) {
+        if str_of(&row, "workspaceId") != workspace {
+            return Err(claimed());
+        }
+        if truthy(row.get("suspended")) {
+            return Err(inaccessible());
+        }
+    }
+    Ok(())
+}
+
+fn duplicate_installations(read: &Read, workspace: &str) -> AppResult<BTreeSet<(u64, u64)>> {
+    let rows = read.scan(Table::GithubRepos, &[("workspaceId", json!(workspace))], krnl_store::Order::Asc, None)?;
+    let mut groups = BTreeMap::<(String, u64), BTreeSet<u64>>::new();
+    for row in crate::access::take(rows, usize::MAX, |_| true) {
+        let repo = github_id(row.get("repoId").and_then(Value::as_f64).ok_or_else(inaccessible)?)?;
+        let installation = github_id(row.get("installationId").and_then(Value::as_f64).ok_or_else(inaccessible)?)?;
+        groups.entry((str_of(&row, "projectId").to_owned(), repo)).or_default().insert(installation);
+    }
+    Ok(groups
+        .into_iter()
+        .filter(|(_, installs)| installs.len() > 1)
+        .flat_map(|((_, repo), installs)| installs.into_iter().map(move |installation| (repo, installation)))
+        .collect())
 }
 
 /// The local repository row and remote IDs are checked again after each page fetch.
@@ -321,6 +384,20 @@ fn binding(r: &Doc) -> (&str, &str, Option<f64>, Option<f64>, &str) {
 }
 
 pub(super) fn import(ctx: &ActionCtx, device: &Device, id: &str) -> AppResult<Value> {
+    import_with_commit(ctx, device, id, |_, issues, validate| {
+        ctx.mutation(|ctx, w| {
+            validate(ctx, w)?;
+            import_batch(ctx, w, id, issues, None)
+        })
+    })
+}
+
+pub(super) fn import_with_commit(
+    ctx: &ActionCtx,
+    device: &Device,
+    id: &str,
+    commit: impl Fn(&Doc, &[Imported], &ImportCommitCheck<'_>) -> AppResult<(usize, usize)>,
+) -> AppResult<Value> {
     let repo = ctx.query(|ctx, r| managed_repo(ctx, r, id, None).map(|(repo, _)| repo))?;
     let (workspace, project, installation, external_id, _) = binding(&repo);
     let installation = github_id(installation.ok_or_else(inaccessible)?)?;
@@ -346,14 +423,13 @@ pub(super) fn import(ctx: &ActionCtx, device: &Device, id: &str) -> AppResult<Va
                 if latest.safe_name()? != full_name {
                     return Err(inaccessible());
                 }
-                ctx.mutation(|ctx, w| {
-                    owner.check(ctx, w)?;
-                    let (current, _) = managed_repo(ctx, w, id, None)?;
+                commit(&repo, issues, &|ctx, read| {
+                    owner.check(ctx, read)?;
+                    let (current, _) = managed_repo(ctx, read, id, None)?;
                     if binding(&repo) != binding(&current) {
                         return Err(inaccessible());
                     }
-                    check_claim(w, workspace, installation)?;
-                    import_batch(ctx, w, id, issues, None)
+                    check_claim(read, workspace, installation)
                 })
             },
         )

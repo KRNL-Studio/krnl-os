@@ -24,6 +24,10 @@ sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 # SSH to other machines: russh on ring (no C build tools beyond a compiler), and what OpenSSH's
 # hashed known_hosts lines need, at the versions russh itself uses.
 [target.'cfg(unix)'.dependencies]
+krnl-api.workspace = true
+krnl-store.workspace = true
+krnl-keys.workspace = true
+krnl-sync = { path = "../krnl-sync" }
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 hmac = "0.13"
 sha1 = "0.11"
@@ -45,7 +49,4 @@ futures-util.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 minisign = "0.7"
-# tests/serve_runner.rs runs the runner against a KRNL OS core of its own on 127.0.0.1.
-krnl-api.workspace = true
-krnl-store.workspace = true
 

@@ -211,9 +211,14 @@ pub fn new_id(table: Table) -> String {
 
 /// A new id for a document in the table today's backend numbers `number`, one the core may not have yet.
 pub fn new_id_numbered(number: u32) -> String {
+    id_from_bytes(number, *uuid::Uuid::now_v7().as_bytes())
+}
+
+/// Encode a document ID from a stable, already allocated 128-bit identity.
+pub fn id_from_bytes(number: u32, bytes: [u8; 16]) -> String {
     let mut body = Vec::with_capacity(20);
     varint(number, &mut body);
-    body.extend_from_slice(uuid::Uuid::now_v7().as_bytes());
+    body.extend_from_slice(&bytes);
     with_footer(body)
 }
 

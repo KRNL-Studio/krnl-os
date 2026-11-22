@@ -325,6 +325,15 @@ fn unpack_within(archive: &[u8], max: u64) -> anyhow::Result<Vec<u8>> {
 /// Puts `binary` in place of the krnld at `exe`, as `install` does: written to a new file beside
 /// it, checked to run here and to say it is `version`, then renamed over it.
 pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
+    put_if(exe, binary, version, |new, exe| std::fs::rename(new, exe).map(|()| true)).map(|_| ())
+}
+
+fn put_if(
+    exe: &Path,
+    binary: &[u8],
+    version: &Version,
+    commit: impl FnOnce(&Path, &Path) -> std::io::Result<bool>,
+) -> anyhow::Result<bool> {
     let dir = exe.parent().context("krnld's folder")?;
     only_mine(dir)?;
     let new = dir.join(format!(".krnld-new-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
@@ -345,14 +354,16 @@ pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
         if !out.status.success() || said.trim() != format!("krnld {version}") {
             bail!("the new krnld does not run here as krnld {version}: it said {:?} and {}", said.trim(), out.status);
         }
-        std::fs::rename(&new, exe).with_context(|| format!("could not put the new krnld at {}", exe.display()))?;
+        if !commit(&new, exe).with_context(|| format!("could not put the new krnld at {}", exe.display()))? {
+            return Ok(false);
+        }
         // The new krnld is in place now, so a folder that cannot be synced is not a failed update.
         if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
             tracing::warn!("could not sync {}: {e}", dir.display());
         }
-        Ok(())
+        Ok(true)
     })();
-    if done.is_err() {
+    if !matches!(done, Ok(true)) {
         let _ = std::fs::remove_file(&new);
     }
     done
@@ -456,7 +467,7 @@ pub struct Updates {
     auto: bool,
     /// TS: REQUEST_FILE, `kit-request`.
     file: std::path::PathBuf,
-    request: std::sync::Mutex<UpdateRequest>,
+    request: Arc<std::sync::Mutex<UpdateRequest>>,
     retry_save: tokio::sync::Notify,
     pressed: tokio::sync::Notify,
     /// How many new presses there have been, so one taken while a release waits still restarts
@@ -473,6 +484,8 @@ struct UpdateRequest {
     saved: f64,
     /// TS: unsavedRequest. The latest press received while the file could not be written.
     unsaved: f64,
+    /// The check finished but its positive marker could not be written yet.
+    acknowledge: bool,
 }
 
 impl Updates {
@@ -487,7 +500,7 @@ impl Updates {
         let updates = Updates {
             auto,
             file,
-            request: std::sync::Mutex::new(UpdateRequest { saved, ..UpdateRequest::default() }),
+            request: Arc::new(std::sync::Mutex::new(UpdateRequest { saved, ..UpdateRequest::default() })),
             retry_save: tokio::sync::Notify::new(),
             pressed: tokio::sync::Notify::new(),
             presses: std::sync::atomic::AtomicU64::new(0),
@@ -504,7 +517,7 @@ impl Updates {
         Updates {
             auto,
             file: std::path::PathBuf::new(),
-            request: std::sync::Mutex::default(),
+            request: Arc::default(),
             retry_save: tokio::sync::Notify::new(),
             pressed: tokio::sync::Notify::new(),
             presses: std::sync::atomic::AtomicU64::new(0),
@@ -521,6 +534,7 @@ impl Updates {
             return false;
         }
         request.unsaved = at;
+        request.acknowledge = false;
         let persisted = self.save_press(&mut request);
         if !persisted {
             self.retry_save.notify_one();
@@ -540,13 +554,16 @@ impl Updates {
         true
     }
 
-    async fn retry_unsaved(&self) -> std::convert::Infallible {
+    async fn retry_marker(&self) -> std::convert::Infallible {
         loop {
             self.retry_save.notified().await;
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let mut request = self.request.lock().unwrap_or_else(|e| e.into_inner());
-                if request.unsaved == 0.0 || self.save_press(&mut request) {
+                if request.unsaved != 0.0 && !self.save_press(&mut request) {
+                    continue;
+                }
+                if !request.acknowledge || self.save_acknowledgement(&mut request) {
                     break;
                 }
             }
@@ -564,14 +581,26 @@ impl Updates {
     /// A check or install only acknowledges the press it processed. A newer one stays pending.
     fn acknowledge(&self, generation: u64) {
         let mut request = self.request.lock().unwrap_or_else(|e| e.into_inner());
-        if request.saved >= 0.0 || generation != self.presses.load(std::sync::atomic::Ordering::SeqCst) {
+        if request.saved >= 0.0
+            || request.unsaved > 0.0
+            || generation != self.presses.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return;
         }
+        if !self.save_acknowledgement(&mut request) {
+            request.acknowledge = true;
+            self.retry_save.notify_one();
+        }
+    }
+
+    fn save_acknowledgement(&self, request: &mut UpdateRequest) -> bool {
         if let Err(e) = self.save(-request.saved) {
             tracing::debug!("could not acknowledge the Update press in {}: {e}", self.file.display());
-        } else {
-            request.saved = -request.saved;
+            return false;
         }
+        request.saved = -request.saved;
+        request.acknowledge = false;
+        true
     }
 
     /// Whether new runs wait: a release found after a press, waiting for the running work to end.
@@ -620,7 +649,7 @@ pub async fn keep_current_on(
 ) -> (Version, Held) {
     tokio::select! {
         complete = check_for_updates(daemon, source, exe, updates, schedule) => complete,
-        never = updates.retry_unsaved() => match never {},
+        never = updates.retry_marker() => match never {},
     }
 }
 
@@ -773,13 +802,34 @@ async fn take_as(
         }
         tracing::info!("Update pressed in KRNL OS: new runs wait until krnld {} is in", release.version);
     };
+    let request = updates.request.clone();
+    let generation = {
+        let marker = request.lock().unwrap_or_else(|e| e.into_inner());
+        if marker.unsaved > 0.0 || updates.presses.load(SeqCst) != seen {
+            updates.hold_runs(false);
+            return Ok(None);
+        }
+        marker.saved.abs()
+    };
     let (exe, version) = (exe.to_path_buf(), release.version.clone());
-    let put_in = tokio::task::spawn_blocking(move || put(&exe, &binary, &version)).await.map_err(anyhow::Error::from);
-    if let Err(e) = put_in.and_then(|r| r) {
-        // New runs are claimed again while it is tried again.
-        updates.hold_runs(false);
-        drop(held);
-        return Err(e);
+    let put_in = tokio::task::spawn_blocking(move || {
+        put_if(&exe, &binary, &version, |new, exe| {
+            let marker = request.lock().unwrap_or_else(|e| e.into_inner());
+            if marker.unsaved > 0.0 || marker.saved.abs() != generation {
+                return Ok(false);
+            }
+            std::fs::rename(new, exe).map(|()| true)
+        })
+    })
+    .await
+    .map_err(anyhow::Error::from);
+    match put_in.and_then(|result| result) {
+        Ok(true) => {}
+        result => {
+            updates.hold_runs(false);
+            drop(held);
+            return result.map(|_| None);
+        }
     }
     if *mode == Mode::Pressed {
         updates.acknowledge(seen);

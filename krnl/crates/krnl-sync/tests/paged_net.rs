@@ -175,6 +175,23 @@ fn keep_control(db: &SyncDb, body: &[u8]) -> Hash32 {
 }
 
 #[tokio::test]
+async fn simultaneous_pulls_commit_in_both_directions() {
+    let pair = Pair::new();
+    let (a, b) = pair.nodes().await;
+    let from_a = keep_control(&pair.a_store, b"authored by A");
+    let from_b = keep_control(&pair.b_store, b"authored by B");
+
+    let (received_a, received_b) =
+        tokio::join!(a.pull(b.addr(), control_request()), b.pull(a.addr(), control_request()));
+    assert_eq!(received_a.unwrap().committed, 1);
+    assert_eq!(received_b.unwrap().committed, 1);
+    assert!(pair.a_store.kv_get(&hex::encode(from_b.0)).unwrap().is_some());
+    assert!(pair.b_store.kv_get(&hex::encode(from_a.0)).unwrap().is_some());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn entries_only_progress_resumes_over_the_round_byte_and_item_caps() {
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
@@ -320,16 +337,22 @@ async fn authorized_routes_share_the_round_and_a_denied_route_never_reaches_comm
     assert!(b.pull(a.addr(), control_request()).await.is_err());
     pair.a_host.deny.store(false, Ordering::SeqCst);
     assert!(b.pull(a.addr(), page(bad_key)).await.is_err());
-    assert!(b.pull(a.addr(), page(V2HistoryRoute::Blob(scope))).await.is_err());
+    let blob = V2HistoryRoute::Blob(scope);
+    let blob_hash = Hash32::of(b"manifest");
+    pair.a_store.keep_v2_history(&blob, blob_hash, b"manifest", None).unwrap();
     assert!(pair.b_store.kv_get(&hex::encode(key_hash.0)).unwrap().is_none());
     let end = b
         .pull(
             a.addr(),
-            PageRequest { targets: vec![Target::History(V2HistoryRoute::Control), Target::History(key)], start_at: 0 },
+            PageRequest {
+                targets: vec![Target::History(V2HistoryRoute::Control), Target::History(key), Target::History(blob)],
+                start_at: 0,
+            },
         )
         .await
         .unwrap();
-    assert!(!end.more && end.committed == 2);
+    assert!(!end.more && end.committed == 3);
+    assert!(pair.b_store.kv_get(&hex::encode(blob_hash.0)).unwrap().is_some());
     assert!(pair.b_store.kv_get(&hex::encode(control.0)).unwrap().is_some());
     assert!(pair.b_store.kv_get(&hex::encode(key_hash.0)).unwrap().is_some());
     a.shutdown().await.unwrap();
