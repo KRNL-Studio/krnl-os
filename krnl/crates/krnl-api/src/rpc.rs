@@ -48,6 +48,10 @@ impl<'a> Ctx<'a> {
         Ctx { credential: Some(credential), ..self }
     }
 
+    pub(crate) fn with_signed_user(self, user: &'a str) -> Self {
+        Self { signed_user: Some(user), ..self }
+    }
+
     /// The caller's `users` row, if they have one yet.
     pub fn user(&self, r: &Read) -> AppResult<Option<krnl_store::Doc>> {
         if let Some(user) = self.signed_user {
@@ -91,7 +95,7 @@ impl<'a> ActionCtx<'a> {
             return signed.with_policy(|state, workspace, device, user| {
                 self.app.store.read(|r| {
                     signed.authorize(r, state, workspace, device, user)?;
-                    let ctx = Ctx { signed_user: Some(user), ..Ctx::new(self.app, &self.app.identity) };
+                    let ctx = Ctx::new(self.app, &self.app.identity).with_signed_user(user);
                     Ok(f(&ctx, r)?)
                 })
             });
@@ -106,7 +110,7 @@ impl<'a> ActionCtx<'a> {
             return signed.with_policy(|state, workspace, device, user| {
                 Ok(self.write(|w| {
                     signed.authorize(w, state, workspace, device, user).map_err(app_error)?;
-                    let ctx = Ctx { signed_user: Some(user), ..Ctx::new(self.app, &self.app.identity) };
+                    let ctx = Ctx::new(self.app, &self.app.identity).with_signed_user(user);
                     f(&ctx, w)
                 })?)
             });

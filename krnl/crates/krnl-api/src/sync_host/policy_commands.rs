@@ -1,0 +1,97 @@
+use anyhow::ensure;
+use iroh::EndpointId;
+use krnl_core::{AppError, AppResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::{
+    authority, authority_unavailable, folder_access, member_receipt, peer_member, role_name, SyncHost, ACCESS_PATH,
+    ROLE_PATH,
+};
+use crate::rpc::Ctx;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PolicyIntent {
+    Role,
+    ProjectAccess,
+    FolderAccess,
+}
+
+impl PolicyIntent {
+    pub(super) fn of(path: &str) -> Option<Self> {
+        match path {
+            ROLE_PATH => Some(Self::Role),
+            ACCESS_PATH => Some(Self::ProjectAccess),
+            folder_access::PATH => Some(Self::FolderAccess),
+            _ => None,
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Self::Role => ROLE_PATH,
+            Self::ProjectAccess => ACCESS_PATH,
+            Self::FolderAccess => folder_access::PATH,
+        }
+    }
+}
+
+pub(super) fn valid_op_id(op: &str) -> bool {
+    (16..=64).contains(&op.len()) && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+impl SyncHost {
+    pub(super) fn signed_policy_change(
+        &self,
+        peer: EndpointId,
+        epoch: u64,
+        intent: PolicyIntent,
+        op: Option<String>,
+        args: Value,
+    ) -> AppResult<Value> {
+        if op.as_deref().is_some_and(|op| !valid_op_id(op)) {
+            return Err(AppError::BadArgs("Invalid operation ID".into()));
+        }
+        let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
+        let _membership = self.membership.lock().unwrap();
+        self.finish_member_change(&app)?;
+        self.sync
+            .with_active_policy(|state| {
+                let (pin, workspace) = authority(state)?;
+                let local = self.profile.device.id();
+                ensure!(pin.device == local.0 .0 && pin.epoch == epoch, authority_unavailable());
+                let peer = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
+                let device = peer.card.device;
+                let (actor, row) = state.shared_principal(&device).ok_or(AppError::Unauthenticated)?;
+                let role = state.member(&actor).ok_or(AppError::Unauthenticated)?.role;
+                ensure!(role.can_admin(), AppError::forbidden());
+                let owner = if device == local {
+                    app.identity.token_identifier.clone()
+                } else {
+                    format!("signed-control:{}", hex::encode(device.0 .0))
+                };
+                let path = intent.path();
+                let found = app.store.read(|read| {
+                    let member = peer_member(read, workspace, row)?;
+                    ensure!(member["role"] == json!(role_name(role)), AppError::Unauthenticated);
+                    op.as_deref().map_or(Ok(false), |op| member_receipt(read, &owner, op, path))
+                })?;
+                if found {
+                    return Ok(());
+                }
+                let ctx = Ctx::new(&app, &app.identity).with_signed_user(row);
+                let change = match intent {
+                    PolicyIntent::Role => self.draft_role(state, &ctx, workspace, row, args)?,
+                    PolicyIntent::ProjectAccess => self.draft_grant(state, &ctx, workspace, row, args)?,
+                    PolicyIntent::FolderAccess => {
+                        self.draft_folder_access(state, &ctx, workspace, row, device, args)?
+                    }
+                };
+                super::save_member_change(&app, change, &owner, path, op.as_deref())
+            })
+            .map_err(crate::rpc::app_error)?;
+        self.finish_member_change(&app)?;
+        Ok(Value::Null)
+    }
+}
