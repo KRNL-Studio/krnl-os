@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use krnl_api::{App, Identity};
+use krnl_api::{sync_control, Identity};
 use krnl_keys::KeySource;
 use krnl_store::{DbLock, Store};
 use startup::{At, Failure, Step};
@@ -228,7 +228,10 @@ async fn show_in_window(handle: tauri::AppHandle, origin: String, path: String) 
 /// The core's own async runtime, so a start that fails once the core is serving can stop it: dropping
 /// this ends its tasks (the server, the scheduler), which lets go of the database, its lock and the
 /// port. On Tauri's runtime they would run on until the process ends.
-struct Core(Option<tokio::runtime::Runtime>);
+struct Core {
+    runtime: Option<tokio::runtime::Runtime>,
+    sync: Option<Arc<sync_control::Control>>,
+}
 
 impl Core {
     fn start() -> Result<Self> {
@@ -237,11 +240,19 @@ impl Core {
             .thread_name("krnl-core")
             .build()
             .context("starting the core's threads")?;
-        Ok(Core(Some(runtime)))
+        Ok(Self { runtime: Some(runtime), sync: None })
     }
 
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
-        self.0.as_ref().expect("the runtime goes only when the core is dropped").block_on(future)
+        self.runtime.as_ref().expect("the runtime goes only when the core is dropped").block_on(future)
+    }
+
+    fn stop_sync(&self) {
+        if let Some(control) = &self.sync {
+            if let Err(error) = self.block_on(control.shutdown()) {
+                tracing::warn!(%error, "could not stop the sync profile");
+            }
+        }
     }
 }
 
@@ -251,7 +262,10 @@ impl Drop for Core {
     /// to finish, so the database is closed rather than cut off mid-write when the failed app exits. One
     /// that takes longer is left to run.
     fn drop(&mut self) {
-        let Some(runtime) = self.0.take() else { return };
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.stop_sync();
+        }
+        let Some(runtime) = self.runtime.take() else { return };
         // The wait blocks the thread, which tokio refuses inside async code: there it lets go at once.
         let in_async = tokio::runtime::Handle::try_current().is_ok();
         if in_async {
@@ -313,6 +327,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
     let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
     if let Some(file) = arg("--import") {
+        if sync_control::has_opted_in(&store)? {
+            return Err(anyhow::anyhow!("import before opting in to sync").into());
+        }
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
         let report = krnl_import::import(&store, Path::new(&file), &email).at(Step::Files(PathBuf::from(&file)))?;
         print!("{report}");
@@ -328,13 +345,16 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let identity =
         Identity { token_identifier: format!("local|{}", store.device()), name: os_name(), email: String::new() };
     let name = identity.name.clone();
-    let core = Core::start()?;
+    let mut core = Core::start()?;
     let (listener, port) = core.block_on(listen(&db))?;
     let origin = format!("http://127.0.0.1:{port}");
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
     }
-    let mut app = App::new(store, identity, Some(ui));
+    let mut app = sync_control::build_app(store, identity, Some(ui), |dir, create| {
+        let keys = KeySource::Keychain { profile: profile.clone() };
+        sync_control::device_root(&keys, dir, create)
+    })?;
     app.started = started;
     // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
     // make is bound to this address (D7).
@@ -349,7 +369,14 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
     let app = Arc::new(app);
     // The server task runs until the core stops (`Core`); its handle is not needed.
-    let (_, _task) = core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
+    let control = core.block_on(sync_control::Control::open(
+        app.clone(),
+        Default::default(),
+        true,
+        sync_control::rollout_enabled(),
+    ))?;
+    core.sync = Some(control.clone());
+    let (_, _task) = core.block_on(async { control.serve_on(listener) })?;
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
@@ -391,7 +418,14 @@ fn main() -> Result<()> {
         })
         .build(tauri::generate_context!())
         .context("building the app")?;
-    app.run(|handle, event| startup::on_event(handle, &event));
+    app.run(|handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(core) = handle.try_state::<Core>() {
+                core.stop_sync();
+            }
+        }
+        startup::on_event(handle, &event);
+    });
     Ok(())
 }
 
