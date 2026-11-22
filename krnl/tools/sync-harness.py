@@ -114,7 +114,7 @@ class Core:
     def log(self):
         return self.directory / f"serve-{self.generation}.stderr.log"
 
-    def _spawn(self, extra_args):
+    def _spawn(self, extra_args, sync_profile):
         self.generation += 1
         self.data_dir.mkdir(parents=True, exist_ok=True)
         scratch = self.directory / "tmp"
@@ -138,6 +138,8 @@ class Core:
         }
         if os.name == "nt":
             child_env["SystemRoot"] = os.environ["SystemRoot"]
+        if sync_profile:
+            child_env["KRNL_TEST_SYNC_PROFILE"] = "1"
         argv = [
             self._binary, "--db", self.db, "--key-hex", self._key,
             "--port", "0", "--name", f"Sync Core {self.name}", *extra_args,
@@ -260,15 +262,18 @@ class Harness:
     supplied, is a callable `(core, unix_ms, *, timeout)` that acknowledges a
     change to that core's clock (`None` restores real time). A scenario may
     reapply a clock after restart if its adapter uses in-memory overrides.
+    `sync_profile=True` opts an isolated test-identities core into the test
+    sync profile. The standard H1 smoke leaves that profile disabled.
     """
 
-    def __init__(self, binary, *, timeout=30, keep=False, transport=None, clock=None, launch_args=None):
+    def __init__(self, binary, *, timeout=30, keep=False, transport=None, clock=None, launch_args=None, sync_profile=False):
         self.binary = Path(binary).resolve(strict=True)
         self.timeout = _seconds(timeout)
         self.keep = keep
         self.transport = transport
         self.clock = clock
         self.launch_args = launch_args
+        self.sync_profile = sync_profile
         self.root = None
         self.cores = {}
         self._active = False
@@ -344,7 +349,7 @@ class Harness:
         extra_args = self.launch_args(core) if self.launch_args else ()
         try:
             with self._process_change():
-                startup = core._spawn(extra_args)
+                startup = core._spawn(extra_args, self.sync_profile)
             self._check_interrupt()
             core._ready(startup)
         except BaseException:

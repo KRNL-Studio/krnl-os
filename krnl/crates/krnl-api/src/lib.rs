@@ -23,6 +23,8 @@ mod rpc_limit;
 pub mod scheduler;
 mod side_by_side;
 pub mod storage;
+pub mod sync_authority;
+pub mod sync_host;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,7 +106,7 @@ impl Secrets {
 }
 
 pub struct App {
-    pub store: Store,
+    pub store: sync_host::AppStore,
     pub secrets: Secrets,
     pub topics: live::Topics,
     pub hub: live::Hub,
@@ -140,10 +142,35 @@ pub struct App {
     /// The MCP connection request a browser handed to the app's window (`mcp_handoff`), and the shell's way
     /// to show it there.
     pub(crate) mcp_handoff: mcp_handoff::Handoff,
+    pub(crate) sync: sync_host::Slot,
+    #[cfg(any(test, feature = "test-identities"))]
+    test_sync: std::sync::Mutex<Option<Arc<sync_host::SyncHost>>>,
 }
 
 impl App {
     pub fn new(store: Store, identity: Identity, ui: Option<PathBuf>) -> Self {
+        #[cfg(feature = "test-identities")]
+        if std::env::var_os("KRNL_TEST_SYNC_PROFILE").is_some_and(|value| value == "1") {
+            let (dir, root) = sync_host::testing::profile_root(&store).expect("open test sync root");
+            return Self::with_sync(store, identity, ui, &dir, root).expect("open test sync profile");
+        }
+        Self::with_store(sync_host::AppStore::standalone(store), identity, ui)
+    }
+
+    /// Build the App for an explicitly opted-in sync profile. The shell owns the opened
+    /// Store and transfers it here, so API writes and sync share one lock and one clock.
+    pub fn with_sync(
+        store: Store,
+        identity: Identity,
+        ui: Option<PathBuf>,
+        dir: &Path,
+        root: krnl_identity::DeviceRoot,
+    ) -> anyhow::Result<Self> {
+        let profile = krnl_sync::profile::Profile::open(dir, root, store)?;
+        Ok(Self::with_store(sync_host::AppStore::profile(Arc::new(profile)), identity, ui))
+    }
+
+    fn with_store(store: sync_host::AppStore, identity: Identity, ui: Option<PathBuf>) -> Self {
         let secrets = Secrets::random();
         let mut token = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut token);
@@ -170,6 +197,9 @@ impl App {
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
+            sync: Default::default(),
+            #[cfg(any(test, feature = "test-identities"))]
+            test_sync: Default::default(),
         }
     }
 
@@ -332,7 +362,7 @@ async fn rpc(
         .filter_map(|(i, call)| (call["path"] == "github:connectUrl").then_some(i))
         .collect();
     // Its own task, so a window that closes mid-write still has the write announced to the others.
-    let answer = match tokio::spawn(rpc::handle_as(app.clone(), caller, body)).await {
+    let answer = match tokio::spawn(sync_host::dispatch_rpc(app.clone(), caller, body)).await {
         Ok(a) => a,
         Err(e) => {
             tracing::error!("rpc: {e}");
@@ -713,6 +743,10 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
         .fallback(static_ui);
+    #[cfg(feature = "test-identities")]
+    {
+        routes = routes.merge(sync_host::testing::router());
+    }
     if app.github_desktop {
         routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
     }

@@ -12,6 +12,9 @@ krnl-store.workspace = true
 krnl-keys.workspace = true
 krnl-mcp.workspace = true
 krnl-docs.workspace = true
+krnl-identity = { path = "../krnl-identity" }
+krnl-sync = { path = "../krnl-sync" }
+iroh = "1.4"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

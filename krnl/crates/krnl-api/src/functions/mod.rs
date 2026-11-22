@@ -38,7 +38,7 @@ mod claims;
 pub(crate) mod client_errors;
 mod colors;
 mod database_agent;
-mod database_computed;
+pub(crate) mod database_computed;
 mod database_csv;
 mod database_export;
 mod database_form_html;
@@ -55,7 +55,7 @@ mod database_query;
 mod database_relations;
 mod database_row_copies;
 mod database_runtime;
-mod database_shared;
+pub(crate) mod database_shared;
 mod database_sheets;
 mod database_subitems;
 mod database_templates;
@@ -65,9 +65,9 @@ mod delete_forever;
 mod deletions;
 mod devmode;
 mod devmode_http;
-mod doc_content;
+pub(crate) mod doc_content;
 mod doc_mentions;
-mod doc_move_in;
+pub(crate) mod doc_move_in;
 mod docs;
 mod docs_node;
 mod export_format;
@@ -80,7 +80,7 @@ mod file_sweep;
 pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
-mod github;
+pub(crate) mod github;
 mod github_actions;
 pub(crate) mod github_device;
 pub(crate) mod github_http;
@@ -94,7 +94,7 @@ mod github_store;
 mod google_sheets;
 mod history;
 mod history_web;
-mod knowledge;
+pub(crate) mod knowledge;
 mod knowledge_restore;
 mod knowledge_transport;
 mod many;
@@ -104,7 +104,7 @@ mod notify;
 mod project_keys;
 mod projects;
 mod purge;
-mod release_feeds;
+pub(crate) mod release_feeds;
 mod run_limits;
 mod run_policy;
 mod runs;
@@ -160,6 +160,7 @@ pub(crate) mod keys;
 mod link_preview;
 mod live_sessions;
 mod members;
+pub(crate) use members::{set_access as validate_member_access, set_role as validate_member_role};
 #[cfg(test)]
 mod messages_tests;
 mod move_knowledge;
@@ -175,7 +176,7 @@ mod threads;
 #[cfg(test)]
 pub(crate) mod world;
 
-use krnl_core::{AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Read, Write};
 use serde_json::Value;
 
@@ -363,9 +364,39 @@ fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
 pub fn find(path: &str, kind: &str) -> Option<Run> {
     let (_, run) = all().find(|(p, _)| *p == path)?;
     match (run, kind) {
-        (Run::Query(_), "query") | (Run::Mutation(_), "mutation") | (Run::Action(_), "action") => Some(*run),
+        (Run::Mutation(_), "mutation") => Some(Run::Mutation(match path {
+            "members:setRole" => |ctx, w, a| shared_control_guard(ctx, w, a, members::set_role),
+            "members:setRoleMany" => |ctx, w, a| shared_control_guard(ctx, w, a, members::set_role_many),
+            "members:setAccess" => |ctx, w, a| shared_control_guard(ctx, w, a, members::set_access),
+            "members:remove" => |ctx, w, a| shared_control_guard(ctx, w, a, members::remove),
+            "members:removeMany" => |ctx, w, a| shared_control_guard(ctx, w, a, members::remove_many),
+            "members:leave" => |ctx, w, a| shared_control_guard(ctx, w, a, members::leave),
+            "folders:setAccess" => |ctx, w, a| shared_control_guard(ctx, w, a, folders::set_access),
+            "knowledge:move" => crate::sync_host::move_document,
+            _ => return Some(*run),
+        })),
+        (Run::Query(_), "query") | (Run::Action(_), "action") => Some(*run),
         _ => None,
     }
+}
+
+pub(crate) fn reconcile_run_mentions(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
+    agents::reconcile_run_mentions(ctx, w, run)
+}
+
+fn shared_control_guard(ctx: &Ctx, w: &Write, args: Value, standalone: Mutation) -> AppResult<Value> {
+    if crate::sync_host::is_hosted(ctx.app, w)? {
+        return Err(AppError::app("unavailable", "Changing shared access requires a signed control"));
+    }
+    standalone(ctx, w, args)
+}
+
+pub(crate) fn standalone_document_move(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Value> {
+    let Some((_, Run::Mutation(move_doc))) = knowledge::FUNCTIONS.iter().find(|(path, _)| *path == "knowledge:move")
+    else {
+        unreachable!("knowledge:move is registered as a mutation")
+    };
+    move_doc(ctx, w, args)
 }
 
 pub fn paths() -> impl Iterator<Item = &'static str> {

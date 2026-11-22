@@ -1,0 +1,1046 @@
+//! Application boundary for the signed v2 profile. Inactive profiles never open a sync endpoint.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, Weak};
+
+use anyhow::{ensure, Context, Result};
+use iroh::{EndpointAddr, EndpointId};
+use krnl_core::sync_types::{Change, Feature, Field, Place, Scope, TypedRowId};
+use krnl_core::{AppError, AppResult, Table};
+use krnl_identity::{
+    Body, Control, ControlFeature, ControlPlace, ControlRecord, PolicyAddress, Role, ScopeRight, SignedEntry, State,
+};
+use krnl_store::rusqlite::OptionalExtension;
+use krnl_store::sync_authority_store::{Action, AuthorityPin};
+use krnl_store::{Doc, Read, Scopes, Store, Write};
+use krnl_sync::net::framing::V2Admission;
+use krnl_sync::net::{Net, V2Node};
+use krnl_sync::profile::welcome_v2::Onboarding;
+use krnl_sync::profile::{now_ms, Profile, ProfilePolicy, PullProgress, V2Profile};
+use krnl_sync::scope::v2_address;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::functions::{database_computed, database_shared, doc_content, doc_move_in, github, knowledge};
+use crate::rpc::Ctx;
+use crate::{scheduler, sync_authority, App, Identity};
+
+const DIRTY_PAGE: u32 = 128;
+const PENDING_CHANGE: &str = "sync:pending-member-change/2";
+const ROLE_PATH: &str = "members:setRole";
+const ACCESS_PATH: &str = "members:setAccess";
+const SCOPED_LEVELS: [(ControlFeature, &str); 4] = [
+    (ControlFeature::Boards, "boards"),
+    (ControlFeature::Chat, "chat"),
+    (ControlFeature::Docs, "docs"),
+    (ControlFeature::Issues, "issues"),
+];
+
+#[derive(Default, Serialize, Deserialize)]
+struct MemberChange {
+    entries: Vec<SignedEntry>,
+    keys: Vec<Scope>,
+}
+
+/// The one app-store owner for the selected profile mode.
+pub struct AppStore(StoreOwner);
+
+enum StoreOwner {
+    Standalone(Box<Store>),
+    Shared(Arc<Profile>),
+}
+
+impl AppStore {
+    pub(crate) fn standalone(store: Store) -> Self {
+        Self(StoreOwner::Standalone(Box::new(store)))
+    }
+
+    pub(crate) fn profile(profile: Arc<Profile>) -> Self {
+        Self(StoreOwner::Shared(profile))
+    }
+}
+
+impl Deref for AppStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        match &self.0 {
+            StoreOwner::Standalone(store) => store,
+            StoreOwner::Shared(profile) => &profile.store,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Slot(Mutex<Weak<SyncHost>>);
+
+/// Prepared application profile. The lifecycle owner keeps this handle while the profile is open.
+/// Preparation installs the signed precommit check before the shell allows shared writes.
+pub struct SyncHost {
+    app: Weak<App>,
+    profile: Arc<Profile>,
+    sync: Arc<V2Profile>,
+    policy: Arc<Policy>,
+    node: tokio::sync::Mutex<Option<V2Node>>,
+    membership: Mutex<()>,
+}
+
+impl SyncHost {
+    /// Install the application policy on the profile built with `App::with_sync`.
+    /// Prepare before enrollment or recovery. Preparing alone binds no network socket.
+    pub fn prepare(app: &Arc<App>) -> Result<Arc<Self>> {
+        let mut slot = app.sync.0.lock().unwrap();
+        ensure!(slot.upgrade().is_none(), "this App already has a sync profile");
+        let StoreOwner::Shared(profile) = &app.store.0 else { anyhow::bail!("sync is disabled for this App") };
+        let profile = profile.clone();
+        let policy = Arc::new(Policy {
+            app: Arc::downgrade(app),
+            profile: Arc::downgrade(&profile),
+            pending: Mutex::new(Publication::default()),
+        });
+        let sync = Arc::new(V2Profile::new(profile.clone(), policy.clone()));
+        let host = Arc::new(Self {
+            app: Arc::downgrade(app),
+            profile,
+            sync,
+            policy,
+            node: Default::default(),
+            membership: Default::default(),
+        });
+        *slot = Arc::downgrade(&host);
+        Ok(host)
+    }
+
+    /// Identity and membership primitives for the lifecycle owner's enrollment flow.
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    /// Baseline and onboarding primitives for the lifecycle owner's enrollment flow.
+    pub fn enrollment(&self) -> &V2Profile {
+        &self.sync
+    }
+
+    /// Start the enrolled profile's service with the shell's authenticated join/pair handler.
+    /// Call before exposing the API for an enrolled profile. The shell owns peer scheduling and
+    /// retries using `pull_next`, and awaits `stop` before releasing its profile lock.
+    pub async fn start(self: &Arc<Self>, net: Net, admission: Arc<dyn V2Admission>) -> Result<EndpointAddr> {
+        let mut node = self.node.lock().await;
+        if let Some(node) = node.as_ref() {
+            return Ok(node.addr());
+        }
+        let host = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let status = host.sync.recover()?;
+            ensure!(matches!(status, Onboarding::Active | Onboarding::CatchingUp), "profile is not enrolled for sync");
+            host.policy.publish(Scopes::default())?;
+            if status == Onboarding::Active {
+                let app = host.app.upgrade().context("sync App has closed")?;
+                let _membership = host.membership.lock().unwrap();
+                host.finish_member_change(&app)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let started = self.sync.start(net, admission).await?;
+        let address = started.addr();
+        *node = Some(started);
+        Ok(address)
+    }
+
+    /// Complete shutdown of the hosted transport. The profile remains available for local recovery.
+    pub async fn stop(&self) -> Result<()> {
+        let mut node = self.node.lock().await;
+        if let Some(node) = node.take() {
+            node.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// Pull one bounded signed round. The service validates the presented endpoint against the
+    /// current membership graph. The shell serializes its retry scheduling and supplies addresses.
+    pub async fn pull_next(self: &Arc<Self>, peer: EndpointAddr) -> Result<PullProgress> {
+        let node = self.node.lock().await;
+        let progress = self.sync.pull_next(node.as_ref().context("sync transport is stopped")?, peer).await?;
+        let host = self.clone();
+        tokio::task::spawn_blocking(move || host.policy.publish(Scopes::default())).await??;
+        Ok(progress)
+    }
+
+    /// Seal one complete application transaction. Repeat until it returns None, using the
+    /// shell's usual scheduler budget. A transient failure leaves a durable scan checkpoint.
+    pub fn seal_next(&self) -> Result<Option<usize>> {
+        self.sync.seal_outbox()
+    }
+
+    fn finish_member_change(&self, app: &App) -> Result<()> {
+        let pending = app.store.read(|r| {
+            Ok(r.conn()
+                .query_row("select value from meta where key = ?1", [PENDING_CHANGE], |row| row.get::<_, String>(0))
+                .optional()?)
+        })?;
+        if let Some(pending) = pending {
+            let pending: MemberChange = serde_json::from_str(&pending)?;
+            self.sync.retain_controls(&pending.entries)?;
+            for scope in &pending.keys {
+                self.sync.publish_keys(scope)?;
+            }
+            self.policy.publish(Scopes::default())?;
+            app.store.write(|w| {
+                w.conn().execute("delete from meta where key = ?1", [PENDING_CHANGE])?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn change_member(&self, identity: &Identity, path: &str, args: Value, op: Option<&str>) -> AppResult<Value> {
+        let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
+        let _membership = self.membership.lock().unwrap();
+        self.finish_member_change(&app)?;
+        let owner = &identity.token_identifier;
+        if let Some(op) = op {
+            if app.store.read(|r| member_receipt(r, owner, op, path))? {
+                return Ok(Value::Null);
+            }
+        }
+        let change = self
+            .sync
+            .with_active_policy(|state| {
+                let local = self.profile.device.id();
+                let (pin, workspace) = authority(state)?;
+                let (actor, actor_row) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
+                ensure!(
+                    pin.device == local.0 .0 && state.member(&actor).is_some_and(|m| m.role.can_admin()),
+                    authority_unavailable()
+                );
+                let ctx = Ctx::new(&app, identity);
+                match path {
+                    ROLE_PATH => self.draft_role(state, &ctx, workspace, actor_row, args),
+                    ACCESS_PATH => self.draft_grant(state, &ctx, workspace, actor_row, args),
+                    _ => unreachable!("registered member change"),
+                }
+            })
+            .map_err(crate::rpc::app_error)?;
+        app.store.write(|w| {
+            if let Some(op) = op {
+                if member_receipt(w, owner, op, path)? {
+                    return Ok(());
+                }
+                let at = now_ms() as f64;
+                w.conn().execute(
+                    "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, 'null', '{}', ?4)",
+                    (owner, op, path, at),
+                )?;
+                w.conn().execute("delete from receipts where at < ?1", [at - 86_400_000.0])?;
+            }
+            if !change.entries.is_empty() {
+                w.conn().execute("insert into meta (key, value) values (?1, ?2)", (PENDING_CHANGE, serde_json::to_string(&change)?))?;
+            }
+            Ok(())
+        })?;
+        self.finish_member_change(&app)?;
+        Ok(Value::Null)
+    }
+
+    fn draft_role(&self, state: &State, ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Result<MemberChange> {
+        let (target, role) = check_role_change(ctx, workspace, actor, args)?;
+        let target = signed_user(state, &target)?;
+        let member = state.member(&target).ok_or_else(|| AppError::not_found("Member"))?;
+        if member.role == role {
+            return Ok(MemberChange::default());
+        }
+        ensure!(
+            rank(role) >= rank(member.role),
+            AppError::app("unavailable", "Reducing a shared role requires retiring its signed scope grants")
+        );
+        let at = now_ms();
+        let following = state.follow_all(&self.profile.device, at);
+        let signed = SignedEntry::sign(
+            Some(state.workspace),
+            following.parents,
+            at,
+            &Body::SetRole { user: target, role },
+            &self.profile.device,
+        );
+        let entries: Vec<_> = following.merges.into_iter().chain(std::iter::once(signed)).collect();
+        let mut proposed = self.profile.entries()?;
+        proposed.extend(entries.iter().cloned());
+        let checked = krnl_identity::replay(&state.workspace, &proposed)?;
+        ensure!(checked.member(&target).is_some_and(|member| member.role == role), authority_unavailable());
+        Ok(MemberChange { entries, ..MemberChange::default() })
+    }
+
+    fn draft_grant(&self, state: &State, ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Result<MemberChange> {
+        let (user, project, before, after) = check_grant_change(ctx, workspace, actor, args)?;
+        let user = signed_user(state, &user)?;
+        ensure!(state.member(&user).is_some(), AppError::not_found("Member"));
+        ensure!(
+            before["agents"] == after["agents"],
+            AppError::app("unavailable", "Shared agent access has no signed scope")
+        );
+        let project = TypedRowId::new(Table::Projects, project)?;
+        let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
+        let mut change = MemberChange::default();
+        let mut entries = self.profile.entries()?;
+        let mut state = state.clone();
+        for (feature, label) in SCOPED_LEVELS {
+            if before[label] == after[label] {
+                continue;
+            }
+            let right = match after[label].as_str() {
+                Some("none") => None,
+                Some("view") => Some(ScopeRight::View),
+                Some("edit") => Some(ScopeRight::Edit),
+                _ => return Err(AppError::app("unavailable", "This access level has no signed equivalent").into()),
+            };
+            let address = PolicyAddress { place: ControlPlace::Project(project.id().to_owned()), feature };
+            let mut policy = state
+                .controls
+                .policies
+                .get(&address)
+                .cloned()
+                .ok_or_else(|| AppError::app("unavailable", "This project's signed scope is unavailable"))?;
+            let previous = policy.grants.get(&user).copied();
+            if right == previous {
+                continue;
+            }
+            ensure!(
+                right >= previous,
+                AppError::app("unavailable", "Reducing shared access requires a signed stream cut")
+            );
+            policy.grants.insert(user, right.expect("a higher right is present"));
+            let scope = Scope {
+                workspace: workspace.clone(),
+                place: Place::Project(project.clone()),
+                epoch: policy.epoch,
+                feature: match feature {
+                    ControlFeature::Boards => Feature::Boards,
+                    ControlFeature::Chat => Feature::Chat,
+                    ControlFeature::Docs => Feature::Docs,
+                    ControlFeature::Issues => Feature::Issues,
+                    ControlFeature::Workspace => unreachable!("workspace metadata has no member permission"),
+                },
+            };
+            let at = now_ms();
+            let following = state.follow_all(&self.profile.device, at);
+            let signed = SignedEntry::sign_control(
+                state.workspace,
+                following.parents,
+                at,
+                &ControlRecord {
+                    predecessor: state.controls.head.ok_or_else(authority_unavailable)?,
+                    change: Control::SetPolicy { policy, cuts: vec![] },
+                },
+                &self.profile.device,
+            );
+            let head = signed.hash();
+            for entry in following.merges.into_iter().chain(std::iter::once(signed)) {
+                entries.push(entry.clone());
+                change.entries.push(entry);
+            }
+            state = krnl_identity::replay(&state.workspace, &entries)?;
+            ensure!(state.controls.head == Some(head), authority_unavailable());
+            change.keys.push(scope);
+        }
+        Ok(change)
+    }
+
+    /// Execute one typed authority RPC from the endpoint authenticated by the peer transport.
+    /// The adapter must pass the connection's TLS peer ID, never an ID from the request body.
+    /// The signed graph resolves the caller and the pin, and current API rights gate replay too.
+    pub fn authority_rpc(
+        &self,
+        peer: EndpointId,
+        request_id: [u8; 16],
+        epoch: u64,
+        command: AuthorityCommand,
+    ) -> AppResult<serde_json::Value> {
+        let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
+        let local = self.profile.device.id().0 .0;
+        let committed = self
+            .sync
+            .with_active_policy(|state| {
+                let (pin, workspace) = authority(state)?;
+                let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
+                let (principal, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
+                let role = state.member(&principal).ok_or(AppError::Unauthenticated)?.role;
+                let address = PolicyAddress {
+                    place: ControlPlace::Project(command.project().to_owned()),
+                    feature: ControlFeature::Workspace,
+                };
+                let policy = state.controls.policies.get(&address).ok_or_else(AppError::forbidden)?;
+                ensure!(
+                    state.scope_right(&device.card.device, &address, policy.epoch) == Some(ScopeRight::Edit),
+                    AppError::forbidden()
+                );
+                let identity = Identity {
+                    token_identifier: format!("sync-peer|{}", hex::encode(device.card.device.0 .0)),
+                    name: String::new(),
+                    email: String::new(),
+                };
+                let ctx = Ctx::new(&app, &identity);
+                let command = command.into_github();
+                let resource = command.resource(workspace)?;
+                let parameters = serde_json::to_value(&command)?;
+                sync_authority::execute(
+                    &app.store,
+                    local,
+                    sync_authority::Request {
+                        workspace: pin.workspace,
+                        epoch,
+                        id: request_id,
+                        resource: &resource,
+                        action: Action::Control,
+                        parameters: &parameters,
+                    },
+                    |read, _| {
+                        ensure!(
+                            read.get(Table::Users, user)?
+                                .is_some_and(|row| { !crate::functions::js::truthy(row.get("deletion")) }),
+                            AppError::Unauthenticated
+                        );
+                        Ok(sync_authority::Authorized { pin, claimant: device.card.device.0 .0 })
+                    },
+                    |read, _, _| {
+                        let member = peer_member(read, workspace, user)?;
+                        ensure!(member.get("role") == Some(&json!(role_name(role))), AppError::Unauthenticated);
+                        command.authorize(&ctx, read, workspace, Some(&member))?;
+                        Ok(())
+                    },
+                    |write, _| {
+                        let member = peer_member(write, workspace, user)?;
+                        Ok(command.apply(&ctx, write, workspace, Some(&member), &[])?)
+                    },
+                )
+            })
+            .map_err(|error| match error.downcast::<AppError>() {
+                Ok(error) => error,
+                Err(error) => {
+                    tracing::warn!("sync authority refused command: {error:#}");
+                    authority_unavailable()
+                }
+            })?;
+        scheduler::announce(&app, &committed.writes);
+        Ok(committed.receipt.reply.result)
+    }
+}
+
+// Use the hosted RPC path only after an established profile has installed its app baseline.
+pub(crate) fn is_hosted(app: &App, read: &Read) -> AppResult<bool> {
+    Ok(matches!(app.store.0, StoreOwner::Shared(_)) && doc_content::active_sync_manifest(read)?.is_some())
+}
+
+pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Value> {
+    if !is_hosted(ctx.app, w)? {
+        return crate::functions::standalone_document_move(ctx, w, args);
+    }
+    let host = ctx.app.sync.0.lock().unwrap().upgrade().ok_or_else(authority_unavailable)?;
+    let manifest = doc_content::active_sync_manifest(w)?.ok_or_else(authority_unavailable)?;
+    let state = signed_state(&host.profile, &manifest.workspace)?;
+    ensure_app(state.waiting.is_empty(), authority_unavailable())?;
+    let (principal, user) = state.shared_principal(&host.profile.device.id()).ok_or(AppError::Unauthenticated)?;
+    ensure_app(
+        state.member(&principal).is_some()
+            && ctx.user(w)?.as_ref().and_then(|row| row.get("_id")).and_then(Value::as_str) == Some(user),
+        AppError::Unauthenticated,
+    )?;
+    let checked = std::cell::RefCell::new(Vec::with_capacity(2));
+    knowledge::move_in_signed_scope(ctx, w, args, &|place| {
+        let scope = doc_scope(w, &state, &manifest.workspace, place)?;
+        let mut checked = checked.borrow_mut();
+        // The move leaf resolves origin and destination before replaying folder lookups.
+        // Content and metadata must both survive before cross-audience copies can be exposed.
+        if checked.len() == 1 && checked[0] != scope {
+            return Err(AppError::app("unavailable", "Moving a page to another shared audience is unavailable"));
+        }
+        if checked.len() < 2 {
+            checked.push(scope.clone());
+        }
+        Ok(scope)
+    })
+}
+
+fn ensure_app(condition: bool, error: AppError) -> AppResult<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+fn signed_state(profile: &Profile, workspace: &TypedRowId) -> Result<State> {
+    let entries = profile.entries()?;
+    let mut roots = BTreeSet::new();
+    for signed in &entries {
+        let Ok(entry) = signed.open() else { continue };
+        if let Some(control) = entry.control {
+            if matches!(control.change, Control::Bootstrap(pin) if pin.workspace_row == workspace.id()) {
+                roots.extend(entry.workspace);
+            }
+        }
+    }
+    ensure!(roots.len() == 1, "expected one signed workspace bootstrap");
+    let state = krnl_identity::replay(&roots.pop_first().expect("one root"), &entries)?;
+    ensure!(
+        state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == workspace.id()),
+        "signed scope policy is not ready"
+    );
+    Ok(state)
+}
+
+fn doc_scope(read: &Read, state: &State, workspace: &TypedRowId, location: &crate::access::Place) -> AppResult<Scope> {
+    let controls = state.shared_controls().ok_or_else(authority_unavailable)?;
+    let project = location.project_id.as_ref().map(|id| TypedRowId::new(Table::Projects, id.clone())).transpose()?;
+    let mut place = project.map_or(Place::Workspace, Place::Project);
+    let mut restricted = None;
+    let mut next = location.folder_id.clone();
+    for _ in 0..32 {
+        let Some(id) = next else { break };
+        let folder = TypedRowId::new(Table::Folders, id)?;
+        let row = read.get(Table::Folders, folder.id())?.ok_or_else(authority_unavailable)?;
+        ensure_app(
+            row.get("workspaceId").and_then(Value::as_str) == Some(workspace.id())
+                && row.get("projectId").and_then(Value::as_str) == location.project_id.as_deref()
+                && location.project_id.is_some(),
+            AppError::forbidden(),
+        )?;
+        next = row.get("parentId").and_then(Value::as_str).map(str::to_owned);
+        if restricted.is_none()
+            && (row.get("restrictedTo").is_some_and(|value| !value.is_null())
+                || controls.policies.keys().any(|address| {
+                    matches!(
+                        &address.place, ControlPlace::RestrictedFolder(id) if id == folder.id()
+                    )
+                }))
+        {
+            restricted = Some(Place::RestrictedFolder(folder));
+        }
+    }
+    ensure_app(next.is_none(), AppError::forbidden())?;
+    if let Some(restricted) = restricted {
+        place = restricted;
+    }
+    let mut scope = Scope { workspace: workspace.clone(), place, feature: Feature::Docs, epoch: 1 };
+    scope.epoch = controls.policies.get(&v2_address(&scope)).ok_or_else(authority_unavailable)?.epoch;
+    Ok(scope)
+}
+
+pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -> Value {
+    let calls = crate::rpc::calls_of(&body);
+    let is_member_change =
+        |call: &Value| call["kind"] == "mutation" && matches!(call["path"].as_str(), Some(ROLE_PATH | ACCESS_PATH));
+    if !calls.iter().any(is_member_change) {
+        return crate::rpc::handle_as(app, caller, body).await;
+    }
+    let host = app.sync.0.lock().unwrap().upgrade();
+    let shared = app.store.read(|read| Ok(is_hosted(&app, read)?)).unwrap_or(false);
+    let Some(host) = host.filter(|_| shared) else {
+        return crate::rpc::handle_as(app, caller, body).await;
+    };
+
+    let mut signed = Vec::new();
+    let mut normal = Vec::new();
+    for (index, call) in calls.into_iter().enumerate() {
+        if is_member_change(&call) {
+            signed.push((index, call));
+        } else {
+            normal.push((index, call));
+        }
+    }
+    let mut results = vec![Value::Null; signed.len() + normal.len()];
+    let remaining = json!({"calls": normal.iter().map(|(_, call)| call).collect::<Vec<_>>()});
+    let answers = crate::rpc::handle_as(app, caller.clone(), remaining).await;
+    if let Some(answers) = answers["results"].as_array() {
+        for ((index, _), answer) in normal.into_iter().zip(answers) {
+            results[index] = answer.clone();
+        }
+    }
+    for (index, call) in signed {
+        let op = match call.get("opId") {
+            None => None,
+            Some(Value::String(op))
+                if (16..=64).contains(&op.len())
+                    && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+            {
+                Some(op.clone())
+            }
+            Some(_) => {
+                results[index] = json!({"status": "error", "errorMessage": "Bad call"});
+                continue;
+            }
+        };
+        let host = host.clone();
+        let caller = caller.clone();
+        let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+        let path = call["path"].as_str().expect("selected member change").to_owned();
+        results[index] =
+            match tokio::task::spawn_blocking(move || host.change_member(&caller, &path, args, op.as_deref())).await {
+                Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
+                Ok(Err(error)) => error.to_result(),
+                Err(error) => AppError::Internal(error.into()).to_result(),
+            };
+    }
+    json!({"results": results, "receipts": true})
+}
+
+fn member_receipt(read: &Read, owner: &str, op: &str, expected: &str) -> Result<bool> {
+    let path = read
+        .conn()
+        .query_row("select path from receipts where owner = ?1 and op_id = ?2", (owner, op), |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?;
+    if let Some(path) = path {
+        ensure!(
+            path == expected,
+            AppError::app("bad_request", "This operation id was already used for a different change.")
+        );
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Admin => "admin",
+        Role::Member => "member",
+        Role::Guest => "guest",
+    }
+}
+
+fn rank(role: Role) -> u8 {
+    match role {
+        Role::Owner => 3,
+        Role::Admin => 2,
+        Role::Member => 1,
+        Role::Guest => 0,
+    }
+}
+
+fn project_grants(w: &Write, state: &State, workspace: &str, member: &str, user: krnl_identity::UserId) -> Result<()> {
+    let mut levels = BTreeMap::<&str, Doc>::new();
+    let device = state
+        .devices
+        .values()
+        .find(|device| device.card.user == user && state.live_device(&device.card.device).is_some());
+    for (address, policy) in &state.controls.policies {
+        let ControlPlace::Project(project) = &address.place else { continue };
+        let Some((_, name)) = SCOPED_LEVELS.iter().find(|(feature, _)| *feature == address.feature) else { continue };
+        let right = device.and_then(|device| state.scope_right(&device.card.device, address, policy.epoch));
+        let level = match right {
+            Some(ScopeRight::Edit) => "edit",
+            Some(ScopeRight::View) => "view",
+            None => "none",
+        };
+        levels.entry(project).or_default().insert((*name).to_owned(), json!(level));
+    }
+    for (project, levels) in levels {
+        let existing = project_grant(w, member, project)?;
+        let previous = existing.as_ref().map_or_else(|| json!(crate::access::Perms::NONE), |row| row["perms"].clone());
+        let mut next = previous.clone();
+        for (field, level) in levels {
+            next[&field] = level;
+        }
+        if previous == next {
+            continue;
+        }
+        if let Some(row) = existing {
+            let id = crate::functions::str_of(&row, "_id");
+            if crate::access::Perms::of(&next)?.any() {
+                w.patch(Table::Grants, id, crate::functions::fields(json!({"perms": next})))?;
+            } else {
+                w.delete(Table::Grants, id)?;
+            }
+        } else {
+            w.insert(
+                Table::Grants,
+                crate::functions::fields(json!({
+                    "workspaceId": workspace, "memberId": member, "projectId": project, "perms": next,
+                })),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn project_memberships(w: &Write, state: &State, workspace: &str) -> Result<()> {
+    w.project_locally(|w| {
+        for (user, row) in &state.controls.bindings {
+            let Some(member) =
+                crate::access::unique(w, Table::Members, &[("workspaceId", json!(workspace)), ("userId", json!(row))])?
+            else {
+                continue;
+            };
+            let role = state.member(user).map(|member| role_name(member.role));
+            let id = crate::functions::str_of(&member, "_id");
+            let mut patch = Doc::new();
+            if let Some(role) = role {
+                if member.get("role") != Some(&json!(role)) {
+                    patch.insert("role".into(), json!(role));
+                }
+            } else if member.get("removed") != Some(&Value::Bool(true)) {
+                patch.insert("removed".into(), Value::Bool(true));
+            }
+            if !patch.is_empty() {
+                w.patch(Table::Members, id, patch)?;
+            }
+            if role.is_some() {
+                project_grants(w, state, workspace, id, *user)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn signed_user(state: &State, row: &str) -> AppResult<krnl_identity::UserId> {
+    state
+        .controls
+        .bindings
+        .iter()
+        .find_map(|(user, binding)| (binding == row).then_some(*user))
+        .ok_or_else(|| AppError::app("unavailable", "This member has no signed principal"))
+}
+
+fn trial_member_change<T>(ctx: &Ctx, actor: &str, change: impl FnOnce(&Write) -> Result<T>) -> Result<T> {
+    #[derive(Debug)]
+    struct TrialComplete;
+    impl std::fmt::Display for TrialComplete {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("authorized shared member change trial")
+        }
+    }
+    impl std::error::Error for TrialComplete {}
+
+    let mut result = None;
+    // Roll back the normal API mutation: the accepted signed record owns the permission write.
+    let trial: Result<()> = ctx.app.store.write(|w| {
+        ensure!(
+            ctx.user(w)?.as_ref().and_then(|user| user.get("_id")).and_then(Value::as_str) == Some(actor),
+            AppError::Unauthenticated
+        );
+        result = Some(w.project_locally(change)?);
+        Err(TrialComplete.into())
+    });
+    match trial {
+        Err(error) if error.is::<TrialComplete>() => result.context("missing authorized member change"),
+        result => result.and_then(|()| anyhow::bail!("shared member trial unexpectedly committed")),
+    }
+}
+
+fn check_role_change(ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Result<(String, Role)> {
+    trial_member_change(ctx, actor, |w| {
+        crate::functions::validate_member_role(ctx, w, args.clone())?;
+        let (member, user) = human_target(w, workspace, &args)?;
+        let role = match crate::functions::str_of(&member, "role") {
+            "owner" => Role::Owner,
+            "admin" => Role::Admin,
+            "member" => Role::Member,
+            "guest" => Role::Guest,
+            _ => anyhow::bail!("invalid authorized member role"),
+        };
+        Ok((user, role))
+    })
+}
+
+fn check_grant_change(ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Result<(String, String, Value, Value)> {
+    trial_member_change(ctx, actor, |w| {
+        let project = args["projectId"].as_str().unwrap_or_default();
+        let member = args["memberId"].as_str().unwrap_or_default();
+        let before = project_grant(w, member, project)?.map(|row| row["perms"].clone());
+        crate::functions::validate_member_access(ctx, w, args.clone())?;
+        let project = args["projectId"]
+            .as_str()
+            .ok_or_else(|| AppError::app("unavailable", "Changing shared workspace access requires scope grants"))?;
+        ensure!(
+            w.get(Table::Projects, project)?.is_some_and(|row| row["workspaceId"] == workspace),
+            AppError::forbidden()
+        );
+        let (_, user) = human_target(w, workspace, &args)?;
+        let after = project_grant(w, member, project)?.map(|row| row["perms"].clone());
+        let none = json!(crate::access::Perms::NONE);
+        Ok((user, project.to_owned(), before.unwrap_or_else(|| none.clone()), after.unwrap_or(none)))
+    })
+}
+
+fn human_target(read: &Read, workspace: &str, args: &Value) -> Result<(Doc, String)> {
+    let member = read
+        .get(Table::Members, args["memberId"].as_str().context("validated member ID")?)?
+        .filter(|member| member.get("workspaceId").and_then(Value::as_str) == Some(workspace))
+        .ok_or_else(AppError::forbidden)?;
+    let user = member
+        .get("userId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::app("unavailable", "Only people have signed access"))?
+        .to_owned();
+    Ok((member, user))
+}
+
+fn project_grant(read: &Read, member: &str, project: &str) -> AppResult<Option<Doc>> {
+    crate::access::unique(read, Table::Grants, &[("memberId", json!(member)), ("projectId", json!(project))])
+}
+
+fn peer_member(read: &Read, workspace: &str, user: &str) -> AppResult<Doc> {
+    crate::access::unique(
+        read,
+        Table::Members,
+        &[("workspaceId", serde_json::json!(workspace)), ("userId", serde_json::json!(user))],
+    )?
+    .filter(|row| {
+        row.get("kind").and_then(serde_json::Value::as_str) == Some("human")
+            && row.get("removed").and_then(serde_json::Value::as_bool) != Some(true)
+    })
+    .ok_or(AppError::Unauthenticated)
+}
+
+fn authority_unavailable() -> AppError {
+    AppError::app("unavailable", "The shared workspace authority is unavailable")
+}
+
+fn authority(state: &State) -> Result<(AuthorityPin, &str)> {
+    let controls = state.shared_controls().ok_or_else(authority_unavailable)?;
+    let pin = controls.authority.ok_or_else(authority_unavailable)?;
+    let bootstrap = controls.bootstrap.as_ref().ok_or_else(authority_unavailable)?;
+    Ok((
+        AuthorityPin { workspace: (state.workspace.0).0, device: pin.device.0 .0, epoch: pin.epoch },
+        &bootstrap.workspace_row,
+    ))
+}
+
+/// Commands whose effects need no external GitHub data or credential from the caller.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum AuthorityCommand {
+    Unlink { project: String, repo: u64, row: String },
+    SetAutomation { project: String, repo: u64, row: String, automation: bool },
+    DismissStray { project: String, repo: u64, row: String },
+}
+
+impl AuthorityCommand {
+    fn project(&self) -> &str {
+        match self {
+            Self::Unlink { project, .. } | Self::SetAutomation { project, .. } | Self::DismissStray { project, .. } => {
+                project
+            }
+        }
+    }
+
+    fn into_github(self) -> github::authority::Mutation {
+        use github::authority::Mutation;
+        match self {
+            Self::Unlink { project, repo, row } => Mutation::Unlink { project, repo, row },
+            Self::SetAutomation { project, repo, row, automation } => {
+                Mutation::SetAutomation { project, repo, row, automation }
+            }
+            Self::DismissStray { project, repo, row } => Mutation::DismissStray { project, repo, row },
+        }
+    }
+}
+
+struct Policy {
+    app: Weak<App>,
+    profile: Weak<Profile>,
+    pending: Mutex<Publication>,
+}
+
+#[derive(Default)]
+struct Publication {
+    writes: Scopes,
+    heads: Vec<krnl_identity::Hash32>,
+}
+
+impl ProfilePolicy for Policy {
+    fn computed_cell(&self, read: &Read<'_>, candidate: &Doc, key: &str) -> Result<bool> {
+        computed_cell(read, candidate, key)
+    }
+
+    fn committed(&self, writes: Scopes) {
+        if let Err(error) = self.publish(writes) {
+            tracing::error!("sync projections remain pending: {error:#}");
+        }
+    }
+}
+
+fn computed_cell(read: &Read<'_>, candidate: &Doc, key: &str) -> Result<bool> {
+    let Some(database) = candidate.get("databaseId").and_then(serde_json::Value::as_str) else {
+        return Ok(false);
+    };
+    let database = read.get(Table::Databases, database)?;
+    Ok(database
+        .as_ref()
+        .and_then(|database| database.get("properties"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|properties| {
+            properties.iter().any(|property| {
+                property.get("id").and_then(serde_json::Value::as_str) == Some(key)
+                    && property.get("type").is_some_and(database_shared::computed)
+            })
+        }))
+}
+
+impl Policy {
+    fn publish(&self, writes: Scopes) -> Result<()> {
+        let (Some(app), Some(profile)) = (self.app.upgrade(), self.profile.upgrade()) else { return Ok(()) };
+        let mut pending = self.pending.lock().unwrap();
+        pending.writes.merge(writes);
+        if let Some(manifest) = app.store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? {
+            let state = signed_state(&profile, &manifest.workspace)?;
+            if state.waiting.is_empty() && state.shared_controls().is_some() && pending.heads != state.heads {
+                let (_, writes) = app.store.write_tracked(|w| project_policy(w, &state, profile.device.id()))?;
+                pending.writes.merge(writes);
+                pending.heads = state.heads;
+            }
+        }
+        loop {
+            if app.store.read(|read| Ok(read.pending_sync_dirty_v2(1)?.is_empty()))? {
+                break;
+            }
+            let (_, writes) = app.store.write_tracked(|w| {
+                let dirty = w.pending_sync_dirty_v2(DIRTY_PAGE)?;
+                refresh(w, &dirty, &profile, &app)
+            })?;
+            pending.writes.merge(writes);
+        }
+        scheduler::announce(&app, &std::mem::take(&mut pending.writes));
+        Ok(())
+    }
+}
+
+fn project_policy(w: &Write, state: &State, local: krnl_identity::DeviceId) -> Result<()> {
+    let (pin, workspace) = authority(state)?;
+    if let Some((device, _)) = state.live_device(&krnl_identity::DeviceId(krnl_identity::SignPub(pin.device))) {
+        if pin.device == local.0 .0 && pin.epoch == 1 {
+            w.activate_authority(pin, local.0 .0)?;
+        }
+        crate::functions::release_feeds::remember_release_authority_label(w, workspace, &device.card.name)?;
+    }
+    project_memberships(w, state, workspace)
+}
+
+fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App) -> Result<()> {
+    if dirty.iter().any(|(_, row)| row.table() == Table::Runs) {
+        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
+            let state = signed_state(profile, &manifest.workspace)?;
+            if state
+                .shared_controls()
+                .and_then(|controls| controls.authority)
+                .is_some_and(|pin| pin.device == profile.device.id())
+            {
+                let ctx = Ctx::new(app, &app.identity);
+                for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
+                    if let Some(run) = w.get(Table::Runs, row.id())? {
+                        crate::functions::reconcile_run_mentions(&ctx, w, &run)?;
+                    }
+                }
+            }
+        }
+    }
+    let mut docs = BTreeSet::new();
+    let mut changed_content = BTreeSet::new();
+    w.project_locally(|w| {
+        if dirty
+            .iter()
+            .any(|(_, row)| matches!(row.table(), Table::Databases | Table::DatabaseRows | Table::DatabaseViews))
+        {
+            database_computed::sync_projection::refresh_dirty(w, dirty)?;
+        }
+        for (generation, row) in dirty {
+            match row.table() {
+                Table::Databases | Table::DatabaseRows | Table::DatabaseViews => continue,
+                Table::Docs => {
+                    docs.insert(row.id().to_owned());
+                }
+                Table::DocUpdates => {
+                    if let Some(update) = w.get(Table::DocUpdates, row.id())? {
+                        if let Some(doc) = update.get("docId").and_then(serde_json::Value::as_str) {
+                            changed_content.insert(doc.to_owned());
+                        }
+                    }
+                    for operation in w.accepted_operations_v2(row)? {
+                        if let Change::Set { field: Field::Column(field), value } = operation.operation.change {
+                            if let Some(doc) = value.as_str().filter(|_| field == "docId") {
+                                changed_content.insert(doc.to_owned());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            w.acknowledge_sync_dirty_v2(*generation)?;
+        }
+        let mut placements = Vec::new();
+        docs.extend(changed_content.iter().cloned());
+        for id in docs {
+            if let Some(row) = w.get(Table::Docs, &id)? {
+                if has_placement_history(w, &id)? {
+                    placements.push(crate::access::Place::of(&row));
+                }
+                knowledge::project_shared_metadata(w, &id)?;
+                if let Some(content) = doc_content::live_content(w, &id)? {
+                    doc_move_in::doc_projection::project(w, &id, &content.doc)?;
+                } else if changed_content.contains(&id) {
+                    w.patch(
+                        Table::Docs,
+                        &id,
+                        crate::functions::fields(json!({
+                            "markdown": "", "blocks": null, "searchTail": null,
+                        })),
+                    )?;
+                    knowledge::refresh_links_for(w, &id, "", None)?;
+                }
+            } else {
+                drop_doc_links(w, &id)?;
+            }
+        }
+        if let Some(manifest) = doc_content::active_sync_manifest(w)?.filter(|_| !placements.is_empty()) {
+            let state = signed_state(profile, &manifest.workspace)?;
+            let resolve = |place: &crate::access::Place| doc_scope(w, &state, &manifest.workspace, place);
+            let mut seen = BTreeSet::new();
+            for mut location in placements {
+                let mut parent = location.row_id.clone();
+                for _ in 0..32 {
+                    let Some(id) = parent else { break };
+                    let Some(row) = w.get(Table::Docs, &id)? else { break };
+                    location = crate::access::Place::of(&row);
+                    parent = row.get("parentId").and_then(Value::as_str).map(str::to_owned);
+                }
+                let scope = resolve(&location)?;
+                if seen.insert(scope.clone()) {
+                    knowledge::project_shared_placements(w, &location, &scope, &resolve)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn has_placement_history(read: &Read, id: &str) -> Result<bool> {
+    let row = TypedRowId::new(Table::Docs, id.to_owned())?;
+    Ok(read.accepted_operations_v2(&row)?.iter().any(|op| match &op.operation.change {
+        Change::Set { field: Field::Column(field), .. } | Change::Clear { field: Field::Column(field) } => {
+            field.starts_with("syncPlacementV1:")
+        }
+        _ => false,
+    }))
+}
+
+fn drop_doc_links(w: &Write, id: &str) -> Result<()> {
+    // Projection rows have no sync origin. Delete them through the store to track invalidations.
+    let mut query = w.conn().prepare_cached(
+        "select id from docLinks where (ix_fromId_t = 4 and ix_fromId_v = ?1)
+                                   or (ix_toId_t = 4 and ix_toId_v = ?1)",
+    )?;
+    let ids = query.query_map([id], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    for id in ids {
+        w.delete(Table::DocLinks, &id)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-identities"))]
+pub(crate) mod testing;
+#[cfg(test)]
+mod tests;
