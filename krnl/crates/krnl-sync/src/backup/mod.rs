@@ -1,5 +1,6 @@
 //! Device-side hosted backup for a single-owner signed workspace.
 
+pub mod attachments;
 pub mod client;
 pub mod export;
 pub mod format;

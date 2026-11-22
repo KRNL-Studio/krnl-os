@@ -163,6 +163,10 @@ fn resolve(view: &impl AdmissionView, row: &TypedRowId, doc: &Doc) -> Decision<R
     resolve_at(view, row, doc, 0, row)
 }
 
+pub(crate) fn admitted_claim_scope(view: &impl AdmissionView, claim: &TypedRowId, doc: &Doc) -> Decision<Scope> {
+    resolve(view, claim, doc)?.scope(view)
+}
+
 fn resolve_at(
     view: &impl AdmissionView,
     row: &TypedRowId,

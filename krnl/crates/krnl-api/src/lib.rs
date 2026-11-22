@@ -7,6 +7,7 @@ pub mod access;
 #[cfg(test)]
 mod agent_keys_tests;
 mod attachments;
+pub mod backup_host;
 pub mod functions;
 mod history_http;
 pub mod live;

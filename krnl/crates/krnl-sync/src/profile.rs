@@ -1943,7 +1943,8 @@ mod v2 {
                 for attachment in &blobs {
                     let manifest = &attachment.manifest.body;
                     ensure!(
-                        self.policy.attachment_scope(read, &manifest.storage).as_ref() == Some(&manifest.scope),
+                        crate::backup::attachments::claim_scope(read, &state, &manifest.claim, &manifest.storage)?
+                            == manifest.scope,
                         "backup attachment does not match the admitted claim scope"
                     );
                 }
