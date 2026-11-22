@@ -33,6 +33,7 @@ mod enrollment;
 
 const SETTINGS: &str = "sync-shell/settings/2";
 const IDLE: Duration = Duration::from_millis(500);
+const CATCH_UP: Duration = Duration::from_millis(25);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const BUDGET: usize = 8;
 
@@ -168,6 +169,13 @@ impl PeerRetries {
 struct PullRound {
     more: bool,
     peer_offline: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SealProgress {
+    Pending,
+    Idle,
+    Retry,
 }
 
 type Withdrawal = Box<dyn Fn() + Send + Sync>;
@@ -342,7 +350,9 @@ impl Control {
         let job = self.clone();
         let settings = session.settings.clone();
         let net = session.net.clone();
-        session.run = Some(Run { stop, task: tokio::spawn(async move { job.run(settings, net, stopped).await }) });
+        let stop_on_exit = stop.clone();
+        session.run =
+            Some(Run { stop, task: tokio::spawn(async move { job.run(settings, net, stop_on_exit, stopped).await }) });
         // The transport's own recovery and the first bind attempt finish before enabling writes.
         let mut status = self.subscribe();
         let _ = status.wait_for(|status| status.state != SyncState::Starting).await;
@@ -371,8 +381,16 @@ impl Control {
         self.stop(&mut session).await
     }
 
-    async fn run(self: Arc<Self>, mut settings: Settings, net: Net, mut stopped: watch::Receiver<bool>) {
+    async fn run(
+        self: Arc<Self>,
+        mut settings: Settings,
+        net: Net,
+        stop_on_exit: watch::Sender<bool>,
+        mut stopped: watch::Receiver<bool>,
+    ) {
         let Ok(host) = self.host() else { return };
+        let (seal_progress, sealed) = watch::channel(SealProgress::Pending);
+        let sealer = tokio::spawn(self.clone().run_sealer(host.clone(), stopped.clone(), seal_progress));
         let mut failures = 0;
         let mut listening = false;
         let mut retries = PeerRetries::default();
@@ -401,7 +419,12 @@ impl Control {
                 Ok(None) => break,
                 Ok(Some(round)) => {
                     failures = 0;
-                    let state = if round.more || !self.status().active {
+                    let sealed = *sealed.borrow();
+                    let state = if !self.status().active {
+                        SyncState::CatchingUp
+                    } else if sealed == SealProgress::Retry {
+                        SyncState::OfflineRetrying
+                    } else if round.more || sealed == SealProgress::Pending {
                         SyncState::CatchingUp
                     } else if round.peer_offline {
                         SyncState::OfflineRetrying
@@ -409,7 +432,7 @@ impl Control {
                         SyncState::UpToDate
                     };
                     self.status.send_modify(|s| s.state = state);
-                    if wait(&mut stopped, if round.more { Duration::from_millis(25) } else { IDLE }).await {
+                    if wait(&mut stopped, if round.more { CATCH_UP } else { IDLE }).await {
                         break;
                     }
                 }
@@ -426,6 +449,10 @@ impl Control {
                 }
             }
         }
+        stop_on_exit.send_replace(true);
+        if let Err(error) = sealer.await {
+            tracing::warn!(%error, "sync sealer stopped unexpectedly");
+        }
         let terminal = if self.status().state == SyncState::Removed {
             Some(SyncState::Removed)
         } else {
@@ -434,6 +461,46 @@ impl Control {
         self.stopped(terminal.unwrap_or(SyncState::Off), terminal.is_none() && self.status().active);
         if let Err(error) = host.stop().await {
             tracing::warn!(%error, "could not close the sync endpoint cleanly");
+        }
+    }
+
+    // A bounded seal batch can run again while a peer pull is waiting on the network.
+    // SyncHost and V2Profile still serialize and checkpoint each captured transaction.
+    async fn run_sealer(
+        self: Arc<Self>,
+        host: Arc<SyncHost>,
+        mut stopped: watch::Receiver<bool>,
+        progress: watch::Sender<SealProgress>,
+    ) {
+        let mut failures = 0u32;
+        while !*stopped.borrow() {
+            let status = self.status();
+            let delay = if status.active && status.address.is_some() {
+                let host = host.clone();
+                let result = tokio::task::spawn_blocking(move || seal_round(&host))
+                    .await
+                    .unwrap_or_else(|error| Err(error.into()));
+                match result {
+                    Ok(more) => {
+                        failures = 0;
+                        let (state, delay) =
+                            if more { (SealProgress::Pending, CATCH_UP) } else { (SealProgress::Idle, IDLE) };
+                        progress.send_replace(state);
+                        delay
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "sync sealing will retry");
+                        progress.send_replace(SealProgress::Retry);
+                        failures = failures.saturating_add(1);
+                        backoff(failures)
+                    }
+                }
+            } else {
+                IDLE
+            };
+            if wait(&mut stopped, delay).await {
+                break;
+            }
         }
     }
 
@@ -449,10 +516,10 @@ impl Control {
         };
         let job = self.clone();
         let snapshot = settings.clone();
-        let (phase, peers, sealed) = tokio::task::spawn_blocking(move || {
+        let (phase, peers) = tokio::task::spawn_blocking(move || {
             let phase = job.refresh(&snapshot)?;
             if matches!(job.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
-                return Ok::<_, anyhow::Error>((phase, Vec::new(), Ok(false)));
+                return Ok::<_, anyhow::Error>((phase, Vec::new()));
             }
             let host = job.host()?;
             let state = job.signed(&snapshot)?.context("signed workspace is missing")?;
@@ -462,13 +529,10 @@ impl Control {
                 .filter(|(id, _)| **id != host.profile().device.id() && state.live_device(id).is_some())
                 .map(|(_, device)| EndpointId::from_bytes(&device.card.endpoint))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let sealed = if phase == Onboarding::Active {
+            if phase == Onboarding::Active {
                 crate::scheduler::start(&job.app);
-                seal_round(host)
-            } else {
-                Ok(false)
-            };
-            Ok((phase, peers, sealed))
+            }
+            Ok((phase, peers))
         })
         .await??;
         if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
@@ -479,11 +543,7 @@ impl Control {
             settings.peers = current.peers;
         }
         let host = self.host()?;
-        let (mut more, seal_error) = match sealed {
-            Ok(more) => (more, None),
-            Err(error) => (false, Some(error)),
-        };
-        more |= phase != Onboarding::Active;
+        let mut more = phase != Onboarding::Active;
         let mut error = None;
         let mut reached = false;
         let multiple_peers = peers.len() > 1;
@@ -524,9 +584,6 @@ impl Control {
                 self.stopped(terminal, false);
                 return Ok(None);
             }
-        }
-        if let Some(error) = seal_error {
-            return Err(error);
         }
         let peer_offline = error.is_some();
         if let Some(error) = error.filter(|_| !reached) {
@@ -749,6 +806,84 @@ mod tests {
         assert!(control.session.lock().await.run.is_none());
         assert!(control.status().address.is_none());
         assert_eq!(control.status().state, SyncState::Off);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_seals_local_backlog_while_the_pull_schedule_is_blocked() {
+        let control = enrolled().await;
+        let workspace = control.status().workspace_id.unwrap();
+        let store = &control.app.store;
+        let host = control.host().unwrap();
+        let sync = krnl_sync::store::SyncDb::open(
+            &profile_dir(store.path()).join("sync.db"),
+            &host.profile().device.sync_database_key(),
+        )
+        .unwrap();
+        let receipts = || {
+            store
+                .read(|read| {
+                    Ok(read
+                        .conn()
+                        .query_row("select count(*) from sync_receipts_v2", [], |row| row.get::<_, usize>(0))?)
+                })
+                .unwrap()
+        };
+
+        // Hold the same gate an in-flight peer round holds across its network awaits.
+        let gate = control.work.lock().await;
+        let initial = receipts();
+        let start = sync.v2_outbound_cursor().unwrap();
+        let edits = 2 * BUDGET + 1;
+        for revision in 0..edits {
+            store
+                .write(|write| {
+                    write.patch(
+                        Table::Workspaces,
+                        &workspace,
+                        fields(json!({"name": format!("Revision {revision}")})),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let captured = store.read(|read| read.sync_outbox_v2(start.try_into()?, 128)).unwrap();
+        let revisions = captured
+            .iter()
+            .filter(|(_, rows)| {
+                rows.iter().any(|row| {
+                    row.mutation.row.id() == workspace
+                        && row
+                            .after
+                            .as_ref()
+                            .and_then(|doc| doc.get("name"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| name.starts_with("Revision "))
+                })
+            })
+            .map(|(&position, _)| u64::try_from(position).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(revisions.len(), edits);
+        let end = *revisions.last().unwrap();
+        let waiting_since = Instant::now();
+        let drained = tokio::time::timeout(Duration::from_secs(60), async {
+            while sync.v2_outbound_cursor().unwrap() < end {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let drain_after_capture = waiting_since.elapsed();
+        let cursor = sync.v2_outbound_cursor().unwrap();
+        let signed = receipts() - initial;
+        drop(gate);
+        control.shutdown().await.unwrap();
+        if drained.is_err() {
+            let next = host.seal_next();
+            panic!(
+                "sealing moved from {start} to {cursor} of {end} with {signed} receipts while pulls were blocked; next: {next:?}"
+            );
+        }
+        assert!(receipts() > initial, "the sealed backlog must include signed data");
+        eprintln!("sealed {edits} queued edits through {cursor}; post-capture drain {drain_after_capture:?}");
     }
 
     #[test]
