@@ -34,6 +34,7 @@ enum Command {
     DecryptedMarkers { markers: Vec<String> },
     SecretLocations { markers: Vec<String> },
     SweepFiles { now: u64 },
+    FormulaClock { database: String, row: String, now: Option<u64> },
     ArmOutbound { replies: Vec<Reply> },
     OutboundCounts,
     ReleaseOutbound,
@@ -56,8 +57,14 @@ async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::bod
 fn execute(app: &Arc<App>, command: Command) -> Result<Value> {
     let command = match command {
         Command::SweepFiles { now } => {
-            ensure!((1_000_000_000_000..=4_000_000_000_000).contains(&now), "clock must be epoch milliseconds");
+            validate_time(now)?;
             return Ok(crate::functions::h4_clock::sweep(app, now)?);
+        }
+        Command::FormulaClock { database, row, now } => {
+            if let Some(now) = now {
+                validate_time(now)?;
+            }
+            return crate::functions::h4_clock::refresh(app, &database, &row, now);
         }
         Command::ArmOutbound { replies } => {
             let counts = app.outbound.h4_record_outbound(replies)?;
@@ -116,6 +123,11 @@ fn execute(app: &Arc<App>, command: Command) -> Result<Value> {
         Command::DecryptedMarkers { markers } => profile.h4_decrypted_markers(&markers),
         _ => unreachable!("handled before opening a sync profile"),
     }
+}
+
+fn validate_time(now: u64) -> Result<()> {
+    ensure!((1_000_000_000_000..=4_000_000_000_000).contains(&now), "clock must be epoch milliseconds");
+    Ok(())
 }
 
 fn route_target(route: &V2HistoryRoute) -> Target {
