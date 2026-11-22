@@ -298,6 +298,10 @@ export const cascade: Record<TableNames, Entry> = {
     export: leftOut('tries on their way to what changed?, each gone within two minutes'),
     parents: [under('projects', 'by_projectId_and_until', 'projectId')],
   },
+  githubReleaseReceipts: {
+    export: leftOut('internal GitHub release delivery receipts'),
+    parents: [under('workspaces', 'by_workspaceId', 'workspaceId')],
+  },
   releaseCommandAttempts: {
     export: leftOut('private provider command attempts and replies'),
     parents: [under('workspaces', 'by_workspaceId', 'workspaceId')],

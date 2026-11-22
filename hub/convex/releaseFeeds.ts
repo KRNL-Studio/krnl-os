@@ -220,6 +220,16 @@ function cut(text: string, max: number) {
   return t;
 }
 
+/** The queue and its semantic receipt are written by the same webhook mutation. */
+export async function rememberGithubRelease(ctx: MutationCtx, workspaceId: Id<'workspaces'>, identity: unknown) {
+  const key = await sha256(JSON.stringify(identity));
+  const prior = await ctx.db.query('githubReleaseReceipts').withIndex('by_workspaceId_and_key',
+    (q) => q.eq('workspaceId', workspaceId).eq('key', key)).first();
+  if (prior) return false;
+  await ctx.db.insert('githubReleaseReceipts', { workspaceId, key });
+  return true;
+}
+
 /** Called from the App's webhook (github.ingest) for every pull request and push: queues the change for each product
  *  that asked for this kind of change from this repository. */
 export async function forwardToReleases(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' | 'push' }>) {
@@ -241,11 +251,14 @@ export async function forwardToReleases(ctx: MutationCtx, d: Extract<Digest, { k
       installationId: d.installationId,
       repoId: d.repo.id,
       want: d.kind === 'pull' ? 'pulls' : 'pushes',
+      source: d.kind === 'pull'
+        ? ['pull', d.number]
+        : ['push', d.branch, d.after ?? [d.commits.map((commit) => commit.sha), d.dropped ?? 0, d.capped ?? false]],
       capture,
     });
 }
 
-type Batch = { installationId: number; repoId: number; want: 'pulls' | 'pushes'; capture: Capture };
+type Batch = { installationId: number; repoId: number; want: 'pulls' | 'pushes'; source: unknown; capture: Capture };
 
 /** Queues `capture` for each feed of the repository that wants it: at most FEEDS_PER_REPO, which `set` keeps to. */
 async function queueFeeds(ctx: MutationCtx, a: Batch) {
@@ -273,6 +286,9 @@ async function queueFeeds(ctx: MutationCtx, a: Batch) {
       });
       continue;
     }
+    const project = await ctx.db.get('projects', feed.projectId);
+    const origin = project && linksOf(project).find((link) => link.productId === feed.productId)?.origin;
+    if (!(await rememberGithubRelease(ctx, feed.workspaceId, ['capture', a.repoId, origin, feed.productId, a.source]))) continue;
     const queueId = await ctx.db.insert('releaseFeedQueue', {
       workspaceId: feed.workspaceId,
       projectId: feed.projectId,
