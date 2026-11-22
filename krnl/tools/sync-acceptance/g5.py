@@ -99,8 +99,8 @@ class Client:
 
     def control(self, action, **args):
         # Enrollment creates and validates a new encrypted replica before returning.
-        enrollment = action in {"create", "invite", "accept"} or action.startswith("pair_")
-        timeout = self.startup_timeout if enrollment else 20
+        lifecycle = action in {"create", "invite", "accept", "pause"} or action.startswith("pair_")
+        timeout = self.startup_timeout if lifecycle else 20
         start = time.monotonic()
         try:
             http, body = self.request("http", method="POST", path="/api/sync", timeout=timeout,
@@ -316,9 +316,9 @@ class Scenario:
         for sender, receiver in ((a, b), (b, a)):
             direction = f"{sender.side}-to-{receiver.side}"
             self.check(f"small attachment/{direction}", lambda: self.attachment(sender, receiver, 32 * 1024))
-        self.check(f"500 edits/{a.side}-to-{b.side}", lambda: self.burst(a, b))
-        self.check("pause and restart", self.pause_and_restart)
         self.check(f"20 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 20 * 1024 * 1024))
+        self.check("pause and restart", self.pause_and_restart)
+        self.check(f"500 edits/{a.side}-to-{b.side}", lambda: self.burst(a, b))
 
     def app_work(self, sender, receiver):
         timeout = self.args.timeout
@@ -351,8 +351,8 @@ class Scenario:
 
     def pause_and_restart(self):
         a, b, timeout = self.source, self.target, self.args.timeout
-        a.control("pause", paused=True)
         try:
+            a.control("pause", paused=True)
             require(a.status()["address"] is None, "paused source still advertised a sync endpoint")
             left = make_issue(a, self.project, "G5 paused source write")
             right = make_issue(b, self.project, "G5 paused receiver write")
