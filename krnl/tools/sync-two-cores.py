@@ -35,7 +35,9 @@ def main():
     parser.add_argument("--seam-core", type=Path, help="Optional krnl-serve built with test-identities")
     parser.add_argument("--profile-probe", type=Path, help="Optional read-only SQLCipher fixture probe")
     parser.add_argument("--import-tool", type=Path, help="Production krnl-import binary")
-    parser.add_argument("--import-fixture", type=Path, help="Directory containing the hosted export and its fixture IDs")
+    parser.add_argument("--import-fixture", type=Path, help="Directory containing hosted exports and their fixture IDs")
+    parser.add_argument("--legacy-import-tool", type=Path, help="Pre-provenance importer for the legacy repair case")
+    parser.add_argument("--older-core", type=Path, help="Optional manifest-v2 core for the incompatible welcome case")
     parser.add_argument("--scratch", required=True, type=Path, help="Directory in which to retain clean profiles")
     parser.add_argument("--out", required=True, type=Path, help="Write JSON results here")
     parser.add_argument("--parity-json", type=Path, help="Full single-device side-by-side comparison to gate")
@@ -58,9 +60,16 @@ def main():
         args.profile_probe = args.profile_probe.resolve(strict=True)
     if bool(args.import_tool) != bool(args.import_fixture):
         parser.error("--import-tool and --import-fixture must be supplied together")
+    if args.legacy_import_tool or args.older_core:
+        if not args.import_tool:
+            parser.error("--legacy-import-tool and --older-core require --import-tool and --import-fixture")
     if args.import_tool:
         args.import_tool = args.import_tool.resolve(strict=True)
         args.import_fixture = args.import_fixture.resolve(strict=True)
+    if args.legacy_import_tool:
+        args.legacy_import_tool = args.legacy_import_tool.resolve(strict=True)
+    if args.older_core:
+        args.older_core = args.older_core.resolve(strict=True)
     args.scratch = args.scratch.resolve()
     args.scratch.mkdir(parents=True, exist_ok=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
