@@ -1,0 +1,124 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { SettingsBackup } from '../src/backup/SettingsBackup';
+import { BACKUP_ERRORS, type BackupRequest, type BackupStatus } from '../src/backup/controls';
+
+const auth = vi.hoisted(() => ({ deviceSync: true, getAccessToken: async () => 'local-test-token' }));
+vi.mock('../src/auth/index', () => ({ useAuth: () => auth }));
+
+const workspace = { id: 'workspace-test', owner: true };
+const off: BackupStatus = {
+  state: 'off', configured: true, canEnable: true, canRestore: false, kitPending: false, restartRequired: false,
+  workspaceId: workspace.id, checkpointAt: null,
+};
+
+let root: Root;
+let host: HTMLElement;
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  auth.deviceSync = true;
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+function mockControl(answer: (request: BackupRequest) => Response) {
+  const fetch = vi.fn((url: string, init: RequestInit) => {
+    expect(url).toBe('/api/backup');
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('authorization')).toBe('Bearer local-test-token');
+    expect(init.cache).toBe('no-store');
+    expect(init.credentials).toBe('omit');
+    return Promise.resolve(answer(JSON.parse(String(init.body)) as BackupRequest));
+  });
+  vi.stubGlobal('fetch', fetch);
+  return fetch;
+}
+
+const show = (value: typeof workspace | null = workspace) => act(() => root.render(createElement(
+  MemoryRouter, null, createElement(SettingsBackup, { workspace: value ?? undefined }),
+)));
+
+async function press(name: string) {
+  await act(() => {
+    const button = [...host.querySelectorAll('button')].find((element) => element.textContent?.trim() === name);
+    if (!button) throw new Error(`Missing button: ${name}`);
+    button.click();
+  });
+}
+
+async function type(label: string, text: string) {
+  await act(() => {
+    const named = [...host.querySelectorAll('label')].find((element) => element.textContent === label);
+    const input = named && document.getElementById(named.htmlFor);
+    if (!(input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement)) throw new Error(`Missing field: ${label}`);
+    const set = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set;
+    set?.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+const submit = () => act(() => {
+  const form = host.querySelector('form');
+  if (!form) throw new Error('Missing backup dialog form');
+  form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+});
+
+test('hosted Settings makes no request for local backup controls', async () => {
+  auth.deviceSync = false;
+  const fetch = mockControl(() => Response.json({ status: off }));
+  await show();
+  expect(host.textContent).toBe('');
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test('enable keeps the kit in the dialog until the owner acknowledges it', async () => {
+  const requests: BackupRequest[] = [];
+  const ready = { ...off, state: 'ready', canEnable: false, kitPending: true };
+  mockControl((request) => {
+    requests.push(request);
+    if (request.action === 'enable') return Response.json({ status: ready, kit: 'synthetic kit' });
+    if (request.action === 'acknowledge_kit') return Response.json({ status: { ...ready, kitPending: false } });
+    return Response.json({ status: off });
+  });
+  await show();
+  await press('Turn on backup');
+  await type('Recovery words', 'synthetic words');
+  await submit();
+  expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('synthetic kit');
+  await press('I saved the kit');
+  expect(host.querySelector('textarea')).toBeNull();
+  expect(host.textContent).toContain('Back up now');
+  expect(requests).toEqual([
+    { action: 'status' }, { action: 'enable', recoveryWords: 'synthetic words' }, { action: 'acknowledge_kit' },
+  ]);
+});
+
+test('restore keeps a rejected kit available for correction and explains the failure', async () => {
+  const empty = { ...off, canEnable: false, canRestore: true, workspaceId: null };
+  mockControl((request) => request.action === 'restore'
+    ? Response.json({ error: 'recovery_reserved' }, { status: 409 })
+    : Response.json({ status: empty }));
+  await show(null);
+  await press('Restore from a kit');
+  await type('Device name', 'Fresh Mac');
+  await type('Recovery kit', 'synthetic kit');
+  await submit();
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(BACKUP_ERRORS.recovery_reserved);
+  expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('synthetic kit');
+});
+
+test('turning off explains the local workspace and hosted backup result', async () => {
+  mockControl(() => Response.json({ status: { ...off, state: 'ready', canEnable: false, checkpointAt: 42 } }));
+  await show();
+  await press('Turn off backup');
+  expect(host.textContent).toContain('Local workspace data stays here.');
+  expect(host.textContent).toContain('The service deletes its backup copies');
+});

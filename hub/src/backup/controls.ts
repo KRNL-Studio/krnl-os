@@ -1,0 +1,83 @@
+// The local POST /api/backup contract in krnl/docs/backup-controls.md.
+import type { GetSyncToken } from '@/sync/controls';
+
+export const BACKUP_ERRORS = {
+  unauthorized: 'Reopen KRNL OS to sign in to this profile again.',
+  unavailable: 'Backup is unavailable. Try again in a moment.',
+  wrong_kit: 'The recovery kit could not be verified. Paste the full kit you saved when you turned backup on.',
+  wrong_words: 'These recovery words do not match the workspace owner.',
+  restore_incomplete: 'The latest checkpoint is behind the service’s signed history. This profile is still closed.',
+  changed_backup: 'The service has a newer backup or authority. Check the other device before retrying.',
+  recovery_reserved: 'Another device is restoring this backup. Wait for it to finish before trying again.',
+  disabled: 'This backup has been turned off. The recovery kit no longer works with the service.',
+  missing_attachment: 'An attachment is unavailable on this device. The previous checkpoint is still saved.',
+  damaged_backup: 'A backup file could not be verified. The restore stopped before opening the workspace.',
+  keychain_unavailable: 'Unlock the device’s keychain and try again.',
+  profile_conflict: 'Restore requires an empty profile. Open a separate profile to use this kit.',
+} as const;
+
+const states = ['off', 'ready', 'uploading', 'retrying', 'restoring', 'restored', 'disabled'] as const;
+
+export type BackupStatus = {
+  state: (typeof states)[number];
+  configured: boolean;
+  canEnable: boolean;
+  canRestore: boolean;
+  kitPending: boolean;
+  restartRequired: boolean;
+  workspaceId: string | null;
+  checkpointAt: number | null;
+};
+
+export type BackupRequest =
+  | { action: 'status' | 'acknowledge_kit' | 'checkpoint' }
+  | { action: 'enable' | 'show_kit' | 'disable'; recoveryWords: string }
+  | { action: 'restore'; kit: string; deviceName: string };
+
+export type BackupReply = { status: BackupStatus; kit?: string };
+
+class BackupError extends Error {}
+
+function validStatus(value: unknown): value is BackupStatus {
+  if (!value || typeof value !== 'object') return false;
+  const status = value as Record<string, unknown>;
+  return states.some((state) => state === status.state)
+    && ['configured', 'canEnable', 'canRestore', 'kitPending', 'restartRequired'].every((key) => typeof status[key] === 'boolean')
+    && (status.workspaceId === null || typeof status.workspaceId === 'string')
+    && (status.checkpointAt === null || (typeof status.checkpointAt === 'number' && Number.isFinite(status.checkpointAt)));
+}
+
+export async function backupControl(getToken: GetSyncToken, request: BackupRequest, signal?: AbortSignal): Promise<BackupReply> {
+  const token = await getToken();
+  if (!token) throw new BackupError(BACKUP_ERRORS.unauthorized);
+  let response: Response;
+  let body: { status?: unknown; kit?: unknown; error?: unknown } | null;
+  try {
+    response = await fetch('/api/backup', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+      cache: 'no-store',
+      credentials: 'omit',
+      mode: 'same-origin',
+      redirect: 'error',
+      signal,
+    });
+    body = await response.json() as typeof body;
+  } catch {
+    throw new BackupError(BACKUP_ERRORS.unavailable);
+  }
+  if (!response.ok) {
+    const code = body?.error;
+    const message = typeof code === 'string' && Object.prototype.hasOwnProperty.call(BACKUP_ERRORS, code)
+      ? BACKUP_ERRORS[code as keyof typeof BACKUP_ERRORS]
+      : BACKUP_ERRORS.unavailable;
+    throw new BackupError(message);
+  }
+  if (!validStatus(body?.status)) throw new BackupError(BACKUP_ERRORS.unavailable);
+  return { status: body.status, kit: typeof body.kit === 'string' ? body.kit : undefined };
+}
+
+export function backupError(error: unknown) {
+  return error instanceof BackupError ? error.message : BACKUP_ERRORS.unavailable;
+}

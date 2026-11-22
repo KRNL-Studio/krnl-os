@@ -1,0 +1,188 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import { Link } from 'react-router';
+import { useAuth } from '@/auth';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
+import { SettingsSection } from '@/pages/SettingsSection';
+import type { GetSyncToken } from '@/sync/controls';
+import { backupControl, backupError, type BackupReply, type BackupRequest, type BackupStatus } from './controls';
+
+type Workspace = { id: string; owner: boolean };
+type Form = 'enable' | 'show_kit' | 'disable' | 'restore';
+
+const titles = {
+  off: 'Backup is off',
+  ready: 'Backup is on',
+  uploading: 'Backing up now',
+  retrying: 'Backup will retry',
+  restoring: 'Restore in progress',
+  restored: 'Workspace restored',
+  disabled: 'Backup is off',
+} satisfies Record<BackupStatus['state'], string>;
+
+export function SettingsBackup({ workspace }: { workspace?: Workspace }) {
+  const { deviceSync, getAccessToken } = useAuth();
+  return deviceSync ? <BackupPanel key={workspace?.id ?? ''} getToken={getAccessToken} workspace={workspace} /> : null;
+}
+
+export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; workspace?: Workspace }) {
+  const [status, setStatus] = useState<BackupStatus>();
+  const [form, setForm] = useState<Form>();
+  const [secret, setSecret] = useState('');
+  const [deviceName, setDeviceName] = useState('');
+  const [kit, setKit] = useState('');
+  const [error, setError] = useState('');
+  const [operation, setOperation] = useState<BackupRequest['action']>();
+  const busy = operation !== undefined;
+  const revision = useRef(0);
+  const heading = useId();
+  const secretInput = useId();
+  const nameInput = useId();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      const previous = revision.current;
+      try {
+        const { status: next } = await backupControl(getToken, { action: 'status' }, controller.signal);
+        if (controller.signal.aborted) return;
+        if (revision.current === previous && previous % 2 === 0) setStatus(next);
+        if (!next.configured) return;
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+      timer = setTimeout(() => void poll(), 2_500);
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [getToken]);
+
+  if (!status?.configured || (workspace && status.workspaceId && workspace.id !== status.workspaceId)) return null;
+  const openingRestoredWorkspace = !workspace && status.state === 'restored';
+  const canManage = !openingRestoredWorkspace && (!workspace || workspace.owner);
+  const on = ['ready', 'uploading', 'retrying', 'restored'].includes(status.state);
+  const waitingForRestore = !workspace && status.canRestore;
+  let headline = titles[status.state];
+  if (operation === 'checkpoint') headline = 'Backing up now';
+  else if (operation === 'restore') headline = 'Restore in progress';
+  else if (form === 'restore' && status.state === 'off') headline = 'Restore workspace';
+
+  const run = async (request: BackupRequest, apply?: (reply: BackupReply) => void) => {
+    if (revision.current % 2 !== 0) return;
+    revision.current += 1;
+    setOperation(request.action);
+    setError('');
+    try {
+      const reply = await backupControl(getToken, request);
+      setStatus(reply.status);
+      setSecret('');
+      apply?.(reply);
+    } catch (cause) {
+      setError(backupError(cause));
+    } finally {
+      revision.current += 1;
+      setOperation(undefined);
+    }
+  };
+
+  const choose = (next?: Form) => {
+    setError('');
+    setSecret('');
+    setDeviceName('');
+    setForm(next);
+  };
+
+  const submit = () => {
+    if (!form) return;
+    const request: BackupRequest = form === 'restore'
+      ? { action: 'restore', kit: secret, deviceName }
+      : { action: form, recoveryWords: secret };
+    void run(request, (reply) => {
+      setForm(undefined);
+      setKit(reply.kit ?? '');
+    });
+  };
+
+  return (
+    <section aria-labelledby={heading}>
+      <SettingsSection id={heading} title="Backup" desc="Keep an encrypted copy of this workspace for recovery.">
+        <Card variant="padded" className="min-w-0 space-y-4 text-base">
+          <div role="status" className="space-y-1">
+            <p className="text-md font-medium">{headline}</p>
+            {status.checkpointAt !== null ? (
+              <p className="text-muted-foreground">
+                Last checkpoint <time dateTime={new Date(status.checkpointAt).toISOString()}>{new Date(status.checkpointAt).toLocaleString()}</time>
+              </p>
+            ) : on && <p className="text-muted-foreground">There is no complete checkpoint yet.</p>}
+            {status.restartRequired && <p>Quit and reopen this profile, then return here to finish restoring.</p>}
+          </div>
+          {kit && (
+            <div className="space-y-3">
+              <p>Save this recovery kit somewhere separate from this device. Anyone with the kit can recover the workspace.</p>
+              <Textarea aria-label="Recovery kit" readOnly value={kit} rows={8} className="break-all font-mono" />
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" onClick={() => void navigator.clipboard.writeText(kit).catch(() => setError('Could not copy the kit. Select it and copy it manually.'))}>Copy recovery kit</Button>
+                <Button disabled={busy} onClick={() => void run({ action: 'acknowledge_kit' }, () => setKit(''))}>I saved the kit</Button>
+              </div>
+            </div>
+          )}
+          {form && (
+            <form className="max-w-lg space-y-3" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+              {form === 'disable' && (
+                <p>Local workspace data stays here. The service deletes its backup copies and the recovery kit stops working with the service.</p>
+              )}
+              {form === 'restore' && (
+                <>
+                  <p>Restore uses the last complete checkpoint. Changes made after that checkpoint may be missing.</p>
+                  <Label htmlFor={nameInput}>Device name</Label>
+                  <Input id={nameInput} value={deviceName} maxLength={80} onChange={(event) => setDeviceName(event.target.value)} />
+                </>
+              )}
+              <Label htmlFor={secretInput}>{form === 'restore' ? 'Recovery kit' : 'Recovery words'}</Label>
+              <Textarea
+                id={secretInput}
+                value={secret}
+                onChange={(event) => setSecret(event.target.value)}
+                rows={form === 'restore' ? 6 : 3}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="submit"
+                  variant={form === 'disable' ? 'destructive' : 'default'}
+                  disabled={busy || !secret.trim() || (form === 'restore' && !deviceName.trim())}
+                >
+                  {{ enable: 'Turn on backup', show_kit: 'Show recovery kit', disable: 'Turn off backup', restore: 'Restore workspace' }[form]}
+                </Button>
+                <Button variant="outline" type="button" disabled={busy} onClick={() => choose()}>Cancel</Button>
+              </div>
+            </form>
+          )}
+          {!kit && !form && (
+            <div className="flex flex-wrap items-center gap-2">
+              {canManage && status.canEnable && <Button onClick={() => choose('enable')}>Turn on backup</Button>}
+              {canManage && on && status.kitPending && <Button onClick={() => choose('show_kit')}>Save recovery kit</Button>}
+              {canManage && on && !status.kitPending && (
+                <Button disabled={busy || status.state === 'uploading'} onClick={() => void run({ action: 'checkpoint' })}>Back up now</Button>
+              )}
+              {canManage && on && <Button disabled={busy} variant="outline" onClick={() => choose('disable')}>Turn off backup</Button>}
+              {waitingForRestore && !status.restartRequired && <Button variant="outline" onClick={() => choose('restore')}>{status.state === 'restoring' ? 'Resume restore' : 'Restore from a kit'}</Button>}
+              {openingRestoredWorkspace && status.workspaceId && (
+                <Button render={<Link to={`/w/${status.workspaceId}/inbox`} reloadDocument />}>Open workspace</Button>
+              )}
+            </div>
+          )}
+          {error && <p role="alert" className="text-destructive">{error}</p>}
+        </Card>
+      </SettingsSection>
+    </section>
+  );
+}

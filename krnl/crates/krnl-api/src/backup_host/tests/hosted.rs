@@ -310,6 +310,9 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
 
     let staging = Disk::new()?;
     let (stage_app, stage_host) = staging.open()?;
+    let mistyped = BackupHost::new(&stage_host, &transport, Locator::generate(), source.workspace, service.pin);
+    let unknown = mistyped.restore_into_stage(activation.successor, &source.words, "Fresh device").await.unwrap_err();
+    assert!(unknown.downcast_ref::<ServiceError>().is_some_and(|error| error.error == "not_found"));
     let restore = BackupHost::new(&stage_host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
     let (_, wrong_words) = UserKeys::create();
     let wrong = restore.restore_into_stage(activation.successor, &wrong_words, "Fresh device").await.unwrap_err();

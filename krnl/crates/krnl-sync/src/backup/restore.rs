@@ -60,16 +60,14 @@ pub async fn restore<T: Transport>(
     sync.check_backup_restore_target()?;
     let RestoreTrust { pin, activation } = trust;
     let target = client.target();
-    let mut journal = match sync.restore_journal()? {
-        Some(bytes) => {
-            let saved: Journal = serde_json::from_slice(&bytes)?;
-            ensure!(
-                saved.target == target && saved.pin == pin && saved.activation == activation,
-                "backup kit differs from this staged restore"
-            );
-            saved
+    let saved = sync.restore_journal()?.map(|bytes| serde_json::from_slice::<Journal>(&bytes)).transpose()?;
+    let mut journal = match saved {
+        Some(saved) if saved.target == target && saved.pin == pin && saved.activation == activation => saved,
+        Some(saved) if saved.lease.is_some() || saved.finalizing.is_some() => {
+            anyhow::bail!("backup kit differs from this staged restore");
         }
-        None => {
+        _ => {
+            // A request that did not acquire a reservation may have used a mistyped kit.
             let stage = Journal {
                 target,
                 activation,
