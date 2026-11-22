@@ -260,15 +260,24 @@ fn signed_role_lowering_recovers_one_combined_change_and_refuses_a_second_writer
                 operation: Some(op),
             }))
         };
-        let error = f.b.author_member_access(select).unwrap_err();
-        assert!(error.to_string().contains("active authority device"));
         let prepared = std::cell::RefCell::new(None);
-        let stopped = f.a.author_member_access_at(select, |stage| {
-            if stage == Stage::Prepared {
-                *prepared.borrow_mut() = f.a.db().pending_v2_removal()?.map(|intent| intent.entries);
-            }
-            anyhow::ensure!(stage != interrupted, "interrupted access change");
-            Ok(())
+        let start = std::sync::Barrier::new(2);
+        let stopped = std::thread::scope(|threads| {
+            let competing = threads.spawn(|| {
+                start.wait();
+                f.b.author_member_access(select)
+            });
+            start.wait();
+            let stopped = f.a.author_member_access_at(select, |stage| {
+                if stage == Stage::Prepared {
+                    *prepared.borrow_mut() = f.a.db().pending_v2_removal()?.map(|intent| intent.entries);
+                }
+                anyhow::ensure!(stage != interrupted, "interrupted access change");
+                Ok(())
+            });
+            let error = competing.join().unwrap().unwrap_err();
+            assert!(error.to_string().contains("active authority device"));
+            stopped
         });
         assert!(stopped.unwrap_err().to_string().contains("interrupted access change"));
         assert_eq!(f.a.db().pending_v2_removal().unwrap().is_some(), interrupted == Stage::Prepared);
