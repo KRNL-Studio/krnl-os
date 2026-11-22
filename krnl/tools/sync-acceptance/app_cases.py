@@ -1,9 +1,8 @@
 """Application acceptance cases driven through ordinary RPCs."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager
 import hashlib
 import http.client
-from io import StringIO
 import json
 import subprocess
 from urllib.parse import urlsplit
@@ -15,8 +14,8 @@ from hosted import MODE as HOSTED_MODE
 from live import subscription
 from profile_state import caught_up
 from support import (
-    Blocked, HOST, TOOLS, api_barrier, attach_pair, blob_restart, connect, eventually, issue, issue_row,
-    provision, provision_seam, require, status, user_is, wait_issue,
+    Blocked, TOOLS, api_barrier, attach_pair, blob_restart, connect, eventually, issue, issue_row,
+    provision, require, status, user_is, wait_issue,
 )
 
 
@@ -170,18 +169,28 @@ def editors_and_imports(run):
                         f"{core.name} did not merge the two offline cells")
 
     def authority_import_retry():
-        replica_import = HOST.get("replica_source_import")
-        if replica_import is None:
-            raise Blocked("H2 signed knowledge import forwarding has not landed")
-        with run.seam() as harness:
-            workspace, project = provision_seam(harness)
-            with redirect_stdout(StringIO()):
-                replica_import(harness, workspace, project)
-        return "one authority page served two replica attempts and one direct source retry"
+        with paired_workspace(run) as (harness, workspace, project):
+            a, b = harness.a, harness.b
+            api_barrier(harness, project, "authorize replica import")
+            args = {"workspaceId": workspace, "projectId": project, "title": "Imported by native B",
+                    "markdown": "One signed source", "sourceId": "wiki:h4-native-retry", "sourceHash": "v1"}
+            op_id = "h4-native-knowledge-retry"
+            first = b.rpc("action", "knowledge:importDocument", args, op_id=op_id)
+            doc = first["docId"]
+            require(a.rpc("query", "docs:get", {"docId": doc})["doc"]["title"] == args["title"],
+                    "the pinned authority did not commit B's import")
+            require(b.rpc("action", "knowledge:importDocument", args, op_id=op_id) == first,
+                    "the repeated native authority import changed its receipt")
+            require(a.rpc("action", "knowledge:importDocument", args)["docId"] == doc,
+                    "the same native source name created a second page")
+            api_barrier(harness, project, "replica import")
+            require(b.rpc("query", "docs:get", {"docId": doc})["doc"]["title"] == args["title"],
+                    "native B did not project its imported page")
+        return "the native signed command returned one page through replica retries and a direct source retry"
 
     run.check("independent editor updates and local draft rebase", independent_edits)
     run.check("independent cells through ordinary row RPCs", cells)
-    run.check("knowledge source import authority and retry", authority_import_retry, mode="through the test seam",
+    run.check("knowledge source import authority and retry", authority_import_retry,
               source="krnl-api/src/sync_host/authority_transport.rs")
     run.record("legacy whole-cell baseline and incompatible importer plans", "blocked",
                "H3 create only admits supported native baselines and has no imported-profile baseline transfer")

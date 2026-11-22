@@ -46,6 +46,10 @@ def secrets_in_history(run):
     with run.seam() as harness:
         a, b = harness.a, harness.b
         workspace, project = provision_seam(harness)
+        user = b.rpc("query", "users:me")["_id"]
+        member = next(row["member"]["_id"] for row in a.rpc("query", "members:list", {"workspaceId": workspace})
+                      if row["member"]["userId"] == user)
+        a.rpc("mutation", "members:setRole", {"memberId": member, "role": "admin"})
         name = "A distinctive H4 envelope harmless form name"
         database = a.rpc("mutation", "databases:create", {
             "workspaceId": workspace, "projectId": project, "name": "Envelope evidence",
@@ -74,7 +78,8 @@ def secrets_in_history(run):
             positives, secrets = evidence["markerBatches"][:3], evidence["markerBatches"][3:]
             require(all(positives) and evidence["mutations"] > 0,
                     f"{core.name} lacked positive form and linked-product evidence in decrypted signed batches")
-            require(secrets == [0, 0, 0, 0] and evidence["localSignInBatches"] == 0,
+            require(secrets == [0, 0, 0, 0] and evidence["localSignInBatches"] == 0
+                    and evidence["protectedFieldBatches"] == 0,
                     f"{core.name} retained a secret marker in a decrypted sync envelope")
             sizes.append(evidence["batches"])
             local = fixture(core, "secretLocations", markers=needles)
