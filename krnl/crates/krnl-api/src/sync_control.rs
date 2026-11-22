@@ -121,6 +121,24 @@ pub enum SyncState {
     UpgradeRequired,
 }
 
+#[derive(Default)]
+struct RoundProgress {
+    more: bool,
+    changed: bool,
+}
+
+impl RoundProgress {
+    fn state(&self, previous: SyncState, active: bool) -> SyncState {
+        // An empty continuation is part of polling. Keep the result of the last complete
+        // sweep visible until this sweep actually starts delivering or sealing changes.
+        if !active || (self.more && (self.changed || previous != SyncState::UpToDate)) {
+            SyncState::CatchingUp
+        } else {
+            SyncState::UpToDate
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -379,11 +397,10 @@ impl Control {
             }
             match self.round(&mut settings, &mut stopped).await {
                 Ok(None) => break,
-                Ok(Some(more)) => {
+                Ok(Some(progress)) => {
                     failures = 0;
-                    let state = if more || !self.status().active { SyncState::CatchingUp } else { SyncState::UpToDate };
-                    self.status.send_modify(|s| s.state = state);
-                    if wait(&mut stopped, if more { Duration::from_millis(25) } else { IDLE }).await {
+                    self.status.send_modify(|s| s.state = progress.state(s.state, s.active));
+                    if wait(&mut stopped, if progress.more { Duration::from_millis(25) } else { IDLE }).await {
                         break;
                     }
                 }
@@ -415,7 +432,7 @@ impl Control {
         self: &Arc<Self>,
         settings: &mut Settings,
         stopped: &mut watch::Receiver<bool>,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<RoundProgress>> {
         let _work = tokio::select! {
             lock = self.work.lock() => lock,
             _ = stopped.changed() => return Ok(None),
@@ -425,7 +442,7 @@ impl Control {
         let (phase, peers, sealed) = tokio::task::spawn_blocking(move || {
             let phase = job.refresh(&snapshot)?;
             if matches!(job.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
-                return Ok::<_, anyhow::Error>((phase, Vec::new(), Ok(false)));
+                return Ok::<_, anyhow::Error>((phase, Vec::new(), Ok(RoundProgress::default())));
             }
             let host = job.host()?;
             let state = job.signed(&snapshot)?.context("signed workspace is missing")?;
@@ -439,7 +456,7 @@ impl Control {
                 crate::scheduler::start(&job.app);
                 seal_round(host)
             } else {
-                Ok(false)
+                Ok(RoundProgress::default())
             };
             Ok((phase, peers, sealed))
         })
@@ -452,11 +469,11 @@ impl Control {
             settings.peers = current.peers;
         }
         let host = self.host()?;
-        let (mut more, mut error) = match sealed {
-            Ok(more) => (more, None),
-            Err(error) => (false, Some(error)),
+        let (mut round, mut error) = match sealed {
+            Ok(progress) => (progress, None),
+            Err(error) => (RoundProgress::default(), Some(error)),
         };
-        more |= phase != Onboarding::Active;
+        round.more |= phase != Onboarding::Active;
         for peer in peers {
             let addr = match settings.peers.get(&peer) {
                 Some(known) => known.clone(),
@@ -471,7 +488,10 @@ impl Control {
                 _ = stopped.changed() => return Ok(None),
             };
             match result {
-                Ok(progress) => more |= progress.more || progress.committed > 0,
+                Ok(progress) => {
+                    round.changed |= progress.committed > 0;
+                    round.more |= progress.more || progress.committed > 0;
+                }
                 Err(failed) => error = Some(failed),
             }
             if let Some(terminal) = self.terminal(settings)? {
@@ -482,7 +502,7 @@ impl Control {
         if let Some(error) = error {
             return Err(error);
         }
-        Ok(Some(more))
+        Ok(Some(round))
     }
 
     pub fn serve_on(self: &Arc<Self>, listener: TcpListener) -> Result<(u16, JoinHandle<()>)> {
@@ -508,13 +528,13 @@ impl Control {
     }
 }
 
-fn seal_round(host: &SyncHost) -> Result<bool> {
-    for _ in 0..BUDGET {
+fn seal_round(host: &SyncHost) -> Result<RoundProgress> {
+    for sealed in 0..BUDGET {
         if host.seal_next()?.is_none() {
-            return Ok(false);
+            return Ok(RoundProgress { more: false, changed: sealed != 0 });
         }
     }
-    Ok(true)
+    Ok(RoundProgress { more: true, changed: true })
 }
 
 fn backoff(failures: u32) -> Duration {
@@ -709,6 +729,17 @@ mod tests {
         assert!(control.session.lock().await.run.is_none());
         assert!(control.status().address.is_none());
         assert_eq!(control.status().state, SyncState::Off);
+    }
+
+    #[test]
+    fn sync_empty_poll_pages_keep_an_active_profile_up_to_date() {
+        let empty_continuation = RoundProgress { more: true, changed: false };
+        let changed_continuation = RoundProgress { more: true, changed: true };
+        assert_eq!(empty_continuation.state(SyncState::UpToDate, true), SyncState::UpToDate);
+        assert_eq!(empty_continuation.state(SyncState::OfflineRetrying, true), SyncState::CatchingUp);
+        assert_eq!(changed_continuation.state(SyncState::UpToDate, true), SyncState::CatchingUp);
+        assert_eq!(RoundProgress::default().state(SyncState::CatchingUp, true), SyncState::UpToDate);
+        assert_eq!(RoundProgress::default().state(SyncState::CatchingUp, false), SyncState::CatchingUp);
     }
 
     #[test]
