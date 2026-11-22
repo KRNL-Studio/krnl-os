@@ -358,12 +358,28 @@ async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
     let (_, wrong_words) = UserKeys::create();
     let wrong = restore.restore_into_stage(activation.successor, &wrong_words, "Fresh device").await.unwrap_err();
     assert!(wrong.downcast_ref::<ServiceError>().is_some_and(|error| error.error == "invalid_signature"));
+    let preview = restore.preview_restore(activation.successor, &source.words).await?;
+    assert!(preview.can_declare_loss);
+    assert_eq!(preview.checkpoint.generation, checkpoint.checkpoint.generation);
+    assert_eq!(preview.checkpoint_at, checkpoint.at_ms);
+    client.refresh().await?;
+    let changed =
+        krnl_sync::backup::format::Reference { generation: preview.checkpoint.generation + 1, ..preview.checkpoint };
+    let refused = restore
+        .restore_checkpoint(activation.successor, &source.words, "Fresh device", Some(changed))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("confirmed backup checkpoint changed"));
+    assert!(stage_app.store.read(|read| read.sync_capture_device_v2())?.is_none());
     *transport.truncate_download.lock().unwrap() = true;
     let truncated = restore.restore_into_stage(activation.successor, &source.words, "Fresh device").await.unwrap_err();
     assert!(truncated.to_string().contains("checkpoint part"));
     assert!(stage_app.store.read(|read| read.sync_capture_device_v2())?.is_none());
     *transport.lose_reply.lock().unwrap() = Some("/recovery/finalize");
-    let lost = restore.restore_into_stage(activation.successor, &source.words, "Fresh device").await.unwrap_err();
+    let lost = restore
+        .restore_checkpoint(activation.successor, &source.words, "Fresh device", Some(preview.checkpoint))
+        .await
+        .unwrap_err();
     assert_eq!(lost.to_string(), "hosted backup transport unavailable");
     assert!(transport.lose_reply.lock().unwrap().is_none());
     assert!(stage_app.store.read(|read| read.sync_capture_device_v2())?.is_none());
@@ -373,7 +389,7 @@ async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
 
     let (stage_app, stage_host) = staging.open()?;
     let restore = BackupHost::new(&stage_host, &transport, Locator::from_kit(&locator)?, source.workspace, service.pin);
-    restore.restore_into_stage(activation.successor, &source.words, "Fresh device").await?;
+    restore.restore_checkpoint(activation.successor, &source.words, "Fresh device", Some(preview.checkpoint)).await?;
     assert!(!stage_host.enrollment().backup_kit_pending(activation.successor)?);
     assert!(stage_host.enrollment().backup_checkpoint_progress()?.2);
     let board =
@@ -426,5 +442,42 @@ async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
     restore.with_authority(|_| Ok(())).await?;
     let adopted = stage_app.store.read(|read| read.authority_reservation(current.workspace, b"run:backup:fixture"))?;
     assert!(adopted.is_some_and(|res| res.fence.generation == 1 && res.phase == Phase::Finished));
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_total_loss_cannot_replace_controls_missing_from_the_checkpoint() -> Result<()> {
+    let service = Hosted::start()?;
+    let transport = LocalTransport {
+        port: service.port,
+        lose_reply: Mutex::new(None),
+        before_commit: Mutex::new(None),
+        truncate_download: Mutex::new(false),
+    };
+    let disk = Disk::new()?;
+    let (_app, host) = disk.open()?;
+    let source = source(&host, None)?;
+    let locator = Locator::generate();
+    let copy = locator.kit_value();
+    let client = BackupHost::new(&host, &transport, locator, source.workspace, service.pin);
+    let anchor = client.activate(&source.words, vec![]).await?.successor;
+    let keys = BackupKeys::generate(&source.words, source.workspace);
+    let receipt = client.checkpoint(&keys).await?.context("fixture checkpoint is missing")?;
+    let state = host.enrollment().backup_state()?.context("fixture policy is missing")?;
+    let mut policy = state.controls.policies.values().next().context("fixture policy is missing")?.clone();
+    policy.epoch += 1;
+    let next = client.commit_control(Control::SetPolicy { policy, cuts: vec![] }, None).await?;
+
+    let empty = Disk::new()?;
+    let (app, staged) = empty.open()?;
+    let restore = BackupHost::new(&staged, &transport, Locator::from_kit(&copy)?, source.workspace, service.pin);
+    let preview = restore.preview_restore(anchor, &source.words).await?;
+    assert_eq!(preview.checkpoint, receipt.checkpoint);
+    assert!(!preview.can_declare_loss);
+    let error =
+        restore.restore_checkpoint(anchor, &source.words, "Replacement", Some(preview.checkpoint)).await.unwrap_err();
+    assert!(error.to_string().contains("behind the witnessed"));
+    assert_eq!(client.refresh().await?.context("old authority was replaced")?.receipt(), &next);
+    assert!(app.store.read(|read| read.sync_capture_device_v2())?.is_none());
     Ok(())
 }

@@ -247,6 +247,12 @@ pub struct Challenge {
     signature: Hex<64>,
 }
 
+impl Challenge {
+    pub(super) fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Lease {
     id: RequestId,

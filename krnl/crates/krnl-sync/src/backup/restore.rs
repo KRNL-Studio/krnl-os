@@ -1,16 +1,19 @@
 //! Verified download and restartable recovery on a private native staging profile.
 
 use anyhow::{ensure, Context, Result};
-use krnl_identity::{Hash32, RecoveryWords, SignPub, State, UserKeys};
+use krnl_identity::{Hash32, RecoveryWords, SignPub, State, UserId, UserKeys};
 use krnl_store::Write;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::client::{Challenge, CheckpointEntry, Client, Floors, Lease, RequestId, Transport};
+use super::client::{Challenge, CheckpointEntry, Client, Lease, RequestId, Transport};
 use super::export::{Attachment, Snapshot};
-use super::format::Target;
+use super::format::{Reference, Target};
 use super::Proposal;
 use crate::profile::{now_ms, V2Profile};
+
+mod confirmation;
+pub use confirmation::{preview, RecoveryPreview};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +22,10 @@ struct Journal {
     activation: Hash32,
     pin: SignPub,
     request: RequestId,
+    #[serde(default)]
+    owner: Option<UserId>,
+    #[serde(default)]
+    reviewed: Option<Reference>,
     challenge: Option<Challenge>,
     lease: Option<Lease>,
     finalizing: Option<Finalizing>,
@@ -52,60 +59,36 @@ pub async fn restore<T: Transport>(
     trust: RestoreTrust,
     words: &RecoveryWords,
     device_name: &str,
+    confirmed_checkpoint: Option<Reference>,
     project: (
         impl FnOnce(&Write<'_>, &State, &[Attachment]) -> Result<()>,
         impl FnOnce(&Write<'_>, &State) -> Result<()>,
     ),
 ) -> Result<()> {
-    sync.check_backup_restore_target()?;
-    let RestoreTrust { pin, activation } = trust;
-    let target = client.target();
-    let saved = sync.restore_journal()?.map(|bytes| serde_json::from_slice::<Journal>(&bytes)).transpose()?;
-    let mut journal = match saved {
-        Some(saved) if saved.target == target && saved.pin == pin && saved.activation == activation => saved,
-        Some(saved) if saved.lease.is_some() || saved.finalizing.is_some() => {
-            anyhow::bail!("backup kit differs from this staged restore");
-        }
-        _ => {
-            // A request that did not acquire a reservation may have used a mistyped kit.
-            let stage = Journal {
-                target,
-                activation,
-                pin,
-                request: Client::<T>::new_recovery_request(),
-                challenge: None,
-                lease: None,
-                finalizing: None,
-                finalized: false,
-            };
-            stage.save(sync)?;
-            stage
-        }
-    };
     let owner = UserKeys::from_words(words);
+    let pin = trust.pin;
+    let activation = trust.activation;
+    let target = client.target();
+    let mut journal = Journal::reserve(sync, client, trust, &owner).await?;
+    let entry = journal.checkpoint(sync, client).await?;
+    ensure!(
+        confirmed_checkpoint.is_none_or(|confirmed| confirmed == entry.receipt.checkpoint),
+        "the confirmed backup checkpoint changed"
+    );
+    ensure!(
+        confirmed_checkpoint.is_none_or(|confirmed| journal.reviewed == Some(confirmed)),
+        "review the signed backup checkpoint before confirming total loss"
+    );
     let fresh = sync.restore_device();
-    if journal.challenge.is_none() {
-        journal.challenge = Some(client.challenge(journal.request, now_ms()).await?);
-        journal.save(sync)?;
-    }
-    if journal.lease.is_none() {
-        let challenge = journal.challenge.as_ref().context("restore challenge is missing")?;
-        journal.lease =
-            Some(client.reserve(journal.request, challenge, &owner, fresh, now_ms(), Floors::default()).await?);
-        journal.save(sync)?;
-    }
     let lease = journal.lease.as_ref().context("restore reservation is missing")?;
     if journal.finalizing.is_none() {
-        client.verify_recovery_chain(lease, fresh, activation).await?;
-        let status = client.status(fresh, Some(lease), Floors::default()).await?;
-        let entry = status.checkpoints().first().context("there is no complete backup checkpoint")?;
         let point = lease.checkpoint.context("there is no reserved backup checkpoint")?;
         ensure!(
             entry.manifest.control_generation == lease.receipt.generation
                 && entry.manifest.head.0 == lease.receipt.successor.0,
             "latest backup is behind the witnessed head and cannot be opened for writing"
         );
-        let ciphertext = client.download(entry, fresh, Some(lease)).await?;
+        let ciphertext = client.download(&entry, fresh, Some(lease)).await?;
         let snapshot = Snapshot::open(target, words, point, &ciphertext)?;
         let current = krnl_identity::replay(&target.workspace, snapshot.entries())?;
         let witness = current.controls.backup.as_ref().context("backup witness is missing")?;
@@ -114,7 +97,7 @@ pub async fn restore<T: Transport>(
             "backup checkpoint differs from the kit or witnessed control head"
         );
         let proposal = sync.replay_backup(&snapshot, point, &owner, device_name, project.0)?;
-        journal.finalizing = Some(Finalizing { entry: entry.clone(), proposal });
+        journal.finalizing = Some(Finalizing { entry, proposal });
         journal.save(sync)?;
     }
     if !journal.finalized {
