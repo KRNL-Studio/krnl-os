@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { SettingsBackup } from '../src/backup/SettingsBackup';
+import { RestorePage } from '../src/backup/RestorePage';
 import { BACKUP_ERRORS, type BackupRequest, type BackupStatus } from '../src/backup/controls';
 
 const auth = vi.hoisted(() => ({ deviceSync: true, getAccessToken: async () => 'local-test-token' }));
@@ -220,4 +221,15 @@ test('another owner device signs only after an explicit approval', async () => {
   await submit();
   expect(requests.at(-1)).toEqual({ action: 'approve_backup', request: 'signed request' });
   expect(host.querySelector<HTMLTextAreaElement>('[aria-label="Signed backup approval"]')?.value).toBe('signed reply');
+});
+
+test('first-screen restore can resume with only the local control API', async () => {
+  const fetch = mockControl(() => Response.json({ status: {
+    ...off, state: 'restoring', canEnable: false, canRestore: true, workspaceId: null,
+  } }));
+  await act(() => root.render(createElement(MemoryRouter, null, createElement(RestorePage))));
+  expect(host.textContent).toContain('Restore your workspace');
+  expect(host.textContent).toContain('Device name');
+  expect(host.textContent).toContain('Review checkpoint');
+  expect(fetch).toHaveBeenCalledTimes(1);
 });

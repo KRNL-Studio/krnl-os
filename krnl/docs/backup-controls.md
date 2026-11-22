@@ -14,12 +14,15 @@ words as secrets.
 | Action | Request fields and result |
 | --- | --- |
 | `status` | Reads this profile's backup state and last verified checkpoint. This is a local read. |
-| `enable` | `recoveryWords` verifies the signed owner. Saves random backup encryption material in the profile's keychain entry, activates backup, and returns the kit. |
+| `enable` | `recoveryWords` verifies the signed owner. Returns `approvalDraft` if other devices must sign. Supply their newline-separated `approvals` to activate and receive the kit. |
+| `approve_backup` | `request` is the signed approval request from another owner device. Returns `signedApproval`. |
 | `show_kit` | `recoveryWords` recovers a kit whose first reply was lost or whose display was closed before acknowledgement. |
 | `acknowledge_kit` | Records that the owner saved the kit. The control stops returning it after acknowledgement. |
 | `checkpoint` | Takes a checkpoint immediately or resumes the pending upload. The previous checkpoint remains available until the service verifies the new one. |
 | `preview_restore` | `kit` verifies a signed checkpoint timestamp and exact checkpoint reference in an empty profile. It reserves the checkpoint while the person reviews it. The profile stays closed. |
 | `declare_total_loss` | `kit`, `deviceName`, and the exact previewed `checkpoint` authorize the owner-signed recovery transition. The service receipts the transition before the profile opens. Retry with the same kit and profile after interruption. |
+| `recovery_work` | Lists unfinished fences recorded at the checkpoint for the restored owner. |
+| `record_recovery_work` | `epoch`, `index`, and `decision` save an owner note. |
 | `disable` | `recoveryWords` verifies the owner, publishes terminal disable and removes the local backup keys. The service deletes its encrypted copies and retains the tombstone that prevents replay. The workspace and local attachments stay on this device. |
 
 A successful response contains `status` and any action-specific result.
@@ -50,6 +53,11 @@ Hosted backup stores encrypted checkpoints. Device sync still uses its own
 peer transport. With backup off, the app sends no hosted backup requests.
 Hosted backup is unavailable in the isolated Mac walk profile.
 
+
+On a fresh profile, **Restore from a kit** opens the local recovery page.
+That page uses the authenticated backup control while ordinary app routes
+are closed. After reopening the profile, use **Resume restore** from device
+Settings if the app has returned to its start page.
 
 If you have a surviving device, pair from that device. If every earlier
 device is lost, review the checkpoint time and explicitly confirm the loss.
