@@ -177,7 +177,7 @@ def lost_external_send(run):
         return "provider accepted exactly one attempt; the original queue row, send ID and started fence survived replay and sweep"
 
 
-def concurrent_product_unlink(run):
+def concurrent_product_unlink(run, *, replica_only=False):
     with run.seam(integrations=True) as harness:
         a, b = harness.a, harness.b
         project, _ = setup_feeds(harness, (PRODUCT, SECOND))
@@ -209,14 +209,16 @@ def concurrent_product_unlink(run):
                 return "refused", error.data
 
         operations = ((a, uuid4().hex), (b, uuid4().hex))
-        outcomes = race(execute, operations, harness.timeout)
-        winners = [index for index, (state, _) in enumerate(outcomes) if state == "success"]
+        outcomes = (None, execute(operations[1])) if replica_only else race(execute, operations, harness.timeout)
+        winners = [index for index, outcome in enumerate(outcomes) if outcome and outcome[0] == "success"]
         require(len(winners) == 1, f"expected one successful unlink, got {outcomes!r}")
         winner, = winners
-        state, loser = outcomes[1 - winner]
-        require(state == "authority unavailable"
-                or state == "refused" and loser.get("code") in ("conflict", "not_found"),
-                f"the other unlink returned an unexpected result: {loser!r}")
+        other = outcomes[1 - winner]
+        if other:
+            state, loser = other
+            require(state == "authority unavailable"
+                    or state == "refused" and loser.get("code") in ("conflict", "not_found"),
+                    f"the other unlink returned an unexpected result: {loser!r}")
         core, operation = operations[winner]
         # The durable replay comes from the authority after restarting it.
         harness.restart(a)
@@ -235,7 +237,8 @@ def concurrent_product_unlink(run):
         harness.wait_for_quiescence()
         remote = b.rpc("query", "whatChanged:status", {"projectId": project})
         replica_products = [item["productId"] for item in remote["products"]]
-        (run.root / "concurrent-product-unlink.json").write_text(json.dumps({
+        evidence = "replica-product-unlink.json" if replica_only else "concurrent-product-unlink.json"
+        (run.root / evidence).write_text(json.dumps({
             "before": before, "after": after, "replica_products": replica_products,
             "winner": core.name, "winner_op_id": operation, "outcomes": outcomes, "replay": replay,
         }, indent=2) + "\n")
@@ -246,4 +249,4 @@ def concurrent_product_unlink(run):
         require(replica_products == [SECOND], "the replica did not project exactly the untouched product")
         require(replay == {"reply": outcomes[winner][1]},
                 f"{core.name} replayed the winning operation and returned {replay!r} instead of its receipt")
-        return f"one unlink and stable replay; Q retained its original authority rows and replica descriptor; loser {state}"
+        return f"{core.name} unlinked once and replayed the full receipt after A restarted; Q retained both independent views"

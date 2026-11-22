@@ -267,3 +267,81 @@ async fn replica_project_purge_respects_an_indeterminate_authority_send() {
     assert!(f.a.store.read(|r| r.get(Table::Projects, &f.project)).unwrap().is_some());
     f.stop().await;
 }
+
+#[tokio::test]
+async fn sync_release_links_replay_accepted_link_and_unlink_operations() {
+    use crate::outbound::{Response, Routes};
+
+    let f = Enrolled::new().await;
+    f.ah.stop().await.unwrap();
+    f.bh.stop().await.unwrap();
+    let address = f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    f.bh.start_local_admission(Net::loopback()).await.unwrap();
+    pull(&f.bh, &address).await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, who["value"]["_id"].as_str().unwrap())?)).unwrap();
+    call(&f.a, "mutation", ROLE_PATH, json!({"memberId":member["_id"],"role":"admin"})).await;
+    pull(&f.bh, &address).await;
+
+    let origin = "https://changes.example.com";
+    f.a.outbound.set_env(&[("WHAT_CHANGED_ORIGINS", origin)]);
+    let routes =
+        f.a.outbound.route(Routes::new().on("POST https://changes.example.com/api/integration/krnl", |request| {
+            let body: Value = serde_json::from_str(&request.text()).unwrap();
+            assert_eq!(body["command"], "workspace.get");
+            Ok(Response::of_json(200, &json!({"ok":true,"data":{"products":[{"id":body["productId"]}]}})))
+        }));
+    let send = |app: &Arc<App>, path, op, args| {
+        dispatch_rpc(
+            app.clone(),
+            app.identity.clone(),
+            json!({"calls":[{"kind":"action","path":path,"opId":op,"args":args}]}),
+        )
+    };
+    let args =
+        |product| json!({"projectId":f.project,"productId":product,"origin":origin,"token":"fixture-release-token"});
+    let unlink = |product| json!({"projectId":f.project,"productId":product});
+    let linked = send(&f.b, "whatChanged:link", "original-link-operation", args("first")).await;
+    assert_eq!(linked["results"][0]["status"], "success", "{linked}");
+    let other = send(&f.a, "whatChanged:link", "other-link-operation", args("second")).await;
+    assert_eq!(other["results"][0]["status"], "success", "{other}");
+    let before = routes.seen().len();
+    assert_eq!(send(&f.b, "whatChanged:link", "original-link-operation", args("first")).await, linked);
+    assert_eq!(routes.seen().len(), before, "replay must not re-read the provider");
+
+    let replica = send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await;
+    assert_eq!(replica["results"][0]["status"], "success", "{replica}");
+    assert_eq!(send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await, replica);
+
+    let relink = send(&f.a, "whatChanged:link", "relink-first-operation", args("first")).await;
+    assert_eq!(relink["results"][0]["status"], "success", "{relink}");
+    // A replay from before relinking must leave the new link alone.
+    assert_eq!(send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await, replica);
+    let operations = [(&f.a, "authority-unlink-operation"), (&f.b, "racing-unlink-operation")];
+    let (one, two) = tokio::join!(
+        send(operations[0].0, "whatChanged:unlink", operations[0].1, unlink("first")),
+        send(operations[1].0, "whatChanged:unlink", operations[1].1, unlink("first")),
+    );
+    let outcomes = [one, two];
+    let winners: Vec<_> = outcomes
+        .iter()
+        .enumerate()
+        .filter(|(_, answer)| answer["results"][0]["status"] == "success")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(winners.len(), 1, "{outcomes:?}");
+    let winner = winners[0];
+    let (app, op) = operations[winner];
+    assert_eq!(send(app, "whatChanged:unlink", op, unlink("first")).await, outcomes[winner]);
+    let changed_intent = send(app, "whatChanged:unlink", op, unlink("second")).await;
+    assert_eq!(changed_intent["results"][0]["errorData"]["code"], "bad_request", "{changed_intent}");
+    seal(&f.ah);
+    pull(&f.bh, &address).await;
+    for app in [&f.a, &f.b] {
+        let status = call(app, "query", "whatChanged:status", json!({"projectId":f.project})).await;
+        let products = status["value"]["products"].as_array().unwrap();
+        assert_eq!(products.len(), 1, "{status}");
+        assert_eq!(products[0]["productId"], "second");
+    }
+    f.stop().await;
+}

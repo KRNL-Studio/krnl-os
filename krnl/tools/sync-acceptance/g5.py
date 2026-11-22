@@ -351,8 +351,8 @@ class Scenario:
             for core in (a, b):
                 opted_in(core)
             a.control("create", workspaceId=self.workspace, deviceName=a.side)
-            self.source_identity = poll("source sync endpoint", timeout,
-                                        lambda: state if (state := a.status())["address"] else None)
+            self.source_identity = poll("source signed app readiness before admission", timeout,
+                                        lambda: a.status() if active(a) else None)
 
         def join():
             self.join_started = joined(a, b, self.mode)

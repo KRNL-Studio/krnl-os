@@ -65,7 +65,7 @@ async function world() {
   const sent: Sent[] = [];
   const commands: string[] = [];
   const origins: string[] = [];
-  const state = { reply: { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } } as unknown };
+  const state = { reply: { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } } as unknown, loseReply: false };
   vi.stubGlobal('fetch', async (url: unknown, init: RequestInit) => {
     const origin = new URL(String(url)).origin;
     if (!['https://changes.example.com', 'https://other.example.com'].includes(origin))
@@ -79,6 +79,7 @@ async function world() {
     expect(['Bearer scoped-secret', 'Bearer rotated-secret']).toContain(new Headers(init.headers).get('authorization'));
     sent.push(body);
     origins.push(origin);
+    if (state.loseReply) throw new TypeError('provider accepted and closed the connection');
     return Response.json(state.reply);
   });
   await owner.action(api.whatChanged.link, {
@@ -447,6 +448,13 @@ const waiting = (w: Awaited<ReturnType<typeof world>>) =>
 /** Its try, begun as the forward job begins it. */
 const begun = async (w: Awaited<ReturnType<typeof world>>, queueId: Id<'releaseFeedQueue'>) =>
   ((await w.t.mutation(internal.releaseFeeds.begin, { queueId })) as { sendId: Id<'releaseSends'> }).sendId;
+// Old workers could leave overlapping holds. Seed that legacy state after proving
+// the current begin refuses the overlap.
+const legacyOverlap = async (w: Awaited<ReturnType<typeof world>>, queueId: Id<'releaseFeedQueue'>) => {
+  expect(await w.t.mutation(internal.releaseFeeds.begin, { queueId })).toBeNull();
+  await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', queueId, { sendId: undefined }));
+  return await begun(w, queueId);
+};
 const answer = (
   w: Awaited<ReturnType<typeof world>>,
   queueId: Id<'releaseFeedQueue'>,
@@ -504,7 +512,7 @@ test('each try of a change holds until what changed? answers that one, whatever 
     const queueId = await waiting(w);
     // The first job, late, and the sweep's try in its place are both on their way.
     const first = await begun(w, queueId);
-    const second = await begun(w, queueId);
+    const second = await legacyOverlap(w, queueId);
     if (removal === 'off') await w.choose('off');
     if (removal === 'repository') await w.t.run((ctx) => dropRepo(ctx, w.repoId));
     if (removal === 'webhook')
@@ -666,7 +674,7 @@ test('tries that overlap answer once between them, and one that got the change t
   );
   const queueId = await waiting(w);
   const late = await begun(w, queueId);
-  const latest = await begun(w, queueId);
+  const latest = await legacyOverlap(w, queueId);
   await answer(w, queueId, latest, { ok: false, again: false });
   expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 1 });
   await answer(w, queueId, late, { ok: false, again: false });
@@ -679,7 +687,7 @@ test('tries that overlap answer once between them, and one that got the change t
   expect(await row(queueId)).toMatchObject({ state: 'waiting', tries: 0, relinks: 1, sendId: next });
   expect(await sends(w)).toHaveLength(1);
   // Whichever try got it there, the change is sent.
-  await begun(w, queueId);
+  await legacyOverlap(w, queueId);
   await answer(w, queueId, next, { ok: true, again: false });
   expect(await row(queueId)).toBeNull();
 });
@@ -801,7 +809,7 @@ test('a change that got there is settled even after a newer try stopped it (KOB-
   await w.choose('pulls');
   const queueId = await waiting(w);
   const late = await begun(w, queueId);
-  const latest = await begun(w, queueId);
+  const latest = await legacyOverlap(w, queueId);
   // Refused with the link as it is, so it stops.
   await w.t.mutation(internal.releaseFeeds.answered, {
     queueId,
@@ -1079,6 +1087,39 @@ test('a try lost with the server that ran it is sent again by the sweep, and one
   await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', next._id, { due: Date.now() - 1 }));
   await w.t.mutation(internal.releaseFeeds.begin, { queueId: next._id });
   expect(await sweep()).toBe(0);
+});
+
+test('an accepted release with a lost provider reply cannot be sent again', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  w.state.loseReply = true;
+  await w.send('pull_request', merged());
+  const [row] = await w.queue();
+  expect(row).toMatchObject({ state: 'stopped', tries: 0, sendId: expect.any(String) });
+  expect((await w.feeds())!.repos[0].last).toMatchObject({ ok: false, message: expect.stringContaining('unknown') });
+
+  w.state.loseReply = false;
+  const retry = { projectId: w.projectId, productId: 'tool-product', githubRepoId: w.repoId };
+  await w.tryAgain(row._id);
+  expect(await w.owner.mutation(api.releaseFeeds.retry, retry)).toBe(0);
+  await w.finish();
+  expect(w.sent).toHaveLength(1);
+  expect(await w.queue()).toEqual([row]);
+});
+
+test('a send recorded before a worker stopped is never restarted by the sweep', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const queueId = await waiting(w);
+  const sendId = await begun(w, queueId);
+  await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', queueId, { due: Date.now() - 1 }));
+
+  expect(await w.t.mutation(internal.releaseFeeds.sweep, {})).toBe(0);
+  expect(await w.queue()).toMatchObject([{ state: 'stopped', sendId, tries: 0 }]);
+  expect((await w.feeds())!.repos[0].last).toMatchObject({ ok: false, message: expect.stringContaining('unknown') });
+  await w.tryAgain(queueId);
+  await w.finish();
+  expect(w.sent).toHaveLength(0);
 });
 
 test('a merged pull request carries the commit it left on the default branch, and nothing else goes to what changed?', async () => {
