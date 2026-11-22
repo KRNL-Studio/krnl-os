@@ -150,7 +150,7 @@ impl Manifest {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub workspace: WorkspaceId,
     pub backup_id: Hex<32>,

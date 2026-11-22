@@ -180,7 +180,7 @@ pub struct CheckpointReceipt {
     pub signature: Hex<64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckpointEntry {
     pub manifest: Manifest,
@@ -919,7 +919,19 @@ impl<T: Transport> Client<T> {
         intent: &BackupIntent,
         owner: &UserKeys,
     ) -> Result<ControlReceipt> {
-        let lease = lease.0;
+        self.finalize_staged(lease.0, entry, proposal, intent, owner).await
+    }
+
+    // The restore journal persists preparation after verifying the chain and replaying
+    // the checkpoint. It must be able to repeat finalize after the lease loses read access.
+    pub(super) async fn finalize_staged(
+        &self,
+        lease: &Lease,
+        entry: &CheckpointEntry,
+        proposal: &Proposal,
+        intent: &BackupIntent,
+        owner: &UserKeys,
+    ) -> Result<ControlReceipt> {
         let checkpoint = verify_checkpoint(self.target, self.receipt_key, &entry.manifest, &entry.receipt)?;
         ensure!(
             Some(checkpoint) == lease.checkpoint
