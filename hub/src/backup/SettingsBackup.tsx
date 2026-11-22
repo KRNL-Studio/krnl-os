@@ -334,7 +334,7 @@ export function BackupPanel({ getToken, workspace, surface = 'settings' }: {
 
   return (
     <section aria-labelledby={heading}>
-      <SettingsSection id={heading} title="Backup" desc="Keep an encrypted copy of this workspace for recovery.">
+      <SettingsSection id={heading} title="Backup" desc="Keep an encrypted copy of a workspace for one person and their devices.">
         {card}
       </SettingsSection>
     </section>

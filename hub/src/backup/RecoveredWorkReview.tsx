@@ -15,7 +15,8 @@ export function RecoveredWorkReview({ work, busy, onNote }: {
   return (
     <section className="space-y-3" aria-label="Work from lost devices">
       <p className="font-medium">Work from lost devices</p>
-      <p>Work started after the checkpoint may be missing from this list. Automatic execution is still paused.</p>
+      <p>Work recorded only on the lost devices after the last checkpoint is gone. Review what may have been unfinished.</p>
+      <p>Automatic execution is still paused. Resuming it requires a verified retirement record from the previous authority.</p>
       {work.items.length === 0 ? <p>No unfinished work was recorded in this checkpoint.</p> : (
         <ul className="space-y-3">
           {work.items.map((item) => (

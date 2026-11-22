@@ -200,7 +200,7 @@ test('owner collects signed backup approvals from each other device before turni
   await type('Recovery words', 'synthetic words');
   await submit();
   expect(host.textContent).toContain('Second Mac');
-  expect(host.textContent).toContain('revoke its enrollment');
+  expect(host.textContent).toContain('use Remove this device in Backup');
   expect(host.textContent).not.toContain('synthetic words');
   await type('Signed approvals, one per line', 'signed reply');
   await submit();
@@ -270,6 +270,7 @@ test('confirmation revokes a waiting device and discards the former approval dra
     return Response.json({ status });
   }));
   await show();
+  expect(host.textContent).toContain('one person and their devices');
   expect(host.textContent).toContain('This device');
   await press('Turn on backup');
   await type('Recovery words', 'synthetic words');

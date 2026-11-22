@@ -14,7 +14,7 @@ export function RecoveryConfirmation({ preview, confirmationId, confirmed, onCon
       <p>Checkpoint saved <time dateTime={captured.toISOString()}>{captured.toLocaleString()}</time>.</p>
       {preview.canDeclareLoss ? (
         <>
-          <p>Changes made after this checkpoint on your lost devices will be gone. Restoring replaces their access to this workspace.</p>
+          <p>Work recorded only on the lost devices after this checkpoint will be gone. Restoring replaces their access to this workspace.</p>
           <div className="flex items-start gap-3">
             <Checkbox id={confirmationId} checked={confirmed} onCheckedChange={onConfirm} />
             <Label htmlFor={confirmationId}>I have lost every earlier device and want to use this checkpoint.</Label>
