@@ -27,8 +27,7 @@ pub(crate) struct SignedReleaseAction<'a> {
 impl SignedReleaseAction<'_> {
     pub(crate) fn with_policy<T>(&self, run: impl FnOnce(&State, &str, DeviceId, &str) -> Result<T>) -> AppResult<T> {
         self.host
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 ensure!(
                     pin.device == self.host.profile.device.id().0 .0 && pin.epoch == self.epoch,
