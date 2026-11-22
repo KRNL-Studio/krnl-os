@@ -46,6 +46,7 @@ pub(super) enum Command {
     Queue { args: Value, intent: crate::functions::QueueIntent },
     GithubImport { args: Value },
     GithubLink { args: Value },
+    ReleaseProject { operation: super::release_feeds::Operation, args: Value },
 }
 
 async fn write<T: Serialize>(channel: &mut AdmissionChannel, value: &T) -> Result<()> {
@@ -120,6 +121,9 @@ impl SyncHost {
             Command::Queue { args, intent } => self.queue_on_authority(peer, request.id, request.epoch, intent, args),
             Command::GithubImport { args } => self.import_github_on_authority(peer, request.id, request.epoch, args),
             Command::GithubLink { args } => self.link_github_on_authority(peer, request.id, request.epoch, args),
+            Command::ReleaseProject { operation, args } => {
+                self.release_project_on_authority(peer, request.id, request.epoch, operation, args)
+            }
         };
         match result {
             Ok(value) => json!({"status":"success", "value":value, "writes":[]}),

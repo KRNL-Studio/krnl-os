@@ -767,6 +767,15 @@ fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!({ "done": done }))
 }
 
+pub(crate) fn remove_project_from_signed_member(ctx: &Ctx, w: &Write, raw: Value, member: &Doc) -> AppResult<Value> {
+    let RemoveArgs { target, confirm } = args(raw)?;
+    if !matches!(target, Target::Project(_)) {
+        return Err(fail("bad_request", "This authority command only deletes a project"));
+    }
+    target.check_id("target.id")?;
+    Ok(json!({"done":delete_forever_for(ctx, w, member, &target, &confirm)?}))
+}
+
 /// Each target once, by id, in the order first named, as the kind it was last named with (a `Map` set
 /// again keeps its place).
 fn by_id(targets: Vec<Target>) -> Vec<Target> {

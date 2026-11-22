@@ -249,11 +249,15 @@ struct SetArgs {
 // TS: releaseFeeds.ts:95-108 set: chooses what one repository sends to a linked product. Owners and admins only,
 // like connecting the repository.
 fn set(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    set_from_member(ctx, w, a, None)
+}
+
+pub(crate) fn set_from_member(ctx: &Ctx, w: &Write, a: Value, member: Option<&Doc>) -> AppResult<Value> {
     let a: SetArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
     id_arg(&a.github_repo_id, Table::GithubRepos, "githubRepoId")?;
     let feed = FeedArgs { project_id: &a.project_id, product_id: &a.product_id, github_repo_id: &a.github_repo_id };
-    set_feed_for(ctx, w, &feed, a.mode, None)?;
+    set_feed_for(ctx, w, &feed, a.mode, member)?;
     Ok(Value::Null)
 }
 

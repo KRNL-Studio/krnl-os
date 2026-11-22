@@ -2,6 +2,7 @@ mod cross_audience;
 mod github_import;
 mod github_webhook;
 mod queue;
+mod release_feeds;
 
 use super::*;
 
