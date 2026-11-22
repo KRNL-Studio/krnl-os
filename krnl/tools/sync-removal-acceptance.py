@@ -100,6 +100,17 @@ def scenario(harness, device_only, removal_control, bulk):
     else:
         raise AssertionError("a non-authority profile removed a signed member")
 
+    retired_key = None
+    retired_agent = "codex@retired"
+    if bulk:
+        owner.rpc("mutation", "members:setRole", {**target, "role": "admin"})
+        eventually("retiring profile projects the administrator role",
+                   lambda: (member(removed) or {}).get("role") == "admin", harness.timeout)
+        retired_key = removed.rpc("mutation", "keys:create", {
+            "workspaceId": workspace, "label": "Retiring runner",
+        })["key"]
+        agent_call(removed, retired_key, retired_agent, "checkin", {})
+
     retained_title, speculative_title = "Accepted before the cut", "Applied beyond the cut"
     retained = issue(removed, project, retained_title)
     eventually("accepted issue on both surviving cores", lambda: (
@@ -161,6 +172,10 @@ def scenario(harness, device_only, removal_control, bulk):
     harness.restart(removed)
     assert status(removed)["state"] == "removed" and status(removed)["address"] is None
     assert_terminal_write(removed, project)
+    if retired_key:
+        result = agent_call(removed, retired_key, retired_agent, "checkin", {}, expected=503)
+        assert result == {"error": "sync_profile_unavailable"}
+        print("PASS: the formerly working runner key cannot use the restarted terminal profile")
     print("PASS: the offline device learned its signed removal from the remaining member, stopped accepting app writes, and stayed removed after restart")
 
 
