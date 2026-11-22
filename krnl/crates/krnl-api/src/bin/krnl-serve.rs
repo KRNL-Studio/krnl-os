@@ -59,6 +59,11 @@ async fn serve() -> Result<()> {
     if let Some(t) = arg(&args, "--token") {
         app.token = t;
     }
+    #[cfg(feature = "test-identities")]
+    if args.iter().any(|arg| arg == "--h4-memory-github") {
+        anyhow::ensure!(arg(&args, "--key-hex").is_some(), "H4 GitHub fixtures require an explicit database key");
+        app.install_h4_github();
+    }
     let app = Arc::new(app);
     let net = if args.iter().any(|arg| arg == "--sync-loopback") { Net::loopback() } else { Net::default() };
     let control =

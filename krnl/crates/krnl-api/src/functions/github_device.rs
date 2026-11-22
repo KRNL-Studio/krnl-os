@@ -27,6 +27,9 @@ use transport::{oauth, OAuth, OAuthError, ENDPOINT};
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[cfg(feature = "test-identities")]
+mod h4_github;
+
 pub(crate) const PATH: &str = "/api/native/github";
 const VERIFY_URL: &str = "https://github.com/login/device";
 const INSTALL_URL: &str = "https://github.com/apps/atlas-krnl/installations/new";
