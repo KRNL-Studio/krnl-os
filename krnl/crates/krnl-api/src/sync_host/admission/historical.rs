@@ -31,8 +31,10 @@ pub(super) fn user_row(read: &Read<'_>, state: &State, member: &str) -> Result<T
     );
     let user = row.get("userId").and_then(Value::as_str).ok_or(AdmissionError::HistoricalMember)?;
     let user = TypedRowId::new(Table::Users, user.to_owned()).map_err(|_| AdmissionError::HistoricalMember)?;
+    let manifest = read.baseline_manifest_v2()?;
+    let user_origin = manifest.as_ref().and_then(|manifest| manifest.archive_for_person(&user)).unwrap_or(&origin);
     ensure!(
-        krnl_store::import_provenance::row_origin(read, &user)? == Some(origin)
+        krnl_store::import_provenance::row_origin(read, &user)?.as_ref() == Some(user_origin)
             && read.get(Table::Users, user.id())?.is_some()
             && !state.controls.bindings.values().any(|binding| binding == user.id()),
         AdmissionError::HistoricalMember
