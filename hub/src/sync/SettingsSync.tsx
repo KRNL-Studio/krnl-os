@@ -48,17 +48,17 @@ function draftFor(getToken: GetSyncToken, workspaceId: string) {
   return draft;
 }
 
-export function SettingsSync({ workspace, showBackup = false }: { workspace?: Workspace; showBackup?: boolean }) {
+export function SettingsSync({ workspace }: { workspace?: Workspace }) {
   const { deviceSync, getAccessToken } = useAuth();
   const { state } = useLocation();
   const back = (state as { returnTo?: string } | null)?.returnTo ?? '/welcome';
   if (!deviceSync) return null;
-  return <SyncPanel key={workspace?.id ?? ''} getToken={getAccessToken} workspace={workspace} back={back} showBackup={showBackup} />;
+  return <SyncPanel key={workspace?.id ?? ''} getToken={getAccessToken} workspace={workspace} back={back} />;
 }
 
 type StatusRead = { status?: SyncStatus; error?: string };
 
-function SyncPanel({ getToken, workspace, back, showBackup }: { getToken: GetSyncToken; workspace?: Workspace; back: string; showBackup: boolean }) {
+function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; workspace?: Workspace; back: string }) {
   const workspaceId = workspace?.id ?? '';
   const [draft] = useState(() => draftFor(getToken, workspaceId));
   const saved = useSyncExternalStore(draft.subscribe, draft.get);
@@ -220,7 +220,7 @@ function SyncPanel({ getToken, workspace, back, showBackup }: { getToken: GetSyn
     <AuthFrame className="max-w-lg">
       <div className="mb-6"><AuthHeading title="Settings" mark={false} /></div>
       {content}
-      {showBackup && <SettingsBackup />}
+      <SettingsBackup />
       <Button variant="outline" render={<Link to={back} />}>{back === '/welcome' ? 'Back to welcome' : 'Back'}</Button>
     </AuthFrame>
   );
