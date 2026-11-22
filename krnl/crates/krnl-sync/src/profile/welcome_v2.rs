@@ -25,6 +25,7 @@ use crate::store::SyncDb;
 
 mod import_people;
 pub(super) use import_people::has_pinned_member;
+pub(crate) use import_people::validate_historical_member;
 
 /// The shared welcome carries the workspace descriptor, bound public user profiles and native owner projection.
 pub fn common_baseline_row(

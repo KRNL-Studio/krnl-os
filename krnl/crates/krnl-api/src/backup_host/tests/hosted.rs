@@ -5,8 +5,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId, FORMAT};
+use krnl_core::sync_types::{Feature, ImportOrigin, Place, Scope, TypedRowId, FORMAT};
+use krnl_identity::log::ImportPin;
 use krnl_identity::{replay, Bootstrap, ControlRecord, ScopePolicy, ScopeRight, SignedEntry};
+use krnl_store::import_provenance::{record_archive, record_row};
 use krnl_store::sync_authority_store::{Action, AuthorityPin, Command as AuthorityCommand, Phase};
 use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
 use krnl_sync::scope::v2_address;
@@ -133,13 +135,14 @@ struct Source {
     board: String,
     storage: String,
     path: String,
+    historical_member: Option<String>,
 }
 
-fn source(host: &SyncHost) -> Result<Source> {
+fn source(host: &SyncHost, import: Option<ImportOrigin>) -> Result<Source> {
     let profile = host.profile();
     let data = b"verified board file";
     let path = crate::storage::new_path();
-    let (workspace_row, user, board, storage, mut ids) = profile.store.write(|write| {
+    let (workspace_row, user, board, storage, mut ids, historical_member) = profile.store.write(|write| {
         let workspace = write.insert(Table::Workspaces, fields(json!({"name": "Restored workspace"})))?;
         let user = write.insert(Table::Users, fields(json!({"name": "Owner"})))?;
         let member = write.insert(
@@ -157,34 +160,57 @@ fn source(host: &SyncHost) -> Result<Source> {
             })),
         )?;
         write.conn().execute("insert into fileChunks (id, n, bytes) values (?1, 0, ?2)", (&path, &data[..]))?;
-        let ids = [(Table::Workspaces, &workspace), (Table::Users, &user), (Table::Members, &member)]
+        let mut ids = [(Table::Workspaces, &workspace), (Table::Users, &user), (Table::Members, &member)]
             .into_iter()
             .map(|(table, id)| TypedRowId::new(table, id.to_owned()))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((workspace, user, board, storage, ids))
+        let mut historical_member = None;
+        if let Some(origin) = &import {
+            let past_user = write.insert(Table::Users, fields(json!({"name":"Historical Person"})))?;
+            let past_member = write.insert(
+                Table::Members,
+                fields(json!({
+                    "workspaceId": workspace, "userId": past_user, "kind": "human",
+                    "name": "Historical Person", "role": "member",
+                })),
+            )?;
+            ids.push(TypedRowId::new(Table::Users, past_user)?);
+            ids.push(TypedRowId::new(Table::Members, past_member.clone())?);
+            record_archive(write, &workspace, origin)?;
+            for row in &ids {
+                record_row(write, &workspace, row.table().name(), row.id(), true, None)?;
+            }
+            record_row(write, &workspace, Table::Storage.name(), &storage, true, None)?;
+            historical_member = Some(past_member);
+        }
+        Ok((workspace, user, board, storage, ids, historical_member))
     })?;
     let words = profile.create_workspace("Restored workspace", "Owner", "Old device", None, Some(&workspace_row))?;
     let owner = UserKeys::from_words(&words);
     let workspace = profile.workspace()?.context("fixture is not pinned")?;
     ids.sort();
+    let row_origin = if import.is_some() { BaselineOriginV2::Imported } else { BaselineOriginV2::Legacy };
     let (legacy_head, page) = profile.store.read(|read| {
         let mut rows = Vec::new();
         for row in ids {
             rows.push(
-                krnl_sync::profile::welcome_v2::common_baseline_row(read, row, BaselineOriginV2::Legacy)?
+                krnl_sync::profile::welcome_v2::common_baseline_row(read, row, row_origin)?
                     .context("fixture row disappeared")?,
             );
         }
         Ok((read.baseline_legacy_head_v2()?, BaselinePageV2::new(0, rows)))
     })?;
     let workspace_id = TypedRowId::new(Table::Workspaces, workspace_row.clone())?;
-    let manifest = BaselineManifestV2::new(workspace_id.clone(), None, vec![page.digest(sha)?]);
+    let import_pin = import
+        .as_ref()
+        .map(|origin| ImportPin { archive_sha256: origin.archive_sha256, importer_plan: origin.importer_plan });
+    let manifest = BaselineManifestV2::new(workspace_id.clone(), import, vec![page.digest(sha)?]);
     let scope = Scope { workspace: workspace_id, place: Place::Workspace, feature: Feature::Boards, epoch: 1 };
     let mut log = profile.entries()?;
     for change in [
         Control::Bootstrap(Bootstrap {
             workspace_row,
-            origin: None,
+            origin: import_pin,
             baseline: Hash32(manifest.digest(sha)?),
             authority: profile.device.id(),
             protocol_floor: FORMAT,
@@ -219,7 +245,7 @@ fn source(host: &SyncHost) -> Result<Source> {
         Ok(())
     })?;
 
-    Ok(Source { workspace, words, board, storage, path })
+    Ok(Source { workspace, words, board, storage, path, historical_member })
 }
 
 async fn query(app: &Arc<App>, path: &str, args: serde_json::Value) -> Result<serde_json::Value> {
@@ -236,6 +262,15 @@ async fn query(app: &Arc<App>, path: &str, args: serde_json::Value) -> Result<se
 
 #[tokio::test]
 async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
+    hosted_restore(None).await
+}
+
+#[tokio::test]
+async fn backup_hosted_restores_signed_archive_members_and_attachment() -> Result<()> {
+    hosted_restore(Some(ImportOrigin { archive_sha256: *random32(), importer_plan: 2 })).await
+}
+
+async fn hosted_restore(import: Option<ImportOrigin>) -> Result<()> {
     let service = Hosted::start()?;
     let transport = LocalTransport {
         port: service.port,
@@ -245,7 +280,7 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     };
     let disk = Disk::new()?;
     let (app, host) = disk.open()?;
-    let source = source(&host)?;
+    let source = source(&host, import)?;
     let pin = AuthorityPin { workspace: source.workspace.0 .0, device: host.profile().device.id().0 .0, epoch: 1 };
     let command = |id, action| AuthorityCommand {
         request: [id; 16],
@@ -348,6 +383,14 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let restored_me = query(&stage_app, "users:me", json!({})).await?;
     assert_eq!(restored_me["_id"], me["_id"]);
     assert_eq!(restored_me["name"], me["name"]);
+    if let Some(historical_member) = &source.historical_member {
+        let member = stage_app
+            .store
+            .read(|read| read.get(Table::Members, historical_member))?
+            .context("restored historical member missing")?;
+        assert_eq!(member["name"], "Historical Person");
+        assert_eq!(stage_host.profile().state()?.members.len(), 1);
+    }
     assert_eq!(
         stage_app.store.read(|read| storage::read_sync_blob_part(read, &source.storage, 0, 32))?,
         b"verified board file"

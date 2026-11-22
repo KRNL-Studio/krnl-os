@@ -22,6 +22,21 @@ pub(super) fn validate_member(
     page: &BaselinePageV2,
     row: &BaselineRowV2,
 ) -> Result<()> {
+    validate_historical_member(&pin.workspace_row, row, |id| {
+        Ok(page.rows.iter().any(|candidate| &candidate.row == id && is_historical(pin, candidate))
+            || matches!(read.sync_row_state_v2(id)?, SyncRowStateV2::Live(_)))
+    })
+}
+
+pub(crate) fn validate_historical_member(
+    workspace: &TypedRowId,
+    row: &BaselineRowV2,
+    has_user: impl FnOnce(&TypedRowId) -> Result<bool>,
+) -> Result<()> {
+    ensure!(
+        row.operations.iter().all(|op| super::common_field(Table::Members, op)),
+        "historical member contains a nonportable field"
+    );
     let field = |name: &str| {
         row.operations.iter().find_map(|op| match &op.change {
             Change::Set { field: Field::Column(field), value } if field == name => Some(value),
@@ -30,18 +45,14 @@ pub(super) fn validate_member(
     };
     let text = |name: &str| field(name).and_then(Value::as_str);
     ensure!(
-        text("workspaceId") == Some(pin.workspace_row.id()) && text("name").is_some_and(|name| !name.is_empty()),
+        text("workspaceId") == Some(workspace.id()) && text("name").is_some_and(|name| !name.is_empty()),
         "historical member has a different workspace or no name"
     );
     ensure!(matches!(text("kind"), Some("human" | "agent")), "invalid historical member kind");
     if text("kind") == Some("human") || text("userId").is_some() {
         let user = text("userId").context("historical person has no user row")?;
         let id = TypedRowId::new(Table::Users, user.into())?;
-        ensure!(
-            page.rows.iter().any(|candidate| candidate.row == id && is_historical(pin, candidate))
-                || matches!(read.sync_row_state_v2(&id)?, SyncRowStateV2::Live(_)),
-            "historical person has no authenticated profile"
-        );
+        ensure!(has_user(&id)?, "historical person has no authenticated profile");
     }
     Ok(())
 }

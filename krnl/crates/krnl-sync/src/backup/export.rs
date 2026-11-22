@@ -8,13 +8,14 @@ use krnl_core::sync_types::{Change, Field, Scope, TypedRowId, FORMAT};
 use krnl_core::Table;
 use krnl_identity::backup::CheckpointRef;
 use krnl_identity::{replay, CutStream, DeviceId, Hash32, RecoveryWords, ScopeCut, SignedEntry, State};
-use krnl_store::sync_seed::{BackupFence, BaselineManifestV2, BaselinePageV2};
+use krnl_store::sync_seed::{BackupFence, BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::format::{self, BackupKeys, Ciphertext, Target};
 use crate::blob_transfer::SignedBlobManifest;
 use crate::keys::KeyId;
+use crate::profile::welcome_v2::{check_native_owner_fields, validate_historical_member};
 use crate::scope::{v2_address, v2_export_operation};
 use crate::seal::{V2Batch, V2BatchKey};
 use crate::store::{V2Head, V2Link, V2Stream};
@@ -293,6 +294,12 @@ impl Snapshot {
         );
         let mut rows = BTreeSet::new();
         let mut native_owner = false;
+        let historical_users = pages
+            .iter()
+            .flat_map(|page| &page.rows)
+            .filter(|row| row.origin == BaselineOriginV2::Imported && row.row.table() == Table::Users)
+            .map(|row| &row.row)
+            .collect::<BTreeSet<_>>();
         for (index, (page, digest)) in pages.iter().zip(&baseline.pages).enumerate() {
             ensure!(
                 page.index as usize == index && page.digest(format::sha256)? == *digest,
@@ -300,6 +307,13 @@ impl Snapshot {
             );
             for row in &page.rows {
                 ensure!(rows.insert(&row.row), "duplicate backup baseline row");
+                if row.row.table() == Table::Members && row.origin == BaselineOriginV2::Imported {
+                    ensure!(bootstrap.origin.is_some(), "historical member has no signed import pin");
+                    validate_historical_member(&frontier.workspace_row, row, |user| {
+                        Ok(historical_users.contains(user))
+                    })?;
+                    continue;
+                }
                 // Current native baselines preserve the original owner's member ID.
                 // The public name and human kind are safe only on that signed projection.
                 if row.row.table() == Table::Members
@@ -309,7 +323,7 @@ impl Snapshot {
                     })
                 {
                     ensure!(!native_owner, "backup repeats the native owner projection");
-                    crate::profile::welcome_v2::check_native_owner_fields(&state, &frontier.workspace_row, row)?;
+                    check_native_owner_fields(&state, &frontier.workspace_row, row)?;
                     native_owner = true;
                     continue;
                 }
