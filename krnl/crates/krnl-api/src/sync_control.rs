@@ -29,7 +29,10 @@ use crate::{sync_host::SyncHost, App, Identity};
 mod backup_controls;
 mod backup_tasks;
 mod enrollment;
+mod peer_sweep;
 mod removal;
+
+use peer_sweep::PeerSweep;
 
 const SETTINGS: &str = "sync-shell/settings/2";
 const IDLE: Duration = Duration::from_millis(500);
@@ -407,6 +410,7 @@ impl Control {
         let mut failures = 0;
         let mut listening = false;
         let mut retries = PeerRetries::default();
+        let mut sweep = PeerSweep::default();
         while !*stopped.borrow() {
             if !listening {
                 match host.start_local_admission(net.clone()).await {
@@ -428,7 +432,7 @@ impl Control {
                     }
                 }
             }
-            match self.round(&mut settings, &mut stopped, &mut retries).await {
+            match self.round(&mut settings, &mut sweep, &mut stopped, &mut retries).await {
                 Ok(None) => break,
                 Ok(Some(round)) => {
                     failures = 0;
@@ -446,6 +450,8 @@ impl Control {
                 }
                 Err(error) => {
                     tracing::debug!(%error, "sync round will retry");
+                    // Retry healthy peers as well, even if another peer stays offline.
+                    sweep = PeerSweep::default();
                     if matches!(self.terminal(&settings), Ok(Some(_))) {
                         break;
                     }
@@ -471,6 +477,7 @@ impl Control {
     async fn round(
         self: &Arc<Self>,
         settings: &mut Settings,
+        sweep: &mut PeerSweep,
         stopped: &mut watch::Receiver<bool>,
         retries: &mut PeerRetries,
     ) -> Result<Option<PullRound>> {
@@ -516,10 +523,10 @@ impl Control {
         };
         round.more |= phase != Onboarding::Active;
         let mut error = None;
-        let mut reached = false;
+        let mut reachable = Vec::with_capacity(peers.len());
         let multiple_peers = peers.len() > 1;
         retries.0.retain(|peer, _| peers.contains(peer));
-        for peer in peers {
+        for &peer in &peers {
             let addr = match settings.peers.get(&peer) {
                 Some(known) => known.clone(),
                 None if self.loopback => {
@@ -534,6 +541,10 @@ impl Control {
                 error.get_or_insert_with(|| anyhow::anyhow!("signed peer is waiting to retry"));
                 continue;
             }
+            if sweep.visited(peer) {
+                reachable.push(peer);
+                continue;
+            }
             let result = tokio::select! {
                 result = host.pull_with_imported_files(addr.clone()) => result,
                 _ = stopped.changed() => return Ok(None),
@@ -541,9 +552,9 @@ impl Control {
             match result {
                 Ok(progress) => {
                     retries.0.remove(&peer);
-                    reached = true;
+                    reachable.push(peer);
                     round.changed |= progress.committed > 0;
-                    round.more |= progress.more || progress.committed > 0;
+                    sweep.observe(peer, progress);
                 }
                 Err(failed) => {
                     if multiple_peers {
@@ -560,8 +571,10 @@ impl Control {
         if let Some(error) = seal_error {
             return Err(error);
         }
+        // A paused or unreachable peer cannot keep the healthy peers' next sweep from starting.
+        round.more |= sweep.pending(&reachable);
         let peer_offline = error.is_some();
-        if let Some(error) = error.filter(|_| !reached) {
+        if let Some(error) = error.filter(|_| reachable.is_empty()) {
             return Err(error);
         }
         Ok(Some(PullRound { progress: round, peer_offline }))
