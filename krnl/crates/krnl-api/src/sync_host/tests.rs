@@ -143,6 +143,35 @@ impl Enrolled {
     }
 }
 
+#[tokio::test]
+async fn ordinary_shared_database_rows_use_native_origins() {
+    let f = Enrolled::new().await;
+    let database = call(
+        &f.a,
+        "mutation",
+        "databases:create",
+        json!({"workspaceId":f.workspace,"projectId":f.project,"name":"Rows",
+               "properties":[{"id":"title","name":"Title","type":"title"}]}),
+    )
+    .await["value"]
+        .clone();
+    let added = call(
+        &f.a,
+        "mutation",
+        "databases:rowsAdd",
+        json!({"databaseId":database,"keyProperty":"title","rows":[{"title":"ordinary"},{"title":"ordinary"}]}),
+    )
+    .await["value"]
+        .clone();
+    let ids = added["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    f.round().await;
+    let row = call(&f.b, "query", "databases:row", json!({"databaseId":database,"rowId":ids[0]})).await;
+    assert_eq!(row["value"]["values"]["title"], "ordinary");
+    f.stop().await;
+}
+
 fn seal(host: &SyncHost) {
     for _ in 0..128 {
         if host.seal_next().unwrap().is_none() {
