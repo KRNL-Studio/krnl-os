@@ -23,7 +23,7 @@ use super::docs::{create_doc, CreateDocArgs};
 use super::docs_node::prepare_document;
 use super::files_access::claims_of;
 use super::js::{js_len, js_number, js_trim, truthy};
-use super::knowledge::{move_for, safe_integer, update_metadata_for};
+use super::knowledge::{archive_origin_matches, move_for, safe_integer, update_metadata_for};
 use super::prosemirror::{commit_prepared_document, initialize_document};
 use super::{fields, now_ms, str_of};
 use crate::access::{access, assert_can_at, Feature, Level, Place};
@@ -394,7 +394,14 @@ fn verify_attachment(w: &Write, meta: &Doc, digest: [u8; 32]) -> AppResult<()> {
     Ok(())
 }
 
-// TS: hub/convex/knowledgeRestore.ts:246 managedUrl.
+// TS: hub/convex/knowledgeRestore.ts:224 restoreDestination.
+fn restore_destination(value: &str, origin: &Url) -> bool {
+    value.starts_with("atlas://doc/")
+        || value.starts_with("atlas://file/")
+        || origin.join(value).is_ok_and(|parsed| archive_origin_matches(value, &parsed, origin))
+}
+
+// TS: hub/convex/knowledgeRestore.ts:256 managedUrl.
 fn managed_url(value: &str) -> AppResult<Option<ManagedUrl<'_>>> {
     parse_url(value).map_err(|e| bad(e.to_string()))
 }
@@ -407,6 +414,7 @@ struct Remap<'a, 'b> {
     docs: HashMap<String, Doc>,
     files: HashMap<String, String>,
     attachment_urls: HashMap<String, String>,
+    origin: Url,
 }
 impl Remap<'_, '_> {
     fn mapped_doc(&mut self, old: &str) -> AppResult<Doc> {
@@ -502,6 +510,9 @@ trait BlockReferences {
 
 impl BlockReferences for Remap<'_, '_> {
     fn url(&mut self, value: &str) -> AppResult<String> {
+        if !restore_destination(value, &self.origin) {
+            return Ok(value.into());
+        }
         if let Some(old) = self.attachment_urls.get(value).cloned() {
             return self.mapped_file(&old);
         }
@@ -535,12 +546,18 @@ impl BlockReferences for Remap<'_, '_> {
     }
 }
 
-struct Placeholders<'a>(HashSet<&'a str>);
+struct Placeholders<'a> {
+    attachment_urls: HashSet<&'a str>,
+    origin: Url,
+}
 
-// TS: hub/convex/knowledgeRestore.ts:484 contentPlaceholder.
+// TS: hub/convex/knowledgeRestore.ts:500 contentPlaceholder.
 impl BlockReferences for Placeholders<'_> {
     fn url(&mut self, value: &str) -> AppResult<String> {
-        if self.0.contains(value) {
+        if !restore_destination(value, &self.origin) {
+            return Ok(value.into());
+        }
+        if self.attachment_urls.contains(value) {
             return Ok(UNAVAILABLE_ATTACHMENT.into());
         }
         Ok(match managed_url(value)? {
@@ -614,8 +631,16 @@ fn remap(
     state: &State,
     mut blocks: Vec<Value>,
 ) -> AppResult<(Vec<Value>, Option<String>, Option<String>)> {
-    let mut mapper =
-        Remap { ctx, w, a, state, docs: HashMap::new(), files: HashMap::new(), attachment_urls: HashMap::new() };
+    let mut mapper = Remap {
+        ctx,
+        w,
+        a,
+        state,
+        docs: HashMap::new(),
+        files: HashMap::new(),
+        attachment_urls: HashMap::new(),
+        origin: storage::file_origin(ctx.app),
+    };
     if let Some(files) = a.document.get("attachments").and_then(Value::as_array) {
         for file in files {
             if let Some(url) = text(file, "url").filter(|s| !s.is_empty()) {
@@ -689,14 +714,16 @@ fn commit(ctx: &Ctx, w: &Write, mut value: Value) -> AppResult<Value> {
         w.patch(Table::Docs, id, patch)?;
         return Ok(json!({ "documentId": id, "revision": written.revision, "baseVersion": written.base_version }));
     }
-    let mut placeholders = Placeholders(
-        d.get("attachments")
+    let mut placeholders = Placeholders {
+        attachment_urls: d
+            .get("attachments")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|file| text(file, "url"))
             .collect(),
-    );
+        origin: storage::file_origin(ctx.app),
+    };
     let source = document_blocks(&parse_document(&content)?)?;
     let mut blocks = source.clone();
     for block in &mut blocks {
