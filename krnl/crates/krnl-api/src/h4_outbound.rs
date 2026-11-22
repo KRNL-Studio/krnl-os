@@ -62,6 +62,7 @@ impl Outbound {
         let fixture = Arc::clone(&counts);
         *self.env.write().unwrap() = Arc::new(|name| match name {
             "WHAT_CHANGED_ORIGINS" => Some("https://changes.h4.test".into()),
+            "WHATS_TRUE_ORIGINS" => Some("https://docs.h4.test".into()),
             "GITHUB_WEBHOOK_SECRET" => Some("h4-local-webhook-fixture".into()),
             _ => None,
         });

@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::post, Json, Router};
 use iroh::EndpointId;
+use krnl_core::{AppError, Table};
 use krnl_sync::net::framing::{Direction, PageItem, Target, V2Host};
 use krnl_sync::store::{V2Chunk, V2Cursor, V2HistoryRoute, V2_FRAME_BYTES};
 use serde::Deserialize;
@@ -38,6 +39,7 @@ enum Command {
     ArmOutbound { replies: Vec<Reply> },
     OutboundCounts,
     ReleaseOutbound,
+    SeedQueueCredential { peer: EndpointId, hash: String },
 }
 
 async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -121,6 +123,30 @@ fn execute(app: &Arc<App>, command: Command) -> Result<Value> {
             "streams": profile.h4_fixture_streams()?,
         })),
         Command::DecryptedMarkers { markers } => profile.h4_decrypted_markers(&markers),
+        Command::SeedQueueCredential { peer, hash } => {
+            ensure!(hex::decode(&hash).is_ok_and(|bytes| bytes.len() == 32), "invalid fixture key digest");
+            let device = profile.member(peer)?;
+            profile.with_active_policy(|state| {
+                let (pin, workspace) = super::super::authority(state)?;
+                ensure!(pin.device == host.profile().device.id().0 .0, "seed the fixture only on its authority");
+                let (_, user) = state.shared_principal(&device).ok_or(AppError::Unauthenticated)?;
+                app.store.write(|w| {
+                    let member = super::super::peer_member(w, workspace, user)?;
+                    w.insert(
+                        Table::ApiKeys,
+                        crate::functions::fields(json!({
+                            "workspaceId": workspace,
+                            "createdBy": member["_id"],
+                            "label": "H4 inert queue agent",
+                            "tokenHash": hash,
+                            "perms": crate::access::Perms::ALL_EDIT,
+                        })),
+                    )?;
+                    Ok(())
+                })?;
+                Ok(Value::Null)
+            })
+        }
         _ => unreachable!("handled before opening a sync profile"),
     }
 }

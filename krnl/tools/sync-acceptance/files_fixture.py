@@ -12,6 +12,9 @@ from support import H1, HOST, issue, provision_seam, require
 ORIGIN = "https://changes.h4.test"
 PRODUCT = "h4-fixture-product"
 PRODUCT_SECRET = "h4-isolated-integration-credential"
+DOCS_ORIGIN = "https://docs.h4.test"
+DOCS_PRODUCT = "h4-fixture-docs"
+DOCS_SECRET = "wt_" + "a4" * 32
 
 
 def arm_product(core, *more):
@@ -26,6 +29,17 @@ def configured_link(core, project):
     core.rpc("action", "whatChanged:link", {
         "projectId": project, "origin": ORIGIN, "productId": PRODUCT, "token": PRODUCT_SECRET,
     })
+
+
+def docs_routes():
+    return [
+        {"method": "POST", "url": DOCS_ORIGIN + "/api/command", "status": 200, "command": command,
+         "body": {"ok": True, "data": data}}
+        for command, data in [
+            ("workspace.get", {"products": [{"id": DOCS_PRODUCT, "name": "H4 Docs", "slug": DOCS_PRODUCT}]}),
+            ("docs.list", {"docs": []}), ("stale.list", {"records": []}),
+        ]
+    ]
 
 
 def secrets_in_history(run):
@@ -45,50 +59,54 @@ def secrets_in_history(run):
         shown = a.rpc("query", "databaseForms:list", {"databaseId": database})
         token = next(row["token"] for row in shown if row["_id"] == form)
         token_hash = hashlib.sha256(token.encode()).hexdigest()
-        arm_product(a)
+        arm_product(a, *docs_routes())
         configured_link(a, project)
-        require(fixture(a, "outboundCounts") == [1, 0], "product link did not make one counted verification request")
+        a.rpc("action", "whatsTrue:link", {"projectId": project, "origin": DOCS_ORIGIN, "token": DOCS_SECRET})
+        require(fixture(a, "outboundCounts") == [1, 1, 0, 0, 0],
+                "product links did not each make one counted verification request")
         harness.flush()
         harness.wait_for_quiescence()
 
-        needles = [name, PRODUCT, token, token_hash, PRODUCT_SECRET]
+        needles = [name, PRODUCT, DOCS_PRODUCT, token, token_hash, PRODUCT_SECRET, DOCS_SECRET]
         sizes = []
         for core in (a, b):
             evidence = fixture(core, "decryptedMarkers", markers=needles)
-            positives, secrets = evidence["markerBatches"][:2], evidence["markerBatches"][2:]
+            positives, secrets = evidence["markerBatches"][:3], evidence["markerBatches"][3:]
             require(all(positives) and evidence["mutations"] > 0,
                     f"{core.name} lacked positive form and linked-product evidence in decrypted signed batches")
-            require(secrets == [0, 0, 0] and evidence["localSignInBatches"] == 0,
+            require(secrets == [0, 0, 0, 0] and evidence["localSignInBatches"] == 0,
                     f"{core.name} retained a secret marker in a decrypted sync envelope")
             sizes.append(evidence["batches"])
             local = fixture(core, "secretLocations", markers=needles)
-            require(local["markers"][2]["privateFormPublication"] == (core is a)
-                    and local["markers"][3]["privateFormPublication"] == (core is a),
+            require(local["markers"][3]["privateFormPublication"] == (core is a)
+                    and local["markers"][4]["privateFormPublication"] == (core is a),
                     f"{core.name} had incorrect form credential placement in its app database")
-            require(local["privateProductCredentials"].get("releases", 0) == int(core is a)
-                    and local["localSignIns"] > 0 and not local["markers"][4]["privateProductValue"],
+            require(local["privateProductCredentials"] == ({"docs": 1, "releases": 1} if core is a else {})
+                    and local["localSignIns"] > 0 and not any(m["privateProductValue"] for m in local["markers"][5:]),
                     f"{core.name} had the wrong device-local credential rows or stored a plaintext product credential")
             for table, positive in (("databaseForms", name), ("projects", project)):
                 page = core.rpc("query", "exports:page", {"workspaceId": workspace, "table": table, "cursor": None})
                 exported = json.dumps(page["rows"])
                 require(positive in exported, f"{core.name} returned no positive-control row from {table} export")
-                require(all(value not in exported for value in needles[2:])
+                require(all(value not in exported for value in needles[3:])
                         and '"credential"' not in exported and '"tokenId"' not in exported and "local|" not in exported,
                         f"{core.name} exported a credential in {table}")
 
         harness.restart(a)
-        arm_product(a)
+        arm_product(a, *docs_routes())
         args = {"projectId": project, "productId": PRODUCT, "command": "workspace.get", "args": {}}
         a.rpc("action", "whatChanged:command", args)
-        require(fixture(a, "outboundCounts") == [1, 0], "A's device-bound credential did not work after restart")
-        arm_product(b)
-        try:
-            b.rpc("action", "whatChanged:command", args)
-        except H1["RpcError"] as error:
-            require(error.data.get("code") == "not_configured", f"B returned an unexpected link outcome {error.data}")
-        else:
-            require(False, "B used A's device-bound product credential")
-        require(fixture(b, "outboundCounts") == [0, 0], "B made an outbound call without a local credential")
+        a.rpc("action", "whatsTrue:overview", {"projectId": project})
+        require(fixture(a, "outboundCounts") == [1, 1, 1, 1, 0], "A's device-bound credentials did not work after restart")
+        arm_product(b, *docs_routes())
+        for path, options in (("whatChanged:command", args), ("whatsTrue:overview", {"projectId": project})):
+            try:
+                b.rpc("action", path, options)
+            except H1["RpcError"] as error:
+                require(error.data.get("code") == "not_configured", f"B returned an unexpected {path} outcome {error.data}")
+            else:
+                require(False, f"B used A's device-bound {path} credential")
+        require(fixture(b, "outboundCounts") == [0, 0, 0, 0, 0], "B made an outbound call without a local credential")
         return f"{sizes[0]}/{sizes[1]} signed batches decrypted; A used the local sealed product credential after restart"
 
 

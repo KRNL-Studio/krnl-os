@@ -4,7 +4,7 @@ Run from an isolated checkout of the exact candidate. Keep stdout and the JSON r
 
 ## Mac
 
-From the repository root, substitute your assigned worker paths. The two copies of `krnl-serve` are kept apart because the second Cargo command replaces the default binary. Production cases use the first copy. Only the separately labelled H2 fixture cases use the second.
+From the repository root, substitute your assigned worker paths. The two copies of `krnl-serve` are kept apart because the second Cargo command replaces the default binary. Production cases use the first copy. Checks labelled as hosted fixtures use the second.
 
 ```sh
 handoff=/Users/rohitgoyal/Coding/atlas/handoff
@@ -13,11 +13,20 @@ logs="$handoff/logs/m-h4"
 mac_build="$handoff/tools/mac-build"
 mkdir -p "$scratch/bin" "$logs"
 target=$(cd krnl && "$mac_build" --target-dir)
-(cd krnl && TMPDIR="$scratch" "$mac_build" cargo build -p krnl-api --bin krnl-serve --locked)
+space_for_build() {
+  row=$(df -h /System/Volumes/Data | tail -1)
+  printf '%s\n' "$row"
+  if ! printf '%s\n' "$row" | awk '{n=$4; if (n ~ /Ti?$/) exit 0; if (n ~ /Gi?$/) {sub(/Gi?$/, "", n); exit !(n+0>=8)}; exit 1}'; then
+    printf '%s\n' 'Stopping this build: less than 8 GB free on /System/Volumes/Data.' >&2
+    return 1
+  fi
+}
+space_for_build && (cd krnl && TMPDIR="$scratch" "$mac_build" cargo build -p krnl-api --bin krnl-serve --locked) || exit 1
 cp "$target/debug/krnl-serve" "$scratch/bin/krnl-serve"
-krnl/tools/sync-acceptance/build-profile-probe.sh "$target" "$scratch/profile-probe"
-(cd krnl && TMPDIR="$scratch" "$mac_build" cargo build -p krnl-api --bin krnl-serve --features test-identities --locked)
+space_for_build && krnl/tools/sync-acceptance/build-profile-probe.sh "$target" "$scratch/profile-probe" || exit 1
+space_for_build && (cd krnl && TMPDIR="$scratch" "$mac_build" cargo build -p krnl-api --bin krnl-serve --features test-identities --locked) || exit 1
 cp "$target/debug/krnl-serve" "$scratch/bin/krnl-serve-seam"
+python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" +  "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
 
 python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \

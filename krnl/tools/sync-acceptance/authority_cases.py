@@ -1,13 +1,16 @@
 """Exercise the native launch fence with inert HTTP runner clients."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import http.client
 import json
+import secrets
 import subprocess
 import sys
 from threading import Barrier
 from uuid import uuid4
 
+from hosted import fixture
 from support import Blocked, H1, attach_pair, issue, issue_row, provision, provision_seam, require
 
 
@@ -177,7 +180,9 @@ def mixed_queue_race(run):
     with run.seam() as harness:
         a, b = harness.a, harness.b
         workspace, project = provision_seam(harness)
-        key = a.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": "H4 counted queue agent"})["key"]
+        key = secrets.token_hex(24)
+        fixture(a, "seedQueueCredential", peer=harness.transport.addresses[b.name]["id"],
+                hash=hashlib.sha256(key.encode()).hexdigest())
         agent = "codex@h4-queue"
         status, _ = runner_call(a, harness.timeout, key, agent, "checkin", {})
         require(status == 200, "the inert queue client could not check in at the authority")
@@ -201,7 +206,7 @@ def mixed_queue_race(run):
             return b.request("POST", "/api/rpc", {"calls": [call]})["results"][0]
 
         automated, human = race(attempt, ("agent", "human"), harness.timeout)
-        require(automated[0] == 200, "the assigned agent failed to claim on the authority")
+        require(automated[0] == 200, f"assigned agent's authority claim returned {automated[0]}: {automated[1]}")
         require(human.get("errorData", {}).get("code") in ("forbidden", "conflict"),
                 "the simultaneous human client also acquired the assigned agent's attempt")
         queue = issue_row(a, allocated)["workQueue"]
