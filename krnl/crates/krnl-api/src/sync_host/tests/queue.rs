@@ -71,3 +71,86 @@ async fn signed_replica_queue_retries_one_attempt_and_refuses_stale_submit() {
     assert_eq!(row(&f.b).unwrap()["workQueue"]["state"], "accepted");
     f.stop().await;
 }
+
+#[tokio::test]
+async fn agent_queue_claim_and_result_use_the_authority_credential() {
+    let f = Enrolled::new().await;
+    f.ah.stop().await.unwrap();
+    f.bh.stop().await.unwrap();
+    let address = f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    f.bh.start_local_admission(Net::loopback()).await.unwrap();
+    pull(&f.bh, &address).await;
+    let mut people = Vec::new();
+    for app in [&f.a, &f.b] {
+        let who = call(app, "query", "users:me", json!({})).await;
+        let user = who["value"]["_id"].as_str().unwrap();
+        people.push(f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap()["_id"].clone());
+    }
+    let raw = "test-queue-agent-key";
+    let hash = crate::functions::sha256_hex(raw);
+    f.a.store
+        .write(|w| {
+            w.insert(
+                Table::ApiKeys,
+                crate::functions::fields(json!({
+                    "workspaceId":f.workspace,"createdBy":people[1],"label":"Queue agent","tokenHash":hash,
+                    "perms":crate::access::Perms::ALL_EDIT
+                })),
+            )
+        })
+        .unwrap();
+    let agent = "codex@queue";
+    use crate::functions::agent_dispatch::tests::agent_tool;
+    let (status, reply) = agent_tool(&f.a, raw, agent, "checkin", json!({})).await;
+    assert_eq!(status, 200, "{reply}");
+    let worker =
+        f.a.store
+            .read(|r| {
+                Ok(crate::access::unique(
+                    r,
+                    Table::Members,
+                    &[("workspaceId", json!(f.workspace)), ("name", json!(agent))],
+                )?)
+            })
+            .unwrap()
+            .unwrap()["_id"]
+            .clone();
+    let issue = call(
+        &f.a,
+        "mutation",
+        "issues:create",
+        json!({"projectId":f.project,"title":"Agent claim","status":"todo","priority":2}),
+    )
+    .await["value"]["id"]
+        .clone();
+    call(
+        &f.a,
+        "mutation",
+        "workQueue:configure",
+        json!({
+            "issueId":issue,"workerId":worker,"reviewerId":people[0],"dependsOn":[],"budgetMinutes":10,"maxAttempts":2,
+        }),
+    )
+    .await;
+    let (status, reply) =
+        agent_tool(&f.b, raw, agent, "issue_update", json!({"id":issue,"claim":true,"revision":1})).await;
+    assert_eq!(status, 200, "{reply}");
+    let row = || f.a.store.read(|r| r.get(Table::Issues, issue.as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(row()["workQueue"]["claimedBy"], worker);
+    assert_eq!(row()["workQueue"]["attempts"], 1);
+    let (status, reply) = agent_tool(
+        &f.b,
+        raw,
+        agent,
+        "work_result",
+        json!({
+            "id":issue,"revision":2,"summary":"Agent completed the attempt",
+            "pull_request":"https://github.com/example/project/pull/5","evidence_url":"https://example.com/result",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(row()["workQueue"]["state"], "in_review");
+    assert!(f.b.store.read(|r| Ok(crate::functions::live_key(r, &hash)?)).unwrap().is_none());
+    f.stop().await;
+}

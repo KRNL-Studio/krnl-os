@@ -1,5 +1,10 @@
 mod cross_audience;
+mod github_import;
+mod github_webhook;
+mod mentions;
 mod queue;
+mod release_feeds;
+mod runner_move;
 
 use super::*;
 
@@ -105,6 +110,10 @@ struct Enrolled {
 impl Enrolled {
     async fn new() -> Self {
         let (a, workspace, project) = source(true).await;
+        Self::from_source(a, workspace, project).await
+    }
+
+    async fn from_source(a: Arc<App>, workspace: String, project: String) -> Self {
         let b = app(true);
         let ah = SyncHost::prepare(&a).unwrap();
         let bh = SyncHost::prepare(&b).unwrap();
@@ -548,5 +557,49 @@ async fn signed_member_changes_and_authority_label_project_on_the_peer() {
     assert_eq!(retry["results"][0]["errorData"]["code"], "retry_on_device");
     assert_eq!(retry["results"][0]["errorData"]["device"], "A");
     assert_eq!(f.b.store.read(|r| r.count(Table::ReleaseFeedQueue, &[])).unwrap(), 0);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts() {
+    let f = Enrolled::new().await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let member = &member["_id"];
+    let folder = call(&f.a, "mutation", "folders:create", json!({"projectId":f.project,"name":"Shared folder"})).await
+        ["value"]
+        .clone();
+    let mut grant = json!({"memberId":member,"projectId":f.project,
+        "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"none","agents":"none"}});
+    call(&f.a, "mutation", ACCESS_PATH, grant.clone()).await;
+    let before = f.ah.profile().state().unwrap();
+    grant["perms"]["chat"] = json!("view");
+    for (app, path, args) in [
+        (&f.a, ACCESS_PATH, grant),
+        (&f.a, "members:remove", json!({"memberId":member})),
+        (&f.b, "members:leave", json!({"workspaceId":f.workspace})),
+        (&f.a, "folders:setAccess", json!({"folderId":folder,"members":[member]})),
+    ] {
+        let results = dispatch_rpc(
+            app.clone(),
+            app.identity.clone(),
+            json!({"calls":[{
+                "kind":"mutation", "path":path, "args":args,
+            }]}),
+        )
+        .await;
+        assert_eq!(results["results"][0]["errorData"]["code"], "unavailable", "{path}: {results}");
+    }
+    assert_eq!(f.ah.profile().state().unwrap().heads, before.heads);
+    assert!(f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).is_ok());
+    assert!(f
+        .a
+        .store
+        .read(|r| r.get(Table::Folders, folder.as_str().unwrap()))
+        .unwrap()
+        .unwrap()
+        .get("restrictedTo")
+        .is_none_or(Value::is_null));
     f.stop().await;
 }

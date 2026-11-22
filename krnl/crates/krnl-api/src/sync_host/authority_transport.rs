@@ -40,10 +40,14 @@ pub(super) struct Request {
 pub(super) enum Command {
     Repository { operation: AuthorityCommand },
     Import { args: Value },
-    Runner { runner: super::runner_forward::Runner },
+    Agent { call: super::runner_forward::AgentCall },
+    RunnerHostMove { args: Value },
     Release { args: Value, all: bool },
     Move { args: Value, plan: super::knowledge_moves::MovePlan },
     Queue { args: Value, intent: crate::functions::QueueIntent },
+    GithubImport { args: Value },
+    GithubLink { args: Value },
+    ReleaseProject { operation: super::release_feeds::Operation, args: Value },
 }
 
 async fn write<T: Serialize>(channel: &mut AdmissionChannel, value: &T) -> Result<()> {
@@ -112,10 +116,16 @@ impl SyncHost {
         let result = match request.command {
             Command::Repository { operation } => self.authority_rpc(peer, request.id, request.epoch, operation),
             Command::Import { args } => self.import_at_authority(peer, request.epoch, args),
-            Command::Runner { runner } => self.run_on_authority(peer, request.epoch, runner),
+            Command::Agent { call } => self.agent_on_authority(peer, request.epoch, call),
+            Command::RunnerHostMove { args } => self.move_runner_on_authority(peer, request.epoch, args),
             Command::Release { args, all } => self.release_on_authority(peer, request.id, request.epoch, args, all),
             Command::Move { args, plan } => self.move_on_authority(peer, request.id, request.epoch, args, plan),
             Command::Queue { args, intent } => self.queue_on_authority(peer, request.id, request.epoch, intent, args),
+            Command::GithubImport { args } => self.import_github_on_authority(peer, request.id, request.epoch, args),
+            Command::GithubLink { args } => self.link_github_on_authority(peer, request.id, request.epoch, args),
+            Command::ReleaseProject { operation, args } => {
+                self.release_project_on_authority(peer, request.id, request.epoch, operation, args)
+            }
         };
         match result {
             Ok(value) => json!({"status":"success", "value":value, "writes":[]}),
