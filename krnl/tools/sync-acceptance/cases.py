@@ -259,6 +259,9 @@ def exactly_one_start(run):
               mode=MODE, source="krnl-api/src/functions/release_feeds.rs", owner="m-fixe")
     run.check("simultaneous unlink preserves the other linked product", lambda: concurrent_product_unlink(run),
               mode=MODE, source="krnl-api/src/functions/what_changed/links.rs", owner="m-fixe")
+    run.check("replica-originated unlink replays after authority restart",
+              lambda: concurrent_product_unlink(run, replica_only=True),
+              mode=MODE, source="krnl-api/src/sync_host/release_links.rs", owner="m-fixe")
     run.check("duplicate GitHub imports and lost HTTP reply", lambda: github_import_race(run),
               mode=MODE, source="krnl-api/src/sync_host/github_import.rs")
 
