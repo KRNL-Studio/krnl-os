@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
-use krnl_core::sync_types::{Feature, Scope, TypedRowId, FORMAT};
+use krnl_core::sync_types::{Feature, ImportOrigin, Scope, TypedRowId};
 use krnl_core::Table;
 use krnl_identity::crypto::{Domain, Sig};
 use krnl_identity::log::replay_at;
 use krnl_identity::{DeviceId, DeviceKeys, Entry, Hash32, ScopeRight, State, WorkspaceId};
 use serde::{Deserialize, Serialize};
+
+mod imported;
 
 use crate::scope::{v2_address, v2_scope_needs_rotation};
 
@@ -37,19 +39,25 @@ pub struct BlobManifest {
 pub struct SignedBlobManifest {
     pub body: BlobManifest,
     pub signature: Sig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_origin: Option<ImportOrigin>,
 }
 
-fn signed_bytes(body: &BlobManifest) -> Result<Vec<u8>> {
+fn signed_bytes(body: &BlobManifest, origin: Option<&ImportOrigin>) -> Result<Vec<u8>> {
     let mut payload = DOMAIN.to_vec();
-    payload.extend(serde_json::to_vec(body)?);
+    let bytes = match origin {
+        Some(origin) => serde_json::to_vec(&(body, origin))?,
+        None => serde_json::to_vec(body)?,
+    };
+    payload.extend(bytes);
     Ok(payload)
 }
 
 impl BlobManifest {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, origin: Option<&ImportOrigin>) -> Result<()> {
         self.scope.validate()?;
         ensure!(
-            self.format == FORMAT
+            self.format == imported::format(origin)
                 && self.scope.epoch > 0
                 && self.storage.table() == Table::Storage
                 && self.size <= MAX_SIZE
@@ -69,17 +77,44 @@ impl BlobManifest {
 }
 
 impl SignedBlobManifest {
-    pub fn sign(mut body: BlobManifest, signer: &DeviceKeys) -> Result<Self> {
+    pub fn sign(body: BlobManifest, signer: &DeviceKeys) -> Result<Self> {
+        Self::sign_with_origin(body, None, signer)
+    }
+
+    /// Attest archive provenance only when present in the verified local import inventory.
+    pub fn sign_for_storage(
+        mut body: BlobManifest,
+        signer: &DeviceKeys,
+        read: &krnl_store::Read<'_>,
+        state: &State,
+    ) -> Result<Self> {
+        let origin = imported::origin(read, state, &body.storage)?;
+        body.format = imported::format(origin.as_ref());
+        Self::sign_with_origin(body, origin, signer)
+    }
+
+    fn sign_with_origin(
+        mut body: BlobManifest,
+        import_origin: Option<ImportOrigin>,
+        signer: &DeviceKeys,
+    ) -> Result<Self> {
         body.frontier.sort_unstable();
         body.frontier.dedup();
-        body.validate()?;
+        body.validate(import_origin.as_ref())?;
         ensure!(body.signer == signer.id(), "attachment signer does not match device");
-        let signature = signer.sign(Domain::Batch, &signed_bytes(&body)?);
-        Ok(Self { body, signature })
+        let signature = signer.sign(Domain::Batch, &signed_bytes(&body, import_origin.as_ref())?);
+        Ok(Self { body, signature, import_origin })
     }
 
     pub fn id(&self) -> Result<Hash32> {
-        Ok(Hash32::of(&postcard::to_stdvec(&(signed_bytes(&self.body)?, &self.signature))?))
+        Ok(Hash32::of(&postcard::to_stdvec(&(
+            signed_bytes(&self.body, self.import_origin.as_ref())?,
+            &self.signature,
+        ))?))
+    }
+
+    pub fn import_origin(&self) -> Option<&ImportOrigin> {
+        self.import_origin.as_ref()
     }
 
     /// Both peers must be current readers. The author proves edit rights at the signed
@@ -112,16 +147,17 @@ impl SignedBlobManifest {
         receiving: DeviceId,
     ) -> Result<VerifiedBlob<'a>> {
         let body = &self.body;
-        body.validate()?;
+        body.validate(self.import_origin.as_ref())?;
         ensure!(body.workspace == state.workspace, "attachment belongs to a different workspace");
         let pin = state
             .shared_controls()
             .and_then(|controls| controls.bootstrap.as_ref())
             .context("signed workspace policy is unavailable")?;
         ensure!(pin.workspace_row == body.scope.workspace.id(), "attachment names a different workspace row");
-        body.signer.0.verify(Domain::Batch, &signed_bytes(body)?, &self.signature)?;
+        body.signer.0.verify(Domain::Batch, &signed_bytes(body, self.import_origin.as_ref())?, &self.signature)?;
         let past =
             replay_at(&state.workspace, log, &body.frontier)?.context("attachment policy frontier is missing")?;
+        imported::verify(self, pin, &past)?;
         let address = v2_address(&body.scope);
         ensure!(
             past.scope_right(&body.signer, &address, body.scope.epoch) == Some(ScopeRight::Edit),
@@ -154,6 +190,10 @@ impl VerifiedBlob<'_> {
 
     pub fn manifest_id(&self) -> Result<Hash32> {
         self.manifest.id()
+    }
+
+    pub fn import_origin(&self) -> Option<&ImportOrigin> {
+        self.manifest.import_origin()
     }
 
     /// Returns one bounded, exact range from the published app storage.
@@ -199,8 +239,14 @@ impl VerifiedBlob<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use krnl_core::{new_id, sync_types::Place};
-    use krnl_identity::log::testkit::{person, Log};
+    use krnl_core::{
+        new_id,
+        sync_types::{Place, FORMAT},
+    };
+    use krnl_identity::log::{
+        testkit::{person, Log},
+        ImportPin,
+    };
     use krnl_identity::{Bootstrap, Control, ControlRecord, Role, ScopePolicy, SignedEntry};
     use sha2::{Digest, Sha256};
 
@@ -217,6 +263,7 @@ mod tests {
         log.admit_after(log.state().heads, 2_000, &owner, &viewer, Role::Guest);
         log.admit_after(log.state().heads, 2_001, &owner, &denied, Role::Guest);
         let workspace = typed(Table::Workspaces);
+        let archive = ImportOrigin { archive_sha256: [8; 32], importer_plan: 2 };
         let scope = Scope {
             workspace: workspace.clone(),
             place: Place::Project(typed(Table::Projects)),
@@ -227,7 +274,10 @@ mod tests {
         for change in [
             Control::Bootstrap(Bootstrap {
                 workspace_row: workspace.id().into(),
-                origin: None,
+                origin: Some(ImportPin {
+                    archive_sha256: archive.archive_sha256,
+                    importer_plan: archive.importer_plan,
+                }),
                 baseline: Hash32([7; 32]),
                 authority: owner.device.id(),
                 protocol_floor: FORMAT,
@@ -292,6 +342,26 @@ mod tests {
         );
         assert!(permitted.page(0, data.len() - 1, |_, _, _| unreachable!()).is_err());
         assert!(permitted.page(0, 256, |_, _, _| Ok(vec![1])).is_err());
+        assert!(serde_json::to_value(&manifest).unwrap().get("import_origin").is_none());
+        let mut imported = manifest.body.clone();
+        imported.format = imported::IMPORTED_FORMAT;
+        let signed =
+            SignedBlobManifest::sign_with_origin(imported.clone(), Some(archive.clone()), &owner.device).unwrap();
+        let encoded = serde_json::to_vec(&signed).unwrap();
+        let parsed: SignedBlobManifest = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            parsed
+                .authorize(&state, &opened, owner.device.id(), viewer.device.id(), claim_scope)
+                .unwrap()
+                .import_origin(),
+            Some(&archive)
+        );
+        let bad_plan = ImportOrigin { importer_plan: 3, ..archive };
+        let wrong = SignedBlobManifest::sign_with_origin(imported, Some(bad_plan), &owner.device).unwrap();
+        assert!(wrong.authorize(&state, &opened, owner.device.id(), viewer.device.id(), claim_scope).is_err());
+        let mut changed_claim = parsed;
+        changed_claim.body.claim = typed(Table::DocMedia);
+        assert!(changed_claim.authorize(&state, &opened, owner.device.id(), viewer.device.id(), claim_scope).is_err());
         let mut forged = manifest;
         forged.body.sha256[0] ^= 1;
         assert!(forged.authorize(&state, &opened, owner.device.id(), viewer.device.id(), claim_scope).is_err());
