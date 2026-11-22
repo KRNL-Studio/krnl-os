@@ -6,7 +6,7 @@ import subprocess
 from faults import CATCH_UP_RESTARTS, REMOVAL_ORDERS, restart_after_checkpoint
 from profile_state import caught_up
 from support import (
-    H1, attach_pair, connect, control, eventually, issue, issue_row, opted_in,
+    H1, attach_pair, blob_restart, connect, control, eventually, issue, issue_row, opted_in,
     paired, provision, provision_seam, require, status, user_is, wait_issue,
 )
 
@@ -152,10 +152,9 @@ def bounded_catch_up(run):
 
     run.check("bounded data backlog, restart and writable replica", data_pages, mode="through the test seam")
     for phase, trigger in CATCH_UP_RESTARTS:
-        if phase != "data":
-            detail = ("H2 hosted attachment policy and byte-store callbacks are unwired" if phase == "blob"
-                      else f"H3 has no control to {trigger}")
-            run.record(f"restart in {phase} phase", "blocked", detail)
+        if phase in ("control", "key"):
+            run.record(f"restart in {phase} phase", "blocked", f"H3 has no control to {trigger}")
+    run.check("restart in blob phase", lambda: blob_restart(run), mode="through the test seam")
     run.record("long cut proof", "blocked", "H2 cannot issue a hosted cut with exact stream heads and key rotation")
     run.record("memory, concurrent rounds and encrypted staging caps", "blocked",
                "H3 has no phase or active-round telemetry for testing configured concurrency and staging limits")

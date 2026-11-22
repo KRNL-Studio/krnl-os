@@ -1,6 +1,7 @@
 """H1 process handling and the production sync-control client."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
 import http.client
 import json
 from pathlib import Path
@@ -175,6 +176,17 @@ def provision_seam(harness):
     harness.flush()
     harness.wait_for_quiescence()
     return workspace, project
+
+
+def blob_restart(run):
+    transfer = HOST.get("attachment_crosses_after_restart")
+    if transfer is None:
+        raise Blocked("H2 hosted attachment fixture has not landed")
+    with run.seam() as harness:
+        workspace, project = provision_seam(harness)
+        with redirect_stdout(StringIO()):
+            transfer(harness, harness.transport, workspace, project, harness.timeout)
+    return "receiver resumed the verified blob after restart and read matching full and range bytes"
 
 
 def issue(core, project, title):

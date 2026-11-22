@@ -11,7 +11,7 @@ from faults import heal, partition
 from live import subscription
 from profile_state import caught_up
 from support import (
-    Blocked, TOOLS, api_barrier, attach_pair, connect, eventually, issue, issue_row,
+    Blocked, TOOLS, api_barrier, attach_pair, blob_restart, connect, eventually, issue, issue_row,
     provision, require, status, user_is, wait_issue,
 )
 
@@ -261,8 +261,9 @@ def files_and_secrets(run):
     run.check("standalone encrypted upload control", lambda: upload_and_range(shared=False))
     run.check("enrolled upload after restart, digest and range", lambda: upload_and_range(shared=True))
     run.check("form publication locality, admitted rows and exports", publication)
-    run.record("peer blob resume and offline attach versus detach/sweep", "blocked",
-               "H2 hosted attachment policy and byte-store callbacks are unwired")
+    run.check("peer blob resume and range", lambda: blob_restart(run), mode="through the test seam")
+    run.record("offline attach versus remote detach/sweep", "blocked",
+               "H2 has no hosted scheduler clock seam to cross the attachment grace interval deterministically")
     run.record("raw signed payload secret inspection", "blocked",
                "H3 exposes no authorized decrypted-envelope inspection control")
     run.record("configured product credential export", "blocked",
