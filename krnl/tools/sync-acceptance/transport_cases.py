@@ -197,18 +197,24 @@ def bounded_catch_up(run):
             extra = issue(a, project, "A write after B reopened")
             # The stock flush gives all pages and both directions one deadline.
             # Keep this workload bounded by individual rounds and a round count.
+            receipts = [0, 0]
             for batch_round in range(32):
                 seals = [transport.request(core, "seal", timeout=harness.timeout) for core in (a, b)]
                 pulls = [
                     transport.request(receiver, "pull", peer=transport.addresses[sender.name], timeout=harness.timeout)
                     for receiver, sender in ((b, a), (a, b))
                 ]
+                for direction, reply in enumerate(pulls):
+                    receipts[direction] += reply["committed"]
                 if all(row["idle"] and not row["sealed"] for row in seals) and all(
                     not row["more"] and not row["committed"] for row in pulls
                 ):
                     break
             else:
-                raise AssertionError("replicas did not drain their data in 32 bounded round pairs after restart")
+                require(False, f"32 round pairs did not drain after restart (B/A commits {receipts}, "
+                               f"last pulls {pulls}, B sees backlog tail {issue_row(b, ids[-1]) is not None}, "
+                               f"B sees new A issue {issue_row(b, extra) is not None}, "
+                               f"A sees B catch-up write {issue_row(a, during) is not None})")
             harness.flush()
             harness.wait_for_quiescence()
             for core in (a, b):

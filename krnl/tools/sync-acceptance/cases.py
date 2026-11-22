@@ -238,7 +238,8 @@ def exactly_one_start(run):
     run.check("human queue authority race, stable retry and stale rejection", lambda: human_queue_race(run),
               mode="through the test seam", source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.record("human and agent work-queue attempt race", "blocked",
-               "H2 KOB-448 forwards signed human transitions; an authenticated agent race and recovery remain unwired")
+               "H2 KOB-448 has signed human and agent commands; the native listener, mixed-client race fixture "
+               "and authority recovery remain unwired")
     run.record("release send/delete with counted integration stand-in", "blocked",
                "H2 release link/feed/send/purge forwarding is unwired")
     run.record("duplicate GitHub imports and lost authority reply", "blocked",
