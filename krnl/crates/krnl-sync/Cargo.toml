@@ -6,6 +6,9 @@ version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+test-identities = []
+
 [dependencies]
 krnl-core.workspace = true
 krnl-store.workspace = true

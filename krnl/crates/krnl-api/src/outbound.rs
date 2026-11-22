@@ -86,6 +86,9 @@ use url::{Host, Position, Url};
 use crate::functions::agent_api::args::string_to_number;
 
 pub(crate) mod decoding;
+#[cfg(feature = "test-identities")]
+#[path = "h4_outbound.rs"]
+pub(crate) mod h4_outbound;
 use decoding::Decoding;
 
 /// The most body a response may have unless the request says otherwise. Today's `res.json()` and
