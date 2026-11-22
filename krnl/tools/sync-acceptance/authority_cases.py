@@ -175,8 +175,13 @@ def human_queue_race(run):
             call = {"kind": "mutation", "path": path, "args": args}
             if op:
                 call["opId"] = op
-            (reply,) = core.request("POST", "/api/rpc", {"calls": [call]})["results"]
-            return reply
+            def send(left):
+                (reply,) = core.request("POST", "/api/rpc", {"calls": [call]}, timeout=left)["results"]
+                if core is b and op and reply.get("errorData", {}).get("code") == "unavailable":
+                    return None
+                return reply
+
+            return eventually(f"authority reply to {path}", send, harness.timeout)
 
         def claim(op):
             return queue_call("workQueue:claim", {"issueId": issue_id, "revision": 1}, op)
