@@ -64,7 +64,8 @@ def configure_github(harness, project, workspace):
     member = next(row["member"]["_id"] for row in a.rpc("query", "members:list", {"workspaceId": workspace})
                   if row["member"]["userId"] == user)
     a.rpc("mutation", "members:setRole", {"memberId": member, "role": "admin"})
-    harness.flush()
+    # Deliver the signed promotion before asking the replica to serve the new role's pages.
+    harness.flush((b, a))
     harness.wait_for_quiescence()
     return linked
 
