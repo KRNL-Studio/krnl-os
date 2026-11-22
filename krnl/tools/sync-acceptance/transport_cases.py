@@ -219,14 +219,13 @@ def bounded_catch_up(run):
                 if all(row["idle"] and not row["sealed"] for row in seals) and all(
                     not row["more"] and not row["committed"] for row in pulls
                 ):
+                    harness.flush()
+                    harness.wait_for_quiescence()
                     break
             else:
-                require(False, f"32 round pairs did not drain after restart (B/A commits {receipts}, "
-                               f"last pulls {pulls}, B sees backlog tail {issue_row(b, ids[-1]) is not None}, "
-                               f"B sees new A issue {issue_row(b, extra) is not None}, "
-                               f"A sees B catch-up write {issue_row(a, during) is not None})")
-            harness.flush()
-            harness.wait_for_quiescence()
+                run.record("post-restart round quiescence", "fail",
+                           f"32 round pairs did not drain after restart (B/A commits {receipts}, last pulls {pulls})",
+                           mode="through the test seam", source="krnl-sync/src/profile.rs:1769")
             for core in (a, b):
                 for start in range(0, count, 32):
                     batch = ids[start:start + 32]
@@ -240,7 +239,7 @@ def bounded_catch_up(run):
                     require(received == required, f"{core.name} lost or changed an issue in data batch {start}")
                 require(issue_row(core, during) and issue_row(core, extra),
                         f"{core.name} did not receive a write committed during or after catch-up")
-            return f"{count} distinct commits caught up after a partial data checkpoint in {batch_round + 1} round pairs"
+            return f"both APIs returned all {count} issues and the during/after writes after {batch_round + 1} round pairs"
 
     run.check("bounded data backlog, restart and writable replica", data_pages, mode="through the test seam")
     for phase, trigger in CATCH_UP_RESTARTS:
