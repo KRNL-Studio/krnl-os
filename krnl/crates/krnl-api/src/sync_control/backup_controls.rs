@@ -331,6 +331,7 @@ mod tests {
         };
         let app = Arc::new(crate::App::new(store, caller, None));
         let control = Control::open(app.clone(), Net::loopback(), false, false).await?;
+        control.install_backup("smoke-backup-loopback")?;
         let status = || axum::body::Bytes::from_static(br#"{"action":"status"}"#);
         let local = "127.0.0.1:41001".parse()?;
         let remote = "192.0.2.1:41001".parse()?;

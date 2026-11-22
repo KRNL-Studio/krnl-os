@@ -192,7 +192,12 @@ impl Control {
     /// a sync endpoint. Paused and terminal profiles remain inspectable through local controls.
     pub async fn open(app: Arc<App>, net: Net, configured: bool, rollout: bool) -> Result<Arc<Self>> {
         let settings: Settings = read_meta(&app.store, SETTINGS)?.unwrap_or_default();
-        let host = if settings.opted_in && !settings.left { Some(SyncHost::prepare(&app)?) } else { None };
+        let loopback = matches!(net.relays, Relays::Loopback);
+        let host = if settings.opted_in && !settings.left {
+            Some(SyncHost::prepare_with_hosted_backup(&app, !loopback)?)
+        } else {
+            None
+        };
         let (status, _) = watch::channel(Status {
             state: if settings.left { SyncState::Removed } else { SyncState::Off },
             opted_in: settings.opted_in,
@@ -213,7 +218,7 @@ impl Control {
             status,
             work: Mutex::new(()),
             requests: RwLock::new(()),
-            loopback: matches!(net.relays, Relays::Loopback),
+            loopback,
             withdrawal: Default::default(),
             session: Mutex::new(Session { settings, net, run: None, exchange: Default::default() }),
         });

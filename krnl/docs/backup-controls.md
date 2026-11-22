@@ -47,3 +47,4 @@ credentials and integrations must be connected again separately.
 
 Hosted backup stores encrypted checkpoints. Device sync still uses its own
 peer transport. With backup off, the app sends no hosted backup requests.
+Hosted backup is unavailable in the isolated Mac walk profile.

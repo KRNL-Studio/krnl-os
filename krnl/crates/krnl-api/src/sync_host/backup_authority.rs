@@ -72,6 +72,7 @@ fn unavailable(error: anyhow::Error) -> AppError {
 
 fn fresh_status(host: &SyncHost, state: &State, floors: Floors) -> Result<Option<Status>> {
     let Some(witness) = state.controls.backup.as_ref().filter(|w| w.enabled()) else { return Ok(None) };
+    ensure!(host.hosted_backup_allowed, "hosted backup is disabled for loopback profiles");
     let sync = host.enrollment();
     let locator = sync.backup_locator()?.context("unlock hosted backup on the authority device")?;
     let pin = receipt_pin()?;

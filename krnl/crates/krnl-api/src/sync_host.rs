@@ -92,12 +92,17 @@ pub struct SyncHost {
     membership: Mutex<()>,
     sealing: Mutex<()>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
+    hosted_backup_allowed: bool,
 }
 
 impl SyncHost {
     /// Install the application policy on the profile built with `App::with_sync`.
     /// Prepare before enrollment or recovery. Preparing alone binds no network socket.
     pub fn prepare(app: &Arc<App>) -> Result<Arc<Self>> {
+        Self::prepare_with_hosted_backup(app, true)
+    }
+
+    pub(crate) fn prepare_with_hosted_backup(app: &Arc<App>, hosted_backup_allowed: bool) -> Result<Arc<Self>> {
         let mut slot = app.sync.0.lock().unwrap();
         ensure!(slot.upgrade().is_none(), "this App already has a sync profile");
         let StoreOwner::Shared(profile) = &app.store.0 else { anyhow::bail!("sync is disabled for this App") };
@@ -117,6 +122,7 @@ impl SyncHost {
             membership: Default::default(),
             sealing: Default::default(),
             command_peers: Default::default(),
+            hosted_backup_allowed,
         });
         *slot = Arc::downgrade(&host);
         backup_authority::install(&host);
