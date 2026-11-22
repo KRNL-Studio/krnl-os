@@ -177,7 +177,7 @@ def cut_before_data(run):
         return "the ordinary app row and its accepted head stayed fixed when the removed author returned with offline work"
 
 
-def long_cut(run):
+def long_cut(run, *, checkpoints=False):
     with run.native(trace_path=True) as harness:
         a, b = harness.a, harness.b
         owner, workspace, project, person, _ = provision(harness)
@@ -199,12 +199,15 @@ def long_cut(run):
         control(c, "pause", paused=True)
         count = 520
         for start in range(1, count + 1, 16):
+            end = min(start + 16, count + 1)
             calls = [{"kind": "mutation", "path": "issues:update", "args": {
                 "issueId": row, "title": f"Long cut fixture {step:03}",
-            }} for step in range(start, min(start + 16, count + 1))]
+            }} for step in range(start, end)]
             results = b.request("POST", "/api/rpc", {"calls": calls})["results"]
             require(len(results) == len(calls) and all(item["status"] == "success" for item in results),
                     f"author could not commit its long cut history at revision {start}")
+            if checkpoints and (end - 1) % 64 == 0:
+                wait_issue(a, row, f"Long cut fixture {end - 1:03}", harness.timeout)
         final = f"Long cut fixture {count:03}"
         require(issue_row(b, row)["title"] == final, "B's successful edits did not leave the final title locally")
         try:
