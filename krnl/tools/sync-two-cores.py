@@ -14,11 +14,28 @@ from cases import CASES
 from support import Blocked, Failure, Run
 
 
+def publish(args, results):
+    report = {
+        "format": 1,
+        "core": str(args.core),
+        "seam_core": str(args.seam_core) if args.seam_core else None,
+        "complete": len(results) == len(set(args.case or CASES)),
+        "counts": {state: sum(r["status"] == state for r in results) for state in ("pass", "fail", "blocked")},
+        "cases": results,
+    }
+    with tempfile.NamedTemporaryFile(dir=args.out.parent, mode="w", encoding="utf-8", delete=False) as output:
+        json.dump(report, output, indent=2)
+        output.write("\n")
+    Path(output.name).replace(args.out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", required=True, type=Path, help="Production krnl-serve binary")
     parser.add_argument("--seam-core", type=Path, help="Optional krnl-serve built with test-identities")
     parser.add_argument("--profile-probe", type=Path, help="Optional read-only SQLCipher fixture probe")
+    parser.add_argument("--import-tool", type=Path, help="Production krnl-import binary")
+    parser.add_argument("--import-fixture", type=Path, help="Directory containing the hosted export and its fixture IDs")
     parser.add_argument("--scratch", required=True, type=Path, help="Directory in which to retain clean profiles")
     parser.add_argument("--out", required=True, type=Path, help="Write JSON results here")
     parser.add_argument("--parity-json", type=Path, help="Full single-device side-by-side comparison to gate")
@@ -26,6 +43,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=45, help="Deadline for an individual barrier")
     parser.add_argument("--soak-seconds", type=float, default=0, help="Run the local release soak for this many seconds")
     parser.add_argument("--soak-interval", type=float, default=120, help="Seconds between completed soak cycles")
+    parser.add_argument("--direct-path-log", type=Path, action="append", help="Native framing trace from a physical direct run")
+    parser.add_argument("--relay-path-log", type=Path, action="append", help="Native framing trace from a physical forced-relay run")
     parser.add_argument("--case", choices=CASES, action="append", help="Run only the named case (repeatable)")
     args = parser.parse_args()
     if not 0 < args.timeout < float("inf"):
@@ -37,6 +56,11 @@ def main():
         args.seam_core = args.seam_core.resolve(strict=True)
     if args.profile_probe:
         args.profile_probe = args.profile_probe.resolve(strict=True)
+    if bool(args.import_tool) != bool(args.import_fixture):
+        parser.error("--import-tool and --import-fixture must be supplied together")
+    if args.import_tool:
+        args.import_tool = args.import_tool.resolve(strict=True)
+        args.import_fixture = args.import_fixture.resolve(strict=True)
     args.scratch = args.scratch.resolve()
     args.scratch.mkdir(parents=True, exist_ok=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -70,20 +94,10 @@ def main():
             "scratch": str(run.root),
             "checks": run.checks,
         })
+        publish(args, results)
         details = "; ".join(check["detail"] for check in run.checks if check["status"] == state and check.get("detail"))
         print(f"{state.upper():7} {name}" + (f" · {details}" if details else ""), flush=True)
 
-    report = {
-        "format": 1,
-        "core": str(args.core),
-        "seam_core": str(args.seam_core) if args.seam_core else None,
-        "counts": {state: sum(r["status"] == state for r in results) for state in ("pass", "fail", "blocked")},
-        "cases": results,
-    }
-    with tempfile.NamedTemporaryFile(dir=args.out.parent, mode="w", encoding="utf-8", delete=False) as output:
-        json.dump(report, output, indent=2)
-        output.write("\n")
-    Path(output.name).replace(args.out)
     return int(any(result["status"] != "pass" for result in results))
 
 

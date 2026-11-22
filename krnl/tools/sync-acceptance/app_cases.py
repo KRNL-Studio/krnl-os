@@ -1,9 +1,8 @@
 """Application acceptance cases driven through ordinary RPCs."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager
 import hashlib
 import http.client
-from io import StringIO
 import json
 import subprocess
 from urllib.parse import urlsplit
@@ -12,17 +11,18 @@ from clock_fixture import local_formula_clocks
 from faults import heal, partition
 from files_fixture import offline_attachment, secrets_in_history
 from hosted import MODE as HOSTED_MODE
+from imported_case import imported_source
 from live import subscription
 from profile_state import caught_up
 from support import (
-    Blocked, HOST, TOOLS, api_barrier, attach_pair, blob_restart, connect, eventually, issue, issue_row,
-    provision, provision_seam, require, status, user_is, wait_issue,
+    Blocked, TOOLS, api_barrier, attach_pair, blob_restart, connect, eventually, issue, issue_row,
+    provision, require, status, user_is, wait_issue,
 )
 
 
 @contextmanager
-def paired_workspace(run):
-    with run.native() as harness:
+def paired_workspace(run, **native_options):
+    with run.native(**native_options) as harness:
         a, b = harness.a, harness.b
         owner, workspace, project, person, _ = provision(harness)
         attach_pair(harness, a, b, owner, person)
@@ -170,23 +170,32 @@ def editors_and_imports(run):
                         f"{core.name} did not merge the two offline cells")
 
     def authority_import_retry():
-        replica_import = HOST.get("replica_source_import")
-        if replica_import is None:
-            raise Blocked("H2 signed knowledge import forwarding has not landed")
-        with run.seam() as harness:
-            workspace, project = provision_seam(harness)
-            with redirect_stdout(StringIO()):
-                replica_import(harness, workspace, project)
-        return "one authority page served two replica attempts and one direct source retry"
+        with paired_workspace(run) as (harness, workspace, project):
+            a, b = harness.a, harness.b
+            api_barrier(harness, project, "authorize replica import")
+            args = {"workspaceId": workspace, "projectId": project, "title": "Imported by native B",
+                    "markdown": "One signed source", "sourceId": "wiki:h4-native-retry", "sourceHash": "v1"}
+            op_id = "h4-native-knowledge-retry"
+            first = b.rpc("action", "knowledge:importDocument", args, op_id=op_id)
+            doc = first["docId"]
+            require(a.rpc("query", "docs:get", {"docId": doc})["doc"]["title"] == args["title"],
+                    "the pinned authority did not commit B's import")
+            retry = b.rpc("action", "knowledge:importDocument", args, op_id=op_id)
+            require(first.get("changed") is True and retry == first,
+                    f"the same operation did not replay its native import receipt: {first!r} -> {retry!r}")
+            require(a.rpc("action", "knowledge:importDocument", args) == {**first, "changed": False},
+                    "the same native source name created a second page or changed the revision")
+            api_barrier(harness, project, "replica import")
+            require(b.rpc("query", "docs:get", {"docId": doc})["doc"]["title"] == args["title"],
+                    "native B did not project its imported page")
+        return "the same signed operation replayed its receipt; a new operation preserved the page and editor revision"
 
     run.check("independent editor updates and local draft rebase", independent_edits)
     run.check("independent cells through ordinary row RPCs", cells)
-    run.check("knowledge source import authority and retry", authority_import_retry, mode="through the test seam",
+    run.check("knowledge source import authority and retry", authority_import_retry,
               source="krnl-api/src/sync_host/authority_transport.rs")
-    run.record("legacy whole-cell baseline and incompatible importer plans", "blocked",
-               "H3 create only admits supported native baselines and has no imported-profile baseline transfer")
-    run.record("same-export move-in and restored attachment placeholders", "blocked",
-               "H2 KOB-442 still needs hosted move-in acceptance; H3 cannot enroll the imported baseline")
+    run.check("hosted archive as native sync source and same-export refusal", lambda: imported_source(run),
+              source="krnl/crates/krnl-api/src/sync_control/enrollment/import_source.rs")
 
 
 def files_and_secrets(run):

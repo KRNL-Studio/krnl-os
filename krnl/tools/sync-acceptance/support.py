@@ -139,11 +139,13 @@ def assert_isolation(a, b):
     require(status(a)["address"]["id"] != status(b)["address"]["id"], "cores shared a signed endpoint identity")
 
 
-def provision(harness):
+def provision(harness, *, before_create=None):
     a = harness.a
     owner = a.sign_in()
     workspace = a.rpc("mutation", "workspaces:create", {"name": "Acceptance workspace"})
     project = a.rpc("mutation", "projects:create", {"workspaceId": workspace, "name": "Sync release checks"})
+    if before_create:
+        before_create(a, owner, workspace, project)
     opted_in(harness, a)
     source = control(a, "create", workspaceId=workspace, deviceName=a.name)
     eventually("source sync endpoint", lambda left: status(a, left)["address"], harness.timeout)
@@ -262,10 +264,16 @@ class Run:
             tempfile.tempdir = original
 
     @contextmanager
-    def native(self, *, rollout=True):
-        launcher = self.root / ("opted-in-core" if rollout else "rollout-off-core")
+    def native(self, *, rollout=True, trace_path=False, force_relay=False, prepare=None):
+        name = "opted-in-core" if rollout else "rollout-off-core"
+        if force_relay:
+            name += "-forced-relay"
+        launcher = self.root / name
+        trace = "error,krnl_api::sync_control=debug"
+        if trace_path:
+            trace += ",krnl_sync::net::framing=debug"
         launcher.write_text(
-            f'#!/bin/sh\nRUST_LOG=error,krnl_api::sync_control=debug KRNL_SYNC_ROLLOUT={int(rollout)} '
+            f'#!/bin/sh\nRUST_LOG={trace} KRNL_SYNC_ROLLOUT={int(rollout)} KRNL_SYNC_RELAY_ONLY={int(force_relay)} '
             f'exec {shlex.quote(str(self.args.core))} "$@"\n',
             encoding="utf-8",
         )
@@ -274,6 +282,8 @@ class Run:
 
         def flags(core):
             if core.name not in roots:
+                if prepare:
+                    prepare(core)
                 roots[core.name] = secrets.token_hex(32)
             return "--sync-loopback", "--device-root-hex", roots[core.name]
 

@@ -1,20 +1,25 @@
 //! H4 controls for a loopback test-identity core. Only the launch token can invoke them.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::post};
+use axum::{routing::post, Json, Router};
 use iroh::EndpointId;
+use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId};
+use krnl_core::{AppError, Table};
+use krnl_identity::{Control, ControlRecord, ScopePolicy, ScopeRight, SignedEntry};
 use krnl_sync::net::framing::{Direction, PageItem, Target, V2Host};
-use krnl_sync::store::{V2_FRAME_BYTES, V2Chunk, V2Cursor, V2HistoryRoute};
+use krnl_sync::profile::now_ms;
+use krnl_sync::scope::v2_address;
+use krnl_sync::store::{V2Chunk, V2Cursor, V2HistoryRoute, V2_FRAME_BYTES};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::open;
-use crate::App;
 use crate::outbound::h4_outbound::{Counts, Reply};
+use crate::App;
 
 type Counter = (Weak<App>, Arc<Counts>);
 static COUNTERS: Mutex<Option<Counter>> = Mutex::new(None);
@@ -31,6 +36,8 @@ enum Command {
     Ack { peer: EndpointId, route: V2HistoryRoute, cursor: V2Cursor },
     Cursor { peer: EndpointId, route: V2HistoryRoute },
     Routes,
+    PolicyState { scope: Scope },
+    AddBoardsPolicy { project: String },
     DecryptedMarkers { markers: Vec<String> },
     SecretLocations { markers: Vec<String> },
     SweepFiles { now: u64 },
@@ -38,6 +45,7 @@ enum Command {
     ArmOutbound { replies: Vec<Reply> },
     OutboundCounts,
     ReleaseOutbound,
+    SeedQueueCredential { peer: EndpointId, hash: String },
 }
 
 async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -120,9 +128,71 @@ fn execute(app: &Arc<App>, command: Command) -> Result<Value> {
             "device": host.profile().device.id(),
             "streams": profile.h4_fixture_streams()?,
         })),
+        Command::PolicyState { scope } => profile.h4_fixture_policy(&scope),
+        Command::AddBoardsPolicy { project } => add_boards_policy(&host, project),
         Command::DecryptedMarkers { markers } => profile.h4_decrypted_markers(&markers),
+        Command::SeedQueueCredential { peer, hash } => {
+            ensure!(hex::decode(&hash).is_ok_and(|bytes| bytes.len() == 32), "invalid fixture key digest");
+            let device = profile.member(peer)?;
+            profile.with_active_policy(|state| {
+                let (pin, workspace) = super::super::authority(state)?;
+                ensure!(pin.device == host.profile().device.id().0 .0, "seed the fixture only on its authority");
+                let (_, user) = state.shared_principal(&device).ok_or(AppError::Unauthenticated)?;
+                app.store.write(|w| {
+                    let member = super::super::peer_member(w, workspace, user)?;
+                    w.insert(
+                        Table::ApiKeys,
+                        crate::functions::fields(json!({
+                            "workspaceId": workspace,
+                            "createdBy": member["_id"],
+                            "label": "H4 inert queue agent",
+                            "tokenHash": hash,
+                            "perms": crate::access::Perms::ALL_EDIT,
+                        })),
+                    )?;
+                    Ok(())
+                })?;
+                Ok(Value::Null)
+            })
+        }
         _ => unreachable!("handled before opening a sync profile"),
     }
+}
+
+fn add_boards_policy(host: &super::SyncHost, project: String) -> Result<Value> {
+    let profile = host.enrollment();
+    let device = &host.profile().device;
+    let (entries, scope) = profile.with_active_policy(|state| {
+        let (pin, workspace) = super::super::authority(state)?;
+        ensure!(pin.device == device.id().0 .0, "fixture must add a policy on its authority");
+        let (owner, _) = state.shared_principal(&device.id()).context("fixture authority lacks a principal")?;
+        let scope = Scope {
+            workspace: TypedRowId::new(Table::Workspaces, workspace.into())?,
+            place: Place::Project(TypedRowId::new(Table::Projects, project)?),
+            feature: Feature::Boards,
+            epoch: 1,
+        };
+        let address = v2_address(&scope);
+        ensure!(!state.controls.policies.contains_key(&address), "fixture project already has a board policy");
+        let at = now_ms();
+        let following = state.follow_all(device, at);
+        let mut entries = following.merges;
+        let policy = ScopePolicy { address, epoch: scope.epoch, grants: [(owner, ScopeRight::Edit)].into() };
+        entries.push(SignedEntry::sign_control(
+            state.workspace,
+            following.parents,
+            at,
+            &ControlRecord {
+                predecessor: state.controls.head.context("fixture has no authority control")?,
+                change: Control::SetPolicy { policy, cuts: vec![] },
+            },
+            device,
+        ));
+        Ok((entries, scope))
+    })?;
+    profile.retain_controls(&entries)?;
+    profile.publish_keys(&scope)?;
+    Ok(serde_json::to_value(scope)?)
 }
 
 fn validate_time(now: u64) -> Result<()> {

@@ -2,6 +2,7 @@
 """Exercise API writes through two enrolled loopback cores using the H1 process harness."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 
 h1 = runpy.run_path(str(Path(__file__).with_name("sync-harness.py")))
 Harness = h1["Harness"]
+RpcError = h1["RpcError"]
 remaining = h1["_remaining"]
 
 
@@ -66,7 +68,7 @@ class Loopback:
         return {"idle": core.name in self.idle}
 
 
-def scenario(binary, scratch, timeout, knowledge):
+def scenario(binary, scratch, timeout, knowledge, authority=False):
     tempfile.tempdir = str(scratch)
     transport = Loopback()
     with Harness(binary, timeout=timeout, keep=True, transport=transport,
@@ -127,6 +129,8 @@ def scenario(binary, scratch, timeout, knowledge):
         if knowledge:
             replica_source_import(harness, workspace, project)
             metadata_and_placement(harness, workspace, project)
+        if authority:
+            replica_queue_race_and_partition(harness, workspace, project, a_user, b_user)
 
 
 def raw_request(core, method, path, *, timeout, data=None, headers=None, status=200):
@@ -202,11 +206,76 @@ def replica_source_import(harness, workspace, project):
     page = first["docId"]
     assert a.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == args["title"]
     assert b.rpc("query", "docs:get", {"docId": page}) is None
-    assert b.rpc("action", "knowledge:importDocument", args, op_id=op)["docId"] == page
+    assert b.rpc("action", "knowledge:importDocument", args, op_id=op) == first
     assert a.rpc("action", "knowledge:importDocument", args)["docId"] == page
     harness.flush()
     assert b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == args["title"]
-    print("PASS: a signed replica import and its retry used the same authority source page")
+    print("PASS: a signed replica import replayed its complete authority receipt")
+
+
+def replica_queue_race_and_partition(harness, workspace, project, a_user, b_user):
+    a, b = harness.a, harness.b
+    harness.flush()
+    members = a.rpc("query", "members:list", {"workspaceId": workspace})
+    member_ids = {row["member"]["userId"]: row["member"]["_id"] for row in members
+                  if "userId" in row["member"]}
+
+    def configure(title):
+        issue_id = a.rpc("mutation", "issues:create", {"projectId": project, "title": title})["id"]
+        a.rpc("mutation", "workQueue:configure", {"issueId": issue_id, "workerId": member_ids[b_user],
+              "reviewerId": member_ids[a_user], "dependsOn": [], "budgetMinutes": 10, "maxAttempts": 2})
+        return issue_id
+
+    issue = configure("One queue attempt")
+
+    def row(core, issue_id=issue):
+        return core.rpc("query", "issues:get", {"issueId": issue_id})
+
+    def refuse(core, path, args, *codes):
+        try:
+            core.rpc("mutation", path, args)
+        except RpcError as error:
+            assert isinstance(error.data, dict) and error.data.get("code") in codes, (path, error.data)
+        else:
+            raise AssertionError(f"{path} succeeded while it should have refused")
+
+    def claim(op):
+        return b.rpc("mutation", "workQueue:claim", {"issueId": issue, "revision": 1}, op_id=op)
+
+    assert row(b) is None
+    ids = ("queue-claim-signed-peer-1", "queue-claim-signed-peer-2")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(claim, ids)
+    assert first == second == claim(ids[0]) and first["revision"] == 2
+    assert row(a)["issue"]["workQueue"]["attempts"] == 1 and row(b) is None
+    refuse(a, "workQueue:claim", {"issueId": issue, "revision": 1}, "conflict", "forbidden")
+
+    submit = {"issueId": issue, "revision": 2, "summary": "The worker completed one attempt",
+              "pullRequest": "https://github.com/example/project/pull/1", "evidenceUrl": "https://example.com/result"}
+    refuse(b, "workQueue:submit", {**submit, "revision": 1}, "conflict")
+    refuse(b, "workQueue:recover", {"issueId": issue, "revision": 1, "cancel": True, "note": "Stale"}, "conflict")
+    harness.partition()
+    refuse(b, "workQueue:submit", submit, "unavailable")
+    assert row(a)["issue"]["workQueue"]["state"] == "working" and row(b) is None
+    harness.heal()
+    harness.flush()
+    b.rpc("mutation", "workQueue:submit", submit)
+    a.rpc("mutation", "workQueue:review", {"issueId": issue, "revision": 3, "accept": True, "note": "Verified"})
+    harness.flush()
+    for core in (a, b):
+        job = row(core)["issue"]["workQueue"]
+        assert job["attempts"] == 1 and job["state"] == "accepted"
+
+    canceled = configure("Cancel an unclaimed job")
+    assert row(b, canceled) is None
+    cancel = {"issueId": canceled, "revision": 1, "cancel": True, "note": "No longer required"}
+    receipt = b.rpc("mutation", "workQueue:recover", cancel, op_id="queue-cancel-signed-peer-1")
+    assert b.rpc("mutation", "workQueue:recover", cancel, op_id="queue-cancel-signed-peer-1") == receipt
+    harness.flush()
+    for core in (a, b):
+        job = row(core, canceled)["issue"]["workQueue"]
+        assert job["attempts"] == 0 and job["state"] == "canceled"
+    print("PASS: replica queue uses one claim receipt, refuses stale and partitioned calls, and cancels on the authority")
 
 
 def metadata_and_placement(harness, workspace, project):
@@ -269,6 +338,7 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", required=True, type=Path, help="Directory that retains the two test profiles")
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--knowledge", action="store_true", help="Also exercise offline document metadata and placement")
+    parser.add_argument("--authority", action="store_true", help="Also exercise replica queue races and partitions")
     args = parser.parse_args()
     args.scratch.mkdir(parents=True, exist_ok=True)
-    scenario(args.core, args.scratch.resolve(), args.timeout, args.knowledge)
+    scenario(args.core, args.scratch.resolve(), args.timeout, args.knowledge, args.authority)

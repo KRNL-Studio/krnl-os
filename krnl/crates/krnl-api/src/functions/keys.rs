@@ -985,7 +985,15 @@ mod issue_key_tests {
         use crate::functions::github_lib::digest;
         let world = World::new("number-claim-readers");
         let studio = world.studio("Issue readers");
-        world.app.store.write(|w| activate_shared_baseline(w, &studio.ws, None, [], [1; 32])).unwrap();
+        world
+            .app
+            .store
+            .write(|w| {
+                let pin = AuthorityPin { workspace: [2; 32], device: [1; 32], epoch: 1 };
+                activate_shared_baseline(w, &studio.ws, None, [], pin.device)?;
+                w.activate_authority(pin, pin.device)
+            })
+            .unwrap();
         let project = world.project(&studio, "Atlas");
         world.ui("projects:update", json!({"projectId":project,"key":"ATL"}));
         let (older, younger) = (claim(1), claim(2));

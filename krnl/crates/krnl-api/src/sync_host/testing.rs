@@ -264,20 +264,56 @@ pub(super) fn enroll(host: &SyncHost, workspace: &str, project: &str, join: &Joi
         Control::BindPrincipal { user: b, user_row: b_user },
     ];
     use krnl_core::sync_types::{Feature, Place};
-    let scopes = [
+    let mut scopes = [
         (Place::Workspace, Feature::Workspace),
         (Place::Workspace, Feature::Chat),
         (Place::Project(project.clone()), Feature::Workspace),
         (Place::Project(project.clone()), Feature::Issues),
         (Place::Project(project.clone()), Feature::Chat),
-        (Place::Project(project), Feature::Docs),
+        (Place::Project(project.clone()), Feature::Docs),
     ]
-    .map(|(place, feature)| Scope { workspace: workspace.clone(), place, feature, epoch: 1 });
+    .map(|(place, feature)| Scope { workspace: workspace.clone(), place, feature, epoch: 1 })
+    .to_vec();
+    let restricted = profile.store.read(|read| {
+        let mut folders = Vec::new();
+        for row in read.baseline_workspace_rows_v2(&workspace)?.into_iter().filter(|row| row.table() == Table::Folders)
+        {
+            if read
+                .get(Table::Folders, row.id())?
+                .is_some_and(|folder| folder.get("restrictedTo").is_some_and(|audience| !audience.is_null()))
+            {
+                folders.push(row);
+            }
+        }
+        Ok(folders)
+    })?;
+    if !restricted.is_empty() {
+        scopes.push(Scope {
+            workspace: workspace.clone(),
+            place: Place::Project(project),
+            feature: Feature::Boards,
+            epoch: 1,
+        });
+    }
+    for folder in restricted {
+        scopes.extend(
+            [Feature::Workspace, Feature::Chat, Feature::Issues, Feature::Docs, Feature::Boards].into_iter().map(
+                |feature| Scope {
+                    workspace: workspace.clone(),
+                    place: Place::RestrictedFolder(folder.clone()),
+                    feature,
+                    epoch: 1,
+                },
+            ),
+        );
+    }
     controls.extend(scopes.iter().map(|scope| Control::SetPolicy {
         policy: ScopePolicy {
             address: v2_address(scope),
             epoch: scope.epoch,
-            grants: if scope.feature == Feature::Chat {
+            grants: if matches!(scope.feature, Feature::Chat | Feature::Boards)
+                || matches!(scope.place, Place::RestrictedFolder(_))
+            {
                 [(a, ScopeRight::Edit)].into()
             } else {
                 [(a, ScopeRight::Edit), (b, ScopeRight::Edit)].into()

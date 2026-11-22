@@ -1,7 +1,10 @@
 mod cross_audience;
+mod folder_access;
 mod github_import;
 mod github_webhook;
+mod knowledge_import;
 mod mentions;
+mod number_settlement;
 mod queue;
 mod release_feeds;
 mod removal;

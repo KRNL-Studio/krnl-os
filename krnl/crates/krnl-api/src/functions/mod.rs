@@ -77,10 +77,9 @@ mod export_walk;
 mod exports;
 mod file_move_in;
 mod file_sweep;
-#[cfg(feature = "test-identities")]
-pub(crate) mod h4_clock;
 pub(crate) mod files_access;
 mod folders;
+pub(crate) use folders::validate_shared_folder_access;
 mod form_turnstile;
 pub(crate) mod github;
 pub(crate) mod github_actions;
@@ -94,6 +93,8 @@ mod github_move_in;
 mod github_read;
 mod github_store;
 mod google_sheets;
+#[cfg(feature = "test-identities")]
+pub(crate) mod h4_clock;
 mod history;
 mod history_web;
 pub(crate) mod knowledge;
@@ -158,6 +159,7 @@ mod issue_bulk_move_tests;
 mod issue_bulk_tests;
 mod issue_views;
 mod issues;
+pub(crate) use issues::{settle_issue_numbers, ISSUE_NUMBER_SETTLEMENT_PAGE};
 #[cfg(test)]
 mod issues_tests;
 pub(crate) mod keys;

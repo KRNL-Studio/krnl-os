@@ -188,7 +188,14 @@ impl SyncHost {
         if self.publish_local_attachments()? {
             return Ok(Some(0));
         }
-        self.sync.seal_outbox()
+        let settled = match self.settle_next_issue_number_page() {
+            Ok(settled) => settled,
+            Err(error) => {
+                tracing::warn!("issue number settlement remains pending: {error:#}");
+                false
+            }
+        };
+        Ok(self.sync.seal_outbox()?.or(settled.then_some(0)))
     }
 
     fn finish_member_change(&self, app: &App) -> Result<()> {
@@ -210,58 +217,6 @@ impl SyncHost {
             })?;
         }
         Ok(())
-    }
-
-    fn change_member(&self, identity: &Identity, path: &str, args: Value, op: Option<&str>) -> AppResult<Value> {
-        let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
-        let _membership = self.membership.lock().unwrap();
-        self.finish_member_change(&app)?;
-        let owner = &identity.token_identifier;
-        if let Some(op) = op {
-            if app.store.read(|r| member_receipt(r, owner, op, path))? {
-                return Ok(Value::Null);
-            }
-        }
-        let ctx = Ctx::new(&app, identity);
-        let change = if path == ACCESS_PATH && self.reduce_project_grant(&ctx, args.clone())? {
-            MemberChange::default()
-        } else {
-            self.sync
-                .with_active_policy(|state| {
-                    let local = self.profile.device.id();
-                    let (pin, workspace) = authority(state)?;
-                    let (actor, actor_row) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
-                    ensure!(
-                        pin.device == local.0 .0 && state.member(&actor).is_some_and(|m| m.role.can_admin()),
-                        authority_unavailable()
-                    );
-                    match path {
-                        ROLE_PATH => self.draft_role(state, &ctx, workspace, actor_row, args),
-                        ACCESS_PATH => self.draft_grant(state, &ctx, workspace, actor_row, args),
-                        _ => unreachable!("registered member change"),
-                    }
-                })
-                .map_err(crate::rpc::app_error)?
-        };
-        app.store.write(|w| {
-            if let Some(op) = op {
-                if member_receipt(w, owner, op, path)? {
-                    return Ok(());
-                }
-                let at = now_ms() as f64;
-                w.conn().execute(
-                    "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, 'null', '{}', ?4)",
-                    (owner, op, path, at),
-                )?;
-                w.conn().execute("delete from receipts where at < ?1", [at - 86_400_000.0])?;
-            }
-            if !change.entries.is_empty() {
-                w.conn().execute("insert into meta (key, value) values (?1, ?2)", (PENDING_CHANGE, serde_json::to_string(&change)?))?;
-            }
-            Ok(())
-        })?;
-        self.finish_member_change(&app)?;
-        Ok(Value::Null)
     }
 
     fn draft_role(&self, state: &State, ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Result<MemberChange> {
@@ -564,17 +519,27 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             (
                 Some("mutation"),
                 Some(
-                    ROLE_PATH
-                        | ACCESS_PATH
-                        | removal::PATH
+                    removal::PATH
                         | RELEASE_PATH
                         | RELEASE_DEVICE_PATH
                         | knowledge_moves::MOVE_PATH
                         | release_feeds::SET_PATH
                 )
-            ) | (Some("action"), Some(IMPORT_PATH | github_import::IMPORT_PATH | github_link::LINK_PATH))
+            ) | (
+                Some("action"),
+                Some(
+                    IMPORT_PATH
+                        | github_import::IMPORT_PATH
+                        | github_link::LINK_PATH
+                        | release_links::LINK
+                        | release_links::UNLINK
+                )
+            )
         ) || call["kind"] == "mutation"
-            && call["path"].as_str().and_then(crate::functions::QueueIntent::from_path).is_some()
+            && call["path"].as_str().is_some_and(|path| {
+                policy_commands::PolicyIntent::of(path).is_some()
+                    || crate::functions::QueueIntent::from_path(path).is_some()
+            })
             || release_feeds::is_project_purge(call)
             || runner_move::is_host_move(call)
     };
@@ -607,12 +572,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
     for (index, call) in signed {
         let op = match call.get("opId") {
             None => None,
-            Some(Value::String(op))
-                if (16..=64).contains(&op.len())
-                    && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
-            {
-                Some(op.clone())
-            }
+            Some(Value::String(op)) if policy_commands::valid_op_id(op) => Some(op.clone()),
             Some(_) => {
                 results[index] = json!({"status": "error", "errorMessage": "Bad call"});
                 continue;
@@ -626,10 +586,26 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             continue;
         }
         let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+        if path == removal::PATH {
+            results[index] = match tokio::task::spawn_blocking(move || {
+                host.remove_shared_member(&caller, args, op.as_deref())
+            })
+            .await
+            {
+                Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
+                Ok(Err(error)) => error.to_result(),
+                Err(error) => AppError::Internal(error.into()).to_result(),
+            };
+            continue;
+        }
         let command = match path.as_str() {
             IMPORT_PATH => Some(authority_transport::Command::Import { args: args.clone() }),
             github_import::IMPORT_PATH => Some(authority_transport::Command::GithubImport { args: args.clone() }),
             github_link::LINK_PATH => Some(authority_transport::Command::GithubLink { args: args.clone() }),
+            release_links::LINK | release_links::UNLINK => Some(authority_transport::Command::ReleaseLink {
+                args: args.clone(),
+                unlink: path == release_links::UNLINK,
+            }),
             release_feeds::SET_PATH => Some(authority_transport::Command::ReleaseProject {
                 operation: release_feeds::Operation::SetFeed,
                 args: args.clone(),
@@ -642,32 +618,42 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                 Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
             }
             runner_move::PATH => Some(authority_transport::Command::RunnerHostMove { args: args.clone() }),
-            path => crate::functions::QueueIntent::from_path(path)
-                .map(|intent| authority_transport::Command::Queue { args: args.clone(), intent }),
-        };
-        if let Some(command) = command {
-            let request = op.as_deref().map_or_else(rand::random, |op| {
-                krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
-            });
-            results[index] =
-                host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
-            continue;
+            path => match policy_commands::PolicyIntent::of(path) {
+                Some(intent) => Some(authority_transport::Command::Policy { intent, op: op.clone(), args }),
+                None => crate::functions::QueueIntent::from_path(path)
+                    .map(|intent| authority_transport::Command::Queue { args, intent }),
+            },
         }
-        results[index] = match tokio::task::spawn_blocking(move || {
-            if path == removal::PATH {
-                host.remove_shared_member(&caller, args, op.as_deref())
-            } else {
-                host.change_member(&caller, &path, args, op.as_deref())
-            }
-        })
-        .await
-        {
-            Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
-            Ok(Err(error)) => error.to_result(),
-            Err(error) => AppError::Internal(error.into()).to_result(),
-        };
+        .expect("registered signed call");
+        let request = op.as_deref().map_or_else(rand::random, |op| {
+            krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
+        });
+        results[index] = host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
     }
     json!({"results": results, "receipts": true})
+}
+
+fn save_member_change(app: &App, change: MemberChange, owner: &str, path: &str, op: Option<&str>) -> Result<()> {
+    app.store.write(|w| {
+        if let Some(op) = op {
+            if member_receipt(w, owner, op, path)? {
+                return Ok(());
+            }
+            let at = now_ms() as f64;
+            w.conn().execute(
+                "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, 'null', '{}', ?4)",
+                (owner, op, path, at),
+            )?;
+            w.conn().execute("delete from receipts where at < ?1", [at - 86_400_000.0])?;
+        }
+        if !change.entries.is_empty() {
+            w.conn().execute(
+                "insert into meta (key, value) values (?1, ?2)",
+                (PENDING_CHANGE, serde_json::to_string(&change)?),
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn member_receipt(read: &Read, owner: &str, op: &str, expected: &str) -> Result<bool> {
@@ -931,6 +917,7 @@ struct Policy {
 struct Publication {
     writes: Scopes,
     heads: Vec<krnl_identity::Hash32>,
+    settlement_pin: Option<AuthorityPin>,
 }
 
 impl ProfilePolicy for Policy {
@@ -992,12 +979,23 @@ impl Policy {
         let (Some(app), Some(profile)) = (self.app.upgrade(), self.profile.upgrade()) else { return Ok(()) };
         let mut pending = self.pending.lock().unwrap();
         pending.writes.merge(writes);
+        let mut settlement_workspace = None;
         if let Some(manifest) = app.store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? {
             let state = signed_state(&profile, &manifest.workspace)?;
-            if state.waiting.is_empty() && state.shared_controls().is_some() && pending.heads != state.heads {
-                let (_, writes) = app.store.write_tracked(|w| project_policy(w, &state, profile.device.id()))?;
-                pending.writes.merge(writes);
-                pending.heads = state.heads;
+            if state.waiting.is_empty() && state.shared_controls().is_some() {
+                let (pin, workspace) = authority(&state)?;
+                if pin.device == profile.device.id().0 .0 {
+                    if pending.settlement_pin != Some(pin) {
+                        app.store.write(|w| number_settlement::seed(w, workspace))?;
+                        pending.settlement_pin = Some(pin);
+                    }
+                    settlement_workspace = Some(manifest.workspace);
+                }
+                if pending.heads != state.heads {
+                    let (_, writes) = app.store.write_tracked(|w| project_policy(w, &state, profile.device.id()))?;
+                    pending.writes.merge(writes);
+                    pending.heads = state.heads;
+                }
             }
         }
         loop {
@@ -1006,6 +1004,9 @@ impl Policy {
             }
             let (_, writes) = app.store.write_tracked(|w| {
                 let dirty = w.pending_sync_dirty_v2(DIRTY_PAGE)?;
+                if let Some(workspace) = &settlement_workspace {
+                    number_settlement::enqueue(w, workspace.id(), &dirty)?;
+                }
                 refresh(w, &dirty, &profile, &app)
             })?;
             pending.writes.merge(writes);
@@ -1023,10 +1024,19 @@ fn project_policy(w: &Write, state: &State, local: krnl_identity::DeviceId) -> R
         }
         crate::functions::release_feeds::remember_release_authority_label(w, workspace, &device.card.name)?;
     }
-    project_memberships(w, state, workspace)
+    project_memberships(w, state, workspace)?;
+    folder_access::project_folders(w, state, workspace)
 }
 
 fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App) -> Result<()> {
+    if dirty.iter().any(|(_, row)| row.table() == Table::Folders) {
+        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
+            let state = signed_state(profile, &manifest.workspace)?;
+            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
+                folder_access::project_folder(w, &state, manifest.workspace.id(), row.id())?;
+            }
+        }
+    }
     if dirty.iter().any(|(_, row)| row.table() == Table::Runs) {
         if let Some(manifest) = doc_content::active_sync_manifest(w)? {
             let state = signed_state(profile, &manifest.workspace)?;
@@ -1153,12 +1163,18 @@ mod tests;
 
 mod authority_transport;
 mod blobs;
+mod folder_access;
 mod github_import;
 mod github_link;
 mod github_webhook;
 pub(crate) use github_webhook::ingest_verified_github;
+mod knowledge_import;
 mod knowledge_moves;
+mod number_settlement;
+mod policy_commands;
 mod release_feeds;
+mod release_links;
+pub(crate) use release_links::SignedReleaseAction;
 mod runner_forward;
 mod runner_move;
 mod work_queue;

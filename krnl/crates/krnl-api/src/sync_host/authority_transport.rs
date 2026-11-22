@@ -1,19 +1,17 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use iroh::{EndpointAddr, EndpointId};
-use krnl_core::sync_types::{Feature, TypedRowId};
-use krnl_core::{AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult};
 use krnl_sync::net::framing::{AdmissionChannel, AdmissionKind, V2Admission};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{authority, authority_unavailable, feature_scope, peer_member, role_name, AuthorityCommand, Net, SyncHost};
-use crate::access::{Access, Place};
-use crate::functions::{args, knowledge, str_of};
-use crate::rpc::{ActionCtx, Ctx};
+use super::{authority, authority_unavailable, AuthorityCommand, Net, SyncHost};
+use crate::rpc::Ctx;
 use crate::Identity;
 
 const PROTOCOL: &str = "atlas-authority/1";
@@ -48,16 +46,34 @@ pub(super) enum Command {
     GithubImport { args: Value },
     GithubLink { args: Value },
     ReleaseProject { operation: super::release_feeds::Operation, args: Value },
+    ReleaseLink { args: Value, unlink: bool },
+    Policy { intent: super::policy_commands::PolicyIntent, op: Option<String>, args: Value },
 }
 
 async fn write<T: Serialize>(channel: &mut AdmissionChannel, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
+    write_bytes(channel, &serde_json::to_vec(value)?).await
+}
+
+async fn write_bytes(channel: &mut AdmissionChannel, bytes: &[u8]) -> Result<()> {
     ensure!((1..=LIMIT).contains(&bytes.len()), "authority message exceeds its size limit");
     channel.write(serde_json::to_vec(&Header { protocol: PROTOCOL.into(), bytes: bytes.len() })?).await?;
     for part in bytes.chunks(PART) {
         channel.write(part.to_vec()).await?;
     }
     Ok(())
+}
+
+async fn retry_busy<T, F: Future<Output = Result<T>>>(mut admit: impl FnMut() -> F) -> Result<T> {
+    for delay in [25, 50, 100, 200, 400, 800] {
+        let result = admit().await;
+        // The admission dialler emits this exact error before opening a connection. Once a
+        // command could have reached the authority, only its caller may choose to replay it.
+        if !matches!(&result, Err(error) if error.to_string() == "v2 round capacity exceeded") {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    admit().await
 }
 
 async fn read<T: serde::de::DeserializeOwned>(channel: &mut AdmissionChannel) -> Result<T> {
@@ -115,7 +131,11 @@ impl SyncHost {
     fn execute_command(&self, peer: EndpointId, request: Request) -> Value {
         let result = match request.command {
             Command::Repository { operation } => self.authority_rpc(peer, request.id, request.epoch, operation),
-            Command::Import { args } => self.import_at_authority(peer, request.epoch, args),
+            Command::Import { args } => {
+                return self
+                    .import_reply_on_authority(peer, request.id, request.epoch, args)
+                    .unwrap_or_else(|error| error.to_result());
+            }
             Command::Agent { call } => self.agent_on_authority(peer, request.epoch, call),
             Command::RunnerHostMove { args } => self.move_runner_on_authority(peer, request.epoch, args),
             Command::Release { args, all } => self.release_on_authority(peer, request.id, request.epoch, args, all),
@@ -126,48 +146,13 @@ impl SyncHost {
             Command::ReleaseProject { operation, args } => {
                 self.release_project_on_authority(peer, request.id, request.epoch, operation, args)
             }
+            Command::ReleaseLink { args, unlink } => self.release_link_on_authority(peer, request.epoch, args, unlink),
+            Command::Policy { intent, op, args } => self.signed_policy_change(peer, request.epoch, intent, op, args),
         };
         match result {
             Ok(value) => json!({"status":"success", "value":value, "writes":[]}),
             Err(error) => error.to_result(),
         }
-    }
-
-    fn import_at_authority(&self, peer: EndpointId, epoch: u64, value: Value) -> AppResult<Value> {
-        let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
-        let args: knowledge::ImportArgs = args::args(value)?;
-        self.sync
-            .with_active_policy(|state| {
-                let (pin, workspace) = authority(state)?;
-                ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
-                ensure!(args.workspace_id == workspace, AppError::forbidden());
-                let d = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
-                let (person, user) = state.shared_principal(&d.card.device).ok_or(AppError::Unauthenticated)?;
-                let role = state.member(&person).ok_or(AppError::Unauthenticated)?.role;
-                let member = app.store.read(|r| {
-                    let member = peer_member(r, workspace, user)?;
-                    ensure!(member["role"] == json!(role_name(role)), AppError::Unauthenticated);
-                    let place = if let Some(parent) = &args.parent_id {
-                        let doc = r.get(Table::Docs, parent)?.ok_or_else(AppError::forbidden)?;
-                        ensure!(str_of(&doc, "workspaceId") == workspace, AppError::forbidden());
-                        Access::resolve_doc_place(r, &doc, None)?
-                    } else {
-                        Place { project_id: args.project_id.clone(), folder_id: args.folder_id.clone(), row_id: None }
-                    };
-                    let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
-                    let scope = feature_scope(r, state, &workspace, &place, Feature::Docs)?;
-                    ensure!(
-                        state.scope_right(&d.card.device, &krnl_sync::scope::v2_address(&scope), scope.epoch)
-                            == Some(krnl_identity::ScopeRight::Edit),
-                        AppError::forbidden()
-                    );
-                    Ok(member)
-                })?;
-                let identity = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
-                let ctx = ActionCtx::new(&app, Some(&identity));
-                Ok(knowledge::transfer::import_document_from_signed_member(&ctx, args, str_of(&member, "_id"))?)
-            })
-            .map_err(crate::rpc::app_error)
     }
 
     pub(super) async fn forward_command(
@@ -209,25 +194,60 @@ impl SyncHost {
                 .await
                 .map_err(|e| AppError::Internal(e.into()));
         }
-        let node = self.node.lock().await;
-        let node = node.as_ref().ok_or_else(authority_unavailable)?;
-        let address = self
-            .command_peers
-            .lock()
-            .unwrap()
-            .get(&authority_endpoint)
-            .cloned()
-            .unwrap_or_else(|| EndpointAddr::new(authority_endpoint));
-        node.admit(address, AdmissionKind::Pair, move |channel| {
-            Box::pin(async move {
-                write(channel, &envelope).await?;
-                read(channel).await
-            })
+        let message = Arc::new(serde_json::to_vec(&envelope)?);
+        retry_busy(|| {
+            let message = message.clone();
+            async move {
+                let node = self.node.lock().await;
+                let node = node.as_ref().ok_or_else(authority_unavailable)?;
+                let address = self
+                    .command_peers
+                    .lock()
+                    .unwrap()
+                    .get(&authority_endpoint)
+                    .cloned()
+                    .unwrap_or_else(|| EndpointAddr::new(authority_endpoint));
+                node.admit(address, AdmissionKind::Pair, move |channel| {
+                    Box::pin(async move {
+                        write_bytes(channel, &message).await?;
+                        read(channel).await
+                    })
+                })
+                .await
+            }
         })
         .await
         .map_err(|e| {
             tracing::warn!("authority command failed: {e:#}");
             authority_unavailable()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn authority_retries_a_busy_dial_and_leaves_a_lost_reply_to_its_caller() {
+        let mut attempts = 0;
+        let answer = retry_busy(|| {
+            attempts += 1;
+            ready(if attempts < 3 { Err(anyhow::anyhow!("v2 round capacity exceeded")) } else { Ok("receipt") })
+        })
+        .await
+        .unwrap();
+        assert_eq!((attempts, answer), (3, "receipt"));
+
+        let mut attempts = 0;
+        let lost = retry_busy(|| {
+            attempts += 1;
+            ready(Err::<(), _>(anyhow::anyhow!("v2 admission did not finish: connection lost")))
+        })
+        .await;
+        assert!(lost.is_err());
+        assert_eq!(attempts, 1);
     }
 }

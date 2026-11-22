@@ -5,7 +5,7 @@ from io import StringIO
 import time
 
 from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
-from authority_cases import human_queue_race, mixed_queue_race, native_launch_fence
+from authority_cases import human_queue_race, mixed_queue_race, native_launch_fence, native_runner_host_move, replica_owned_runner
 from faults import heal, partition
 from hosted import MODE, delivery_faults
 from integrations import github_import_race, release_send_delete
@@ -225,21 +225,21 @@ def offline_convergence(run):
     if not run.args.profile_probe:
         run.record("accepted heads and outbox", "blocked",
                    "H3 status exposes neither signed stream heads nor outbox counters; run with --profile-probe")
-    run.record("issue key settlement", "blocked", "H2 A16 follow-up: settle_issue_numbers has no authority trigger")
+    run.record("issue key settlement", "blocked", "m-h2: issue-number settlement has no authority trigger")
     run.check("both placement delivery directions", ordered_placement, mode="through the test seam")
 
 
 def exactly_one_start(run):
     run.check("two runner clients race for one authority reservation and launch", lambda: native_launch_fence(run),
               source="krnl-api/src/functions/agent_api/runner.rs:run_claim")
-    run.record("replica runner claim, lost reply and authority outage", "blocked",
-               "H2 KOB-385's command handler is absent from the native H3 admission listener; "
-               "authority-loss and retired-ledger transfer still need hosted controls")
+    run.check("signed runner host move after releasing its reservation", lambda: native_runner_host_move(run),
+              source="krnl-api/src/sync_host/runner_move.rs")
+    run.check("replica runner claim with its own device-local credential", lambda: replica_owned_runner(run),
+              source="krnl-api/src/sync_host/runner_forward.rs:check_runner_key")
     run.record("stale sweep and host handoff", "blocked",
-               "H2 checks forwarded host reassignment against the authority ledger; retired-ledger handoff "
-               "and off-device stale-sweep recovery still need hosted controls")
+               "m-h2: runner authority handoff does not yet transfer the retired ledger for stale-sweep recovery")
     run.check("human queue authority race, stable retry and stale rejection", lambda: human_queue_race(run),
-              mode="through the test seam", source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
+              source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.check("human and agent work-queue attempt race", lambda: mixed_queue_race(run),
               mode=MODE, source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.check("release send/delete with counted integration stand-in", lambda: release_send_delete(run),

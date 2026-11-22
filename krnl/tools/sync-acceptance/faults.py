@@ -1,4 +1,4 @@
-"""Versioned fault schedules for signed sync. Missing hooks block their checks."""
+"""Versioned process, network and removal schedules for signed sync."""
 
 from support import active_user, connect, control, require, status
 
@@ -22,21 +22,12 @@ def heal(harness):
         active_user(core, harness.timeout)
 
 
-# Point names identify the frame/commit order the hosted fault adapter must expose.
-OFFLINE_DELIVERY = (
-    ("reorder_pages", "retain the second data page before the first, then release the first"),
-    ("duplicate_delivery", "replay an admitted page byte-for-byte before the next request"),
-    ("lost_acknowledgement", "drop the first post-commit acknowledgement and replay from its prior cursor"),
-)
 CATCH_UP_RESTARTS = (
     ("control", "restart after retaining the first verified control page"),
     ("key", "restart after retaining the first verified key page"),
     ("data", "restart after admitting the first data page"),
     ("blob", "restart after staging the first verified blob page"),
 )
-REMOVAL_ORDERS = ("data-before-cut", "cut-before-data")
-
-
 def restart_after_checkpoint(harness, core, phase):
     require(phase in dict(CATCH_UP_RESTARTS), f"unknown catch-up phase: {phase}")
     harness.restart(core)

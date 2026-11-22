@@ -1,0 +1,60 @@
+//! Display records authorized by the signed import manifest. The baseline carries
+//! their original row IDs; only the membership graph can grant a device access.
+
+use anyhow::{ensure, Context, Result};
+use krnl_core::sync_types::{Change, Field, RowOrigin, TypedRowId};
+use krnl_core::Table;
+use krnl_identity::State;
+use krnl_store::sync_rebuild::SyncRowStateV2;
+use krnl_store::sync_seed::{BaselineOriginV2, BaselinePageV2, BaselineRowV2};
+use krnl_store::Read;
+use serde_json::Value;
+
+use super::WelcomeV2;
+
+pub(super) fn is_historical(pin: &WelcomeV2, row: &BaselineRowV2) -> bool {
+    pin.origin.is_some() && row.origin == BaselineOriginV2::Imported
+}
+
+pub(super) fn validate_member(
+    read: &Read<'_>,
+    pin: &WelcomeV2,
+    page: &BaselinePageV2,
+    row: &BaselineRowV2,
+) -> Result<()> {
+    let field = |name: &str| {
+        row.operations.iter().find_map(|op| match &op.change {
+            Change::Set { field: Field::Column(field), value } if field == name => Some(value),
+            _ => None,
+        })
+    };
+    let text = |name: &str| field(name).and_then(Value::as_str);
+    ensure!(
+        text("workspaceId") == Some(pin.workspace_row.id()) && text("name").is_some_and(|name| !name.is_empty()),
+        "historical member has a different workspace or no name"
+    );
+    ensure!(matches!(text("kind"), Some("human" | "agent")), "invalid historical member kind");
+    if text("kind") == Some("human") || text("userId").is_some() {
+        let user = text("userId").context("historical person has no user row")?;
+        let id = TypedRowId::new(Table::Users, user.into())?;
+        ensure!(
+            page.rows.iter().any(|candidate| candidate.row == id && is_historical(pin, candidate))
+                || matches!(read.sync_row_state_v2(&id)?, SyncRowStateV2::Live(_)),
+            "historical person has no authenticated profile"
+        );
+    }
+    Ok(())
+}
+
+/// The source and receiver recorded this origin only from the signed baseline.
+/// This check permits typed author, assignee and mention references, never sign-in.
+pub(in crate::profile) fn has_pinned_member(read: &Read<'_>, state: &State, id: &TypedRowId) -> Result<bool> {
+    let Some(pin) = state.controls.bootstrap.as_ref().and_then(|pin| pin.origin.as_ref()) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        read.sync_row_state_v2(id)?,
+        SyncRowStateV2::Live(RowOrigin::Imported(origin))
+            if origin.archive_sha256 == pin.archive_sha256 && origin.importer_plan == pin.importer_plan
+    ))
+}

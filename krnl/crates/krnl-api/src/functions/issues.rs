@@ -1553,15 +1553,15 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
 
 /// R1's settlement effect, called by the signed workspace authority after catch-up.
 /// A full page asks the host to submit another command with a new request ID.
-#[allow(dead_code, reason = "registered by the H2 authority host")]
+pub(crate) const ISSUE_NUMBER_SETTLEMENT_PAGE: usize = 64;
+
 pub(crate) fn settle_issue_numbers(w: &Write, workspace: &str, project_id: &str) -> AppResult<usize> {
     let Some(project) = crate::access::live_project(w, project_id)?.filter(|p| str_of(p, "workspaceId") == workspace)
     else {
         return Err(AppError::app("not_found", "No such project"));
     };
-    const PAGE: usize = 64;
     let mut losers = w.issue_numbers_to_settle(&project)?;
-    losers.truncate(PAGE);
+    losers.truncate(ISSUE_NUMBER_SETTLEMENT_PAGE);
     let project_key = str_of(&project, "key").to_ascii_uppercase();
     let mut next = None;
     for change in &losers {
