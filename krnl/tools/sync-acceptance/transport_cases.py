@@ -4,7 +4,7 @@ import json
 import subprocess
 
 from faults import REMOVAL_ORDERS, restart_after_checkpoint
-from hosted import MODE, control_and_key_restarts
+from hosted import MODE, competing_branch, control_and_key_restarts
 from profile_state import caught_up
 from support import (
     H1, attach_invite, attach_pair, blob_restart, connect, control, eventually, issue, issue_row, opted_in,
@@ -154,8 +154,10 @@ def permissions_and_removal(run):
                "H2 has no signed bulk, workspace-wide, or restricted-folder permission mapping")
     for order in REMOVAL_ORDERS:
         run.record(order, "blocked", "H2 reductions and removals lack exact signed stream cuts and key rotation")
-    run.record("withheld ancestors and competing batch branch", "blocked",
-               "H3 exposes no hosted page scheduler for signed ancestor and branch delivery")
+    run.check("withheld signed control ancestor", lambda: control_and_key_restarts(run, withhold=True), mode=MODE,
+              source="krnl-sync/src/profile.rs:V2Host::commit")
+    run.check("competing signed batch branch", lambda: competing_branch(run), mode=MODE,
+              source="krnl-sync/src/profile.rs:reconcile_work")
 
 
 def bounded_catch_up(run):
