@@ -127,7 +127,7 @@ pub(super) fn validate_common_baseline(
 // Projects and data use encrypted scope seeds. The original owner's Members ID must travel
 // with the common descriptor: existing issue authors and assignees already reference it.
 fn check_native_owner_projection(read: &Read<'_>, state: &State, pin: &WelcomeV2, row: &BaselineRowV2) -> Result<()> {
-    ensure!(pin.origin.is_none() && row.origin == BaselineOriginV2::Legacy, "owner projection must be native");
+    ensure!(row.origin == BaselineOriginV2::Legacy, "owner projection must be native");
     let owner = state
         .members
         .values()
