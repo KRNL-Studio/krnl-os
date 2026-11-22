@@ -125,7 +125,7 @@ def native_launch_fence(run):
             connect(a, b, harness.timeout)
             connect(b, a, harness.timeout)
             eventually("both native cores to finish their pull after authority return", lambda left: all(
-                status(core, left)["state"] == "up_to_date" for core in (a, b)
+                (status(core, left) or {}).get("state") == "up_to_date" for core in (a, b)
             ), harness.timeout)
 
             # Discard the first response body. A's own API is the commit witness before retry.
@@ -158,7 +158,7 @@ def human_queue_race(run):
         _, workspace, project, _, _ = provision(harness)
         attach_invite(harness, a, b)
         eventually("signed queue clients to catch up", lambda left: all(
-            status(core, left)["state"] == "up_to_date" for core in (a, b)
+            (status(core, left) or {}).get("state") == "up_to_date" for core in (a, b)
         ), harness.timeout)
         members = a.rpc("query", "members:list", {"workspaceId": workspace})
         member_ids = {row["member"].get("userId"): row["member"]["_id"] for row in members}

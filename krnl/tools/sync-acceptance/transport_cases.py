@@ -338,10 +338,11 @@ def store_and_forward(run):
 
             owner, workspace, project, person, _ = provision(harness, before_create=restrict if restricted else None)
             attach_pair(harness, a, b, owner, person)
+            if restricted:
+                wait_issue(b, private["baseline"], "Private baseline marker", harness.timeout)
             c = harness.add_core("c")
             if restricted:
                 require(attach_invite(harness, a, c)["_id"] != owner, "C unexpectedly shares the source owner")
-                wait_issue(b, private["baseline"], "Private baseline marker", harness.timeout)
             else:
                 opted_in(harness, c)
                 paired(a, c)
