@@ -17,6 +17,8 @@ use crate::functions::{doc_content, files_access};
 use crate::scheduler;
 use crate::storage::{self, SyncBlobProgress, SyncBlobSpec};
 
+mod imported;
+
 const MANIFEST_CURSOR: &str = "sync:attachment-outbox/2";
 const PAGE: u32 = 64;
 
@@ -24,6 +26,9 @@ impl SyncHost {
     // The app store records each local claim in the committed outbox. A separate cursor makes
     // publication recoverable across the app and protocol databases.
     pub(super) fn publish_local_attachments(&self) -> Result<bool> {
+        if self.publish_imported_seed_attachments()? {
+            return Ok(true);
+        }
         let store = &self.profile.store;
         let (cursor, next, claims, more) = store.read(|r| {
             let cursor = r.conn().query_row(
@@ -178,6 +183,10 @@ impl Policy {
                 size: body.size,
                 sha256: body.sha256,
                 content_type: row.get("contentType").and_then(Value::as_str).map(str::to_owned),
+                import: blob.import_origin().map(|origin| storage::BlobImportReceipt {
+                    claim: body.claim.id().to_owned(),
+                    origin: origin.clone(),
+                }),
             };
             let mut progress = storage::begin_sync_blob(w, &spec)?;
             if let Some((offset, bytes)) = part {
