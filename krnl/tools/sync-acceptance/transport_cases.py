@@ -75,80 +75,80 @@ def native_folder_grant(run):
         return "native folder grant admitted history and an edit; restart retained its keys after refusing a cutless reduction"
 
 
+def native_project_access(run):
+    with run.native() as harness:
+        a, b = harness.a, harness.b
+        _, workspace, project, _, _ = provision(harness)
+        user = attach_invite(harness, a, b)["_id"]
+        marker = "Invited member received the project Issues key"
+        wait_issue(b, issue(a, project, marker), marker, harness.timeout)
+
+        def membership(core):
+            rows = core.rpc("query", "members:list", {"workspaceId": workspace})
+            return next(row for row in rows if row["member"].get("userId") == user)
+
+        initial = membership(a)
+        member_id = initial["member"]["_id"]
+        require(initial["member"]["role"] == "member" and membership(b)["member"] == initial["member"],
+                "the invited member did not start with the same signed role on both cores")
+        rights = next(row["perms"] for row in initial["grants"] if row["projectId"] == project)
+        require(rights["chat"] == "edit", "the invite did not grant Chat edit for the existing project")
+        channel = a.rpc("mutation", "channels:create", {
+            "workspaceId": workspace, "projectId": project, "name": "invited-member-chat",
+        })
+
+        def messages(core, timeout=None):
+            return core.rpc("query", "messages:list", {
+                "channelId": channel, "paginationOpts": {"numItems": 20, "cursor": None},
+            }, timeout=timeout)
+
+        message = a.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat read"})
+        eventually("invited member to read the admitted Chat message",
+                   lambda left: message in json.dumps(messages(b, left)), harness.timeout)
+        probe = harness.profile_state
+        if probe:
+            require(probe.admitted_message(b, message, harness.timeout) > 0,
+                    "B read the message without materialized signed batch provenance")
+
+        reply = b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat write"})
+        eventually("invited member's Chat write on A",
+                   lambda left: reply in json.dumps(messages(a, left)), harness.timeout)
+        a.rpc("mutation", "members:setAccess", {
+            "memberId": member_id, "projectId": project, "perms": {**rights, "chat": "view"},
+        }, op_id="h4-signed-chat-reduction")
+        grant = next(row["perms"] for row in membership(a)["grants"] if row["projectId"] == project)
+        require(grant["chat"] == "view", "A did not project the signed edit-to-view reduction")
+        newest = a.rpc("mutation", "messages:send", {"channelId": channel, "body": "Chat after the signed cut"})
+        eventually("view-only B to receive the rotated Chat epoch",
+                   lambda left: newest in json.dumps(messages(b, left)), harness.timeout)
+        require(reply in json.dumps(messages(b)), "the accepted pre-cut Chat write was withdrawn")
+        try:
+            b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Refused Chat write after reduction"})
+        except H1["RpcError"] as error:
+            require(error.data.get("code") in ("forbidden", "not_found"),
+                    f"view-only Chat write did not receive an access refusal: {error.data}")
+        else:
+            require(False, "the retired Chat editor wrote after its signed cut")
+        a.rpc("mutation", "members:setRole", {"memberId": member_id, "role": "admin"})
+        eventually("B's signed role promotion", lambda _: membership(b)["member"]["role"] == "admin",
+                   harness.timeout)
+        require(membership(a)["member"] == membership(b)["member"], "the role promotion diverged")
+        promote = {"memberId": member_id, "projectId": project, "perms": {**rights, "chat": "edit"}}
+        op = "h4-replica-admin-chat-grant"
+        first = b.rpc("mutation", "members:setAccess", promote, op_id=op)
+        require(b.rpc("mutation", "members:setAccess", promote, op_id=op) == first,
+                "the forwarded additive grant changed its receipt")
+        for core in (a, b):
+            eventually(f"{core.name} signed additive Chat grant", lambda _: next(
+                row["perms"]["chat"] for row in membership(core)["grants"] if row["projectId"] == project
+            ) == "edit", harness.timeout)
+        sent = b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Forwarded admin grant in use"})
+        eventually("the restored editor's write at the authority",
+                   lambda left: sent in json.dumps(messages(a, left)), harness.timeout)
+        return "B kept pre-cut history as viewer, then its signed admin grant restored Chat writes through A"
+
 def permissions_and_removal(run):
-    def invited_member():
-        with run.native() as harness:
-            a, b = harness.a, harness.b
-            _, workspace, project, _, _ = provision(harness)
-            user = attach_invite(harness, a, b)["_id"]
-            marker = "Invited member received the project Issues key"
-            wait_issue(b, issue(a, project, marker), marker, harness.timeout)
-
-            def membership(core):
-                rows = core.rpc("query", "members:list", {"workspaceId": workspace})
-                return next(row for row in rows if row["member"].get("userId") == user)
-
-            initial = membership(a)
-            member_id = initial["member"]["_id"]
-            require(initial["member"]["role"] == "member" and membership(b)["member"] == initial["member"],
-                    "the invited member did not start with the same signed role on both cores")
-            rights = next(row["perms"] for row in initial["grants"] if row["projectId"] == project)
-            require(rights["chat"] == "edit", "the invite did not grant Chat edit for the existing project")
-            channel = a.rpc("mutation", "channels:create", {
-                "workspaceId": workspace, "projectId": project, "name": "invited-member-chat",
-            })
-
-            def messages(core, timeout=None):
-                return core.rpc("query", "messages:list", {
-                    "channelId": channel, "paginationOpts": {"numItems": 20, "cursor": None},
-                }, timeout=timeout)
-
-            message = a.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat read"})
-            eventually("invited member to read the admitted Chat message",
-                       lambda left: message in json.dumps(messages(b, left)), harness.timeout)
-            probe = harness.profile_state
-            if probe:
-                require(probe.admitted_message(b, message, harness.timeout) > 0,
-                        "B read the message without materialized signed batch provenance")
-
-            reply = b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Invited Chat write"})
-            eventually("invited member's Chat write on A",
-                       lambda left: reply in json.dumps(messages(a, left)), harness.timeout)
-            a.rpc("mutation", "members:setAccess", {
-                "memberId": member_id, "projectId": project, "perms": {**rights, "chat": "view"},
-            }, op_id="h4-signed-chat-reduction")
-            grant = next(row["perms"] for row in membership(a)["grants"] if row["projectId"] == project)
-            require(grant["chat"] == "view", "A did not project the signed edit-to-view reduction")
-            newest = a.rpc("mutation", "messages:send", {"channelId": channel, "body": "Chat after the signed cut"})
-            eventually("view-only B to receive the rotated Chat epoch",
-                       lambda left: newest in json.dumps(messages(b, left)), harness.timeout)
-            require(reply in json.dumps(messages(b)), "the accepted pre-cut Chat write was withdrawn")
-            try:
-                b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Refused Chat write after reduction"})
-            except H1["RpcError"] as error:
-                require(error.data.get("code") in ("forbidden", "not_found"),
-                        f"view-only Chat write did not receive an access refusal: {error.data}")
-            else:
-                require(False, "the retired Chat editor wrote after its signed cut")
-            a.rpc("mutation", "members:setRole", {"memberId": member_id, "role": "admin"})
-            eventually("B's signed role promotion", lambda _: membership(b)["member"]["role"] == "admin",
-                       harness.timeout)
-            require(membership(a)["member"] == membership(b)["member"], "the role promotion diverged")
-            promote = {"memberId": member_id, "projectId": project, "perms": {**rights, "chat": "edit"}}
-            op = "h4-replica-admin-chat-grant"
-            first = b.rpc("mutation", "members:setAccess", promote, op_id=op)
-            require(b.rpc("mutation", "members:setAccess", promote, op_id=op) == first,
-                    "the forwarded additive grant changed its receipt")
-            for core in (a, b):
-                eventually(f"{core.name} signed additive Chat grant", lambda _: next(
-                    row["perms"]["chat"] for row in membership(core)["grants"] if row["projectId"] == project
-                ) == "edit", harness.timeout)
-            sent = b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Forwarded admin grant in use"})
-            eventually("the restored editor's write at the authority",
-                       lambda left: sent in json.dumps(messages(a, left)), harness.timeout)
-            return "B kept pre-cut history as viewer, then its signed admin grant restored Chat writes through A"
-
-    run.check("invited member Chat grant, signed reduction and promotion", invited_member,
+    run.check("invited member Chat grant, signed reduction and promotion", lambda: native_project_access(run),
               source="krnl-api/src/sync_host/scope_reduction.rs")
 
     def permissions():

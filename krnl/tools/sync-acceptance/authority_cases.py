@@ -267,10 +267,16 @@ def native_runner_host_move(run):
         require(offered(second, following) and not offered(first, following),
                 "the former runner can poll the successor's work or the successor cannot see it")
         code, body = send(first, "run_claim", claim)
-        require((code == 409 and body.get("error", {}).get("code") == "conflict")
-                or (code == 200 and body.get("result", {}).get("won") is False),
-                "the former runner reacquired its released reservation")
-        return "paired B could move the runner after release; only the successor received the next run"
+        error = body.get("error", {}).get("code")
+        result = body.get("result", {})
+        require((code, error) in ((404, "not_found"), (409, "conflict"))
+                or (code == 200 and result.get("won") is False and "fence" not in result and "token" not in result),
+                f"the former runner's replay was not refused: HTTP {code} ({error}), won={result.get('won')!r}")
+        runs = a.rpc("query", "runs:list", {"workspaceId": workspace})
+        cancelled = next(row["run"] for row in runs if row["run"]["_id"] == held)
+        require(cancelled.get("status") == "cancelled" and cancelled.get("releasedAt"),
+                "the former runner's replay altered the cancelled run")
+        return f"paired B moved the runner after release; old replay returned HTTP {code} and only the successor received work"
 
 
 def replica_owned_runner(run):
