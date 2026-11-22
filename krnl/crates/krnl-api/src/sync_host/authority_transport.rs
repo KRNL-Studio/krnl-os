@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use iroh::{EndpointAddr, EndpointId};
 use krnl_core::{AppError, AppResult};
-use krnl_sync::net::framing::{AdmissionChannel, AdmissionKind, V2Admission};
+use krnl_sync::net::framing::{AdmissionBusy, AdmissionChannel, AdmissionKind, V2Admission};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -63,17 +63,19 @@ async fn write_bytes(channel: &mut AdmissionChannel, bytes: &[u8]) -> Result<()>
     Ok(())
 }
 
-async fn retry_busy<T, F: Future<Output = Result<T>>>(mut admit: impl FnMut() -> F) -> Result<T> {
-    for delay in [25, 50, 100, 200, 400, 800] {
-        let result = admit().await;
-        // The admission dialler emits this exact error before opening a connection. Once a
-        // command could have reached the authority, only its caller may choose to replay it.
-        if !matches!(&result, Err(error) if error.to_string() == "v2 round capacity exceeded") {
-            return result;
+async fn retry_busy<T, F: Future<Output = Result<T>>>(budget: Duration, mut admit: impl FnMut() -> F) -> Result<T> {
+    tokio::time::timeout(budget, async {
+        let mut delay = Duration::from_millis(25);
+        loop {
+            let result = admit().await;
+            if !matches!(&result, Err(error) if error.is::<AdmissionBusy>()) {
+                return result;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(800));
         }
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-    }
-    admit().await
+    })
+    .await?
 }
 
 async fn read<T: serde::de::DeserializeOwned>(channel: &mut AdmissionChannel) -> Result<T> {
@@ -91,6 +93,10 @@ async fn read<T: serde::de::DeserializeOwned>(channel: &mut AdmissionChannel) ->
 struct LocalAdmissionCommands(Weak<SyncHost>);
 
 impl V2Admission for LocalAdmissionCommands {
+    fn pair_is_command(&self) -> bool {
+        true
+    }
+
     fn serve<'a>(
         &'a self,
         kind: AdmissionKind,
@@ -103,9 +109,9 @@ impl V2Admission for LocalAdmissionCommands {
             // Only a current workspace endpoint can send an authority body. Execution repeats
             // this check against the current signed frontier and authority epoch.
             let check = host.clone();
-            tokio::task::spawn_blocking(move || check.check_command_endpoint(peer)).await??;
+            channel.spawn_blocking(move || check.check_command_endpoint(peer)).await??;
             let request = read(channel).await?;
-            let answer = tokio::task::spawn_blocking(move || host.execute_command(peer, request)).await?;
+            let answer = channel.spawn_blocking(move || host.execute_command(peer, request)).await?;
             write(channel, &answer).await
         })
     }
@@ -195,11 +201,10 @@ impl SyncHost {
                 .map_err(|e| AppError::Internal(e.into()));
         }
         let message = Arc::new(serde_json::to_vec(&envelope)?);
-        retry_busy(|| {
+        retry_busy(AdmissionKind::Pair.deadline(), || {
             let message = message.clone();
             async move {
-                let node = self.node.lock().await;
-                let node = node.as_ref().ok_or_else(authority_unavailable)?;
+                let dialler = self.command_dialler.lock().unwrap().clone().ok_or_else(authority_unavailable)?;
                 let address = self
                     .command_peers
                     .lock()
@@ -207,13 +212,14 @@ impl SyncHost {
                     .get(&authority_endpoint)
                     .cloned()
                     .unwrap_or_else(|| EndpointAddr::new(authority_endpoint));
-                node.admit(address, AdmissionKind::Pair, move |channel| {
-                    Box::pin(async move {
-                        write_bytes(channel, &message).await?;
-                        read(channel).await
+                dialler
+                    .admit(address, move |channel| {
+                        Box::pin(async move {
+                            write_bytes(channel, &message).await?;
+                            read(channel).await
+                        })
                     })
-                })
-                .await
+                    .await
             }
         })
         .await
@@ -233,21 +239,33 @@ mod tests {
     #[tokio::test]
     async fn authority_retries_a_busy_dial_and_leaves_a_lost_reply_to_its_caller() {
         let mut attempts = 0;
-        let answer = retry_busy(|| {
+        let answer = retry_busy(Duration::from_secs(1), || {
             attempts += 1;
-            ready(if attempts < 3 { Err(anyhow::anyhow!("v2 round capacity exceeded")) } else { Ok("receipt") })
+            ready(if attempts < 3 { Err(AdmissionBusy.into()) } else { Ok("receipt") })
         })
         .await
         .unwrap();
         assert_eq!((attempts, answer), (3, "receipt"));
 
         let mut attempts = 0;
-        let lost = retry_busy(|| {
+        let lost = retry_busy(Duration::from_secs(1), || {
             attempts += 1;
-            ready(Err::<(), _>(anyhow::anyhow!("v2 admission did not finish: connection lost")))
+            ready(Err::<(), _>(anyhow::anyhow!("closed by peer: done (code 1)")))
         })
         .await;
         assert!(lost.is_err());
         assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_authority_attempts_share_one_deadline() {
+        let mut attempts = 0;
+        let result = retry_busy(Duration::from_millis(100), || {
+            attempts += 1;
+            ready(Err::<(), _>(AdmissionBusy.into()))
+        })
+        .await;
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert_eq!(attempts, 3);
     }
 }
