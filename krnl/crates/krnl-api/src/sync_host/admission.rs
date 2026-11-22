@@ -4,7 +4,9 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use krnl_core::{new_id, sync_types::TypedRowId, Table};
-use krnl_identity::{replay, DeviceId, Hash32, Join, Signer, UserId, WorkspaceId};
+use krnl_identity::{
+    replay, ControlFeature, ControlPlace, DeviceId, Hash32, Join, PolicyAddress, Signer, UserId, WorkspaceId,
+};
 use krnl_store::{rusqlite::OptionalExtension, Write};
 use krnl_sync::{profile::now_ms, scope::v2_address};
 use serde::{Deserialize, Serialize};
@@ -231,20 +233,27 @@ impl SyncHost {
             let address = v2_address(scope);
             ensure!(
                 state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == scope.workspace.id())
-                    && !matches!(address.place, krnl_identity::ControlPlace::RestrictedFolder(_)),
+                    && !matches!(address.place, ControlPlace::RestrictedFolder(_)),
                 AdmissionError::Scope
             );
             let right = state.scope_right(&device.id(), &address, scope.epoch).ok_or(AdmissionError::Scope)?;
-            // Ordinary members need project feature writes for collaboration. The signed
-            // workspace baseline and project descriptors give them read access only.
-            let maximum = if role == Role::Guest
-                || (role == Role::Member
-                    && (address.place == krnl_identity::ControlPlace::Workspace
-                        || address.feature == krnl_identity::ControlFeature::Workspace))
-            {
-                ScopeRight::View
-            } else {
-                ScopeRight::Edit
+            let maximum = match (role, &address.place, address.feature) {
+                (Role::Guest, ..) | (Role::Member, ControlPlace::Workspace, _) => ScopeRight::View,
+                (Role::Member, ControlPlace::Project(project), ControlFeature::Workspace) => {
+                    // Issue numbers claim slots in the project's metadata stream. The normal
+                    // project API also allows issue editors to update the project descriptor.
+                    let issues = PolicyAddress {
+                        place: ControlPlace::Project(project.clone()),
+                        feature: ControlFeature::Issues,
+                    };
+                    state
+                        .controls
+                        .policies
+                        .get(&issues)
+                        .and_then(|policy| state.scope_right(&device.id(), &issues, policy.epoch))
+                        .unwrap_or(ScopeRight::View)
+                }
+                _ => ScopeRight::Edit,
             };
             let mut policy = state.controls.policies[&address].clone();
             policy.grants.insert(join.user.user, right.min(maximum));

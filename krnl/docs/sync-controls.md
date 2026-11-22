@@ -56,6 +56,8 @@ receiving profile verifies the membership graph, principal and baseline hashes
 before activation. Keep the signed request until the receiving profile accepts the welcome. For
 loopback profiles, refresh the peer address after the issuing core restarts.
 For pairing and recovery, restart an unfinished exchange from its first step.
+A member's invitation can grant project metadata editing where it grants issue
+editing, since issue number claims are project metadata.
 
 Admission can return these additional errors.
 
