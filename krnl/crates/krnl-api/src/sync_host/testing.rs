@@ -1,8 +1,10 @@
 //! Fixture enrollment for isolated test-identity cores.
 
+#[cfg(test)]
 use std::future::Future;
 #[cfg(feature = "test-identities")]
 use std::path::PathBuf;
+#[cfg(test)]
 use std::pin::Pin;
 
 use anyhow::{ensure, Context, Result};
@@ -10,12 +12,15 @@ use axum::extract::State as HttpState;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::post, Json, Router};
-use iroh::{EndpointAddr, EndpointId};
+use iroh::EndpointAddr;
+#[cfg(test)]
+use iroh::EndpointId;
 use krnl_core::sync_types::{Scope, TypedRowId, FORMAT};
 use krnl_core::Table;
 use krnl_identity::{replay, Bootstrap, Control, ControlRecord, Hash32, Join, Role, ScopePolicy, ScopeRight};
 use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
 use krnl_sync::invite::InviteLink;
+#[cfg(test)]
 use krnl_sync::net::framing::{AdmissionChannel, AdmissionKind, V2Admission};
 use krnl_sync::profile::now_ms;
 use krnl_sync::profile::welcome_v2::{common_baseline_row, LocalWorkspace, Onboarding, WelcomeV2};
@@ -71,7 +76,7 @@ async fn run(app: Arc<App>, command: TestSync) -> Result<Value> {
         tokio::task::spawn_blocking(move || open(&app)).await??
     };
     match command {
-        TestSync::Start => Ok(serde_json::to_value(host.start(Net::loopback(), Arc::new(NoAdmission)).await?)?),
+        TestSync::Start => Ok(serde_json::to_value(host.start_local_admission(Net::loopback()).await?)?),
         TestSync::Stop => {
             host.stop().await?;
             Ok(Value::Null)
@@ -155,7 +160,9 @@ pub(crate) fn profile_root(store: &krnl_store::Store) -> Result<(PathBuf, krnl_i
     Ok((dir, root))
 }
 
+#[cfg(test)]
 pub(super) struct NoAdmission;
+#[cfg(test)]
 impl V2Admission for NoAdmission {
     fn serve<'a>(
         &'a self,
