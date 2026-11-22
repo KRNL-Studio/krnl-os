@@ -1249,7 +1249,7 @@ fn stored_attachment(f: &Fx, page: &Value, bytes: &[u8], name: &str) -> String {
                         workspace_id: f.s.ws.clone(),
                         owner: f.s.owner.clone(),
                         size: bytes.len() as u64,
-                        sha256: "abc".into(),
+                        sha256: storage::digest(bytes),
                         content_type: Some("image/png".into()),
                         grant: None,
                     },
@@ -1694,6 +1694,144 @@ async fn download_bytes(f: &Fx, url: &str) -> (axum::http::StatusCode, Vec<u8>) 
             .await;
     let status = response.status();
     (status, axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec())
+}
+
+// TS: hub/convex/knowledgeTransport.test.ts:568 archive round trip.
+#[tokio::test]
+async fn archive_round_trip_preserves_foreign_destinations_and_remaps_local_references() {
+    use axum::http::StatusCode;
+
+    let f = Fx::new("transfer-archive-origin");
+    let page = f.create("Foreign destinations", "Before");
+    let other = f.create("Linked document", "Before");
+    let project = f.w.project(&f.s, "Restored");
+    let bytes = b"archive attachment";
+    let old_file = stored_attachment(&f, &page, bytes, "attachment.png");
+    let file_read = |page: &Value, id: &str| {
+        result(f.call("file_read", json!({ "docId": page, "storageId": id })))["url"].as_str().unwrap().to_owned()
+    };
+    let file_url = file_read(&page["id"], &old_file);
+    let origin = url::Url::parse(&file_url).unwrap();
+    let local = format!("{}?storageId={old_file}", origin.path());
+    let encoded = local.replace("/api/storage/", "/%61PI/StOrAgE/");
+    let doc = format!("/w/{}/p/{}/docs/{}#section", f.s.ws, f.project, other["id"].as_str().unwrap());
+    let mut foreign = Vec::new();
+    for host in [
+        "//archive.invalid".to_owned(),
+        "/\\archive.invalid".into(),
+        "/\t\\archive.invalid".into(),
+        "///archive.invalid".into(),
+        "https://other.invalid".into(),
+        origin.origin().ascii_serialization().replace("http:", "https:"),
+        format!("http://{}:9", origin.host_str().unwrap()),
+    ] {
+        foreign.extend([
+            format!("{host}{local}"),
+            format!("{host}{encoded}"),
+            format!("{host}{}", doc.replace("/docs/", "/%64OCS/")),
+            format!("{host}/atlas://doc/{}", other["id"].as_str().unwrap()),
+        ]);
+    }
+    foreign.push("//other.invalid/api/storage/someone-elses-file".into());
+    foreign.push("https://other.invalid/api/storage/foreign-blob?storageId=foreign-file".into());
+    let source_url = &foreign[2];
+    let destinations =
+        [local, encoded, doc.replace("/docs/", "/%64OCS/"), format!("atlas://doc/{}", other["id"].as_str().unwrap())]
+            .into_iter()
+            .chain(foreign.iter().cloned())
+            .collect::<Vec<_>>();
+    let links = destinations.iter().enumerate().flat_map(|(i, href)| {
+        [
+            json!({ "type": "link", "href": href, "content": [{"type": "text", "text": format!("Link {i}"), "styles": {}}] }),
+            json!({ "type": "text", "text": " ", "styles": {} }),
+        ]
+    }).collect::<Vec<_>>();
+    let mut blocks = vec![json!({ "id": "links", "type": "paragraph", "content": links })];
+    let media = ["image", "video", "audio", "file"];
+    for (i, value) in destinations.iter().enumerate() {
+        for kind in media {
+            blocks.push(json!({ "id": format!("{kind}-{i}"), "type": kind, "props": { "url": value } }));
+        }
+    }
+    result(f.call("doc_write", json!({ "id": page["id"], "blocks": blocks, "expectedRevision": page["revision"] })));
+    f.w.ui("knowledge:updateMetadata", json!({ "docId": page["id"], "sourceUrl": source_url }));
+    let archive = f.collect(json!({ "project": f.project, "limit": 10 }), 6);
+    let archived_page = archive.iter().find(|doc| doc["_id"] == page["id"]).unwrap();
+    let archived_other = archive.iter().find(|doc| doc["_id"] == other["id"]).unwrap();
+    assert_eq!(archived_page["attachments"][0]["storageId"], old_file);
+    let (status, archived_bytes) = download_bytes(&f, &file_url).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(archived_bytes, bytes);
+    let hrefs = |doc: &Value| {
+        doc["blocks"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|link| link["href"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let expected =
+        [format!("atlas://file/{old_file}")].into_iter().chain(destinations.into_iter().skip(1)).collect::<Vec<_>>();
+    assert_eq!(hrefs(archived_page), expected);
+    let copy = |doc: &Value| {
+        result(f.call(
+            "knowledge_restore",
+            json!({
+                "document": doc, "mode": "copy", "phase": "content", "project": project
+            }),
+        ))
+    };
+    let copied = copy(archived_page);
+    let linked = copy(archived_other);
+    let read = || {
+        let ctx = ActionCtx::new(&f.w.app, Some(&f.w.app.identity));
+        read_document(&ctx, json!({ "docId": copied["documentId"] })).unwrap()
+    };
+    let content = read();
+    let new_file = stored_attachment(&f, &json!({ "id": copied["documentId"] }), &archived_bytes, "attachment.png");
+    let new_url = file_read(&copied["documentId"], &new_file);
+    let new_doc = linked["documentId"].as_str().unwrap();
+    let mut restore_links = json!({
+        "document": archived_page, "mode": "copy", "phase": "links", "project": project,
+        "idMap": { (page["id"].as_str().unwrap()): copied["documentId"], (other["id"].as_str().unwrap()): new_doc },
+        "storageMap": { (&old_file): { "storageId": new_file, "url": new_url } },
+        "expectedRevision": copied["revision"], "baseVersion": copied["baseVersion"]
+    });
+    let applied = result(f.call("knowledge_restore", restore_links.clone()));
+    let restored = read();
+    let stable = format!("atlas://file/{new_file}");
+    let expected = [
+        stable.clone(),
+        stable,
+        format!("/w/{}/p/{project}/docs/{new_doc}#section", f.s.ws),
+        format!("atlas://doc/{new_doc}"),
+    ]
+    .into_iter()
+    .chain(foreign.iter().cloned())
+    .collect::<Vec<_>>();
+    assert_ne!(new_file, old_file);
+    assert_eq!(restored["doc"]["projectId"], project);
+    assert_eq!(hrefs(&restored), expected);
+    assert_eq!(hrefs(&content)[4..], expected[4..]);
+    assert_eq!(content["doc"]["sourceUrl"], *source_url);
+    assert_eq!(restored["doc"]["sourceUrl"], *source_url);
+    let media_blocks = &restored["blocks"].as_array().unwrap()[1..];
+    assert_eq!(media_blocks.len(), expected.len() * media.len());
+    for (blocks, url) in media_blocks.chunks_exact(media.len()).zip(&expected) {
+        assert!(blocks.iter().all(|node| node["props"]["url"] == *url));
+    }
+    assert_eq!(download_bytes(&f, &new_url).await, (StatusCode::OK, bytes.to_vec()));
+
+    // An exact match in an old attachment inventory still needs the app origin.
+    restore_links["document"]["attachments"][0]["url"] = json!(expected[4]);
+    let content_only = copy(&restore_links["document"]);
+    let ctx = ActionCtx::new(&f.w.app, Some(&f.w.app.identity));
+    let content_only = read_document(&ctx, json!({ "docId": content_only["documentId"] })).unwrap();
+    assert_eq!(hrefs(&content_only)[4..], foreign);
+    restore_links["expectedRevision"] = applied["revision"].clone();
+    restore_links["baseVersion"] = applied["baseVersion"].clone();
+    result(f.call("knowledge_restore", restore_links));
+    assert_eq!(hrefs(&read()), expected);
 }
 
 // TS: hub/convex/knowledgeTransport.ts:397-406 fileInfo and :375, its one caller. No TS test calls it alone.

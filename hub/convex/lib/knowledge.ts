@@ -7,6 +7,13 @@ export const MAX_LINKS = 500;
 export const MAX_RELATIONS = 100;
 export const MAX_DOCUMENT_DEPTH = 32;
 
+export function archiveOriginMatches(value: string, parsed: URL, origin: URL) {
+  // A single leading slash needs no origin. The URL parser ignores tabs and newlines and treats backslashes as slashes.
+  const localPath = value.startsWith('/') && !/^\/[\t\r\n]*[/\\]/.test(value);
+  return (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    (localPath || parsed.origin === origin.origin);
+}
+
 export function pageSize(n: number) {
   if (!Number.isInteger(n) || n < 1 || n > 100) fail('bad_request', 'Page size must be 1–100');
   return n;

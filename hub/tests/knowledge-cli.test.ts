@@ -218,6 +218,27 @@ test('export includes and verifies actual attachment bytes and fails visibly on 
   await expect(exportArchive(call, { includeFiles: true, download: async () => { throw new Error('HTTP 403'); } })).rejects.toThrow(/403/);
 });
 
+test('archive coverage preserves foreign media when a legacy attachment records a local path', () => {
+  const path = '/api/storage/original';
+  const external = ['//archive.invalid', '/\\archive.invalid', '///archive.invalid', 'https://archive.invalid'].map(host => host + path);
+  const doc = {
+    _id: 'd',
+    blocks: [path, ...external].map(url => ({ type: 'file', props: { url } })),
+    attachments: [{ storageId: 's', url: path }],
+  };
+  const bytes = Buffer.from('stored bytes');
+  const files = [{ storageId: 's', data: bytes.toString('base64'), size: bytes.length, checksum: sha256(bytes) }];
+  const archive = makeArchive([doc], { files });
+  expect(archive.coverage).toMatchObject({
+    attachments: 'references', managedAttachmentsComplete: true,
+    externalMediaReferences: external.map(url => ({ docId: 'd', kind: 'file', url })),
+  });
+  expect(validateArchive(archive)).toEqual([doc]);
+  const legacyCoverage = { ...archive.coverage, attachments: 'complete', externalMediaReferences: [] };
+  const payload = { records: archive.records, files, coverage: legacyCoverage };
+  expect(validateArchive({ ...archive, ...payload, checksum: sha256(JSON.stringify(payload)) })).toEqual([doc]);
+});
+
 test('copy restoration uploads bytes and remaps parents before resolving forward links in a second phase', async () => {
   const parent = { _id: 'parent', title: 'Parent', revision: 99, baseVersion: 12, links: [{ id: 'child' }], attachments: [] };
   const child = { _id: 'child', parentId: 'parent', sourceId: 'file:original', sourceHash: 'hash', sourceUrl: 'https://source.test/page', revision: 8, baseVersion: 2, attachments: [{ storageId: 'old-file' }] };
