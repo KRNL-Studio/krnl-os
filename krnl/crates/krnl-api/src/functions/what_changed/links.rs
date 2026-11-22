@@ -8,7 +8,7 @@
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::rusqlite::OptionalExtension;
-use krnl_store::sync_authority_store::{Action, Fence};
+use krnl_store::sync_authority_store::{Action, AuthorityPin, Command, Fence, Refusal};
 use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -146,6 +146,41 @@ fn current_lease(r: &Read, project: &Doc) -> AppResult<Option<Value>> {
     Ok(project.get("whatChangedLease").cloned())
 }
 
+/// A signed link operation's receipt shares the transaction that edits the link.
+pub(crate) struct LinkOperation<'a> {
+    pub pin: AuthorityPin,
+    pub command: Command<'a>,
+}
+
+impl LinkOperation<'_> {
+    pub(super) fn replay(&self, read: &Read) -> AppResult<Option<Value>> {
+        Ok(read
+            .authority_receipt(self.pin.workspace, &self.command)
+            .map_err(link_receipt_error)?
+            .map(|receipt| receipt.reply.result))
+    }
+
+    fn finish(&self, w: &Write, effect: impl FnOnce(&Write) -> AppResult<Value>) -> AppResult<Value> {
+        Ok(w.execute_authority(self.pin, &self.command, |w, _| Ok(effect(w)?))
+            .map_err(link_receipt_error)?
+            .reply
+            .result)
+    }
+}
+
+fn link_receipt_error(error: anyhow::Error) -> AppError {
+    match error.downcast_ref::<Refusal>() {
+        Some(Refusal::RequestConflict) => bad("This operation id was already used for a different change."),
+        Some(Refusal::Unavailable) => fail("unavailable", "This change needs the workspace authority"),
+        _ => crate::rpc::app_error(error),
+    }
+}
+
+enum Claim {
+    Held(Vec<Value>),
+    Replayed(Value),
+}
+
 // TS: whatChanged.ts:154-167 claim: starts a change to the project's links. One goes at a time per
 // project, and a product being added is counted before what changed? is asked to make it.
 fn claim(
@@ -155,8 +190,14 @@ fn claim(
     adds: bool,
     product_id: Option<&str>,
     by: Option<&Caller>,
-) -> AppResult<Vec<Value>> {
+    operation: Option<&LinkOperation<'_>>,
+) -> AppResult<Claim> {
     ctx.mutation(|ctx, w| {
+        if let Some(operation) = operation {
+            if let Some(reply) = operation.replay(w)? {
+                return Ok(Claim::Replayed(reply));
+            }
+        }
         let me = agent_member(ctx, w, by)?;
         let r = rights(ctx, w, project_id, me.as_ref())?;
         must_manage(ctx, w, &r, MANAGE)?;
@@ -203,7 +244,7 @@ fn claim(
         } else {
             w.patch(Table::Projects, project_id, fields(json!({ "whatChangedLease": lease })))?;
         }
-        Ok(links)
+        Ok(Claim::Held(links))
     })
 }
 
@@ -259,19 +300,25 @@ pub(crate) fn release(w: &Write, project_id: &str, lease: &str) -> AppResult<()>
 // TS: whatChanged.ts:194-207 leased: runs one change to the project's links under its lease, and
 // gives the lease back. The change's own answer or error is what the caller hears: a lease that
 // could not be given back runs out instead.
-pub(super) fn leased<T>(
+fn leased(
     ctx: &ActionCtx,
     project_id: &str,
     adds: bool,
     product_id: Option<&str>,
     by: Option<&Caller>,
-    change: impl FnOnce(Vec<Value>, &str) -> AppResult<T>,
-) -> AppResult<T> {
+    operation: Option<&LinkOperation<'_>>,
+    change: impl FnOnce(Vec<Value>, &str) -> AppResult<Value>,
+) -> AppResult<Value> {
     let lease = random_uuid();
-    let links = claim(ctx, project_id, &lease, adds, product_id, by)?;
+    let links = match claim(ctx, project_id, &lease, adds, product_id, by, operation)? {
+        Claim::Held(links) => links,
+        Claim::Replayed(reply) => return Ok(reply),
+    };
     let out = change(links, &lease);
-    if let Err(e) = ctx.write(|w| release(w, project_id, &lease)) {
-        tracing::error!("[whatChanged] lease: {e:#}");
+    if operation.is_none() || out.is_err() {
+        if let Err(e) = ctx.write(|w| release(w, project_id, &lease)) {
+            tracing::error!("[whatChanged] lease: {e:#}");
+        }
     }
     out
 }
@@ -292,87 +339,114 @@ pub(crate) struct Save<'a> {
 // the switcher keeps its order), takes one out, or both. A change whose lease ran out and was taken
 // by another saves nothing. Unless what changed? already made or revoked a token for it, the
 // person's rights are checked again here, in the write.
+#[cfg(test)]
 pub(crate) fn save(ctx: &ActionCtx, s: Save, by: Option<&Caller>) -> AppResult<()> {
+    save_reply(ctx, s, by, None, Value::Null).map(drop)
+}
+
+fn save_reply(
+    ctx: &ActionCtx,
+    s: Save,
+    by: Option<&Caller>,
+    operation: Option<&LinkOperation<'_>>,
+    reply: Value,
+) -> AppResult<Value> {
     ctx.mutation(|ctx, w| {
-        let r = if s.changed_there {
-            None
-        } else {
-            let me = agent_member(ctx, w, by)?;
-            Some(rights(ctx, w, s.project_id, me.as_ref())?)
-        };
-        if let Some(r) = &r {
-            must_manage(ctx, w, r, MANAGE)?;
+        if let Some(operation) = operation {
+            let project = s.project_id;
+            let lease = s.lease;
+            return operation.finish(w, |w| {
+                save_in_write(ctx, w, s, by)?;
+                release(w, project, lease)?;
+                Ok(reply)
+            });
         }
-        // A project being deleted takes no link, so a token made for it is revoked.
-        let project = match r {
-            Some(r) => r.project,
-            None => live_project(w, s.project_id)?.ok_or_else(|| fail("not_found", "No such project"))?,
-        };
-        let held = current_lease(w, &project)?;
-        let held = held.as_ref();
-        let ours = held.and_then(|h| h.get("id")).and_then(Value::as_str) == Some(s.lease);
-        if !ours || until(held).is_some_and(|u| u <= now_ms()) {
+        save_in_write(ctx, w, s, by)?;
+        Ok(reply)
+    })
+}
+
+fn save_in_write(ctx: &Ctx, w: &Write, s: Save, by: Option<&Caller>) -> AppResult<()> {
+    let r = if s.changed_there {
+        None
+    } else {
+        let me = agent_member(ctx, w, by)?;
+        Some(rights(ctx, w, s.project_id, me.as_ref())?)
+    };
+    if let Some(r) = &r {
+        must_manage(ctx, w, r, MANAGE)?;
+    }
+    // A project being deleted takes no link, so a token made for it is revoked.
+    let project = match r {
+        Some(r) => r.project,
+        None => live_project(w, s.project_id)?.ok_or_else(|| fail("not_found", "No such project"))?,
+    };
+    let held = current_lease(w, &project)?;
+    let held = held.as_ref();
+    let ours = held.and_then(|h| h.get("id")).and_then(Value::as_str) == Some(s.lease);
+    if !ours || until(held).is_some_and(|u| u <= now_ms()) {
+        return Err(fail("conflict", BUSY));
+    }
+    let pin = release_authority(w, str_of(&project, "workspaceId"))?;
+    if let Some(pin) = pin {
+        let active = w.authority_reservation(pin.workspace, &release_resource(s.project_id))?;
+        let fence = held.and_then(|l| l.get("fence"));
+        if active.is_none_or(|r| {
+            r.phase != krnl_store::sync_authority_store::Phase::Reserved || fence != Some(&json!(r.fence))
+        }) {
             return Err(fail("conflict", BUSY));
         }
-        let pin = release_authority(w, str_of(&project, "workspaceId"))?;
-        if let Some(pin) = pin {
-            let active = w.authority_reservation(pin.workspace, &release_resource(s.project_id))?;
-            let fence = held.and_then(|l| l.get("fence"));
-            if active.is_none_or(|r| {
-                r.phase != krnl_store::sync_authority_store::Phase::Reserved || fence != Some(&json!(r.fence))
-            }) {
-                return Err(fail("conflict", BUSY));
-            }
-        }
-        let mut links: Vec<Value> = links_of(&project).iter().filter(|l| !is_product(l, s.drop)).cloned().collect();
-        if let Some(mut saved) = s.put {
-            saved["change"] = json!(s.lease);
-            if pin.is_some() {
-                store_release_credential(w, s.project_id, &mut saved)?;
-            }
-            let same = |l: &Value| l.get("productId") == saved.get("productId");
-            match links.iter().position(same) {
-                Some(_) => links = links.iter().map(|l| if same(l) { saved.clone() } else { l.clone() }).collect(),
-                None => links.push(saved),
-            }
-        }
-        if links.len() > MAX_PRODUCTS {
-            return Err(bad(TOO_MANY));
-        }
+    }
+    let mut links: Vec<Value> = links_of(&project).iter().filter(|l| !is_product(l, s.drop)).cloned().collect();
+    if let Some(mut saved) = s.put {
+        saved["change"] = json!(s.lease);
         if pin.is_some() {
-            for link in &mut links {
-                store_release_credential(w, s.project_id, link)?;
-            }
+            store_release_credential(w, s.project_id, &mut saved)?;
         }
-        let mut change = fields(json!({ "whatChanged": if links.is_empty() { Value::Null } else { json!(links) } }));
-        if let Some(settles) = s.settles {
-            let open: Vec<Value> = project
-                .get("whatChangedOpen")
-                .and_then(Value::as_array)
-                .map(|o| o.iter().filter(|o| o.get("id").and_then(Value::as_str) != Some(settles)).cloned().collect())
-                .unwrap_or_default();
-            change.insert("whatChangedOpen".into(), if open.is_empty() { Value::Null } else { json!(open) });
+        let same = |l: &Value| l.get("productId") == saved.get("productId");
+        match links.iter().position(same) {
+            Some(_) => links = links.iter().map(|l| if same(l) { saved.clone() } else { l.clone() }).collect(),
+            None => links.push(saved),
         }
-        w.patch(Table::Projects, s.project_id, change)?;
-        if let Some(drop) = s.drop.filter(|d| !links.iter().any(|l| is_product(l, Some(d)))) {
-            if pin.is_some() {
-                w.conn().execute(
+    }
+    if links.len() > MAX_PRODUCTS {
+        return Err(bad(TOO_MANY));
+    }
+    if pin.is_some() {
+        for link in &mut links {
+            store_release_credential(w, s.project_id, link)?;
+        }
+    }
+    let mut change = fields(json!({ "whatChanged": if links.is_empty() { Value::Null } else { json!(links) } }));
+    if let Some(settles) = s.settles {
+        let open: Vec<Value> = project
+            .get("whatChangedOpen")
+            .and_then(Value::as_array)
+            .map(|o| o.iter().filter(|o| o.get("id").and_then(Value::as_str) != Some(settles)).cloned().collect())
+            .unwrap_or_default();
+        change.insert("whatChangedOpen".into(), if open.is_empty() { Value::Null } else { json!(open) });
+    }
+    w.patch(Table::Projects, s.project_id, change)?;
+    if let Some(drop) = s.drop.filter(|d| !links.iter().any(|l| is_product(l, Some(d)))) {
+        if pin.is_some() {
+            w.conn()
+                .execute(
                     "delete from productCredentials where integration = 'releases' and ownerId = ?1 and productId = ?2",
                     (s.project_id, drop),
-                ).map_err(anyhow::Error::from)?;
-                let feeds = krnl_store::Index::get(Table::ReleaseFeeds, "by_projectId_and_productId")?
-                    .eq("projectId", s.project_id)
-                    .eq("productId", drop);
-                let feeds = crate::functions::github_store::take(w, &feeds, krnl_store::Order::Asc, usize::MAX)?;
-                for feed in feeds {
-                    drop_release_feed_at_authority(w, &feed)?;
-                }
-            } else {
-                drop_product_feeds(w, s.project_id, drop)?;
+                )
+                .map_err(anyhow::Error::from)?;
+            let feeds = krnl_store::Index::get(Table::ReleaseFeeds, "by_projectId_and_productId")?
+                .eq("projectId", s.project_id)
+                .eq("productId", drop);
+            let feeds = crate::functions::github_store::take(w, &feeds, krnl_store::Order::Asc, usize::MAX)?;
+            for feed in feeds {
+                drop_release_feed_at_authority(w, &feed)?;
             }
+        } else {
+            drop_product_feeds(w, s.project_id, drop)?;
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 fn seal_release_local(r: &Read, token: &str, project: &str) -> AppResult<String> {
@@ -570,6 +644,14 @@ struct LinkArgs {
 
 // TS: whatChanged.ts:327-363 link: a product linked by hand with a scoped token.
 pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
+    link_with_operation(ctx, a, None)
+}
+
+pub(super) fn link_with_operation(
+    ctx: &ActionCtx,
+    a: Value,
+    operation: Option<&LinkOperation<'_>>,
+) -> AppResult<Value> {
     let a: LinkArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
     let r = managing(ctx, &a.project_id, None)?;
@@ -579,7 +661,7 @@ pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     }
     let origin = service_origin(ctx.app, &a.origin)?;
     let workspace = str_of(&r.project, "workspaceId").to_owned();
-    leased(ctx, &a.project_id, true, Some(&a.product_id), None, |_links, lease| {
+    leased(ctx, &a.project_id, true, Some(&a.product_id), None, operation, |_links, lease| {
         let body = json!({ "command": "workspace.get", "args": { "productId": a.product_id }, "productId": a.product_id,
             "maxRole": "viewer", "actor": actor(r.member.get()) });
         let result = remote(ctx.app, &origin, &a.token, &body)?;
@@ -629,8 +711,7 @@ pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         }
         let s =
             Save { project_id: &a.project_id, lease, changed_there: false, put: Some(put), drop: None, settles: None };
-        save(ctx, s, None)?;
-        Ok(Value::Null)
+        save_reply(ctx, s, None, operation, Value::Null)
     })
 }
 
@@ -705,7 +786,7 @@ pub(super) fn enable_for(ctx: &ActionCtx, a: &EnableArgs, by: Option<&Caller>) -
     // knownZone (:602) refuses nothing, and the zone is first read after openSession.
     // A token that cannot be stored must not be made: the encryption key is checked before anything is sent.
     seal(ctx.app, str_of(&r.project, "workspaceId"), "check", &a.project_id)?;
-    leased(ctx, &a.project_id, true, a.product_id.as_deref(), by, |_links, _lease| Err(not_set_up()))
+    leased(ctx, &a.project_id, true, a.product_id.as_deref(), by, None, |_links, _lease| Err(not_set_up()))
 }
 
 #[derive(Deserialize)]
@@ -718,9 +799,17 @@ struct UnlinkArgs {
 
 // TS: whatChanged.ts:673-677 unlink
 pub(super) fn unlink(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
+    unlink_with_operation(ctx, a, None)
+}
+
+pub(super) fn unlink_with_operation(
+    ctx: &ActionCtx,
+    a: Value,
+    operation: Option<&LinkOperation<'_>>,
+) -> AppResult<Value> {
     let a: UnlinkArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
-    unlink_for(ctx, &a.project_id, a.product_id.as_deref(), None)
+    unlink_project(ctx, &a.project_id, a.product_id.as_deref(), None, operation)
 }
 
 // TS: whatChanged.ts:680-697 unlinkFor: unlinks one product. The project's other products keep theirs.
@@ -730,13 +819,31 @@ pub(super) fn unlink_for(
     product_id: Option<&str>,
     by: Option<&Caller>,
 ) -> AppResult<Value> {
+    unlink_project(ctx, project_id, product_id, by, None)
+}
+
+fn unlink_project(
+    ctx: &ActionCtx,
+    project_id: &str,
+    product_id: Option<&str>,
+    by: Option<&Caller>,
+    operation: Option<&LinkOperation<'_>>,
+) -> AppResult<Value> {
     let r = managing(ctx, project_id, by)?;
     let nothing = || json!({ "revoked": false, "notice": null });
-    if links_of(&r.project).is_empty() {
+    if operation.is_none() && links_of(&r.project).is_empty() {
         return Ok(nothing());
     }
-    leased(ctx, project_id, false, None, by, |links, lease| {
+    leased(ctx, project_id, false, None, by, operation, |links, lease| {
         if links.is_empty() {
+            if let Some(operation) = operation {
+                return ctx.mutation(|_, w| {
+                    operation.finish(w, |w| {
+                        release(w, project_id, lease)?;
+                        Ok(nothing())
+                    })
+                });
+            }
             return Ok(nothing());
         }
         let link = link_for(&links, product_id)?;
@@ -746,8 +853,8 @@ pub(super) fn unlink_for(
         // revokeLinkToken (:432-433) with no session keeps the token: `kept`. So nothing was revoked, and the
         // person's rights are checked again in the write.
         let drop = link.get("productId").and_then(Value::as_str);
-        save(ctx, Save { project_id, lease, changed_there: false, put: None, drop, settles: None }, by)?;
-        Ok(json!({ "revoked": false, "notice": NOT_REVOKED }))
+        let save = Save { project_id, lease, changed_there: false, put: None, drop, settles: None };
+        save_reply(ctx, save, by, operation, json!({ "revoked": false, "notice": NOT_REVOKED }))
     })
 }
 

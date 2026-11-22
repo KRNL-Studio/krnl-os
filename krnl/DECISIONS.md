@@ -4,6 +4,14 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 23 Nov 2026 · Signed release-link receipts
+
+An enrolled link or unlink returns the original receipt when its signed caller
+resends the same operation ID. The authority checks current access and commits
+the receipt with the product change and lease release. The same signed person
+can replay through an enrolled replica. The standalone and hosted action
+contracts still take the same arguments.
+
 ## 23 Nov 2026: the desktop metadata editor reads its signed base
 
 The desktop uses the native metadata query to choose the write contract.
