@@ -82,9 +82,9 @@ impl Server {
         tokio::spawn(async move {
             while let Ok((mut conn, _)) = listener.accept().await {
                 let (served, counted) = (served.clone(), counted.clone());
-                tokio::spawn(async move {
+                let response = async move {
                     let mut asked = Vec::new();
-                    let mut buf = [0u8; 4096];
+                    let mut buf = vec![0u8; 4096];
                     while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
                         match conn.read(&mut buf).await {
                             Ok(0) | Err(_) => return,
@@ -103,7 +103,10 @@ impl Server {
                         format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                     let _ = conn.write_all(head.as_bytes()).await;
                     let _ = conn.write_all(&body).await;
-                });
+                };
+                let size = std::mem::size_of_val(&response);
+                assert!(size < 4096, "serving a test update takes a {size}-byte future");
+                tokio::spawn(response);
             }
         });
         Server { base, files, asked: asked_for }
