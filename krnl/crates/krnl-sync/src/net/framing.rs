@@ -22,6 +22,9 @@ use crate::store::{
     V2_PEER_STAGING_BYTES, V2_ROUND_BYTES, V2_ROUND_ITEMS,
 };
 
+#[path = "removed.rs"]
+mod removed;
+
 const FORMAT: u8 = 2;
 const PART_BYTES: usize = V2_FRAME_BYTES - 128;
 const DONE_BYTES: usize = 6;
@@ -153,6 +156,11 @@ pub trait V2Host: Send + Sync + 'static {
     fn ready(&self) -> Result<()>;
     /// Resolve authenticated QUIC endpoints against current live signed membership.
     fn member(&self, endpoint: EndpointId) -> Result<DeviceId>;
+    /// Resolve a live endpoint or locate the exact effective removal of a former endpoint.
+    /// Unknown endpoints fail before the transport reads a request.
+    fn removed_peer(&self, endpoint: EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
+        self.member(endpoint).map(|_| None)
+    }
     fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()>;
     fn blob_part(&self, _peer: DeviceId, _scope: &Scope, _manifest: Hash32, _offset: u64) -> Result<Vec<u8>> {
         bail!("v2 attachment byte reader is unavailable")
@@ -367,14 +375,17 @@ impl Transport {
                 })
             }
             Target::Inventory { scope, after } => {
-                return Ok(self.db.v2_inventory(scope, *after, 1)?.pop().map(|row| PageItem::Inventory {
+                let item = self.db.v2_inventory(scope, *after, 1)?.pop().map(|row| PageItem::Inventory {
                     position: row.position,
                     stream: row.stream,
                     sequence: row.head.sequence,
                     head: row.head.hash,
-                }));
+                });
+                self.authorize(remote, Direction::Send, target)?;
+                return Ok(item);
             }
         };
+        self.authorize(remote, Direction::Send, target)?;
         Ok(chunk.map(|chunk| {
             if chunk.total > MAX_LOGICAL_ITEM {
                 PageItem::Oversized { position: chunk.position, hash: chunk.hash, total: chunk.total }
@@ -490,12 +501,15 @@ impl Transport {
         // Leave time for End/Done and the close after the last acknowledged item.
         let yield_at = Instant::now() + ROUND * 3 / 4;
         let remote = conn.remote_id();
-        self.blocking(Some(lease), move |t| {
-            t.host.ready()?;
-            t.host.member(remote)?;
-            Ok(())
-        })
-        .await?;
+        let removal = self
+            .blocking(Some(lease), move |t| {
+                t.host.ready()?;
+                t.host.removed_peer(remote)
+            })
+            .await?;
+        if let Some(removal) = removal {
+            return self.serve_removal(conn, lease, removal).await;
+        }
         let (send, recv) = conn.accept_bi().await?;
         let mut channel = Channel::new(send, recv);
         let Packet::Open { request, staged } = channel.read().await? else { bail!("expected v2 page request") };
