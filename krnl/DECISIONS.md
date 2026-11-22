@@ -4,6 +4,15 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 22 Nov 2026: retiring sync write streams preserves their cuts
+
+A policy that takes Edit away must advance the epoch and explicitly cut each affected
+live device's historical edit streams that already lack a signed cut. A zero sequence
+and hash name an empty prefix. Replay retains the distinct cuts from the membership
+entry that retired the device. A missing prefix on that entry is empty. V2 intersects
+membership and scope-control cuts. An outbox group fenced before sealing records a
+durable refusal and advances with its transaction's remaining groups.
+
 ## 22 Nov 2026: signed controls use causal membership and canonical bytes
 
 Format 2 requires the exact canonical envelope and body. Readers refuse malformed records

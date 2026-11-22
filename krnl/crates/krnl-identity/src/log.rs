@@ -297,6 +297,7 @@ pub struct Controls {
     pub bindings: BTreeMap<UserId, String>,
     pub policies: BTreeMap<PolicyAddress, ScopePolicy>,
     grant_admissions: BTreeMap<PolicyAddress, BTreeMap<UserId, Hash32>>,
+    edit_admissions: BTreeMap<(PolicyAddress, u64), BTreeMap<UserId, Hash32>>,
     pub cuts: BTreeMap<CutStream, ScopeCut>,
     /// Valid siblings freeze activation at their common predecessor.
     pub fork: Vec<Hash32>,
@@ -340,9 +341,9 @@ impl Controls {
                     for cut in cuts {
                         ensure!(
                             cut.stream.address == policy.address
-                                && cut.stream.epoch == previous.epoch
+                                && cut.stream.epoch <= previous.epoch
                                 && policy.epoch != previous.epoch,
-                            "policy cut must name the retiring scope"
+                            "policy cut must name a retiring scope epoch"
                         );
                         ensure!(streams.insert(&cut.stream), "duplicate stream cut");
                         self.check_cut(cut)?;
@@ -359,6 +360,42 @@ impl Controls {
                 );
             }
             Control::ResolveStream(cut) => self.check_cut(cut)?,
+        }
+        Ok(())
+    }
+
+    fn validate_policy_retirements(
+        &self,
+        frontier: &State,
+        policy: &ScopePolicy,
+        cuts: &[ScopeCut],
+        admissions: &BTreeMap<UserId, Hash32>,
+    ) -> Result<()> {
+        let Some(previous) = self.policies.get(&policy.address) else { return Ok(()) };
+        let old_admissions = &self.grant_admissions[&policy.address];
+        let retained = |user: &UserId, admission: &Hash32, right| {
+            admissions.get(user) == Some(admission) && policy.grants.get(user) >= Some(&right)
+        };
+        if old_admissions.iter().any(|(user, admission)| !retained(user, admission, previous.grants[user])) {
+            ensure!(policy.epoch != previous.epoch, "a grant loss must rotate the scope");
+        }
+
+        let supplied: BTreeSet<_> = cuts.iter().map(|cut| &cut.stream).collect();
+        for ((address, epoch), editors) in
+            self.edit_admissions.range((policy.address.clone(), 1)..=(policy.address.clone(), previous.epoch))
+        {
+            for (device, card) in &frontier.devices {
+                let user = &card.card.user;
+                if card.removed || editors.get(user).is_none_or(|admission| retained(user, admission, ScopeRight::Edit))
+                {
+                    continue;
+                }
+                let stream = CutStream { address: address.clone(), epoch: *epoch, device: *device };
+                ensure!(
+                    self.cuts.contains_key(&stream) || supplied.contains(&stream),
+                    "losing edit access requires a signed cut for every affected stream"
+                );
+            }
         }
         Ok(())
     }
@@ -386,6 +423,11 @@ impl Controls {
             }
             Control::SetPolicy { policy, cuts } => {
                 self.policies.insert(policy.address.clone(), policy.clone());
+                self.edit_admissions.entry((policy.address.clone(), policy.epoch)).or_default().extend(
+                    admissions.iter().filter_map(|(user, admission)| {
+                        (policy.grants[user] == ScopeRight::Edit).then_some((*user, *admission))
+                    }),
+                );
                 self.grant_admissions.insert(policy.address.clone(), admissions);
                 self.cuts.extend(cuts.iter().map(|cut| (cut.stream.clone(), cut.clone())));
             }
@@ -805,6 +847,7 @@ pub struct State {
     pub devices: BTreeMap<DeviceId, Device>,
     pub invites: BTreeMap<SignPub, InviteState>,
     pub cuts: BTreeMap<(DeviceId, Vec<u8>), Cut>,
+    membership_cuts: BTreeMap<(DeviceId, Vec<u8>), Vec<Cut>>,
     pub controls: Controls,
     /// The removals that took effect, per person: a person removed can be admitted again only by an
     /// admit that follows every one of them.
@@ -892,6 +935,11 @@ impl State {
                 .collect();
         }
         Following { merges, parents }
+    }
+
+    /// All distinct accepted membership cuts for this stream. V2 intersects their exact prefixes.
+    pub fn membership_cuts(&self, device: DeviceId, stream: Vec<u8>) -> &[Cut] {
+        self.membership_cuts.get(&(device, stream)).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Whether this version understands enough of the log to act on it.
@@ -1400,6 +1448,7 @@ impl<'a> Graph<'a> {
                 devices: BTreeMap::new(),
                 invites: BTreeMap::new(),
                 cuts: BTreeMap::new(),
+                membership_cuts: BTreeMap::new(),
                 controls: Controls::default(),
                 removals: BTreeMap::new(),
                 heads: vec![],
@@ -1655,7 +1704,7 @@ impl Run {
                     gone.push(*id);
                 }
                 state.removals.entry(*target).or_default().push(*hash);
-                keep_cuts(state, cuts);
+                keep_cuts(state, cuts, *hash);
                 self.took.insert(*hash);
                 self.before.insert(*hash, Taken { member: Some((*target, removed)), devices: gone });
             }
@@ -1678,7 +1727,7 @@ impl Run {
                 let gone = state.devices.get_mut(device).expect("checked above");
                 gone.removed = true;
                 gone.removed_by = Some(*hash);
-                keep_cuts(state, cuts);
+                keep_cuts(state, cuts, *hash);
                 self.took.insert(*hash);
                 self.before.insert(*hash, Taken { member: None, devices: vec![*device] });
             }
@@ -1704,6 +1753,7 @@ impl Run {
                 }
             }
         }
+        let mut frontiers = BTreeMap::new();
         let mut predecessor = self.state.workspace.0;
         while let Some(candidates) = successors.remove(&predecessor) {
             let mut valid = Vec::new();
@@ -1714,7 +1764,7 @@ impl Run {
                     };
                     ensure!(graph.follows(&hash, &record.predecessor), "control does not follow its predecessor");
                     self.state.controls.validate(self.state.workspace, author, record)?;
-                    control_admissions(graph, &hash, author, &record.change)
+                    control_admissions(graph, &self.state.controls, &mut frontiers, &hash, author, &record.change)
                 })();
                 match checked {
                     Ok(admissions) => valid.push((hash, &record.change, admissions)),
@@ -1749,6 +1799,8 @@ impl Run {
 
 fn control_admissions(
     graph: &Graph<'_>,
+    controls: &Controls,
+    frontiers: &mut BTreeMap<Vec<Hash32>, State>,
     hash: &Hash32,
     author: DeviceId,
     change: &Control,
@@ -1766,9 +1818,21 @@ fn control_admissions(
 
     // Cuts and grants describe the membership the authority saw. A concurrent removal may
     // disable a grantee today, but cannot invalidate an unrelated control and its successors.
-    let ancestors = graph.ancestors[hash].iter().map(|h| (*h, graph.opened[h].clone())).collect();
-    let (past, _) = settle_membership(&mut Graph::new(&graph.workspace, &ancestors));
-    let state = &past.state;
+    let ancestors = &graph.ancestors[hash];
+    // A control or merge changes ancestry but leaves membership unchanged. Controls
+    // with the same set of membership records share one causal membership replay.
+    let membership = ancestors
+        .iter()
+        .filter(|h| !matches!(graph.opened[h].body, Body::Merge | Body::Unknown { .. }))
+        .copied()
+        .collect();
+    let state = frontiers.entry(membership).or_insert_with(|| {
+        if graph.candidates.iter().all(|h| !ancestors.contains(h)) {
+            return graph.run(|h| !ancestors.contains(h)).state;
+        }
+        let subset = ancestors.iter().map(|h| (*h, graph.opened[h].clone())).collect();
+        settle_membership(&mut Graph::new(&graph.workspace, &subset)).0.state
+    });
     ensure!(state.live_device(&author).is_some(), "control author was not enrolled at the frontier");
 
     let check_cut = |cut: &ScopeCut| {
@@ -1790,6 +1854,7 @@ fn control_admissions(
             for cut in cuts {
                 check_cut(cut)?;
             }
+            controls.validate_policy_retirements(state, policy, cuts, &admissions)?;
         }
         Control::AdvanceAuthority(next) => {
             ensure!(state.live_device(&next.device).is_some(), "successor is not enrolled at the handoff");
@@ -1840,9 +1905,18 @@ fn check_cuts(state: &State, cuts: &[Cut], belongs: impl Fn(&Device) -> bool) ->
     Ok(())
 }
 
-fn keep_cuts(state: &mut State, cuts: &[Cut]) {
+fn keep_cuts(state: &mut State, cuts: &[Cut], removal: Hash32) {
     for cut in cuts {
-        state.cuts.insert((cut.device, cut.stream.clone()), cut.clone());
+        let key = (cut.device, cut.stream.clone());
+        state.cuts.insert(key.clone(), cut.clone());
+        // Legacy replay retains its existing cuts. A v2 removal cannot add evidence for a
+        // device already retired by another entry, including an implicitly empty prefix.
+        if state.devices[&cut.device].removed_by == Some(removal) {
+            let membership = state.membership_cuts.entry(key).or_default();
+            if !membership.contains(cut) {
+                membership.push(cut.clone());
+            }
+        }
     }
 }
 

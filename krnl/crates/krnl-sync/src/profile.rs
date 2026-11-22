@@ -1754,16 +1754,25 @@ mod v2 {
             let Some((next, plan)) = next else { return Ok(None) };
             let mut sealed = Vec::new();
             for (scope, mutations) in plan.groups {
-                if uncapped_stream(&state, &V2Stream { scope: scope.clone(), author: local }) == Some(scope.epoch) {
-                    ensure!(!v2_scope_needs_rotation(&state, &log, &scope)?, "scope needs rotation before sealing");
-                }
-                let key = self.db().kv_get(&route_key("scope-key/2", &scope)?)?.context("scope key has not arrived")?;
-                let key = self.batch_key(&scope, KeyId(key.as_slice().try_into()?))?.context("scope key is absent")?;
                 let stream = V2Stream { scope, author: local };
-                ensure!(
-                    cut_heads(&state, &stream)?.is_empty() && self.db().v2_first_fork(&stream)?.is_none(),
-                    "local author stream is fenced"
-                );
+                if !cut_heads(&state, &stream)?.is_empty() {
+                    let id = Hash32::of(&serde_json::to_vec(&("fenced-outbox/2", next, &stream))?);
+                    self.db().refuse(&id, "a signed cut excluded an unsealed local transaction group")?;
+                    continue;
+                }
+                if uncapped_stream(&state, &stream) == Some(stream.scope.epoch) {
+                    ensure!(
+                        !v2_scope_needs_rotation(&state, &log, &stream.scope)?,
+                        "scope needs rotation before sealing"
+                    );
+                }
+                let key = self
+                    .db()
+                    .kv_get(&route_key("scope-key/2", &stream.scope)?)?
+                    .context("scope key has not arrived")?;
+                let key =
+                    self.batch_key(&stream.scope, KeyId(key.as_slice().try_into()?))?.context("scope key is absent")?;
+                ensure!(self.db().v2_first_fork(&stream)?.is_none(), "local author stream is forked");
                 let head = self.db().v2_accepted_head(&stream)?;
                 let batch = V2Batch::seal(
                     V2BatchHeader {
@@ -3059,6 +3068,49 @@ mod v2_tests {
                 "within cut"
             );
         }
+    }
+
+    #[test]
+    fn v2_profile_outbox_advances_past_a_transaction_fenced_by_a_signed_cut() {
+        let f = Fixture::new(true);
+        let fenced_row = f.issue(&f.b_profile, "unsealed before cut");
+        let workspace = &f.issues.workspace;
+        let scope =
+            Scope { workspace: workspace.clone(), place: Place::Workspace, feature: Feature::Workspace, epoch: 1 };
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Key(scope.clone(), f.b_profile.device.id())).unwrap();
+        f.b_profile
+            .store
+            .write(|w| w.patch(Table::Workspaces, workspace.id(), doc(json!({"name":"next transaction"}))))
+            .unwrap();
+        let stream = f.stream(&f.b_profile);
+        f.a.author_control(
+            Control::ResolveStream(krnl_identity::ScopeCut {
+                stream: krnl_identity::CutStream {
+                    address: v2_address(&stream.scope),
+                    epoch: stream.scope.epoch,
+                    device: stream.author,
+                },
+                sequence: 0,
+                head: Hash32([0; 32]),
+            }),
+            now_ms(),
+        )
+        .unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+        let before = f.b.db().v2_outbound_cursor().unwrap();
+        assert_eq!(f.b.seal_outbox().unwrap(), Some(0));
+        assert!(f.b.db().v2_outbound_cursor().unwrap() > before);
+        assert!(f.b.db().refused().unwrap().iter().any(|(_, why)| why.contains("excluded an unsealed")));
+        assert_eq!(f.b.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.b, &f.a, V2HistoryRoute::Batch(V2Stream { scope, author: f.b_profile.device.id() })).unwrap();
+        f.a_profile
+            .store
+            .read(|r| {
+                assert_eq!(r.get(Table::Workspaces, workspace.id())?.unwrap()["name"], "next transaction");
+                assert!(r.get(Table::Issues, &fenced_row)?.is_none());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
