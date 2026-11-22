@@ -390,15 +390,24 @@ impl V2Node {
             .alpns(vec![SYNC_V2_ALPN.to_vec(), JOIN_V2_ALPN.to_vec(), PAIR_V2_ALPN.to_vec()])
             .bind()
             .await?;
+        let local_endpoint = endpoint.id();
         let router = Router::builder(endpoint)
-            .accept(SYNC_V2_ALPN, Handler { transport: transport.clone(), admission: None })
+            .accept(SYNC_V2_ALPN, Handler { local_endpoint, transport: transport.clone(), admission: None })
             .accept(
                 JOIN_V2_ALPN,
-                Handler { transport: transport.clone(), admission: Some((AdmissionKind::Join, admission.clone())) },
+                Handler {
+                    local_endpoint,
+                    transport: transport.clone(),
+                    admission: Some((AdmissionKind::Join, admission.clone())),
+                },
             )
             .accept(
                 PAIR_V2_ALPN,
-                Handler { transport: transport.clone(), admission: Some((AdmissionKind::Pair, admission)) },
+                Handler {
+                    local_endpoint,
+                    transport: transport.clone(),
+                    admission: Some((AdmissionKind::Pair, admission)),
+                },
             )
             .spawn();
         Ok(Self { router, transport })
