@@ -2,7 +2,9 @@
 """Rehearse production G5 across the Mac and ROG. SSH only carries local control."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import datetime
 import json
 from pathlib import Path
 import secrets
@@ -13,7 +15,7 @@ import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
-from release import ANSI, committed_paths, supplied_path_logs
+from release import ANSI, PULL_PATH, committed_paths, supplied_path_logs
 
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "rog-workstation"]
@@ -24,7 +26,7 @@ SOURCES = {
     "setup": ("m-impsync2", "krnl-api/src/sync_control/enrollment.rs"),
     "join": ("m-impsync2", "krnl-api/src/sync_control/enrollment.rs"),
     "up to date": ("m-syncs3", "krnl-api/src/sync_control.rs:round and RoundProgress::state"),
-    "signed app seed": ("m-impsync2", "krnl-api/src/sync_control.rs:refresh"),
+    "signed app seed": ("m-impsync3", "krnl-api/src/sync_control.rs:refresh"),
     "peer hint": ("m-syncs3", "krnl-api/src/sync_control/enrollment.rs:237"),
     "bidirectional work": ("m-h2", "krnl-api/src/sync_host.rs"),
     "pause and restart": ("m-syncs3", "krnl-api/src/sync_control.rs:round"),
@@ -233,7 +235,7 @@ class Scenario:
                        "network": "forced-relay" if relay else "native-auto",
                        "workloads": args.workload or ["app", "attachments", "restart", "burst"], "checks": []}
 
-    def check(self, name, operation):
+    def check(self, name, operation, *, elapsed=None):
         start = time.monotonic()
         result = {"check": name, "status": "pass"}
         try:
@@ -244,7 +246,7 @@ class Scenario:
             with (self.args.logs.parent / "findings.txt").open("a") as log:
                 print(f"{self.args.head[:8]} | {self.label} | {name} | {result['detail']} | owner {owner} "
                       f"| suspect {source} | logs {self.logs}", file=log)
-        result["elapsed_seconds"] = round(time.monotonic() - start, 3)
+        result["elapsed_seconds"] = round(time.monotonic() - start if elapsed is None else elapsed, 3)
         self.result["checks"].append(result)
         print(f"{self.label} {result['status'].upper()} {name} {result.get('detail', '')}", flush=True)
         self.write()
@@ -255,6 +257,85 @@ class Scenario:
         tmp = path.with_suffix(".next")
         tmp.write_text(json.dumps(self.result, indent=2) + "\n")
         tmp.replace(path)
+
+    def observation_time(self, observed_ns, side):
+        offset = self.result["clock_offset"]["rog_minus_mac_ms"] if side == "rog" else 0
+        mac_ns = observed_ns - round(offset * 1_000_000)
+        requested = self.result["admission_timing"]["accept_request_unix_ns"]
+        returned = self.result["admission_timing"]["accept_reply_unix_ns"]
+        return {"since_request_seconds": round((mac_ns - requested) / 1e9, 3),
+                "since_reply_seconds": round((mac_ns - returned) / 1e9, 3)}
+
+    def admission_samples(self):
+        a, b = self.source, self.target
+        timing = self.result["admission_timing"]
+        events = timing["observations"] = {}
+        deadline = self.join_replied + self.args.timeout
+        states = {}
+        pending = ("user", "project", "issue", "up_to_date")
+
+        def record(name, sample, side):
+            if name not in events and "at_unix_ns" in sample:
+                event = self.observation_time(sample["at_unix_ns"], side)
+                if event["since_reply_seconds"] <= self.args.timeout:
+                    events[name] = event
+
+        with ThreadPoolExecutor(max_workers=1) as source_probe:
+            while (left := deadline - time.monotonic()) > 0 and any(name not in events for name in pending):
+                limit = max(0.05, min(2, left))
+                source = source_probe.submit(a.request, "admission_sample", timeout=limit)
+                samples = b.request("admission_sample", timeout=limit, workspace=self.workspace, issue=self.seed)
+                local = source.result()["status"]
+                remote = samples["status"]
+                left_status, right_status = local.get("value") or {}, remote.get("value") or {}
+                states = {a.side: left_status.get("state") or local.get("error"),
+                          b.side: right_status.get("state") or remote.get("error")}
+                me = samples["user"].get("value") or {}
+                if me.get("_id") and me["_id"] == right_status.get("userId") and right_status.get("personId"):
+                    matches = (me["_id"] == self.source_identity["userId"],
+                               right_status["personId"] == self.source_identity["personId"])
+                    if matches == (self.mode == "pair",) * 2:
+                        record("user", samples["user"], b.side)
+                directory = samples["project"].get("value") or {}
+                if any(row["project"]["_id"] == self.project for row in directory.get("projects", [])):
+                    record("project", samples["project"], b.side)
+                item = (samples["issue"].get("value") or {}).get("issue") or {}
+                if item.get("_id") == self.seed and item.get("title") == "G5 pre-enrollment seed":
+                    record("issue", samples["issue"], b.side)
+                if all(state == "up_to_date" for state in states.values()):
+                    events_at = [self.observation_time(sample["at_unix_ns"], core.side)
+                                 for core, sample in ((a, local), (b, remote))]
+                    event = max(events_at, key=lambda value: value["since_reply_seconds"])
+                    if "up_to_date" not in events and event["since_reply_seconds"] <= self.args.timeout:
+                        events["up_to_date"] = event
+                if any(name not in events for name in pending):
+                    time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        timing["last_states"] = states
+        first = [events[name] for name in ("user", "project", "issue") if name in events]
+        timing["first_successful_app_read"] = min(first, key=lambda value: value["since_reply_seconds"]) if first else None
+
+    def first_receiving_pull(self, files):
+        timing = self.result.get("admission_timing")
+        if not timing:
+            return
+        found = []
+        for file in files:
+            if not file.name.startswith(f"{self.target.side}-"):
+                continue
+            for line in file.read_text(errors="replace").splitlines():
+                line = ANSI.sub("", line)
+                match = PULL_PATH.search(line)
+                if not match or int(match[3]) == 0:
+                    continue
+                try:
+                    stamp = datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                event = self.observation_time(round(stamp.timestamp() * 1e9), self.target.side)
+                if event["since_request_seconds"] >= 0:
+                    found.append({**event, "path": match[2], "committed": int(match[3])})
+        timing["first_positive_pull"] = min(found, key=lambda value: value["since_request_seconds"]) if found else None
+        self.write()
 
     def exercise(self):
         a, b, timeout = self.source, self.target, self.args.timeout
@@ -269,47 +350,40 @@ class Scenario:
             for core in (a, b):
                 opted_in(core)
             a.control("create", workspaceId=self.workspace, deviceName=a.side)
-            poll("source sync endpoint", timeout, lambda: a.status()["address"])
+            self.source_identity = poll("source sync endpoint", timeout,
+                                        lambda: state if (state := a.status())["address"] else None)
 
         def join():
             self.join_started = joined(a, b, self.mode)
-            return {"control_seconds": round(time.monotonic() - self.join_started, 3)}
+            self.join_replied = time.monotonic()
+            reply_wall = time.time_ns()
+            elapsed = self.join_replied - self.join_started
+            self.result["admission_timing"] = {"accept_request_unix_ns": reply_wall - round(elapsed * 1e9),
+                                                "accept_reply_unix_ns": reply_wall}
+            return {"control_seconds": round(elapsed, 3)}
 
         def up_to_date():
-            # Record whether the documented address exchange is available on a physical profile.
-            # The native lookup remains responsible for finding the signed endpoint.
-            advertised = a.status()["address"]
-            if advertised:
-                http, reply = b.request("http", method="POST", path="/api/sync",
-                                        body={"action": "peer", "address": advertised})
-                self.result["explicit_peer_hint"] = {"http": http, "error": reply.get("error")}
-            try:
-                poll("both peers up to date after join", timeout, lambda: ready(a) and ready(b))
-            except CheckError as error:
-                states = {core.side: core.status()["state"] for core in (a, b)}
-                raise CheckError(f"{error}; states {states}; native lookup by signed EndpointId") from error
-            return {"up_to_date_seconds": round(time.monotonic() - self.join_started, 3)}
+            observed = self.result["admission_timing"]
+            event = observed["observations"].get("up_to_date")
+            require(event, f"both peers up to date after join did not complete within {timeout:g}s; "
+                           f"last states {observed['last_states']}")
+            return {"up_to_date_seconds": event["since_request_seconds"]}
 
         def seed():
-            def available():
-                try:
-                    return title(b, self.seed) == "G5 pre-enrollment seed"
-                except CheckError as error:
-                    if "503" in str(error) or "not_found" in str(error):
-                        return False
-                    raise
-
-            poll("receiver reading signed project seed", timeout, available)
-            left, right = a.status(), b.status()
-            require(left["userId"] and right["userId"], "one signed app user remained inactive")
-            require((left["personId"] == right["personId"] and left["userId"] == right["userId"]) == (self.mode == "pair"),
-                    "pair/invite did not bind the expected signed identity")
-            return {"seed_read_seconds_from_accept": round(time.monotonic() - self.join_started, 3)}
+            events = self.result["admission_timing"]["observations"]
+            missing = [name for name in ("user", "project", "issue") if name not in events]
+            require(not missing, f"receiver did not read the signed {' / '.join(missing)} within {timeout:g}s after accept")
+            return {"seed_read_seconds_from_accept": events["issue"]["since_request_seconds"]}
 
         if not self.check("setup", setup) or not self.check("join", join):
             return
-        self.check("up to date", up_to_date)
-        if not self.check("signed app seed", seed):
+        self.admission_samples()
+        events = self.result["admission_timing"]["observations"]
+        status_elapsed = events.get("up_to_date", {}).get("since_reply_seconds", timeout)
+        seed_elapsed = max(events.get(name, {}).get("since_reply_seconds", timeout)
+                           for name in ("user", "project", "issue"))
+        self.check("up to date", up_to_date, elapsed=status_elapsed)
+        if not self.check("signed app seed", seed, elapsed=seed_elapsed):
             return
         workloads = self.result["workloads"]
         for sender, receiver in ((a, b), (b, a)):
@@ -464,6 +538,7 @@ def run_case(args, run_root, label, source_side, mode, relay):
             "mac": dict(committed_paths(mac_files)), "rog": dict(committed_paths(rog_files)),
         }
         scenario.result["selected_paths"] = network_path_logs(mac_files + rog_files, args.lan, args.tailscale)
+        scenario.first_receiving_pull(mac_files + rog_files)
 
         def framing():
             files = mac_files + rog_files
@@ -492,7 +567,7 @@ def main():
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
     parser.add_argument("--admission", action="append", choices=("pair", "invite"))
-    parser.add_argument("--workload", action="append", choices=("app", "attachments", "large", "restart", "burst"),
+    parser.add_argument("--workload", action="append", choices=("onboarding", "app", "attachments", "large", "restart", "burst"),
                         help="Recheck only the selected workload after full native enrollment. Repeatable.")
     parser.add_argument("--skip-case", action="append", default=[],
                         choices=[f"{mode}-{source}-{admission}"
