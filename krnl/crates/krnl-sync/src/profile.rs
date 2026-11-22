@@ -3061,6 +3061,10 @@ mod v2 {
             Ok(device.card.device)
         }
 
+        fn removed_peer(&self, endpoint: iroh::EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
+            self.removal_for_endpoint(endpoint)
+        }
+
         fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
             self.check_route(&self.graph()?.0, peer, direction, target)
