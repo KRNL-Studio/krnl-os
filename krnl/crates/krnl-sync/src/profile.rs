@@ -1382,7 +1382,7 @@ mod v2 {
                 if v2_table(row.table()).is_none() || matches!(row.table(), Table::Workspaces | Table::Users) {
                     continue;
                 }
-                let doc = tx.get(row.table(), row.id())?.context("scoped baseline has no live placement")?;
+                let Some(doc) = tx.scoped_baseline_source_document_v2(&row, pin.origin.as_ref())? else { continue };
                 if row.table() == Table::DatabaseViews
                     && doc.get("visibility").and_then(serde_json::Value::as_str) == Some("personal")
                 {

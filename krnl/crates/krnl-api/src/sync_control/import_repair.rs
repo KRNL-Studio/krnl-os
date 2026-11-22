@@ -16,6 +16,7 @@ use super::Control;
 pub(super) const LEGACY_IMPORTER_PLAN: u32 = 1;
 
 mod archive;
+mod files;
 mod inventory;
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,13 @@ impl Refusal {
 
     fn mismatch() -> Self {
         Self::new("import_archive_mismatch", "The file does not match this profile's import history. Choose the unmodified original export, or keep using this profile locally.")
+    }
+
+    fn attachment(id: &str) -> Self {
+        Self {
+            message: "The export is missing the original bytes for this attachment or they do not match the bytes in this profile. Choose the original export with those bytes, or keep using this profile locally.",
+            ..Self::row(Table::Storage.name(), id)
+        }
     }
 
     fn response(&self) -> Response {

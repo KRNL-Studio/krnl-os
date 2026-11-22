@@ -615,7 +615,8 @@ async fn manually_ending_an_unscoped_owner_run_stops_known_jobs_and_preserves_th
     .await;
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
-    eventually(|| r.code.join("run.group").exists()).await;
+    // The shell makes `run.group` before `ps` writes to it: wait for the number, not for the file.
+    eventually(|| std::fs::read_to_string(r.code.join("run.group")).is_ok_and(|s| !s.trim().is_empty())).await;
     let read = |name| std::fs::read_to_string(r.code.join(name)).unwrap().trim().parse::<i32>().unwrap();
     let pid = read("left.pid");
     assert_ne!(read("job.group"), read("run.group"));
