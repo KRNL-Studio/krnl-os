@@ -34,6 +34,8 @@ type Auth = {
   isLoading: boolean;
   user: User | null;
   getAccessToken: () => Promise<string | null>;
+  /** Local desktop builds can check the core's device sync rollout in Settings. */
+  deviceSync?: boolean;
   /** Native builds can request OS authentication for the current local profile. */
   reauthenticate?: (signal?: AbortSignal) => Promise<void>;
   mcpHandoff?: McpHandoff;

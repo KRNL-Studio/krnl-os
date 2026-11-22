@@ -38,14 +38,20 @@ export function restoreDesktopPlace() {
   }
 }
 
-export function listenForDesktopMenu(openSettings: () => void, openCommands: () => void) {
+export function listenForDesktopMenu(openSettings: () => void, openCommands?: () => void) {
   if (!inDesktop()) return;
-  const settings = () => { if (!modalOpen()) openSettings(); };
-  window.addEventListener('krnl:open-settings', settings);
-  window.addEventListener('krnl:open-command-menu', openCommands);
+  // Workspace Settings takes precedence while its shell is mounted. Outside that shell, the
+  // app's Settings destination can load even when a profile has no workspace or its API is paused.
+  const capture = !!openCommands;
+  const settings = (event: Event) => {
+    if (capture) event.stopImmediatePropagation();
+    if (!modalOpen()) openSettings();
+  };
+  window.addEventListener('krnl:open-settings', settings, capture);
+  if (openCommands) window.addEventListener('krnl:open-command-menu', openCommands);
   return () => {
-    window.removeEventListener('krnl:open-settings', settings);
-    window.removeEventListener('krnl:open-command-menu', openCommands);
+    window.removeEventListener('krnl:open-settings', settings, capture);
+    if (openCommands) window.removeEventListener('krnl:open-command-menu', openCommands);
   };
 }
 

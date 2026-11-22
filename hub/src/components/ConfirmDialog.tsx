@@ -28,6 +28,7 @@ export function ConfirmDialog({
   cancelLabel,
   destructive = false,
   finalFocus,
+  contentClassName,
   onConfirm,
 }: ConfirmAsk & {
   /** What not confirming keeps, when "Cancel" would be unclear: "Keep it open". */
@@ -36,6 +37,7 @@ export function ConfirmDialog({
   onOpenChange: (open: boolean) => void;
   onConfirm: () => unknown;
   finalFocus?: ComponentProps<typeof AlertDialogContent>['finalFocus'];
+  contentClassName?: string;
 }) {
   const [pending, setPending] = useState(false);
   const run = async () => {
@@ -52,7 +54,7 @@ export function ConfirmDialog({
   };
   return (
     <AlertDialog open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
-      <AlertDialogContent aria-busy={pending || undefined} finalFocus={finalFocus}>
+      <AlertDialogContent aria-busy={pending || undefined} finalFocus={finalFocus} className={contentClassName}>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           {description && <AlertDialogDescription>{description}</AlertDialogDescription>}

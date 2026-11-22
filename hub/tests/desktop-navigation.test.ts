@@ -86,6 +86,28 @@ test('native Settings leaves an active modal open and works again after it close
   }
 });
 
+test('native Settings uses the workspace destination when its shell is available', () => {
+  enterDesktop();
+  const fallback = vi.fn();
+  const settings = vi.fn();
+  const offFallback = listenForDesktopMenu(fallback)!;
+  const offWorkspace = listenForDesktopMenu(settings, vi.fn())!;
+  try {
+    window.dispatchEvent(new Event('krnl:open-settings'));
+    expect(settings).toHaveBeenCalledOnce();
+    expect(fallback).not.toHaveBeenCalled();
+  } finally {
+    offWorkspace();
+  }
+  try {
+    window.dispatchEvent(new Event('krnl:open-settings'));
+    expect(settings).toHaveBeenCalledOnce();
+    expect(fallback).toHaveBeenCalledOnce();
+  } finally {
+    offFallback();
+  }
+});
+
 test.each(['project', 'folder'] as const)(
   'a desktop %s keeps its open state when remounted away from it',
   async (kind) => {

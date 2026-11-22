@@ -219,6 +219,7 @@ const auth = {
   isLoading: false,
   user: me ? { id: 'local', firstName, lastName: rest.join(' '), email: me.email ?? '', profilePictureUrl: null } : null,
   getAccessToken: async () => me?.token ?? null,
+  deviceSync: !!me?.token,
   reauthenticate,
   mcpHandoff,
   signIn: () => {},
