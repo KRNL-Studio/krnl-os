@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { syncArtifact, syncControl, SYNC_ERRORS, type SyncReply } from '../src/sync/controls';
+import { isDirectSyncAddress, syncArtifact, syncControl, SYNC_ERRORS, type SyncReply } from '../src/sync/controls';
 import { fakeSync, fakeSyncFetch, HTTP_ERRORS, TEST_TOKEN } from './helpers/sync-control';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -47,4 +47,24 @@ test('requires a non-empty text artifact', () => {
   expect(syncArtifact(reply, 'invitation')).toBe('opaque');
   expect(() => syncArtifact(reply, 'recoveryWords')).toThrow(SYNC_ERRORS.unavailable);
   expect(() => syncArtifact(reply, 'request')).toThrow(SYNC_ERRORS.unavailable);
+});
+
+const endpointId = 'a'.repeat(64);
+
+test('recognises the core’s direct IPv4 and IPv6 loopback address', () => {
+  expect(isDirectSyncAddress({
+    id: endpointId, addrs: [{ Ip: '127.0.0.1:1234' }, { Ip: '[::1]:1235' }],
+  })).toBe(true);
+});
+
+test.each([
+  null,
+  { id: endpointId, addrs: [] },
+  { id: 'invalid', addrs: [{ Ip: '127.0.0.1:1234' }] },
+  { id: endpointId, addrs: [{ Ip: '192.168.0.1:1234' }] },
+  { id: endpointId, addrs: [{ Ip: '127.0.0.999:1234' }] },
+  { id: endpointId, addrs: [{ Ip: '[::1]:65536' }] },
+  { id: endpointId, addrs: [{ Ip: '127.0.0.1:1234' }, { Relay: 'https://relay.example.invalid/' }] },
+])('does not expose a direct exchange for %j', (address) => {
+  expect(isDirectSyncAddress(address)).toBe(false);
 });

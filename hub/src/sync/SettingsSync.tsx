@@ -8,8 +8,9 @@ import { Card } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { SettingsSection } from '@/pages/SettingsSection';
 import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
-import { syncArtifact, syncControl, syncError, syncStatusText, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
+import { isDirectSyncAddress, syncArtifact, syncControl, syncError, syncStatusText, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
 import { type Step, type StepName } from './flows';
+import { DirectDeviceConnection } from './DirectDeviceConnection';
 import { SyncFlow } from './SyncFlow';
 
 type Workspace = { id: string; owner: boolean; admin: boolean };
@@ -148,6 +149,8 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
     ? ['Catching up', 'This device is receiving workspace changes and setting up your account.']
     : syncStatusText(status);
   const showPending = status.recoveryWordsPending && !wrongWorkspace && !status.restartRequired && status.state !== 'removed';
+  const showDirectConnection = !step && !wrongWorkspace && !status.restartRequired && !stopped &&
+    !status.paused && !!status.workspaceId && isDirectSyncAddress(status.address);
 
   const change = (next: Step | null) => {
     setError('');
@@ -248,6 +251,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
               )}
             </div>
           )}
+          {showDirectConnection && <DirectDeviceConnection address={JSON.stringify(status.address)} busy={saved.busy} run={run} />}
           {error && <p role="alert" className="text-destructive">{error}</p>}
         </Card>
       </SettingsSection>

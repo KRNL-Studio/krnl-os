@@ -17,7 +17,7 @@ type Props = {
   run: (request: SyncRequest, apply?: (reply: SyncReply) => void) => Promise<void>;
 };
 
-function CopyText({ label, text, showAll = false }: { label: string; text: string; showAll?: boolean }) {
+export function CopyText({ label, text, showAll = false }: { label: string; text: string; showAll?: boolean }) {
   const id = useId();
   const [message, setMessage] = useState('');
   const copy = async () => {

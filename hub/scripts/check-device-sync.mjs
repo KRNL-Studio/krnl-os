@@ -25,6 +25,10 @@ const button = (page, name) => page.getByRole('button', { name, exact: true });
 const box = (page, name) => page.getByRole('textbox', { name, exact: true });
 const press = (page, name) => button(page, name).click();
 const fill = (page, name, value) => box(page, name).fill(value);
+const directConnection = 'Connect devices directly';
+const otherAddress = 'Other device’s address';
+const addAddress = 'Add device address';
+const addressSaved = (page) => page.getByText('Device address saved.', { exact: true });
 const status = (page, name) => expect(page.getByRole('region', { name: 'Device sync' }).getByText(name, { exact: true }))
   .toBeVisible({ timeout: 45_000 });
 
@@ -302,6 +306,47 @@ async function pairPages(a, b, take = async () => {}) {
   await press(a, 'Done');
 }
 
+async function checkDirectConnection(page, fake, take) {
+  const local = { id: 'a'.repeat(64), addrs: [{ Ip: '127.0.0.1:30101' }, { Ip: '[::1]:30102' }] };
+  const peer = { id: 'b'.repeat(64), addrs: [{ Ip: '127.0.0.1:30103' }] };
+  const hosted = { id: local.id, addrs: [{ Relay: 'https://relay.example.invalid/' }] };
+  Object.assign(fake.status, { state: 'up_to_date', address: hosted });
+  await page.reload();
+  await status(page, 'Up to date');
+  await expect(button(page, directConnection)).toHaveCount(0);
+
+  Object.assign(fake.status, { state: 'catching_up', address: local });
+  await status(page, 'Catching up');
+  await press(page, directConnection);
+  if (await copy(page, 'this device’s address') !== JSON.stringify(local)) {
+    throw new Error('The copy control changed the direct address');
+  }
+  await expect(button(page, addAddress)).toBeDisabled();
+  for (const invalid of ['incomplete address', JSON.stringify(hosted)]) {
+    await fill(page, otherAddress, invalid);
+    await press(page, addAddress);
+    await expect(page.getByRole('alert').filter({ hasText: 'Copy the full address from Device sync' })).toBeVisible();
+  }
+  if (fake.calls.some(({ action }) => action === 'peer')) throw new Error('An invalid address reached the core');
+
+  await fill(page, otherAddress, JSON.stringify(peer));
+  await take(page, 'connect-devices-directly');
+  fake.failNext('profile_conflict', 'peer');
+  await press(page, addAddress);
+  await expect(page.getByRole('region', { name: 'Device sync' }).getByRole('alert')).toHaveText(SYNC_ERRORS.profile_conflict);
+  await expect(box(page, otherAddress)).toHaveValue(JSON.stringify(peer));
+  await press(page, addAddress);
+  await expect(addressSaved(page)).toBeVisible();
+  await expect(box(page, otherAddress)).toHaveValue('');
+  const sent = fake.calls.filter(({ action }) => action === 'peer');
+  if (sent.length !== 2 || sent.some((call) => JSON.stringify(call.address) !== JSON.stringify(peer))) {
+    throw new Error('Expected two attempts to register the exact copied address');
+  }
+  Object.assign(fake.status, { state: 'up_to_date', address: null });
+  await status(page, 'Up to date');
+  await expect(button(page, directConnection)).toHaveCount(0);
+}
+
 async function screenshots(browser, aCore, bCore, workspaceId) {
   const ownerUrl = aCore.url + `/w/${workspaceId}/settings`;
   for (const width of [1280, 390]) {
@@ -368,6 +413,7 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
         await take(a, state.replaceAll('_', '-'));
       }
 
+      await checkDirectConnection(a, left, take);
       await press(a, 'Invite a person');
       const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in ADMISSION_ERRORS) ||
         code === 'admission_authority_required' || code === 'invitation_role_forbidden');
@@ -499,25 +545,24 @@ async function enableSource(page, profile, workspaceId) {
   await status(page, 'Up to date');
 }
 
-async function exchangeAddresses(profiles) {
+async function exchangeAddresses(pages) {
   const addresses = new Map();
-  for (const profile of profiles) {
-    await expect.poll(async () => !!(await read(profile)).address, { timeout: 30_000 }).toBe(true);
-    addresses.set(profile, (await read(profile)).address);
+  for (const page of pages) {
+    await expect(button(page, directConnection)).toBeVisible({ timeout: 30_000 });
+    await press(page, directConnection);
+    addresses.set(page, await copy(page, 'this device’s address'));
   }
-  for (const profile of profiles) {
-    for (const peer of profiles) {
-      if (peer === profile) continue;
+  for (const page of pages) {
+    for (const [peer, address] of addresses) {
+      if (peer === page) continue;
+      await fill(page, otherAddress, address);
       // An existing member can need a round to learn about a newly paired device.
-      await expect.poll(async () => {
-        try {
-          await profile.request('/api/sync', { action: 'peer', address: addresses.get(peer) });
-          return true;
-        } catch {
-          return false;
-        }
-      }, { timeout: 20_000 }).toBe(true);
+      await expect(async () => {
+        await press(page, addAddress);
+        await expect(addressSaved(page)).toBeVisible({ timeout: 2000 });
+      }).toPass({ timeout: 20_000 });
     }
+    await press(page, directConnection);
   }
 }
 
@@ -584,7 +629,8 @@ async function distinctMember(a, b, aCore, bCore, workspaceId, projectId) {
     await status(b, 'Catching up');
     await press(a, 'Done');
     phase = 'register signed loopback peer addresses';
-    await exchangeAddresses([aCore, bCore]);
+    await exchangeAddresses([a, b]);
+    console.log('PASS: both signed members registered the other device’s direct address through Settings');
     phase = 'both members catch up after peer registration';
     await Promise.all([status(a, 'Up to date'), status(b, 'Up to date')]);
     phase = 'verify the new member’s signed sign-in';
@@ -632,7 +678,7 @@ async function distinctMember(a, b, aCore, bCore, workspaceId, projectId) {
   }
 }
 
-async function samePersonPairing(browser, a, aCore, workspaceId, projectId, joinedCore) {
+async function samePersonPairing(browser, a, aCore, workspaceId, projectId, joined) {
   const pairCore = core('paired-receiving');
   let c;
   let phase = 'start fresh same-person pairing profile';
@@ -647,7 +693,8 @@ async function samePersonPairing(browser, a, aCore, workspaceId, projectId, join
     phase = 'pair the device and compare codes';
     await pairPages(a, c);
     phase = 'same-person pair catch-up';
-    await exchangeAddresses([aCore, pairCore, ...(joinedCore ? [joinedCore] : [])]);
+    if (joined) await joined.page.goto(joined.core.url + '/settings');
+    await exchangeAddresses([a, c, ...(joined ? [joined.page] : [])]);
     await Promise.all([status(a, 'Up to date'), status(c, 'Up to date')]);
     const [left, right] = await Promise.all([read(aCore), read(pairCore)]);
     if (!left.personId || left.personId !== right.personId || !left.userId || left.userId !== right.userId) {
@@ -665,12 +712,37 @@ async function samePersonPairing(browser, a, aCore, workspaceId, projectId, join
     await c.goto(pairCore.url + route);
     await expect(c.getByText(title, { exact: true }).first()).toBeVisible();
     console.log('PASS: the paired device showed a new issue from A');
+    phase = 'turn off sync on the paired device';
+    await leave(c, pairCore, 'paired device');
   } catch (error) {
     const devices = [['pairing source', aCore], ['paired device', pairCore]];
-    if (joinedCore) devices.push(['invited member', joinedCore]);
+    if (joined) devices.push(['invited member', joined.core]);
     await failure(phase, error, devices);
   } finally {
     await Promise.all([c?.close(), pairCore.stop()]);
+  }
+}
+
+async function leave(page, profile, name) {
+  await page.goto(profile.url + '/settings');
+  await press(page, 'Leave device sync');
+  const dialog = page.getByRole('alertdialog', { name: 'Leave device sync?' });
+  await press(dialog, 'Leave device sync');
+  await status(page, 'Removed from the workspace');
+  await profile.stop();
+  await profile.start();
+  await page.reload();
+  await status(page, 'Removed from the workspace');
+  await expect.poll(() => read(profile)).toMatchObject({ state: 'removed', address: null });
+  console.log(`PASS: ${name} turned off sync through Settings and stayed removed after relaunch`);
+}
+
+async function leaveIfEnrolled(page, profile, name) {
+  try {
+    const current = await read(profile);
+    if (current.workspaceId && current.state !== 'removed') await leave(page, profile, name);
+  } catch (error) {
+    await failure(`turn off sync on ${name}`, error, [[name, profile]]);
   }
 }
 
@@ -687,7 +759,11 @@ async function real(browser, aCore, bCore, workspaceId, projectId) {
   try {
     const admitted = await distinctMember(a, b, aCore, bCore, workspaceId, projectId);
     if (admitted) {
-      await samePersonPairing(browser, a, aCore, workspaceId, projectId, bCore);
+      await samePersonPairing(browser, a, aCore, workspaceId, projectId, { page: b, core: bCore });
+    }
+    await leaveIfEnrolled(b, bCore, 'B');
+    await leaveIfEnrolled(a, aCore, 'A');
+    if (admitted) {
       return;
     }
 
@@ -702,6 +778,7 @@ async function real(browser, aCore, bCore, workspaceId, projectId) {
       page = await tab(browser, source, 1280);
       await enableSource(page, source, pairWorkspace);
       await samePersonPairing(browser, page, source, pairWorkspace, pairProject);
+      await leaveIfEnrolled(page, source, 'independent pairing source');
     } catch (error) {
       await failure('prepare an independent pairing source', error, [['pairing source', source]]);
     } finally {

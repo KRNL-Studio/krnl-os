@@ -121,3 +121,21 @@ export function syncStatusText(status: SyncStatus) {
   }
   return SYNC_STATES[status.state];
 }
+
+function isLoopbackSocket(value: unknown) {
+  if (typeof value !== 'string') return false;
+  const socket = /^(127(?:\.\d{1,3}){3}|\[::1\]):([1-9]\d{0,4})$/.exec(value);
+  if (!socket || Number(socket[2]) > 65535) return false;
+  const ip = socket[1];
+  return ip === '[::1]' || ip.split('.').every((octet) => Number(octet) <= 255 && String(Number(octet)) === octet);
+}
+
+// The core publishes an iroh EndpointAddr. Manual peer registration is for direct
+// loopback transport only. The core also checks that the endpoint belongs to a signed device.
+export function isDirectSyncAddress(address: unknown) {
+  return !!address && typeof address === 'object' &&
+    'id' in address && typeof address.id === 'string' && /^[0-9a-f]{64}$/.test(address.id) &&
+    'addrs' in address && Array.isArray(address.addrs) && address.addrs.length > 0 &&
+    address.addrs.every((entry: unknown) => !!entry && typeof entry === 'object' &&
+      'Ip' in entry && Object.keys(entry).length === 1 && isLoopbackSocket(entry.Ip));
+}
