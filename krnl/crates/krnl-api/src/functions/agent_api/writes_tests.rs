@@ -138,6 +138,34 @@ fn post_names_its_channel_its_thread_and_who_it_is_to() {
     assert_eq!(code, "bad_request");
 }
 
+// TS: hub/convex/folders.security.test.ts:134
+#[test]
+fn an_agent_can_post_about_an_issue_only_in_its_project() {
+    let w = World::new("post-issue-project");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let ops = w.project(&s, "Ops");
+    let (_, key) = w.key(&s, "MacBook");
+    w.ok(&key, AS, "checkin", json!({}));
+    let issue = w.issue(&s, json!({ "projectId": vale, "title": "Unannounced work" }));
+    let other_thread = w.send(&s, &w.channel(&s, Some(&ops)), "Status?", &[]);
+    let own_thread = w.send(&s, &w.channel(&s, Some(&vale)), "Status?", &[]);
+
+    for args in [
+        json!({ "issue": issue["key"], "text": "Ready", "reply_to": other_thread }),
+        json!({ "issue": issue["key"], "text": "Ready", "project": "Ops", "channel": "general" }),
+        json!({ "issue": issue["key"], "text": "Ready", "project": "Ops" }),
+    ] {
+        assert_eq!(
+            refused(&w, &key, "post", args),
+            ("bad_request".into(), "Post about the issue in a channel in its project, or comment on the issue.".into())
+        );
+    }
+    let reply = w.ok(&key, AS, "post", json!({ "issue": issue["key"], "text": "Ready", "reply_to": own_thread }));
+    assert_eq!(reply["thread"], json!(own_thread));
+    w.ok(&key, AS, "post", json!({ "issue": issue["key"], "text": "Ready", "project": "Vale", "channel": "general" }));
+}
+
 #[test]
 fn a_post_about_an_issue_goes_nowhere_wider_than_its_folder_and_a_result_ends_the_claim() {
     let w = World::new("post-issue");
