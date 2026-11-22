@@ -92,6 +92,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check the release versions
+        id: version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          version=$(node tools/check-release-version.mjs "$TAG")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -103,21 +113,6 @@ jobs:
         with:
           workspaces: krnl
           key: ${{ matrix.target }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Read krnld's version
-        id: version
-        run: |
-          # path+file:///.../krnld#0.1.0, or ...#krnld@0.1.0
-          id=$(cargo pkgid -p krnld)
-          echo "version=${id##*[#@]}" >> "$GITHUB_OUTPUT"
-      - name: Check the tag names this version
-        if: startsWith(github.ref, 'refs/tags/krnld-v')
-        env:
-          TAG: ${{ github.ref_name }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: '[ "$TAG" = "krnld-v$VERSION" ] || { echo "the tag $TAG is not krnld-v$VERSION, the version in krnl/Cargo.toml"; exit 1; }'
       - name: Build krnld
         run: cargo build --release --locked -p krnld --target ${{ matrix.target }}
       - name: Pack it

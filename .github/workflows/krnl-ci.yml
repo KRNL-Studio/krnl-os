@@ -9,6 +9,8 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+      - 'docs/release-notes/**'
+      - 'hub/package.json'
       # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
       # one makes the snapshot stale, and the drift test fails on that change, not on a later one.
       - 'hub/convex/lib/purge.ts'
@@ -26,6 +28,8 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+      - 'docs/release-notes/**'
+      - 'hub/package.json'
       # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
       # one makes the snapshot stale, and the drift test fails on that change, not on a later one.
       - 'hub/convex/lib/purge.ts'
@@ -69,6 +73,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check the release versions
+        run: |
+          node tools/check-release-version.mjs
+          node --test tools/check-release-version.test.mjs
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"

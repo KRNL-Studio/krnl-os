@@ -98,6 +98,10 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: hub/package-lock.json
+      - name: Check the release versions
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node krnl/tools/check-release-version.mjs "$TAG"
       - name: Build the UI
         working-directory: hub
         run: npm ci && npm run build:desktop
@@ -145,15 +149,6 @@ jobs:
         with:
           name: ui
           path: hub/dist-desktop
-      - name: Check the tag names this version
-        if: startsWith(github.ref, 'refs/tags/app-v')
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          # path+file:///.../krnl-desktop#0.1.0, or ...#krnl-desktop@0.1.0
-          id=$(cargo pkgid -p krnl-desktop)
-          version=${id##*[#@]}
-          [ "$TAG" = "app-v$version" ] || { echo "the tag $TAG is not app-v$version, the version in krnl/Cargo.toml"; exit 1; }
       # The update packages are the .deb and the AppImage themselves. Their signatures, by this
       # runner's own key, are left out: the sign job signs the packages again with the release key.
       - name: Build the .deb and the AppImage
