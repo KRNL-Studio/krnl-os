@@ -8,7 +8,7 @@ import sys
 from threading import Barrier
 from uuid import uuid4
 
-from support import attach_pair, provision, require
+from support import Blocked, H1, attach_pair, issue, issue_row, provision, provision_seam, require
 
 
 def runner_call(core, timeout, key, agent, action, args):
@@ -101,4 +101,72 @@ def native_launch_fence(run):
                 "the authority issued the wrong number of launch permits")
         require(redeem(redemption) is False and tally.read_text().splitlines() == ["start"],
                 "replaying the redemption launched another process")
+
+        def release_from_replica():
+            try:
+                b.rpc("mutation", "runs:release", {"runId": run_id}, op_id=uuid4().hex)
+            except H1["RpcError"] as error:
+                if error.data.get("code") == "unavailable":
+                    raise Blocked("H3's native admission listener still refuses the signed H2 release command") from None
+                raise
+            runs = a.rpc("query", "runs:list", {"workspaceId": workspace})
+            released = next(row["run"] for row in runs if row["run"]["_id"] == run_id)
+            require(released["status"] == "cancelled" and released.get("releasedAt"),
+                    "B's signed release did not cancel the active hold on A")
+
+        run.check("paired B releases the native runner hold on A", release_from_replica,
+                  source="krnl-api/src/sync_control.rs:361")
         return "two HTTP clients raced on A's pinned authority; one reservation, one permit, one inert start"
+
+
+def human_queue_race(run):
+    with run.seam() as harness:
+        a, b = harness.a, harness.b
+        workspace, project = provision_seam(harness)
+        members = a.rpc("query", "members:list", {"workspaceId": workspace})
+        member_ids = {row["member"].get("userId"): row["member"]["_id"] for row in members}
+        reviewer, worker = (member_ids[c.rpc("query", "users:me")["_id"]] for c in (a, b))
+        issue_id = issue(a, project, "Race one signed human work queue attempt")
+        a.rpc("mutation", "workQueue:configure", {
+            "issueId": issue_id, "workerId": worker, "reviewerId": reviewer,
+            "dependsOn": [], "budgetMinutes": 10, "maxAttempts": 2,
+        })
+        require(issue_row(b, issue_id) is None, "the queue was replicated before the authority test")
+
+        def queue_call(path, args, op=None):
+            call = {"kind": "mutation", "path": path, "args": args}
+            if op:
+                call["opId"] = op
+            (reply,) = b.request("POST", "/api/rpc", {"calls": [call]})["results"]
+            return reply
+
+        def claim(op):
+            return queue_call("workQueue:claim", {"issueId": issue_id, "revision": 1}, op)
+
+        requests = (uuid4().hex, uuid4().hex)
+        replies = race(claim, requests, harness.timeout)
+        won = [(op, reply) for op, reply in zip(requests, replies) if reply["status"] == "success"]
+        denied = [reply.get("errorData", {}).get("code") for reply in replies if reply["status"] == "error"]
+        require(len(won) == 1 and denied == ["conflict"], f"expected one claim and one conflict, got {denied}")
+        (winner, first), = won
+        require(first["value"]["revision"] == 2 and claim(winner) == first,
+                "retrying the winning signed queue request changed its receipt")
+        require(issue_row(a, issue_id)["workQueue"]["attempts"] == 1,
+                "the authority consumed more than one queue attempt")
+        submission = {
+            "issueId": issue_id, "revision": 1, "summary": "Fixture work completed",
+            "pullRequest": "https://github.com/example/project/pull/3", "evidenceUrl": "https://example.com/evidence",
+        }
+        stale = queue_call("workQueue:submit", submission)
+        require(stale.get("errorData", {}).get("code") == "conflict", "the authority accepted a stale submission")
+        current = queue_call("workQueue:submit", {**submission, "revision": 2})
+        require(current["status"] == "success", "the current signed submission was refused")
+        a.rpc("mutation", "workQueue:review", {
+            "issueId": issue_id, "revision": 3, "accept": True, "note": "Verified",
+        })
+        harness.flush()
+        harness.wait_for_quiescence()
+        for core in (a, b):
+            require(issue_row(core, issue_id)["workQueue"]["state"] == "accepted",
+                    f"{core.name} did not project the accepted queue result")
+        return "two replica clients raced one revision; one durable attempt, stable retry and stale submit refusal"

@@ -5,7 +5,7 @@ from io import StringIO
 import time
 
 from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
-from authority_cases import native_launch_fence
+from authority_cases import human_queue_race, native_launch_fence
 from faults import OFFLINE_DELIVERY, heal, partition
 from release import release_evidence
 from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
@@ -122,6 +122,12 @@ def lifecycle(run):
 
 def ambiguous_key(harness, workspace, project):
     a, b = harness.a, harness.b
+
+    def project_visible(left):
+        view = b.rpc("query", "workspaces:get", {"workspaceId": workspace}, timeout=left)
+        return view and any(row["_id"] == project for row in view["projects"])
+
+    eventually("B's scoped project baseline before its first offline write", project_visible, harness.timeout)
     partition(harness)
     first = a.rpc("mutation", "issues:create", {"projectId": project, "title": "First claim"})
     after_first = time.time_ns() // 1_000_000
@@ -229,8 +235,10 @@ def exactly_one_start(run):
                "authority-loss and retired-ledger transfer still need hosted controls")
     run.record("stale sweep and host handoff", "blocked",
                "H2 KOB-386 has no authority forwarding for reassignment and sweep recovery")
+    run.check("human queue authority race, stable retry and stale rejection", lambda: human_queue_race(run),
+              mode="through the test seam", source="krnl-api/src/sync_host/work_queue.rs:queue_on_authority")
     run.record("human and agent work-queue attempt race", "blocked",
-               "H2 KOB-448 leaves queue claim, submit, cancel and recovery transitions local")
+               "H2 KOB-448 forwards signed human transitions; an authenticated agent race and recovery remain unwired")
     run.record("release send/delete with counted integration stand-in", "blocked",
                "H2 release link/feed/send/purge forwarding is unwired")
     run.record("duplicate GitHub imports and lost authority reply", "blocked",
