@@ -58,6 +58,7 @@ type FakeHubOptions = {
   launchDelay?: number;
   cancelPendingLaunch?: boolean;
   update?: () => number | null;
+  pollsFail?: boolean;
   onClaim?: (call: Call) => void;
 };
 
@@ -66,7 +67,7 @@ type FakeHubOptions = {
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, recover = () => false, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, cancelPendingLaunch = false, update = () => null, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, recover = () => false, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, cancelPendingLaunch = false, update = () => null, pollsFail = false, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -84,6 +85,11 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
         return;
       }
       let result: unknown = {};
+      if (b.action === 'runner_poll' && pollsFail) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Polling unavailable' } }));
+        return;
+      }
       if (b.action === 'runner_poll') {
         const next = ids.find((i) => !claimed.has(i));
         result = { runs: next ? [{ id: next, agent: 'fake@testbox', prompt: 'hello' }] : [], cancelled: cancelled() ? [id] : [], update: update() };
@@ -337,6 +343,30 @@ test.skipIf(!['linux', 'darwin'].includes(process.platform))('a reused runner PI
     await until(() => attempts >= 2);
     const first = hub.calls.find((c) => c.args.recover === true)!;
     expect(hub.calls.some((c) => c.action === 'runner_poll' && c.at > first.at && c.at < first.at + 650)).toBe(true);
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
+test('launch recovery retries while polling fails (KOB-416)', async () => {
+  let attempts = 0;
+  const hub = await fakeHub({ ids: [], pollsFail: true, recover: (res) => {
+    if (++attempts > 1) return false;
+    res.writeHead(503, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Try recovery again' } }));
+    return true;
+  } });
+  const copy = kitCopy(hub.url, () => '');
+  const launches = path.join(copy.dir, '.agent.json.krnld', 'launches');
+  fs.mkdirSync(launches, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(launches, 'old.nonce.json'), JSON.stringify({
+    id: 'old', nonce: 'nonce', scope: null, owner: 2_147_483_647, url: hub.url, device: 'testbox',
+  }), { mode: 0o600 });
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => attempts >= 2 && runner.log.includes('The run is held.'), 3000);
+    expect(hub.calls.filter((c) => c.action === 'runner_poll')).toHaveLength(1);
   } finally {
     runner.p.kill('SIGTERM');
     await runner.closed;

@@ -1090,7 +1090,7 @@ const RECOVERY_BATCH = 8;
 let launchEntries = null;
 let recovering = null;
 
-function recoverAfterPoll() {
+function recoverPendingLaunches() {
   if (recovering || stopping) return;
   recovering = recoverLaunches()
     .catch(() => say('could not read launch records; unresolved runs remain held'))
@@ -1481,7 +1481,6 @@ async function cycle() {
   const projects = Object.values(projectDirs()).some((d) => fs.existsSync(path.resolve(expandHome(d))));
   const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, authorize: true, projects });
   updateRequested(r.update);
-  recoverAfterPoll();
   replayAfterPoll();
   cancelRuns(r.cancelled);
   for (const run of r.runs) {
@@ -1723,10 +1722,13 @@ async function loop() {
   let backoff = 0;
   let wake = null;
   let link = null;
-  for (;;) {
+  const firstCycle = cycle();
+  recoverPendingLaunches();
+  if (!ONCE) setInterval(recoverPendingLaunches, IDLE_POLL_MS).unref();
+  for (let first = true;; first = false) {
     if (stopping) return;
     try {
-      await cycle();
+      await (first ? firstCycle : cycle());
       backoff = 0;
     } catch (e) {
       if (e.status === 401) {
