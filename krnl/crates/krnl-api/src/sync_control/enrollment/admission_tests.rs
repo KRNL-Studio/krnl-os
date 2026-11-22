@@ -38,6 +38,10 @@ impl TestProfile {
                         Table::Members,
                         fields(json!({"workspaceId":workspace,"userId":user,"name":"Owner","role":"owner","kind":"human"})),
                     )?;
+                    w.insert(Table::Projects, fields(json!({
+                        "workspaceId": workspace, "name": "Follow-ups", "key": "FU",
+                        "status": "active", "nextIssueNumber": 1
+                    })))?;
                     Ok(workspace)
                 }).unwrap())
             } else {
@@ -196,6 +200,13 @@ async fn sync_admission_refuses_invalid_spent_replayed_expired_revoked_or_overpo
     altered.workspace = WorkspaceId(Hash32::of(b"a different workspace"));
     assert_eq!(refusal(&a, &altered).await.1, "wrong_workspace");
     a.execute(accept(&join)).await.unwrap();
+    let state = a.host().unwrap().profile().state().unwrap();
+    let baseline: Baseline = read_meta(&a.app.store, BASELINE).unwrap().unwrap();
+    let device = join.device.card.device;
+    for scope in &baseline.scopes {
+        let expected = if scope.place == Place::Workspace { ScopeRight::View } else { ScopeRight::Edit };
+        assert_eq!(state.scope_right(&device, &v2_address(scope), scope.epoch), Some(expected));
+    }
     let replay = request(&c, &link, &person, "New Member");
     let spent = request(&c, &link, &UserKeys::create().0, "Different person");
     assert_eq!(refusal(&a, &replay).await.1, "join_device_replay");
