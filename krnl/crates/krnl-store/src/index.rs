@@ -69,6 +69,9 @@ impl Index {
             .fields
             .iter()
             .map(|path| {
+                if *path == "outstandingHold" {
+                    return Some(Value::Bool(held_run(doc)));
+                }
                 let mut segments = path.split('.');
                 let first = doc.get(segments.next()?)?;
                 segments.try_fold(first, |value, segment| value.as_object()?.get(segment)).cloned()
@@ -100,6 +103,19 @@ impl Index {
     pub(crate) fn sql_name(&self) -> String {
         format!("{}_{}", self.table.name(), self.name)
     }
+}
+
+/// TS: hub/shared/runHolds.ts. Keep the generated SQL key in schema/runs.rs in step.
+pub fn held_run(run: &Doc) -> bool {
+    let truthy = |field| match run.get(field) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
+        Some(_) => true,
+    };
+    run.get("status").and_then(Value::as_str) != Some("queued")
+        && !truthy("releasedAt")
+        && (truthy("releaseHash") || truthy("retained") || !truthy("endedAt"))
 }
 
 /// The two key columns of a field (schema/mod.rs, `key!`): its kind of value, then the value.
@@ -673,23 +689,28 @@ mod tests {
                     let mut plans = Vec::new();
                     for order in [Order::Asc, Order::Desc] {
                         for eq in 0..=index.fields.len() {
+                            // The virtual hold field has a boolean key derived from the fixture.
+                            let equal = |field: &str| if field == "outstandingHold" { json!(true) } else { json!("x") };
                             let mut range = index.all();
                             for f in &index.fields[..eq] {
-                                range = range.eq(f, "x");
+                                range = range.eq(f, equal(f));
                             }
                             match index.fields.get(eq) {
+                                Some(&"outstandingHold") => {
+                                    range = range.gte("outstandingHold", false).lte("outstandingHold", true)
+                                }
                                 Some(f) => range = range.gt(f, 1).lte(f, 9),
                                 None => range = range.gt("_creationTime", 1).lte("_creationTime", 9),
                             }
                             let pairs: Vec<(String, Value)> =
-                                index.fields[..eq].iter().map(|f| ((*f).to_owned(), json!("x"))).collect();
+                                index.fields[..eq].iter().map(|f| ((*f).to_owned(), equal(f))).collect();
                             let mut doc = json!({"_creationTime": 1, "_id": "i"});
                             for (i, field) in index.fields.iter().enumerate() {
                                 let mut field_value = &mut doc;
                                 for segment in field.split('.') {
                                     field_value = &mut field_value[segment];
                                 }
-                                *field_value = if i < eq { json!("x") } else { json!(3) };
+                                *field_value = if i < eq { equal(field) } else { json!(3) };
                             }
                             let cursor = index.cursor(doc.as_object().unwrap());
                             let (sql, params) = r.index_scan(&range, &pairs, order, Some(&cursor))?.query();

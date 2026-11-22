@@ -86,6 +86,21 @@ test('a correctly signed kit is checked, downloaded, verified and swapped in', a
   expect(pub.fetch).not.toHaveBeenCalled();
 });
 
+test('a superseded download removes staged files before journaling or swapping (KOB-483)', async () => {
+  const dir = installed();
+  const before = snapshot(dir);
+  const pub = publish('2');
+  const { manifest } = await checkForUpdate({ url: URL_ }, { dir, fetch: pub.fetch, publicKey });
+  const beforeCommit = vi.fn(() => {
+    expect(fs.readdirSync(dir).some((file) => file.endsWith('.new'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'kit.pending'))).toBe(false);
+    return false;
+  });
+  expect(await applyUpdate({ url: URL_ }, manifest, { dir, fetch: pub.fetch, beforeCommit })).toEqual({ superseded: true });
+  expect(beforeCommit).toHaveBeenCalledOnce();
+  expect(snapshot(dir)).toEqual(before);
+});
+
 test('a tampered kit.json is refused', async () => {
   const dir = installed();
   const before = snapshot(dir);

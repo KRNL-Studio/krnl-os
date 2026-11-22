@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
+use super::api::{AuthorityUpdate, Fence, Operation};
 use super::boxes::{self, RunBox, KILL_GRACE};
 use super::cwd::{inside, made, now_ms, scratch, scratch_name, touch_scratch};
 use super::js::js_slice_end;
@@ -98,6 +99,8 @@ pub struct Report {
     pub retain: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<AuthorityUpdate>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +118,10 @@ struct LaunchCancelled;
 #[derive(Debug, thiserror::Error)]
 #[error("cancelled before its runner started it")]
 struct LaunchSettled;
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct SharedLaunchRefused(anyhow::Error);
 
 impl Hub {
     /// TS: atlas-runner.mjs report. A lost report is a run stuck "running" forever, so it is
@@ -164,8 +171,34 @@ impl Hub {
         answer
     }
 
+    async fn confirm_stopped(&self, run: &Run, claim: &Claim, fence: Fence, mut report: Report) {
+        report.nonce.clone_from(&claim.nonce);
+        report.release.clone_from(&claim.release);
+        report.authority = Some(AuthorityUpdate::new(fence, None, true));
+        if self.send_final(&run.id, &report).await.is_some() {
+            self.forget_launch(&run.id, claim.nonce.as_deref().expect("a fenced claim has a nonce"));
+        }
+    }
+
+    async fn report_held(&self, id: &str, nonce: &str, fence: Fence, tail: String) {
+        tracing::info!("run {id}: reporting unconfirmed launch or termination to the authority");
+        let report = Report {
+            tail,
+            nonce: Some(nonce.to_owned()),
+            authority: Some(AuthorityUpdate::new(fence, Some(Operation::Recover), false)),
+            ..Report::default()
+        };
+        if let Some(answer) = self.send_final(id, &report).await {
+            self.settle_recovery(id, nonce, &answer);
+        }
+    }
+
     /// TS: what launch reports when it cannot start a run (`run X refused`).
     pub(super) async fn refused(&self, run: &Run, claim: &Claim, e: &anyhow::Error) {
+        if e.is::<SharedLaunchRefused>() {
+            tracing::info!("shared run {} refused: {e:#}", run.id);
+            return;
+        }
         if e.is::<LaunchHeld>() {
             tracing::info!("run {} held: {e}", run.id);
             return;
@@ -276,6 +309,7 @@ struct Entry {
     session: Mutex<resume::Session>,
     started: f64,
     nonce: String,
+    fence: Option<Fence>,
     owner: Weak<LaunchState>,
     /// TS: entry.ring, the last output, kept in memory from the terminal as it prints (`Tap`),
     /// not read back from the session's log, so a full disk cannot keep it out of the report.
@@ -398,8 +432,63 @@ async fn prompt_file(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<StdinF
     }
 }
 
+fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, mut run: Run, mut claim: Claim) -> Launch {
+    Box::pin(async move {
+        let Some(fence) = claim.nonce.as_deref().and_then(|nonce| hub.take_fence(nonce)) else {
+            return start(owner, hub, run, claim, None).await;
+        };
+
+        let nonce = claim.nonce.as_deref().expect("a fenced claim has a nonce");
+        let attempt = AuthorityUpdate::new(fence, Some(Operation::Redeem), false);
+        hub.remember_redemption(&run.id, nonce, attempt.clone())
+            .map_err(|e| SharedLaunchRefused(anyhow::anyhow!("could not keep its shared launch record: {e}")))?;
+        #[derive(Serialize)]
+        struct Redeem<'a> {
+            id: &'a str,
+            nonce: &'a str,
+            #[serde(flatten)]
+            attempt: AuthorityUpdate,
+        }
+        let permit = hub.api("run_update", &Redeem { id: &run.id, nonce, attempt }).await;
+        let grant = permit.ok().filter(|permit| permit["mayStart"] == true).and_then(|permit| {
+            let prompt = permit["prompt"].as_str()?.to_owned();
+            let granted: Claim = serde_json::from_value(permit).ok()?;
+            granted.token.as_ref().filter(|token| !token.is_empty())?;
+            Some((prompt, granted))
+        });
+        let Some((prompt, granted)) = grant else {
+            hub.report_held(
+                &run.id,
+                nonce,
+                fence,
+                "[atlas-runner] A fresh launch permit could not be confirmed. The run is held.".into(),
+            )
+            .await;
+            return Err(SharedLaunchRefused(LaunchHeld.into()).into());
+        };
+        run.prompt = prompt;
+        claim.level = granted.level;
+        claim.token = granted.token;
+        claim.release = granted.release;
+
+        match start(owner, hub.clone(), run.clone(), claim.clone(), Some(fence)).await {
+            Ok(started) => Ok(started),
+            Err(e) => {
+                let tail = format!("[atlas-runner] {e:#}");
+                if e.is::<LaunchUnconfirmed>() {
+                    hub.report_held(&run.id, nonce, fence, tail).await;
+                } else {
+                    let status = if e.is::<LaunchCancelled>() { "cancelled" } else { "failed" }.into();
+                    hub.confirm_stopped(&run, &claim, fence, Report { tail, status, ..Report::default() }).await;
+                }
+                Err(SharedLaunchRefused(e).into())
+            }
+        }
+    })
+}
+
 // TS: atlas-runner.mjs launch
-fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Launch {
+fn start(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, fence: Option<Fence>) -> Launch {
     Box::pin(async move {
         let held = claim.release.as_ref().is_some_and(|s| !s.is_empty());
         let agent = hub.mine(run.runs_as()).unwrap_or("undefined");
@@ -468,15 +557,21 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
         };
         // TS: atlas-runner.mjs launch. Only a one-time authorisation lets this claim spawn.
         let nonce = claim.nonce.as_deref().ok_or(LaunchHeld)?;
-        hub.remember_launch(&run.id, nonce, processes.scope(), None)
-            .map_err(|_| anyhow::anyhow!("could not keep its launch record"))?;
-        let permit = hub.api("run_update", &serde_json::json!({ "id": run.id, "nonce": nonce, "launch": true })).await;
-        if permit.as_ref().is_ok_and(|answer| answer["cancelled"] == true) {
-            hub.forget_launch(&run.id, nonce);
-            return Err(LaunchSettled.into());
-        }
-        if !permit.is_ok_and(|answer| answer["launched"] == true) {
-            return Err(LaunchHeld.into());
+        if fence.is_none() {
+            if hub.saved_fence(&run.id, nonce).is_some() {
+                return Err(LaunchHeld.into());
+            }
+            hub.remember_launch(&run.id, nonce, processes.scope(), None)
+                .map_err(|_| anyhow::anyhow!("could not keep its launch record"))?;
+            let permit =
+                hub.api("run_update", &serde_json::json!({ "id": run.id, "nonce": nonce, "launch": true })).await;
+            if permit.as_ref().is_ok_and(|answer| answer["cancelled"] == true) {
+                hub.forget_launch(&run.id, nonce);
+                return Err(LaunchSettled.into());
+            }
+            if !permit.is_ok_and(|answer| answer["launched"] == true) {
+                return Err(LaunchHeld.into());
+            }
         }
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
         let mut active = lock(&owner.active);
@@ -510,6 +605,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim) -> Lau
             session: Mutex::new(prepared.session),
             started,
             nonce: nonce.to_owned(),
+            fence,
             owner: Arc::downgrade(&owner),
             ring,
             secrets: claim.token.iter().cloned().chain([hub.cfg.key.clone()]).collect(),
@@ -579,13 +675,23 @@ async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
             state.last_tail.clone_from(&tail);
         }
         state.last_sent = now_ms();
-        let args = if fresh {
-            serde_json::json!({ "id": entry.run.id, "nonce": entry.nonce, "tail": tail })
-        } else {
-            serde_json::json!({ "id": entry.run.id, "nonce": entry.nonce })
-        };
         let (hub, entry) = (hub.clone(), entry.clone());
         let task = tokio::spawn(async move {
+            #[derive(Serialize)]
+            struct Progress<'a> {
+                id: &'a str,
+                nonce: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                tail: Option<String>,
+                #[serde(flatten, skip_serializing_if = "Option::is_none")]
+                authority: Option<AuthorityUpdate>,
+            }
+            let args = Progress {
+                id: &entry.run.id,
+                nonce: &entry.nonce,
+                tail: fresh.then_some(tail),
+                authority: entry.fence.map(|fence| AuthorityUpdate::new(fence, None, false)),
+            };
             match hub.api("run_update", &args).await {
                 Ok(reply) if reply.get("status").and_then(Value::as_str) == Some("cancelled") => {
                     terminate(&entry, Stop::Cancelled)
@@ -769,7 +875,22 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
             ..report.clone()
         }
     };
-    if entry.processes.scope().is_none() && (entry.held || killed.is_some()) {
+    if let Some(fence) = entry.fence {
+        let needs_cleanup = entry.processes.alive().await;
+        let scoped = entry.processes.scope().is_some();
+        // An exit code and an empty session suffice for an owner run with no cleanup to do.
+        // A foreign or interrupted run requires verified scope cleanup.
+        let clean_session = !entry.held && killed.is_none() && code.is_some() && !needs_cleanup;
+        if clean_session || (scoped && (!needs_cleanup || boxes::reap(&entry.processes, owner.timing.left_grace).await))
+        {
+            hub.confirm_stopped(&entry.run, &claim, fence, report).await;
+        } else {
+            tokio::join!(
+                hub.report_held(&entry.run.id, &entry.nonce, fence, retain().tail),
+                boxes::reap(&entry.processes, owner.timing.left_grace)
+            );
+        }
+    } else if entry.processes.scope().is_none() && (entry.held || killed.is_some()) {
         tokio::join!(
             hub.final_report(&entry.run, &claim, retain(), false),
             boxes::reap(&entry.processes, owner.timing.left_grace)

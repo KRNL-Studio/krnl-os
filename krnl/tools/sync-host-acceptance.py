@@ -2,10 +2,14 @@
 """Exercise API writes through two enrolled loopback cores using the H1 process harness."""
 
 import argparse
+import hashlib
+import http.client
+import json
 from pathlib import Path
 import runpy
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 h1 = runpy.run_path(str(Path(__file__).with_name("sync-harness.py")))
 Harness = h1["Harness"]
@@ -118,8 +122,91 @@ def scenario(binary, scratch, timeout, knowledge):
             assert title(core, offline_b) == "B offline"
         print("PASS: both HTTP APIs stayed writable during partition and converged after heal")
 
+        attachment_crosses_after_restart(harness, transport, workspace, project, timeout)
+
         if knowledge:
+            replica_source_import(harness, workspace, project)
             metadata_and_placement(harness, workspace, project)
+
+
+def raw_request(core, method, path, *, timeout, data=None, headers=None, status=200):
+    connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=timeout)
+    try:
+        connection.request(method, path, data, headers or {})
+        with connection.getresponse() as response:
+            assert response.status == status, (core.name, method, response.status, status)
+            return response.read()
+    finally:
+        connection.close()
+
+
+def attachment_crosses_after_restart(harness, transport, workspace, project, timeout):
+    a, b = harness.a, harness.b
+    page = a.rpc("mutation", "docs:create", {
+        "workspaceId": workspace, "projectId": project, "title": "Attachment transfer"
+    })
+    payload = bytes(range(251)) * 4181
+    started = a.request("POST", "/api/attachments/start", {
+        "docId": page, "name": "sync.bin", "contentType": "application/octet-stream",
+        "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()
+    }, timeout=timeout)
+    base = f'/api/attachments/{started["uploadId"]}'
+    def upload_request(method, suffix, data=None):
+        headers = {"x-atlas-upload-key": started["uploadKey"], "Authorization": f"Bearer {a._token}"}
+        return raw_request(a, method, f"{base}/{suffix}", timeout=timeout, data=data, headers=headers)
+
+    chunk = started["chunkBytes"]
+    assert chunk < len(payload) < 2 * chunk
+    upload_request("PUT", "chunk/0", payload[:chunk])
+    transport.request(a, "stop", timeout=timeout)
+    harness.restart(a)
+    transport.addresses[a.name] = transport.request(a, "start", timeout=timeout)
+    upload_request("PUT", "chunk/0", payload[:chunk])
+    upload_request("PUT", "chunk/1", payload[chunk:])
+    attachment = json.loads(upload_request("POST", "finish"))
+    storage = attachment["storageId"]
+    harness.flush()
+    assert b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == "Attachment transfer"
+
+    def fetch():
+        return transport.request(b, "fetchAttachment", timeout=timeout,
+                                 storage=storage, peer=transport.addresses[a.name])["complete"]
+
+    assert not fetch(), "a first part must stay staged"
+    transport.request(b, "stop", timeout=timeout)
+    harness.restart(b)
+    transport.addresses[b.name] = transport.request(b, "start", timeout=timeout)
+    for _ in range(8):
+        if fetch():
+            break
+    else:
+        raise AssertionError("the receiver did not resume bounded parts after restart")
+
+    files = b.rpc("query", "filesAccess:list", {"docId": page})
+    assert len(files) == 1 and files[0]["storageId"] == storage and files[0]["size"] == len(payload)
+    url = urlsplit(files[0]["url"])
+    path = url.path + ("?" + url.query if url.query else "")
+    assert raw_request(b, "GET", path, timeout=timeout) == payload
+    assert raw_request(b, "GET", path, timeout=timeout, headers={"Range": "bytes=31-103"}, status=206) == payload[31:104]
+    print("PASS: resumable upload finished after restarting A, then B resumed transfer after restart")
+
+
+def replica_source_import(harness, workspace, project):
+    a, b = harness.a, harness.b
+    # Both command clients need the current peer endpoint after the attachment restart.
+    harness.flush()
+    args = {"workspaceId": workspace, "projectId": project, "title": "Imported on the replica",
+            "markdown": "A signed source", "sourceId": "wiki:replica-import", "sourceHash": "v1"}
+    op = "replica-import-retry-0001"
+    first = b.rpc("action", "knowledge:importDocument", args, op_id=op)
+    page = first["docId"]
+    assert a.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == args["title"]
+    assert b.rpc("query", "docs:get", {"docId": page}) is None
+    assert b.rpc("action", "knowledge:importDocument", args, op_id=op)["docId"] == page
+    assert a.rpc("action", "knowledge:importDocument", args)["docId"] == page
+    harness.flush()
+    assert b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == args["title"]
+    print("PASS: a signed replica import and its retry used the same authority source page")
 
 
 def metadata_and_placement(harness, workspace, project):

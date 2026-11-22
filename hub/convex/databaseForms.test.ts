@@ -907,3 +907,35 @@ test('a question named after the Turnstile response field saves its answer separ
   const { rows } = await owner.query(api.databases.view, { databaseId, request: {} });
   expect(rows.map((row) => row.values[propertyId])).toEqual(['Without proof', 'With proof']);
 });
+
+test('an old form preserves a response-field answer or asks the person to re-enter it', async () => {
+  const { owner, databaseId, formId, form, publish, post } = await fixture();
+  const propertyId = 'cf-turnstile-response';
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: [...(await owner.query(api.databases.get, { databaseId })).database.properties,
+      { id: propertyId, name: 'Notes', type: 'text' }],
+  });
+  await owner.mutation(api.databaseForms.save, {
+    databaseId, formId, name: 'Contact us', defaults: {}, thankYou: 'Thanks',
+    fields: [...(await form()).fields, { propertyId, label: 'Notes', required: false, help: '' }],
+  });
+  const token = await publish();
+  const kind = 'application/x-www-form-urlencoded';
+  const body = new URLSearchParams({ title: 'Legacy', email: 'ok@example.com', [propertyId]: 'Kept answer' });
+  expect((await post(token, body.toString(), '192.0.2.1', kind)).status).toBe(200);
+  expect((await owner.query(api.databases.view, { databaseId, request: {} })).rows.map((row) => row.values[propertyId]))
+    .toEqual(['Kept answer']);
+
+  const calls = withTurnstile();
+  body.append(propertyId, 'proof-1');
+  const reply = await post(token, body.toString(), '192.0.2.2', kind);
+  const html = await reply.text();
+  expect(reply.status).toBe(400);
+  expect(html).toContain('Re-enter the marked answer');
+  expect(html).toContain('value="Legacy"');
+  expect(html).toContain('name="answer.cf-turnstile-response"');
+  expect(html).not.toContain('proof-1');
+  expect(calls).toEqual([]);
+  expect((await owner.query(api.databases.view, { databaseId, request: {} })).rows).toHaveLength(1);
+});

@@ -224,13 +224,13 @@ const MCP_VERSION = '2026-07-28';
 /** An agent step (`agent` or `mcp` in lib.mjs): one request with the step's key, answered as
  *  { status, body }. */
 async function callAgent(side, kind, fn, made) {
-  const { key, agent, args, params } = made ?? {};
+  const { key, agent, args, params, session } = made ?? {};
   const headers = { 'content-type': 'application/json', ...(typeof key === 'string' ? { authorization: `Bearer ${key}` } : {}) };
   let url;
   let body;
   if (kind === 'agent') {
     url = `${side.base}/api/agent`;
-    body = { agent, action: fn.slice('agentApi:'.length), args };
+    body = { agent, action: fn.slice('agentApi:'.length), args, session };
   } else {
     const method = fn.slice('mcp:'.length);
     url = `${side.base}/api/mcp`;

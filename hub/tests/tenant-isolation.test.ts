@@ -596,6 +596,16 @@ async function seed() {
       issueId: issue.id,
       expiresAt: Date.now() + 3_600_000,
     });
+    // A claimed run that still holds its device, so the list of holds has something of A's to keep back (KOB-434).
+    await ctx.db.insert('runs', {
+      workspaceId,
+      agentId: namedId,
+      requestedBy: hostId,
+      prompt: `Prompt ${CANARY}`,
+      status: 'cancelled',
+      deviceKeyId: key.id,
+      expiresAt: Date.now() + 3_600_000,
+    });
     await ctx.db.patch('issues', issue.id, {
       workQueue: {
         dependsOn: [],

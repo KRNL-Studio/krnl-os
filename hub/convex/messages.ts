@@ -269,11 +269,12 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
   if (!channel || channel.workspaceId !== me.workspaceId) fail('not_found', 'No such channel');
   await assertCanAt(ctx, me, channel, 'chat', 'comment', 'channel');
   if (channel.archivedAt) fail('bad_request', archivedText(channel));
-  // A post about an issue goes nowhere wider than the issue: its words would reach people its folder keeps out.
+  // Keep the words of a post about an issue inside its project and folder audience.
   if (a.issueId) {
     const issue = await ctx.db.get('issues', a.issueId);
     const ac = access(ctx, me);
     if (!issue || issue.workspaceId !== me.workspaceId || !(await ac.open(issue.folderId))) fail('not_found', 'No such issue');
+    if (issue.projectId !== channel.projectId) fail('bad_request', 'Post about the issue in a channel in its project, or comment on the issue.');
     if (widens(await ac.folders(), issue.folderId, channel.folderId)) {
       fail('bad_request', 'That issue is in a folder fewer people can see than this channel. Post about it in a channel in its folder, or comment on the issue.');
     }

@@ -30,6 +30,7 @@ const DIRTY_PAGE: u32 = 128;
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
 const ROLE_PATH: &str = "members:setRole";
 const ACCESS_PATH: &str = "members:setAccess";
+const IMPORT_PATH: &str = "knowledge:importDocument";
 const SCOPED_LEVELS: [(ControlFeature, &str); 4] = [
     (ControlFeature::Boards, "boards"),
     (ControlFeature::Chat, "chat"),
@@ -84,6 +85,8 @@ pub struct SyncHost {
     policy: Arc<Policy>,
     node: tokio::sync::Mutex<Option<V2Node>>,
     membership: Mutex<()>,
+    sealing: Mutex<()>,
+    command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
 }
 
 impl SyncHost {
@@ -107,6 +110,8 @@ impl SyncHost {
             policy,
             node: Default::default(),
             membership: Default::default(),
+            sealing: Default::default(),
+            command_peers: Default::default(),
         });
         *slot = Arc::downgrade(&host);
         Ok(host)
@@ -162,7 +167,8 @@ impl SyncHost {
     /// current membership graph. The shell serializes its retry scheduling and supplies addresses.
     pub async fn pull_next(self: &Arc<Self>, peer: EndpointAddr) -> Result<PullProgress> {
         let node = self.node.lock().await;
-        let progress = self.sync.pull_next(node.as_ref().context("sync transport is stopped")?, peer).await?;
+        let progress = self.sync.pull_next(node.as_ref().context("sync transport is stopped")?, peer.clone()).await?;
+        self.command_peers.lock().unwrap().insert(peer.id, peer);
         let host = self.clone();
         tokio::task::spawn_blocking(move || host.policy.publish(Scopes::default())).await??;
         Ok(progress)
@@ -171,6 +177,10 @@ impl SyncHost {
     /// Seal one complete application transaction. Repeat until it returns None, using the
     /// shell's usual scheduler budget. A transient failure leaves a durable scan checkpoint.
     pub fn seal_next(&self) -> Result<Option<usize>> {
+        let _sealing = self.sealing.lock().unwrap();
+        if self.publish_local_attachments()? {
+            return Ok(Some(0));
+        }
         self.sync.seal_outbox()
     }
 
@@ -491,6 +501,16 @@ fn signed_state(profile: &Profile, workspace: &TypedRowId) -> Result<State> {
 }
 
 fn doc_scope(read: &Read, state: &State, workspace: &TypedRowId, location: &crate::access::Place) -> AppResult<Scope> {
+    feature_scope(read, state, workspace, location, Feature::Docs)
+}
+
+fn feature_scope(
+    read: &Read,
+    state: &State,
+    workspace: &TypedRowId,
+    location: &crate::access::Place,
+    feature: Feature,
+) -> AppResult<Scope> {
     let controls = state.shared_controls().ok_or_else(authority_unavailable)?;
     let project = location.project_id.as_ref().map(|id| TypedRowId::new(Table::Projects, id.clone())).transpose()?;
     let mut place = project.map_or(Place::Workspace, Place::Project);
@@ -522,16 +542,20 @@ fn doc_scope(read: &Read, state: &State, workspace: &TypedRowId, location: &crat
     if let Some(restricted) = restricted {
         place = restricted;
     }
-    let mut scope = Scope { workspace: workspace.clone(), place, feature: Feature::Docs, epoch: 1 };
+    let mut scope = Scope { workspace: workspace.clone(), place, feature, epoch: 1 };
     scope.epoch = controls.policies.get(&v2_address(&scope)).ok_or_else(authority_unavailable)?.epoch;
     Ok(scope)
 }
 
 pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -> Value {
     let calls = crate::rpc::calls_of(&body);
-    let is_member_change =
-        |call: &Value| call["kind"] == "mutation" && matches!(call["path"].as_str(), Some(ROLE_PATH | ACCESS_PATH));
-    if !calls.iter().any(is_member_change) {
+    let is_signed_call = |call: &Value| {
+        matches!(
+            (call["kind"].as_str(), call["path"].as_str()),
+            (Some("mutation"), Some(ROLE_PATH | ACCESS_PATH)) | (Some("action"), Some(IMPORT_PATH))
+        )
+    };
+    if !calls.iter().any(is_signed_call) {
         return crate::rpc::handle_as(app, caller, body).await;
     }
     let host = app.sync.0.lock().unwrap().upgrade();
@@ -543,7 +567,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
     let mut signed = Vec::new();
     let mut normal = Vec::new();
     for (index, call) in calls.into_iter().enumerate() {
-        if is_member_change(&call) {
+        if is_signed_call(&call) {
             signed.push((index, call));
         } else {
             normal.push((index, call));
@@ -574,7 +598,17 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
         let host = host.clone();
         let caller = caller.clone();
         let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-        let path = call["path"].as_str().expect("selected member change").to_owned();
+        let path = call["path"].as_str().expect("selected signed call").to_owned();
+        if path == IMPORT_PATH {
+            let request = op.as_deref().map_or_else(rand::random, |op| {
+                krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
+            });
+            results[index] = host
+                .forward_command(caller, authority_transport::Command::Import { args }, request)
+                .await
+                .unwrap_or_else(|error| error.to_result());
+            continue;
+        }
         results[index] =
             match tokio::task::spawn_blocking(move || host.change_member(&caller, &path, args, op.as_deref())).await {
                 Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
@@ -857,6 +891,31 @@ impl ProfilePolicy for Policy {
         computed_cell(read, candidate, key)
     }
 
+    fn attachment_scope(&self, read: &Read, storage: &TypedRowId) -> Option<Scope> {
+        self.local_attachment_scope(read, storage).ok().flatten()
+    }
+
+    fn read_blob_part(
+        &self,
+        read: &Read,
+        blob: &krnl_sync::blob_transfer::VerifiedBlob<'_>,
+        offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>> {
+        crate::storage::read_sync_blob_part(read, blob.manifest().storage.id(), offset, size)
+    }
+
+    fn stage_blob_part(
+        &self,
+        store: &Store,
+        blob: &krnl_sync::blob_transfer::VerifiedBlob<'_>,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.stage_attachment(store, blob, Some((offset, bytes)))?;
+        Ok(())
+    }
+
     fn committed(&self, writes: Scopes) {
         if let Err(error) = self.publish(writes) {
             tracing::error!("sync projections remain pending: {error:#}");
@@ -1044,3 +1103,6 @@ fn drop_doc_links(w: &Write, id: &str) -> Result<()> {
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
+
+mod authority_transport;
+mod blobs;

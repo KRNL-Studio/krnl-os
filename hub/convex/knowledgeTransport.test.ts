@@ -504,6 +504,9 @@ test('exports include owned attachment metadata and canonicalize only recognized
     }),
   );
   const oldUrl = `http://localhost:5173/api/storage/transport-attachment?storageId=${storageId}&token=expired-token`;
+  const localUrl = `/api/storage/transport-attachment?storageId=${storageId}`;
+  const placeholderHost = `//archive.invalid${localUrl}`;
+  const backslashHost = `/\t\\archive.invalid${localUrl}`;
   const blocks = [
     { id: 'image', type: 'image', props: { url: oldUrl, caption: `Literal ${oldUrl}` } },
     {
@@ -514,6 +517,9 @@ test('exports include owned attachment metadata and canonicalize only recognized
     { id: 'external', type: 'video', props: { url: 'https://example.com/video', caption: 'External media' } },
     // Another site's address that starts with a slash is not this page's file.
     { id: 'elsewhere', type: 'video', props: { url: `//foreign.invalid/api/storage/transport-attachment?storageId=${storageId}` } },
+    { id: 'placeholder-host', type: 'video', props: { url: placeholderHost } },
+    { id: 'backslash-host', type: 'video', props: { url: backslashHost } },
+    { id: 'local', type: 'video', props: { url: localUrl } },
   ];
   await owner.action(internal.docsNode.writeDocument, { docId: page.id, blocks, expectedRevision: page.revision });
   await owner.mutation(api.docs.update, { docId: page.id, archived: true });
@@ -547,6 +553,9 @@ test('exports include owned attachment metadata and canonicalize only recognized
       { id: 'download', content: [{ href: `atlas://file/${storageId}` }, { text: `Literal ${oldUrl}` }] },
       { id: 'external', props: { url: 'https://example.com/video' } },
       { id: 'elsewhere', props: { url: `//foreign.invalid/api/storage/transport-attachment?storageId=${storageId}` } },
+      { id: 'placeholder-host', props: { url: placeholderHost } },
+      { id: 'backslash-host', props: { url: backslashHost } },
+      { id: 'local', props: { url: `atlas://file/${storageId}` } },
     ]);
     expect(docs[0].markdown).toContain(`atlas://file/${storageId}`);
   });

@@ -143,6 +143,78 @@ impl Enrolled {
     }
 }
 
+#[tokio::test]
+async fn ordinary_shared_database_rows_use_native_origins() {
+    let f = Enrolled::new().await;
+    let database = call(
+        &f.a,
+        "mutation",
+        "databases:create",
+        json!({"workspaceId":f.workspace,"projectId":f.project,"name":"Rows",
+               "properties":[{"id":"title","name":"Title","type":"title"}]}),
+    )
+    .await["value"]
+        .clone();
+    let added = call(
+        &f.a,
+        "mutation",
+        "databases:rowsAdd",
+        json!({"databaseId":database,"keyProperty":"title","rows":[{"title":"ordinary"},{"title":"ordinary"}]}),
+    )
+    .await["value"]
+        .clone();
+    let ids = added["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    f.round().await;
+    let row = call(&f.b, "query", "databases:row", json!({"databaseId":database,"rowId":ids[0]})).await;
+    assert_eq!(row["value"]["values"]["title"], "ordinary");
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn shared_form_definitions_sync_with_device_local_actors_and_tokens() {
+    let f = Enrolled::new().await;
+    let database = call(
+        &f.a,
+        "mutation",
+        "databases:create",
+        json!({"workspaceId":f.workspace,"projectId":f.project,"name":"Forms",
+               "properties":[{"id":"title","name":"Title","type":"title"}]}),
+    )
+    .await["value"]
+        .clone();
+    let input = |name: &str| {
+        json!({
+            "databaseId":database, "name":name, "fields":[
+                {"propertyId":"title","label":"Title","help":"","required":true}
+            ],"defaults":{},"thankYou":"Thanks",
+        })
+    };
+    let form = call(&f.a, "mutation", "databaseForms:save", input("Shared form")).await["value"].clone();
+    f.round().await;
+    let mut changed = input("Renamed on the peer");
+    changed["formId"] = form.clone();
+    call(&f.b, "mutation", "databaseForms:save", changed).await;
+    call(&f.a, "mutation", "databaseForms:publish", json!({"databaseId":database,"formId":form,"enabled":true})).await;
+    f.round().await;
+
+    let list_a = call(&f.a, "query", "databaseForms:list", json!({"databaseId":database})).await;
+    let list_b = call(&f.b, "query", "databaseForms:list", json!({"databaseId":database})).await;
+    assert_eq!(list_a["value"][0]["name"], "Renamed on the peer");
+    assert_eq!(list_b["value"][0]["name"], "Renamed on the peer");
+    assert_eq!(list_b["value"][0]["enabled"], true);
+    assert!(list_a["value"][0]["token"].is_string());
+    assert!(list_b["value"][0].get("token").is_none());
+    let actor = list_b["value"][0]["actorId"].as_str().unwrap();
+    assert_eq!(f.b.store.read(|r| r.get(Table::Members, actor)).unwrap().unwrap()["kind"], "human");
+
+    call(&f.b, "mutation", "databaseForms:remove", json!({"databaseId":database,"formId":form})).await;
+    let member = f.b.store.read(|r| r.get(Table::Members, actor)).unwrap().unwrap();
+    assert_ne!(member.get("removed"), Some(&Value::Bool(true)));
+    f.stop().await;
+}
+
 fn seal(host: &SyncHost) {
     for _ in 0..128 {
         if host.seal_next().unwrap().is_none() {

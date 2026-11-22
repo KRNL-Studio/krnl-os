@@ -21,8 +21,8 @@ export const by = (person, s) => [...s.slice(0, 5), person];
 export const signIn = (person) =>
   by(person, m('users:ensure', (s) => ({ name: s.caller.name, email: s.caller.email }), `signedIn:${person}`));
 
-/** One call to the agent API as an agent makes it: POST /api/agent { agent, action, args }, with the
- *  key `args(state)` names as a bearer. `args(s)` gives { key, agent, args }; with no key, none is
+/** One call to the agent API as an agent makes it: POST /api/agent { agent, action, args, session }, with the
+ *  key `args(state)` names as a bearer. `args(s)` gives { key, agent, args, session }; with no key, none is
  *  sent. Counted under agentApi, and compared as { status, body }. */
 export const agent = (action, args, keep, pick) => step('agent', `agentApi:${action}`, args, keep, pick);
 /** One JSON-RPC request to the MCP server (POST /api/mcp), without a handshake, as a current client
@@ -85,6 +85,7 @@ export const NAMES = {
   10160: 'docEdits',
   10171: 'issueDescriptions',
   10194: 'issueViews',
+  10280: 'liveSessions',
 };
 
 export function tableOf(id) {
@@ -299,6 +300,16 @@ export function answerOf(result, name, path) {
       && out.value && typeof out.value === 'object' && !Array.isArray(out.value)) {
     for (const key of ['startedAt', 'finishedAt']) {
       if (typeof out.value[key] === 'number' && Number.isFinite(out.value[key])) out.value[key] = '<time>';
+    }
+  }
+  // A device's sessions are stamped by this backend's clock when its agent checks in. Only these rows:
+  // the same names elsewhere are import jobs, caller cells or run times, which are compared as they are.
+  if (path === 'liveSessions:mine' && result.status === 'success' && Array.isArray(result.value)) {
+    for (const [i, row] of result.value.entries()) {
+      if (row == null || typeof row !== 'object') continue;
+      for (const key of ['startedAt', 'lastSeenAt']) {
+        if (typeof row[key] === 'number' && Number.isFinite(row[key])) out.value[i][key] = '<time>';
+      }
     }
   }
   if (path === 'agentLive:feed' && result.status === 'success' && Array.isArray(result.value)) {
