@@ -38,6 +38,7 @@ use crate::scope::Scope;
 use crate::seal::{self, Batch, BatchHeader, Refusal};
 use crate::store::SyncDb;
 
+mod imported_source;
 pub mod welcome_v2;
 pub use v2::{ProfilePolicy, PullProgress, V2Profile};
 
@@ -422,6 +423,18 @@ impl Profile {
         license: Option<License>,
         row: Option<&str>,
     ) -> Result<RecoveryWords> {
+        self.create_workspace_checked(name, person, device_name, license, row, false)
+    }
+
+    fn create_workspace_checked(
+        &self,
+        name: &str,
+        person: &str,
+        device_name: &str,
+        license: Option<License>,
+        row: Option<&str>,
+        scoped_import: bool,
+    ) -> Result<RecoveryWords> {
         let _busy = self.busy.lock().unwrap();
         self.legacy_only()?;
         if self.workspace()?.is_some() {
@@ -431,7 +444,7 @@ impl Profile {
             Some(row) => Some(self.origin_of(row)?),
             None => None,
         };
-        self.store.read(|r| no_other_workspace(r.conn(), row))?;
+        self.store.read(|r| imported_source::check_source_workspace(r, row, scoped_import))?;
         let (user, words) = UserKeys::create();
         let first = genesis(name, &user, person, self.card(user.id(), device_name)?, now_ms(), license, origin);
         drop(user);
@@ -1298,7 +1311,13 @@ mod v2 {
                 self.profile.workspace()?.is_none_or(|existing| existing == workspace),
                 "another workspace is pinned"
             );
-            self.profile.store.read(|r| no_other_workspace(r.conn(), Some(pin.workspace_row.id())))?;
+            self.profile.store.read(|r| {
+                super::imported_source::check_source_workspace(
+                    r,
+                    Some(pin.workspace_row.id()),
+                    manifest.archive_people_format(),
+                )
+            })?;
             let intent = SourceIntent { workspace, manifest: pin.baseline.0, entries: entries.to_vec() };
             self.db().kv_set(SOURCE_INTENT, &postcard::to_stdvec(&intent)?)?;
             self.boundary(Boundary::BeforeSource)?;
