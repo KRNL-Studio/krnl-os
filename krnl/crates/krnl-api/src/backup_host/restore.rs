@@ -6,6 +6,7 @@ use krnl_sync::backup::{export::Attachment, restore::RestoreTrust};
 use serde_json::json;
 
 use super::{BackupHost, Transport};
+use crate::functions::fields;
 use crate::storage;
 
 impl<T: Transport> BackupHost<'_, T> {
@@ -17,7 +18,7 @@ impl<T: Transport> BackupHost<'_, T> {
             RestoreTrust { pin: self.pin, activation },
             words,
             device_name,
-            publish_attachments,
+            (publish_attachments, project_restored_owner),
         )
         .await
     }
@@ -28,6 +29,50 @@ impl<T: Transport> BackupHost<'_, T> {
         let status = self.refresh().await?;
         self.host.enrollment().with_backup_authority(status, false, effect)
     }
+}
+
+fn project_restored_owner(write: &Write<'_>, state: &State) -> Result<()> {
+    let controls = state.shared_controls().context("restored workspace policy is unavailable")?;
+    let workspace = &controls.bootstrap.as_ref().context("restored workspace pin is missing")?.workspace_row;
+    let owner = controls.backup.as_ref().context("restored backup witness is missing")?.owner;
+    let signed = state
+        .member(&owner)
+        .filter(|member| member.role == krnl_identity::Role::Owner)
+        .context("restored owner is missing")?;
+    let user = controls.bindings.get(&owner).context("restored owner binding is missing")?;
+    write.project_locally(|write| {
+        let filters = [("workspaceId", json!(workspace)), ("userId", json!(user))];
+        let member = if let Some(existing) = crate::access::unique(write, Table::Members, &filters)? {
+            ensure!(
+                (existing.get("kind").is_none() || existing["kind"] == "human")
+                    && existing["role"] == "owner"
+                    && existing.get("removed").and_then(serde_json::Value::as_bool) != Some(true),
+                "restored membership does not match the signed owner"
+            );
+            let id = existing["_id"].as_str().context("restored membership ID is missing")?;
+            if existing.get("kind").is_none() || existing.get("name").is_none() {
+                write.patch(Table::Members, id, fields(json!({"kind": "human", "name": signed.card.name})))?;
+            }
+            id.to_owned()
+        } else {
+            // Replace this owner-only fallback with the shared membership projection
+            // when the admission branch lands.
+            write.insert(
+                Table::Members,
+                fields(json!({
+                    "workspaceId": workspace, "kind": "human", "userId": user,
+                    "name": signed.card.name, "role": "owner",
+                })),
+            )?
+        };
+        write.conn().execute(
+            "update _storage set doc = json_set(doc, '$.owner', ?2)
+                 where doc ->> '$.workspaceId' = ?1 and doc ->> '$.syncBlobManifest' is not null
+                   and doc ->> '$.owner' is null",
+            (workspace, member),
+        )?;
+        Ok(())
+    })
 }
 
 fn publish_attachments(write: &Write<'_>, state: &State, files: &[Attachment]) -> Result<()> {

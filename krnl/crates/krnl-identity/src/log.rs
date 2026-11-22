@@ -1001,6 +1001,7 @@ pub struct State {
     pub invites: BTreeMap<SignPub, InviteState>,
     pub cuts: BTreeMap<(DeviceId, Vec<u8>), Cut>,
     membership_cuts: BTreeMap<(DeviceId, Vec<u8>), Vec<Cut>>,
+    witnessed_device_removals: BTreeSet<DeviceId>,
     pub controls: Controls,
     /// The removals that took effect, per person: a person removed can be admitted again only by an
     /// admit that follows every one of them.
@@ -1093,6 +1094,11 @@ impl State {
     /// All distinct accepted membership cuts for this stream. V2 intersects their exact prefixes.
     pub fn membership_cuts(&self, device: DeviceId, stream: Vec<u8>) -> &[Cut] {
         self.membership_cuts.get(&(device, stream)).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// Receipted backup removals carry stream cuts in the signed control chain.
+    pub fn witnessed_device_removal(&self, device: &DeviceId) -> bool {
+        self.witnessed_device_removals.contains(device)
     }
 
     /// Whether this version understands enough of the log to act on it.
@@ -1681,6 +1687,7 @@ impl<'a> Graph<'a> {
                 invites: BTreeMap::new(),
                 cuts: BTreeMap::new(),
                 membership_cuts: BTreeMap::new(),
+                witnessed_device_removals: BTreeSet::new(),
                 controls: Controls::default(),
                 removals: BTreeMap::new(),
                 heads: vec![],
@@ -2274,6 +2281,7 @@ fn checked_witnessed(
                             let removed = next.devices.get_mut(&old).expect("known live device");
                             removed.removed = true;
                             removed.removed_by = Some(hash);
+                            next.witnessed_device_removals.insert(old);
                         }
                         next.controls.authority = Some(AuthorityEpoch {
                             device: device.card.device,
@@ -2308,6 +2316,7 @@ fn checked_witnessed(
                         let removed = next.devices.get_mut(device).expect("known live device");
                         removed.removed = true;
                         removed.removed_by = Some(hash);
+                        next.witnessed_device_removals.insert(*device);
                         (ReceiptKind::Control, None)
                     }
                     backup::Change::Activate(_) => unreachable!("handled above"),

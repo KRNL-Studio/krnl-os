@@ -126,7 +126,7 @@ fn source(host: &SyncHost) -> Result<Source> {
         let member = write.insert(
             Table::Members,
             fields(json!({
-                "workspaceId": workspace, "userId": user, "role": "owner"
+                "workspaceId": workspace, "userId": user, "kind": "human", "name": "Owner", "role": "owner"
             })),
         )?;
         let board = write.insert(Table::Boards, fields(json!({"workspaceId": workspace, "name": "Original"})))?;
@@ -202,6 +202,21 @@ fn source(host: &SyncHost) -> Result<Source> {
     Ok(Source { workspace, words, board, storage, path })
 }
 
+async fn board_read(app: &Arc<App>, board: &str) -> Result<serde_json::Value> {
+    let result = crate::sync_host::dispatch_rpc(
+        app.clone(),
+        app.identity.clone(),
+        json!({"calls": [{"kind": "query", "path": "boards:load", "args": {"boardId": board}}]}),
+    )
+    .await;
+    let result = &result["results"][0];
+    ensure!(result["status"] == "success", "the normal board query failed: {result}");
+    let mut board = result["value"].as_object().context("the normal board query had no data")?.clone();
+    // The app creates a local membership handle for the same restored principal.
+    ensure!(board.remove("me").is_some(), "the normal board query did not identify the owner");
+    Ok(serde_json::Value::Object(board))
+}
+
 #[tokio::test]
 async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let service = Hosted::start()?;
@@ -214,6 +229,7 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let activation = client.activate(&source.words, vec![]).await?;
     let keys = BackupKeys::generate(&source.words, source.workspace);
     app.store.write(|write| write.patch(Table::Boards, &source.board, fields(json!({"name":"Checkpoint name"}))))?;
+    let expected = board_read(&app, &source.board).await?;
     *transport.lose_reply.lock().unwrap() = Some("/checkpoint/commit");
     assert!(client.checkpoint(&keys).await.is_err());
     assert!(host.enrollment().pending_backup_upload()?.is_some());
@@ -254,6 +270,7 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let board =
         stage_app.store.read(|read| read.get(Table::Boards, &source.board))?.context("restored board missing")?;
     assert_eq!(board["name"], json!("Checkpoint name"));
+    assert_eq!(board_read(&stage_app, &source.board).await?, expected);
     assert_eq!(
         stage_app.store.read(|read| storage::read_sync_blob_part(read, &source.storage, 0, 32))?,
         b"verified board file"

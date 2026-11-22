@@ -273,7 +273,10 @@ impl V2Profile {
             .collect()
     }
 
-    pub(crate) fn activate_backup_restore(&self) -> Result<()> {
+    pub(crate) fn activate_backup_restore(
+        &self,
+        project_owner: impl FnOnce(&Write<'_>, &State) -> Result<()>,
+    ) -> Result<()> {
         let _gate = self.profile.busy.lock().unwrap();
         let (state, _) = self.graph()?;
         let pin = WelcomeV2::from_state(&state, self.profile.device.id())?;
@@ -296,7 +299,8 @@ impl V2Profile {
                 "backup baseline cannot activate"
             );
             tx.activate_baseline_v2(pin.baseline.0, self.profile.device.id().0 .0)?;
-            sign_in::bind(tx, &self.profile.token, pin.user_row.id(), Via::Sync)
+            sign_in::bind(tx, &self.profile.token, pin.user_row.id(), Via::Sync)?;
+            project_owner(tx, &state)
         })?;
         self.db().kv_set("workspace", &postcard::to_stdvec(&pin.workspace)?)?;
         self.reconcile()

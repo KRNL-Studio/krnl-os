@@ -52,7 +52,10 @@ pub async fn restore<T: Transport>(
     trust: RestoreTrust,
     words: &RecoveryWords,
     device_name: &str,
-    publish_files: impl FnOnce(&Write<'_>, &State, &[Attachment]) -> Result<()>,
+    project: (
+        impl FnOnce(&Write<'_>, &State, &[Attachment]) -> Result<()>,
+        impl FnOnce(&Write<'_>, &State) -> Result<()>,
+    ),
 ) -> Result<()> {
     sync.check_backup_restore_target()?;
     let RestoreTrust { pin, activation } = trust;
@@ -112,7 +115,7 @@ pub async fn restore<T: Transport>(
             witness.activation == activation && witness.receipt_key == pin && witness.receipt == lease.receipt,
             "backup checkpoint differs from the kit or witnessed control head"
         );
-        let proposal = sync.replay_backup(&snapshot, point, &owner, device_name, publish_files)?;
+        let proposal = sync.replay_backup(&snapshot, point, &owner, device_name, project.0)?;
         journal.finalizing = Some(Finalizing { entry: entry.clone(), proposal });
         journal.save(sync)?;
     }
@@ -158,5 +161,5 @@ pub async fn restore<T: Transport>(
     }
     let status = client.status(fresh, None, sync.backup_floors()?).await?;
     sync.remember_backup_status(&status)?;
-    sync.activate_backup_restore()
+    sync.activate_backup_restore(project.1)
 }
