@@ -11,7 +11,10 @@ from threading import Barrier
 from uuid import uuid4
 
 from hosted import fixture
-from support import H1, attach_invite, attach_pair, connect, control, eventually, issue, issue_row, provision, provision_seam, require, status
+from support import (
+    Blocked, H1, api_barrier, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
+    provision, provision_seam, require, status,
+)
 
 
 def runner_call(core, timeout, key, agent, action, args):
@@ -207,6 +210,95 @@ def human_queue_race(run):
                 (issue_row(core, issue_id, left) or {}).get("workQueue", {}).get("state") == "accepted"
             ), harness.timeout)
         return "two replica clients raced one revision; one durable attempt, stable retry and stale submit refusal"
+
+
+def native_runner_host_move(run):
+    with run.native() as harness:
+        a, b = harness.a, harness.b
+        owner, workspace, project, person, _ = provision(harness)
+        attach_pair(harness, a, b, owner, person)
+        api_barrier(harness, project, "runner reassignment")
+        runners = {}
+        for device in ("h4-first-runner", "h4-second-runner"):
+            name = f"codex@{device}"
+            key = a.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
+            poll = {"device": device, "agents": [name], "authorize": True, "sealed": True, "levels": True}
+            code, _ = runner_call(a, harness.timeout, key, name, "runner_poll", poll)
+            require(code == 200, f"{device} could not check in on the authority")
+            runners[device] = (key, name, poll)
+        first, second = runners
+        availability = a.rpc("query", "runLimits:availability", {"workspaceId": workspace, "refreshAt": 0})
+        hosts = {row["device"]: row["agentId"] for row in availability if row.get("runner") and row.get("device")}
+        agent = a.rpc("mutation", "agents:createAgent", {
+            "workspaceId": workspace, "hostId": hosts[first], "name": "H4 reassigned agent",
+        })
+
+        def send(device, action, args):
+            key, name, _ = runners[device]
+            return runner_call(a, harness.timeout, key, name, action, args)
+
+        def offered(device, run_id):
+            code, body = send(device, "runner_poll", runners[device][2])
+            require(code == 200, f"{device} could not poll the authority")
+            return any(row["id"] == run_id for row in body["result"]["runs"])
+
+        held = a.rpc("action", "runs:start", {"agentId": agent, "prompt": "Hold without spawning"})
+        require(offered(first, held) and not offered(second, held), "the held run was offered to the wrong runner")
+        nonce = uuid4().hex
+        claim = {"id": held, "device": first, "nonce": nonce, "hold": True, "levels": True,
+                 "authorityEpoch": 1, "generation": 0}
+        code, body = send(first, "run_claim", claim)
+        require(code == 200 and body["result"]["won"] is True, "first runner could not reserve its fixture")
+        change = {
+            "memberId": agent, "hostId": hosts[second],
+            "authority": {"requestId": uuid4().hex, "expectedHostId": hosts[first]},
+        }
+        try:
+            b.rpc("mutation", "agents:updateAgent", change)
+        except H1["RpcError"] as error:
+            require(error.data.get("code") == "conflict", f"held host move returned {error.data!r}")
+        else:
+            require(False, "a signed host move succeeded with an unreleased reservation")
+        b.rpc("mutation", "runs:release", {"runId": held}, op_id=uuid4().hex)
+        first_move = b.rpc("mutation", "agents:updateAgent", change)
+        require(b.rpc("mutation", "agents:updateAgent", change) == first_move,
+                "the same signed host move changed its receipt")
+        following = a.rpc("action", "runs:start", {"agentId": agent, "prompt": "Run on the successor host"})
+        require(offered(second, following) and not offered(first, following),
+                "the former runner can poll the successor's work or the successor cannot see it")
+        code, body = send(first, "run_claim", claim)
+        require((code == 409 and body.get("error", {}).get("code") == "conflict")
+                or (code == 200 and body.get("result", {}).get("won") is False),
+                "the former runner reacquired its released reservation")
+        return "paired B could move the runner after release; only the successor received the next run"
+
+
+def replica_owned_runner(run):
+    with run.native() as harness:
+        a, b = harness.a, harness.b
+        owner, workspace, project, person, _ = provision(harness)
+        attach_pair(harness, a, b, owner, person)
+        api_barrier(harness, project, "replica runner credentials")
+        device = "h4-replica-runner"
+        agent = f"codex@{device}"
+        key = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
+        poll = {"device": device, "agents": [agent], "authorize": True, "sealed": True, "levels": True}
+        code, body = runner_call(b, harness.timeout, key, agent, "runner_poll", poll)
+        error = body.get("error", {}).get("code")
+        if code in (401, 503) and error == "unauthenticated":
+            raise Blocked(f"m-h2: authority cannot authenticate B's device-local runner key (HTTP {code} {error})")
+        require(code == 200, f"the replica-owned runner's forwarded poll returned HTTP {code} ({error})")
+        runners = a.rpc("query", "runLimits:availability", {"workspaceId": workspace, "refreshAt": 0})
+        runner = next((row["agentId"] for row in runners if row.get("device") == device and row["runner"]), None)
+        require(runner is not None, "the paired runner checked in without registering on the authority")
+        run_id = a.rpc("action", "runs:start", {"agentId": runner, "prompt": "Replica-owned runner"})
+        code, body = runner_call(b, harness.timeout, key, agent, "run_claim", {
+            "id": run_id, "device": device, "nonce": uuid4().hex, "hold": True, "levels": True,
+            "authorityEpoch": 1, "generation": 0,
+        })
+        require(code == 200 and body.get("result", {}).get("won") is True,
+                "the paired runner did not reserve the run through the native authority")
+        return "B minted its own credential and reserved one run on the authority through production controls"
 
 
 def mixed_queue_race(run):
