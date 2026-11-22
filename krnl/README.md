@@ -59,16 +59,14 @@ folder, and exits with code 1 once the dialog is answered. Unattended runs set `
 (as `tools/smoke.mjs` and `tools/startup.mjs` do, and `--smoke` implies it): the app then prints the
 message and the error to stderr and exits 1 at once, with no dialog to wait on.
 
-The packages, as the Desktop release workflow builds them (`.github/workflows/krnl-release.yml`):
-a `.deb` and an AppImage on Ubuntu 22.04, and one `.dmg` holding the Apple silicon and Intel builds.
-Each is then installed on a clean runner and opened with `tools/smoke.mjs --installed`, and the
-pictures of its window are kept with the run. A tag `app-v*` runs it and publishes the packages as a
-prerelease (test builds, while the update key is a throwaway), as does a pull request that changes
-`tauri.conf.json`, the icons or the workflow (without publishing), or Actions, Desktop release, Run
-workflow. The
-`.dmg` is signed ad hoc and not notarised until there is an Apple Developer account, so a Mac that
-downloaded it refuses the first launch: open it once, then System Settings, Privacy & Security,
-Open Anyway. Locally, on Linux:
+The Desktop release workflow builds a `.deb` and an AppImage on Ubuntu 22.04 and a universal
+`.dmg` for Apple silicon and Intel. CI installs and opens each package and keeps a picture. The Apple
+job signs the app and disk image with the Developer ID, notarises both and staples both tickets.
+A pull request or branch dispatch can rehearse these jobs. A pushed `app-v*` tag also signs the
+update packages with KRNL's release key, publishes them and tests the live update. The
+[release runbook](../docs/release-runbook.md) has the checks and commands.
+
+Locally, on Linux:
 
 ```bash
 (cd ../hub && npm run build:desktop)
