@@ -420,16 +420,28 @@ pub(crate) fn move_runner_from_signed_member(ctx: &Ctx, w: &Write, a: Value, mem
     update_agent_for(ctx, w, a, Some(member))
 }
 
+pub(crate) fn authorize_signed_runner_move(ctx: &Ctx, r: &Read, member_id: &str, member: &Doc) -> AppResult<()> {
+    id_arg(member_id, Table::Members, "memberId")?;
+    let agent = named_agent_for_update(r, member_id)?;
+    if str_of(&agent, "workspaceId") != str_of(member, "workspaceId") {
+        return Err(AppError::forbidden());
+    }
+    assert_can(ctx, r, member, None, Feature::Agents, Level::Edit)
+}
+
+fn named_agent_for_update(r: &Read, member_id: &str) -> AppResult<Doc> {
+    r.get(Table::Members, member_id)?
+        .filter(|m| str_of(m, "kind") == "agent" && truthy(agent_field(m, "hostId")))
+        .ok_or_else(|| fail("not_found", "No such named agent"))
+}
+
 fn update_agent_for(ctx: &Ctx, w: &Write, a: Value, as_member: Option<&Doc>) -> AppResult<Value> {
     let UpdateArgs { member_id, instructions, host_id, authority } = args(a)?;
     id_arg(&member_id, Table::Members, "memberId")?;
     if let Some(h) = &host_id {
         id_arg(h, Table::Members, "hostId")?;
     }
-    let agent = w.get(Table::Members, &member_id)?;
-    let Some(agent) = agent.filter(|m| str_of(m, "kind") == "agent" && truthy(agent_field(m, "hostId"))) else {
-        return Err(fail("not_found", "No such named agent"));
-    };
+    let agent = named_agent_for_update(w, &member_id)?;
     let workspace_id = str_of(&agent, "workspaceId");
     let signed;
     let me = match as_member {
