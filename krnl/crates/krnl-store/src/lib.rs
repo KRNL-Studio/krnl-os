@@ -38,7 +38,7 @@ use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
 
 pub use docs::{refuse_nul, strip_nul, CapturedV2Mutation, Doc, Order, Page, Tracked};
-pub use index::{Cursor, Index, IndexRange};
+pub use index::{held_run, Cursor, Index, IndexRange};
 pub use numbers::{
     ASSIGNMENT as ISSUE_NUMBER_ASSIGNMENT, ISSUED as ISSUE_NUMBER_ISSUED, REDIRECT as ISSUE_NUMBER_REDIRECT,
 };

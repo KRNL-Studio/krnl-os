@@ -69,6 +69,9 @@ impl Index {
             .fields
             .iter()
             .map(|path| {
+                if *path == "outstandingHold" {
+                    return Some(Value::Bool(held_run(doc)));
+                }
                 let mut segments = path.split('.');
                 let first = doc.get(segments.next()?)?;
                 segments.try_fold(first, |value, segment| value.as_object()?.get(segment)).cloned()
@@ -100,6 +103,19 @@ impl Index {
     pub(crate) fn sql_name(&self) -> String {
         format!("{}_{}", self.table.name(), self.name)
     }
+}
+
+/// TS: hub/shared/runHolds.ts. Keep the generated SQL key in schema/runs.rs in step.
+pub fn held_run(run: &Doc) -> bool {
+    let truthy = |field| match run.get(field) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
+        Some(_) => true,
+    };
+    run.get("status").and_then(Value::as_str) != Some("queued")
+        && !truthy("releasedAt")
+        && (truthy("releaseHash") || truthy("retained") || !truthy("endedAt"))
 }
 
 /// The two key columns of a field (schema/mod.rs, `key!`): its kind of value, then the value.

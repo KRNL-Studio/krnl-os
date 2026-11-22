@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, activeDeletion, assertCan, atLeast, deviceReleaseRuns, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, runLineage, sealedRun, starterFor, workspaceKeyOf } from './lib/access';
+import { access as reach, activeDeletion, assertCan, atLeast, deviceReleaseRuns, releaseKeyOf, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, runLineage, sealedRun, starterFor, workspaceKeyOf } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { eachOnce, manyV } from './lib/many';
 import { reportChannel } from './folders';
@@ -434,8 +434,9 @@ export const release = mutation({
   handler: async (ctx, { runId }) => {
     const run = await ctx.db.get('runs', runId);
     if (!run) fail('not_found', 'No such run');
-    if (!run.deviceKeyId) fail('not_found', 'That run holds no device');
-    await ownDevice(ctx, run.deviceKeyId);
+    const keyId = releaseKeyOf(run);
+    if (!keyId) fail('not_found', 'That run holds no device');
+    await ownDevice(ctx, keyId);
     await letGo(ctx, run);
     return null;
   },
@@ -444,16 +445,21 @@ export const release = mutation({
 /** Release every run a device is held to, a batch at a time: for when there are more than Atlas reads,
  *  and the device reaches nothing restricted until they are gone. Returns how many were let go of. */
 export const releaseDevice = mutation({
-  args: { keyId: v.id('apiKeys') },
+  args: { keyId: v.id('apiKeys'), runIds: v.optional(v.array(v.id('runs'))) },
   returns: v.number(),
-  handler: async (ctx, { keyId }) => {
+  handler: async (ctx, { keyId, runIds }) => {
     await ownDevice(ctx, keyId);
-    const rows = await deviceReleaseRuns(ctx, keyId, 100);
-    // Clear old marks on already-ended runs without counting them as releases.
-    const marked = await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId)).take(100);
-    for (const run of marked) if (!heldRun(run)) await letGo(ctx, run);
+    if (runIds && runIds.length > 100) fail('bad_request', 'Release at most 100 runs at a time');
+    const rows = runIds
+      ? await Promise.all([...new Set(runIds)].map((id) => ctx.db.get('runs', id)))
+      : await deviceReleaseRuns(ctx, keyId, 100);
+    if (!runIds) {
+      // Clear old marks on already-ended runs without counting them as releases.
+      const marked = await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId)).take(100);
+      for (const run of marked) if (releaseKeyOf(run) === keyId && !heldRun(run)) await letGo(ctx, run);
+    }
     let n = 0;
-    for (const run of rows) if (await letGo(ctx, run)) n++;
+    for (const run of rows) if (run && releaseKeyOf(run) === keyId && (await letGo(ctx, run))) n++;
     return n;
   },
 });

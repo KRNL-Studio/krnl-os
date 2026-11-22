@@ -25,7 +25,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
 import { NewAgent } from './NewAgent';
-import { DeviceRunLimits } from './DeviceRunLimits';
+import { DeviceRunLimits, HeldRuns } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
 import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
@@ -230,6 +230,7 @@ export function AgentsPage() {
             runner is on. Only orchestrator sessions keep a board watcher running; other agents finish and wait to be
             summoned.
           </p>
+          <HeldRuns key={w.workspace._id} workspaceId={w.workspace._id} />
           {(devices.length > 0 || !!policies?.length) && (
             <>
               <h2 className="mt-6 mb-2 text-base font-semibold">Devices</h2>

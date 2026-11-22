@@ -30,7 +30,7 @@ use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFo
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     access, active_deletion, assert_can, device_for, device_release_runs, foreign_run, held_run, in_workspace, lets,
-    live_project, perms_at, require_member, run_lineage, sealed_run, seen_member, starter_for, unique,
+    live_project, perms_at, release_key_of, require_member, run_lineage, sealed_run, seen_member, starter_for, unique,
     workspace_key_of, Feature, Level, Place,
 };
 use crate::rpc::{ActionCtx, Ctx, Reply};
@@ -920,7 +920,7 @@ pub(crate) fn cancel_run(ctx: &Ctx, w: &Write, me: &Doc, run: &Doc) -> AppResult
 pub fn release(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let run_id = run_arg(a)?;
     let Some(run) = w.get(Table::Runs, &run_id)? else { return Err(fail("not_found", "No such run")) };
-    let Some(key_id) = text(&run, "deviceKeyId") else { return Err(fail("not_found", "That run holds no device")) };
+    let Some(key_id) = release_key_of(&run) else { return Err(fail("not_found", "That run holds no device")) };
     let me = own_device(ctx, w, key_id)?;
     release_hold(w, &me, &run)?;
     Ok(Value::Null)
@@ -930,31 +930,50 @@ pub fn release(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeviceArgs {
     key_id: String,
+    #[serde(default, deserialize_with = "optional")]
+    run_ids: Option<Vec<String>>,
 }
 
-/// Release every run a device is held to, a batch at a time: for when there are more than Atlas reads,
-/// and the device reaches nothing restricted until they are gone. Returns how many were let go of.
-/// TS: hub/convex/runs.ts:389
+/// Release the confirmed runs, or the legacy device batch. TS: hub/convex/runs.ts releaseDevice.
 pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let DeviceArgs { key_id } = args(a)?;
+    let DeviceArgs { key_id, run_ids } = args(a)?;
     id_arg(&key_id, Table::ApiKeys, "keyId")?;
     let me = own_device(ctx, w, &key_id)?;
-    let rows = device_release_runs(w, &key_id, 100)?;
-    // Clear old marks on already-ended runs without counting them as releases.
-    let range = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
-    for run in rows_of(w.walk(&range, Order::Asc, None)?, 100).iter().filter(|run| !held_run(run)) {
-        let_go(w, run)?;
-    }
+    let rows = if let Some(run_ids) = run_ids {
+        if run_ids.len() > 100 {
+            return Err(fail("bad_request", "Release at most 100 runs at a time"));
+        }
+        let mut rows = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for run_id in run_ids {
+            id_arg(&run_id, Table::Runs, "runIds")?;
+            if seen.insert(run_id.clone()) {
+                rows.extend(w.get(Table::Runs, &run_id)?);
+            }
+        }
+        rows
+    } else {
+        let rows = device_release_runs(w, &key_id, 100)?;
+        // Clear old marks on already-ended runs without counting them as releases.
+        let range = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
+        for run in rows_of(w.walk(&range, Order::Asc, None)?, 100)
+            .iter()
+            .filter(|run| release_key_of(run) == Some(key_id.as_str()) && !held_run(run))
+        {
+            let_go(w, run)?;
+        }
+        rows
+    };
     let mut n = 0;
     for run in &rows {
-        if release_hold(w, &me, run)? {
+        if release_key_of(run) == Some(key_id.as_str()) && release_hold(w, &me, run)? {
             n += 1;
         }
     }
     Ok(json!(n))
 }
 
-/// TS: hub/convex/runs.ts:404
+/// TS: hub/convex/runs.ts ownDevice
 fn own_device(ctx: &Ctx, w: &Write, key_id: &str) -> AppResult<Doc> {
     let Some(key) = w.get(Table::ApiKeys, key_id)? else { return Err(fail("not_found", "No such device")) };
     let me = require_member(ctx, w, str_of(&key, "workspaceId"))?;

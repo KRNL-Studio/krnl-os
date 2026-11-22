@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
-import { ALL_EDIT } from './lib/access';
+import { ALL_EDIT, deviceReleaseRuns } from './lib/access';
 import { DAY } from './lib/runPolicy';
 import { summon } from './runs';
 import { sha256 } from './keys';
@@ -271,6 +271,52 @@ test('devices lists a device connected after 200 revoked keys', async () => {
   });
   await owner.mutation(api.keys.create, { workspaceId: ws, label: 'New laptop' });
   expect((await owner.query(api.runLimits.devices, { workspaceId: ws })).map((d) => d.label)).toEqual(['rog', 'New laptop']);
+});
+
+test('device holds seek past released cancellation history and include legacy rows (KOB-403)', async () => {
+  const { t, ws, ownerId, keyId, agentId } = await world();
+  await t.run(async (ctx) => {
+    const base = { workspaceId: ws, deviceKeyId: keyId, agentId, requestedBy: ownerId, status: 'cancelled' as const, prompt: 'x', expiresAt: 3 };
+    for (let i = 0; i < 1100; i++) await ctx.db.insert('runs', { ...base, releasedAt: 2 });
+    const hold = await ctx.db.insert('runs', base);
+    const indexed: string[] = [];
+    const db = new Proxy(ctx.db, {
+      get(target, field) {
+        if (field !== 'query') return Reflect.get(target, field);
+        return (table: 'runs') => {
+          const builder = target.query(table);
+          return new Proxy(builder, {
+            get(query, method) {
+              if (method !== 'withIndex') return Reflect.get(query, method);
+              return (...args: Parameters<typeof query.withIndex>) => {
+                indexed.push(args[0]);
+                return query.withIndex(...args);
+              };
+            },
+          });
+        };
+      },
+    });
+    expect((await deviceReleaseRuns({ ...ctx, db }, keyId, 50)).map((row) => row._id)).toEqual([hold]);
+    expect(indexed).toEqual(['by_deviceKeyId_and_outstandingHold', 'by_heldOn_and_outstandingHold_and_deviceKeyId']);
+  });
+});
+
+test('hold pages reach a legacy cancellation after 50 running holds and release only listed IDs (KOB-403)', async () => {
+  const { t, owner, ws, ownerId, keyId, agentId } = await world();
+  const held = await t.run(async (ctx) => {
+    const base = { workspaceId: ws, deviceKeyId: keyId, agentId, requestedBy: ownerId, prompt: 'x', expiresAt: 3 };
+    for (let i = 0; i < 50; i++) await ctx.db.insert('runs', { ...base, status: 'running' });
+    return ctx.db.insert('runs', { ...base, status: 'cancelled' });
+  });
+  const first = await owner.query(api.runLimits.releaseHolds, { workspaceId: ws });
+  expect(first.runs).toHaveLength(50);
+  expect(first.cursor).toBeTypeOf('string');
+  const next = await owner.query(api.runLimits.releaseHolds, { workspaceId: ws, cursor: first.cursor! });
+  expect(next.runs.map((r) => r.runId)).toEqual([held]);
+  expect(next.cursor).toBeNull();
+  expect(await owner.mutation(api.runs.releaseDevice, { keyId, runIds: [held, held] })).toBe(1);
+  expect((await owner.query(api.runLimits.releaseHolds, { workspaceId: ws })).runs).toHaveLength(50);
 });
 
 test('legacy channel and thread refusals no longer carry an issue ID', async () => {

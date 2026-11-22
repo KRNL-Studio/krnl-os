@@ -1,8 +1,8 @@
 import { v } from 'convex/values';
 import { mutation, query, type QueryCtx } from './_generated/server';
-import type { Doc } from './_generated/dataModel';
+import type { Doc, Id } from './_generated/dataModel';
 import { runSettings } from './schema';
-import { assertCan, currentMembers, deviceReleaseRuns, fail, foreignRun, heardAt, RUNS_READ, keyAgents, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
+import { assertCan, currentMembers, deviceReleaseRuns, fail, foreignRun, heardAt, RUNS_READ, keyAgents, memberOf, releaseKeyOf, requireMember, STALE_RUN_MS } from './lib/access';
 import { directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import { accessOut, AGENT_RUNS_DEFAULT, AGENT_RUNS_MAX, agentRunsOn, deviceAccess, deviceFor } from './lib/runPolicy';
@@ -46,30 +46,84 @@ export const availability = query({
   },
 });
 
-const heldOut = v.object({
-  unreadable: v.boolean(), // more held runs than can be read: the device reaches nothing restricted
-  runs: v.array(v.object({
-    runId: v.id('runs'), agent: v.string(), startedBy: v.string(), status: v.string(),
-    startedAt: v.optional(v.number()), heardAt: v.number(),
-    foreign: v.boolean(), // someone else's: it narrows the device
-    quiet: v.boolean(), // its runner has not been heard from for 30 minutes
-  })),
-});
+const holdFields = {
+  runId: v.id('runs'), agent: v.string(), startedBy: v.string(), status: v.string(),
+  startedAt: v.optional(v.number()), heardAt: v.number(),
+  foreign: v.boolean(), // someone else's: it narrows the device
+  quiet: v.boolean(), // its runner has not been heard from for 30 minutes
+};
+const heldOut = v.object({ unreadable: v.boolean(), runs: v.array(v.object(holdFields)) });
+
+async function holdDetails(ctx: QueryCtx, key: Doc<'apiKeys'>, r: Doc<'runs'>, now: number) {
+  const quiet = heardAt(r) < now - STALE_RUN_MS;
+  const foreign = foreignRun(r, key);
+  const agent = await ctx.db.get('members', r.agentId);
+  const by = await ctx.db.get('members', r.starterId ?? r.requestedBy);
+  return { runId: r._id, agent: agent?.name ?? 'agent', startedBy: by?.name ?? 'someone', status: r.status, startedAt: r.startedAt, heardAt: heardAt(r), foreign, quiet };
+}
 
 /** The runs the owner can release, including their own. */
 async function heldOn(ctx: QueryCtx, key: Doc<'apiKeys'>) {
   const rows = await deviceReleaseRuns(ctx, key._id, RUNS_READ);
   const now = Date.now();
-  const runs = [];
-  for (const r of rows) {
-    const quiet = heardAt(r) < now - STALE_RUN_MS;
-    const foreign = foreignRun(r, key);
-    const agent = await ctx.db.get('members', r.agentId);
-    const by = await ctx.db.get('members', r.starterId ?? r.requestedBy);
-    runs.push({ runId: r._id, agent: agent?.name ?? 'agent', startedBy: by?.name ?? 'someone', status: r.status, startedAt: r.startedAt, heardAt: heardAt(r), foreign, quiet });
-  }
+  const runs = await Promise.all(rows.map((r) => holdDetails(ctx, key, r, now)));
   return { unreadable: rows.length === RUNS_READ, runs };
 }
+
+function holdCursor(cursor: string | undefined, me: Doc<'members'>): { time: number; id: string } | undefined {
+  if (cursor === undefined) return;
+  try {
+    if (cursor.length > 1024) throw new Error();
+    const [member, time, id] = JSON.parse(cursor) as unknown[];
+    if (member === me._id && typeof time === 'number' && Number.isFinite(time) && typeof id === 'string') return { time, id };
+  } catch {
+    // Invalid or from another member's listing.
+  }
+  fail('bad_request', 'Invalid held run cursor');
+}
+
+/** A workspace's outstanding holds, independent of the number of devices or past runs. */
+export const releaseHolds = query({
+  args: { workspaceId: v.id('workspaces'), cursor: v.optional(v.string()) },
+  returns: v.object({
+    runs: v.array(v.object({ ...holdFields, keyId: v.id('apiKeys'), device: v.string(), disconnected: v.boolean() })),
+    cursor: v.union(v.string(), v.null()),
+  }),
+  handler: async (ctx, { workspaceId, cursor }) => {
+    const me = await memberOf(ctx, workspaceId);
+    if (me?.kind !== 'human') return { runs: [], cursor: null };
+    const pos = holdCursor(cursor, me);
+    const range = ctx.db.query('runs').withIndex('by_workspaceId_and_outstandingHold', (q) => {
+      const holds = q.eq('workspaceId', workspaceId).eq('outstandingHold', true);
+      return pos ? holds.gte('_creationTime', pos.time) : holds;
+    });
+    async function* remaining() {
+      for await (const run of range) {
+        if (pos && run._creationTime === pos.time && run._id <= pos.id) continue;
+        yield run;
+      }
+    }
+    const devices = new Map<Id<'apiKeys'>, Doc<'apiKeys'> | null>();
+    let last: Doc<'runs'> | undefined;
+    const { rows, truncated } = await takeVisible(remaining(), RUNS_READ, async (run) => {
+      last = run;
+      const id = releaseKeyOf(run);
+      if (!id) return false;
+      if (!devices.has(id)) {
+        const key = await ctx.db.get('apiKeys', id);
+        devices.set(id, key?.workspaceId === workspaceId && key.createdBy === me._id ? key : null);
+      }
+      return !!devices.get(id);
+    }, 500);
+    const now = Date.now();
+    const runs = await Promise.all(rows.map(async (run) => {
+      const key = devices.get(releaseKeyOf(run)!)!;
+      return { ...await holdDetails(ctx, key, run, now), keyId: key._id, device: key.label, disconnected: key.revoked };
+    }));
+    const resume = rows.length === RUNS_READ ? rows[rows.length - 1] : last;
+    return { runs, cursor: truncated && resume ? JSON.stringify([me._id, resume._creationTime, resume._id]) : null };
+  },
+});
 
 /** A device's settings as its owner edits them: every allowed person with a level, those allowed before levels at edit. */
 function ownerSettings(key: Doc<'apiKeys'>) {
