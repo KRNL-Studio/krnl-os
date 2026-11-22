@@ -493,7 +493,7 @@ class Scenario:
         receipts = self.result.setdefault("source_uploads", [])
         receipts.append({"source": sender.side, "destination": receiver.side, "bytes": size,
                          "sha256": result["sha256"], "upload_seconds": round(begin - upload, 3)})
-        deadline = time.monotonic() + self.args.blob_timeout
+        deadline = begin + window
         last = None
         while time.monotonic() < deadline:
             last = receiver.request("download", storage=storage)
