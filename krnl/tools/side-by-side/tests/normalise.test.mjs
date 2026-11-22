@@ -41,6 +41,18 @@ test('only a successful convertProperty response normalises this cursor format',
   assert.notDeepEqual(answer({ nested: { cursor: cursor(1000) } }), answer({ nested: { cursor: cursor(2000) } }));
 });
 
+test('the session list normalises only its own rows\' clock readings', () => {
+  const row = { handle: 'cafe', cli: 'codex', cwd: 'fixture', startedAt: 1000, lastSeenAt: 2000 };
+  const out = answer([row], 'liveSessions:mine');
+  assert.deepEqual(out.value, [{ ...row, startedAt: '<time>', lastSeenAt: '<time>' }]);
+  assert.deepEqual(diff(out, answer([{ ...row, startedAt: 3000, lastSeenAt: 4000 }], 'liveSessions:mine')), []);
+  for (const patch of [{ handle: 'face' }, { cli: 'claude' }, { cwd: 'other' }, { lastSeenAt: null }]) {
+    assert.notDeepEqual(out, answer([{ ...row, ...patch }], 'liveSessions:mine'));
+  }
+  assert.deepEqual(answer([{ nested: { startedAt: 1000 } }], 'liveSessions:mine').value, [{ nested: { startedAt: 1000 } }]);
+  assert.notDeepEqual(answer([row], 'runs:list'), answer([{ ...row, lastSeenAt: 3000 }], 'runs:list'));
+});
+
 test('import status endpoints normalise only their own top-level clock readings', () => {
   for (const path of ['databaseImports:get', 'databaseImports:latest']) {
     const job = { status: 'done', startedAt: 1000, finishedAt: 2000, total: 2, added: 1, updated: 1 };

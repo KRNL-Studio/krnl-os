@@ -152,7 +152,7 @@ export const NO_MESSAGE = missing(10010);
 /* ------------------------------------------------------------------ normalising */
 
 // Clock readings: each backend stamps its own.
-const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen', 'startedAt', 'lastSeenAt', 'createdAt', 'reviewedAt', 'revisionMaintenanceAt', 'restoredAt', 'lastUsedAt', 'aloneAt']);
+const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen', 'createdAt', 'reviewedAt', 'revisionMaintenanceAt', 'restoredAt', 'lastUsedAt', 'aloneAt']);
 const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
 // A room code as it is shown (rooms:createCode, rooms:listCodes, the agent API's invites): random by design.
 const ROOM_CODE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
@@ -300,6 +300,16 @@ export function answerOf(result, name, path) {
       && out.value && typeof out.value === 'object' && !Array.isArray(out.value)) {
     for (const key of ['startedAt', 'finishedAt']) {
       if (typeof out.value[key] === 'number' && Number.isFinite(out.value[key])) out.value[key] = '<time>';
+    }
+  }
+  // A device's sessions are stamped by this backend's clock when its agent checks in. Only these rows:
+  // the same names elsewhere are import jobs, caller cells or run times, which are compared as they are.
+  if (path === 'liveSessions:mine' && result.status === 'success' && Array.isArray(result.value)) {
+    for (const [i, row] of result.value.entries()) {
+      if (row == null || typeof row !== 'object') continue;
+      for (const key of ['startedAt', 'lastSeenAt']) {
+        if (typeof row[key] === 'number' && Number.isFinite(row[key])) out.value[i][key] = '<time>';
+      }
     }
   }
   if (path === 'agentLive:feed' && result.status === 'success' && Array.isArray(result.value)) {
