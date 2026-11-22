@@ -201,6 +201,26 @@ async fn simultaneous_pulls_commit_in_both_directions() {
 }
 
 #[tokio::test]
+async fn a_silent_address_leaves_time_to_pull_from_a_reachable_peer() {
+    use std::time::Duration;
+
+    let pair = Pair::new();
+    let (a, b) = pair.nodes().await;
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stale = iroh::EndpointAddr::new(a.addr().id).with_ip_addr(silent.local_addr().unwrap());
+    let refused = tokio::time::timeout(Duration::from_secs(10), b.pull(stale, control_request()))
+        .await
+        .expect("a stale address should not spend the data deadline dialing");
+    assert!(refused.unwrap_err().is::<tokio::time::error::Elapsed>());
+
+    let hash = keep_control(&pair.a_store, b"reachable peer");
+    assert_eq!(b.pull(a.addr(), control_request()).await.unwrap().committed, 1);
+    assert!(pair.b_store.kv_get(&hex::encode(hash.0)).unwrap().is_some());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_single_frame_replays_after_a_lost_ack_without_encrypted_staging() {
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;

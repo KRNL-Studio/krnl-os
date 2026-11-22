@@ -67,6 +67,8 @@ const TAKEN: u32 = 0;
 const NOT_TAKEN: u32 = 1;
 /// How long a catch-up round with one peer may take.
 pub(crate) const ROUND: Duration = Duration::from_secs(30);
+/// Maximum time to establish QUIC to one peer within a v2 round.
+const V2_DIAL: Duration = Duration::from_secs(5);
 /// How long the person has to compare pairing codes; the offer's own end applies too.
 const CONFIRM: Duration = Duration::from_secs(10 * 60);
 
@@ -461,7 +463,8 @@ impl V2Node {
                     Ok(())
                 })
                 .await?;
-            Ok::<_, anyhow::Error>(self.endpoint().connect(peer, SYNC_V2_ALPN).await?)
+            let dial = tokio::time::timeout(V2_DIAL, self.endpoint().connect(peer, SYNC_V2_ALPN));
+            Ok::<_, anyhow::Error>(dial.await??)
         })
         .await??;
         self.transport.pull(&conn, &lease, request, deadline).await
