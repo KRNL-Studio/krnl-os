@@ -1205,14 +1205,30 @@ mod shared_tests {
         assert_eq!(first["status"], "done");
         assert_eq!(f.update(nonce, fence, 8, finish).unwrap(), first);
         assert_eq!(f.w.app.store.read(|r| r.count(Table::Runs, &[("afterRunId", json!(f.run))])).unwrap(), 1);
+        let successor = AuthorityPin { device: [3; 32], epoch: 2, ..PIN };
+        let returned = AuthorityPin { epoch: 3, ..PIN };
+        let transfer =
+            f.w.app
+                .store
+                .write(|tx| {
+                    tx.drain_authority(PIN)?;
+                    tx.retire_authority(PIN, successor)?;
+                    tx.authority_transfer(PIN, successor)
+                })
+                .unwrap();
+        let successor_path = f.w.app.store.path().with_file_name("successor.db");
+        let second_store = krnl_store::Store::open(&successor_path, &[7; 32]).unwrap();
+        let transfer_back = second_store
+            .write(|tx| {
+                tx.accept_authority_transfer(PIN, successor, successor.device, &transfer)?;
+                tx.drain_authority(successor)?;
+                tx.retire_authority(successor, returned)?;
+                tx.authority_transfer(successor, returned)
+            })
+            .unwrap();
         f.w.app
             .store
-            .write(|tx| {
-                tx.drain_authority(PIN)?;
-                tx.retire_authority(PIN, AuthorityPin { device: [3; 32], epoch: 2, ..PIN })?;
-                // The original device may become authority again after the successor retires.
-                tx.activate_authority(AuthorityPin { epoch: 3, ..PIN }, PIN.device)
-            })
+            .write(|tx| tx.accept_authority_transfer(successor, returned, PIN.device, &transfer_back))
             .unwrap();
         refuses(f.claim(nonce, 0), "conflict");
         refuses(f.update(nonce, fence, 9, json!({"operation":"redeem"})), "conflict");
