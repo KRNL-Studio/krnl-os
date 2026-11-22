@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Exercise native restricted baselines using ordinary loopback controls and app reads."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).with_name("sync-acceptance")))
+from profile_state import sync_key
+from support import Run, attach_invite, attach_pair, control, eventually, issue, issue_row, opted_in, require, status
+
+
+def private_scope_keys(workspace, folder):
+    for feature in ("workspace", "chat", "issues", "docs", "boards"):
+        scope = [2, {
+            "workspace": {"table": 10017, "id": workspace},
+            "place": {"restricted_folder": {"table": 10100, "id": folder}},
+            "feature": feature,
+            "epoch": 1,
+        }]
+        digest = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
+        yield f"scope-key/2/{digest}"
+
+
+def prove(run, admitted):
+    with run.native() as harness:
+        a, b = harness.a, harness.b
+        owner = a.sign_in(name="Restricted source owner")
+        workspace = a.rpc("mutation", "workspaces:create", {"name": "Restricted onboarding"})
+        project = a.rpc("mutation", "projects:create", {"workspaceId": workspace, "name": "Source project"})
+        folder = a.rpc("mutation", "folders:create", {"projectId": project, "name": "Private plans"})
+        member = a.rpc("query", "members:list", {"workspaceId": workspace})[0]["member"]["_id"]
+        a.rpc("mutation", "folders:setAccess", {"folderId": folder, "members": [member]})
+        private = a.rpc("mutation", "issues:create", {
+            "projectId": project, "folderId": folder, "title": "Private issue", "status": "todo", "priority": 2,
+        })["id"]
+        page = a.rpc("mutation", "docs:create", {
+            "workspaceId": workspace, "projectId": project, "folderId": folder, "title": "Private page",
+        })
+        public = issue(a, project, "Public issue")
+
+        opted_in(harness, a)
+        source = control(a, "create", workspaceId=workspace, deviceName="First device")
+        if admitted:
+            attach_pair(harness, a, b, owner, source["status"]["personId"])
+        else:
+            require(attach_invite(harness, a, b)["_id"] != owner, "the outsider signed in as the owner")
+
+        eventually("both cores caught up", lambda left: all(
+            status(core, left)["state"] == "up_to_date" for core in (a, b)
+        ), harness.timeout)
+        require(issue_row(b, public)["title"] == issue_row(a, public)["title"], "the public positive control did not arrive")
+        workspace_args = {"workspaceId": workspace}
+        names = lambda core: {row["name"] for row in core.rpc("query", "workspaces:get", workspace_args)["folders"]}
+        contents = lambda core: core.rpc("query", "folders:contents", {"projectId": project})
+        require("Private plans" in names(a), "source lost the folder")
+        if admitted:
+            require(names(a) == names(b), "the owner device did not receive the restricted folder name")
+            require(issue_row(b, private)["title"] == issue_row(a, private)["title"], "the owner device did not get the issue")
+            require(b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == "Private page",
+                    "the owner device did not get the private page")
+        else:
+            require("Private plans" not in names(b), "the unentitled device learned the private folder name")
+            require(issue_row(b, private) is None, "the unentitled device read the private issue or its title")
+            require("Private issue" not in json.dumps(contents(b)) and "Private page" not in json.dumps(contents(b)),
+                    "a private title entered the unentitled device's folder listing")
+
+        probe = harness.profile_state
+        for core, expected in ((a, 1), (b, int(admitted))):
+            key = sync_key(probe.roots[core.name])
+            sync_db = core.db.with_suffix(".db.sync") / "sync.db"
+            for slot in private_scope_keys(workspace, folder):
+                ((count,),) = probe.query(sync_db, "scope-key", key, harness.timeout, slot)
+                require(int(count) == expected, "restricted scope key presence differed from the signed audience")
+        for table, row_id in (("folders", folder), ("issues", private), ("docs", page)):
+            ((count,),) = probe.query(b.db, table, b._key, harness.timeout, row_id)
+            require(int(count) == int(admitted), "restricted row presence differed from the signed audience")
+        return "ordinary reads, stored rows and held keys match the signed audience"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core", type=Path, required=True)
+    parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--profile-probe", type=Path, required=True)
+    parser.add_argument("--timeout", type=float, default=90)
+    args = parser.parse_args()
+    args.core = args.core.resolve(strict=True)
+    args.profile_probe = args.profile_probe.resolve(strict=True)
+    args.scratch.mkdir(parents=True, exist_ok=True)
+    args.findings = None
+    results = []
+    for admitted, name in ((True, "restricted-owner"), (False, "restricted-outsider")):
+        run = Run(name, args)
+        with run.scratch():
+            run.check(name, lambda: prove(run, admitted))
+        result, = run.checks
+        results.append(result["status"])
+        print(f"{result['status'].upper()}: {name} - {result.get('detail', '')}", flush=True)
+        print(f"Retained profiles in {run.root}", flush=True)
+    return int(any(status != "pass" for status in results))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
