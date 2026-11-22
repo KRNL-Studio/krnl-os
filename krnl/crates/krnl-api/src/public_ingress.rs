@@ -30,6 +30,9 @@ use crate::devmode_handoff::{self, Handoff};
 use crate::functions::{devmode_http::member, serve_public_form, valid_form_token, FORM_BODY_LIMIT};
 use crate::App;
 
+mod desktop;
+pub use desktop::DesktopPublication;
+
 const CLIENT_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
 const FORM_PREFIX: &str = "/api/forms/";
 const DEADLINE: Duration = Duration::from_secs(15);
