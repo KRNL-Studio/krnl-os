@@ -218,7 +218,8 @@ def offline_convergence(run):
 
 def exactly_one_start(run):
     run.record("runner claim, counted launch, lost reply and authority outage", "blocked",
-               "H2 KOB-385 has no authenticated runner claim/redemption forwarding or retired-ledger transfer")
+               "H2 KOB-385 needs verified runner forwarding, a counted launch and authority-loss fixture, "
+               "and retired-ledger transfer")
     run.record("stale sweep and host handoff", "blocked",
                "H2 KOB-386 has no authority forwarding for reassignment and sweep recovery")
     run.record("human and agent work-queue attempt race", "blocked",
