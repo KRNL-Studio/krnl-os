@@ -47,6 +47,12 @@ impl CapturedV2Mutation {
     }
 }
 
+/// Edges are rebuilt from relation cells. Keep the core table's archive classification
+/// so older exports can still be read and their kept rows can be promoted.
+pub(crate) fn local_write_table(table: Table) -> bool {
+    table.is_local() || table == Table::DatabaseRelationEdges
+}
+
 /// Translate a materialized document into the sync field vocabulary. A database row's cell
 /// object is structural, including when empty. Its individual cells carry values or clears.
 pub(crate) fn sync_fields(table: Table, doc: &Doc) -> Result<BTreeMap<Field, &Value>> {
@@ -378,6 +384,40 @@ impl Iterator for Scan<'_, '_> {
 }
 
 impl<'c> Read<'c> {
+    /// Remove local computed state before a database image can enter the outbox or a seed.
+    pub(crate) fn portable_sync_image(&self, table: Table, doc: &Doc) -> Result<Doc> {
+        let mut portable = doc.clone();
+        match table {
+            Table::Databases => {
+                for field in ["storedComputed", "computedRelations", "computedLeases", "timeRefreshAt"] {
+                    portable.remove(field);
+                }
+            }
+            Table::DatabaseRows => {
+                portable.remove("computedErrors");
+                if let (Some(database), Some(cells)) = (
+                    doc.get("databaseId").and_then(Value::as_str),
+                    portable.get_mut("values").and_then(Value::as_object_mut),
+                ) {
+                    let database = self.get_untracked(Table::Databases, database)?;
+                    if let Some(properties) =
+                        database.as_ref().and_then(|d| d.get("properties")).and_then(Value::as_array)
+                    {
+                        let inputs: std::collections::BTreeSet<_> = properties
+                            .iter()
+                            .filter(|p| !matches!(p.get("type").and_then(Value::as_str), Some("formula" | "rollup")))
+                            .filter_map(|p| p.get("id").and_then(Value::as_str))
+                            .collect();
+                        // A removed property can still have a cache cell until the projector runs.
+                        cells.retain(|id, _| inputs.contains(id.as_str()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(portable)
+    }
+
     pub fn sync_capture_device_v2(&self) -> Result<Option<[u8; 32]>> {
         let encoded: Option<String> = self
             .conn
@@ -641,28 +681,15 @@ impl<'c> Write<'c> {
         after: Option<&Doc>,
         import: Option<ImportOrigin>,
     ) -> Result<()> {
-        if table.is_local() || self.local_projection.get() {
+        if local_write_table(table) || self.local_projection.get() {
             return Ok(());
         }
         let Some(device) = self.sync_capture_device_v2()? else { return Ok(()) };
-        let row = TypedRowId::new(table, id.to_owned())?;
-        let transaction = *self.sync_transaction.get_or_init(|| TransactionId(rand::random()));
-        let origin = self.capture_origin(&row, device, transaction, before.is_none(), import)?;
-        let mut operations = Vec::new();
-        let kind = if before.is_none() && matches!(origin, RowOrigin::Imported(_)) {
-            WriteKind::Baseline
-        } else {
-            WriteKind::User
-        };
-        let mut record = |change| {
-            operations.push(Operation {
-                hlc: if kind == WriteKind::Baseline { Operation::BASELINE_CLOCK } else { self.tick() },
-                kind,
-                change,
-            })
-        };
-        if let Some(after) = after {
-            let old = before.map(|doc| sync_fields(table, doc)).transpose()?.unwrap_or_default();
+        let before = before.map(|doc| self.portable_sync_image(table, doc)).transpose()?;
+        let after = after.map(|doc| self.portable_sync_image(table, doc)).transpose()?;
+        let mut changes = Vec::new();
+        if let Some(after) = &after {
+            let old = before.as_ref().map(|doc| sync_fields(table, doc)).transpose()?.unwrap_or_default();
             let new = sync_fields(table, after)?;
             for (field, value) in &new {
                 if let Some(previous) = old.get(field) {
@@ -670,17 +697,31 @@ impl<'c> Write<'c> {
                         continue;
                     }
                 }
-                record(Change::Set { field: field.clone(), value: (*value).clone() });
+                changes.push(Change::Set { field: field.clone(), value: (*value).clone() });
             }
-            for field in old.into_keys().filter(|key| !new.contains_key(key)) {
-                record(Change::Clear { field });
-            }
+            changes.extend(old.into_keys().filter(|key| !new.contains_key(key)).map(|field| Change::Clear { field }));
         } else {
-            record(Change::Delete);
+            changes.push(Change::Delete);
         }
-        if operations.is_empty() {
+        if changes.is_empty() {
             return Ok(());
         }
+        let row = TypedRowId::new(table, id.to_owned())?;
+        let transaction = *self.sync_transaction.get_or_init(|| TransactionId(rand::random()));
+        let origin = self.capture_origin(&row, device, transaction, before.is_none(), import)?;
+        let kind = if before.is_none() && matches!(origin, RowOrigin::Imported(_)) {
+            WriteKind::Baseline
+        } else {
+            WriteKind::User
+        };
+        let operations = changes
+            .into_iter()
+            .map(|change| Operation {
+                hlc: if kind == WriteKind::Baseline { Operation::BASELINE_CLOCK } else { self.tick() },
+                kind,
+                change,
+            })
+            .collect();
         let mutation =
             RowMutation { transaction, row, origin, placement: Placement { before: None, after: None }, operations };
         ensure!(
@@ -688,7 +729,7 @@ impl<'c> Write<'c> {
             "local sync write needs a verified creation"
         );
         self.retain_sync_contribution_v2(&mutation, "local")?;
-        self.replace_sync_parent_links_v2(&mutation.row, after)?;
+        self.replace_sync_parent_links_v2(&mutation.row, after.as_ref())?;
         let seq: i64 = self
             .conn
             .prepare_cached(
@@ -705,10 +746,10 @@ impl<'c> Write<'c> {
             let mut captured = CapturedV2Mutation::decode(&stored)?;
             ensure!(captured.mutation.origin == mutation.origin, "sync write changed its row origin");
             captured.mutation.operations.extend(mutation.operations);
-            captured.after = after.cloned();
+            captured.after = after;
             captured
         } else {
-            CapturedV2Mutation { format: FORMAT, mutation, before: before.cloned(), after: after.cloned() }
+            CapturedV2Mutation { format: FORMAT, mutation, before, after }
         };
         self.conn
             .prepare_cached(
@@ -764,10 +805,10 @@ impl<'c> Write<'c> {
     }
 
     fn sync_row_write<T>(&self, table: Table, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        if !table.is_local() {
+        if !local_write_table(table) {
             self.ensure_baseline_writable_v2()?;
         }
-        if !table.is_local() && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some() {
+        if !local_write_table(table) && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some() {
             self.sync_atomic(f)
         } else {
             f()
@@ -816,7 +857,7 @@ impl<'c> Write<'c> {
     }
 
     fn remember_projection_fields_v2(&self, table: Table, id: &str, before: &Doc, after: &Doc) -> Result<()> {
-        if table.is_local() || !self.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)? {
+        if local_write_table(table) || !self.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)? {
             return Ok(());
         }
         self.install_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)?;
@@ -857,7 +898,7 @@ impl<'c> Write<'c> {
     /// device moved in (and perhaps deleted since) arrives by sync, never twice. Everything is checked
     /// before anything is written.
     pub fn insert_moved(&self, table: Table, id: &str, created: f64, fields: Doc) -> Result<()> {
-        if !table.is_local() && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some() {
+        if !local_write_table(table) && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some() {
             bail!("a shared kept row needs its verified import origin");
         }
         self.insert_moved_as(table, id, created, fields, None)
@@ -949,8 +990,8 @@ impl<'c> Write<'c> {
         self.sync_row_write(table, || {
             let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
             let capturing =
-                !table.is_local() && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some();
-            let shared_before = if !table.is_local()
+                !local_write_table(table) && !self.local_projection.get() && self.sync_capture_device_v2()?.is_some();
+            let shared_before = if !local_write_table(table)
                 && !self.local_projection.get()
                 && self.has_v2_migration(&crate::SYNC_PROJECTION_MIGRATION)?
             {
@@ -1120,6 +1161,140 @@ mod tests {
 
     fn me() -> Viewer {
         Viewer { user_id: "u".into(), memberships: Default::default() }
+    }
+
+    #[test]
+    fn ordinary_edge_writes_track_invalidation_without_entering_either_log() {
+        let store = Store::open(&temp_db("sync-local-edge"), &[2; 32]).unwrap();
+        let table = Table::DatabaseRelationEdges;
+        let edge = store
+            .write(|w| {
+                w.insert(
+                    table,
+                    obj(json!({
+                        "workspaceId":"workspace", "sourceId":"source", "propertyId":"relation", "targetId":"target"
+                    })),
+                )
+            })
+            .unwrap();
+        let row = TypedRowId::new(table, edge.clone()).unwrap();
+        store.write(|w| w.enable_sync_capture_v2([3; 32])).unwrap();
+        let (_, writes) = store
+            .write_tracked(|w| {
+                assert!(!w.sync_has_origin_v2(&row)?);
+                w.patch(table, &edge, obj(json!({"targetId":"other"})))?;
+                let replacement = obj(json!({
+                    "workspaceId":"workspace", "sourceId":"source", "propertyId":"relation", "targetId":"last"
+                }));
+                w.replace(table, &edge, replacement.clone())?;
+                assert_eq!(w.delete(table, &edge)?.unwrap()["targetId"], "last");
+                let moved = new_id(table);
+                w.insert_moved(table, &moved, 1.0, replacement)?;
+                assert!(w.get(table, &moved)?.is_some());
+                assert!(w.get(table, &edge)?.is_none());
+                assert!(w.accepted_operations_v2(&row)?.is_empty());
+                assert!(w.sync_outbox_v2(0, 10)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert!(writes.0["ws:workspace"].contains(table.name()));
+        assert!(store.ops_since(0, 100).unwrap().0.iter().all(|op| op.table != table.number()));
+    }
+
+    #[test]
+    fn database_capture_excludes_computed_sets_clears_and_images() {
+        let store = Store::open(&temp_db("sync-computed-capture"), &[2; 32]).unwrap();
+        let (database, row) = store
+            .write(|w| {
+                w.enable_sync_capture_v2([3; 32])?;
+                let database = w.insert(
+                    Table::Databases,
+                    obj(json!({
+                        "properties":[
+                            {"id":"a","type":"text"}, {"id":"b","type":"text"},
+                            {"id":"formula","type":"formula"}, {"id":"rollup","type":"rollup"}
+                        ],
+                        "storedComputed":["formula"], "computedRelations":["relation"],
+                        "computedLeases":[{"id":"lease"}], "timeRefreshAt":100
+                    })),
+                )?;
+                let row = w.insert(
+                    Table::DatabaseRows,
+                    obj(json!({
+                        "databaseId":database, "values":{"a":"original","b":null,"formula":10,"rollup":20},
+                        "computedErrors":{"formula":"old error"}
+                    })),
+                )?;
+                Ok((database, row))
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                w.patch(
+                    Table::DatabaseRows,
+                    &row,
+                    obj(json!({
+                        "values":{"a":null,"formula":11,"rollup":21},
+                        "computedErrors":{"rollup":"changed error"}
+                    })),
+                )?;
+                w.patch(
+                    Table::Databases,
+                    &database,
+                    obj(json!({
+                        "properties":[{"id":"a","type":"text"},{"id":"b","type":"text"}],
+                        "storedComputed":null, "computedRelations":null, "computedLeases":null, "timeRefreshAt":null
+                    })),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                w.replace(
+                    Table::DatabaseRows,
+                    &row,
+                    obj(json!({
+                        "databaseId":database, "values":{"a":null,"formula":12}
+                    })),
+                )?;
+                assert_eq!(w.get(Table::DatabaseRows, &row)?.unwrap()["values"]["formula"], 12);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|r| {
+                let transactions = r.sync_outbox_v2(0, 10)?;
+                assert_eq!(transactions.len(), 2, "cache-only replace emitted an update");
+                let captured = transactions.values().flatten().collect::<Vec<_>>();
+                for capture in &captured {
+                    for image in capture.before.iter().chain(&capture.after) {
+                        for field in
+                            ["storedComputed", "computedRelations", "computedLeases", "timeRefreshAt", "computedErrors"]
+                        {
+                            assert!(!image.contains_key(field));
+                        }
+                        assert!(image.get("values").and_then(Value::as_object).is_none_or(|values| {
+                            !values.contains_key("formula") && !values.contains_key("rollup")
+                        }));
+                    }
+                }
+                let edit = captured
+                    .iter()
+                    .find(|capture| capture.mutation.row.id() == row && capture.before.is_some())
+                    .unwrap();
+                assert_eq!(
+                    edit.mutation.operations.iter().map(|op| op.change.clone()).collect::<Vec<_>>(),
+                    vec![
+                        Change::Set { field: Field::Cell("a".into()), value: Value::Null },
+                        Change::Clear { field: Field::Cell("b".into()) },
+                    ]
+                );
+                assert!(edit.after.as_ref().unwrap()["values"].as_object().unwrap().contains_key("a"));
+                assert!(!edit.after.as_ref().unwrap()["values"].as_object().unwrap().contains_key("b"));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

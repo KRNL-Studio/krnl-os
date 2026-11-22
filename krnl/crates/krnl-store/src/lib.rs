@@ -980,6 +980,35 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_from_either_sync_branch_can_install_the_other_branchs_migration() {
+        for first in [&SYNC_PROJECTION_MIGRATION, &docs::OUTBOX_PLAN_MIGRATION] {
+            let path = temp_db("sync-merge-migrations");
+            let key = [6; 32];
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .write(|w| {
+                    w.install_v2_migration(&SYNC_CAPTURE_MIGRATION)?;
+                    w.install_v2_migration(first)
+                })
+                .unwrap();
+            drop(store);
+
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .write(|w| {
+                    assert!(w.has_v2_migration(first)?);
+                    for migration in [&SYNC_PROJECTION_MIGRATION, &docs::OUTBOX_PLAN_MIGRATION] {
+                        w.install_v2_migration(migration)?;
+                    }
+                    w.conn().prepare("select shared_value from sync_projection_fields_v2")?;
+                    w.conn().prepare("select plan from sync_outbox_plan_v2")?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn a_database_from_a_newer_build_is_refused() {
         let key = [9u8; 32];
         let unknown = temp_db("newer-name");

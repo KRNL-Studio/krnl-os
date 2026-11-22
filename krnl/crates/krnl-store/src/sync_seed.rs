@@ -11,7 +11,7 @@ use krnl_core::Table;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::docs::sync_fields;
+use crate::docs::{local_write_table, sync_fields};
 use crate::ops::V2Record;
 use crate::schema::Migration;
 use crate::{Read, Write, SYNC_CAPTURE_MIGRATION};
@@ -262,15 +262,18 @@ impl Read<'_> {
         origin: BaselineOriginV2,
         keep: impl Fn(&Field) -> bool,
     ) -> Result<Option<BaselineRowV2>> {
-        ensure!(!row.table().is_local(), "device-local row cannot be seeded");
+        ensure!(!local_write_table(row.table()), "device-local row cannot be seeded");
         let doc = self.get(row.table(), row.id())?;
         let deleted = self.has_legacy_tombstone_v2(&row)?;
         let operations = match (doc, deleted) {
-            (Some(doc), false) => sync_fields(row.table(), &doc)?
-                .into_iter()
-                .filter(|(field, _)| creation_field(field) || *field == Field::ValuesPresent || keep(field))
-                .map(|(field, value)| baseline_op(Change::Set { field, value: value.clone() }))
-                .collect(),
+            (Some(doc), false) => {
+                let portable = self.portable_sync_image(row.table(), &doc)?;
+                sync_fields(row.table(), &portable)?
+                    .into_iter()
+                    .filter(|(field, _)| creation_field(field) || *field == Field::ValuesPresent || keep(field))
+                    .map(|(field, value)| baseline_op(Change::Set { field, value: value.clone() }))
+                    .collect()
+            }
             (None, true) => vec![baseline_op(Change::Delete)],
             (None, false) => return Ok(None),
             (Some(_), true) => anyhow::bail!("live baseline row has a legacy tombstone"),
@@ -326,7 +329,7 @@ impl Read<'_> {
 // The native journal's workspace data. Device-local credentials, queues and projections
 // do not become baseline coverage obligations. Scope admission still decides what may travel.
 fn baseline_inventory_table(table: Table) -> bool {
-    !table.is_local()
+    !local_write_table(table)
         && !matches!(
             table,
             Table::Workspaces
@@ -349,7 +352,6 @@ fn baseline_inventory_table(table: Table) -> bool {
                 | Table::DocLinks
                 | Table::DocRevisions
                 | Table::DocEdits
-                | Table::DatabaseRelationEdges
                 | Table::Deletions
                 | Table::Notifications
                 | Table::WhatsTrueEvents
@@ -558,7 +560,9 @@ impl Write<'_> {
             );
             return Ok(());
         }
-        check_source_fields(mutation, doc.context("live baseline row is absent from the source")?)
+        let portable = self
+            .portable_sync_image(mutation.row.table(), doc.context("live baseline row is absent from the source")?)?;
+        check_source_fields(mutation, &portable)
     }
 }
 
@@ -966,6 +970,80 @@ mod tests {
                     .iter()
                     .all(|op| op.origin == RowOrigin::LegacyBaseline { manifest: new_id }));
                 assert_eq!(w.get(workspace.table(), workspace.id())?.unwrap()["name"], "Changed");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn database_baseline_seeds_input_cells_and_refuses_cached_source_fields() {
+        let source = Store::open(&temp_db("seed-computed"), &[5; 32]).unwrap();
+        let (workspace, database, row, edge) = source
+            .write(|w| {
+                let insert = |table, fields| TypedRowId::new(table, w.insert(table, fields)?);
+                let workspace = insert(Table::Workspaces, obj(json!({"name":"Shared"})))?;
+                let database = insert(Table::Databases, obj(json!({
+                    "workspaceId":workspace.id(),
+                    "properties":[{"id":"title","type":"title"},{"id":"calculated","type":"formula"}],
+                    "storedComputed":["calculated"], "computedLeases":[], "computedRelations":[], "timeRefreshAt":100
+                })))?;
+                let row = insert(Table::DatabaseRows, obj(json!({
+                    "workspaceId":workspace.id(), "databaseId":database.id(),
+                    "values":{"title":null,"calculated":10}, "computedErrors":{"calculated":"ignored"}
+                })))?;
+                let edge = insert(Table::DatabaseRelationEdges, obj(json!({
+                    "workspaceId":workspace.id(), "sourceId":row.id(), "propertyId":"relation", "targetId":row.id()
+                })))?;
+                Ok((workspace, database, row, edge))
+            })
+            .unwrap();
+        let (head, rows) = source
+            .read(|r| {
+                assert!(r.baseline_row_v2(edge.clone(), BaselineOriginV2::Legacy, |_| true).is_err());
+                assert!(!r.baseline_workspace_rows_v2(&workspace)?.contains(&edge));
+                let rows = [workspace.clone(), database.clone(), row.clone()]
+                    .into_iter()
+                    .map(|row| Ok(r.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.unwrap()))
+                    .collect::<Result<Vec<_>>>()?;
+                assert!(rows[2]
+                    .operations
+                    .iter()
+                    .any(|op| op.change == Change::Set { field: Field::Cell("title".into()), value: Value::Null }));
+                let fields = rows.iter().flat_map(|row| &row.operations);
+                for op in fields {
+                    let Change::Set { field, .. } = &op.change else { panic!("expected live row") };
+                    assert!(!matches!(field, Field::Cell(id) if id == "calculated"));
+                    assert!(!matches!(field, Field::Column(key) if [
+                        "storedComputed", "computedLeases", "computedRelations", "timeRefreshAt", "computedErrors"
+                    ].contains(&key.as_str())));
+                }
+                Ok((r.baseline_legacy_head_v2()?, rows))
+            })
+            .unwrap();
+        let target = BaselineTargetV2::Source { legacy_head: head };
+        let mut forged = rows.clone();
+        forged[2]
+            .operations
+            .push(baseline_op(Change::Set { field: Field::Cell("calculated".into()), value: json!(10) }));
+        let page = BaselinePageV2::new(0, forged);
+        let pin = manifest(workspace.clone(), None, std::slice::from_ref(&page));
+        let id = pin.digest(test_hash).unwrap();
+        let error = source
+            .write(|w| {
+                w.begin_baseline_v2(id, &pin, target, test_hash)?;
+                w.install_baseline_page_v2(id, &page, test_hash)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("baseline field is absent from the source"));
+        let page = BaselinePageV2::new(0, rows);
+        let pin = manifest(workspace, None, std::slice::from_ref(&page));
+        let id = pin.digest(test_hash).unwrap();
+        source
+            .write(|w| {
+                w.begin_baseline_v2(id, &pin, target, test_hash)?;
+                w.install_baseline_page_v2(id, &page, test_hash)?;
+                w.activate_baseline_v2(id, [1; 32])?;
+                assert_eq!(w.get(Table::DatabaseRows, row.id())?.unwrap()["values"]["calculated"], 10);
                 Ok(())
             })
             .unwrap();

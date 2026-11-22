@@ -18,7 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::docs::{refuse_nul, row_to_doc, strip_nul, Doc};
+use crate::docs::{local_write_table, refuse_nul, row_to_doc, strip_nul, Doc};
 use crate::{track, Read, Store, Write};
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
@@ -428,7 +428,7 @@ impl Write<'_> {
     pub(crate) fn record_v2_mutation(&self, mutation: &RowMutation, seed: bool) -> Result<V2Record> {
         let row = &mutation.row;
         let table = row.table();
-        ensure!(!table.is_local(), "device-local table cannot have a sync journal");
+        ensure!(!local_write_table(table), "device-local table cannot have a sync journal");
         ensure!(!mutation.operations.is_empty(), "empty sync mutation");
         for op in &mutation.operations {
             validate_v2_op(table, op)?;
@@ -591,7 +591,7 @@ impl Read<'_> {
 impl<'c> Write<'c> {
     pub(crate) fn log(&self, hlc: &Hlc, table: Table, id: &str, field: &str, value: Option<&Value>) -> Result<()> {
         // A local table's rows are this device's own (`Table::is_local`): nothing to send.
-        if table.is_local() {
+        if local_write_table(table) {
             return Ok(());
         }
         self.conn
@@ -610,7 +610,7 @@ impl<'c> Write<'c> {
             let hlc = Hlc::decode(&op.hlc).context("a change with a bad clock reading")?;
             self.store.clock.lock().unwrap().observe(hlc);
             // A change to a local table never comes from another device; one that claims to is dropped.
-            let Some(table) = Table::from_number(op.table).filter(|t| !t.is_local()) else { continue };
+            let Some(table) = Table::from_number(op.table).filter(|t| !local_write_table(*t)) else { continue };
             if op.field.contains('\0') {
                 warn_dropped_key(table, &op.id, &op.field);
                 continue;
