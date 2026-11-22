@@ -7,7 +7,8 @@ use anyhow::{ensure, Context, Result};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use krnl_identity::RecoveryWords;
+use krnl_identity::{DeviceId, RecoveryWords, SignedEntry};
+use krnl_store::sync_authority_store::BackupWorkDecision;
 use krnl_sync::backup::client::{Locator, ServiceError};
 use krnl_sync::backup::format::Reference;
 use krnl_sync::backup::kit::{LocalBackupKeys, RecoveryKit};
@@ -16,19 +17,42 @@ use serde_json::{json, Value};
 
 use super::backup_tasks::Progress;
 use super::{write_meta, Control, Settings, SETTINGS};
-use crate::backup_host::{keys, receipt_pin, BackupHost, HostedTransport};
+use crate::backup_host::{acknowledgements, keys, receipt_pin, BackupHost, HostedTransport};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Action {
     Status,
-    Enable { recovery_words: String },
-    ShowKit { recovery_words: String },
+    Enable {
+        recovery_words: String,
+        #[serde(default)]
+        approvals: String,
+    },
+    ApproveBackup {
+        request: String,
+    },
+    ShowKit {
+        recovery_words: String,
+    },
     AcknowledgeKit,
     Checkpoint,
-    Disable { recovery_words: String },
-    PreviewRestore { kit: String },
-    DeclareTotalLoss { kit: String, device_name: String, checkpoint: Reference },
+    RecoveryWork,
+    RecordRecoveryWork {
+        epoch: u64,
+        index: usize,
+        decision: BackupWorkDecision,
+    },
+    Disable {
+        recovery_words: String,
+    },
+    PreviewRestore {
+        kit: String,
+    },
+    DeclareTotalLoss {
+        kit: String,
+        device_name: String,
+        checkpoint: Reference,
+    },
 }
 
 #[derive(Serialize)]
@@ -37,7 +61,9 @@ struct Status {
     state: &'static str,
     configured: bool,
     can_enable: bool,
+    can_approve_backup: bool,
     can_restore: bool,
+    can_review_work: bool,
     kit_pending: bool,
     restart_required: bool,
     workspace_id: Option<String>,
@@ -75,7 +101,9 @@ impl Control {
             state: if settings.backup_restoring { "restoring" } else { "off" },
             configured,
             can_enable: false,
+            can_approve_backup: false,
             can_restore: false,
+            can_review_work: false,
             kit_pending: false,
             restart_required: settings.backup_restoring && self.host.is_none(),
             workspace_id: None,
@@ -93,15 +121,27 @@ impl Control {
         let workspace = controls.bootstrap.as_ref().context("backup workspace is unavailable")?;
         status.workspace_id = Some(workspace.workspace_row.clone());
         let local = host.profile().device.id();
+        if signed.devices.get(&local).is_some_and(|device| device.removed_by.is_some())
+            && removed_by_backup_recovery(&signed, local, &host.profile().entries()?)
+        {
+            status.state = "superseded";
+            return Ok(status);
+        }
         let local_owner = controls.authority.is_some_and(|a| a.device == local)
             && signed.live_device(&local).is_some_and(|(_, owner)| owner.role == krnl_identity::Role::Owner);
         let Some(witness) = controls.backup.as_ref().filter(|w| w.enabled()) else {
-            status.can_enable = self.status().active && local_owner && signed.owners().count() == 1;
+            let single_person = signed.members.values().filter(|member| !member.removed).count() == 1;
+            status.can_enable = self.status().active && local_owner && single_person;
+            status.can_approve_backup = self.status().active
+                && single_person
+                && controls.authority.is_some_and(|a| a.device != local)
+                && signed.live_device(&local).is_some_and(|(_, member)| member.role == krnl_identity::Role::Owner);
             if controls.backup.is_some() {
                 status.state = "disabled";
             }
             return Ok(status);
         };
+        status.can_review_work = settings.backup_restored && local_owner && witness.recovered;
         status.kit_pending = local_owner && host.enrollment().backup_kit_pending(witness.activation)?;
         status.checkpoint_at = host.enrollment().backup_checkpoint_progress()?.1;
         status.state = match *self.backup.progress.borrow() {
@@ -131,12 +171,19 @@ impl Control {
         } else {
             let _work = self.backup.work.lock().await;
             match action {
-                Action::Enable { recovery_words } => {
+                Action::Enable { recovery_words, approvals } => {
                     ensure!(self.status().active, "backup profile is closed");
                     let host = self.host()?;
                     let words = parse_words(&recovery_words)?;
-                    let kit = keys::enable(host, entry, words).await?;
-                    json!({"kit": kit.encode().as_str()})
+                    match keys::enable(host, entry, words, acknowledgements::decode_approvals(&approvals)?).await? {
+                        keys::EnableOutcome::Kit(kit) => json!({"kit": kit.encode().as_str()}),
+                        keys::EnableOutcome::Approvals(draft) => json!({"approvalDraft": draft}),
+                    }
+                }
+                Action::ApproveBackup { request } => {
+                    ensure!(self.status().active, "backup profile is closed");
+                    let approval = acknowledgements::approve(self.host()?, &request, receipt_pin()?)?;
+                    json!({"signedApproval": approval})
                 }
                 Action::ShowKit { recovery_words } => {
                     let kit = keys::show_kit(self.host()?, entry, parse_words(&recovery_words)?)?;
@@ -155,6 +202,11 @@ impl Control {
                 Action::Disable { recovery_words } => {
                     keys::disable(self.host()?, entry, &parse_words(&recovery_words)?).await?;
                     json!({})
+                }
+                Action::RecoveryWork => json!({"recoveryWork": self.recovery_review()?}),
+                Action::RecordRecoveryWork { epoch, index, decision } => {
+                    self.record_recovery_review(epoch, index, decision)?;
+                    json!({"recoveryWork": self.recovery_review()?})
                 }
                 Action::PreviewRestore { kit } => self.restore_backup(kit, None, entry).await?,
                 Action::DeclareTotalLoss { kit, device_name, checkpoint } => {
@@ -220,13 +272,30 @@ impl Control {
         // local keychain after interruption and can be replaced safely on an exact staged retry.
         let keys = LocalBackupKeys::after_restore(&kit);
         keys.save(|record| entry.save(record)).context("backup keychain is unavailable")?;
-        client.restore_checkpoint(kit.activation, &kit.words, device_name, Some(checkpoint)).await?;
+        client.restore_checkpoint(kit.activation, &kit.words, device_name, checkpoint).await?;
         let mut session = self.session.lock().await;
         self.resume_backup_shell(&mut session.settings)?;
         ensure!(session.settings.workspace == Some(kit.workspace), "backup profile did not finish restoring");
         self.start(&mut session).await?;
         Ok(json!({}))
     }
+}
+
+pub(crate) fn removed_by_backup_recovery(
+    state: &krnl_identity::State,
+    local: DeviceId,
+    entries: &[SignedEntry],
+) -> bool {
+    let Some(removal) = state.devices.get(&local).and_then(|device| device.removed_by) else { return false };
+    entries
+        .iter()
+        .find(|entry| entry.hash() == removal)
+        .and_then(|entry| entry.open().ok())
+        .and_then(|entry| entry.control)
+        .is_some_and(|record| {
+            matches!(record.change, krnl_identity::Control::Backup(change)
+            if matches!(change.as_ref(), krnl_identity::backup::Change::Recover { .. }))
+        })
 }
 
 fn parse_words(text: &str) -> Result<RecoveryWords> {
@@ -257,8 +326,14 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         "wrong_words"
     } else if why.contains("empty profile") || why.contains("staging profile") {
         "profile_conflict"
+    } else if why.contains("requires the restored owner") || why.contains("work item is no longer available") {
+        "review_unavailable"
+    } else if why.contains("backup approval") || why.contains("backup device approvals") {
+        "backup_approval"
     } else if why.contains("behind the witnessed") || why.contains("no complete backup checkpoint") {
         "restore_incomplete"
+    } else if why.contains("review the signed backup checkpoint") {
+        "review_checkpoint"
     } else if why.contains("required backup attachment") {
         "missing_attachment"
     } else if why.contains("checkpoint part") {

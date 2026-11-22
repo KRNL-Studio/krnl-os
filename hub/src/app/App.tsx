@@ -27,6 +27,7 @@ const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell
 const Inbox = lazy(() => import('@/inbox/Inbox').then((m) => ({ default: m.Inbox })));
 const ProjectPage = lazy(() => import('@/pages/Project').then((m) => ({ default: m.ProjectPage })));
 const Settings = lazy(() => import('@/pages/Settings').then((m) => ({ default: m.Settings })));
+const Restore = lazy(() => import('@/backup/RestorePage').then((m) => ({ default: m.RestorePage })));
 const LocalSettings = lazy(() => import('@/sync/SettingsSync').then((m) => ({ default: m.SettingsSync })));
 const WorkspaceChat = lazy(() => import('@/chat/ChatPage').then((m) => ({ default: m.WorkspaceChat })));
 const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: m.MyIssues })));
@@ -112,6 +113,8 @@ export function App() {
     if (!deviceSync || pathname === '/settings') return;
     return listenForDesktopMenu(() => { void navigate('/settings', { state: { returnTo: pathname } }); });
   }, [deviceSync, navigate, pathname]);
+  if (deviceSync && pathname === '/restore')
+    return <Suspense fallback={<Loading />}><Restore /></Suspense>;
   if (deviceSync && pathname === '/settings')
     return <Suspense fallback={<Loading />}><LocalSettings /></Suspense>;
   if (isAuthenticated) return <SignedIn />;

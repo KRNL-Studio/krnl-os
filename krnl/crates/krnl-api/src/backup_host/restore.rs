@@ -15,11 +15,6 @@ use crate::storage;
 use crate::sync_host::membership_projection;
 
 impl<T: Transport> BackupHost<'_, T> {
-    /// Use a separate, unopened profile owned by the desktop's staging lifecycle.
-    pub async fn restore_into_stage(&self, activation: Hash32, words: &RecoveryWords, device_name: &str) -> Result<()> {
-        self.restore_checkpoint(activation, words, device_name, None).await
-    }
-
     pub async fn preview_restore(&self, activation: Hash32, words: &RecoveryWords) -> Result<RecoveryPreview> {
         krnl_sync::backup::restore::preview(
             self.host.enrollment(),
@@ -35,7 +30,7 @@ impl<T: Transport> BackupHost<'_, T> {
         activation: Hash32,
         words: &RecoveryWords,
         device_name: &str,
-        confirmed: Option<Reference>,
+        confirmed: Reference,
     ) -> Result<()> {
         krnl_sync::backup::restore::restore(
             self.host.enrollment(),

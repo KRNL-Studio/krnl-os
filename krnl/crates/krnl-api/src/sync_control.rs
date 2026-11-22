@@ -26,7 +26,8 @@ use tokio::time::Instant;
 
 use crate::{sync_host::SyncHost, App, Identity};
 
-mod backup_controls;
+pub(crate) mod backup_controls;
+mod backup_review;
 mod backup_tasks;
 mod enrollment;
 mod import_repair;

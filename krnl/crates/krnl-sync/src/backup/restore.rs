@@ -59,7 +59,7 @@ pub async fn restore<T: Transport>(
     trust: RestoreTrust,
     words: &RecoveryWords,
     device_name: &str,
-    confirmed_checkpoint: Option<Reference>,
+    confirmed_checkpoint: Reference,
     project: (
         impl FnOnce(&Write<'_>, &State, &[Attachment]) -> Result<()>,
         impl FnOnce(&Write<'_>, &State) -> Result<()>,
@@ -71,12 +71,9 @@ pub async fn restore<T: Transport>(
     let target = client.target();
     let mut journal = Journal::reserve(sync, client, trust, &owner).await?;
     let entry = journal.checkpoint(sync, client).await?;
+    ensure!(confirmed_checkpoint == entry.receipt.checkpoint, "the confirmed backup checkpoint changed");
     ensure!(
-        confirmed_checkpoint.is_none_or(|confirmed| confirmed == entry.receipt.checkpoint),
-        "the confirmed backup checkpoint changed"
-    );
-    ensure!(
-        confirmed_checkpoint.is_none_or(|confirmed| journal.reviewed == Some(confirmed)),
+        journal.reviewed == Some(confirmed_checkpoint),
         "review the signed backup checkpoint before confirming total loss"
     );
     let fresh = sync.restore_device();

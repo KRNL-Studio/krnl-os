@@ -1,5 +1,6 @@
 //! Host adapter for the separately opted-in signed workspace backup service.
 
+pub(crate) mod acknowledgements;
 mod attachments;
 pub mod keys;
 mod restore;

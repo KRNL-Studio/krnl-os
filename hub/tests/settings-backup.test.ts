@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { SettingsBackup } from '../src/backup/SettingsBackup';
+import { RestorePage } from '../src/backup/RestorePage';
 import { BACKUP_ERRORS, type BackupRequest, type BackupStatus } from '../src/backup/controls';
 
 const auth = vi.hoisted(() => ({ deviceSync: true, getAccessToken: async () => 'local-test-token' }));
@@ -158,4 +159,84 @@ test.each([true, false])('reviews a signed checkpoint before allowing a total-lo
     expect(choice).toBeNull();
     expect(host.textContent).toContain('cannot open for writing');
   }
+});
+
+test('restored owner can record what to do with a checkpoint work item', async () => {
+  const status = { ...off, state: 'restored', canEnable: false, canReviewWork: true };
+  const requests: BackupRequest[] = [];
+  mockControl((request) => {
+    requests.push(request);
+    if (request.action === 'recovery_work' || request.action === 'record_recovery_work') {
+      return Response.json({ status, recoveryWork: {
+        epoch: 2, items: [{ index: 0, kind: 'Runner work', decision: request.action === 'record_recovery_work' ? request.decision : null }],
+      } });
+    }
+    return Response.json({ status });
+  });
+  await show();
+  await press('Review work from lost devices');
+  expect(host.textContent).toContain('may have run on the lost device');
+  expect(host.textContent).toContain('Automatic execution is still paused');
+  await press('Do not retry');
+  expect(host.textContent).toContain('Marked to skip any retry.');
+  expect(requests.at(-1)).toEqual({ action: 'record_recovery_work', epoch: 2, index: 0, decision: 'do_not_retry' });
+});
+
+test('owner collects signed backup approvals from each other device before turning it on', async () => {
+  const requests: BackupRequest[] = [];
+  mockControl((request) => {
+    requests.push(request);
+    if (request.action === 'enable' && !request.approvals) {
+      return Response.json({ status: off, approvalDraft: { request: 'signed request', waitingDevices: ['Second Mac'] } });
+    }
+    if (request.action === 'enable') {
+      return Response.json({ status: { ...off, state: 'ready', canEnable: false, kitPending: true }, kit: 'synthetic kit' });
+    }
+    return Response.json({ status: off });
+  });
+  await show();
+  await press('Turn on backup');
+  await type('Recovery words', 'synthetic words');
+  await submit();
+  expect(host.textContent).toContain('Second Mac');
+  expect(host.textContent).toContain('revoke its enrollment');
+  expect(host.textContent).not.toContain('synthetic words');
+  await type('Signed approvals, one per line', 'signed reply');
+  await submit();
+  expect(requests.at(-1)).toEqual({ action: 'enable', recoveryWords: 'synthetic words', approvals: 'signed reply' });
+  expect(host.textContent).toContain('I saved the kit');
+});
+
+test('another owner device signs only after an explicit approval', async () => {
+  const status = { ...off, canEnable: false, canApproveBackup: true };
+  const requests: BackupRequest[] = [];
+  mockControl((request) => {
+    requests.push(request);
+    return Response.json({ status, signedApproval: request.action === 'approve_backup' ? 'signed reply' : undefined });
+  });
+  await show();
+  await press('Approve backup on this device');
+  await type('Backup approval request', 'signed request');
+  expect(requests).toEqual([{ action: 'status' }]);
+  await submit();
+  expect(requests.at(-1)).toEqual({ action: 'approve_backup', request: 'signed request' });
+  expect(host.querySelector<HTMLTextAreaElement>('[aria-label="Signed backup approval"]')?.value).toBe('signed reply');
+});
+
+test('first-screen restore can resume with only the local control API', async () => {
+  const fetch = mockControl(() => Response.json({ status: {
+    ...off, state: 'restoring', canEnable: false, canRestore: true, workspaceId: null,
+  } }));
+  await act(() => root.render(createElement(MemoryRouter, null, createElement(RestorePage))));
+  expect(host.textContent).toContain('Restore your workspace');
+  expect(host.textContent).toContain('Device name');
+  expect(host.textContent).toContain('Review checkpoint');
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test('an old device that learns the signed recovery shows it was replaced', async () => {
+  mockControl(() => Response.json({ status: { ...off, state: 'superseded', canEnable: false } }));
+  await show();
+  expect(host.textContent).toContain('This device was replaced by a backup restore');
+  expect(host.textContent).toContain('Continue using the device that restored this workspace.');
 });
