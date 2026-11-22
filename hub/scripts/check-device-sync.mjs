@@ -206,9 +206,9 @@ async function settingsFromWelcome(page, profile) {
   await expect(page.getByRole('heading', { name: 'Device sync', exact: true })).toBeVisible();
 }
 
-async function shot(page, width, name, requiredStatus) {
-  const heading = page.getByRole('heading', { name: 'Device sync', exact: true });
-  const region = page.getByRole('region', { name: 'Device sync' });
+async function shot(page, width, name, requiredStatus, section = 'Device sync') {
+  const heading = page.getByRole('heading', { name: section, exact: true });
+  const region = page.getByRole('region', { name: section, exact: true });
   if (await heading.count()) {
     await region.evaluate((node) => node.scrollIntoView({ block: 'center' }));
     const fits = await region.evaluate((el) => {
@@ -347,6 +347,30 @@ async function checkDirectConnection(page, fake, take) {
   await expect(button(page, directConnection)).toHaveCount(0);
 }
 
+async function checkBackupSection(page, core, workspaceId, width) {
+  const route = '**/api/backup';
+  await page.route(route, (request) => {
+    if (request.request().headers().authorization !== `Bearer ${core.token}` ||
+        request.request().postDataJSON().action !== 'status') {
+      return request.fulfill({ status: 401, json: { error: 'unauthorized' } });
+    }
+    return request.fulfill({ json: { status: {
+      state: 'off', configured: true, canEnable: true, canRestore: false,
+      kitPending: false, restartRequired: false, workspaceId, checkpointAt: null,
+    } } });
+  });
+  try {
+    await page.reload();
+    await status(page, 'Up to date');
+    const backup = page.getByRole('region', { name: 'Backup', exact: true });
+    await expect(backup.getByText('Backup is off', { exact: true })).toBeVisible();
+    await expect(button(backup, 'Turn on backup')).toBeVisible();
+    await shot(page, width, 'backup-in-settings', undefined, 'Backup');
+  } finally {
+    await page.unroute(route);
+  }
+}
+
 async function screenshots(browser, aCore, bCore, workspaceId) {
   const ownerUrl = aCore.url + `/w/${workspaceId}/settings`;
   for (const width of [1280, 390]) {
@@ -413,6 +437,7 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
         await take(a, state.replaceAll('_', '-'));
       }
 
+      await checkBackupSection(a, aCore, workspaceId, width);
       await checkDirectConnection(a, left, take);
       await press(a, 'Invite a person');
       const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in ADMISSION_ERRORS) ||
