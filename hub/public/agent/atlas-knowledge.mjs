@@ -148,10 +148,18 @@ function references(documents) {
   }
   return refs;
 }
-function externalMediaReferences(documents, source) {
+function externalMediaReferences(documents, source, legacy = false) {
   const external = [], mediaTypes = new Set(['image', 'file', 'audio', 'video']);
   const base = source?.url || 'https://archive.invalid';
-  const address = value => { try { const url = new URL(value, base); return `${url.origin}${url.pathname}`; } catch { return value; } };
+  const address = value => {
+    try {
+      const url = new URL(value, base);
+      // With no source URL, an origin inherited from the base is only a placeholder.
+      if (!source?.url && !legacy && url.origin === base && new URL(value, 'https://relative.invalid').origin !== base)
+        return url.pathname;
+      return `${url.origin}${url.pathname}`;
+    } catch { return value; }
+  };
   for (const document of documents) {
     const managed = new Set((document.attachments || []).filter(a => a.url).map(a => address(a.url)));
     const seen = new Set();
@@ -222,9 +230,12 @@ export function validateArchive(archive) {
     const missing = [...refs.keys()].filter(id => !fileIds.has(id));
     const inventoryComplete = documents.every(d => Array.isArray(d.attachments));
     const managedComplete = inventoryComplete && !missing.length;
-    const external = externalMediaReferences(documents, archive.source);
-    const complete = managedComplete && !external.length;
-    if (archive.coverage.attachmentInventoryComplete !== inventoryComplete || archive.coverage.managedAttachmentsComplete !== managedComplete || archive.coverage.attachments !== (complete ? 'complete' : 'references') || JSON.stringify(missing) !== JSON.stringify(archive.coverage.missingAttachments) || JSON.stringify(external) !== JSON.stringify(archive.coverage.externalMediaReferences)) throw new Error('Archive attachment coverage mismatch');
+    const mediaMatches = (external) => archive.coverage.attachments === (managedComplete && !external.length ? 'complete' : 'references') &&
+      JSON.stringify(external) === JSON.stringify(archive.coverage.externalMediaReferences);
+    // Older version 2 archives without a source may have used the placeholder as an origin.
+    const mediaValid = mediaMatches(externalMediaReferences(documents, archive.source)) ||
+      (!archive.source?.url && mediaMatches(externalMediaReferences(documents, archive.source, true)));
+    if (archive.coverage.attachmentInventoryComplete !== inventoryComplete || archive.coverage.managedAttachmentsComplete !== managedComplete || JSON.stringify(missing) !== JSON.stringify(archive.coverage.missingAttachments) || !mediaValid) throw new Error('Archive attachment coverage mismatch');
   }
   return documents;
 }

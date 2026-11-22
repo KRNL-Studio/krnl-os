@@ -126,7 +126,8 @@ fn links_remap_paths_parent_successor_and_preserve_text_and_ids() {
     let parent = f.copy(json!({ "_id": "oldParent", "title": "Parent", "markdown": "Parent" }));
     let next = f.copy(json!({ "_id": "oldNext", "title": "Next", "markdown": "Next" }));
     let old_url = "/w/oldWorkspace/p/oldProject/docs/oldNext?tab=history#note";
-    let source = json!({ "_id": "oldChild", "title": "Child", "parentId": "oldParent", "supersededBy": "oldNext", "links": [{ "id": "oldNext" }], "sourceUrl": "https://old.example/docs/oldNext#source", "blocks": [
+    let source_url = format!("{}/docs/oldNext#source", storage::public_origin(&f.w.app));
+    let source = json!({ "_id": "oldChild", "title": "Child", "parentId": "oldParent", "supersededBy": "oldNext", "links": [{ "id": "oldNext" }], "sourceUrl": source_url, "blocks": [
         { "id": "plain", "type": "paragraph", "content": [{ "type": "text", "text": format!("Keep literal {old_url}"), "styles": {} }, { "type": "link", "href": old_url, "content": text_blocks("Read next") }] },
         { "id": "tableLink", "type": "table", "content": { "type": "tableContent", "rows": [{ "cells": [[{ "type": "link", "href": "atlas://doc/oldNext", "content": text_blocks("Next") }]] }] } },
         { "id": "parentBlock", "type": "paragraph", "content": text_blocks("Parent"), "children": [{ "id": "nestedLink", "type": "paragraph", "content": [{ "type": "link", "href": "/docs/oldNext", "content": text_blocks("Next") }] }] }
@@ -253,7 +254,7 @@ fn refuses_oauth_and_another_current_workspace() {
 #[test]
 fn attachments_require_exclusive_ownership_metadata_and_object_url() {
     let f = RestoreWorld::new("restore-files");
-    let old_url = "https://old.example/api/storage/oldBlob?storageId=oldStorage";
+    let old_url = format!("{}/api/storage/oldBlob", storage::public_origin(&f.w.app));
     let source = json!({ "_id": "oldMediaPage", "title": "Media", "archived": true,
         "attachments": [{ "storageId": "oldStorage", "size": 3, "contentType": "image/png", "url": old_url }],
         "blocks": [{ "id": "image", "type": "image", "props": { "url": old_url, "caption": format!("Literal {old_url}") } },

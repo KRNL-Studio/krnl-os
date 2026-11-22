@@ -16,6 +16,21 @@ const viewer = restoreWith('restoreViewKey', 'viewer@rog');
 const read = (id, keep) => agent('doc_read', (s) => ({ key: s.restoreKeyResult.key, agent: 'recovery@rog', args: { id: id(s), format: 'blocks' } }), keep);
 const body = (id, words) => [{ id, type: 'paragraph', content: [{ type: 'text', text: words, styles: {} }] }];
 const source = { _id: 'archivePage', title: 'Archive page', blocks: body('archivebody', 'Archived text'), status: 'approved', sourceHash: 'old-hash' };
+const foreignStorage = '//archive.invalid/api/storage/blob?storageId=foreignFile';
+const foreignPage = '/\\archive.invalid/w/old/p/old/%64OCS/archiveParent#section';
+const originCase = {
+  _id: 'archiveOrigins',
+  title: 'Archive destinations',
+  sourceUrl: foreignPage,
+  blocks: [
+    { id: 'origin-links', type: 'paragraph', content: [foreignStorage, foreignPage, '/w/old/p/old/docs/archiveParent#section', 'atlas://doc/archiveParent'].flatMap((href) => [
+      { type: 'link', href, content: body('link', 'Link')[0].content }, ...body('space', ' ')[0].content,
+    ]) },
+    { id: 'origin-image', type: 'image', props: { url: foreignStorage } },
+    { id: 'origin-file', type: 'file', props: { url: '/\\archive.invalid/%61pi/StOrAgE/other?storageId=foreignFile' } },
+    { id: 'origin-video', type: 'video', props: { url: '///other.invalid/docs/archiveParent' } },
+  ],
+};
 const replacement = (s) => ({ document: { ...source, title: 'Restored title', blocks: body('replacement', 'Replacement text') }, mode: 'update', phase: 'content', idMap: { archivePage: s.restorePage.documentId }, expectedRevision: s.restorePage.revision, baseVersion: s.restorePage.baseVersion });
 const invalidDocument = (document) => archive(() => ({ document, mode: 'copy', phase: 'content' }));
 
@@ -26,6 +41,14 @@ export default [
   m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Archive recovery' }), 'restoreKeyResult'),
   m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Archive viewer', perms: { chat: 'edit', issues: 'edit', docs: 'view', boards: 'edit', agents: 'edit' } }), 'restoreViewKey'),
   archive(() => ({ document: { _id: 'archiveParent', title: 'Archive parent', markdown: 'Parent' }, mode: 'copy', phase: 'content' }), 'restoreParent'),
+  archive(() => ({ document: originCase, mode: 'copy', phase: 'content' }), 'originPage'),
+  read((s) => s.originPage.documentId),
+  archive((s) => ({
+    document: originCase, mode: 'copy', phase: 'links',
+    idMap: { archiveOrigins: s.originPage.documentId, archiveParent: s.restoreParent.documentId },
+    expectedRevision: s.originPage.revision, baseVersion: s.originPage.baseVersion,
+  }), 'originLinked'),
+  read((s) => s.originPage.documentId),
   archive((s) => ({ document: { ...source, parentId: s.restoreParent.documentId }, mode: 'copy', phase: 'content' }), 'restorePage'),
   read((s) => s.restorePage.documentId),
   archive((s) => ({ document: { ...source, parentId: 'archiveParent', blocks: [{ id: 'archivebody', type: 'paragraph', content: [{ type: 'text', text: 'Literal /docs/archiveParent', styles: {} }, { type: 'link', href: '/w/old/p/old/docs/archiveParent?tab=history#note', content: [{ type: 'text', text: 'Parent', styles: {} }] }] }] }, mode: 'copy', phase: 'links', idMap: { archivePage: s.restorePage.documentId, archiveParent: s.restoreParent.documentId }, expectedRevision: s.restorePage.revision, baseVersion: s.restorePage.baseVersion }), 'restoreLinked'),
