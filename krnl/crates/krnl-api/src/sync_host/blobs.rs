@@ -22,6 +22,11 @@ mod imported;
 const MANIFEST_CURSOR: &str = "sync:attachment-outbox/2";
 const PAGE: u32 = 64;
 
+struct AttachmentPull {
+    complete: bool,
+    committed: u16,
+}
+
 impl SyncHost {
     // The app store records each local claim in the committed outbox. A separate cursor makes
     // publication recoverable across the app and protocol databases.
@@ -90,6 +95,15 @@ impl SyncHost {
     /// Fetch at most one part of an admitted attachment. Repeat with the same peer to resume;
     /// true means ordinary app range reads can see the fully verified file.
     pub async fn pull_attachment(self: &Arc<Self>, peer: EndpointAddr, storage: TypedRowId) -> Result<bool> {
+        Ok(self.pull_attachment_parts(peer, storage, 1).await?.complete)
+    }
+
+    async fn pull_attachment_parts(
+        self: &Arc<Self>,
+        peer: EndpointAddr,
+        storage: TypedRowId,
+        limit: usize,
+    ) -> Result<AttachmentPull> {
         ensure!(storage.table() == Table::Storage, "attachment requires a storage row");
         let node = self.node.lock().await;
         let node = node.as_ref().context("sync transport is stopped")?;
@@ -112,23 +126,30 @@ impl SyncHost {
                 .verified_attachment(&id, &claim, &scope)?
                 .context("signed attachment manifest is missing")?
                 .id()?;
-            let progress = host
-                .sync
-                .with_verified_blob(device, &scope, manifest, |blob| host.policy.stage_attachment(store, blob, None))?;
+            let (progress, size) = host.sync.with_verified_blob(device, &scope, manifest, |blob| {
+                Ok((host.policy.stage_attachment(store, blob, None)?, blob.manifest().size))
+            })?;
             Ok::<_, anyhow::Error>(match progress {
                 SyncBlobProgress::Published => None,
-                SyncBlobProgress::Pending(offset) => Some((scope, manifest, offset)),
+                SyncBlobProgress::Pending(offset) => Some((scope, manifest, offset, size)),
             })
         })
         .await??;
-        let Some((scope, manifest, offset)) = pending else { return Ok(true) };
-        node.pull(peer, PageRequest { targets: vec![Target::BlobPart { scope, manifest, offset }], start_at: 0 })
-            .await?;
+        let Some((scope, manifest, offset, size)) = pending else {
+            return Ok(AttachmentPull { complete: true, committed: 0 });
+        };
+        let targets = (offset..size)
+            .step_by(BLOB_PART_BYTES)
+            .take(limit)
+            .map(|offset| Target::BlobPart { scope: scope.clone(), manifest, offset })
+            .collect();
+        let page = node.pull(peer, PageRequest { targets, start_at: 0 }).await?;
         let host = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let complete = tokio::task::spawn_blocking(move || {
             host.profile.store.read(|r| Ok(r.get(Table::Storage, storage.id())?.is_some()))
         })
-        .await?
+        .await??;
+        Ok(AttachmentPull { complete, committed: page.committed })
     }
 }
 

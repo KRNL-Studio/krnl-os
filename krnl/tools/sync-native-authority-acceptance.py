@@ -3,13 +3,17 @@
 
 import argparse
 from pathlib import Path
+import subprocess
 import sys
 from uuid import uuid4
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).with_name("sync-acceptance")))
 from authority_cases import race, runner_call
-from support import Run, attach_invite, attach_pair, eventually, issue, issue_row, provision, require, status
+from support import (
+    H1, Run, api_barrier, attach_invite, attach_pair, control, eventually, issue, issue_row, provision, refused, require,
+    status, user_is,
+)
 
 
 def wait_for_catch_up(harness):
@@ -98,17 +102,142 @@ def claim_once(run):
         return "two replica claims and a retry produced one human queue attempt on A"
 
 
+def transfer_runner_authority(run):
+    with run.native() as harness:
+        a, b = harness.a, harness.b
+        owner, workspace, project, person, _ = provision(harness)
+        attach_pair(harness, a, b, owner, person)
+        api_barrier(harness, project, "runner authority handoff")
+        device = "inert-handoff"
+        agent = f"codex@{device}"
+        key = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
+
+        def runner(action, args):
+            retry = run.args.retry_authority and action in ("runner_poll", "run_claim")
+
+            def send(left):
+                code, body = runner_call(b, left, key, agent, action, args)
+                error = body.get("error", {})
+                if retry and error.get("code") == "unavailable" and (
+                    error.get("message") == "The shared workspace authority is unavailable"
+                ):
+                    return None
+                require(code == 200, f"{action} returned HTTP {code} ({error.get('code')}): {error.get('message', '')}")
+                return body["result"]
+
+            if retry:
+                # Check-in is idempotent and a claim reuses its nonce. Preserve the first redeem result.
+                return eventually(f"{action} to reach the signed authority", send, harness.timeout)
+            return send(harness.timeout)
+
+        poll = {"device": device, "agents": [agent], "authorize": True, "sealed": True, "levels": True}
+        revoked = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": "Revoked replica probe"})
+        b.rpc("mutation", "keys:revoke", {"keyId": revoked["id"]})
+        code, _ = runner_call(b, harness.timeout, revoked["key"], agent, "runner_poll", poll)
+        require(code == 401, "the replica forwarded a revoked runner credential")
+        runner("runner_poll", poll)
+        available = a.rpc("query", "runLimits:availability", {"workspaceId": workspace, "refreshAt": 0})
+        agent_id = next(row["agentId"] for row in available if row.get("device") == device and row["runner"])
+        route = {"successor": status(b)["address"]["id"], "expectedEpoch": 1}
+
+        def queue(core, epoch):
+            run_id = core.rpc("action", "runs:start", {"agentId": agent_id, "prompt": f"Epoch {epoch} fixture"})
+            offer = next((row for row in runner("runner_poll", poll)["runs"] if row["id"] == run_id), None)
+            require(offer and offer["authorityEpoch"] == epoch and offer["generation"] == 0,
+                    f"the runner did not receive an epoch-{epoch} offer")
+            claim = {
+                "id": run_id, "device": device, "nonce": uuid4().hex, "hold": True, "levels": True,
+                "authorityEpoch": offer["authorityEpoch"], "generation": offer["generation"],
+            }
+            return run_id, claim
+
+        first, claim = queue(a, 1)
+        held = runner("run_claim", claim)
+        require(held["won"] is True, "the replica key did not reserve the run on epoch one")
+        refused(a, "handoff_authority", 409, "profile_conflict", **route)
+        release_op = uuid4().hex
+
+        def release(left):
+            try:
+                b.rpc("mutation", "runs:release", {"runId": first}, op_id=release_op, timeout=left)
+            except H1["RpcError"] as error:
+                if run.args.retry_authority and error.data.get("code") == "unavailable":
+                    return False
+                raise
+            return True
+
+        if run.args.retry_authority:
+            eventually("release to reach the signed authority", release, harness.timeout)
+        else:
+            release(harness.timeout)
+        api_barrier(harness, project, "released runner")
+        ticket = control(a, "handoff_authority", **route)["transfer"]
+        require(control(a, "handoff_authority", **route)["transfer"] == ticket,
+                "retry did not return the same retired transfer")
+        refused(a, "accept_authority", 409, "profile_conflict", transfer=ticket)
+        require(control(b, "accept_authority", transfer=ticket)["authorityEpoch"] == 2,
+                "the recipient did not activate epoch two")
+        require(control(b, "accept_authority", transfer=ticket)["authorityEpoch"] == 2,
+                "the recipient could not replay the committed handoff")
+        harness.stop(a)
+        harness.restart(b)
+        eventually("successor reopened its signed endpoint", lambda left: status(b, left)["address"], harness.timeout)
+        user_is(b, owner, person, harness.timeout)
+        previous_code, previous = runner_call(b, harness.timeout, key, agent, "run_claim", claim)
+        require(previous_code != 200 or previous.get("result", {}).get("won") is not True,
+                "the retired claim could still win after restart")
+        second, claim = queue(b, 2)
+        claims = (claim, {**claim, "nonce": uuid4().hex})
+        answers = race(
+            lambda args: runner_call(b, harness.timeout, key, agent, "run_claim", args), claims, harness.timeout,
+        )
+        winners = [(args, body["result"]["fence"]) for args, (code, body) in zip(claims, answers)
+                   if code == 200 and body.get("result", {}).get("won") is True]
+        require(len(winners) == 1, "expected exactly one epoch-two reservation")
+        (claim, fence), = winners
+        require(fence["epoch"] == 2, "the successor did not fence the new run")
+        redeem = {
+            "id": second, "nonce": claim["nonce"], "requestId": uuid4().hex,
+            "fence": fence, "operation": "redeem",
+        }
+        tally = run.root / "handoff-runner-starts.txt"
+
+        def launch(_):
+            result = runner("run_update", redeem)
+            if result["mayStart"]:
+                subprocess.run(
+                    [sys.executable, "-c",
+                     "from pathlib import Path; import sys\n"
+                     "with Path(sys.argv[1]).open('a') as log: log.write('start\\n')", str(tally)],
+                    check=True, timeout=harness.timeout,
+                )
+            return result["mayStart"]
+
+        require(sorted(race(launch, (0, 1), harness.timeout)) == [False, True],
+                "competing redeems did not yield exactly one launch permit")
+        require(launch(2) is False and tally.read_text().splitlines() == ["start"],
+                "replaying redemption launched more than one inert child")
+        return "the replica key reserved on A, survived the retired-ledger handoff and launched exactly one inert child on B"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--case", choices=("native-release", "native-claim", "runner-authority-handoff"))
+    parser.add_argument("--retry-authority", action="store_true",
+                        help="retry unavailable check-in, claim and release calls in the runner handoff fixture")
     args = parser.parse_args()
     args.core = args.core.resolve(strict=True)
     args.scratch.mkdir(parents=True, exist_ok=True)
     args.profile_probe = args.findings = None
     results = []
-    for name, case in (("native-release", release_once), ("native-claim", claim_once)):
+    cases = (("native-release", release_once), ("native-claim", claim_once),
+             ("runner-authority-handoff", transfer_runner_authority))
+    for name, case in cases:
+        if args.case and args.case != name:
+            continue
         run = Run(name, args)
         with run.scratch():
             run.check(name, lambda: case(run))

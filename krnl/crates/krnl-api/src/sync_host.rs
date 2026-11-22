@@ -15,7 +15,7 @@ use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::sync_authority_store::{Action, AuthorityPin};
 use krnl_store::{Doc, Read, Scopes, Store, Write};
 use krnl_sync::net::framing::V2Admission;
-use krnl_sync::net::{Net, V2Node};
+use krnl_sync::net::{framing::CommandDialler, Net, V2Node};
 use krnl_sync::profile::welcome_v2::Onboarding;
 use krnl_sync::profile::{now_ms, Profile, ProfilePolicy, PullProgress, V2Profile};
 use krnl_sync::scope::v2_address;
@@ -92,6 +92,7 @@ pub struct SyncHost {
     sync: Arc<V2Profile>,
     policy: Arc<Policy>,
     node: tokio::sync::Mutex<Option<V2Node>>,
+    command_dialler: Mutex<Option<CommandDialler>>,
     membership: Mutex<()>,
     sealing: Mutex<()>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
@@ -117,6 +118,7 @@ impl SyncHost {
             sync,
             policy,
             node: Default::default(),
+            command_dialler: Default::default(),
             membership: Default::default(),
             sealing: Default::default(),
             command_peers: Default::default(),
@@ -154,12 +156,16 @@ impl SyncHost {
                 let app = host.app.upgrade().context("sync App has closed")?;
                 let _membership = host.membership.lock().unwrap();
                 host.finish_member_change(&app)?;
+                if let Err(error) = host.resume_authority_handoffs(&app) {
+                    tracing::warn!(%error, "pending authority handoff will need to be resumed");
+                }
             }
             Ok::<_, anyhow::Error>(())
         })
         .await??;
         let started = self.sync.start(net, admission).await?;
         let address = started.addr();
+        *self.command_dialler.lock().unwrap() = Some(started.command_dialler());
         *node = Some(started);
         Ok(address)
     }
@@ -167,6 +173,7 @@ impl SyncHost {
     /// Complete shutdown of the hosted transport. The profile remains available for local recovery.
     pub async fn stop(&self) -> Result<()> {
         let mut node = self.node.lock().await;
+        *self.command_dialler.lock().unwrap() = None;
         if let Some(node) = node.take() {
             node.shutdown().await?;
         }
@@ -1090,7 +1097,10 @@ mod policy_commands;
 mod release_feeds;
 mod release_links;
 pub(crate) use release_links::SignedReleaseAction;
+mod authority_handoff;
+mod runner_binding;
 mod runner_forward;
+mod runner_handoff;
 mod runner_move;
 mod work_queue;
-pub(crate) use runner_forward::{accept_shared_queue_revision, forward as forward_agent};
+pub(crate) use runner_forward::forward as forward_agent;

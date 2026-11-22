@@ -28,6 +28,8 @@ mod removed;
 const FORMAT: u8 = 2;
 const PART_BYTES: usize = V2_FRAME_BYTES - 128;
 const DONE_BYTES: usize = 6;
+// A Pair slot was denied before the receiver accepted a stream or invoked its hook.
+const ADMISSION_BUSY: u32 = 2;
 const STAGE_RESERVATIONS: usize = V2_CORE_STAGING_BYTES / V2_PEER_STAGING_BYTES;
 // The stage charges bytes plus per-part overhead. Normal senders finish one logical item
 // before starting another and use full SQL parts except at the end of the item.
@@ -180,7 +182,7 @@ pub enum AdmissionKind {
 }
 
 impl AdmissionKind {
-    fn deadline(self) -> std::time::Duration {
+    pub fn deadline(self) -> std::time::Duration {
         match self {
             Self::Join => ROUND,
             Self::Pair => CONFIRM + 3 * ROUND,
@@ -196,6 +198,11 @@ impl AdmissionKind {
 }
 
 pub trait V2Admission: Send + Sync + 'static {
+    /// This listener uses Pair only for commands from enrolled devices.
+    fn pair_is_command(&self) -> bool {
+        false
+    }
+
     fn serve<'a>(
         &'a self,
         kind: AdmissionKind,
@@ -283,9 +290,21 @@ fn ensure_admission_terminator(packet: &Packet, remaining: usize) -> Result<()> 
 }
 
 /// An authenticated join or pair exchange. Every message is bounded and charged to the round.
-pub struct AdmissionChannel(Channel);
+pub struct AdmissionChannel(Channel, Arc<RoundLease>);
 
 impl AdmissionChannel {
+    /// Hold the round slot through work that cannot be cancelled when the connection closes.
+    pub fn spawn_blocking<T: Send + 'static>(
+        &self,
+        op: impl FnOnce() -> T + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let lease = self.1.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            op()
+        })
+    }
+
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
         ensure!(bytes.len() <= PART_BYTES, "v2 admission payload is too large");
         self.0.write(Packet::Admission(bytes)).await
@@ -420,7 +439,10 @@ impl Transport {
         if chunk.offset == 0 && chunk.total == chunk.bytes.len() {
             // A complete frame has no prefix to recover. Its durable receipt belongs
             // to the host commit, and a lost ACK can replay the complete frame.
-            self.discard_stage(&mut stages, peer)?;
+            // Attachment pages use app staging and can run between history pages.
+            if !matches!(target, Target::BlobPart { .. }) {
+                self.discard_stage(&mut stages, peer)?;
+            }
             return self.host.commit(peer, target, item, &self.db);
         }
         if !stages.iter().any(|(owner, stage)| *owner == peer && stage.matches(target, chunk)) {
@@ -742,10 +764,11 @@ pub(super) enum RoundKind {
     Pull,
     Serve,
     Admission,
+    Command,
 }
 
-/// Four rounds per core. A peer can pull and serve concurrently, since only pulls
-/// write to its receive staging. Admission remains exclusive for that peer.
+/// Four rounds per core. Each peer can pull, serve and exchange one enrolled command
+/// concurrently. Join and ordinary pairing keep an exclusive slot for that peer.
 /// A blocking database step keeps its lease on cancellation until it has finished.
 #[derive(Default)]
 pub struct RoundSlots {
@@ -758,6 +781,18 @@ pub(super) struct RoundLease {
     kind: RoundKind,
 }
 
+/// The local slot was denied or a Pair peer reported its dedicated pre-handler refusal.
+#[derive(Debug)]
+pub struct AdmissionBusy;
+
+impl std::fmt::Display for AdmissionBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("v2 round capacity exceeded")
+    }
+}
+
+impl std::error::Error for AdmissionBusy {}
+
 impl RoundSlots {
     pub(super) fn start(self: &Arc<Self>, peer: EndpointId, kind: RoundKind) -> Result<Arc<RoundLease>> {
         let mut active = self.active.lock().unwrap();
@@ -766,7 +801,9 @@ impl RoundSlots {
         } else {
             active.contains(&(peer, RoundKind::Admission))
         };
-        ensure!(active.len() < 4 && !exclusive && active.insert((peer, kind)), "v2 round capacity exceeded");
+        if active.len() >= 4 || exclusive || !active.insert((peer, kind)) {
+            return Err(AdmissionBusy.into());
+        }
         Ok(Arc::new(RoundLease { slots: self.clone(), peer, kind }))
     }
 }
@@ -783,20 +820,18 @@ pub(super) struct Handler {
 }
 
 impl Handler {
-    async fn serve(&self, conn: &Connection) -> Result<()> {
+    async fn serve(&self, conn: &Connection, lease: &Arc<RoundLease>) -> Result<()> {
         let peer = conn.remote_id();
-        let kind = if self.admission.is_some() { RoundKind::Admission } else { RoundKind::Serve };
-        let lease = self.transport.slots.start(peer, kind)?;
         if let Some((kind, hook)) = &self.admission {
-            self.transport.blocking(Some(&lease), |t| t.host.ready()).await?;
+            self.transport.blocking(Some(lease), |t| t.host.ready()).await?;
             let (send, recv) = conn.accept_bi().await?;
-            let mut channel = AdmissionChannel(Channel::new(send, recv));
+            let mut channel = AdmissionChannel(Channel::new(send, recv), lease.clone());
             hook.serve(*kind, peer, &mut channel).await?;
             channel.0.send.finish()?;
             ensure!(matches!(channel.0.read().await?, Packet::Done), "v2 admission did not finish");
             Ok(())
         } else {
-            self.transport.serve(conn, &lease).await
+            self.transport.serve(conn, lease).await
         }
     }
 }
@@ -810,7 +845,29 @@ impl std::fmt::Debug for Handler {
 impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let deadline = self.admission.as_ref().map_or(ROUND, |(kind, _)| kind.deadline());
-        let result = timeout(deadline, self.serve(&conn)).await;
+        let is_pair = matches!(&self.admission, Some((AdmissionKind::Pair, _)));
+        let kind = match &self.admission {
+            Some((AdmissionKind::Pair, hook)) if hook.pair_is_command() => RoundKind::Command,
+            Some(_) => RoundKind::Admission,
+            None => RoundKind::Serve,
+        };
+        let lease = match self.transport.slots.start(conn.remote_id(), kind) {
+            Ok(lease) => lease,
+            Err(error) => {
+                if is_pair {
+                    tracing::debug!(
+                        "v2 Pair with {} refused before admission: {error:#}",
+                        conn.remote_id().fmt_short()
+                    );
+                    conn.close(ADMISSION_BUSY.into(), b"admission busy");
+                } else {
+                    tracing::debug!("v2 round with {} ended: {error:#}", conn.remote_id().fmt_short());
+                    conn.close(NOT_TAKEN.into(), b"done");
+                }
+                return Ok(());
+            }
+        };
+        let result = timeout(deadline, self.serve(&conn, &lease)).await;
         let code = match result {
             Ok(Ok(())) => TAKEN,
             Ok(Err(error)) => {
@@ -824,6 +881,23 @@ impl ProtocolHandler for Handler {
     }
 }
 
+/// A command handle to a live node's endpoint and the same four round slots.
+#[derive(Clone)]
+pub struct CommandDialler {
+    pub(super) endpoint: iroh::Endpoint,
+    pub(super) slots: Arc<RoundSlots>,
+}
+
+impl CommandDialler {
+    pub async fn admit<T>(
+        &self,
+        peer: iroh::EndpointAddr,
+        exchange: impl for<'a> FnOnce(&'a mut AdmissionChannel) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+    ) -> Result<T> {
+        admission_with_slot(&self.endpoint, &self.slots, peer, AdmissionKind::Pair, RoundKind::Command, exchange).await
+    }
+}
+
 /// Onboarding dialler for a fresh profile. The caller authenticates the remote endpoint from its
 /// invite or pairing flow. The server admission adapter validates the flow before returning data.
 pub async fn admission_round<T>(
@@ -833,12 +907,38 @@ pub async fn admission_round<T>(
     kind: AdmissionKind,
     exchange: impl for<'a> FnOnce(&'a mut AdmissionChannel) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
 ) -> Result<T> {
-    let _lease = slots.start(peer.id, RoundKind::Admission)?;
+    admission_with_slot(endpoint, slots, peer, kind, RoundKind::Admission, exchange).await
+}
+
+async fn admission_with_slot<T>(
+    endpoint: &iroh::Endpoint,
+    slots: &Arc<RoundSlots>,
+    peer: iroh::EndpointAddr,
+    kind: AdmissionKind,
+    slot: RoundKind,
+    exchange: impl for<'a> FnOnce(&'a mut AdmissionChannel) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+) -> Result<T> {
+    let lease = slots.start(peer.id, slot)?;
     timeout(kind.deadline(), async {
         let conn = endpoint.connect(peer, kind.alpn()).await?;
-        let (send, recv) = conn.open_bi().await?;
-        let mut channel = AdmissionChannel(Channel::new(send, recv));
-        let value = exchange(&mut channel).await?;
+        let opened = async {
+            let (send, recv) = conn.open_bi().await?;
+            let mut channel = AdmissionChannel(Channel::new(send, recv), lease);
+            let value = exchange(&mut channel).await?;
+            Ok::<_, anyhow::Error>((channel, value))
+        }
+        .await;
+        let (mut channel, value) = opened.map_err(|error| {
+            if kind == AdmissionKind::Pair
+                && matches!(conn.close_reason(),
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                    if close.error_code == ADMISSION_BUSY.into())
+            {
+                return AdmissionBusy.into();
+            }
+            error
+        })?;
+        // A completed exchange can have executed. The terminator and final close are never retried.
         channel.0.write(Packet::Done).await?;
         channel.0.send.finish()?;
         match conn.closed().await {
@@ -853,6 +953,167 @@ pub async fn admission_round<T>(
 mod tests {
     use super::*;
     use iroh::SecretKey;
+
+    struct Host;
+    impl V2Host for Host {
+        fn ready(&self) -> Result<()> {
+            Ok(())
+        }
+        fn member(&self, endpoint: EndpointId) -> Result<DeviceId> {
+            Ok(DeviceId(krnl_identity::crypto::SignPub(*endpoint.as_bytes())))
+        }
+        fn authorize(&self, _: DeviceId, _: Direction, _: &Target) -> Result<()> {
+            Ok(())
+        }
+        fn committed(&self, _: DeviceId, _: &Target, _: Hash32) -> Result<bool> {
+            Ok(false)
+        }
+        fn commit(&self, _: DeviceId, _: &Target, _: &PageItem, _: &SyncDb) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ProbeAdmission(Arc<SyncDb>);
+
+    impl V2Admission for ProbeAdmission {
+        fn pair_is_command(&self) -> bool {
+            true
+        }
+
+        fn serve<'a>(
+            &'a self,
+            _: AdmissionKind,
+            _: EndpointId,
+            channel: &'a mut AdmissionChannel,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let body = channel.read().await?;
+                self.0.kv_set("probe admission executed", &body)?;
+                if body == b"fail after execution" {
+                    return Err(AdmissionBusy.into());
+                }
+                channel.write(body).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn command_pair_shares_replication_slots_and_refuses_a_full_core_before_the_hook() {
+        use super::super::{endpoint_builder, Net, PAIR_V2_ALPN};
+        use iroh::protocol::Router;
+
+        let path =
+            std::env::temp_dir().join(format!("krnl-admission-{}", hex::encode(*krnl_identity::crypto::random32())));
+        std::fs::create_dir(&path).unwrap();
+        let db = Arc::new(SyncDb::open(&path.join("sync.db"), &[8; 32]).unwrap());
+        let local = Arc::<RoundSlots>::default();
+        let transport = Arc::new(Transport {
+            db: db.clone(),
+            host: Arc::new(Host),
+            local: DeviceId(krnl_identity::crypto::SignPub([9; 32])),
+            slots: Arc::default(),
+            staging_gate: Mutex::new(()),
+        });
+        let net = Net::loopback();
+        let endpoint = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let server = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let addr = server.addr();
+        let router = Router::builder(server)
+            .accept(
+                PAIR_V2_ALPN,
+                Handler {
+                    transport: transport.clone(),
+                    admission: Some((AdmissionKind::Pair, Arc::new(ProbeAdmission(db.clone())))),
+                },
+            )
+            .spawn();
+        let _remote_replication = transport.slots.start(endpoint.id(), RoundKind::Serve).unwrap();
+        let _local_replication = local.start(addr.id, RoundKind::Pull).unwrap();
+        let full: Vec<_> = (1..=3)
+            .map(|n| {
+                let peer = SecretKey::from_bytes(&[n; 32]).public();
+                transport.slots.start(peer, RoundKind::Pull).unwrap()
+            })
+            .collect();
+        let commands = CommandDialler { endpoint: endpoint.clone(), slots: local };
+        let dial = |body: &'static [u8]| {
+            commands.admit(addr.clone(), move |channel| {
+                Box::pin(async move {
+                    channel.write(body.to_vec()).await?;
+                    channel.read().await
+                })
+            })
+        };
+        for _ in 0..5 {
+            let error = dial(b"refused").await.unwrap_err();
+            assert!(error.is::<AdmissionBusy>(), "{error:#}");
+        }
+        assert!(db.kv_get("probe admission executed").unwrap().is_none());
+        drop(full);
+        assert_eq!(dial(b"one command").await.unwrap(), b"one command");
+        assert_eq!(db.kv_get("probe admission executed").unwrap().unwrap().as_slice(), b"one command");
+
+        let error = dial(b"fail after execution").await.unwrap_err();
+        assert!(!error.is::<AdmissionBusy>(), "{error:#}");
+        assert_eq!(db.kv_get("probe admission executed").unwrap().unwrap().as_slice(), b"fail after execution");
+
+        // A previous dialler sends these same frames without waiting for any new handshake.
+        let conn = endpoint.connect(addr, PAIR_V2_ALPN).await.unwrap();
+        let (send, recv) = conn.open_bi().await.unwrap();
+        let mut previous = Channel::new(send, recv);
+        previous.write(Packet::Admission(b"previous dialler".to_vec())).await.unwrap();
+        assert!(matches!(previous.read().await.unwrap(), Packet::Admission(body) if body == b"previous dialler"));
+        previous.write(Packet::Done).await.unwrap();
+        previous.send.finish().unwrap();
+        assert!(matches!(conn.closed().await,
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == TAKEN.into()));
+        router.shutdown().await.unwrap();
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn previous_pair_refusal_stays_ambiguous_to_a_new_dialler() {
+        use super::super::{endpoint_builder, Net, PAIR_V2_ALPN};
+        use iroh::protocol::Router;
+
+        #[derive(Debug)]
+        struct Previous;
+        impl ProtocolHandler for Previous {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                conn.close(NOT_TAKEN.into(), b"done");
+                Ok(())
+            }
+        }
+        let net = Net::loopback();
+        let endpoint = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let server = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let addr = server.addr();
+        let router = Router::builder(server).accept(PAIR_V2_ALPN, Previous).spawn();
+        let error = admission_round(&endpoint, &Arc::default(), addr, AdmissionKind::Pair, |channel| {
+            Box::pin(async move {
+                channel.write(b"call".to_vec()).await?;
+                channel.read().await
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(!error.is::<AdmissionBusy>(), "{error:#}");
+        router.shutdown().await.unwrap();
+        endpoint.close().await;
+    }
+
+    #[test]
+    fn admission_flood_is_capped_at_one_per_peer_and_four_per_core() {
+        let slots = Arc::new(RoundSlots::default());
+        let peers = std::array::from_fn::<_, 5, _>(|n| SecretKey::from_bytes(&[(n + 1) as u8; 32]).public());
+        let first = slots.start(peers[0], RoundKind::Command).unwrap();
+        assert!(matches!(slots.start(peers[0], RoundKind::Command), Err(error) if error.is::<AdmissionBusy>()));
+        assert!(slots.start(peers[0], RoundKind::Admission).is_err());
+        let held = peers[1..4].iter().map(|peer| slots.start(*peer, RoundKind::Command).unwrap()).collect::<Vec<_>>();
+        assert!(matches!(slots.start(peers[4], RoundKind::Command), Err(error) if error.is::<AdmissionBusy>()));
+        drop((first, held));
+        assert!(slots.start(peers[4], RoundKind::Command).is_ok());
+    }
 
     #[test]
     fn four_endpoint_leases_include_cancelled_rounds_with_unfinished_work() {
@@ -927,24 +1188,10 @@ mod tests {
 
     #[test]
     fn a_fifth_peer_reclaims_an_abandoned_full_item_reservation_after_reopen() {
-        struct Host;
-        impl V2Host for Host {
-            fn ready(&self) -> Result<()> {
-                Ok(())
-            }
-            fn member(&self, endpoint: EndpointId) -> Result<DeviceId> {
-                Ok(DeviceId(krnl_identity::crypto::SignPub(*endpoint.as_bytes())))
-            }
-            fn authorize(&self, _: DeviceId, _: Direction, _: &Target) -> Result<()> {
-                Ok(())
-            }
-            fn committed(&self, _: DeviceId, _: &Target, _: Hash32) -> Result<bool> {
-                Ok(false)
-            }
-            fn commit(&self, _: DeviceId, _: &Target, _: &PageItem, _: &SyncDb) -> Result<()> {
-                Ok(())
-            }
-        }
+        use krnl_core::{
+            sync_types::{Feature, Place, TypedRowId},
+            Table,
+        };
         let path = std::env::temp_dir()
             .join(format!("krnl-staging-reclaim-{}", hex::encode(*krnl_identity::crypto::random32())));
         std::fs::create_dir(&path).unwrap();
@@ -968,8 +1215,28 @@ mod tests {
         drop(transport);
         let transport = open();
         let _active = transport.slots.start(peers[0], RoundKind::Pull).unwrap();
-        transport.receive(peers[4], &route, &first()).unwrap();
         let first_peer = transport.host.member(peers[0]).unwrap();
+        let attachment = Target::BlobPart {
+            scope: Scope {
+                workspace: TypedRowId::new(Table::Workspaces, krnl_core::new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature: Feature::Workspace,
+                epoch: 1,
+            },
+            manifest: Hash32([6; 32]),
+            offset: 0,
+        };
+        let bytes = vec![8; 16];
+        let part = PageItem::Chunk(V2Chunk {
+            position: 1,
+            hash: part_hash(Hash32([6; 32]), 0, &bytes),
+            offset: 0,
+            total: bytes.len(),
+            bytes,
+        });
+        transport.receive(peers[0], &attachment, &part).unwrap();
+        assert!(transport.db.v2_staged_chunk(first_peer, hash, 0).unwrap().is_some());
+        transport.receive(peers[4], &route, &first()).unwrap();
         let abandoned = transport.host.member(peers[1]).unwrap();
         assert!(transport.db.v2_staged_chunk(first_peer, hash, 0).unwrap().is_some());
         assert!(transport.db.v2_staged_chunk(abandoned, hash, 0).unwrap().is_none());

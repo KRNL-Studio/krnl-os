@@ -135,7 +135,11 @@ async fn narrowing_a_restricted_folder_cuts_nested_streams_and_rotates_keys() {
         call(&a, "mutation", "folders:create", json!({"projectId":project,"parentId":root,"name":"Restricted child"}))
             .await["value"]
             .clone();
-    for folder in [&root, &child] {
+    let unrelated =
+        call(&a, "mutation", "folders:create", json!({"projectId":project,"name":"Unrelated restricted folder"})).await
+            ["value"]
+            .clone();
+    for folder in [&root, &child, &unrelated] {
         call(&a, "mutation", "folders:setAccess", json!({"folderId":folder,"members":[]})).await;
     }
     let issue = call(
@@ -184,6 +188,10 @@ async fn narrowing_a_restricted_folder_cuts_nested_streams_and_rotates_keys() {
         place: ControlPlace::RestrictedFolder(root.as_str().unwrap().to_owned()),
         feature: ControlFeature::Workspace,
     };
+    let unrelated_scope = PolicyAddress {
+        place: ControlPlace::RestrictedFolder(unrelated.as_str().unwrap().to_owned()),
+        feature: ControlFeature::Workspace,
+    };
     let before = signed_state(f.ah.profile(), &workspace).unwrap();
     assert_eq!(before.scope_right(&device, &child_scope, 1), Some(ScopeRight::Edit));
 
@@ -198,6 +206,7 @@ async fn narrowing_a_restricted_folder_cuts_nested_streams_and_rotates_keys() {
         assert_eq!(after.controls.policies[scope].epoch, 2);
         assert_eq!(after.scope_right(&device, scope, 2), None);
     }
+    assert_eq!(after.controls.policies[&unrelated_scope].epoch, 1);
     let cut = &after.controls.cuts[&CutStream { address: child_scope.clone(), epoch: 1, device }];
     assert_eq!(cut.sequence, 1);
     assert_ne!(cut.head, Hash32([0; 32]));

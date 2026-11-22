@@ -163,6 +163,7 @@ pub(crate) use issues::{settle_issue_numbers, ISSUE_NUMBER_SETTLEMENT_PAGE};
 #[cfg(test)]
 mod issues_tests;
 pub(crate) mod keys;
+pub(crate) use keys::RUNNER_BINDING;
 mod link_preview;
 mod live_sessions;
 mod members;

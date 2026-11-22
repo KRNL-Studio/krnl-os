@@ -48,7 +48,17 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `devices` | On the pinned owner's device, returns live signed `devices` with `deviceId`, `personId`, `name`, and `local`. |
 | `remove_member` | On the pinned owner's device, `memberId` is the app member ID. Retires the member and any sync devices enrolled to that person. The shared `members:remove` mutation performs the same operation. |
 | `revoke_device` | On the pinned owner's device, `deviceId` is the signed ID from `devices`. Revokes that device and returns the signed `removal` hash. The person and their other devices keep their membership. |
+| `handoff_authority` | On the current authority as the owner, send `successor` (the receiving device's `status.address.id`) and `expectedEpoch`. Returns a device-encrypted `transfer`. |
+| `accept_authority` | On the named enrolled administrator device, send `transfer`. Returns the installed `authorityEpoch`. |
 | `peer` | `address`, copied from another signed device's status when using direct loopback transport. |
+
+Let both devices finish catch-up before transferring authority. Finish
+outstanding reservations and release sends on the old authority first.
+Retry an interrupted handoff using the same device and epoch to retrieve its
+original transfer. Keep that artifact until the recipient confirms
+installation. Runner keys stay on the devices that issued them. If runners
+use the old device as their local API, keep it enrolled and able to reach the
+new authority. Provider connections are provisioned separately on each device.
 
 The current baseline path supports a native workspace with its owner,
 projects, unrestricted channels, folders, pages and issue rows. The welcome

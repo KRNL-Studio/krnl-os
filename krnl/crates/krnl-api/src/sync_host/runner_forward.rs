@@ -4,14 +4,15 @@ use anyhow::ensure;
 use iroh::EndpointId;
 use krnl_core::{AppError, AppResult};
 use krnl_store::sync_authority_store::Action;
-use krnl_store::Read;
+use krnl_store::{Doc, Read};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::authority_transport::Command;
+use super::runner_binding::RunnerBinding;
 use super::{authority, authority_unavailable, is_hosted, peer_member, role_name, SyncHost};
 use crate::functions::agent_dispatch::{self, Dispatch, Reply, Session};
-use crate::functions::{live_key, str_of};
+use crate::functions::{live_key, str_of, RUNNER_BINDING};
 use crate::rpc::Ctx;
 use crate::{scheduler, sync_authority, App};
 
@@ -65,24 +66,26 @@ impl AgentOperation {
 pub(super) struct AgentCall {
     action: AgentOperation,
     bearer_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<RunnerBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_token_hash: Option<String>,
     agent: String,
     args: Value,
     session: Option<Session>,
 }
 
-pub(crate) fn accept_shared_queue_revision(app: &App, args: &Value) -> bool {
-    AgentOperation::queue_claim(args) && app.store.read(|r| Ok(is_hosted(app, r)?)).unwrap_or(false)
-}
-
 pub(crate) async fn forward(app: &Arc<App>, call: Dispatch<'_>) -> Option<Reply> {
     let action = AgentOperation::of(call.action, call.args)?;
     let host = app.sync.0.lock().unwrap().upgrade()?;
-    if call.grant_token_hash.is_some() || !app.store.read(|r| Ok(is_hosted(app, r)?)).ok()? {
+    if (action.runner() && call.grant_token_hash.is_some()) || !app.store.read(|r| Ok(is_hosted(app, r)?)).ok()? {
         return None;
     }
-    let agent_call = AgentCall {
+    let mut agent_call = AgentCall {
         action,
-        bearer_hash: call.token_hash.to_owned(),
+        bearer_hash: if call.grant_token_hash.is_some() { String::new() } else { call.token_hash.to_owned() },
+        binding: None,
+        grant_token_hash: call.grant_token_hash.map(str::to_owned),
         agent: call.agent.to_owned(),
         args: call.args.clone(),
         session: call.session,
@@ -95,20 +98,29 @@ pub(crate) async fn forward(app: &Arc<App>, call: Dispatch<'_>) -> Option<Reply>
             let (pin, workspace) = authority(state)?;
             let local = check.profile.device.id();
             if pin.device == local.0 .0 {
-                return Ok(false);
+                return Ok(None);
             }
             let (_, user) = state.shared_principal(&local).ok_or(AppError::Unauthenticated)?;
-            if action.runner() {
-                check.profile.store.read(|r| Ok(check_runner_key(r, workspace, user, &token)?))?;
-            }
-            Ok(true)
+            let binding = if action.runner() {
+                let key = check.profile.store.read(|r| Ok(check_runner_key(r, workspace, user, &token)?))?;
+                Some(RunnerBinding::from_key(&key)?)
+            } else {
+                None
+            };
+            Ok(Some(binding))
         })
     })
     .await;
     match forwarded {
-        Ok(Ok(false)) => return None,
-        Ok(Ok(true)) => {}
-        Ok(Err(error)) => return Some(agent_dispatch::reply_of(crate::rpc::app_error(error))),
+        Ok(Ok(None)) => return None,
+        Ok(Ok(Some(binding))) => agent_call.binding = binding,
+        Ok(Err(error)) => {
+            let error = match crate::rpc::app_error(error) {
+                AppError::Unauthenticated if action.runner() => AppError::app("unauthorized", "That key is not valid"),
+                error => error,
+            };
+            return Some(agent_dispatch::reply_of(error));
+        }
         Err(error) => return Some(agent_dispatch::reply_of(AppError::Internal(error.into()))),
     }
     let answer = host.forward_command(caller, Command::Agent { call: agent_call }, rand::random()).await;
@@ -126,12 +138,11 @@ pub(crate) async fn forward(app: &Arc<App>, call: Dispatch<'_>) -> Option<Reply>
     })
 }
 
-fn check_runner_key(read: &Read, workspace: &str, user: &str, hash: &str) -> AppResult<()> {
+fn check_runner_key(read: &Read, workspace: &str, user: &str, hash: &str) -> AppResult<Doc> {
     let member = peer_member(read, workspace, user)?;
     live_key(read, hash)?
         .filter(|key| str_of(key, "workspaceId") == workspace && str_of(key, "createdBy") == str_of(&member, "_id"))
-        .filter(|key| key.get("scope").is_none_or(Value::is_null))
-        .map(|_| ())
+        .filter(|key| !key.contains_key(RUNNER_BINDING) && key.get("scope").is_none_or(Value::is_null))
         .ok_or(AppError::Unauthenticated)
 }
 
@@ -144,22 +155,47 @@ impl SyncHost {
                 ensure!(pin.device == self.profile.device.id().0 .0 && epoch == pin.epoch, authority_unavailable());
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (_, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
-                app.store.read(|r| {
-                    if agent_call.action.runner() {
-                        check_runner_key(r, workspace, user, &agent_call.bearer_hash)?;
-                    } else {
-                        let member = peer_member(r, workspace, user)?;
-                        let ctx = Ctx::new(&app, &app.identity);
-                        let actor = crate::functions::agent_api::caller_for(
-                            &ctx,
-                            r,
-                            &agent_call.bearer_hash,
-                            &agent_call.agent,
-                            false,
-                        )?;
+                let mut token_hash = agent_call.bearer_hash;
+                let mut authority_member = None;
+                if agent_call.action.runner() {
+                    ensure!(agent_call.grant_token_hash.is_none(), AppError::forbidden());
+                    let direct = app.store.read(|read| match check_runner_key(read, workspace, user, &token_hash) {
+                        Ok(_) => Ok(true),
+                        Err(AppError::Unauthenticated) => Ok(false),
+                        Err(error) => Err(error.into()),
+                    })?;
+                    if !direct {
+                        let binding = agent_call.binding.ok_or(AppError::Unauthenticated)?;
+                        let (principal, _) =
+                            state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
                         ensure!(
-                            actor.key.get("workspaceId") == member.get("workspaceId")
-                                && actor.key.get("createdBy") == member.get("_id"),
+                            state.member(&principal).is_some_and(|member| member.role.can_admin()),
+                            AppError::forbidden()
+                        );
+                        token_hash = binding.bind(&app.store, workspace, user, device.card.device, &token_hash)?;
+                    }
+                } else {
+                    let (member, key_hash) = app.store.read(|r| {
+                        let member = peer_member(r, workspace, user)?;
+                        let member = str_of(&member, "_id").to_owned();
+                        let key_hash = if let Some(grant) = &agent_call.grant_token_hash {
+                            crate::functions::mcp_oauth::authority_queue_agent(
+                                &app,
+                                r,
+                                grant,
+                                &member,
+                                &agent_call.agent,
+                            )?
+                            .ok_or_else(|| AppError::app("forbidden", agent_dispatch::REVOKED_CONNECTION))?
+                            .token_hash
+                        } else {
+                            token_hash
+                        };
+                        let ctx = Ctx::new(&app, &app.identity);
+                        let actor =
+                            crate::functions::agent_api::caller_for(&ctx, r, &key_hash, &agent_call.agent, false)?;
+                        ensure!(
+                            str_of(&actor.key, "workspaceId") == workspace && str_of(&actor.key, "createdBy") == member,
                             AppError::Unauthenticated
                         );
                         ensure!(
@@ -167,22 +203,28 @@ impl SyncHost {
                                 || AgentOperation::queue_claim(&agent_call.args),
                             AppError::BadArgs("Send a shared queue claim separately from other issue changes".into())
                         );
-                    }
-                    Ok(())
-                })?;
+                        Ok((member, key_hash))
+                    })?;
+                    authority_member = Some(member);
+                    token_hash = key_hash;
+                }
                 let arg_keys = agent_call.args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
                 let call = Dispatch {
-                    token_hash: &agent_call.bearer_hash,
+                    token_hash: &token_hash,
                     agent: &agent_call.agent,
                     action: agent_call.action.path(),
                     args: &agent_call.args,
                     arg_keys,
-                    grant_token_hash: None,
+                    grant_token_hash: agent_call.grant_token_hash.as_deref(),
                     session: agent_call.session,
                 };
                 // The existing R3 ledger owns retry and launch-permit semantics. The transport
                 // never replays a cached permit after the authority stops returning it.
-                Ok(serde_json::to_value(agent_dispatch::dispatch(&app, &call))?)
+                let reply = match (call.grant_token_hash, authority_member.as_deref()) {
+                    (Some(_), Some(member)) => agent_dispatch::dispatch_authority_queue(&app, &call, member),
+                    _ => agent_dispatch::dispatch(&app, &call),
+                };
+                Ok(serde_json::to_value(reply)?)
             })
             .map_err(crate::rpc::app_error)
     }
