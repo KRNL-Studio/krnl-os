@@ -47,10 +47,12 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `peer` | `address`, copied from another signed device's status when using direct loopback transport. |
 
 The current baseline path supports a native workspace with its owner,
-projects, unrestricted channels and issue rows. Imported profiles, restricted
-audiences and larger baselines require additional enrollment support. The
-welcome carries the workspace descriptor, the owner's public profile and
-their original member ID. Projects and issue rows use encrypted scope seeds.
+projects, unrestricted channels, folders, pages and issue rows. The welcome
+carries the workspace descriptor, the owner's public profile and their
+original member ID. Projects, pages and issues use encrypted scope seeds.
+Restricted folders and their rows travel in their own signed scopes. An
+ordinary invitation grants no restricted folder access. Imported profiles
+and larger baselines require additional enrollment support.
 Welcome and approval payloads are encrypted to the recipient's enrolled device. The
 receiving profile verifies the membership graph, principal and baseline hashes
 before activation. Keep the signed request until the receiving profile accepts the welcome. For
