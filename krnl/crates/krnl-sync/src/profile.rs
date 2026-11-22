@@ -4665,6 +4665,86 @@ mod v2_tests {
     }
 
     #[tokio::test]
+    async fn v2_profile_third_device_pulls_signed_history_from_relay_after_author_shutdown() {
+        let f = Fixture::new(true);
+        let c_disk = Disk::new();
+        let c_profile = c_disk.open();
+        let c_sync = Arc::new(V2Profile::new(c_profile.clone(), Arc::<App>::default()));
+        let (state, _) = f.a.graph().unwrap();
+        let author = f.a_profile.device.id();
+        let user = state.live_device(&author).unwrap().0.card.user;
+        let now = now_ms();
+        let mut pairing = krnl_identity::Pairing::new(user, author, now, 60_000);
+        let (mut asking, request) = Asking::new(pairing.offer().clone(), c_profile.pairing_card(user, "C").unwrap());
+        let challenge = pairing.receive(&request, now).unwrap();
+        let (answer, _) = asking.answer(challenge.challenge()).unwrap();
+        let approval = challenge.reveal(&answer).unwrap().approve(&f.a_profile.device, &[&state], now).unwrap();
+        let controls = approval.merges.iter().chain(&approval.enrols).cloned().collect::<Vec<_>>();
+        f.a.retain_controls(&controls).unwrap();
+        let state = f.a.graph().unwrap().0;
+        let recipient = c_profile.device.id();
+        let pin = WelcomeV2::from_state(&state, recipient).unwrap();
+        let entries = f.a.db().entries().unwrap();
+        let manifest = &f.enrollment.manifest;
+        let page = &f.enrollment.page;
+        assert_eq!(
+            c_sync
+                .accept_onboarding(|onboarding| {
+                    onboarding.accept_pair_v2(&asking, &approval, &pin, &entries, LocalWorkspace::Empty)?;
+                    onboarding.begin_baseline(manifest, sha)?;
+                    onboarding.install_baseline_page(page, sha)?;
+                    onboarding.resume_onboarding_v2()
+                })
+                .unwrap(),
+            Onboarding::Active
+        );
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission.clone()).await.unwrap();
+        let c = c_sync.start(Net::loopback(), admission).await.unwrap();
+        for scope in [&f.issues, &Scope { feature: Feature::Workspace, ..f.issues.clone() }] {
+            f.a.publish_keys(scope).unwrap();
+        }
+        // The signed welcome activates C before it has its per-recipient scope wraps.
+        let c_key = V2HistoryRoute::Key(f.issues.clone(), recipient);
+        assert!(!c_sync.db().v2_has_history(&c_key, V2Cursor::default()).unwrap());
+        let early = f.issue(&f.a_profile, "retained, awaiting C's wrap");
+        f.a.seal_outbox().unwrap();
+        let stream = f.stream(&f.a_profile);
+        let early_head = f.a.db().v2_accepted_head(&stream).unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+        catch_up(&c, &b, &c_sync).await.unwrap();
+        assert!(c_sync
+            .db()
+            .v2_chunk_by_hash(&V2HistoryRoute::Batch(stream.clone()), early_head.hash.unwrap(), 0, 1)
+            .unwrap()
+            .is_some());
+        assert!(c_profile.store.read(|r| r.get(Table::Issues, &early)).unwrap().is_none());
+
+        catch_up(&c, &a, &c_sync).await.unwrap();
+        assert!(c_sync.db().v2_has_history(&c_key, V2Cursor::default()).unwrap());
+        assert!(c_profile.store.read(|r| r.get(Table::Issues, &early)).unwrap().is_some());
+        assert!(!f.b.db().v2_has_history(&c_key, V2Cursor::default()).unwrap());
+
+        let issue = f.issue(&f.a_profile, "signed by A, retained by B");
+        f.a.seal_outbox().unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+        assert!(c_profile.store.read(|r| r.get(Table::Issues, &issue)).unwrap().is_none());
+        let expected = f.a.db().v2_accepted_head(&stream).unwrap();
+        assert_eq!(f.b.db().v2_accepted_head(&stream).unwrap(), expected);
+        a.shutdown().await.unwrap();
+
+        catch_up(&c, &b, &c_sync).await.unwrap();
+        assert_eq!(c_sync.db().v2_accepted_head(&stream).unwrap(), expected);
+        assert_eq!(
+            c_profile.store.read(|r| r.get(Table::Issues, &issue)).unwrap().unwrap()["title"],
+            "signed by A, retained by B"
+        );
+        b.shutdown().await.unwrap();
+        c.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn v2_profile_deadline_returns_committed_page_and_reopens_at_the_checkpoint() {
         use crate::net::framing::{Direction, PageRequest, Target};
         use std::sync::mpsc;
