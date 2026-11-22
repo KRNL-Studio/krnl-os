@@ -68,6 +68,7 @@ struct LocalTransport {
     port: u16,
     lose_reply: Mutex<Option<&'static str>>,
     before_commit: Mutex<Option<CommitHook>>,
+    truncate_download: Mutex<bool>,
 }
 
 impl Transport for &LocalTransport {
@@ -78,11 +79,16 @@ impl Transport for &LocalTransport {
                 write()?;
             }
         }
-        let received = tokio::time::timeout(Duration::from_secs(20), async {
+        let truncate =
+            request.path.ends_with("/download") && std::mem::take(&mut *self.truncate_download.lock().unwrap());
+        let mut received = tokio::time::timeout(Duration::from_secs(20), async {
             let socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
             transport::exchange(socket, "127.0.0.1", request).await
         })
         .await??;
+        if truncate && received.status == 200 {
+            received.body.pop();
+        }
         if lose && received.status == 200 && self.lose_reply.lock().unwrap().take().is_some() {
             anyhow::bail!("simulated lost response");
         }
@@ -231,8 +237,12 @@ async fn query(app: &Arc<App>, path: &str, args: serde_json::Value) -> Result<se
 #[tokio::test]
 async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let service = Hosted::start()?;
-    let transport =
-        LocalTransport { port: service.port, lose_reply: Mutex::new(None), before_commit: Mutex::new(None) };
+    let transport = LocalTransport {
+        port: service.port,
+        lose_reply: Mutex::new(None),
+        before_commit: Mutex::new(None),
+        truncate_download: Mutex::new(false),
+    };
     let disk = Disk::new()?;
     let (app, host) = disk.open()?;
     let source = source(&host)?;
@@ -313,6 +323,10 @@ async fn backup_hosted_resume_and_restore_admitted_attachment() -> Result<()> {
     let (_, wrong_words) = UserKeys::create();
     let wrong = restore.restore_into_stage(activation.successor, &wrong_words, "Fresh device").await.unwrap_err();
     assert!(wrong.downcast_ref::<ServiceError>().is_some_and(|error| error.error == "invalid_signature"));
+    *transport.truncate_download.lock().unwrap() = true;
+    let truncated = restore.restore_into_stage(activation.successor, &source.words, "Fresh device").await.unwrap_err();
+    assert!(truncated.to_string().contains("checkpoint part"));
+    assert!(stage_app.store.read(|read| read.sync_capture_device_v2())?.is_none());
     *transport.lose_reply.lock().unwrap() = Some("/recovery/finalize");
     let lost = restore.restore_into_stage(activation.successor, &source.words, "Fresh device").await.unwrap_err();
     assert_eq!(lost.to_string(), "hosted backup transport unavailable");

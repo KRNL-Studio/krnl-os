@@ -235,7 +235,10 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         return (StatusCode::CONFLICT, code);
     }
     let why = error.to_string();
-    let code = if why.contains("invalid backup kit") {
+    let code = if why.contains("invalid backup kit")
+        || why.contains("kit activation anchor")
+        || why.contains("backup kit differs")
+    {
         "wrong_kit"
     } else if why.contains("recovery words") || why.contains("words do not match") {
         "wrong_words"
@@ -249,7 +252,7 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         "damaged_backup"
     } else if why.contains("keychain") {
         "keychain_unavailable"
-    } else if why.contains("stale") || why.contains("superseded") {
+    } else if why.contains("stale") || why.contains("superseded") || why.contains("would roll back") {
         "changed_backup"
     } else {
         "unavailable"
@@ -309,6 +312,11 @@ mod tests {
         for (code, restoring, rendered) in refused {
             assert_eq!(error_code(&failure(code), restoring), (StatusCode::CONFLICT, rendered));
         }
+        assert_eq!(error_code(&anyhow::anyhow!("checkpoint part 0 did not verify"), true).1, "damaged_backup");
+        assert_eq!(
+            error_code(&anyhow::anyhow!("hosted backup control floor would roll back"), false).1,
+            "changed_backup"
+        );
     }
 
     #[tokio::test]

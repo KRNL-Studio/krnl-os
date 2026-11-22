@@ -860,8 +860,11 @@ impl<T: Transport> Client<T> {
             let id = request_id();
             let (signature, proof) = self.signature("download", id, &data, SigningKey::Device(authority), None)?;
             let signed = Envelope { request_id: id, data, signature, proof };
-            let bytes = self.post("download", &signed, OCTETS, PART_BYTES).await?;
-            descriptor.verify(&bytes)?;
+            let bytes = self
+                .post("download", &signed, OCTETS, PART_BYTES)
+                .await
+                .with_context(|| format!("checkpoint part {index} could not be downloaded"))?;
+            descriptor.verify(&bytes).with_context(|| format!("checkpoint part {index} did not verify"))?;
             parts.push(bytes);
         }
         Ok(Ciphertext { manifest: entry.manifest.clone(), parts })
