@@ -1,5 +1,6 @@
 """Exercise the release authority and independently read the provider and app ledgers."""
 
+import http.client
 import json
 from uuid import uuid4
 
@@ -14,22 +15,34 @@ SECOND = "h4-second-release-product"
 
 
 def release_fixture(core, action, **args):
-    return core.request("POST", "/api/test/h4-release-fixture", {"action": action, **args})
+    connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=core._timeout)
+    headers = {"Authorization": f"Bearer {core._token}", "Content-Type": "application/json"}
+    try:
+        connection.request("POST", "/api/test/h4-release-fixture", json.dumps({"action": action, **args}), headers)
+        with connection.getresponse() as response:
+            body = json.load(response)
+            require(response.status == 200,
+                    f"{core.name} release fixture {action} returned HTTP {response.status}: {body!r}")
+            return body
+    finally:
+        connection.close()
 
 
 def setup_feeds(harness, products):
     a, b = harness.a, harness.b
     workspace, project = provision_seam(harness)
-    fixture(a, "armOutbound", replies=[
-        reply("POST", ORIGIN + "/api/integration/krnl", {
-            "ok": True, "data": {"products": [{"id": product, "name": product} for product in products]},
-        }, command="workspace.get"),
-        *github_routes(),
-    ])
+    fixture(a, "armOutbound", replies=github_routes())
     repo = configure_github(harness, project, workspace)
     for product in products:
+        fixture(a, "armOutbound", replies=[
+            reply("POST", ORIGIN + "/api/integration/krnl", {
+                "ok": True, "data": {"products": [{"id": product, "name": product}]},
+            }, command="workspace.get"),
+            *github_routes(),
+        ])
         a.rpc("action", "whatChanged:link", {
-            "projectId": project, "origin": ORIGIN, "productId": product, "token": PRODUCT_SECRET,
+            "projectId": project, "origin": ORIGIN, "productId": product,
+            "token": f"{PRODUCT_SECRET}-{product}",
         })
         a.rpc("mutation", "releaseFeeds:set", {
             "projectId": project, "githubRepoId": repo, "productId": product, "mode": "pulls",
@@ -94,7 +107,7 @@ def lost_external_send(run):
             run.authority_refused("releaseFeeds:retry", error.data)
             hint = error.data
         require(isinstance(hint, dict) and hint.get("code") == "retry_on_device"
-                and hint.get("device") == a.name, f"replica retry did not point back to the original authority: {hint!r}")
+                and hint.get("device") == a.name.upper(), f"replica retry did not point back to the original authority: {hint!r}")
         release_fixture(a, "sweep")
         harness.wait_for_quiescence()
 
@@ -156,24 +169,27 @@ def concurrent_product_unlink(run):
                 or state == "refused" and loser.get("code") in ("conflict", "not_found"),
                 f"the other unlink returned an unexpected result: {loser!r}")
         core, operation = operations[winner]
-        replay = reply_after_authority_ready(
-            run, core, "action", "whatChanged:unlink", unlink, operation, harness.timeout,
-        )
-        require(replay == outcomes[winner][1], "replaying the winning operation changed its receipt")
+        try:
+            replay = {"reply": reply_after_authority_ready(
+                run, core, "action", "whatChanged:unlink", unlink, operation, harness.timeout,
+            )}
+        except H1["RpcError"] as error:
+            replay = {"error": error.data}
 
         after = snapshot()
-        require(after["links"] == [SECOND] and after["credentials"] == [{"productId": SECOND, "present": 1}]
-                and after["feeds"] == [row for row in before["feeds"] if row["id"] == feeds[SECOND]]
-                and after["queue"] == [row for row in before["queue"] if row["id"] == queue[SECOND]],
-                "authority unlink left P behind or changed Q's original link, credential, feed or queue")
-
         harness.flush((b, a))
         harness.wait_for_quiescence()
         remote = b.rpc("query", "whatChanged:status", {"projectId": project})
         replica_products = [item["productId"] for item in remote["products"]]
         (run.root / "concurrent-product-unlink.json").write_text(json.dumps({
-            "before": before, "after": after, "replica_products": replica_products, "loser": loser,
+            "before": before, "after": after, "replica_products": replica_products,
+            "winner": core.name, "winner_op_id": operation, "outcomes": outcomes, "replay": replay,
         }, indent=2) + "\n")
-        require(replica_products == [SECOND],
-                "the replica did not project exactly the untouched product")
+        require(after["links"] == [SECOND] and after["credentials"] == [{"productId": SECOND, "present": 1}]
+                and after["feeds"] == [row for row in before["feeds"] if row["id"] == feeds[SECOND]]
+                and after["queue"] == [row for row in before["queue"] if row["id"] == queue[SECOND]],
+                "authority unlink left P behind or changed Q's original link, credential, feed or queue")
+        require(replica_products == [SECOND], "the replica did not project exactly the untouched product")
+        require(replay == {"reply": outcomes[winner][1]},
+                f"{core.name} replayed the winning operation and returned {replay!r} instead of its receipt")
         return f"one unlink and stable replay; Q retained its original authority rows and replica descriptor; loser {state}"
