@@ -658,6 +658,7 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | `add_labels` | list of string | no | With ids: labels to add, keeping the others. |
 | `remove_labels` | list of string | no | With ids: labels to take off. |
 | `claim` | boolean | no | Returns the project's working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead. |
+| `revision` | integer | no | With claim on a queue job: the current revision from work_queue. Required on synced profiles. |
 | `take_over` | boolean | no | With claim: take the issue from the person assigned to it. Only when they asked you to. |
 | `reopen` | boolean | no | With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused. |
 | `status` | `triage` or `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
@@ -740,7 +741,7 @@ The review rounds recorded on an issue, with the project's limit and how many ro
 
 ## work_queue
 
-Read a project work queue with dependencies, budgets, attempts, owners and independent review state. Claim a ready job with issue_update {id,claim:true}; configured ownership and dependencies are enforced. Read the new revision after claiming. This does not start a runner.
+Read a project work queue with dependencies, budgets, attempts, owners and independent review state. Claim a ready job with issue_update {id,claim:true,revision}; configured ownership and dependencies are enforced. Read the new revision after claiming. This does not start a runner.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |

@@ -44,7 +44,7 @@ fn agent_status(code: &str) -> u16 {
 }
 
 /// TS: lib/access.ts:25
-const REVOKED_CONNECTION: &str = "This connection was revoked or changed; reconnect the agent";
+pub(crate) const REVOKED_CONNECTION: &str = "This connection was revoked or changed; reconnect the agent";
 
 const SERVER_ERROR: &str = "Something went wrong on the server";
 
@@ -155,12 +155,19 @@ fn nobody() -> Identity {
 
 /// TS: agentDispatch.ts:49 `dispatch`. Blocking: run it off the async threads.
 pub fn dispatch(app: &App, d: &Dispatch) -> Reply {
-    match dispatched(app, d) {
+    match dispatched(app, d, None) {
         Ok(reply) | Err(reply) => reply,
     }
 }
 
-fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
+/// The enrolled endpoint supplies the consenting membership for this relayed OAuth queue call.
+pub(crate) fn dispatch_authority_queue(app: &App, d: &Dispatch, member: &str) -> Reply {
+    match dispatched(app, d, Some(member)) {
+        Ok(reply) | Err(reply) => reply,
+    }
+}
+
+fn dispatched(app: &App, d: &Dispatch, authority_member: Option<&str>) -> Result<Reply, Reply> {
     let (token_hash, action) = (d.token_hash, d.action);
     // An agent acting through an OAuth connection: the connection must still be live for every call.
     if let Some(grant) = d.grant_token_hash {
@@ -174,13 +181,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     // A misspelt field is refused before anything is done, never ignored (KOB-69).
     if let Some(tool) = tool_of(action) {
         if d.args.is_object() {
-            let mut unknown = krnl_mcp::unknown_api_arguments(tool, d.arg_keys.iter().map(String::as_str));
-            if action == "issue_update"
-                && unknown == ["revision"]
-                && crate::sync_host::accept_shared_queue_revision(app, d.args)
-            {
-                unknown.clear();
-            }
+            let unknown = krnl_mcp::unknown_api_arguments(tool, d.arg_keys.iter().map(String::as_str));
             if !unknown.is_empty() {
                 return Ok(refused("bad_request", krnl_mcp::unknown_arguments_error(tool, &unknown), 400));
             }
@@ -320,6 +321,14 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     let took = Cell::new(false);
     let call = Call { token_hash, agent: d.agent, action, args: d.args, session: d.session.as_ref() };
     let ran = app.store.write_tracked(|w| {
+        if let Some(member) = authority_member {
+            let grant = d.grant_token_hash.ok_or_else(|| AppError::app("forbidden", REVOKED_CONNECTION))?;
+            if super::mcp_oauth::authority_queue_agent(app, w, grant, member, d.agent)?
+                .is_none_or(|agent| agent.token_hash != token_hash)
+            {
+                return Err(AppError::app("forbidden", REVOKED_CONNECTION).into());
+            }
+        }
         let budget = || match agent_limits::limit(limit, token_hash) {
             Ok(()) => {
                 took.set(true);

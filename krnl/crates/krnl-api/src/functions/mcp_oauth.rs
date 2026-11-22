@@ -644,6 +644,21 @@ pub(crate) fn authenticate(r: &Read, token_hash: &str, resource: &str) -> AppRes
     authenticate_at(r, token_hash, resource, &|| Ok(resource.to_owned()))
 }
 
+/// Resolve a relayed queue grant against the authority's own token, consent and key rows.
+pub(crate) fn authority_queue_agent(
+    app: &App,
+    r: &Read,
+    token_hash: &str,
+    member: &str,
+    name: &str,
+) -> AppResult<Option<AgentKey>> {
+    let resource = mcp_resource(app)?;
+    Ok(authenticate(r, token_hash, &resource)?
+        .filter(|approval| approval.scope == "write" && approval.member_id == member)
+        .and_then(|approval| approval.agent)
+        .filter(|agent| agent.name == name))
+}
+
 /// `authenticate` with mcpResource given.
 fn authenticate_at(
     r: &Read,

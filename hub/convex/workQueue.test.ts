@@ -209,6 +209,10 @@ test('real agent API claims and submits without gaining review authority or bypa
     token: string;
   };
   expect(run.won).toBe(true);
+  await expect(call('issue_update', { id: issue.id, claim: true, revision: 2 }, run.token)).rejects.toThrow(/job changed/);
+  expect((await owner.query(api.issues.get, { issueId: issue.id }))!.issue.workQueue).toMatchObject({
+    attempts: 0, revision: 1,
+  });
   await call('issue_update', { id: issue.id, claim: true }, run.token);
   const list = (await call('work_queue', { project: projectId })) as {
     rows: { issue: { workQueue: { revision: number } } }[];
