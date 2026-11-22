@@ -399,6 +399,7 @@ async function checkImportRepair(page, fake, take) {
   fake.failNext('import_provenance_required', 'create');
   await press(page, 'Turn on sync');
   await expect(heading).toBeVisible();
+  await expect(page.getByText(SYNC_ERRORS.import_provenance_required, { exact: true })).toBeVisible();
   await status(page, 'Off');
   await take(page, 'legacy-import-repair-required');
   await press(page, choose);
@@ -414,9 +415,8 @@ async function checkImportRepair(page, fake, take) {
   for (const code of [...errors, 'profile_conflict', 'rollout_disabled']) {
     fake.failNext(code, 'repair_import');
     await press(page, choose);
-    const expected = code === 'profile_conflict' ? 'Verify the original export before this profile enrols in device sync.' : SYNC_ERRORS[code];
-    await expect(alert).toContainText(expected);
-    if (code === 'import_row_unverified') await expect(alert).toContainText('Row issues (legacy-issue).');
+    const expected = code === 'profile_conflict' ? 'Repair the original import before this profile enrolls in device sync.' : SYNC_ERRORS[code];
+    await expect(alert).toHaveText(code === 'import_row_unverified' ? `${expected} Row issues (legacy-issue).` : expected);
     await expect(heading).toBeVisible();
     await take(page, `legacy-import-error-${code.replaceAll('_', '-')}`);
   }

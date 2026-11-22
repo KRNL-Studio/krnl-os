@@ -25,13 +25,13 @@ export const SYNC_ERRORS = {
   invitation_spent: 'Someone else already used this invitation. Make a new invitation for this person.',
   join_device_replay: 'The workspace already has a request or an admission for this person or device. Retry with the original join request. For another device of the same person, use Add another device.',
   admission_scope_unavailable: 'The workspace’s sharing settings prevent this person from receiving the data needed to join. Ask a workspace administrator to review their access.',
-  import_provenance_required: 'Verify the original workspace export before turning on device sync.',
-  import_archive_unavailable: 'KRNL OS could not read that file. Choose the original workspace export again.',
-  import_archive_wrong_workspace: 'That export belongs to another workspace. Choose the export used to import this workspace.',
-  import_archive_mismatch: 'That file does not match this profile’s original import. Choose the unmodified original export.',
-  import_archive_invalid: 'This file could not be verified as a KRNL OS workspace export. Choose the original export.',
-  import_row_unverified: 'This row could not be matched to the original export. Try the unmodified export or a backup with the original row history.',
-  import_repair_owner_required: 'Only the workspace owner can verify the original export.',
+  import_provenance_required: "Choose this workspace's original export file to verify its import before turning on sync.",
+  import_archive_unavailable: 'Select the original workspace export file. If it is unavailable, this profile can still be used locally.',
+  import_archive_wrong_workspace: 'This export is for another workspace. Select the original export for this workspace.',
+  import_archive_mismatch: "The file does not match this profile's import history. Choose the unmodified original export, or keep using this profile locally.",
+  import_archive_invalid: 'This export could not be verified. Choose the original KRNL workspace export.',
+  import_row_unverified: 'This row cannot be matched to the original export. Keep this profile and try the unmodified original export or a backup with the original row history.',
+  import_repair_owner_required: 'Only the workspace owner can verify this export.',
 } as const;
 
 export type SyncStatus = {

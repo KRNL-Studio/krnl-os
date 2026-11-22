@@ -1,4 +1,4 @@
-import { syncArtifact, type SyncReply, type SyncRequest } from './controls';
+import { SYNC_ERRORS, syncArtifact, type SyncReply, type SyncRequest } from './controls';
 
 export type Field = 'deviceName' | 'personName' | 'invitation' | 'request' | 'welcome' | 'offer' | 'challenge' | 'answer' | 'approval' | 'recovery' | 'recoveryWords';
 type Values = Record<Field, string>;
@@ -65,7 +65,7 @@ export const STEPS: Record<StepName, Guide> = {
   },
   repairImport: {
     title: 'Verify the original workspace export',
-    instruction: 'Choose the export file you used to import this workspace. KRNL OS verifies it on this device before turning on sync.',
+    instruction: SYNC_ERRORS.import_provenance_required,
   },
   saveWords: {
     title: 'Save your recovery words',

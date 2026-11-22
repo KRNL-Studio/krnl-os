@@ -173,7 +173,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
       if (err instanceof SyncControlError && request.action === 'create' && err.code === 'import_provenance_required') {
         change({ name: 'repairImport', deviceName: request.deviceName });
       } else if (err instanceof SyncControlError && request.action === 'repair_import' && err.code === 'profile_conflict') {
-        setError('Verify the original export before this profile enrols in device sync.');
+        setError('Repair the original import before this profile enrolls in device sync.');
       } else {
         setError(syncError(err));
       }

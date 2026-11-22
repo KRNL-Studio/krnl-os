@@ -116,6 +116,7 @@ export function SyncFlow({ step, workspaceId, busy, change, run }: Props) {
         <div className="space-y-1">
           <h3 ref={heading} tabIndex={-1} className="text-md font-semibold">{guide.title}</h3>
           <p className="text-muted-foreground">{guide.instruction}</p>
+          <p className="text-muted-foreground">The file stays on this device.</p>
           <p className="text-muted-foreground">You can keep using this profile locally. A later export cannot verify this profile’s original import.</p>
         </div>
         <ImportRepairPicker

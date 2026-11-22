@@ -70,6 +70,18 @@ test('shows the unverified row without using arbitrary response text', async () 
   })).rejects.toThrow(`${SYNC_ERRORS.import_row_unverified} Row issues (legacy-issue).`);
 });
 
+test.each([
+  ['import_provenance_required', "Choose this workspace's original export file to verify its import before turning on sync."],
+  ['import_archive_unavailable', 'Select the original workspace export file. If it is unavailable, this profile can still be used locally.'],
+  ['import_archive_wrong_workspace', 'This export is for another workspace. Select the original export for this workspace.'],
+  ['import_archive_mismatch', "The file does not match this profile's import history. Choose the unmodified original export, or keep using this profile locally."],
+  ['import_archive_invalid', 'This export could not be verified. Choose the original KRNL workspace export.'],
+  ['import_row_unverified', 'This row cannot be matched to the original export. Keep this profile and try the unmodified original export or a backup with the original row history.'],
+  ['import_repair_owner_required', 'Only the workspace owner can verify this export.'],
+] as const)('preserves the core wording for %s', (code, expected) => {
+  expect(SYNC_ERRORS[code]).toBe(expected);
+});
+
 const endpointId = 'a'.repeat(64);
 
 test('recognises the core’s direct IPv4 and IPv6 loopback address', () => {
