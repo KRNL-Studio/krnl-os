@@ -2,7 +2,11 @@ use anyhow::{ensure, Context, Result};
 use krnl_core::Table;
 use krnl_identity::{Hash32, RecoveryWords, State};
 use krnl_store::Write;
-use krnl_sync::backup::{export::Attachment, restore::RestoreTrust};
+use krnl_sync::backup::{
+    export::Attachment,
+    format::Reference,
+    restore::{RecoveryPreview, RestoreTrust},
+};
 use serde_json::json;
 
 use super::{BackupHost, Transport};
@@ -13,12 +17,33 @@ use crate::sync_host::membership_projection;
 impl<T: Transport> BackupHost<'_, T> {
     /// Use a separate, unopened profile owned by the desktop's staging lifecycle.
     pub async fn restore_into_stage(&self, activation: Hash32, words: &RecoveryWords, device_name: &str) -> Result<()> {
+        self.restore_checkpoint(activation, words, device_name, None).await
+    }
+
+    pub async fn preview_restore(&self, activation: Hash32, words: &RecoveryWords) -> Result<RecoveryPreview> {
+        krnl_sync::backup::restore::preview(
+            self.host.enrollment(),
+            &self.client,
+            RestoreTrust { pin: self.pin, activation },
+            words,
+        )
+        .await
+    }
+
+    pub async fn restore_checkpoint(
+        &self,
+        activation: Hash32,
+        words: &RecoveryWords,
+        device_name: &str,
+        confirmed: Option<Reference>,
+    ) -> Result<()> {
         krnl_sync::backup::restore::restore(
             self.host.enrollment(),
             &self.client,
             RestoreTrust { pin: self.pin, activation },
             words,
             device_name,
+            confirmed,
             (publish_attachments, project_restored_owner),
         )
         .await

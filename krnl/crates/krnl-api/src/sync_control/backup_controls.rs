@@ -9,6 +9,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use krnl_identity::RecoveryWords;
 use krnl_sync::backup::client::{Locator, ServiceError};
+use krnl_sync::backup::format::Reference;
 use krnl_sync::backup::kit::{LocalBackupKeys, RecoveryKit};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +27,8 @@ enum Action {
     AcknowledgeKit,
     Checkpoint,
     Disable { recovery_words: String },
-    Restore { kit: String, device_name: String },
+    PreviewRestore { kit: String },
+    DeclareTotalLoss { kit: String, device_name: String, checkpoint: Reference },
 }
 
 #[derive(Serialize)]
@@ -154,9 +156,9 @@ impl Control {
                     keys::disable(self.host()?, entry, &parse_words(&recovery_words)?).await?;
                     json!({})
                 }
-                Action::Restore { kit, device_name } => {
-                    self.restore_backup(kit, &device_name, entry).await?;
-                    json!({})
+                Action::PreviewRestore { kit } => self.restore_backup(kit, None, entry).await?,
+                Action::DeclareTotalLoss { kit, device_name, checkpoint } => {
+                    self.restore_backup(kit, Some((&device_name, checkpoint)), entry).await?
                 }
                 Action::Status | Action::Checkpoint => unreachable!("handled before acquiring the operation gate"),
             }
@@ -170,10 +172,12 @@ impl Control {
     async fn restore_backup(
         self: &Arc<Self>,
         text: String,
-        device_name: &str,
+        declaration: Option<(&str, Reference)>,
         entry: &krnl_keys::BackupEntry,
-    ) -> Result<()> {
-        ensure!(!device_name.trim().is_empty() && device_name.len() <= 160, "invalid recovery device name");
+    ) -> Result<Value> {
+        if let Some((device_name, _)) = declaration {
+            ensure!(!device_name.trim().is_empty() && device_name.len() <= 160, "invalid recovery device name");
+        }
         ensure!(text.len() <= 4096, "invalid backup kit");
         let kit = RecoveryKit::parse(&text).context("invalid backup kit")?;
         ensure!(kit.pin == receipt_pin()?, "invalid backup kit receipt key");
@@ -190,7 +194,8 @@ impl Control {
         if let Some(host) = self.host.as_ref() {
             if session.settings.backup_restoring && host.profile().workspace()? == Some(kit.workspace) {
                 self.resume_backup_shell(&mut session.settings)?;
-                return self.start(&mut session).await;
+                self.start(&mut session).await?;
+                return Ok(json!({}));
             }
             host.enrollment().check_backup_restore_target()?;
         }
@@ -203,20 +208,24 @@ impl Control {
             status.active = false;
             status.restart_required = self.host.is_none();
         });
-        let Some(host) = self.host.as_ref() else { return Ok(()) };
+        let Some(host) = self.host.as_ref() else { return Ok(json!({})) };
         drop(session);
         let locator = Locator::from_kit(&kit.locator.kit_value())?;
+        let client = BackupHost::<HostedTransport>::hosted(host, locator, kit.workspace)?;
+        let Some((device_name, checkpoint)) = declaration else {
+            let preview = client.preview_restore(kit.activation, &kit.words).await?;
+            return Ok(json!({"recoveryPreview": preview}));
+        };
         // Prepare separate local encryption keys before enabling app capture. They remain in the
         // local keychain after interruption and can be replaced safely on an exact staged retry.
         let keys = LocalBackupKeys::after_restore(&kit);
         keys.save(|record| entry.save(record)).context("backup keychain is unavailable")?;
-        let client = BackupHost::<HostedTransport>::hosted(host, locator, kit.workspace)?;
-        client.restore_into_stage(kit.activation, &kit.words, device_name).await?;
+        client.restore_checkpoint(kit.activation, &kit.words, device_name, Some(checkpoint)).await?;
         let mut session = self.session.lock().await;
         self.resume_backup_shell(&mut session.settings)?;
         ensure!(session.settings.workspace == Some(kit.workspace), "backup profile did not finish restoring");
         self.start(&mut session).await?;
-        Ok(())
+        Ok(json!({}))
     }
 }
 
@@ -233,7 +242,7 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
             "recovery_incomplete" => "restore_incomplete",
             "object_mismatch" => "damaged_backup",
             "disabled" => "disabled",
-            "invalid_signature" | "stale_state" | "request_conflict" => "changed_backup",
+            "invalid_signature" | "stale_state" | "request_conflict" | "expired" => "changed_backup",
             _ => "unavailable",
         };
         return (StatusCode::CONFLICT, code);
@@ -248,7 +257,7 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         "wrong_words"
     } else if why.contains("empty profile") || why.contains("staging profile") {
         "profile_conflict"
-    } else if why.contains("behind the witnessed") {
+    } else if why.contains("behind the witnessed") || why.contains("no complete backup checkpoint") {
         "restore_incomplete"
     } else if why.contains("required backup attachment") {
         "missing_attachment"
@@ -256,7 +265,12 @@ fn error_code(error: &anyhow::Error, restoring: bool) -> (StatusCode, &'static s
         "damaged_backup"
     } else if why.contains("keychain") {
         "keychain_unavailable"
-    } else if why.contains("stale") || why.contains("superseded") || why.contains("would roll back") {
+    } else if why.contains("stale")
+        || why.contains("superseded")
+        || why.contains("would roll back")
+        || why.contains("backup checkpoint changed")
+        || why.contains("backup control head changed")
+    {
         "changed_backup"
     } else {
         "unavailable"
@@ -276,7 +290,7 @@ pub(super) async fn request(
     {
         crate::json_answer(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}))
     } else if let Ok(action) = serde_json::from_slice::<Action>(&body) {
-        let restoring = matches!(action, Action::Restore { .. });
+        let restoring = matches!(action, Action::PreviewRestore { .. } | Action::DeclareTotalLoss { .. });
         match tokio::spawn(async move { control.run_backup_control(action).await }).await {
             Ok(Ok(reply)) => crate::json_answer(StatusCode::OK, reply),
             Ok(Err(error)) => {

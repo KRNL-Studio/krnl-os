@@ -29,12 +29,20 @@ export type BackupStatus = {
   checkpointAt: number | null;
 };
 
+export type CheckpointReference = { generation: number; digest: string };
+export type RecoveryPreview = {
+  checkpoint: CheckpointReference;
+  checkpointAt: number;
+  canDeclareLoss: boolean;
+};
+
 export type BackupRequest =
   | { action: 'status' | 'acknowledge_kit' | 'checkpoint' }
   | { action: 'enable' | 'show_kit' | 'disable'; recoveryWords: string }
-  | { action: 'restore'; kit: string; deviceName: string };
+  | { action: 'preview_restore'; kit: string }
+  | { action: 'declare_total_loss'; kit: string; deviceName: string; checkpoint: CheckpointReference };
 
-export type BackupReply = { status: BackupStatus; kit?: string };
+export type BackupReply = { status: BackupStatus; kit?: string; recoveryPreview?: RecoveryPreview };
 
 class BackupError extends Error {}
 
@@ -47,11 +55,22 @@ function validStatus(value: unknown): value is BackupStatus {
     && (status.checkpointAt === null || (typeof status.checkpointAt === 'number' && Number.isFinite(status.checkpointAt)));
 }
 
+function validPreview(value: unknown): value is RecoveryPreview {
+  if (!value || typeof value !== 'object') return false;
+  const preview = value as Partial<RecoveryPreview>;
+  return typeof preview.checkpointAt === 'number'
+    && Number.isSafeInteger(preview.checkpointAt) && preview.checkpointAt >= 0
+    && preview.checkpointAt <= 8_640_000_000_000_000
+    && typeof preview.canDeclareLoss === 'boolean'
+    && !!preview.checkpoint && Number.isSafeInteger(preview.checkpoint.generation)
+    && preview.checkpoint.generation > 0 && /^[a-f0-9]{64}$/.test(preview.checkpoint.digest);
+}
+
 export async function backupControl(getToken: GetSyncToken, request: BackupRequest, signal?: AbortSignal): Promise<BackupReply> {
   const token = await getToken();
   if (!token) throw new BackupError(BACKUP_ERRORS.unauthorized);
   let response: Response;
-  let body: { status?: unknown; kit?: unknown; error?: unknown } | null;
+  let body: { status?: unknown; kit?: unknown; recoveryPreview?: unknown; error?: unknown } | null;
   try {
     response = await fetch('/api/backup', {
       method: 'POST',
@@ -75,7 +94,14 @@ export async function backupControl(getToken: GetSyncToken, request: BackupReque
     throw new BackupError(message);
   }
   if (!validStatus(body?.status)) throw new BackupError(BACKUP_ERRORS.unavailable);
-  return { status: body.status, kit: typeof body.kit === 'string' ? body.kit : undefined };
+  if (body.recoveryPreview !== undefined && !validPreview(body.recoveryPreview)) {
+    throw new BackupError(BACKUP_ERRORS.unavailable);
+  }
+  return {
+    status: body.status,
+    kit: typeof body.kit === 'string' ? body.kit : undefined,
+    recoveryPreview: body.recoveryPreview,
+  };
 }
 
 export function backupError(error: unknown) {

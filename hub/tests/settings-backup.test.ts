@@ -103,7 +103,7 @@ test('enable keeps the kit in the dialog until the owner acknowledges it', async
 
 test('restore keeps a rejected kit available for correction and explains the failure', async () => {
   const empty = { ...off, canEnable: false, canRestore: true, workspaceId: null };
-  mockControl((request) => request.action === 'restore'
+  mockControl((request) => request.action === 'preview_restore'
     ? Response.json({ error: 'recovery_reserved' }, { status: 409 })
     : Response.json({ status: empty }));
   await show(null);
@@ -121,4 +121,41 @@ test('turning off explains the local workspace and hosted backup result', async 
   await press('Turn off backup');
   expect(host.textContent).toContain('Local workspace data stays here.');
   expect(host.textContent).toContain('The service deletes its backup copies');
+});
+
+
+test.each([true, false])('reviews a signed checkpoint before allowing a total-loss declaration (%s)', async (canDeclareLoss) => {
+  const empty = { ...off, canEnable: false, canRestore: true, workspaceId: null };
+  const point = { generation: 4, digest: 'a'.repeat(64) };
+  const requests: BackupRequest[] = [];
+  const preview = { checkpoint: point, checkpointAt: 1_750_000_000_000, canDeclareLoss };
+  mockControl((request) => {
+    requests.push(request);
+    if (request.action === 'preview_restore') return Response.json({ status: empty, recoveryPreview: preview });
+    if (request.action === 'declare_total_loss') {
+      return Response.json({ status: { ...empty, state: 'restored', workspaceId: workspace.id } });
+    }
+    return Response.json({ status: empty });
+  });
+  await show(null);
+  await press('Restore from a kit');
+  expect(host.textContent).toContain('pair from that device');
+  await type('Device name', 'Fresh Mac');
+  await type('Recovery kit', 'synthetic kit');
+  await submit();
+  expect(host.querySelector('time')?.dateTime).toBe(new Date(preview.checkpointAt).toISOString());
+  await submit();
+  expect(requests.map((request) => request.action)).toEqual(['status', 'preview_restore']);
+  const choice = host.querySelector<HTMLElement>('[role="checkbox"]');
+  if (canDeclareLoss) {
+    expect(host.textContent).toContain('will be gone');
+    await act(() => choice?.click());
+    await submit();
+    expect(requests.at(-1)).toEqual({
+      action: 'declare_total_loss', kit: 'synthetic kit', deviceName: 'Fresh Mac', checkpoint: point,
+    });
+  } else {
+    expect(choice).toBeNull();
+    expect(host.textContent).toContain('cannot open for writing');
+  }
 });

@@ -18,7 +18,8 @@ words as secrets.
 | `show_kit` | `recoveryWords` recovers a kit whose first reply was lost or whose display was closed before acknowledgement. |
 | `acknowledge_kit` | Records that the owner saved the kit. The control stops returning it after acknowledgement. |
 | `checkpoint` | Takes a checkpoint immediately or resumes the pending upload. The previous checkpoint remains available until the service verifies the new one. |
-| `restore` | `kit` and `deviceName` verify and restore the latest completed checkpoint in an empty profile. Retry with the same kit and profile after interruption. |
+| `preview_restore` | `kit` verifies a signed checkpoint timestamp and exact checkpoint reference in an empty profile. It reserves the checkpoint while the person reviews it. The profile stays closed. |
+| `declare_total_loss` | `kit`, `deviceName`, and the exact previewed `checkpoint` authorize the owner-signed recovery transition. The service receipts the transition before the profile opens. Retry with the same kit and profile after interruption. |
 | `disable` | `recoveryWords` verifies the owner, publishes terminal disable and removes the local backup keys. The service deletes its encrypted copies and retains the tombstone that prevents replay. The workspace and local attachments stay on this device. |
 
 A successful response contains `status` and any action-specific result.
@@ -48,3 +49,12 @@ credentials and integrations must be connected again separately.
 Hosted backup stores encrypted checkpoints. Device sync still uses its own
 peer transport. With backup off, the app sends no hosted backup requests.
 Hosted backup is unavailable in the isolated Mac walk profile.
+
+
+If you have a surviving device, pair from that device. If every earlier
+device is lost, review the checkpoint time and explicitly confirm the loss.
+The new device opens at that checkpoint's data frontier. Later writes from
+retired devices are outside the accepted cuts, and fresh scope keys protect
+new content. If the service has witnessed new controls missing from the
+checkpoint, the protocol cannot verify the current native graph from receipt
+hashes alone. This copy stays closed, even with the kit and confirmation.

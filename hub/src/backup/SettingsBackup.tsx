@@ -8,7 +8,8 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { SettingsSection } from '@/pages/SettingsSection';
 import type { GetSyncToken } from '@/sync/controls';
-import { backupControl, backupError, type BackupReply, type BackupRequest, type BackupStatus } from './controls';
+import { backupControl, backupError, type BackupReply, type BackupRequest, type BackupStatus, type RecoveryPreview } from './controls';
+import { RecoveryConfirmation } from './RecoveryConfirmation';
 
 type Workspace = { id: string; owner: boolean };
 type Form = 'enable' | 'show_kit' | 'disable' | 'restore';
@@ -33,6 +34,8 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
   const [form, setForm] = useState<Form>();
   const [secret, setSecret] = useState('');
   const [deviceName, setDeviceName] = useState('');
+  const [preview, setPreview] = useState<RecoveryPreview>();
+  const [confirmed, setConfirmed] = useState(false);
   const [kit, setKit] = useState('');
   const [error, setError] = useState('');
   const [operation, setOperation] = useState<BackupRequest['action']>();
@@ -41,6 +44,7 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
   const heading = useId();
   const secretInput = useId();
   const nameInput = useId();
+  const confirmationId = useId();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -71,7 +75,7 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
   const waitingForRestore = !workspace && status.canRestore;
   let headline = titles[status.state];
   if (operation === 'checkpoint') headline = 'Backing up now';
-  else if (operation === 'restore') headline = 'Restore in progress';
+  else if (operation === 'declare_total_loss') headline = 'Restore in progress';
   else if (form === 'restore' && status.state === 'off') headline = 'Restore workspace';
 
   const run = async (request: BackupRequest, apply?: (reply: BackupReply) => void) => {
@@ -82,7 +86,7 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
     try {
       const reply = await backupControl(getToken, request);
       setStatus(reply.status);
-      setSecret('');
+      if (request.action !== 'preview_restore') setSecret('');
       apply?.(reply);
     } catch (cause) {
       setError(backupError(cause));
@@ -96,15 +100,27 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
     setError('');
     setSecret('');
     setDeviceName('');
+    setPreview(undefined);
+    setConfirmed(false);
     setForm(next);
   };
 
   const submit = () => {
     if (!form) return;
-    const request: BackupRequest = form === 'restore'
-      ? { action: 'restore', kit: secret, deviceName }
-      : { action: form, recoveryWords: secret };
+    let request: BackupRequest;
+    if (form === 'restore') {
+      if (!preview) {
+        void run({ action: 'preview_restore', kit: secret }, (reply) => setPreview(reply.recoveryPreview));
+        return;
+      }
+      if (!preview.canDeclareLoss || !confirmed) return;
+      request = { action: 'declare_total_loss', kit: secret, deviceName, checkpoint: preview.checkpoint };
+    } else {
+      request = { action: form, recoveryWords: secret };
+    }
     void run(request, (reply) => {
+      setPreview(undefined);
+      setConfirmed(false);
       setForm(undefined);
       setKit(reply.kit ?? '');
     });
@@ -138,29 +154,38 @@ export function BackupPanel({ getToken, workspace }: { getToken: GetSyncToken; w
               {form === 'disable' && (
                 <p>Local workspace data stays here. The service deletes its backup copies and the recovery kit stops working with the service.</p>
               )}
-              {form === 'restore' && (
+              {form === 'restore' && !preview && (
                 <>
-                  <p>Restore uses the last complete checkpoint. Changes made after that checkpoint may be missing.</p>
+                  <p>If you still have a device with this workspace, pair from that device. Use your recovery kit when every earlier device is lost.</p>
                   <Label htmlFor={nameInput}>Device name</Label>
                   <Input id={nameInput} value={deviceName} maxLength={80} onChange={(event) => setDeviceName(event.target.value)} />
                 </>
               )}
-              <Label htmlFor={secretInput}>{form === 'restore' ? 'Recovery kit' : 'Recovery words'}</Label>
-              <Textarea
-                id={secretInput}
-                value={secret}
-                onChange={(event) => setSecret(event.target.value)}
-                rows={form === 'restore' ? 6 : 3}
-                autoComplete="off"
-                spellCheck={false}
-              />
+              {form === 'restore' && preview ? (
+                <RecoveryConfirmation
+                  preview={preview} confirmationId={confirmationId} confirmed={confirmed} onConfirm={setConfirmed}
+                />
+              ) : (
+                <>
+                  <Label htmlFor={secretInput}>{form === 'restore' ? 'Recovery kit' : 'Recovery words'}</Label>
+                  <Textarea
+                    id={secretInput}
+                    value={secret}
+                    onChange={(event) => setSecret(event.target.value)}
+                    rows={form === 'restore' ? 6 : 3}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </>
+              )}
               <div className="flex flex-wrap gap-2">
                 <Button
                   type="submit"
-                  variant={form === 'disable' ? 'destructive' : 'default'}
-                  disabled={busy || !secret.trim() || (form === 'restore' && !deviceName.trim())}
+                  variant={form === 'disable' || (form === 'restore' && preview) ? 'destructive' : 'default'}
+                  disabled={busy || !secret.trim() || (form === 'restore' && (!deviceName.trim()
+                    || (preview !== undefined && (!confirmed || !preview.canDeclareLoss))))}
                 >
-                  {{ enable: 'Turn on backup', show_kit: 'Show recovery kit', disable: 'Turn off backup', restore: 'Restore workspace' }[form]}
+                  {{ enable: 'Turn on backup', show_kit: 'Show recovery kit', disable: 'Turn off backup', restore: preview ? 'Restore this checkpoint' : 'Review checkpoint' }[form]}
                 </Button>
                 <Button variant="outline" type="button" disabled={busy} onClick={() => choose()}>Cancel</Button>
               </div>
