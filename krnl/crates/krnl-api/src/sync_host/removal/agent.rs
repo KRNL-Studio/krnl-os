@@ -20,7 +20,8 @@ pub(crate) fn remove_agent_member(app: &App, call: &Dispatch<'_>) -> AppResult<V
                 let principal = peer_member(r, workspace, user)?;
                 let caller = agent_api::caller_for(&ctx, r, call.token_hash, call.agent, false)?;
                 ensure!(
-                    caller.key["workspaceId"] == workspace && caller.key["createdBy"] == principal["_id"],
+                    caller.key.get("workspaceId").and_then(Value::as_str) == Some(workspace)
+                        && caller.key.get("createdBy") == principal.get("_id"),
                     AppError::forbidden()
                 );
                 let agent =

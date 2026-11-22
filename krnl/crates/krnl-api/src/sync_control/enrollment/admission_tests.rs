@@ -368,7 +368,7 @@ async fn sync_readmitting_the_same_person_uses_the_same_app_member_without_reviv
     a.app
         .store
         .read(|r| {
-            assert!(r.get(Table::Members, &member)?.unwrap()["removed"].is_null());
+            assert!(r.get(Table::Members, &member)?.unwrap().get("removed").is_none_or(Value::is_null));
             assert_eq!(r.get(Table::McpGrants, &grant)?.unwrap(), revoked);
             Ok(())
         })

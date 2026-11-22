@@ -122,6 +122,8 @@ impl SyncHost {
             command_peers: Default::default(),
         });
         *slot = Arc::downgrade(&host);
+        drop(slot);
+        membership_projection::recover_terminal(&host)?;
         Ok(host)
     }
 
