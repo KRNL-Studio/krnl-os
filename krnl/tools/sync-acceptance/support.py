@@ -139,11 +139,13 @@ def assert_isolation(a, b):
     require(status(a)["address"]["id"] != status(b)["address"]["id"], "cores shared a signed endpoint identity")
 
 
-def provision(harness):
+def provision(harness, *, before_create=None):
     a = harness.a
     owner = a.sign_in()
     workspace = a.rpc("mutation", "workspaces:create", {"name": "Acceptance workspace"})
     project = a.rpc("mutation", "projects:create", {"workspaceId": workspace, "name": "Sync release checks"})
+    if before_create:
+        before_create(a, owner, workspace, project)
     opted_in(harness, a)
     source = control(a, "create", workspaceId=workspace, deviceName=a.name)
     eventually("source sync endpoint", lambda left: status(a, left)["address"], harness.timeout)
