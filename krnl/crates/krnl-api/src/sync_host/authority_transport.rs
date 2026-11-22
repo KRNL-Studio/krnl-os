@@ -18,7 +18,7 @@ use crate::Identity;
 
 const PROTOCOL: &str = "atlas-authority/1";
 const PART: usize = 128 * 1024;
-const LIMIT: usize = 4 * 1024 * 1024;
+const LIMIT: usize = krnl_sync::store::V2_ROUND_BYTES / 2 - PART;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +40,8 @@ pub(super) struct Request {
 pub(super) enum Command {
     Repository { operation: AuthorityCommand },
     Import { args: Value },
+    Runner { runner: super::runner_forward::Runner },
+    Release { args: Value, all: bool },
 }
 
 async fn write<T: Serialize>(channel: &mut AdmissionChannel, value: &T) -> Result<()> {
@@ -108,6 +110,8 @@ impl SyncHost {
         let result = match request.command {
             Command::Repository { operation } => self.authority_rpc(peer, request.id, request.epoch, operation),
             Command::Import { args } => self.import_at_authority(peer, request.epoch, args),
+            Command::Runner { runner } => self.run_on_authority(peer, request.epoch, runner),
+            Command::Release { args, all } => self.release_on_authority(peer, request.id, request.epoch, args, all),
         };
         match result {
             Ok(value) => json!({"status":"success", "value":value, "writes":[]}),

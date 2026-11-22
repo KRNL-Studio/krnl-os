@@ -31,6 +31,8 @@ const PENDING_CHANGE: &str = "sync:pending-member-change/2";
 const ROLE_PATH: &str = "members:setRole";
 const ACCESS_PATH: &str = "members:setAccess";
 const IMPORT_PATH: &str = "knowledge:importDocument";
+const RELEASE_PATH: &str = "runs:release";
+const RELEASE_DEVICE_PATH: &str = "runs:releaseDevice";
 const SCOPED_LEVELS: [(ControlFeature, &str); 4] = [
     (ControlFeature::Boards, "boards"),
     (ControlFeature::Chat, "chat"),
@@ -552,7 +554,10 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
     let is_signed_call = |call: &Value| {
         matches!(
             (call["kind"].as_str(), call["path"].as_str()),
-            (Some("mutation"), Some(ROLE_PATH | ACCESS_PATH)) | (Some("action"), Some(IMPORT_PATH))
+            (
+                Some("mutation"),
+                Some(ROLE_PATH | ACCESS_PATH | RELEASE_PATH | RELEASE_DEVICE_PATH)
+            ) | (Some("action"), Some(IMPORT_PATH))
         )
     };
     if !calls.iter().any(is_signed_call) {
@@ -597,16 +602,21 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
         };
         let host = host.clone();
         let caller = caller.clone();
-        let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
         let path = call["path"].as_str().expect("selected signed call").to_owned();
-        if path == IMPORT_PATH {
+        let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+        let command = match path.as_str() {
+            IMPORT_PATH => Some(authority_transport::Command::Import { args: args.clone() }),
+            RELEASE_PATH | RELEASE_DEVICE_PATH => {
+                Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
+            }
+            _ => None,
+        };
+        if let Some(command) = command {
             let request = op.as_deref().map_or_else(rand::random, |op| {
                 krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
             });
-            results[index] = host
-                .forward_command(caller, authority_transport::Command::Import { args }, request)
-                .await
-                .unwrap_or_else(|error| error.to_result());
+            results[index] =
+                host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
             continue;
         }
         results[index] =
@@ -1106,3 +1116,5 @@ mod tests;
 
 mod authority_transport;
 mod blobs;
+mod runner_forward;
+pub(crate) use runner_forward::forward as forward_runner;
