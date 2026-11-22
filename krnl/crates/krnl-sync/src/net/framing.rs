@@ -13,7 +13,7 @@ use iroh::EndpointId;
 use krnl_core::sync_types::Scope;
 use krnl_identity::{DeviceId, Hash32};
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 use super::{CONFIRM, NOT_TAKEN, ROUND, TAKEN};
 use crate::blob_transfer::{part_hash, BLOB_PART_BYTES, MAX_SIZE as MAX_BLOB_SIZE};
@@ -487,6 +487,8 @@ impl Transport {
     }
 
     async fn serve(self: &Arc<Self>, conn: &Connection, lease: &Arc<RoundLease>) -> Result<()> {
+        // Leave time for End/Done and the close after the last acknowledged item.
+        let yield_at = Instant::now() + ROUND * 3 / 4;
         let remote = conn.remote_id();
         self.blocking(Some(lease), move |t| {
             t.host.ready()?;
@@ -504,7 +506,7 @@ impl Transport {
         let mut active = targets.len();
         let mut index = usize::from(start_at);
         let mut committed = 0;
-        while active != 0 && channel.can_send_item() {
+        while active != 0 && channel.can_send_item() && (committed == 0 || Instant::now() < yield_at) {
             if !exhausted[index] {
                 let target = targets[index].clone();
                 let requested = target.clone();
@@ -544,6 +546,26 @@ impl Transport {
         conn: &Connection,
         lease: &Arc<RoundLease>,
         request: PageRequest,
+        deadline: Instant,
+    ) -> Result<Continuation> {
+        let mut checkpoint = None;
+        match timeout_at(deadline, self.pull_page(conn, lease, request, &mut checkpoint)).await {
+            Ok(result) => result,
+            Err(elapsed) => {
+                conn.close(NOT_TAKEN.into(), b"page deadline");
+                // Our receipts and fragments are durable. If the last ACK was lost,
+                // the sender can replay from its earlier cursor against those receipts.
+                checkpoint.ok_or_else(|| elapsed.into())
+            }
+        }
+    }
+
+    async fn pull_page(
+        self: &Arc<Self>,
+        conn: &Connection,
+        lease: &Arc<RoundLease>,
+        request: PageRequest,
+        checkpoint: &mut Option<Continuation>,
     ) -> Result<Continuation> {
         request.validate()?;
         let remote = conn.remote_id();
@@ -563,6 +585,8 @@ impl Transport {
                     receive_progress(&mut partial, route, &item)?;
                     progress(target, &item);
                     self.blocking(Some(lease), move |t| t.receive(remote, &requested, &item)).await?;
+                    let next_route = if partial.is_some() { route } else { (route + 1) % targets.len() as u16 };
+                    *checkpoint = Some(Continuation { more: true, next_route, committed: committed + 1 });
                     channel.write(Packet::Ack(committed)).await?;
                     committed += 1;
                 }

@@ -415,8 +415,17 @@ impl V2Node {
     }
 
     pub async fn pull(&self, peer: EndpointAddr, request: PageRequest) -> Result<Continuation> {
+        self.pull_until(peer, request, tokio::time::Instant::now() + ROUND).await
+    }
+
+    pub(crate) async fn pull_until(
+        &self,
+        peer: EndpointAddr,
+        request: PageRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<Continuation> {
         let lease = self.transport.slots.start(peer.id, RoundKind::Pull)?;
-        tokio::time::timeout(ROUND, async {
+        let conn = tokio::time::timeout_at(deadline, async {
             let remote = peer.id;
             self.transport
                 .blocking(Some(&lease), move |t| {
@@ -425,10 +434,10 @@ impl V2Node {
                     Ok(())
                 })
                 .await?;
-            let conn = self.endpoint().connect(peer, SYNC_V2_ALPN).await?;
-            self.transport.pull(&conn, &lease, request).await
+            Ok::<_, anyhow::Error>(self.endpoint().connect(peer, SYNC_V2_ALPN).await?)
         })
-        .await?
+        .await??;
+        self.transport.pull(&conn, &lease, request, deadline).await
     }
 
     pub async fn admit<T>(

@@ -1821,7 +1821,13 @@ mod v2 {
                 if let Some((address, epoch)) = &checkpoint.scope {
                     let scope = scope_at(&workspace, address, *epoch)?;
                     if self.can_exchange(&state, peer, &scope) && !self.key_conflicted(&scope)? {
-                        if checkpoint.request.is_some() {
+                        if let Some(request) = &mut checkpoint.request {
+                            // A saved request can predate durable inventory receipts from its last page.
+                            for target in &mut request.targets {
+                                if let Target::Inventory { scope, after } = target {
+                                    *after = self.db().v2_peer_inventory_head(peer, scope)?;
+                                }
+                            }
                             return Ok(());
                         }
                         if !checkpoint.inventory {
@@ -4172,6 +4178,36 @@ mod v2_tests {
     }
 
     #[test]
+    fn v2_profile_resumes_incomplete_inventory_from_the_durable_receipt() {
+        use crate::net::framing::Target;
+
+        let f = Fixture::new(true);
+        let peer = f.b_profile.device.id();
+        let mut checkpoint = v2::PullCheckpoint::default();
+        checkpoint.scope = Some((v2_address(&f.issues), f.issues.epoch));
+        f.a.plan_pull(peer, &mut checkpoint).unwrap();
+        assert!(checkpoint
+            .request
+            .as_ref()
+            .unwrap()
+            .targets
+            .iter()
+            .any(|target| { matches!(target, Target::Inventory { after: 0, .. }) }));
+        let stream = f.stream(&f.b_profile);
+        f.a.db().v2_record_peer_stream(peer, &stream, 19).unwrap();
+
+        // Reload the request written before the page with the inventory item already durable.
+        let mut checkpoint = serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        f.a.plan_pull(peer, &mut checkpoint).unwrap();
+        assert!(checkpoint
+            .request
+            .unwrap()
+            .targets
+            .into_iter()
+            .any(|target| { matches!(target, Target::Inventory { scope, after: 19 } if scope == f.issues) }));
+    }
+
+    #[test]
     fn v2_profile_signed_editor_row_with_a_foreign_workspace_stays_out_of_page_reads() {
         use krnl_core::sync_types::{
             Change, Field, Operation, Placement, RowMutation, RowOrigin, TransactionId, WriteKind,
@@ -4626,6 +4662,84 @@ mod v2_tests {
             }
         }
         anyhow::bail!("v2 prototype did not quiesce")
+    }
+
+    #[tokio::test]
+    async fn v2_profile_deadline_returns_committed_page_and_reopens_at_the_checkpoint() {
+        use crate::net::framing::{Direction, PageRequest, Target};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct StallAfterAck {
+            profile: Arc<V2Profile>,
+            send_checks: AtomicUsize,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl V2Host for StallAfterAck {
+            fn ready(&self) -> Result<()> {
+                self.profile.ready()
+            }
+            fn member(&self, endpoint: iroh::EndpointId) -> Result<DeviceId> {
+                self.profile.member(endpoint)
+            }
+            fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
+                if direction == Direction::Send && self.send_checks.fetch_add(1, Ordering::SeqCst) == 2 {
+                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(20))?;
+                }
+                self.profile.authorize(peer, direction, target)
+            }
+            fn committed(&self, peer: DeviceId, target: &Target, hash: Hash32) -> Result<bool> {
+                self.profile.committed(peer, target, hash)
+            }
+            fn commit(&self, peer: DeviceId, target: &Target, item: &PageItem, db: &SyncDb) -> Result<()> {
+                self.profile.commit(peer, target, item, db)
+            }
+        }
+
+        let f = Fixture::new(true);
+        let first = f.issue(&f.a_profile, "verified before the deadline");
+        f.a.seal_outbox().unwrap();
+        let second = f.issue(&f.a_profile, "resumed from the durable checkpoint");
+        f.a.seal_outbox().unwrap();
+        let route = V2HistoryRoute::Batch(f.stream(&f.a_profile));
+        let request = || PageRequest { targets: vec![Target::History(route.clone())], start_at: 0 };
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let (release, wait) = mpsc::channel();
+        let server = Arc::new(StallAfterAck {
+            profile: f.a.clone(),
+            send_checks: AtomicUsize::new(0),
+            release: Mutex::new(wait),
+        });
+        let a = crate::net::V2Node::start(
+            &f.a_profile.device,
+            f.a_profile.db.clone(),
+            Net::loopback(),
+            server,
+            admission.clone(),
+        )
+        .await
+        .unwrap();
+        let b = f.b.start(Net::loopback(), admission.clone()).await.unwrap();
+        let result = b.pull_until(a.addr(), request(), tokio::time::Instant::now() + Duration::from_secs(4)).await;
+        release.send(()).unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        drop(f.b);
+        drop(f.b_profile);
+        let reopened = f.b_disk.reopen(f.b_pub.clone());
+        assert!(reopened.profile.store.read(|r| r.get(Table::Issues, &first)).unwrap().is_some());
+        assert!(reopened.profile.store.read(|r| r.get(Table::Issues, &second)).unwrap().is_none());
+        let end = result.unwrap();
+        assert!(end.more && end.committed == 1);
+
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = reopened.start(Net::loopback(), admission).await.unwrap();
+        let end = b.pull(a.addr(), request()).await.unwrap();
+        assert!(!end.more && end.committed == 1);
+        assert!(reopened.profile.store.read(|r| r.get(Table::Issues, &second)).unwrap().is_some());
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
     }
 
     #[tokio::test]
