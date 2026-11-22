@@ -1,5 +1,5 @@
 //! Advertise local imported files that predate capture, and fetch scoped files
-//! needed by a replica's already admitted attachment claims.
+//! needed by any replica’s already admitted attachment claims.
 
 use anyhow::Result;
 use iroh::EndpointAddr;
@@ -12,7 +12,12 @@ use super::{active, claim_scope, describe_attachment, signed_state, storage_id, 
 use crate::functions::doc_content::active_sync_manifest;
 
 const PUBLISH: &str = "sync:imported-attachment-publish/1";
+// Retain the cursor key from the archive-only implementation.
 const FETCH: &str = "sync:imported-attachment-fetch/1";
+// Sixteen encrypted parts fit comfortably inside one framed round's byte and item limits.
+const FETCH_PARTS: usize = 16;
+
+type ClaimCursor = (u32, String);
 
 const CLAIMS: &str = "with claims(tbl,id,storage) as (
     select 1,m.id,m.doc ->> '$.storageId' from docMedia m
@@ -27,10 +32,10 @@ where (tbl,id) > (?1,?2) and storage is not null
   and exists(select 1 from _storage s where s.id=claims.storage)=?3
 order by tbl,id limit 32";
 
-fn page(r: &Read<'_>, key: &str, workspace: &TypedRowId, present: bool) -> Result<Vec<(u32, String)>> {
+fn page(r: &Read<'_>, key: &str, workspace: &TypedRowId, present: bool) -> Result<Vec<ClaimCursor>> {
     let cursor: Option<String> =
         r.conn().query_row("select value from meta where key=?1", [key], |r| r.get(0)).optional()?;
-    let cursor = cursor.as_deref().map(serde_json::from_str::<(u32, String)>).transpose()?.unwrap_or_default();
+    let cursor = cursor.as_deref().map(serde_json::from_str::<ClaimCursor>).transpose()?.unwrap_or_default();
     let rows = r
         .conn()
         .prepare_cached(CLAIMS)?
@@ -39,7 +44,7 @@ fn page(r: &Read<'_>, key: &str, workspace: &TypedRowId, present: bool) -> Resul
     Ok(rows)
 }
 
-fn save(store: &Store, key: &str, cursor: Option<&(u32, String)>) -> Result<()> {
+fn save(store: &Store, key: &str, cursor: Option<&ClaimCursor>) -> Result<()> {
     store.write(|w| {
         let value = serde_json::to_string(&cursor.cloned().unwrap_or_default())?;
         w.conn().execute(
@@ -51,7 +56,7 @@ fn save(store: &Store, key: &str, cursor: Option<&(u32, String)>) -> Result<()> 
     })
 }
 
-fn claim(row: &(u32, String)) -> Result<TypedRowId> {
+fn claim(row: &ClaimCursor) -> Result<TypedRowId> {
     let table = [Table::DocMedia, Table::IssueMedia, Table::BoardMedia][row.0 as usize - 1];
     TypedRowId::new(table, row.1.clone())
 }
@@ -111,22 +116,35 @@ impl SyncHost {
 
     pub(crate) async fn pull_with_imported_files(self: &Arc<Self>, peer: EndpointAddr) -> Result<PullProgress> {
         let mut progress = self.pull_next(peer.clone()).await?;
-        if progress.more {
-            return Ok(progress);
-        }
+        // Do one bounded attachment page even if signed row history has a continuation.
         let host = self.clone();
-        let candidate = tokio::task::spawn_blocking(move || host.next_imported_file()).await??;
-        if let Some(storage) = candidate {
-            self.pull_attachment(peer, storage).await?;
-            progress.more = true;
+        let candidate = tokio::task::spawn_blocking(move || host.next_attachment()).await??;
+        if let Some((cursor, storage)) = candidate {
+            let advance = match self.pull_attachment_parts(peer, storage, FETCH_PARTS).await {
+                Ok(page) => {
+                    progress.committed = progress.committed.saturating_add(page.committed);
+                    progress.more |= page.complete || page.committed > 0;
+                    page.complete || page.committed == 0
+                }
+                Err(error) => {
+                    // This peer may have the signed manifest without the bytes. Keep the app page
+                    // progress and let the sweep try other claims and peers before revisiting it.
+                    tracing::debug!("attachment page deferred: {error:#}");
+                    true
+                }
+            };
+            if advance {
+                let host = self.clone();
+                tokio::task::spawn_blocking(move || save(&host.profile.store, FETCH, Some(&cursor))).await??;
+            }
         }
         Ok(progress)
     }
 
-    fn next_imported_file(&self) -> Result<Option<TypedRowId>> {
+    fn next_attachment(&self) -> Result<Option<(ClaimCursor, TypedRowId)>> {
         let store = &self.profile.store;
         let snapshot = store.read(|r| {
-            let Some(manifest) = active_sync_manifest(r)?.filter(|manifest| manifest.import.is_some()) else {
+            let Some(manifest) = active_sync_manifest(r)? else {
                 return Ok(None);
             };
             let rows = page(r, FETCH, &manifest.workspace, false)?;
@@ -142,7 +160,7 @@ impl SyncHost {
             })?;
             let Some((storage, scope)) = routed else { continue };
             if self.sync.verified_attachment(&storage, &claim, &scope)?.is_some() {
-                return Ok(Some(storage));
+                return Ok(Some((entry.clone(), storage)));
             }
         }
         save(store, FETCH, rows.last())?;

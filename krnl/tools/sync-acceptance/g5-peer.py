@@ -32,8 +32,9 @@ class Peer:
         self.core = core
         self.side = side
         self.relay = relay
-        self.profile = scratch / "profile"
-        self.profile.mkdir(mode=0o700)
+        runtime = Path.home() / ".cache/m-g5" / scratch.parent.name / scratch.name if side == "rog" else scratch
+        self.profile = runtime / "profile"
+        self.profile.mkdir(mode=0o700, parents=True)
         self.db = self.profile / "krnl.db"
         self.keys = (secrets.token_hex(32), secrets.token_hex(32))
         self.token = secrets.token_urlsafe(32)
@@ -107,7 +108,7 @@ class Peer:
             print(f"stopped {process.pid} {process.returncode}", file=record)
         return {"pid": process.pid, "exit_code": process.returncode}
 
-    def request(self, method, path, body=None, headers=None, timeout=20):
+    def request(self, method, path, body=None, headers=None, timeout=20, request_id=False):
         if not self.port or self.process.poll() is not None:
             raise FixtureError("fixture core is down")
         authorization = {"Authorization": f"Bearer {self.token}", **(headers or {})}
@@ -118,28 +119,45 @@ class Peer:
         try:
             connection.request(method, path, body, authorization)
             with connection.getresponse() as response:
-                return response.status, response.read()
+                result = (response.status, response.read())
+                return (*result, response.getheader("X-Request-Id")) if request_id else result
         finally:
             connection.close()
 
     def upload(self, doc, size, marker, timeout):
         deadline = time.monotonic() + timeout
 
-        def send(method, path, body=None, headers=None):
+        def send(method, path, body=None, headers=None, *, request_id=False):
             left = deadline - time.monotonic()
             if left <= 0:
                 raise FixtureError(f"local attachment upload exceeded {timeout:g}s")
-            return self.request(method, path, body, headers, timeout=left)
+            return self.request(method, path, body, headers, timeout=left, request_id=request_id)
 
         # Generate independent deterministic bytes at the source, without a fixture file or SSH transfer.
         payload = hashlib.shake_256(marker.encode()).digest(size)
         digest = hashlib.sha256(payload).hexdigest()
-        code, raw = send("POST", "/api/attachments/start", {
+        code, raw, request_id = send("POST", "/api/attachments/start", {
             "docId": doc, "name": f"{marker}.bin", "contentType": "application/octet-stream",
             "size": size, "sha256": digest,
-        })
+        }, request_id=True)
         if code != 200:
-            raise FixtureError(f"attachment start HTTP {code}")
+            observed = time.time_ns()
+            receipt = {
+                "body": raw.decode("utf-8", errors="replace"), "http": code,
+                "request_id": request_id, "observed_unix_ns": observed, "bytes": size,
+            }
+            try:
+                status_http, state = self.request("POST", "/api/sync", {"action": "status"}, timeout=2)
+                status = json.loads(state)
+                status.pop("recoveryWords", None)
+                receipt.update(sync_status_http=status_http, sync_status=status, sync_status_unix_ns=time.time_ns())
+            except (OSError, http.client.HTTPException, ValueError, AttributeError, FixtureError) as error:
+                receipt.update(sync_status_error=type(error).__name__, sync_status_unix_ns=time.time_ns())
+            name = f"attachment-start-{observed}.json"
+            (self.scratch / name).write_text(json.dumps(receipt, indent=2) + "\n")
+            active = (receipt.get("sync_status", {}).get("status") or {}).get("state")
+            raise FixtureError(f"attachment start HTTP {code}, request {request_id or 'unknown'}, "
+                               f"sync state {active!r}, receipt {self.side}-{name}")
         started = json.loads(raw)
         prefix = f"/api/attachments/{started['uploadId']}"
         headers = {"X-Atlas-Upload-Key": started["uploadKey"], "Content-Type": "application/octet-stream"}
@@ -226,7 +244,7 @@ class Peer:
         if command == "clock":
             return time.time_ns()
         if command == "evidence":
-            logs = list(self.scratch.glob("serve-*.stderr.log"))
+            logs = list(self.scratch.glob("serve-*.stderr.log")) + list(self.scratch.glob("attachment-start-*.json"))
             pid_file = self.scratch / "core.pids"
             if pid_file.is_file():
                 logs.append(pid_file)
@@ -251,8 +269,10 @@ def main():
     scratch, binary = Path(scratch).resolve(strict=True), Path(binary).resolve(strict=True)
     if side not in ("mac", "rog"):
         raise FixtureError("unknown fixture host")
-    if side == "rog" and (ROG_ROOT not in scratch.parents or ROG_ROOT not in binary.parents):
-        raise FixtureError("ROG fixture or binary was outside its assigned root")
+    if side == "rog":
+        cache = (Path.home() / ".cache/m-g5").resolve()
+        if ROG_ROOT not in scratch.parents or all(root not in binary.parents for root in (ROG_ROOT, cache)):
+            raise FixtureError("ROG logs or binary were outside the assigned roots")
     fixture = Peer(scratch, binary, side, relay == "1")
     try:
         for line in sys.stdin:

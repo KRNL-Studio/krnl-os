@@ -99,6 +99,11 @@ pub struct SyncHost {
 }
 
 impl SyncHost {
+    #[cfg(test)]
+    pub(crate) async fn hold_endpoint(&self) -> impl Drop + '_ {
+        self.node.lock().await
+    }
+
     /// Install the application policy on the profile built with `App::with_sync`.
     /// Prepare before enrollment or recovery. Preparing alone binds no network socket.
     pub fn prepare(app: &Arc<App>) -> Result<Arc<Self>> {

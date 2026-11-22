@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use krnl_identity::crypto::{random32, SignSecret};
-use krnl_identity::log::{genesis, replay, replay_opened, Cut, Device, Entry, Following};
+use krnl_identity::log::{genesis, replay, replay_at, replay_opened, Cut, Device, Entry, Following};
 use krnl_identity::{
     Asking, Body, DeviceCard, DeviceId, DeviceKeys, DeviceRoot, Hash32, Join, License, Origin, PairApproval, Pending,
     RecoveryWords, Role, SignedCard, SignedEntry, State, UserId, UserKeys, WorkspaceId,
@@ -53,8 +53,37 @@ pub struct Profile {
     /// admitting, removing, sealing, receiving), so two connections served at once cannot both use
     /// one invite or one batch number, and sealing chooses its key on a log that holds still.
     busy: Mutex<()>,
-    /// The log entries kept, each opened once with its signature checked as it arrived.
-    opened: Mutex<Option<BTreeMap<Hash32, Entry>>>,
+    /// Verified entries and their replay results, invalidated together on log changes.
+    opened: Mutex<Option<OpenedLog>>,
+}
+
+struct OpenedLog {
+    entries: BTreeMap<Hash32, Entry>,
+    current: Option<Arc<State>>,
+    historical: Option<(Vec<Hash32>, Arc<State>)>,
+}
+
+impl OpenedLog {
+    fn state(&mut self, workspace: WorkspaceId) -> Result<Arc<State>> {
+        if let Some(state) = self.current.as_ref().filter(|state| state.workspace == workspace) {
+            return Ok(state.clone());
+        }
+        let state = Arc::new(replay_opened(&workspace, &self.entries)?);
+        self.current = Some(state.clone());
+        Ok(state)
+    }
+
+    fn frontier(&mut self, workspace: WorkspaceId, heads: &[Hash32]) -> Result<Option<Arc<State>>> {
+        if let Some((_, state)) =
+            self.historical.as_ref().filter(|(cached, state)| state.workspace == workspace && cached == heads)
+        {
+            return Ok(Some(state.clone()));
+        }
+        let Some(state) = replay_at(&workspace, &self.entries, heads)? else { return Ok(None) };
+        let state = Arc::new(state);
+        self.historical = Some((heads.to_vec(), state.clone()));
+        Ok(Some(state))
+    }
 }
 
 /// What a device says it has, at the start of a catch-up.
@@ -234,16 +263,25 @@ impl Profile {
     }
 
     pub fn state(&self) -> Result<State> {
-        replay_opened(&self.workspace_id()?, &self.opened()?)
+        self.state_in(self.workspace_id()?)
+    }
+
+    /// Replay the verified log for an explicitly pinned workspace.
+    pub fn state_in(&self, workspace: WorkspaceId) -> Result<State> {
+        self.with_opened(|log| Ok(log.state(workspace)?.as_ref().clone()))
     }
 
     fn opened(&self) -> Result<BTreeMap<Hash32, Entry>> {
+        self.with_opened(|log| Ok(log.entries.clone()))
+    }
+
+    fn with_opened<T>(&self, read: impl FnOnce(&mut OpenedLog) -> Result<T>) -> Result<T> {
         let mut cache = self.opened.lock().unwrap();
-        if cache.is_none() {
-            let entries = self.db.entries()?;
-            *cache = Some(entries.iter().filter_map(|e| Some((e.hash(), e.open().ok()?))).collect());
+        if let Some(log) = cache.as_mut() {
+            return read(log);
         }
-        Ok(cache.clone().unwrap_or_default())
+        let entries = self.db.entries()?.iter().filter_map(|e| Some((e.hash(), e.open().ok()?))).collect();
+        read(cache.insert(OpenedLog { entries, current: None, historical: None }))
     }
 
     /// Refuse to act on a log this version does not understand enough of: until it is updated, the
@@ -307,8 +345,11 @@ impl Profile {
             if self.db.add_entry(e)? {
                 added += 1;
             }
-            if let Some(cache) = cache.as_mut() {
-                cache.entry(hash).or_insert(entry);
+            let Some(log) = cache.as_mut() else { continue };
+            if let std::collections::btree_map::Entry::Vacant(slot) = log.entries.entry(hash) {
+                slot.insert(entry);
+                log.current = None;
+                log.historical = None;
             }
         }
         Ok(added)
@@ -1071,7 +1112,6 @@ mod v2 {
         Change, Feature, Field, Place, Placement, RowMutation, Scope, TypedRowId, WriteKind, FORMAT,
     };
     use krnl_core::Table;
-    use krnl_identity::log::replay_at;
     use krnl_identity::{Control, ControlFeature, ControlPlace, ControlRecord, ScopeRight};
     use krnl_store::import_provenance::{require_matching_origin, source_seed_origin, workspace_origin};
     use krnl_store::sync_rebuild::{BatchEligibilityV2, SyncRowStateV2};
@@ -1093,18 +1133,22 @@ mod v2 {
         RowState,
     };
     use crate::scope::{v2_address, v2_export_operation, v2_scope_needs_rotation, v2_table};
-    use crate::seal::{ReferencePlan, ResolvedReferences, V2Batch, V2BatchHeader, V2BatchKey, V2Refusal};
-    use crate::store::{V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_OUTBOUND_INTENT};
+    use crate::seal::{
+        AuthenticatedV2Batch, ReferencePlan, ResolvedReferences, V2Batch, V2BatchHeader, V2BatchKey, V2Refusal,
+    };
+    use crate::store::{
+        V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_APPLY_INTENT, V2_OUTBOUND_INTENT,
+    };
 
     const MODE: &str = "workspace/2";
     const CONTROL: V2HistoryRoute = V2HistoryRoute::Control;
     const SOURCE_INTENT: &str = "source-intent/2";
     const SCOPED_SEED_CURSOR: &str = "scoped-seed-cursor/2";
-    const APPLY_INTENT: &str = "apply-intent/2";
     const RECONCILE_CURSOR: &str = "reconcile-cursor/3";
     const STREAMS_PER_STEP: usize = 16;
     const PROOF_NODES_PER_STEP: usize = 16;
-    const EMPTY_PAGES_PER_PULL: usize = 32;
+    const PAGES_PER_PULL: usize = 32;
+    const _: () = assert!((PAGES_PER_PULL + 1) * crate::store::V2_ROUND_ITEMS <= u16::MAX as usize);
 
     /// App-specific admission facts. These reads share the same app snapshot as batch admission.
     /// Attachments and optional data need separately verified scope evidence.
@@ -1180,6 +1224,14 @@ mod v2 {
         policy: Arc<dyn ProfilePolicy>,
         #[cfg(test)]
         pub(super) interrupt: Mutex<Option<Boundary>>,
+        #[cfg(test)]
+        pub(super) apply_intent_written: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    enum ApplyOutcome {
+        Applied,
+        WaitingForRows,
+        Refused(String),
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1228,6 +1280,8 @@ mod v2 {
                 policy,
                 #[cfg(test)]
                 interrupt: Mutex::new(None),
+                #[cfg(test)]
+                apply_intent_written: Mutex::new(None),
             }
         }
 
@@ -1261,8 +1315,20 @@ mod v2 {
 
         pub(super) fn graph(&self) -> Result<(State, BTreeMap<Hash32, Entry>)> {
             self.resume_removal()?;
-            let log = self.profile.opened()?;
-            Ok((replay_opened(&self.workspace()?, &log)?, log))
+            let workspace = self.workspace()?;
+            self.profile.with_opened(|log| Ok((log.state(workspace)?.as_ref().clone(), log.entries.clone())))
+        }
+
+        fn frontier(&self, workspace: WorkspaceId, heads: &[Hash32]) -> Result<Option<Arc<State>>> {
+            self.profile.with_opened(|log| log.frontier(workspace, heads))
+        }
+
+        fn authenticate<'a>(
+            &self,
+            state: &State,
+            batch: &'a V2Batch,
+        ) -> std::result::Result<AuthenticatedV2Batch<'a>, V2Refusal> {
+            batch.authenticate_with(state, |heads| self.frontier(state.workspace, heads))
         }
 
         /// Serialize join, pair and recovery acceptance with network and outbox activity.
@@ -1475,7 +1541,7 @@ mod v2 {
                 &key,
                 &self.profile.device,
             )?;
-            let auth = batch.authenticate(state, log).map_err(batch_error)?;
+            let auth = self.authenticate(state, &batch).map_err(batch_error)?;
             let link = auth.link();
             let entries = self.baseline_pins(state, &[link.hash])?;
             self.db().keep_v2_scoped_baseline(
@@ -1815,16 +1881,16 @@ mod v2 {
             PageRequest { targets: vec![Target::History(CONTROL)], start_at: 0 }
         }
 
-        /// Pull controls before payloads. Empty payload pages share a deadline and a
-        /// page limit, so a quiescent peer can finish an empty sweep in one call.
-        /// The first page with data ends this call. After finishing the sweep the
-        /// next poll checks the inventory again, including scopes already visited.
-        /// The host serializes calls per peer and schedules the next call when `more` is true.
+        /// Pull controls before payloads. Fully drained pages share a deadline and
+        /// a page limit. A bounded partial page leaves its continuation for the
+        /// next poll. Each wire page retains its own frame and byte limits.
         pub async fn pull_next(self: &Arc<Self>, node: &V2Node, address: iroh::EndpointAddr) -> Result<PullProgress> {
-            let control = node.pull(address.clone(), Self::control_request()).await?;
-            if control.more || control.committed != 0 {
+            let deadline = tokio::time::Instant::now() + crate::net::ROUND;
+            let control = node.pull_until(address.clone(), Self::control_request(), deadline).await?;
+            if control.more {
                 return Ok(PullProgress { committed: control.committed, more: true });
             }
+            let mut committed = control.committed;
             let local = self.clone();
             let endpoint = address.id;
             let (peer, key, mut checkpoint, resume_local) = tokio::task::spawn_blocking(move || {
@@ -1842,8 +1908,7 @@ mod v2 {
                 Ok::<_, anyhow::Error>((peer, key, checkpoint, resume_local))
             })
             .await??;
-            let deadline = tokio::time::Instant::now() + crate::net::ROUND;
-            for empty_pages in 0..EMPTY_PAGES_PER_PULL {
+            for _ in 0..PAGES_PER_PULL {
                 if checkpoint.scope.is_none() {
                     break;
                 }
@@ -1853,19 +1918,20 @@ mod v2 {
                 };
                 let end = match node.pull_until(address.clone(), request, deadline).await {
                     Ok(end) => end,
-                    Err(error) if empty_pages != 0 && error.is::<tokio::time::error::Elapsed>() => break,
+                    Err(error)
+                        if error.is::<tokio::time::error::Elapsed>() && tokio::time::Instant::now() >= deadline =>
+                    {
+                        break;
+                    }
                     Err(error) => return Err(error),
                 };
+                committed += end.committed;
                 if end.more {
                     checkpoint.request.as_mut().expect("request retained").start_at = end.next_route;
-                } else {
-                    checkpoint.request = None;
+                    break;
                 }
-                if end.committed != 0 || end.more {
-                    self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-                    return Ok(PullProgress { committed: end.committed, more: true });
-                }
-                // Empty pages can be scanned again after interruption. Receipts,
+                checkpoint.request = None;
+                // Completed pages can be scanned again after interruption. Receipts,
                 // history cursors and partial fragments persist independently.
                 let local = self.clone();
                 checkpoint = tokio::task::spawn_blocking(move || {
@@ -1877,10 +1943,10 @@ mod v2 {
             }
             if checkpoint.scope.is_none() {
                 self.db().kv_delete(&key)?;
-                return Ok(PullProgress { committed: 0, more: resume_local });
+                return Ok(PullProgress { committed, more: resume_local });
             }
             self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-            Ok(PullProgress { committed: 0, more: true })
+            Ok(PullProgress { committed, more: true })
         }
 
         pub(super) fn plan_pull(&self, peer: DeviceId, checkpoint: &mut PullCheckpoint) -> Result<()> {
@@ -2224,7 +2290,7 @@ mod v2 {
             })?;
             let Some((next, plan)) = next else { return Ok(None) };
             let written_at =
-                replay_at(&state.workspace, &log, &plan.frontier)?.context("missing captured write frontier")?;
+                self.frontier(state.workspace, &plan.frontier)?.context("missing captured write frontier")?;
             let mut sealed = Vec::new();
             let mut baseline_hashes = Vec::new();
             let mut proposed = state.clone();
@@ -2287,7 +2353,7 @@ mod v2 {
                     baseline_hashes.push(hash);
                     proposed.controls.baseline_batches.insert(hash, authority);
                 }
-                let authenticated = batch.authenticate(&proposed, &log).map_err(batch_error)?;
+                let authenticated = self.authenticate(&proposed, &batch).map_err(batch_error)?;
                 let link = authenticated.link();
                 authenticated.open(&proposed, &log, self.db(), |_, _| Some(key)).map_err(batch_error)?;
                 sealed.push((stream, link, postcard::to_stdvec(&batch)?));
@@ -2334,14 +2400,13 @@ mod v2 {
         fn keep_batch(
             &self,
             state: &State,
-            log: &BTreeMap<Hash32, Entry>,
             stream: &V2Stream,
             hash: Hash32,
             bytes: &[u8],
             exact_proof: bool,
         ) -> Result<()> {
             let batch: V2Batch = postcard::from_bytes(bytes)?;
-            let authenticated = batch.authenticate(state, log).map_err(batch_error)?;
+            let authenticated = self.authenticate(state, &batch).map_err(batch_error)?;
             let link = authenticated.link();
             ensure!(
                 authenticated.stream() == *stream && link.hash == hash,
@@ -2373,18 +2438,12 @@ mod v2 {
             Ok(postcard::from_bytes(&bytes)?)
         }
 
-        fn associate_outbound(
-            &self,
-            state: &State,
-            log: &BTreeMap<Hash32, Entry>,
-            stream: &V2Stream,
-            link: V2Link,
-        ) -> Result<()> {
+        fn associate_outbound(&self, state: &State, stream: &V2Stream, link: V2Link) -> Result<()> {
             if self.profile.store.read(|r| r.apply_receipt_v2(&link.hash.0))?.is_some() {
                 return Ok(());
             }
             let batch = self.batch_bytes(stream, link.hash)?;
-            let auth = batch.authenticate(state, log).map_err(batch_error)?;
+            let auth = self.authenticate(state, &batch).map_err(batch_error)?;
             ensure!(auth.link() == link && auth.stream() == *stream, "outbound intent differs from the retained batch");
             let mut key_error = None;
             let opened = auth.open_payload(|scope, id| match self.batch_key(scope, id) {
@@ -2435,11 +2494,11 @@ mod v2 {
             let outbound: Option<Vec<(V2Stream, V2Link)>> =
                 self.db().kv_get(V2_OUTBOUND_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
             for (stream, link) in outbound.iter().flatten() {
-                self.associate_outbound(&state, &log, stream, *link)?;
+                self.associate_outbound(&state, stream, *link)?;
             }
             let mut repair = BTreeMap::new();
             let intent: Option<(V2Stream, V2Link)> =
-                self.db().kv_get(APPLY_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+                self.db().kv_get(V2_APPLY_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
             let mut heads = Vec::new();
             for stream in &streams {
                 let cuts = cut_heads(&state, stream)?;
@@ -2459,7 +2518,7 @@ mod v2 {
                             break;
                         }
                         let link = self.db().v2_branch_link(stream, at)?.context("local head has no retained link")?;
-                        self.associate_outbound(&state, &log, stream, link)?;
+                        self.associate_outbound(&state, stream, link)?;
                         hash = link.previous;
                     }
                 }
@@ -2505,7 +2564,7 @@ mod v2 {
                     ensure!(self.db().replace_v2_head(stream, before, after)?, "accepted head changed during repair");
                 }
                 if exclude_intent {
-                    self.db().kv_delete(APPLY_INTENT)?;
+                    self.db().kv_delete(V2_APPLY_INTENT)?;
                 }
                 writes.merge(affected);
             }
@@ -2517,7 +2576,7 @@ mod v2 {
                 if head.hash == Some(link.hash)
                     || self.profile.store.read(|r| r.apply_receipt_v2(&link.hash.0))?.is_none()
                 {
-                    self.db().kv_delete(APPLY_INTENT)?;
+                    self.db().kv_delete(V2_APPLY_INTENT)?;
                 } else if let Some(affected) = self.apply_next(&state, &log, &stream)? {
                     writes.merge(affected);
                 } else {
@@ -2538,10 +2597,13 @@ mod v2 {
             {
                 self.onboarding().resume_onboarding_v2()?;
             }
-            let advanced_in_sweep = advanced_in_sweep || advanced;
-            self.db().kv_set(RECONCILE_CURSOR, &postcard::to_stdvec(&(next, page_full && advanced_in_sweep))?)?;
+            let pending_apply = advanced_in_sweep || advanced;
+            let checkpoint = (next, page_full && pending_apply);
+            if checkpoint != (cursor, advanced_in_sweep) {
+                self.db().kv_set(RECONCILE_CURSOR, &postcard::to_stdvec(&checkpoint)?)?;
+            }
             self.policy.committed(writes);
-            Ok(page_full || advanced_in_sweep)
+            Ok(page_full || pending_apply)
         }
 
         fn next_link(&self, state: &State, stream: &V2Stream, head: V2Head) -> Result<Option<V2Link>> {
@@ -2579,7 +2641,7 @@ mod v2 {
                 return Ok(None);
             }
             let batch = self.batch_bytes(stream, link.hash)?;
-            let auth = match batch.authenticate(state, log) {
+            let auth = match self.authenticate(state, &batch) {
                 Ok(auth) => auth,
                 Err(error) => return self.wait_or_refuse(link.hash, error),
             };
@@ -2600,14 +2662,14 @@ mod v2 {
                 Err(error) => return self.wait_or_refuse(link.hash, error),
             };
             let writes = if stream.author == self.profile.device.id() {
-                self.associate_outbound(state, log, stream, link)?;
+                self.associate_outbound(state, stream, link)?;
                 let (_, writes) = self.profile.store.write_tracked(|tx| {
                     tx.repair_sync_batches_v2(&BTreeMap::from([(link.hash.0, BatchEligibilityV2::Eligible)]))
                 })?;
                 writes
             } else {
                 let past =
-                    replay_at(&state.workspace, log, &opened.header.frontier)?.context("verified frontier vanished")?;
+                    self.frontier(state.workspace, &opened.header.frontier)?.context("verified frontier vanished")?;
                 let references = opened.resolve_references(
                     |scope| v2_key_reader(state, scope, self.profile.device.id()),
                     |scope, id| self.batch_key(scope, id),
@@ -2623,12 +2685,15 @@ mod v2 {
                     );
                 }
                 let verified_import = self.onboarding().verified_import()?;
-                let (applied, writes) = self.profile.store.write_tracked(|tx| {
+                // Recover from a crash by comparing this durable intent with the
+                // app receipt. The app writer only covers the actual admission
+                // and application of this authenticated batch.
+                self.record_apply_intent(stream, link)?;
+                let (outcome, writes) = self.profile.store.write_tracked(|tx| {
                     if let Some(receipt) = tx.apply_receipt_v2(&link.hash.0)? {
                         ensure!(receipt.batch == opened.provenance, "receipt provenance differs from signed batch");
-                        self.record_apply_intent(stream, link)?;
                         tx.repair_sync_batches_v2(&BTreeMap::from([(link.hash.0, BatchEligibilityV2::Eligible)]))?;
-                        return Ok(true);
+                        return Ok(ApplyOutcome::Applied);
                     }
                     let mut view = View::new(tx, &past, self.policy.as_ref())?;
                     view.blob_db = Some(self.db());
@@ -2666,10 +2731,7 @@ mod v2 {
                                 }
                                 Err(AdmissionError::MissingRow(_)) => false,
                                 Err(AdmissionError::Store(error)) => return Err(error),
-                                Err(error) => {
-                                    self.db().refuse(&link.hash, &format!("row admission: {error:?}"))?;
-                                    return Ok(false);
-                                }
+                                Err(error) => return Ok(ApplyOutcome::Refused(format!("row admission: {error:?}"))),
                             };
                             if admitted {
                                 pending.remove(&mutation.row);
@@ -2677,10 +2739,9 @@ mod v2 {
                             }
                         }
                         if count == pending.len() {
-                            return Ok(false);
+                            return Ok(ApplyOutcome::WaitingForRows);
                         }
                     }
-                    self.record_apply_intent(stream, link)?;
                     let mutations: Vec<_> =
                         opened.mutations.into_iter().filter(|mutation| admitted_rows.contains(&mutation.row)).collect();
                     if verified_import {
@@ -2692,24 +2753,38 @@ mod v2 {
                         }
                     }
                     tx.apply_batch_v2(&opened.provenance, &mutations)?;
-                    Ok(true)
+                    Ok(ApplyOutcome::Applied)
                 })?;
-                if !applied {
-                    return Ok(None);
+                match outcome {
+                    ApplyOutcome::Applied => self.boundary(Boundary::AfterApply)?,
+                    ApplyOutcome::WaitingForRows => {
+                        self.db().kv_delete(V2_APPLY_INTENT)?;
+                        return Ok(None);
+                    }
+                    ApplyOutcome::Refused(reason) => {
+                        self.db().refuse(&link.hash, &reason)?;
+                        self.db().kv_delete(V2_APPLY_INTENT)?;
+                        return Ok(None);
+                    }
                 }
-                self.boundary(Boundary::AfterApply)?;
                 writes
             };
-            let next = V2Head::checked(link.sequence, Some(link.hash))?;
-            ensure!(self.db().replace_v2_head(stream, head, next)?, "accepted head changed during apply");
-            if stream.author != self.profile.device.id() {
-                self.db().kv_delete(APPLY_INTENT)?;
-            }
+            let updated = if stream.author == self.profile.device.id() {
+                let next = V2Head::checked(link.sequence, Some(link.hash))?;
+                self.db().replace_v2_head(stream, head, next)?
+            } else {
+                self.db().finish_v2_apply(stream, head, link)?
+            };
+            ensure!(updated, "accepted head changed during apply");
             Ok(Some(writes))
         }
 
         fn record_apply_intent(&self, stream: &V2Stream, link: V2Link) -> Result<()> {
-            self.db().kv_set(APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
+            self.db().kv_set(V2_APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
+            #[cfg(test)]
+            if let Some(continue_apply) = self.apply_intent_written.lock().unwrap().take() {
+                continue_apply();
+            }
             self.boundary(Boundary::BeforeApply)
         }
 
@@ -3245,7 +3320,7 @@ mod v2 {
                     self.db().kv_set(&blob_part_receipt(*manifest, *offset), &chunk.hash.0)?;
                 }
                 Target::History(V2HistoryRoute::Batch(stream)) | Target::Proof { stream, .. } => {
-                    self.keep_batch(&state, &log, stream, chunk.hash, &bytes, matches!(target, Target::Proof { .. }))?;
+                    self.keep_batch(&state, stream, chunk.hash, &bytes, matches!(target, Target::Proof { .. }))?;
                 }
                 _ => bail!("unexpected v2 profile item"),
             }
@@ -3724,6 +3799,51 @@ mod v2_tests {
             assert!(!restarted.profile.store.read(|r| r.pending_sync_dirty_v2(128)).unwrap().is_empty());
             assert!(restarted.seal_outbox().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn v2_profile_prepares_apply_intent_without_holding_the_app_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let f = Fixture::new(true);
+        let id = f.issue(&f.a_profile, "received after preparing its intent");
+        f.a.seal_outbox().unwrap();
+        let route = V2HistoryRoute::Batch(f.stream(&f.a_profile));
+
+        std::thread::scope(|threads| {
+            let (intent_ready, ready) = mpsc::channel();
+            let (resume, stalled) = mpsc::channel::<()>();
+            *f.b.apply_intent_written.lock().unwrap() = Some(Box::new(move || {
+                intent_ready.send(()).unwrap();
+                let _ = stalled.recv();
+            }));
+            let a = &f.a;
+            let b = &f.b;
+            let receiver = threads.spawn(move || transfer_route(a, b, route));
+            ready.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(f.b.db().kv_get(crate::store::V2_APPLY_INTENT).unwrap().is_some());
+
+            let (write_finished, finished) = mpsc::channel();
+            let store = &f.b_profile.store;
+            let writer = threads.spawn(move || {
+                let result = store.write(|tx| {
+                    tx.conn()
+                        .execute("insert into meta (key, value) values ('fixture/intent-writer', 'finished')", [])?;
+                    Ok(())
+                });
+                let _ = write_finished.send(result);
+            });
+            let write_while_waiting = finished.recv_timeout(Duration::from_secs(10));
+            drop(resume);
+            writer.join().unwrap();
+            receiver.join().unwrap().unwrap();
+            write_while_waiting.expect("the apply intent blocked a separate app writer").unwrap();
+        });
+        assert_eq!(
+            f.b_profile.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["title"],
+            "received after preparing its intent"
+        );
     }
 
     #[test]
@@ -4793,6 +4913,26 @@ mod v2_tests {
         }
     }
 
+    #[test]
+    fn v2_profile_reuses_replay_until_durable_controls_change() {
+        let f = Fixture::new(true);
+        let workspace = f.enrollment.pin.workspace;
+        let current = || f.a_profile.with_opened(|log| log.state(workspace)).unwrap();
+        let before = current();
+        let exact = || f.a_profile.with_opened(|log| log.frontier(workspace, &before.heads)).unwrap().unwrap();
+        let historical = exact();
+        assert!(Arc::ptr_eq(&before, &current()));
+        assert!(Arc::ptr_eq(&historical, &exact()));
+
+        let merge =
+            SignedEntry::sign(Some(workspace), before.heads.clone(), now_ms(), &Body::Merge, &f.a_profile.device);
+        f.a.retain_controls(std::slice::from_ref(&merge)).unwrap();
+        assert_eq!(current().heads, [merge.hash()]);
+        let previous_frontier = exact();
+        assert_eq!(previous_frontier.heads, before.heads);
+        assert!(!Arc::ptr_eq(&historical, &previous_frontier));
+    }
+
     #[tokio::test]
     async fn v2_profile_completed_peer_sweep_reaches_idle_after_previous_progress() {
         let f = Fixture::new(true);
@@ -4814,6 +4954,29 @@ mod v2_tests {
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
         assert_eq!(progress, PullProgress { committed: 0, more: false });
+    }
+
+    #[tokio::test]
+    async fn v2_profile_drains_a_new_stream_after_its_inventory_in_one_poll() {
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+
+        let issue = f.issue(&f.a_profile, "issue on a newly advertised stream");
+        f.a.seal_outbox().unwrap();
+        let peer = f.a_profile.device.id();
+        let key = format!("pull-page/3/{}", hex::encode(peer.0 .0));
+        let checkpoint =
+            v2::PullCheckpoint { scope: Some((v2_address(&f.issues), f.issues.epoch)), ..Default::default() };
+        f.b.db().kv_set(&key, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let progress = f.b.pull_next(&b, a.addr()).await.unwrap();
+        let received = f.b_profile.store.read(|r| r.get(Table::Issues, &issue)).unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        assert!(progress.committed >= 2, "inventory and its batch should commit in the same poll");
+        assert_eq!(received.unwrap()["title"], "issue on a newly advertised stream");
     }
 
     #[tokio::test]

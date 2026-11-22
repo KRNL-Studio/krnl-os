@@ -50,6 +50,9 @@ def secrets_in_history(run):
         member = next(row["member"]["_id"] for row in a.rpc("query", "members:list", {"workspaceId": workspace})
                       if row["member"]["userId"] == user)
         a.rpc("mutation", "members:setRole", {"memberId": member, "role": "admin"})
+        # B installs its signed promotion before A asks it to serve the widened scopes.
+        harness.flush((b, a))
+        harness.wait_for_quiescence()
         name = "A distinctive H4 envelope harmless form name"
         database = a.rpc("mutation", "databases:create", {
             "workspaceId": workspace, "projectId": project, "name": "Envelope evidence",
@@ -68,7 +71,7 @@ def secrets_in_history(run):
         a.rpc("action", "whatsTrue:link", {"projectId": project, "origin": DOCS_ORIGIN, "token": DOCS_SECRET})
         require(fixture(a, "outboundCounts") == [1, 1, 0, 0, 0],
                 "product links did not each make one counted verification request")
-        harness.flush()
+        harness.flush((b, a))
         harness.wait_for_quiescence()
 
         needles = [name, PRODUCT, DOCS_PRODUCT, token, token_hash, PRODUCT_SECRET, DOCS_SECRET]

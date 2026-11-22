@@ -23,17 +23,17 @@ ROG_ROOT = Path("/mnt/rog-data/Media/krnl-build/m-g5")
 PEER = Path(__file__).with_name("g5-peer.py")
 PAGE = {"numItems": 20, "cursor": None}
 SOURCES = {
-    "setup": ("m-impsync2", "krnl-api/src/sync_control/enrollment.rs"),
-    "join": ("m-impsync2", "krnl-api/src/sync_control/enrollment.rs"),
-    "up to date": ("m-syncs3", "krnl-api/src/sync_control.rs:round and RoundProgress::state"),
+    "setup": ("m-impsync3", "krnl-api/src/sync_control/enrollment.rs"),
+    "join": ("m-impsync3", "krnl-api/src/sync_control/enrollment.rs"),
+    "up to date": ("m-syncs4", "krnl-api/src/sync_control.rs:round and RoundProgress::state"),
     "signed app seed": ("m-impsync3", "krnl-api/src/sync_control.rs:refresh"),
-    "peer hint": ("m-syncs3", "krnl-api/src/sync_control/enrollment.rs:237"),
-    "bidirectional work": ("m-h2", "krnl-api/src/sync_host.rs"),
-    "pause and restart": ("m-syncs3", "krnl-api/src/sync_control.rs:round"),
-    "small attachment": ("m-h2", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
-    "20 MiB attachment": ("m-h2", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
-    "500 edits": ("m-syncs3", "krnl-sync/src/profile.rs:seal_outbox"),
-    "framing": ("m-syncs3", "krnl-sync/src/net/framing.rs:selected_path"),
+    "peer hint": ("m-syncs4", "krnl-api/src/sync_control/enrollment.rs:237"),
+    "bidirectional work": ("m-h2c", "krnl-api/src/sync_host.rs"),
+    "pause and restart": ("m-syncs4", "krnl-api/src/sync_control.rs:round"),
+    "small attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
+    "20 MiB attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
+    "500 edits": ("m-syncs4", "krnl-sync/src/profile.rs:seal_outbox"),
+    "framing": ("m-syncs4", "krnl-sync/src/net/framing.rs:selected_path"),
 }
 
 
@@ -50,16 +50,22 @@ def ssh(command, **options):
     return subprocess.run([*SSH, shlex.join(command)], check=True, **options)
 
 
+def rog_cache_root():
+    result = ssh(["python3", "-c", "from pathlib import Path; print(Path.home() / '.cache/m-g5')"],
+                 capture_output=True, text=True, timeout=20)
+    return Path(result.stdout.strip())
+
+
 class Client:
-    def __init__(self, side, folder, binary, relay, logs, startup_timeout=150):
+    def __init__(self, side, folder, binary, relay, logs, startup_timeout=150, *, rog_helper=None):
         self.side = side
         self.folder = folder
         self.startup_timeout = startup_timeout
         command = [sys.executable, str(PEER), str(folder), str(binary), side, str(int(relay))]
         if side == "rog":
             ssh(["mkdir", "-m", "700", str(folder)], timeout=25)
-            command = [*SSH, shlex.join(["python3", str(folder.parent / "g5-peer.py"), str(folder),
-                                         str(binary), side, str(int(relay))])]
+            helper = rog_helper or folder.parent / "g5-peer.py"
+            command = [*SSH, shlex.join(["python3", str(helper), str(folder), str(binary), side, str(int(relay))])]
         else:
             folder.mkdir(mode=0o700)
         with (logs / f"{side}-control.stderr.log").open("wb") as stderr:
@@ -245,7 +251,8 @@ class Scenario:
             owner, source = SOURCES[name.split("/")[0]]
             with (self.args.logs.parent / "findings.txt").open("a") as log:
                 print(f"{self.args.head[:8]} | {self.label} | {name} | {result['detail']} | owner {owner} "
-                      f"| suspect {source} | logs {self.logs}", file=log)
+                      f"| suspect {source} | logs {self.logs}"
+                      f"{' | NVMe profile' if getattr(self.args, 'rog_runtime', None) else ''}", file=log)
         result["elapsed_seconds"] = round(time.monotonic() - start if elapsed is None else elapsed, 3)
         self.result["checks"].append(result)
         print(f"{self.label} {result['status'].upper()} {name} {result.get('detail', '')}", flush=True)
@@ -266,18 +273,19 @@ class Scenario:
         return {"since_request_seconds": round((mac_ns - requested) / 1e9, 3),
                 "since_reply_seconds": round((mac_ns - returned) / 1e9, 3)}
 
-    def admission_samples(self):
+    def admission_samples(self, timeout=None):
         a, b = self.source, self.target
         timing = self.result["admission_timing"]
-        events = timing["observations"] = {}
-        deadline = self.join_replied + self.args.timeout
+        events = timing.setdefault("observations", {})
+        limit_seconds = self.args.timeout if timeout is None else timeout
+        deadline = self.join_replied + limit_seconds
         states = {}
         pending = ("user", "project", "issue", "up_to_date")
 
         def record(name, sample, side):
             if name not in events and "at_unix_ns" in sample:
                 event = self.observation_time(sample["at_unix_ns"], side)
-                if event["since_reply_seconds"] <= self.args.timeout:
+                if event["since_reply_seconds"] <= limit_seconds:
                     events[name] = event
 
         with ThreadPoolExecutor(max_workers=1) as source_probe:
@@ -306,7 +314,7 @@ class Scenario:
                     events_at = [self.observation_time(sample["at_unix_ns"], core.side)
                                  for core, sample in ((a, local), (b, remote))]
                     event = max(events_at, key=lambda value: value["since_reply_seconds"])
-                    if "up_to_date" not in events and event["since_reply_seconds"] <= self.args.timeout:
+                    if "up_to_date" not in events and event["since_reply_seconds"] <= limit_seconds:
                         events["up_to_date"] = event
                 if any(name not in events for name in pending):
                     time.sleep(min(0.25, max(0, deadline - time.monotonic())))
@@ -350,8 +358,8 @@ class Scenario:
             for core in (a, b):
                 opted_in(core)
             a.control("create", workspaceId=self.workspace, deviceName=a.side)
-            self.source_identity = poll("source sync endpoint", timeout,
-                                        lambda: state if (state := a.status())["address"] else None)
+            self.source_identity = poll("source signed app readiness before admission", timeout,
+                                        lambda: a.status() if active(a) else None)
 
         def join():
             self.join_started = joined(a, b, self.mode)
@@ -369,10 +377,10 @@ class Scenario:
                            f"last states {observed['last_states']}")
             return {"up_to_date_seconds": event["since_request_seconds"]}
 
-        def seed():
+        def seed(limit):
             events = self.result["admission_timing"]["observations"]
             missing = [name for name in ("user", "project", "issue") if name not in events]
-            require(not missing, f"receiver did not read the signed {' / '.join(missing)} within {timeout:g}s after accept")
+            require(not missing, f"receiver did not read the signed {' / '.join(missing)} within {limit:g}s after accept")
             return {"seed_read_seconds_from_accept": events["issue"]["since_request_seconds"]}
 
         if not self.check("setup", setup) or not self.check("join", join):
@@ -383,9 +391,18 @@ class Scenario:
         seed_elapsed = max(events.get(name, {}).get("since_reply_seconds", timeout)
                            for name in ("user", "project", "issue"))
         self.check("up to date", up_to_date, elapsed=status_elapsed)
-        if not self.check("signed app seed", seed, elapsed=seed_elapsed):
-            return
         workloads = self.result["workloads"]
+        if not self.check("signed app seed", lambda: seed(timeout), elapsed=seed_elapsed):
+            extra = getattr(self.args, "late_seed_timeout", 0)
+            if "burst" not in workloads or not extra:
+                return
+            self.result["admission_timing"]["late_seed_extra_seconds"] = extra
+            self.admission_samples(timeout + extra)
+
+            late_elapsed = max(events.get(name, {}).get("since_reply_seconds", timeout + extra)
+                               for name in ("user", "project", "issue"))
+            if not self.check("signed app seed/late burst setup", lambda: seed(timeout + extra), elapsed=late_elapsed):
+                return
         for sender, receiver in ((a, b), (b, a)):
             direction = f"{sender.side}-to-{receiver.side}"
             if "app" in workloads:
@@ -398,6 +415,8 @@ class Scenario:
             self.check("pause and restart", self.pause_and_restart)
         if "burst" in workloads:
             self.check(f"500 edits/{a.side}-to-{b.side}", lambda: self.burst(a, b))
+            if getattr(self.args, "burst_both_ways", False):
+                self.check(f"500 edits/{b.side}-to-{a.side}", lambda: self.burst(b, a))
 
     def app_work(self, sender, receiver):
         timeout = self.args.timeout
@@ -453,6 +472,10 @@ class Scenario:
                 "a partition marker was lost after restart")
 
     def attachment(self, sender, receiver, size):
+        window = self.args.blob_timeout
+        large_window = getattr(self.args, "large_blob_timeout", None)
+        if size > 32 * 1024 and large_window is not None:
+            window = large_window
         marker = f"{sender.side}-{size}"
         title_ = f"G5 attachment {marker}"
         doc = sender.rpc("mutation", "docs:create", workspaceId=self.workspace, projectId=self.project, title=title_)
@@ -462,7 +485,7 @@ class Scenario:
             return value and value["doc"]["title"] == title_
 
         upload = time.monotonic()
-        result = sender.request("upload", doc=doc, size=size, marker=marker, timeout=self.args.blob_timeout)
+        result = sender.request("upload", doc=doc, size=size, marker=marker, timeout=window)
         storage = result["file"]
         begin = time.monotonic()
         expected = {"ready": True, "size": size, "sha256": result["sha256"]}
@@ -470,18 +493,19 @@ class Scenario:
         receipts = self.result.setdefault("source_uploads", [])
         receipts.append({"source": sender.side, "destination": receiver.side, "bytes": size,
                          "sha256": result["sha256"], "upload_seconds": round(begin - upload, 3)})
-        deadline = time.monotonic() + self.args.blob_timeout
+        deadline = begin + window
         last = None
         while time.monotonic() < deadline:
             last = receiver.request("download", storage=storage)
-            if last.get("ready"):
+            observed = time.monotonic()
+            if last.get("ready") and observed <= deadline:
                 require(last == expected, "attachment bytes differed at the receiving host")
                 require(page(), "the receiving host read bytes without their attachment page")
                 return {"bytes": size, "sha256": result["sha256"],
-                        "receipt_to_digest_seconds": round(time.monotonic() - begin, 3)}
+                        "receipt_to_digest_seconds": round(observed - begin, 3)}
             time.sleep(0.5)
         raise CheckError(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
-                         f"within {self.args.blob_timeout:g}s after source finish; last {last}")
+                         f"within {window:g}s after source finish; last {last}")
 
     def burst(self, sender, receiver):
         row = make_issue(sender, self.project, "G5 burst baseline")
@@ -503,6 +527,8 @@ class Scenario:
         receipt = round(time.monotonic() - submit, 3)
         measurement = {"edits": 500, "submit_seconds": round(submit - begin, 3), "receiver_seconds": receipt}
         self.result["burst_timing"] = measurement
+        direction = f"{sender.side}-to-{receiver.side}"
+        self.result.setdefault("burst_timings", {})[direction] = measurement
         poll("both peers up to date after the burst", self.args.timeout, lambda: ready(sender) and ready(receiver))
         return {**measurement, "after_last_commit_seconds": round(time.monotonic() - submit, 3)}
 
@@ -515,7 +541,9 @@ def run_case(args, run_root, label, source_side, mode, relay):
     with ExitStack() as stack:
         mac = Client("mac", scratch / "mac", args.mac_core, relay, logs, args.startup_timeout)
         stack.callback(mac.close)
-        rog = Client("rog", run_root / label, args.rog_core, relay, logs, args.startup_timeout)
+        rog_runtime = getattr(args, "rog_runtime", None)
+        helper = rog_runtime / "g5-peer.py" if rog_runtime else None
+        rog = Client("rog", run_root / label, args.rog_core, relay, logs, args.startup_timeout, rog_helper=helper)
         stack.callback(rog.close)
         a, b = (mac, rog) if source_side == "mac" else (rog, mac)
         scenario = Scenario(args, label, logs, a, b, mode, relay)
@@ -562,7 +590,12 @@ def main():
     parser.add_argument("--lan", nargs="+", default=["192.168.1.140", "192.168.1.86"])
     parser.add_argument("--tailscale", nargs="+", default=["100.80.52.85", "100.104.83.65"])
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--late-seed-timeout", type=float, default=0,
+                        help="Extra seed wait before a burst, after retaining the original timeout result")
+    parser.add_argument("--burst-both-ways", action="store_true",
+                        help="Run a separate 500-edit burst from each device of the same pair")
     parser.add_argument("--blob-timeout", type=float, default=60)
+    parser.add_argument("--large-blob-timeout", type=float, help="Use a separate upload and receive window for 20 MiB")
     parser.add_argument("--startup-timeout", type=float, default=150)
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
@@ -574,9 +607,15 @@ def main():
                                  for mode in ("direct", "relay") for source in ("mac", "rog")
                                  for admission in ("pair", "invite")])
     args = parser.parse_args()
+    deadlines = (args.timeout, args.blob_timeout, args.startup_timeout)
+    if args.large_blob_timeout is not None:
+        deadlines += (args.large_blob_timeout,)
+    if any(not 0 < limit < float("inf") for limit in deadlines) or not 0 <= args.late_seed_timeout < float("inf"):
+        parser.error("timeouts must be finite and positive, with zero allowed for the extra seed wait")
     args.mac_core = args.mac_core.resolve(strict=True)
-    if ROG_ROOT not in args.rog_core.parents or ".." in args.rog_core.parts:
-        parser.error("ROG binary must be inside its assigned fixture root")
+    rog_cache = rog_cache_root()
+    if rog_cache / "bin" not in args.rog_core.parents or ".." in args.rog_core.parts:
+        parser.error("ROG binary must be staged under ~/.cache/m-g5/bin")
     args.scratch = args.scratch.resolve()
     args.logs = args.logs.resolve()
     stamp = time.strftime("g5-%Y%m%dT%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
@@ -587,12 +626,18 @@ def main():
     args.scratch.mkdir(parents=True, mode=0o700)
     args.logs.mkdir(mode=0o700)
     rog_root = ROG_ROOT / stamp
+    args.rog_runtime = rog_cache / stamp
     ssh(["mkdir", "-p", str(ROG_ROOT)], timeout=25)
-    ssh(["mkdir", "-m", "700", str(rog_root)], timeout=25)
+    ssh(["mkdir", "-m", "700", str(rog_root), str(args.rog_runtime)], timeout=25)
+    filesystems = ssh(["df", "-Th", str(args.rog_runtime), str(rog_root)],
+                      capture_output=True, text=True, timeout=20)
+    (args.logs / "rog-filesystems.txt").write_text(filesystems.stdout)
+    profile_device = filesystems.stdout.splitlines()[1].split()[0]
+    require(profile_device.startswith("/dev/nvme"), f"ROG profile directory is on {profile_device}")
     with PEER.open("rb") as source:
-        # This private directory belongs to this rehearsal. Only the small helper is copied.
-        subprocess.run([*SSH, f"umask 077; cat > {shlex.quote(str(rog_root / 'g5-peer.py'))}"],
-                       stdin=source, check=True, timeout=25)
+        # The helper and profiles use the NVMe runtime. Redirected core traces stay on the log volume.
+        target = shlex.quote(str(args.rog_runtime / "g5-peer.py"))
+        subprocess.run([*SSH, f"umask 077; cat > {target}"], stdin=source, check=True, timeout=25)
     rows, paths = [], {"direct": [], "relay": []}
     for network in args.mode or ("direct", "relay"):
         for source in args.source or ("mac", "rog"):
@@ -611,7 +656,10 @@ def main():
                 rows.append(result)
                 paths[network].extend(logs)
                 temp = results.with_suffix(".next")
-                temp.write_text(json.dumps({"head": args.head, "run": stamp, "cases": rows}, indent=2) + "\n")
+                temp.write_text(json.dumps({
+                    "head": args.head, "run": stamp, "cases": rows,
+                    "rog_profile_root": str(args.rog_runtime), "rog_profile_device": profile_device,
+                }, indent=2) + "\n")
                 temp.replace(results)
     if all(paths.values()):
         try:
