@@ -13,9 +13,9 @@ use krnl_identity::{
     WorkspaceId,
 };
 use krnl_store::sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselinePageV2};
-use krnl_sync::profile::welcome_v2::{LocalWorkspace, Onboarding, WelcomeV2};
+use krnl_sync::profile::welcome_v2::{common_baseline_row, LocalWorkspace, Onboarding, WelcomeV2};
 use krnl_sync::profile::{now_ms, Profile};
-use krnl_sync::scope::{v2_address, v2_export_operation};
+use krnl_sync::scope::v2_address;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -610,13 +610,9 @@ impl ProfileControl {
                 if table == Table::Projects {
                     places.push(Place::Project(row.clone()));
                 }
-                let baseline_row =
-                    r.baseline_row_v2(row, BaselineOriginV2::Legacy, |_| true)?.context("missing baseline row")?;
-                let mut baseline_row = baseline_row;
-                if !matches!(table, Table::Members | Table::Grants) {
-                    baseline_row.operations.retain(|op| v2_export_operation(table, op).as_ref() == Some(op));
+                if let Some(common) = common_baseline_row(r, row, BaselineOriginV2::Legacy)? {
+                    rows.push(common);
                 }
-                rows.push(baseline_row);
             }
             let pages = rows
                 .chunks(64)
