@@ -1126,7 +1126,7 @@ mod v2 {
         advance_proof, cut_heads, eligibility, repair_limit, uncapped_stream, Eligibility, ProofStep, RepairLimit,
     };
     use crate::keys::{make_v2_epoch_key, v2_key_reader, wrap_v2_page, SignedScopedWrap};
-    use crate::net::framing::{Direction, PageItem, PageRequest, Target, V2Admission, V2Host};
+    use crate::net::framing::{Direction, PageItem, PageRequest, PayloadPending, Target, V2Admission, V2Host};
     use crate::net::{Net, V2Node};
     use crate::row_admission::{
         admit_row, candidate_row, page_pair_target, reciprocal_page, routed_scope, AdmissionError, AdmissionView,
@@ -2486,9 +2486,10 @@ mod v2 {
                 .map(|bytes| postcard::from_bytes(&bytes))
                 .transpose()?
                 .unwrap_or_default();
-            let page = self.db().v2_stream_page(cursor, STREAMS_PER_STEP)?;
-            let page_full = page.len() == STREAMS_PER_STEP;
-            let next = page.last().filter(|_| page_full).map_or(0, |(position, _)| *position);
+            let mut page = self.db().v2_stream_page(cursor, STREAMS_PER_STEP + 1)?;
+            let more_streams = page.len() > STREAMS_PER_STEP;
+            page.truncate(STREAMS_PER_STEP);
+            let next = page.last().filter(|_| more_streams).map_or(0, |(position, _)| *position);
             let mut advanced = false;
             let streams: Vec<_> = page.into_iter().map(|(_, stream)| stream).collect();
             let outbound: Option<Vec<(V2Stream, V2Link)>> =
@@ -2581,7 +2582,7 @@ mod v2 {
                     writes.merge(affected);
                 } else {
                     self.policy.committed(writes);
-                    return Ok(page_full || advanced_in_sweep || advanced);
+                    return Ok(more_streams || advanced_in_sweep || advanced);
                 }
             }
             for stream in &streams {
@@ -2598,12 +2599,12 @@ mod v2 {
                 self.onboarding().resume_onboarding_v2()?;
             }
             let pending_apply = advanced_in_sweep || advanced;
-            let checkpoint = (next, page_full && pending_apply);
+            let checkpoint = (next, more_streams && pending_apply);
             if checkpoint != (cursor, advanced_in_sweep) {
                 self.db().kv_set(RECONCILE_CURSOR, &postcard::to_stdvec(&checkpoint)?)?;
             }
             self.policy.committed(writes);
-            Ok(page_full || pending_apply)
+            Ok(more_streams || pending_apply)
         }
 
         fn next_link(&self, state: &State, stream: &V2Stream, head: V2Head) -> Result<Option<V2Link>> {
@@ -3163,13 +3164,19 @@ mod v2 {
             if let Target::History(CONTROL) = target {
                 return Ok(());
             }
-            ensure!(
-                match direction {
-                    Direction::Send => self.is_active(state)?,
-                    Direction::Receive => self.baseline_ready(state)?,
-                },
-                "v2 profile is not ready for this direction"
-            );
+            let ready = match direction {
+                Direction::Send => self.is_active(state)?,
+                Direction::Receive => self.baseline_ready(state)?,
+            };
+            if !ready
+                && direction == Direction::Send
+                && state.up_to_date()
+                && self.baseline_ready(state)?
+                && self.onboarding().pending_welcome()?.is_some()
+            {
+                return Err(PayloadPending.into());
+            }
+            ensure!(ready, "v2 profile is not ready for this direction");
             let scope = match target {
                 Target::History(V2HistoryRoute::Key(scope, recipient)) => {
                     let expected = match direction {
@@ -3204,6 +3211,12 @@ mod v2 {
         format!("blob-part/2/{}/{offset}", hex::encode(manifest.0))
     }
 
+    fn live_peer(state: &State, endpoint: iroh::EndpointId) -> Result<DeviceId> {
+        let device = state.device_by_endpoint(endpoint.as_bytes()).context("unknown authenticated endpoint")?;
+        ensure!(state.live_device(&device.card.device).is_some(), "peer is no longer enrolled");
+        Ok(device.card.device)
+    }
+
     impl V2Host for V2Profile {
         fn ready(&self) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
@@ -3214,10 +3227,7 @@ mod v2 {
 
         fn member(&self, endpoint: iroh::EndpointId) -> Result<DeviceId> {
             let _gate = self.profile.busy.lock().unwrap();
-            let (state, _) = self.graph()?;
-            let device = state.device_by_endpoint(endpoint.as_bytes()).context("unknown authenticated endpoint")?;
-            ensure!(state.live_device(&device.card.device).is_some(), "peer is no longer enrolled");
-            Ok(device.card.device)
+            live_peer(&self.graph()?.0, endpoint)
         }
 
         fn removed_peer(&self, endpoint: iroh::EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
@@ -3227,6 +3237,22 @@ mod v2 {
         fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
             self.check_route(&self.graph()?.0, peer, direction, target)
+        }
+
+        fn authorize_endpoint(
+            &self,
+            endpoint: iroh::EndpointId,
+            direction: Direction,
+            target: &Target,
+        ) -> Result<DeviceId> {
+            let _gate = self.profile.busy.lock().unwrap();
+            let (state, _) = self.graph()?;
+            let peer = live_peer(&state, endpoint)?;
+            if matches!(target, Target::History(CONTROL)) {
+                ensure!(self.baseline_ready(&state)?, "v2 policy, baseline or enrollment is not ready");
+            }
+            self.check_route(&state, peer, direction, target)?;
+            Ok(peer)
         }
 
         fn blob_part(&self, peer: DeviceId, scope: &Scope, hash: Hash32, offset: u64) -> Result<Vec<u8>> {
@@ -3357,6 +3383,7 @@ mod v2_tests {
     };
     use crate::net::Net;
     use crate::scope::{v2_address, v2_stream};
+    use crate::store::V2Link;
     use crate::store::{V2Cursor, V2HistoryRoute, V2Stream};
 
     fn sha(bytes: &[u8]) -> [u8; 32] {
@@ -3695,6 +3722,21 @@ mod v2_tests {
 
         fn stream(&self, author: &Profile) -> V2Stream {
             V2Stream { scope: self.issues.clone(), author: author.device.id() }
+        }
+
+        fn retain_ungranted_streams(&self, count: usize) {
+            for n in 0..count {
+                let scope = Scope {
+                    place: Place::Project(
+                        TypedRowId::new(Table::Projects, krnl_core::new_id(Table::Projects)).unwrap(),
+                    ),
+                    ..self.issues.clone()
+                };
+                let stream = V2Stream { scope, author: self.b_profile.device.id() };
+                let bytes = n.to_le_bytes();
+                let link = V2Link { sequence: 1, hash: Hash32::of(&bytes), previous: None };
+                self.a.db().keep_v2_history(&V2HistoryRoute::Batch(stream), link.hash, &bytes, Some(link)).unwrap();
+            }
         }
 
         fn removal(&self, author: &Profile, stream: &V2Stream, link: crate::store::V2Head) -> SignedEntry {
@@ -4914,6 +4956,17 @@ mod v2_tests {
     }
 
     #[test]
+    fn v2_profile_an_exact_page_of_quiet_streams_finishes_reconciliation() {
+        let f = Fixture::new(true);
+        let existing = f.a.db().v2_stream_page(0, 17).unwrap().len();
+        assert!(existing <= 16);
+        f.retain_ungranted_streams(16 - existing);
+        assert_eq!(f.a.db().v2_stream_page(0, 17).unwrap().len(), 16);
+        f.a.db().kv_delete("reconcile-cursor/3").unwrap();
+        assert!(!f.a.reconcile_work().unwrap(), "exactly one quiet page reported a continuation");
+    }
+
+    #[test]
     fn v2_profile_reuses_replay_until_durable_controls_change() {
         let f = Fixture::new(true);
         let workspace = f.enrollment.pin.workspace;
@@ -4977,6 +5030,30 @@ mod v2_tests {
         b.shutdown().await.unwrap();
         assert!(progress.committed >= 2, "inventory and its batch should commit in the same poll");
         assert_eq!(received.unwrap()["title"], "issue on a newly advertised stream");
+    }
+
+    #[tokio::test]
+    async fn v2_profile_activating_replica_can_answer_an_empty_payload_pull() {
+        let f = Fixture::new(false);
+        assert_eq!(f.accept(&f.enrollment), Onboarding::CatchingUp);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        let inventory = || crate::net::framing::PageRequest {
+            targets: vec![crate::net::framing::Target::Inventory { scope: f.issues.clone(), after: 0 }],
+            start_at: 0,
+        };
+        let pending = a.pull(b.addr(), inventory()).await.unwrap();
+        assert_eq!(pending.committed, 0);
+        assert!(!pending.more);
+
+        catch_up(&b, &a, &f.b).await.unwrap();
+        assert_eq!(f.b.recover().unwrap(), Onboarding::Active);
+        f.issue(&f.b_profile, "now active");
+        f.b.seal_outbox().unwrap();
+        assert_eq!(a.pull(b.addr(), inventory()).await.unwrap().committed, 1);
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
     }
 
     #[tokio::test]
