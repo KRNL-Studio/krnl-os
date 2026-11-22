@@ -69,8 +69,9 @@ def scenario(harness, device_only, removal_control):
         else:
             invite(owner, peer, control(owner, "invite")["invitation"])
         exchange_addrs(owner, peer, harness.timeout)
+        if peer == removed:
+            exchange_addrs(remaining, removed, harness.timeout)
         eventually(f"{peer.name} activation", lambda: status(peer)["state"] == "up_to_date", harness.timeout)
-    exchange_addrs(remaining, removed, harness.timeout)
 
     retired_user = status(removed)["userId"]
     assert (retired_user == owner_id) == device_only

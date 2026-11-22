@@ -284,9 +284,16 @@ def replica_owned_runner(run):
         key = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
         poll = {"device": device, "agents": [agent], "authorize": True, "sealed": True, "levels": True}
         code, body = runner_call(b, harness.timeout, key, agent, "runner_poll", poll)
-        error = body.get("error", {}).get("code")
-        if code in (401, 503) and error == "unauthenticated":
-            raise Blocked(f"m-h2: authority cannot authenticate B's device-local runner key (HTTP {code} {error})")
+        refusal = body.get("error", {})
+        error = refusal.get("code")
+        masked_refusal = code == 503 and error == "unavailable" and refusal.get("message") == "Authority refused the agent call"
+        if code in (401, 503) and (error == "unauthenticated" or masked_refusal):
+            def registered(core):
+                rows = core.rpc("query", "keys:list", {"workspaceId": workspace})
+                return any(row.get("label") == device for row in rows)
+
+            require(registered(b) and not registered(a), "the refusal did not match a replica-only credential")
+            raise Blocked(f"m-h2: authority lacks a binding for B's device-local runner key (HTTP {code} {error})")
         require(code == 200, f"the replica-owned runner's forwarded poll returned HTTP {code} ({error})")
         runners = a.rpc("query", "runLimits:availability", {"workspaceId": workspace, "refreshAt": 0})
         runner = next((row["agentId"] for row in runners if row.get("device") == device and row["runner"]), None)
