@@ -9,7 +9,8 @@ use iroh::{EndpointAddr, EndpointId};
 use krnl_core::sync_types::{Change, Feature, Field, Place, Scope, TypedRowId};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_identity::{
-    Body, Control, ControlFeature, ControlPlace, ControlRecord, PolicyAddress, Role, ScopeRight, SignedEntry, State,
+    Body, Control, ControlFeature, ControlPlace, ControlRecord, Hash32, PolicyAddress, Role, ScopeRight, SignedEntry,
+    State,
 };
 use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::sync_authority_store::{Action, AuthorityPin};
@@ -33,6 +34,7 @@ mod removal;
 pub(crate) use removal::agent::remove_agent_member;
 
 const DIRTY_PAGE: u32 = 128;
+const CAPTURE_PROJECTION: &str = "sync:capture-projection/2";
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
 const ROLE_PATH: &str = "members:setRole";
 const ACCESS_PATH: &str = "members:setAccess";
@@ -325,7 +327,9 @@ pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Valu
     }
     let host = ctx.app.sync.0.lock().unwrap().upgrade().ok_or_else(authority_unavailable)?;
     let manifest = doc_content::active_sync_manifest(w)?.ok_or_else(authority_unavailable)?;
-    let state = signed_state(&host.profile, &manifest.workspace)?;
+    let snapshot = host.profile.current_capture().ok_or_else(authority_unavailable)?;
+    host.policy.check_capture_projection(w, snapshot.projection())?;
+    let state = snapshot.state();
     ensure_app(state.waiting.is_empty(), authority_unavailable())?;
     let (principal, user) = state.shared_principal(&host.profile.device.id()).ok_or(AppError::Unauthenticated)?;
     ensure_app(
@@ -335,7 +339,7 @@ pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Valu
     )?;
     let checked = std::cell::RefCell::new(Vec::<Scope>::with_capacity(2));
     knowledge::move_in_signed_scope(ctx, w, args, &|place| {
-        let scope = doc_scope(w, &state, &manifest.workspace, place)?;
+        let scope = doc_scope(w, state, &manifest.workspace, place)?;
         let mut checked = checked.borrow_mut();
         // The leaf resolves origin and destination before it mutates either audience.
         if checked.len() == 1 && checked[0] != scope {
@@ -813,7 +817,7 @@ struct Policy {
 #[derive(Default)]
 struct Publication {
     writes: Scopes,
-    heads: Vec<krnl_identity::Hash32>,
+    projection: Option<Hash32>,
     settlement_pin: Option<AuthorityPin>,
 }
 
@@ -823,7 +827,11 @@ impl ProfilePolicy for Policy {
     }
 
     fn attachment_scope(&self, read: &Read, storage: &TypedRowId) -> Option<Scope> {
-        self.local_attachment_scope(read, storage).ok().flatten()
+        self.local_attachment_scope(read, storage, None).ok().flatten()
+    }
+
+    fn capture_attachment_scope(&self, read: &Read, state: &State, storage: &TypedRowId) -> Option<Scope> {
+        self.local_attachment_scope(read, storage, Some(state)).ok().flatten()
     }
 
     fn read_blob_part(
@@ -844,6 +852,16 @@ impl ProfilePolicy for Policy {
         bytes: &[u8],
     ) -> Result<()> {
         self.stage_attachment(store, blob, Some((offset, bytes)))?;
+        Ok(())
+    }
+
+    fn check_capture_projection(&self, read: &Read<'_>, projection: Hash32) -> Result<()> {
+        let projected: Option<String> = read
+            .conn()
+            .prepare_cached("select value from meta where key = ?1")?
+            .query_row([CAPTURE_PROJECTION], |row| row.get(0))
+            .optional()?;
+        ensure!(projected.as_deref() == Some(&projection.hex()), "signed capture policy has not been projected");
         Ok(())
     }
 
@@ -877,39 +895,38 @@ impl Policy {
         let mut pending = self.pending.lock().unwrap();
         pending.writes.merge(writes);
         let mut settlement_workspace = None;
+        let mut projected = None;
         if let Some(manifest) = app.store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? {
-            let state = signed_state(&profile, &manifest.workspace)?;
+            let snapshot = profile.capture_snapshot()?.context("signed scope policy is not ready")?;
+            let state = snapshot.state();
+            ensure!(
+                state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == manifest.workspace.id()),
+                "signed scope policy belongs to another workspace"
+            );
             if state.waiting.is_empty() && state.shared_controls().is_some() {
-                let (pin, workspace) = authority(&state)?;
+                let (pin, workspace) = authority(state)?;
                 if pin.device == profile.device.id().0 .0 {
                     if pending.settlement_pin != Some(pin) {
                         app.store.write(|w| number_settlement::seed(w, workspace))?;
                         pending.settlement_pin = Some(pin);
                     }
-                    settlement_workspace = Some(manifest.workspace);
+                    settlement_workspace = Some(manifest.workspace.clone());
                 }
-                if pending.heads != state.heads {
-                    let retired_local = state.devices.get(&profile.device.id()).and_then(|device| device.removed_by);
-                    let removals: BTreeSet<_> = state
-                        .removals
-                        .values()
-                        .flatten()
-                        .chain(state.controls.retired_agents.values())
-                        .copied()
-                        .chain(retired_local)
-                        .collect();
-                    let mut removal_times = BTreeMap::new();
-                    if !removals.is_empty() {
-                        for entry in profile.entries()?.into_iter().filter(|entry| removals.contains(&entry.hash())) {
-                            removal_times.insert(entry.hash(), entry.open()?.at_ms);
-                        }
-                    }
-                    let (_, writes) =
-                        app.store.write_tracked(|w| project_policy(w, &state, profile.device.id(), &removal_times))?;
+                let projection = snapshot.projection();
+                if pending.projection != Some(projection) {
+                    let (_, writes) = app.store.write_tracked(|w| {
+                        project_policy(w, state, profile.device.id(), snapshot.removal_times())?;
+                        w.conn().execute(
+                            "insert or replace into meta (key, value) values (?1, ?2)",
+                            (CAPTURE_PROJECTION, projection.hex()),
+                        )?;
+                        Ok(())
+                    })?;
                     pending.writes.merge(writes);
-                    pending.heads = state.heads;
+                    pending.projection = Some(projection);
                 }
             }
+            projected = Some((manifest.workspace, snapshot));
         }
         loop {
             if app.store.read(|read| Ok(read.pending_sync_dirty_v2(1)?.is_empty()))? {
@@ -920,7 +937,13 @@ impl Policy {
                 if let Some(workspace) = &settlement_workspace {
                     number_settlement::enqueue(w, workspace.id(), &dirty)?;
                 }
-                refresh(w, &dirty, &profile, &app)
+                refresh(
+                    w,
+                    &dirty,
+                    projected.as_ref().map(|(workspace, snapshot)| (workspace, snapshot.state())),
+                    profile.device.id(),
+                    &app,
+                )
             })?;
             pending.writes.merge(writes);
         }
@@ -947,13 +970,16 @@ fn project_policy(
     folder_access::project_folders(w, state, workspace)
 }
 
-fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App) -> Result<()> {
-    if dirty.iter().any(|(_, row)| row.table() == Table::Folders) {
-        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
-            let state = signed_state(profile, &manifest.workspace)?;
-            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
-                folder_access::project_folder(w, &state, manifest.workspace.id(), row.id())?;
-            }
+fn refresh(
+    w: &Write,
+    dirty: &[(i64, TypedRowId)],
+    signed: Option<(&TypedRowId, &State)>,
+    local: krnl_identity::DeviceId,
+    app: &App,
+) -> Result<()> {
+    if let Some((workspace, state)) = signed {
+        for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
+            folder_access::project_folder(w, state, workspace.id(), row.id())?;
         }
     }
     if dirty.iter().any(|(_, row)| row.table() == Table::Runs) {
@@ -965,18 +991,13 @@ fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App)
             }
             Ok(())
         })?;
-        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
-            let state = signed_state(profile, &manifest.workspace)?;
-            if state
-                .shared_controls()
-                .and_then(|controls| controls.authority)
-                .is_some_and(|pin| pin.device == profile.device.id())
-            {
-                let ctx = Ctx::new(app, &app.identity);
-                for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
-                    if let Some(run) = w.get(Table::Runs, row.id())? {
-                        crate::functions::reconcile_run_mentions(&ctx, w, &run)?;
-                    }
+        if signed.is_some_and(|(_, state)| {
+            state.shared_controls().and_then(|controls| controls.authority).is_some_and(|pin| pin.device == local)
+        }) {
+            let ctx = Ctx::new(app, &app.identity);
+            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
+                if let Some(run) = w.get(Table::Runs, row.id())? {
+                    crate::functions::reconcile_run_mentions(&ctx, w, &run)?;
                 }
             }
         }
@@ -1038,9 +1059,8 @@ fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App)
                 drop_doc_links(w, &id)?;
             }
         }
-        if let Some(manifest) = doc_content::active_sync_manifest(w)?.filter(|_| !placements.is_empty()) {
-            let state = signed_state(profile, &manifest.workspace)?;
-            let resolve = |place: &crate::access::Place| doc_scope(w, &state, &manifest.workspace, place);
+        if let Some((workspace, state)) = signed {
+            let resolve = |place: &crate::access::Place| doc_scope(w, state, workspace, place);
             let mut seen = BTreeSet::new();
             for mut location in placements {
                 let mut parent = location.row_id.clone();

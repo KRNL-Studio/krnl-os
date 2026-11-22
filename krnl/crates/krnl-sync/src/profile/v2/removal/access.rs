@@ -24,7 +24,8 @@ impl V2Profile {
         checkpoint: impl Fn(Stage) -> Result<()>,
     ) -> Result<()> {
         let _gate = self.profile.busy.lock().unwrap();
-        let (state, mut log) = self.graph()?;
+        let (state, log) = self.graph()?;
+        let mut log = log.as_ref().clone();
         self.reconcile()?;
         let Some(change) = select(&state)? else { return Ok(()) };
         let controls = state.shared_controls().context("shared policy is unavailable")?;
