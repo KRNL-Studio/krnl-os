@@ -354,6 +354,10 @@ struct ConfigureArgs {
 /// time budget per attempt and its attempt limit.
 // TS: hub/convex/workQueue.ts:129
 pub fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    configure_as(ctx, w, a, None)
+}
+
+fn configure_as(ctx: &Ctx, w: &Write, a: Value, signed: Option<&Doc>) -> AppResult<Value> {
     let a: ConfigureArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     id_arg(&a.reviewer_id, Table::Members, "reviewerId")?;
@@ -364,7 +368,7 @@ pub fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         id_arg(id, Table::Issues, "dependsOn")?;
     }
     let Some(issue) = w.get(Table::Issues, &a.issue_id)? else { return fail("not_found", "No such issue") };
-    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    let me = queue_member(ctx, w, &issue, signed)?;
     human(&me)?;
     let issue_id = str_of(&issue, "_id");
     issue_for(ctx, w, &me, issue_id, true)?;
@@ -373,6 +377,48 @@ pub fn configure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return QueueRequest::control(issue_id, "configure", 0).execute(w, pin, &me, &a, apply);
     }
     apply()
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum QueueIntent {
+    Configure,
+    Claim,
+    Submit,
+    Review,
+    Recover,
+}
+
+impl QueueIntent {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        match path {
+            "workQueue:configure" => Some(Self::Configure),
+            "workQueue:claim" => Some(Self::Claim),
+            "workQueue:submit" => Some(Self::Submit),
+            "workQueue:review" => Some(Self::Review),
+            "workQueue:recover" => Some(Self::Recover),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn execute(self, ctx: &Ctx, w: &Write, raw: Value, member: &Doc) -> AppResult<Value> {
+        match self {
+            Self::Configure => configure_as(ctx, w, raw, Some(member)),
+            Self::Claim => claim_as(ctx, w, raw, Some(member)),
+            Self::Submit => submit_as(ctx, w, raw, Some(member)),
+            Self::Review => review_as(ctx, w, raw, Some(member)),
+            Self::Recover => recover_as(ctx, w, raw, Some(member)),
+        }
+    }
+}
+
+fn queue_member(ctx: &Ctx, r: &Read, issue: &Doc, signed: Option<&Doc>) -> AppResult<Doc> {
+    let workspace = str_of(issue, "workspaceId");
+    let Some(member) = signed else { return require_member(ctx, r, workspace) };
+    if str_of(member, "workspaceId") != workspace || truthy(member.get("removed")) {
+        return Err(AppError::forbidden());
+    }
+    Ok(member.clone())
 }
 
 fn configure_job(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, a: &ConfigureArgs) -> AppResult<Value> {
@@ -591,10 +637,14 @@ struct ClaimArgs {
 
 // TS: hub/convex/workQueue.ts:228
 pub fn claim(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    claim_as(ctx, w, a, None)
+}
+
+fn claim_as(ctx: &Ctx, w: &Write, a: Value, signed: Option<&Doc>) -> AppResult<Value> {
     let a: ClaimArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     let Some(issue) = w.get(Table::Issues, &a.issue_id)? else { return fail("not_found", "No such issue") };
-    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    let me = queue_member(ctx, w, &issue, signed)?;
     if !a.start_agent {
         return claim_work(ctx, w, &me, &a.issue_id, Some(a.revision));
     }
@@ -770,13 +820,17 @@ fn submit_job(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, a: &SubmitArgs, share
 
 // TS: hub/convex/workQueue.ts:307
 pub fn submit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    submit_as(ctx, w, a, None)
+}
+
+fn submit_as(ctx: &Ctx, w: &Write, a: Value, signed: Option<&Doc>) -> AppResult<Value> {
     let a: SubmitArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     if let Some(id) = &a.run_id {
         id_arg(id, Table::Runs, "runId")?;
     }
     let Some(issue) = w.get(Table::Issues, &a.issue_id)? else { return fail("not_found", "No such issue") };
-    submit_work(ctx, w, &require_member(ctx, w, str_of(&issue, "workspaceId"))?, &a)
+    submit_work(ctx, w, &queue_member(ctx, w, &issue, signed)?, &a)
 }
 
 /* ------------------------------------------------------------------ reviewing and recovering */
@@ -794,10 +848,14 @@ struct ReviewArgs {
 /// changes (the job is queued again).
 // TS: hub/convex/workQueue.ts:324
 pub fn review(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    review_as(ctx, w, a, None)
+}
+
+fn review_as(ctx: &Ctx, w: &Write, a: Value, signed: Option<&Doc>) -> AppResult<Value> {
     let a: ReviewArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     let Some(issue) = w.get(Table::Issues, &a.issue_id)? else { return fail("not_found", "No such issue") };
-    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    let me = queue_member(ctx, w, &issue, signed)?;
     human(&me)?;
     let issue_id = str_of(&issue, "_id");
     issue_for(ctx, w, &me, issue_id, true)?;
@@ -866,10 +924,14 @@ struct RecoverArgs {
 /// A person cancels an open job, or queues an expired attempt again.
 // TS: hub/convex/workQueue.ts:354
 pub fn recover(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    recover_as(ctx, w, a, None)
+}
+
+fn recover_as(ctx: &Ctx, w: &Write, a: Value, signed: Option<&Doc>) -> AppResult<Value> {
     let a: RecoverArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     let Some(issue) = w.get(Table::Issues, &a.issue_id)? else { return fail("not_found", "No such issue") };
-    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    let me = queue_member(ctx, w, &issue, signed)?;
     human(&me)?;
     let issue_id = str_of(&issue, "_id");
     issue_for(ctx, w, &me, issue_id, true)?;

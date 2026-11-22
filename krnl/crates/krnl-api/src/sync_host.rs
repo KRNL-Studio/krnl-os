@@ -560,7 +560,8 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                 Some("mutation"),
                 Some(ROLE_PATH | ACCESS_PATH | RELEASE_PATH | RELEASE_DEVICE_PATH | knowledge_moves::MOVE_PATH)
             ) | (Some("action"), Some(IMPORT_PATH))
-        )
+        ) || call["kind"] == "mutation"
+            && call["path"].as_str().and_then(crate::functions::QueueIntent::from_path).is_some()
     };
     if !calls.iter().any(is_signed_call) {
         return crate::rpc::handle_as(app, caller, body).await;
@@ -615,7 +616,8 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             RELEASE_PATH | RELEASE_DEVICE_PATH => {
                 Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
             }
-            _ => None,
+            path => crate::functions::QueueIntent::from_path(path)
+                .map(|intent| authority_transport::Command::Queue { args: args.clone(), intent }),
         };
         if let Some(command) = command {
             let request = op.as_deref().map_or_else(rand::random, |op| {
@@ -1118,4 +1120,5 @@ mod authority_transport;
 mod blobs;
 mod knowledge_moves;
 mod runner_forward;
+mod work_queue;
 pub(crate) use runner_forward::forward as forward_runner;
