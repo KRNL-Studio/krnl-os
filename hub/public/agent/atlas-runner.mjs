@@ -1164,7 +1164,7 @@ function forgetReport(kept) {
 let reportEntries = null;
 let replayingReports = null;
 
-function replayAfterPoll() {
+function replaySavedReports() {
   if (replayingReports || stopping) return;
   replayingReports = resendReports()
     .catch(() => say('could not read unsent reports'))
@@ -1481,7 +1481,6 @@ async function cycle() {
   const projects = Object.values(projectDirs()).some((d) => fs.existsSync(path.resolve(expandHome(d))));
   const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, authorize: true, projects });
   updateRequested(r.update);
-  replayAfterPoll();
   cancelRuns(r.cancelled);
   for (const run of r.runs) {
     // While a kit someone asked for waits for the running work to end, new runs wait in the queue.
@@ -1724,7 +1723,11 @@ async function loop() {
   let link = null;
   const firstCycle = cycle();
   recoverPendingLaunches();
-  if (!ONCE) setInterval(recoverPendingLaunches, IDLE_POLL_MS).unref();
+  replaySavedReports();
+  if (!ONCE) {
+    setInterval(recoverPendingLaunches, IDLE_POLL_MS).unref();
+    setInterval(replaySavedReports, IDLE_POLL_MS).unref();
+  }
   for (let first = true;; first = false) {
     if (stopping) return;
     try {

@@ -661,6 +661,29 @@ test.skipIf(process.platform === 'win32')('a saved Update press runs while an un
   }
 });
 
+test('saved report replay retries while polling fails (KOB-480)', async () => {
+  const hub = await fakeHub({ ids: [], pollsFail: true, dropReports: 1 });
+  const copy = kitCopy(hub.url, () => '');
+  const dir = path.join(copy.dir, '.agent.json.krnld', 'reports');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const saved = path.join(dir, 'old.json');
+  fs.writeFileSync(saved, JSON.stringify({ id: 'old', url: hub.url, device: 'testbox',
+    report: { nonce: 'original', status: 'failed', tail: 'old report', retain: true },
+  }), { mode: 0o600 });
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => !fs.existsSync(saved), 3000);
+    expect(reports(hub.calls).map((c) => c.args)).toEqual([
+      { id: 'old', nonce: 'original', status: 'failed', tail: 'old report', retain: true },
+      { id: 'old', nonce: 'original', status: 'failed', tail: 'old report', retain: true },
+    ]);
+    expect(hub.calls.filter((c) => c.action === 'runner_poll')).toHaveLength(1);
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
 test('an Update press is retried after its request file can be written (KOB-481)', async () => {
   let update: number | null = 1;
   const hub = await fakeHub({ ids: [], update: () => update });

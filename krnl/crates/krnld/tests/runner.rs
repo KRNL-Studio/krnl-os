@@ -717,9 +717,7 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
         json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped",
             "release": "release-secret", "nonce": "original-attempt" })
     );
-    // Polling and replay are independent. The report still addresses its original nonce.
-    let order: Vec<Value> = hub.calls.lock().unwrap().iter().map(|c| c.body["action"].clone()).collect();
-    assert_eq!(order[1..3], [json!("runner_poll"), json!("run_update")]);
+    assert_eq!(hub.args("runner_poll").len(), 1);
     assert!(!kept.exists(), "a report the hub has answered is not kept");
     for left in ["notes.json", "r2.json", "r3.json", "r4.json"] {
         assert!(reports.join(left).exists(), "{left}");
@@ -763,4 +761,39 @@ async fn a_failed_saved_report_does_not_block_polling_or_update_presses() {
     runner.stop();
     task.await.unwrap().unwrap();
     assert!(kept.exists());
+}
+
+
+// TS: hub/tests/atlas-runner.test.ts, saved report replay retries while polling fails (KOB-480).
+#[tokio::test]
+async fn saved_report_replay_retries_during_poll_backoff() {
+    use std::sync::atomic::AtomicUsize;
+    let attempts = AtomicUsize::new(0);
+    let hub = FakeHub::start(move |body, _| match body["action"].as_str().unwrap() {
+        "run_update" if attempts.fetch_add(1, Ordering::SeqCst) == 0 => Answer::Drop,
+        "run_update" => Answer::Reply(200, json!({ "result": { "status": "failed" } })),
+        "runner_poll" => Answer::Reply(503, json!({ "error": { "message": "Polling unavailable" } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let mut runner = device.runner_once(Arc::new(Unported), false);
+    Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(50);
+    let reports = device.claims().parent().unwrap().join("reports");
+    std::fs::create_dir(&reports).unwrap();
+    let kept = reports.join("old.json");
+    let report = json!({ "nonce": "original", "status": "failed", "tail": "old report", "retain": true });
+    let record = json!({ "url": hub.url, "device": "dev", "id": "old", "report": report });
+    std::fs::write(&kept, record.to_string()).unwrap();
+    let task = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.run_loop().await }
+    });
+    eventually("the saved report is accepted during poll backoff", || !kept.exists()).await;
+    runner.stop();
+    task.await.unwrap().unwrap();
+    let mut expected = report;
+    expected["id"] = json!("old");
+    assert_eq!(hub.args("run_update"), [expected.clone(), expected]);
+    assert_eq!(hub.args("runner_poll").len(), 1);
 }
