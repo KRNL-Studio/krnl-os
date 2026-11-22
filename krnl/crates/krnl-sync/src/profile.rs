@@ -1832,14 +1832,25 @@ mod v2 {
         pub fn poll_onboarding(&self) -> Result<Onboarding> {
             {
                 let _gate = self.profile.busy.lock().unwrap();
-                if self.db().kv_get(SOURCE_INTENT)?.is_none()
-                    && (self.db().kv_get(MODE)?.is_some() || self.onboarding().pending_welcome()?.is_some())
-                    && self.is_active(&self.graph()?.0)?
-                {
-                    return Ok(Onboarding::Active);
+                if self.db().kv_get(SOURCE_INTENT)?.is_none() {
+                    let welcome = self.onboarding().pending_welcome()?;
+                    if self.db().kv_get(MODE)?.is_some() || welcome.is_some() {
+                        let (state, _) = self.graph()?;
+                        if self.is_active(&state)? {
+                            return Ok(Onboarding::Active);
+                        }
+                        if self.baseline_ready(&state)? && welcome.is_some() && !self.has_app_principal(&state)? {
+                            return Ok(Onboarding::CatchingUp);
+                        }
+                    }
                 }
             }
             self.recover()
+        }
+
+        fn has_app_principal(&self, state: &State) -> Result<bool> {
+            let pin = WelcomeV2::from_state(state, self.profile.device.id())?;
+            self.profile.store.read(|r| Ok(r.get(Table::Users, pin.user_row.id())?.is_some()))
         }
 
         fn baseline_ready(&self, state: &State) -> Result<bool> {
@@ -2629,6 +2640,7 @@ mod v2 {
             if self.onboarding().pending_welcome()?.is_some()
                 && state.waiting.is_empty()
                 && self.baseline_ready(&state)?
+                && self.has_app_principal(&state)?
                 && !self.is_active(&state)?
             {
                 self.onboarding().resume_onboarding_v2()?;
@@ -5013,6 +5025,17 @@ mod v2_tests {
             assert_eq!(profile.poll_onboarding().unwrap(), welcome_v2::Onboarding::Active);
             assert_eq!(&*profile.db().kv_get(cursor).unwrap().unwrap(), &checkpoint);
         }
+    }
+
+    #[test]
+    fn v2_profile_replica_awaiting_its_principal_leaves_recovery_to_the_pull() {
+        let f = Fixture::new(false);
+        assert_eq!(f.accept(&f.enrollment), Onboarding::CatchingUp);
+        let cursor = "reconcile-cursor/3";
+        let checkpoint = postcard::to_stdvec(&(i64::MAX, true)).unwrap();
+        f.b.db().kv_set(cursor, &checkpoint).unwrap();
+        assert_eq!(f.b.poll_onboarding().unwrap(), Onboarding::CatchingUp);
+        assert_eq!(&*f.b.db().kv_get(cursor).unwrap().unwrap(), &checkpoint);
     }
 
     #[test]
