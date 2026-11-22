@@ -160,6 +160,29 @@ struct RecoveryRequest {
 type Failure = (StatusCode, &'static str);
 const CONFLICT: Failure = (StatusCode::CONFLICT, "profile_conflict");
 const UNAVAILABLE: Failure = (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+const WORKSPACE_ALREADY_ENROLLED: &str = "workspace_already_enrolled";
+const PROFILE_LEFT: &str = "profile_left";
+const WORKSPACE_ALREADY_ENROLLED_MESSAGE: &str =
+    "This profile is already enrolled for another workspace. Use a separate profile to sync this workspace.";
+
+pub(super) fn rejection_message(code: &str) -> Option<&'static str> {
+    match code {
+        WORKSPACE_ALREADY_ENROLLED => Some(WORKSPACE_ALREADY_ENROLLED_MESSAGE),
+        PROFILE_LEFT => Some("This profile has permanently left device sync. Use a separate profile to turn on sync."),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+struct WorkspaceAlreadyEnrolled;
+
+impl std::fmt::Display for WorkspaceAlreadyEnrolled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(WORKSPACE_ALREADY_ENROLLED_MESSAGE)
+    }
+}
+
+impl std::error::Error for WorkspaceAlreadyEnrolled {}
 
 impl ProfileControl {
     pub(super) async fn execute(self: &Arc<Self>, action: Action) -> std::result::Result<Value, Failure> {
@@ -202,6 +225,9 @@ impl ProfileControl {
         }
         if matches!(action, Action::Leave) && session.settings.left {
             return Ok(json!({}));
+        }
+        if matches!(action, Action::Create { .. }) && session.settings.left {
+            return Err((StatusCode::CONFLICT, PROFILE_LEFT));
         }
         if self.host.is_none() || session.settings.left {
             return Err(CONFLICT);
@@ -287,6 +313,8 @@ impl ProfileControl {
                 let result = outcome.0.map_err(|error| {
                     if error.is::<super::import_repair::RepairRequired>() {
                         (StatusCode::CONFLICT, "import_provenance_required")
+                    } else if error.is::<WorkspaceAlreadyEnrolled>() {
+                        (StatusCode::CONFLICT, WORKSPACE_ALREADY_ENROLLED)
                     } else if let Some(error) = error.downcast_ref::<AdmissionError>() {
                         let status = match error {
                             AdmissionError::Invalid => StatusCode::BAD_REQUEST,
@@ -606,11 +634,9 @@ impl ProfileControl {
         let workspace = TypedRowId::new(Table::Workspaces, source.workspace.clone())?;
         if let Some(pinned) = settings.workspace {
             let state = self.signed(settings)?.context("missing signed workspace")?;
-            ensure!(
-                state.workspace == pinned
-                    && state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == source.workspace),
-                "another workspace is enrolled"
-            );
+            ensure!(state.workspace == pinned, "enrolled workspace differs from the profile settings");
+            let current = state.controls.bootstrap.as_ref().context("missing enrolled baseline")?;
+            ensure!(current.workspace_row == source.workspace, WorkspaceAlreadyEnrolled);
             return Ok(());
         }
         let ctx = crate::rpc::Ctx::new(&self.app, &self.app.identity);
@@ -633,7 +659,10 @@ impl ProfileControl {
             let mut people = Vec::new();
             for row in r.baseline_workspace_rows_v2(&workspace)? {
                 let table = row.table();
-                let doc = r.get(table, row.id())?.context("baseline contains deleted data")?;
+                let Some(doc) = r.baseline_source_document_v2(&row)? else {
+                    ensure!(table != Table::Users, "a live member refers to a deleted sign-in");
+                    continue;
+                };
                 ensure!(
                     origin.is_some() || allowed_baseline_row(table, &doc, &user),
                     "workspace contains data that needs scoped baseline transfer"
@@ -849,6 +878,11 @@ impl ProfileControl {
 fn allowed_baseline_row(table: Table, doc: &krnl_store::Doc, owner: &krnl_store::Doc) -> bool {
     match table {
         Table::Workspaces
+        | Table::Databases
+        | Table::DatabaseRows
+        | Table::DatabaseChanges
+        | Table::DatabaseComments
+        | Table::DatabaseViews
         | Table::Folders
         | Table::Docs
         | Table::DocUpdates

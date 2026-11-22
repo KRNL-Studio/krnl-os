@@ -6,10 +6,11 @@ import { agentFor, folderFor, projectFor } from './agentApi';
 import { createDoc } from './docs';
 import { access, assertCanAt, atLeast, fail } from './lib/access';
 import { blocksNode, documentBlocks, parseDocument } from './lib/document';
-import { MAX_DOCUMENT_DEPTH, MAX_LINKS, reviewDate, tags } from './lib/knowledge';
+import { archiveOriginMatches, MAX_DOCUMENT_DEPTH, MAX_LINKS, reviewDate, tags } from './lib/knowledge';
 import { claimsOf } from './lib/media';
 import { moveFor, updateMetadataFor } from './knowledge';
 import { commitPreparedDocument, initializeDocument } from './prosemirror';
+import { publicOrigin } from '../server/files';
 
 const args = {
   document: v.any(),
@@ -220,16 +221,12 @@ export const authorize = internalMutation({
   },
 });
 
-export function fileId(value: string): string | undefined {
-  const atlas = /^atlas:\/\/file\/([^/?#]+)(?:[?#].*)?$/.exec(value);
-  if (atlas) return atlas[1];
+function restoreDestination(value: string, origin: URL) {
+  if (value.startsWith('atlas://doc/') || value.startsWith('atlas://file/')) return true;
   try {
-    const parsed = new URL(value, 'https://archive.invalid');
-    return parsed.pathname.startsWith('/api/storage/')
-      ? (parsed.searchParams.get('storageId') ?? undefined)
-      : undefined;
+    return archiveOriginMatches(value, new URL(value, origin), origin);
   } catch {
-    return undefined;
+    return false;
   }
 }
 
@@ -325,6 +322,7 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
     return doc;
   };
   const files = new Map<string, string>();
+  const origin = new URL(publicOrigin());
   const attachmentUrls = new Map((s.d.attachments ?? []).filter((f) => f.url).map((f) => [f.url!, f.storageId]));
   const mappedFile = async (old: string) => {
     if (files.has(old)) return files.get(old)!;
@@ -367,6 +365,7 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
     return reference;
   };
   const url = async (value: string) => {
+    if (!restoreDestination(value, origin)) return value;
     const attached = attachmentUrls.get(value);
     if (attached) return await mappedFile(attached);
     const linked = managedUrl(value);
@@ -499,8 +498,10 @@ export const call = internalAction({
 });
 
 function contentPlaceholder(document: ArchiveDocument) {
+  const origin = new URL(publicOrigin());
   const attachmentUrls = new Set((document.attachments ?? []).map((file) => file.url));
   return (value: string) => {
+    if (!restoreDestination(value, origin)) return value;
     if (attachmentUrls.has(value)) return '#attachment-unavailable';
     const linked = managedUrl(value);
     if (linked?.kind === 'doc') return '#document-unavailable';

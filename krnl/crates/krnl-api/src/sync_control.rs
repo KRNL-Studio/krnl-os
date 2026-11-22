@@ -12,7 +12,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::{routing::post, Router};
 use iroh::{EndpointAddr, EndpointId};
-use krnl_identity::{replay, DeviceRoot, State as SignedState};
+use krnl_identity::{DeviceRoot, State as SignedState};
 use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::Store;
 use krnl_sync::net::{Net, Relays};
@@ -272,7 +272,7 @@ impl Control {
 
     fn signed(&self, settings: &Settings) -> Result<Option<SignedState>> {
         let Some(workspace) = settings.workspace else { return Ok(None) };
-        Ok(Some(replay(&workspace, &self.host()?.profile().entries()?)?))
+        Ok(Some(self.host()?.profile().state_in(workspace)?))
     }
 
     fn terminal(&self, settings: &Settings) -> Result<Option<SyncState>> {
@@ -295,12 +295,13 @@ impl Control {
         }
     }
 
-    fn refresh(&self, settings: &Settings) -> Result<Onboarding> {
+    fn refresh(&self, settings: &Settings, startup: bool) -> Result<Onboarding> {
         if let Some(terminal) = self.terminal(settings)? {
             self.stopped(terminal, false);
             return Ok(Onboarding::NotStarted);
         }
-        let result = self.host()?.enrollment().recover()?;
+        let profile = self.host()?.enrollment();
+        let result = if startup { profile.recover()? } else { profile.poll_onboarding()? };
         if let Some(state) = self.signed(settings)? {
             let device = self.host()?.profile().device.id();
             let principal = state.shared_principal(&device);
@@ -347,7 +348,7 @@ impl Control {
         }
         let job = self.clone();
         let settings = session.settings.clone();
-        let phase = tokio::task::spawn_blocking(move || job.refresh(&settings)).await??;
+        let phase = tokio::task::spawn_blocking(move || job.refresh(&settings, true)).await??;
         if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
             return Ok(());
         }
@@ -434,6 +435,7 @@ impl Control {
                     }
                 }
             }
+            let began = Instant::now();
             match self.round(&mut settings, &mut sweep, &mut stopped, &mut retries).await {
                 Ok(None) => break,
                 Ok(Some(round)) => {
@@ -450,6 +452,16 @@ impl Control {
                         } else {
                             next
                         };
+                        tracing::debug!(
+                            elapsed = ?began.elapsed(),
+                            state = ?s.state,
+                            active = s.active,
+                            peer_changed = round.progress.changed,
+                            peer_pending = round.progress.more,
+                            seal_pending = sealed == SealProgress::Pending,
+                            peer_offline = round.peer_offline,
+                            "sync sweep progress"
+                        );
                     });
                     if wait(&mut stopped, if round.progress.more { CATCH_UP } else { IDLE }).await {
                         break;
@@ -539,7 +551,7 @@ impl Control {
         let job = self.clone();
         let snapshot = settings.clone();
         let (phase, peers) = tokio::task::spawn_blocking(move || {
-            let phase = job.refresh(&snapshot)?;
+            let phase = job.refresh(&snapshot, false)?;
             if matches!(job.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
                 return Ok::<_, anyhow::Error>((phase, Vec::new()));
             }
@@ -722,7 +734,13 @@ async fn control_request(
             result["status"] = json!(control.status());
             crate::json_answer(StatusCode::OK, result)
         }
-        Ok(Err((status, code))) => crate::json_answer(status, json!({"error": code})),
+        Ok(Err((status, code))) => {
+            let body = match enrollment::rejection_message(code) {
+                Some(message) => json!({"error": code, "message": message}),
+                None => json!({"error": code}),
+            };
+            crate::json_answer(status, body)
+        }
         Err(_) => crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "unavailable"})),
     }
 }
@@ -785,6 +803,36 @@ mod tests {
         })
         .await
         .expect("sync did not reach the expected state");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_refuses_second_workspace_without_writing_enrollment_state() {
+        let control = enrolled().await;
+        let persisted = || {
+            control
+                .app
+                .store
+                .read(|r| {
+                    let mut query =
+                        r.conn().prepare("select key, value from meta where key like 'sync-shell/%' order by key")?;
+                    let metadata: Vec<(String, String)> = query
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<std::result::Result<_, _>>()?;
+                    Ok((metadata, r.baseline_progress_v2()?))
+                })
+                .unwrap()
+        };
+        let before = persisted();
+        let refused = control
+            .execute(enrollment::Action::Create {
+                workspace_id: krnl_core::new_id(Table::Workspaces),
+                device_name: "Another workspace".into(),
+            })
+            .await;
+        assert_eq!(refused.unwrap_err(), (StatusCode::CONFLICT, "workspace_already_enrolled"));
+        assert!(persisted() == before, "the second create changed the saved enrollment");
+        assert_eq!(control.status().state, SyncState::UpToDate);
+        control.shutdown().await.unwrap();
     }
 
     #[tokio::test]

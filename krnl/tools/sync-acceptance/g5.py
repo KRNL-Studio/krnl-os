@@ -242,7 +242,7 @@ class Scenario:
             result.update(status="fail", detail=str(error) if isinstance(error, CheckError) else type(error).__name__)
             owner, source = SOURCES[name.split("/")[0]]
             with (self.args.logs.parent / "findings.txt").open("a") as log:
-                print(f"{self.label} | {name} | {result['detail']} | owner {owner} "
+                print(f"{self.args.head[:8]} | {self.label} | {name} | {result['detail']} | owner {owner} "
                       f"| suspect {source} | logs {self.logs}", file=log)
         result["elapsed_seconds"] = round(time.monotonic() - start, 3)
         self.result["checks"].append(result)

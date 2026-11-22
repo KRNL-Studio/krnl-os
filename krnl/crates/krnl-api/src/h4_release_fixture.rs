@@ -88,7 +88,7 @@ fn execute(app: &Arc<App>, command: Command) -> Result<Value> {
             let Some(Job::Mutation(sweep)) = job("releaseFeeds:sweep") else {
                 anyhow::bail!("release sweep job is not registered");
             };
-            app.store.write(|w| Ok(sweep(app, w, Value::Null)?))
+            app.store.write(|w| Ok(sweep(app, w, json!({}))?))
         }
     }
 }

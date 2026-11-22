@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use krnl_core::sync_types::{ImportOrigin, TypedRowId};
 use krnl_core::Table;
 use krnl_store::import_provenance::{record_archive, record_row, row_origin, workspace_origin};
@@ -12,7 +11,11 @@ use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{archive::Archive, Refusal};
+use super::{
+    archive::Archive,
+    files::{checksum, FileProofs, FileWitness},
+    Refusal,
+};
 
 use super::LEGACY_IMPORTER_PLAN;
 
@@ -28,6 +31,9 @@ pub(super) fn repair(w: &Write<'_>, workspace: &TypedRowId, archive: &mut Archiv
     archive.read(|line| {
         let kind = text(&line, "kind")?;
         ensure!(!inventory.footer, "archive has data after its footer");
+        if kind != "bytes" {
+            inventory.files.finish_file()?;
+        }
         if !inventory.header {
             ensure!(
                 kind == "header" && line["format"] == "krnl-os-workspace" && line["version"] == 1,
@@ -56,7 +62,8 @@ pub(super) fn repair(w: &Write<'_>, workspace: &TypedRowId, archive: &mut Archiv
         }
         match kind {
             "row" => inventory.row(w, workspace, &namespace, &line, previous.is_some()),
-            "file" | "bytes" => Ok(()), // The original gzip digest authenticates these records too.
+            "file" => inventory.files.begin(&line),
+            "bytes" => inventory.files.bytes(&line),
             "footer" => inventory.finish(&line),
             _ => anyhow::bail!("invalid workspace export record"),
         }
@@ -64,6 +71,10 @@ pub(super) fn repair(w: &Write<'_>, workspace: &TypedRowId, archive: &mut Archiv
     ensure!(inventory.footer && inventory.ids.contains(workspace.id()), "workspace export is incomplete");
     if previous.is_none() {
         inventory.check_creations(w, &namespace)?;
+        for id in inventory.files.verified()? {
+            record_row(w, workspace.id(), Table::Storage.name(), id, false, None)?;
+            inventory.verified += 1;
+        }
     }
     Ok(json!({
         "state":"verified", "workspaceId":workspace.id(), "verifiedRows":inventory.verified, "nativeRows":inventory.native,
@@ -79,6 +90,7 @@ struct Inventory {
     counts: BTreeMap<String, u64>,
     verified: u64,
     native: u64,
+    files: FileProofs,
 }
 
 impl Inventory {
@@ -99,11 +111,13 @@ impl Inventory {
         }
         let created = line["creationTime"].as_f64().context("missing archive row creation time")?;
         let doc = line["doc"].as_object().context("missing archive row fields")?;
-        if let Some(kept) = attributable(w, workspace.id(), namespace, table, id, created, doc)? {
-            record_row(w, workspace.id(), table, id, kept, None)?;
-            self.verified += 1;
-        } else {
-            self.native += 1;
+        match attributable(w, workspace.id(), namespace, table, id, created, doc)? {
+            Attribution::Native => self.native += 1,
+            Attribution::File(local) => self.files.expect(id, local),
+            evidence @ (Attribution::Kept | Attribution::Live) => {
+                record_row(w, workspace.id(), table, id, matches!(evidence, Attribution::Kept), None)?;
+                self.verified += 1;
+            }
         }
         Ok(())
     }
@@ -147,6 +161,13 @@ fn creation(r: &Read<'_>, table: Table, id: &str) -> Result<Option<(String, f64)
     ).optional()?)
 }
 
+enum Attribution {
+    Native,
+    Kept,
+    Live,
+    File(FileWitness),
+}
+
 fn attributable(
     r: &Read<'_>,
     workspace: &str,
@@ -155,7 +176,7 @@ fn attributable(
     id: &str,
     created: f64,
     doc: &Doc,
-) -> Result<Option<bool>> {
+) -> Result<Attribution> {
     let kept: Option<(f64, String)> = r
         .conn()
         .query_row(
@@ -166,11 +187,11 @@ fn attributable(
         .optional()?;
     if let Some((time, saved)) = kept {
         ensure!(time == created && serde_json::from_str::<Doc>(&saved)? == *doc, Refusal::row(name, id));
-        return Ok(Some(true));
+        return Ok(Attribution::Kept);
     }
     if matches!(name, "prosemirrorSync/snapshots" | "prosemirrorSync/deltas" | "databaseRelationEdges") {
         // Promotion replaces these raw records with locally produced projections.
-        return Ok(None);
+        return Ok(Attribution::Native);
     }
     let table = Table::ALL.into_iter().find(|table| table.name() == name).ok_or_else(|| Refusal::row(name, id))?;
     let row = TypedRowId::new(table, id.into()).map_err(|_| Refusal::row(name, id))?;
@@ -183,34 +204,45 @@ fn attributable(
                 (id, table.number(), hlc, namespace),
                 |row| row.get(0),
             )?;
-            return Ok((!changed).then_some(false));
+            return Ok(if changed { Attribution::Native } else { Attribution::Live });
         }
     }
     if table == Table::Users && row_origin(r, &row)?.is_some() {
         // A reused person keeps the earlier archive's origin.
-        return Ok(None);
+        return Ok(Attribution::Native);
     }
     let saved = r.get(table, id)?.ok_or_else(|| Refusal::row(name, id))?;
     ensure!(saved.get("_creationTime").and_then(Value::as_f64) == Some(created), Refusal::row(name, id));
     match table {
-        Table::Storage => {
-            let size = doc.get("size").and_then(Value::as_u64).ok_or_else(|| Refusal::row(name, id))?;
-            let digest = doc.get("sha256").and_then(Value::as_str).ok_or_else(|| Refusal::row(name, id))?;
-            let digest =
-                hex::decode(digest).or_else(|_| STANDARD.decode(digest)).map_err(|_| Refusal::row(name, id))?;
-            let metadata = crate::storage::get_metadata(r, id)?.ok_or_else(|| Refusal::row(name, id))?;
-            ensure!(metadata.size == size, Refusal::row(name, id));
-            let mut actual = Sha256::new();
-            const CHUNK: usize = 64 * 1024;
-            for offset in (0..size).step_by(CHUNK) {
-                actual.update(crate::storage::read_sync_blob_part(r, id, offset, CHUNK)?);
-            }
-            ensure!(actual.finalize().as_slice() == digest, Refusal::row(name, id));
-            Ok(Some(false))
-        }
+        Table::Storage => promoted_storage(r, id, doc),
         Table::BoardMedia | Table::DocMedia | Table::IssueMedia => {
-            Ok(doc.iter().all(|(field, value)| saved.get(field) == Some(value)).then_some(false))
+            Ok(if doc.iter().all(|(field, value)| saved.get(field) == Some(value)) {
+                Attribution::Live
+            } else {
+                Attribution::Native
+            })
         }
         _ => Err(Refusal::row(name, id).into()),
     }
+}
+
+fn promoted_storage(r: &Read<'_>, id: &str, doc: &Doc) -> Result<Attribution> {
+    let metadata = crate::storage::get_metadata(r, id)?.ok_or_else(|| Refusal::attachment(id))?;
+    let size = metadata.size;
+    if let Some(original) = doc.get("size").filter(|value| !value.is_null()) {
+        ensure!(original.as_u64() == Some(size), Refusal::attachment(id));
+    }
+    let mut actual = Sha256::new();
+    const CHUNK: usize = 64 * 1024;
+    for offset in (0..size).step_by(CHUNK) {
+        let bytes = crate::storage::read_sync_blob_part(r, id, offset, CHUNK).map_err(|_| Refusal::attachment(id))?;
+        actual.update(bytes);
+    }
+    let digest = actual.finalize().into();
+    let Some(original) = doc.get("sha256").filter(|value| !value.is_null() && value.as_str() != Some("")) else {
+        return Ok(Attribution::File(FileWitness { size, digest }));
+    };
+    let original = original.as_str().ok_or_else(|| Refusal::attachment(id))?;
+    ensure!(checksum(original, id)? == digest, Refusal::attachment(id));
+    Ok(Attribution::Live)
 }

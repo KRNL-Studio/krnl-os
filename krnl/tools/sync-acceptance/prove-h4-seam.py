@@ -12,7 +12,13 @@ from hosted import ROUTE
 from support import H1, LIFECYCLE, require
 
 
-def route_status(core, *, launch=True, imitate=False):
+FIXTURES = {
+    ROUTE: {"action": "secretLocations", "markers": ["sentinel-proof"]},
+    "/api/test/h4-release-fixture": {"action": "loseCaptureReply"},
+}
+
+
+def route_status(core, route, *, launch=True, imitate=False):
     headers = {"Content-Type": "application/json"}
     if launch:
         headers["Authorization"] = f"Bearer {core._token}"
@@ -20,7 +26,7 @@ def route_status(core, *, launch=True, imitate=False):
         headers["X-Krnl-Person"] = "fixture"
     connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=core._timeout)
     try:
-        connection.request("POST", ROUTE, json.dumps({"action": "secretLocations", "markers": ["sentinel-proof"]}), headers)
+        connection.request("POST", route, json.dumps(FIXTURES[route]), headers)
         with connection.getresponse() as response:
             response.read()
             return response.status
@@ -38,17 +44,20 @@ def main():
     tempfile.tempdir = str(args.scratch)
     for name, path, feature in (("default", args.default, False), ("feature", args.feature, True)):
         with path.open("rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-            for marker in (ROUTE.encode(), b"--h4-memory-github", b"h4_decrypted_markers"):
+            for marker in (*(route.encode() for route in FIXTURES), b"--h4-memory-github",
+                           b"h4_decrypted_markers", b"h4_release_fixture"):
                 require((mapped.find(marker) >= 0) == feature, f"{name} binary has incorrect fixture marker {marker!r}")
         print(f"{name}: fixture markers {'present' if feature else 'absent'}")
 
     with LIFECYCLE["Harness"](args.default, timeout=20, keep=True) as harness:
-        require(route_status(harness.a) == 404, "default executable exposed the H4 handler")
+        for route in FIXTURES:
+            require(route_status(harness.a, route) == 404, f"default executable exposed {route}")
     with H1["Harness"](args.feature, timeout=20, keep=True) as harness:
-        require(route_status(harness.a) == 200, "feature executable did not serve the authenticated H4 handler")
-        require(route_status(harness.a, launch=False) == 401, "H4 accepted a request without the launch token")
-        require(route_status(harness.a, imitate=True) == 401, "H4 accepted impersonation")
-    print("Default HTTP 404; feature launch token 200, missing token 401, impersonation 401.")
+        for route in FIXTURES:
+            require(route_status(harness.a, route, launch=False) == 401, f"{route} accepted no launch token")
+            require(route_status(harness.a, route, imitate=True) == 401, f"{route} accepted impersonation")
+            require(route_status(harness.a, route) == 200, f"feature executable did not serve {route}")
+            print(f"{route}: default 404; feature launch token 200, missing token 401, impersonation 401.")
 
 
 if __name__ == "__main__":

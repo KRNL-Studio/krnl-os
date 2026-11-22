@@ -470,6 +470,10 @@ impl V2Node {
         self.transport.pull(&conn, &lease, request, deadline).await
     }
 
+    pub fn command_dialler(&self) -> framing::CommandDialler {
+        framing::CommandDialler { endpoint: self.endpoint().clone(), slots: self.transport.slots.clone() }
+    }
+
     pub async fn admit<T>(
         &self,
         peer: EndpointAddr,
