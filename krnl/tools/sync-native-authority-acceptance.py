@@ -116,9 +116,7 @@ def transfer_runner_authority(run):
             def send(left):
                 code, body = runner_call(b, left, key, agent, action, args)
                 error = body.get("error", {})
-                if action in ("runner_poll", "run_claim") and error.get("code") == "unavailable" and (
-                    error.get("message") == "The shared workspace authority is unavailable"
-                ):
+                if action in ("runner_poll", "run_claim") and run.authority_refused(action, error):
                     return None
                 require(code == 200, f"{action} returned HTTP {code} ({error.get('code')}): {error.get('message', '')}")
                 return body["result"]
@@ -159,7 +157,7 @@ def transfer_runner_authority(run):
             try:
                 b.rpc("mutation", "runs:release", {"runId": first}, op_id=release_op, timeout=left)
             except H1["RpcError"] as error:
-                if error.data.get("code") == "unavailable":
+                if run.authority_refused("runs:release", error.data):
                     return False
                 raise
             return True

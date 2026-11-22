@@ -253,6 +253,14 @@ class Run:
         self.args = args
         self.root = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=args.scratch))
         self.checks = []
+        self.authority_refusals = []
+
+    def authority_refused(self, operation, error):
+        if (error.get("code") != "unavailable"
+                or error.get("message") != "The shared workspace authority is unavailable"):
+            return False
+        self.authority_refusals.append(operation)
+        return True
 
     @contextmanager
     def scratch(self):
@@ -317,14 +325,26 @@ class Run:
                 output.write(f"{self.name}/{name} | {detail} | suspect {source} | logs {', '.join(result['logs'])}\n")
 
     def check(self, name, operation, *, mode="production controls", source=None):
+        first = len(self.authority_refusals)
+        result, detail = "pass", None
         try:
             detail = operation()
         except Blocked as error:
-            self.record(name, "blocked", str(error), mode=mode)
+            result, detail = "blocked", str(error)
         except Exception as error:
-            self.record(name, "fail", self.describe(error), mode=mode, source=source)
-        else:
-            self.record(name, "pass", detail, mode=mode)
+            result, detail = "fail", self.describe(error)
+            data = getattr(error, "data", {})
+            if isinstance(data, dict):
+                self.authority_refused(name, data)
+        refused = list(dict.fromkeys(self.authority_refusals[first:]))
+        if refused:
+            operations = ", ".join(refused)
+            note = f"Known m-h2c fault. Forwarded authority refused {operations} with unavailable while expected online."
+            detail = f"{note} {detail}" if detail else note
+            if result == "pass":
+                result = "fail"
+            source = "krnl-sync/src/net/framing.rs"
+        self.record(name, result, detail, mode=mode, source=source)
 
     @staticmethod
     def describe(error):
