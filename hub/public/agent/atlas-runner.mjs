@@ -826,28 +826,27 @@ function scopesWork() {
   return scopes;
 }
 
-// systemd-run's spawn event only confirms the wrapper. The helper reports the target's
-// own spawn event and leaves its three streams attached to the runner.
+// The helper reports both the target's own spawn and its outcome. The target keeps
+// its streams attached to the runner, and the outcome never depends on the helper's signal handlers.
 const SCOPED_EXEC = String.raw`
   const { createConnection } = require('node:net');
   const { spawn } = require('node:child_process');
   const [socket, file, ...args] = process.argv.slice(1);
+  // The wrapper has to survive signals the target may choose to handle.
+  for (const signal of ['SIGINT', 'SIGQUIT', 'SIGTERM']) process.on(signal, () => {});
   const hello = createConnection(socket);
   hello.on('error', () => { process.exitCode ||= 127; });
   hello.once('connect', () => {
     const refused = (error) => {
-      hello.end('0' + error.message);
+      hello.end('0' + JSON.stringify(error.message) + '\n');
       process.exitCode = 127;
     };
     let target;
     try { target = spawn(file, args, { stdio: 'inherit' }); }
     catch (error) { return refused(error); }
     target.once('error', refused);
-    target.once('spawn', () => hello.end('1'));
-    target.once('exit', (code, signal) => {
-      if (signal) process.kill(process.pid, signal);
-      else process.exitCode = code;
-    });
+    target.once('spawn', () => hello.write('1\n'));
+    target.once('exit', (code, signal) => hello.end('E' + JSON.stringify([code, signal]) + '\n'));
   });
 `;
 
@@ -856,21 +855,35 @@ async function execProof() {
   const file = path.join(dir, 'ready');
   let client;
   const server = createServer();
-  const reply = new Promise((resolve) => {
-    server.on('connection', (connection) => {
-      client = connection;
-      let data = '';
-      client.setEncoding('utf8');
-      client.on('data', (chunk) => {
-        data += chunk;
-        if (data.length > 4096) client.destroy();
-      });
-      client.on('error', () => {});
-      client.on('end', () => {
-        if (data === '1') resolve({ started: true });
-        else if (data.startsWith('0')) resolve({ error: new Error(data.slice(1)) });
-      });
+  let started, ended;
+  const reply = new Promise((resolve) => { started = resolve; });
+  const exited = new Promise((resolve) => { ended = resolve; });
+  server.once('connection', (connection) => {
+    client = connection;
+    let buffer = '';
+    connection.setEncoding('utf8');
+    connection.on('data', (chunk) => {
+      buffer += chunk;
+      if (buffer.length > 4096) return connection.destroy();
+      let lf;
+      while ((lf = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, lf);
+        buffer = buffer.slice(lf + 1);
+        try {
+          if (line === '1') started({ started: true });
+          else if (line.startsWith('0')) started({ error: new Error(JSON.parse(line.slice(1))) });
+          else if (line.startsWith('E')) {
+            const [code, signal] = JSON.parse(line.slice(1));
+            if ((Number.isInteger(code) && signal === null) || (code === null && typeof signal === 'string')) ended([code, signal]);
+          }
+        } catch {
+          connection.destroy();
+          break;
+        }
+      }
     });
+    connection.on('error', () => {});
+    connection.on('close', () => ended(null));
   });
   const close = () => {
     client?.destroy();
@@ -879,7 +892,7 @@ async function execProof() {
   };
   try {
     await new Promise((resolve, reject) => server.once('error', reject).listen(file, resolve));
-    return { file, reply, close };
+    return { file, reply, exited, close };
   } catch (e) {
     close();
     throw e;
@@ -1090,7 +1103,7 @@ const RECOVERY_BATCH = 8;
 let launchEntries = null;
 let recovering = null;
 
-function recoverAfterPoll() {
+function recoverPendingLaunches() {
   if (recovering || stopping) return;
   recovering = recoverLaunches()
     .catch(() => say('could not read launch records; unresolved runs remain held'))
@@ -1164,7 +1177,7 @@ function forgetReport(kept) {
 let reportEntries = null;
 let replayingReports = null;
 
-function replayAfterPoll() {
+function replaySavedReports() {
   if (replayingReports || stopping) return;
   replayingReports = resendReports()
     .catch(() => say('could not read unsent reports'))
@@ -1345,11 +1358,10 @@ async function launch(run, started, claim, pending) {
   const outcome = await Promise.race(proof
     ? [proof.reply, failed, exited.then(async () => Promise.race([proof.reply, sleep(250).then(() => unknown)])), expired]
     : [spawned, failed, expired]);
-  proof?.close();
   if (outcome.started) say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
 
   // New output goes up as it comes; with none, a bare heartbeat says the run is still going.
-  const end = async (code, signal, err, uncertain) => {
+  const end = async (code, signal, err, uncertainty) => {
     if (entry.done) return;
     entry.done = true;
     clearInterval(entry.tailTimer);
@@ -1377,7 +1389,7 @@ async function launch(run, started, claim, pending) {
     say(`■ ${run.agent} run ${run.id}: ${status}${exit !== undefined ? ` (exit ${exit})` : ''} after ${Math.round((Date.now() - entry.started) / 1000)}s`);
     try {
       const ended = { status, exit, tail: out, ...kept };
-      if (uncertain) return await finalReport({ ...ended, retain: true, tail: note("target startup could not be confirmed. The run is held.") }, false);
+      if (uncertainty) return await finalReport({ ...ended, retain: true, tail: note(uncertainty) }, false);
       if (err) return await finalReport(ended);
       const unverified = async () => {
         const message = 'could not verify that every process stopped. The run is held.';
@@ -1423,8 +1435,9 @@ async function launch(run, started, claim, pending) {
     }
   };
   if (outcome.error) {
+    proof?.close();
     if (outcome.uncertain) terminate(entry, 'stopped');
-    await end(null, null, outcome.error, outcome.uncertain);
+    await end(null, null, outcome.error, outcome.uncertain && 'target startup could not be confirmed. The run is held.');
     return;
   }
   entry.tailTimer = setInterval(() => {
@@ -1442,7 +1455,15 @@ async function launch(run, started, claim, pending) {
       .catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
   }, Math.min(TAIL_MS, RUN_BEAT_MS));
   entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
-  const [code, signal] = await exited;
+  const result = proof
+    ? await Promise.race([proof.exited, exited.then(() => Promise.race([proof.exited, sleep(250).then(() => null)]))])
+    : await exited;
+  proof?.close();
+  if (!result && !entry.killed) {
+    terminate(entry, 'stopped');
+    return end(null, null, null, 'target exit could not be confirmed. The run is held.');
+  }
+  const [code, signal] = result ?? [null, null];
   await end(code, signal);
 }
 
@@ -1481,8 +1502,6 @@ async function cycle() {
   const projects = Object.values(projectDirs()).some((d) => fs.existsSync(path.resolve(expandHome(d))));
   const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, authorize: true, projects });
   updateRequested(r.update);
-  recoverAfterPoll();
-  replayAfterPoll();
   cancelRuns(r.cancelled);
   for (const run of r.runs) {
     // While a kit someone asked for waits for the running work to end, new runs wait in the queue.
@@ -1571,6 +1590,9 @@ let retries = 0;
 let retryTimer = null;
 let unsavedRequest = 0;
 let requestSaveTimer = null;
+let acknowledgementTimer = null;
+
+const requestGeneration = () => Math.max(Math.abs(savedRequest), unsavedRequest);
 
 /** Look for a newer signed kit. `mode` is 'scheduled' (applies only with autoUpdate), 'pressed'
  *  (someone pressed Update: applies, and new runs wait for it) or 'retry' (applies). */
@@ -1578,10 +1600,12 @@ async function checkKit(why, mode) {
   if (!KIT_ON || stopping || (mode !== 'pressed' && savedRequest < 0)) return;
   if (checking) return void (checkAgain = checkAgain === 'pressed' ? checkAgain : mode);
   checking = true;
+  const generation = requestGeneration();
   const request = mode === 'pressed' && savedRequest < 0 ? -savedRequest : 0;
   const apply = mode !== 'scheduled' || cfg.autoUpdate;
   try {
     const r = await kit.checkForUpdate(cfg);
+    if (requestGeneration() !== generation) return;
     if (!r.available) {
       retries = 0;
       pendingKit = null;
@@ -1591,8 +1615,9 @@ async function checkKit(why, mode) {
     if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in KRNL OS`);
     const busy = active.size + starting.size + reporting;
     say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${busy ? ` once the running work ends${mode === 'pressed' ? '; new runs wait until then' : ''}` : ''}`);
-    pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed, request: request || pendingKit?.request };
+    pendingKit = { manifest: r.manifest, generation, pressed: mode === 'pressed' || !!pendingKit?.pressed, request: request || pendingKit?.request };
   } catch (e) {
+    if (requestGeneration() !== generation) return;
     say(`kit update check failed (${e.message}); the current kit stays`);
     if (request > 0 && savedRequest === -request) pendingKit = null;
     if (apply) retryKit(mode, undefined, request);
@@ -1625,19 +1650,34 @@ function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode ===
 /** Apply a waiting kit if nothing is running, then restart on the new code. */
 async function kitWhenIdle() {
   if (!pendingKit || checking || applying || stopping || active.size || starting.size || reporting) return;
-  if (unsavedRequest > 0 || (savedRequest < 0 && pendingKit.request !== -savedRequest)) return;
+  if (!pendingKit.partial && pendingKit.generation !== requestGeneration()) return;
+  if (!pendingKit.partial && (unsavedRequest > 0 || (savedRequest < 0 && pendingKit.request !== -savedRequest))) return;
   const waiting = pendingKit;
   pendingKit = null;
   applying = true;
   try {
-    await kit.applyUpdate(cfg, waiting.manifest);
+    const result = await kit.applyUpdate(cfg, waiting.manifest, {
+      beforeCommit: () => !stopping && waiting.generation === requestGeneration(),
+    });
+    if (result?.superseded) {
+      applying = false;
+      void kitWhenIdle();
+      return;
+    }
   } catch (e) {
     applying = false;
     say(`kit update failed (${e.message}); the current kit stays`);
     // A swap that stopped part way is finished from its journal, with no download, so keep the kit.
     if (e.partial) {
-      pendingKit = waiting;
-      return retryKit('retry', () => void kitWhenIdle(), waiting.request);
+      pendingKit ??= { ...waiting, partial: true };
+      return retryKit('retry', () => {
+        pendingKit ??= { ...waiting, partial: true };
+        void kitWhenIdle();
+      }, waiting.request);
+    }
+    if (waiting.generation !== requestGeneration()) {
+      void kitWhenIdle();
+      return;
     }
     return retryKit(waiting.pressed ? 'pressed' : 'retry', undefined, waiting.request);
   }
@@ -1687,12 +1727,14 @@ function updateRequested(at) {
 }
 
 function acknowledgeRequest(at) {
-  if (!(at > 0) || savedRequest !== -at) return;
+  if (!(at > 0) || savedRequest !== -at || unsavedRequest > at) return;
+  clearTimeout(acknowledgementTimer);
   try {
     writePrivateState(REQUEST_FILE, at);
     savedRequest = at;
   } catch {
     log('could not acknowledge the Update press');
+    acknowledgementTimer = setTimeout(() => acknowledgeRequest(at), 1000).unref();
   }
 }
 
@@ -1723,10 +1765,17 @@ async function loop() {
   let backoff = 0;
   let wake = null;
   let link = null;
-  for (;;) {
+  const firstCycle = cycle();
+  recoverPendingLaunches();
+  replaySavedReports();
+  if (!ONCE) {
+    setInterval(recoverPendingLaunches, IDLE_POLL_MS).unref();
+    setInterval(replaySavedReports, IDLE_POLL_MS).unref();
+  }
+  for (let first = true;; first = false) {
     if (stopping) return;
     try {
-      await cycle();
+      await (first ? firstCycle : cycle());
       backoff = 0;
     } catch (e) {
       if (e.status === 401) {

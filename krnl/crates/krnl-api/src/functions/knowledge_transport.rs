@@ -163,8 +163,10 @@ fn archive_blocks(blocks: &Value, attachments: &[Value]) -> AppResult<Value> {
             return value.to_owned();
         };
         let Some(file) = files.get(storage_id.as_ref()) else { return value.to_owned() };
-        // A path on this site carries no origin. `//host/...` starts with a slash too, and names another site.
-        let here = value.starts_with('/') && parsed.origin() == base.origin();
+        // Only a single leading slash is local. Ignore the same characters the URL parser does.
+        let here = value
+            .strip_prefix('/')
+            .is_some_and(|rest| !rest.trim_start_matches(['\t', '\r', '\n']).starts_with(['/', '\\']));
         if parsed.path() != file.path() || (!here && parsed.origin() != file.origin()) {
             return value.to_owned();
         }

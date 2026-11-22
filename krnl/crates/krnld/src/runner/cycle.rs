@@ -210,10 +210,29 @@ impl Runner {
     pub async fn run_loop(self: &Arc<Self>) -> anyhow::Result<()> {
         let mut backoff = Duration::ZERO;
         self.sweep(true);
-        let mut replay = tokio::task::JoinSet::new();
-        let mut report_entries = None;
-        let mut recovery = tokio::task::JoinSet::new();
-        let mut launch_entries = None;
+        let mut maintenance = tokio::task::JoinSet::new();
+        let me = self.clone();
+        maintenance.spawn(async move {
+            let mut entries = None;
+            loop {
+                entries = me.recover_launches(entries).await;
+                if me.once || me.stopping() {
+                    return;
+                }
+                tokio::time::sleep(me.timing.idle_poll).await;
+            }
+        });
+        let me = self.clone();
+        maintenance.spawn(async move {
+            let mut entries = None;
+            loop {
+                entries = me.resend_reports(entries).await;
+                if me.once || me.stopping() {
+                    return;
+                }
+                tokio::time::sleep(me.timing.idle_poll).await;
+            }
+        });
         let mut swept = tokio::time::Instant::now();
         // TS: link, the live connection, once there is one. Asked for again after each cycle that
         // reached the hub while there is none.
@@ -227,25 +246,7 @@ impl Runner {
                 swept = tokio::time::Instant::now();
             }
             match self.cycle().await {
-                Ok(()) => {
-                    backoff = Duration::ZERO;
-                    if let Some(result) = replay.try_join_next() {
-                        report_entries = result.unwrap_or_default();
-                    }
-                    if replay.is_empty() {
-                        let me = self.clone();
-                        let entries = report_entries.take();
-                        replay.spawn(async move { me.resend_reports(entries).await });
-                    }
-                    if let Some(result) = recovery.try_join_next() {
-                        launch_entries = result.unwrap_or_default();
-                    }
-                    if recovery.is_empty() {
-                        let me = self.clone();
-                        let entries = launch_entries.take();
-                        recovery.spawn(async move { me.recover_launches(entries).await });
-                    }
-                }
+                Ok(()) => backoff = Duration::ZERO,
                 Err(e) => {
                     if e.downcast_ref::<ApiError>().and_then(|e| e.status) == Some(401) {
                         anyhow::bail!("the key was rejected; make a new one in Settings → Agents");
@@ -255,7 +256,7 @@ impl Runner {
                 }
             }
             if self.once {
-                let _ = tokio::join!(recovery.join_next(), replay.join_next());
+                while maintenance.join_next().await.is_some() {}
                 // TS: `while (active.size)`, and node then stays up until the runs it was still
                 // starting have ended and every report has gone.
                 while self.busy() > 0 {

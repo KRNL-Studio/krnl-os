@@ -131,6 +131,27 @@ test('run results land only where the issue could be seen', async () => {
   expect(await said(sam, general)).not.toMatch(/review done|handled|leak/);
 });
 
+test('an agent can post about an issue only in its project (KOB-512)', async () => {
+  const { owner, ws, res, sam, scout, ids, general, said } = await world();
+  const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });
+  const valeChat = (await owner.query(api.workspaces.get, { workspaceId: ws }))!
+    .channels.find((c) => c.projectId === vale && c.name === 'general')!._id;
+  const perms = { chat: 'view', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } as const;
+  await owner.mutation(api.members.setAccess, { memberId: ids.sam, perms: { ...perms, chat: 'none' } });
+  await owner.mutation(api.members.setAccess, { memberId: ids.sam, projectId: vale, perms });
+  const issue = await owner.mutation(api.issues.create, { projectId: res, title: 'Unannounced work' });
+  const otherThread = await owner.mutation(api.messages.send, { channelId: valeChat, body: 'Status?' });
+  const ownThread = await owner.mutation(api.messages.send, { channelId: general, body: 'Status?' });
+
+  const post = { issue: issue.key, text: 'Unannounced work is ready' };
+  await expect(scout.call('post', { ...post, reply_to: otherThread })).rejects.toThrow(/channel in its project/);
+  await expect(scout.call('post', { ...post, project: 'Vale', channel: 'general' })).rejects.toThrow(/channel in its project/);
+  await expect(scout.call('post', { ...post, project: 'Vale' })).rejects.toThrow(/channel in its project/);
+  expect(await said(sam, valeChat)).toBe('Status?');
+  expect((await scout.call('post', { ...post, reply_to: ownThread })).thread).toBe(ownThread);
+  await expect(scout.call('post', { ...post, project: 'ResumeGuru', channel: 'general' })).resolves.toHaveProperty('id');
+});
+
 test('someone outside a folder cannot reach it through an agent that is inside', async () => {
   const { t, owner, ws, priya, sam, scout, ids, general, doc } = await world();
   // With no run, scout reaches the doc on its own access.

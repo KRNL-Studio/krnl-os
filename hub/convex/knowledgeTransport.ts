@@ -94,8 +94,8 @@ function archiveBlocks(blocks: unknown[], attachments: { storageId: string; url:
     }
     const storageId = parsed.searchParams.get('storageId');
     const file = storageId && files.get(storageId);
-    // A path on this site carries no origin. `//host/...` starts with a slash too, and names another site.
-    const here = value.startsWith('/') && parsed.origin === 'https://archive.invalid';
+    // Only a single leading slash is local. The URL parser ignores tabs and newlines and treats backslashes as slashes.
+    const here = value.startsWith('/') && !/^\/[\t\r\n]*[/\\]/.test(value);
     if (!file || parsed.pathname !== file.pathname || (!here && parsed.origin !== file.origin)) return value;
     return `atlas://file/${storageId}`;
   };
