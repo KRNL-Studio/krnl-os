@@ -24,11 +24,13 @@ export function CollectBackupApprovals({ draft, approvals, onChange, onError }: 
   const approvalsId = useId();
   return (
     <div className="space-y-3">
-      <p>Waiting for approval from these devices</p>
       {!draft.devices && (
-        <ul className="list-disc break-words pl-5">
-          {draft.waitingDevices.map((name, index) => <li key={index}>{name}</li>)}
-        </ul>
+        <>
+          <p>Waiting for approval from these devices</p>
+          <ul className="list-disc break-words pl-5">
+            {draft.waitingDevices.map((name, index) => <li key={index}>{name}</li>)}
+          </ul>
+        </>
       )}
       <p>Open Settings → Backup on each device and paste this request into Approve backup on this device. Copy each reply back here.</p>
       <Textarea aria-label="Backup approval request to share" value={draft.request} readOnly rows={3} />
@@ -36,7 +38,7 @@ export function CollectBackupApprovals({ draft, approvals, onChange, onError }: 
       <Label htmlFor={approvalsId}>Signed approvals, one per line</Label>
       <Textarea id={approvalsId} value={approvals} onChange={(event) => onChange(event.target.value)}
         rows={4} maxLength={1_048_576} autoComplete="off" spellCheck={false} />
-      <p>Backup stays off while a device has not approved. If the device is gone for good, revoke its enrollment before starting a new request.</p>
+      <p>Backup stays off until every enrolled device has approved. If a device is lost for good, use Remove this device in Backup before starting a new request.</p>
     </div>
   );
 }
