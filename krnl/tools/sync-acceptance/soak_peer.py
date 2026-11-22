@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
@@ -114,6 +115,41 @@ def process_metrics(pid):
     return int(rss) * 1024, open_fds, len(threads.splitlines())
 
 
+def birth(pid):
+    """Identify this launch without reading its command line or credentials."""
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        return stat[19] if stat[0] != "Z" else None
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "state=", "-o", "lstart="],
+                            capture_output=True, text=True, timeout=5)
+    state = result.stdout.strip().split(maxsplit=1)
+    return state[1] if len(state) == 2 and not state[0].startswith("Z") else None
+
+
+def reap_owned(logs):
+    path = logs / "owned-core.json"
+    if not path.exists():
+        return
+    owner = read(path)
+    pid, stamp = owner["pid"], owner["start"]
+    for sig, timeout in ((signal.SIGTERM, 12), (signal.SIGKILL, 5)):
+        if birth(pid) != stamp:
+            break
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            break
+        deadline = time.monotonic() + timeout
+        while birth(pid) == stamp and time.monotonic() < deadline:
+            time.sleep(0.1)
+    if birth(pid) == stamp:
+        raise G5.FixtureError(f"owned core {pid} did not exit")
+    path.unlink()
+
+
 class Peer(G5.Peer):
     def __init__(self, scratch, core, probe, queue_probe, side, logs, loopback):
         self.logs = logs
@@ -142,7 +178,9 @@ class Peer(G5.Peer):
         if self.loopback:
             args.append("--sync-loopback")
         options["stderr"] = subprocess.PIPE
-        process = subprocess.Popen(args, **options)
+        process = self.process = subprocess.Popen(args, **options)
+        if stamp := birth(process.pid):
+            save(self.logs / "owned-core.json", {"pid": process.pid, "start": stamp})
         self.capture.start(process.stderr)
         return process
 
@@ -164,6 +202,7 @@ class Peer(G5.Peer):
 
     def stop(self):
         output = super().stop()
+        reap_owned(self.logs)
         self.capture.stopped()
         return output
 
@@ -244,12 +283,16 @@ def main():
                 signal.signal(signal.SIGALRM, cancelled)
                 signal.alarm(45)
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                reap_owned(logs)
             print("stopped", flush=True)
         return
     profile.mkdir(mode=0o700, parents=True, exist_ok=True)
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (logs / "peer.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (logs / "STOP").exists():
+            return
+        reap_owned(logs)
         fixture = Peer(profile, binary, probe, queue, side, logs, loopback == "1")
         signal.signal(signal.SIGTERM, cancelled)
         signal.signal(signal.SIGINT, cancelled)

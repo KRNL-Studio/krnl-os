@@ -6,8 +6,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from soak_evidence import HEALTH_KEYS, validate
+from soak_peer import reap_owned
 from soak_state import Journal, growth_findings, read, save, stop_hosts
 from soak_work import Work
 
@@ -23,7 +25,8 @@ def fixture_directory():
     try:
         yield root
     finally:
-        for file in ("soak-progress.jsonl", "soak-summary.json", "soak-summary.md", "soak-config.json", "work.json"):
+        for file in ("soak-progress.jsonl", "soak-summary.json", "soak-summary.md", "soak-config.json", "work.json",
+                     "owned-core.json"):
             (root / file).unlink(missing_ok=True)
         root.rmdir()
 
@@ -80,6 +83,14 @@ class SoakTests(unittest.TestCase):
         a.down = False
         self.assertEqual(stop_hosts({"a": a}), [])
         self.assertFalse(a.running)
+
+    def test_stop_never_signals_a_reused_pid(self):
+        with fixture_directory() as root:
+            save(root / "owned-core.json", {"pid": 42, "start": "old launch"})
+            with patch("soak_peer.birth", return_value="new launch"), patch("soak_peer.os.kill") as kill:
+                reap_owned(root)
+                kill.assert_not_called()
+            self.assertFalse((root / "owned-core.json").exists())
 
     def test_recovery_reads_committed_marker_before_replaying(self):
         with fixture_directory() as root:
