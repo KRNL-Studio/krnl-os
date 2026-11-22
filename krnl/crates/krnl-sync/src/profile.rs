@@ -1046,6 +1046,7 @@ impl Profile {
 mod v2 {
     #[cfg(feature = "test-identities")]
     mod h4_inspection;
+    mod import_attachments;
 
     use super::welcome_v2::{Onboarding, WelcomeOnboarding, WelcomeV2};
     use super::*;
@@ -1348,6 +1349,7 @@ mod v2 {
         fn stage_scoped_baseline(&self, tx: &krnl_store::Write<'_>, state: &State, pin: &WelcomeV2) -> Result<()> {
             let mut view = View::new(tx, state, self.policy.as_ref())?;
             view.protect_references = true;
+            view.source_seed = true;
             let mut groups = BTreeMap::<Scope, Vec<RowMutation>>::new();
             let mut references = BTreeMap::<Scope, Vec<ReferencePlan>>::new();
             let mut rows = Vec::new();
@@ -1548,7 +1550,8 @@ mod v2 {
             let _gate = self.profile.busy.lock().unwrap();
             let (state, log) = self.graph()?;
             let local = self.profile.device.id();
-            let signed = SignedBlobManifest::sign(
+            let signed = self.sign_source_blob(
+                &state,
                 BlobManifest {
                     format: FORMAT,
                     workspace: state.workspace,
@@ -1560,14 +1563,15 @@ mod v2 {
                     signer: local,
                     frontier: state.heads.clone(),
                 },
-                &self.profile.device,
             )?;
             self.authorize_blob(&state, &log, local, local, &signed)?;
             if let Some(existing) =
                 self.db().v2_blob_for_claim(&signed.body.scope, &signed.body.storage, &signed.body.claim)?
             {
                 ensure!(
-                    existing.body.size == signed.body.size && existing.body.sha256 == signed.body.sha256,
+                    existing.body.size == signed.body.size
+                        && existing.body.sha256 == signed.body.sha256
+                        && existing.import_origin() == signed.import_origin(),
                     "attachment bytes changed within one signed scope epoch"
                 );
                 return existing.id();
@@ -2753,6 +2757,7 @@ mod v2 {
         overlay: BTreeMap<TypedRowId, Option<Doc>>,
         legacy_at: Option<i64>,
         protect_references: bool,
+        source_seed: bool,
         resolved_references: ResolvedReferences,
         blob_db: Option<&'a SyncDb>,
     }
@@ -2769,6 +2774,7 @@ mod v2 {
                 overlay: BTreeMap::new(),
                 legacy_at: None,
                 protect_references: false,
+                source_seed: false,
                 resolved_references: BTreeMap::new(),
                 blob_db: None,
             })
@@ -2981,6 +2987,9 @@ mod v2 {
         }
 
         fn attachment_scope_for(&self, id: &TypedRowId, claim: &TypedRowId, scope: &Scope) -> Result<Option<Scope>> {
+            if let Some(source) = self.source_attachment_scope(id, claim, scope)? {
+                return Ok(Some(source));
+            }
             if let Some(db) = self.blob_db {
                 if let Some(signed) = db.v2_blob_for_claim(scope, id, claim)? {
                     return Ok(Some(signed.body.scope));
