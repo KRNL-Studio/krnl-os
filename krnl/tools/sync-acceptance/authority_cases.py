@@ -171,3 +171,41 @@ def human_queue_race(run):
             require(issue_row(core, issue_id)["workQueue"]["state"] == "accepted",
                     f"{core.name} did not project the accepted queue result")
         return "two replica clients raced one revision; one durable attempt, stable retry and stale submit refusal"
+
+
+def mixed_queue_race(run):
+    with run.seam() as harness:
+        a, b = harness.a, harness.b
+        workspace, project = provision_seam(harness)
+        key = a.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": "H4 counted queue agent"})["key"]
+        agent = "codex@h4-queue"
+        status, _ = runner_call(a, harness.timeout, key, agent, "checkin", {})
+        require(status == 200, "the inert queue client could not check in at the authority")
+        owner = a.rpc("query", "users:me")["_id"]
+        members = [row["member"] for row in a.rpc("query", "members:list", {"workspaceId": workspace})]
+        worker = next(row["_id"] for row in members if row.get("name") == agent)
+        reviewer = next(row["_id"] for row in members if row.get("userId") == owner)
+        allocated = issue(a, project, "One shared agent and human queue attempt")
+        a.rpc("mutation", "workQueue:configure", {
+            "issueId": allocated, "workerId": worker, "reviewerId": reviewer,
+            "dependsOn": [], "budgetMinutes": 10, "maxAttempts": 2,
+        })
+        harness.flush()
+
+        def attempt(client):
+            if client == "agent":
+                return runner_call(b, harness.timeout, key, agent, "issue_update",
+                                   {"id": allocated, "claim": True, "revision": 1})
+            call = {"kind": "mutation", "path": "workQueue:claim", "opId": uuid4().hex,
+                    "args": {"issueId": allocated, "revision": 1}}
+            return b.request("POST", "/api/rpc", {"calls": [call]})["results"][0]
+
+        automated, human = race(attempt, ("agent", "human"), harness.timeout)
+        require(automated[0] == 200, "the assigned agent failed to claim on the authority")
+        require(human.get("errorData", {}).get("code") in ("forbidden", "conflict"),
+                "the simultaneous human client also acquired the assigned agent's attempt")
+        queue = issue_row(a, allocated)["workQueue"]
+        require(queue["attempts"] == 1 and queue["claimedBy"] == worker, "the authority recorded the wrong queue attempt")
+        harness.flush()
+        require(issue_row(b, allocated)["workQueue"] == queue, "B did not apply the single recorded attempt")
+        return "the assigned agent won one signed attempt while the simultaneous human client was refused"

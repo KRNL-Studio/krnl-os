@@ -82,6 +82,9 @@ def delivery_faults(run):
         require(issue_row(b, row)["title"] == "Before the delivery fault",
                 "the out-of-order descendant applied before its signed ancestor")
         history.deliver(first)
+        require(issue_row(b, row)["title"] == "First signed issue edit",
+                "the ancestor did not apply on the next bounded reconciliation step")
+        history.deliver(second, duplicate=True)
         require(issue_row(b, row)["title"] == "Second signed issue edit",
                 "retaining the ancestor did not apply its waiting descendant")
         run.record("reorder_pages", "pass", "descendant retained first; ancestor unblocked both edits", mode=MODE)
