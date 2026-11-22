@@ -507,6 +507,69 @@ async fn an_update_press_waits_for_a_durable_request_then_retries_without_anothe
     drop(held);
 }
 
+// TS: hub/tests/atlas-runner.test.ts, a failed Update acknowledgement (KOB-483).
+#[tokio::test]
+async fn an_update_acknowledgement_retries_without_another_press() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let marker = m.dir.join("update-request");
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    let source = server.release(&update::running().to_string(), &says("99.1.0"), &key);
+    let schedule = update::Schedule { first: 3600..3600, ..soon() };
+    assert!(updates.requested(1.0));
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    eventually("the pressed check reached the server", || server.asked("/krnld.json") == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::remove_dir(&marker).unwrap();
+    eventually("the acknowledgement becomes durable", || std::fs::read_to_string(&marker).as_deref().ok() == Some("1"))
+        .await;
+    assert_eq!(server.asked("/krnld.json"), 1);
+    keeping.abort();
+    let _ = keeping.await;
+}
+
+// TS: hub/tests/atlas-runner.test.ts, a superseded in-flight download (KOB-483).
+#[tokio::test]
+async fn a_press_during_binary_validation_prevents_the_older_install() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    let version = "99.1.0";
+    let ready = here.dir.join("validating");
+    let go = here.dir.join("go");
+    let binary = format!(
+        r#"#!/bin/sh
+touch '{}'
+i=0
+while [ ! -e '{}' ] && [ "$i" -lt 50 ]; do i=$((i+1)); sleep .1; done
+echo 'krnld {version}'
+"#,
+        ready.display(),
+        go.display(),
+    );
+    let source = server.release(version, binary.as_bytes(), &key);
+    let schedule = update::Schedule { first: 3600..3600, ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    assert!(updates.requested(1.0));
+    eventually("the staged binary is validating", || ready.exists()).await;
+    server.put("/krnld.json", b"release refresh unavailable".to_vec());
+    assert!(updates.requested(2.0));
+    std::fs::write(go, "").unwrap();
+    eventually("the newer press refreshes the release", || server.asked("/krnld.json") >= 2).await;
+    assert_eq!(std::fs::read(&here.exe).unwrap(), b"the old krnld");
+    assert_eq!(std::fs::read_to_string(m.dir.join("update-request")).unwrap(), "-2");
+    keeping.abort();
+    let _ = keeping.await;
+}
+
 #[tokio::test]
 async fn after_update_is_pressed_new_runs_wait_until_the_release_is_in() {
     let (server, key, here) = (Server::start().await, Key::new(), Installed::new());

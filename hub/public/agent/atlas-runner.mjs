@@ -1569,6 +1569,9 @@ let retries = 0;
 let retryTimer = null;
 let unsavedRequest = 0;
 let requestSaveTimer = null;
+let acknowledgementTimer = null;
+
+const requestGeneration = () => Math.max(Math.abs(savedRequest), unsavedRequest);
 
 /** Look for a newer signed kit. `mode` is 'scheduled' (applies only with autoUpdate), 'pressed'
  *  (someone pressed Update: applies, and new runs wait for it) or 'retry' (applies). */
@@ -1576,10 +1579,12 @@ async function checkKit(why, mode) {
   if (!KIT_ON || stopping || (mode !== 'pressed' && savedRequest < 0)) return;
   if (checking) return void (checkAgain = checkAgain === 'pressed' ? checkAgain : mode);
   checking = true;
+  const generation = requestGeneration();
   const request = mode === 'pressed' && savedRequest < 0 ? -savedRequest : 0;
   const apply = mode !== 'scheduled' || cfg.autoUpdate;
   try {
     const r = await kit.checkForUpdate(cfg);
+    if (requestGeneration() !== generation) return;
     if (!r.available) {
       retries = 0;
       pendingKit = null;
@@ -1589,8 +1594,9 @@ async function checkKit(why, mode) {
     if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in KRNL OS`);
     const busy = active.size + starting.size + reporting;
     say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${busy ? ` once the running work ends${mode === 'pressed' ? '; new runs wait until then' : ''}` : ''}`);
-    pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed, request: request || pendingKit?.request };
+    pendingKit = { manifest: r.manifest, generation, pressed: mode === 'pressed' || !!pendingKit?.pressed, request: request || pendingKit?.request };
   } catch (e) {
+    if (requestGeneration() !== generation) return;
     say(`kit update check failed (${e.message}); the current kit stays`);
     if (request > 0 && savedRequest === -request) pendingKit = null;
     if (apply) retryKit(mode, undefined, request);
@@ -1623,19 +1629,34 @@ function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode ===
 /** Apply a waiting kit if nothing is running, then restart on the new code. */
 async function kitWhenIdle() {
   if (!pendingKit || checking || applying || stopping || active.size || starting.size || reporting) return;
-  if (unsavedRequest > 0 || (savedRequest < 0 && pendingKit.request !== -savedRequest)) return;
+  if (!pendingKit.partial && pendingKit.generation !== requestGeneration()) return;
+  if (!pendingKit.partial && (unsavedRequest > 0 || (savedRequest < 0 && pendingKit.request !== -savedRequest))) return;
   const waiting = pendingKit;
   pendingKit = null;
   applying = true;
   try {
-    await kit.applyUpdate(cfg, waiting.manifest);
+    const result = await kit.applyUpdate(cfg, waiting.manifest, {
+      beforeCommit: () => !stopping && waiting.generation === requestGeneration(),
+    });
+    if (result?.superseded) {
+      applying = false;
+      void kitWhenIdle();
+      return;
+    }
   } catch (e) {
     applying = false;
     say(`kit update failed (${e.message}); the current kit stays`);
     // A swap that stopped part way is finished from its journal, with no download, so keep the kit.
     if (e.partial) {
-      pendingKit = waiting;
-      return retryKit('retry', () => void kitWhenIdle(), waiting.request);
+      pendingKit ??= { ...waiting, partial: true };
+      return retryKit('retry', () => {
+        pendingKit ??= { ...waiting, partial: true };
+        void kitWhenIdle();
+      }, waiting.request);
+    }
+    if (waiting.generation !== requestGeneration()) {
+      void kitWhenIdle();
+      return;
     }
     return retryKit(waiting.pressed ? 'pressed' : 'retry', undefined, waiting.request);
   }
@@ -1685,12 +1706,14 @@ function updateRequested(at) {
 }
 
 function acknowledgeRequest(at) {
-  if (!(at > 0) || savedRequest !== -at) return;
+  if (!(at > 0) || savedRequest !== -at || unsavedRequest > at) return;
+  clearTimeout(acknowledgementTimer);
   try {
     writePrivateState(REQUEST_FILE, at);
     savedRequest = at;
   } catch {
     log('could not acknowledge the Update press');
+    acknowledgementTimer = setTimeout(() => acknowledgeRequest(at), 1000).unref();
   }
 }
 

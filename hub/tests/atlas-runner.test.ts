@@ -600,6 +600,61 @@ export async function applyUpdate(_cfg, manifest) {
   }
 });
 
+test('a failed newer Update refresh supersedes an in-flight download (KOB-483)', async () => {
+  let update = 1;
+  const hub = await fakeHub({ ids: [], update: () => update });
+  const copy = kitCopy(hub.url, () => '');
+  stubUpdateKit(copy.dir, `let checks = 0;
+export async function checkForUpdate() {
+  if (++checks > 1) throw Error('release refresh unavailable');
+  return { available: true, current: '1', latest: '2', manifest: { version: '2' } };
+}
+export async function applyUpdate(_cfg, manifest, opts) {
+  fs.writeFileSync(KIT_DIR + '/downloading', '');
+  while (!fs.existsSync(KIT_DIR + '/ready')) await new Promise((r) => setTimeout(r, 20));
+  const commit = opts?.beforeCommit?.() ?? true;
+  fs.writeFileSync(KIT_DIR + '/downloaded', '');
+  if (!commit) return { superseded: true };
+  fs.writeFileSync(KIT_DIR + '/applied', manifest.version);
+}`);
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => fs.existsSync(path.join(copy.dir, 'downloading')));
+    update = 2;
+    await until(() => runner.log.includes('release refresh unavailable'));
+    fs.writeFileSync(path.join(copy.dir, 'ready'), '');
+    await until(() => fs.existsSync(path.join(copy.dir, 'downloaded')));
+    expect(fs.existsSync(path.join(copy.dir, 'applied'))).toBe(false);
+    expect(fs.readFileSync(path.join(copy.dir, 'kit-request'), 'utf8')).toBe('-2');
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
+test('a failed Update acknowledgement is retried without another press (KOB-483)', async () => {
+  const hub = await fakeHub({ ids: [], update: () => 1 });
+  const copy = kitCopy(hub.url, () => '');
+  const marker = path.join(copy.dir, 'kit-request');
+  stubUpdateKit(copy.dir, `export async function checkForUpdate() {
+    fs.renameSync(KIT_DIR + '/kit-request', KIT_DIR + '/pending-press');
+    fs.mkdirSync(KIT_DIR + '/kit-request');
+    setImmediate(() => console.log('first check finished'));
+    return { available: false, current: '1' };
+  }`);
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => fs.existsSync(path.join(copy.dir, 'pending-press')));
+    expect(fs.readFileSync(path.join(copy.dir, 'pending-press'), 'utf8')).toBe('-1');
+    await until(() => runner.log.includes('first check finished'));
+    fs.rmdirSync(marker);
+    await until(() => fs.existsSync(marker) && fs.readFileSync(marker, 'utf8') === '1', 3000);
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
 test.skipIf(process.platform === 'win32')('a restart picks up a durable Update press whose check had not finished (KOB-480)', async () => {
   let update: number | null = 1;
   const hub = await fakeHub({ ids: [], update: () => update });
@@ -651,10 +706,10 @@ test.skipIf(process.platform === 'win32')('a saved Update press runs while an un
   }), { mode: 0o600 });
   const runner = startKit(copy, {}, false);
   try {
-    await until(() => fs.readFileSync(request, 'utf8') === '1' && reports(hub.calls).length >= 2, 5000);
+    await until(() => fs.readFileSync(request, 'utf8') === '1' && reports(hub.calls).length >= 2
+      && hub.calls.filter((c) => c.action === 'runner_poll').length >= 2, 5000);
     expect(fs.existsSync(path.join(copy.dir, 'checked'))).toBe(true);
     expect(fs.existsSync(saved)).toBe(true);
-    expect(hub.calls.filter((c) => c.action === 'runner_poll').length).toBeGreaterThanOrEqual(2);
   } finally {
     runner.p.kill('SIGKILL');
     await runner.closed;
