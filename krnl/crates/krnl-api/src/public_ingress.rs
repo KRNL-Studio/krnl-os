@@ -26,6 +26,7 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
 
+use crate::devmode_handoff::{self, Handoff};
 use crate::functions::{serve_public_form, valid_form_token, FORM_BODY_LIMIT};
 use crate::App;
 
@@ -50,6 +51,7 @@ pub(crate) struct Profile {
     publication: Arc<Publication>,
     accepting: AtomicBool,
     transactions: RwLock<()>,
+    pub(crate) devmode: Handoff,
 }
 
 struct Admitted {
@@ -72,18 +74,18 @@ impl RequestContext {
     }
 
     pub(crate) fn workspace(&self) -> &str {
-        &self.admit.profile.publication.workspace
+        self.profile().workspace()
+    }
+
+    pub(crate) fn profile(&self) -> &Profile {
+        &self.admit.profile
     }
 
     /// Acquire after entering a store transaction and hold through commit. Closing a profile
     /// waits for transactions that already entered, and rejects queued and later work.
     pub(crate) fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        let profile = &self.admit.profile;
-        let transaction = profile.transactions.read().unwrap();
-        (profile.accepting.load(Ordering::Acquire)
-            && self.admit.live.load(Ordering::Acquire)
-            && Instant::now() < self.admit.deadline)
-            .then_some(transaction)
+        let transaction = self.profile().enter()?;
+        (self.admit.live.load(Ordering::Acquire) && Instant::now() < self.admit.deadline).then_some(transaction)
     }
 }
 
@@ -134,7 +136,13 @@ impl PublicIngress {
     /// Bind explicitly for the one designated workspace and hostname. Starts unavailable.
     /// The member service owns this handle and starts the connector with its socket and hostname.
     pub fn bind(directory: &Path, hostname: &str, workspace: &str) -> Result<Self> {
-        Self::bind_with(directory, hostname, workspace, serve_public_form)
+        Self::bind_with(directory, hostname, workspace, |app, request| async move {
+            if request.uri().path().starts_with(FORM_PREFIX) {
+                serve_public_form(app, request).await
+            } else {
+                devmode_handoff::public(app, request).await
+            }
+        })
     }
 
     pub(crate) fn bind_with<F, Fut>(directory: &Path, hostname: &str, workspace: &str, dispatch: F) -> Result<Self>
@@ -179,6 +187,7 @@ impl PublicIngress {
                 publication: self.publication.clone(),
                 accepting: AtomicBool::new(true),
                 transactions: RwLock::new(()),
+                devmode: Handoff::default(),
             });
             *profile.app.public_forms.lock().unwrap() = Some(Arc::downgrade(&profile));
             profile
@@ -194,6 +203,19 @@ impl Drop for PublicIngress {
 }
 
 impl Profile {
+    pub(crate) fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let transaction = self.transactions.read().unwrap();
+        self.accepting.load(Ordering::Acquire).then_some(transaction)
+    }
+
+    pub(crate) fn workspace(&self) -> &str {
+        &self.publication.workspace
+    }
+
+    pub(crate) fn origin(&self) -> String {
+        format!("https://{}", self.publication.hostname)
+    }
+
     pub(crate) fn publication_url(&self, workspace: &str, token: &str) -> Option<String> {
         (self.accepting.load(Ordering::Acquire) && workspace == self.publication.workspace && valid_form_token(token))
             .then(|| format!("https://{}{FORM_PREFIX}{token}", self.publication.hostname))
@@ -343,11 +365,19 @@ impl Ingress {
         {
             return reply(StatusCode::BAD_REQUEST, None);
         }
-        if !path.strip_prefix(FORM_PREFIX).is_some_and(valid_form_token)
-            || !matches!(*request.method(), Method::GET | Method::POST)
-        {
+        let handoff =
+            request.method() == Method::POST && matches!(path, devmode_handoff::START | devmode_handoff::POLL);
+        let cap = if handoff {
+            devmode_handoff::BODY_LIMIT
+        } else if path.strip_prefix(FORM_PREFIX).is_some_and(valid_form_token) {
+            match *request.method() {
+                Method::GET => 0,
+                Method::POST => FORM_BODY_LIMIT,
+                _ => return reply(StatusCode::NOT_FOUND, None),
+            }
+        } else {
             return reply(StatusCode::NOT_FOUND, None);
-        }
+        };
         let Some(client) = single_header(request.headers(), &CLIENT_IP).and_then(|ip| ip.parse::<IpAddr>().ok()) else {
             return reply(StatusCode::BAD_REQUEST, None);
         };
@@ -363,7 +393,6 @@ impl Ingress {
         {
             return reply(StatusCode::BAD_REQUEST, None);
         }
-        let cap = if request.method() == Method::POST { FORM_BODY_LIMIT } else { 0 };
         if request
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -382,12 +411,17 @@ impl Ingress {
         if let Err(after) = self.limit.lock().unwrap().admit(Instant::now(), client) {
             return reply(StatusCode::TOO_MANY_REQUESTS, Some(after));
         }
-        let content_type = request.headers_mut().remove(header::CONTENT_TYPE);
-        // Forward only the one header the form parser uses. Identity travels as a Rust value.
-        request.headers_mut().clear();
-        if let Some(content_type) = content_type {
-            request.headers_mut().insert(header::CONTENT_TYPE, content_type);
+        // Identity travels as a Rust value. Only a Dev mode controller receives its own
+        // Origin and bearer headers, and their spelling and uniqueness are checked there.
+        let mut forwarded = HeaderMap::new();
+        for name in [header::CONTENT_TYPE, header::ORIGIN, header::AUTHORIZATION] {
+            if handoff || name == header::CONTENT_TYPE {
+                for value in request.headers().get_all(&name) {
+                    forwarded.append(name.clone(), value.clone());
+                }
+            }
         }
+        *request.headers_mut() = forwarded;
 
         let admit =
             Arc::new(Admitted { profile: current.clone(), live: AtomicBool::new(true), deadline, _permit: permit });

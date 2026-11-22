@@ -27,7 +27,10 @@ type Env = dyn Fn(&str) -> Option<String> + Send + Sync;
 type Clock = dyn Fn() -> f64 + Send + Sync;
 
 pub(crate) fn router() -> Router<Arc<App>> {
-    routes(Arc::new(|name: &str| std::env::var(name).ok()), Arc::new(now_ms))
+    let router = routes(Arc::new(|name: &str| std::env::var(name).ok()), Arc::new(now_ms));
+    #[cfg(unix)]
+    let router = router.merge(crate::devmode_handoff::router());
+    router
 }
 
 /// The routes, given the environment and the clock: the process's for the app, fixtures in tests. Every path

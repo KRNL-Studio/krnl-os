@@ -218,6 +218,7 @@ async fn every_private_route_is_refused_before_dispatch() {
         "/api/rpc",
         "/api/realtime-token",
         "/api/native/reauthenticate",
+        "/api/native/devmode",
         "/api/config",
         "/api/client-error",
         "/api/storage/upload",
