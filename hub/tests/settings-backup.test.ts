@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { SettingsBackup } from '../src/backup/SettingsBackup';
 import { RestorePage } from '../src/backup/RestorePage';
 import { BACKUP_ERRORS, type BackupRequest, type BackupStatus } from '../src/backup/controls';
+import { fakeSync } from './helpers/sync-control';
 
 const auth = vi.hoisted(() => ({ deviceSync: true, getAccessToken: async () => 'local-test-token' }));
 vi.mock('../src/auth/index', () => ({ useAuth: () => auth }));
@@ -254,7 +255,8 @@ test('confirmation revokes a waiting device and discards the former approval dra
       expect(url).toBe('/api/sync');
       expect(body.deviceId).toBe(lost.deviceId);
       removed = true;
-      return Response.json({ status: { state: 'up_to_date', optedIn: true, rolloutEnabled: true, paused: false, restartRequired: false } });
+      const { status } = fakeSync({ state: 'up_to_date', optedIn: true, workspaceId: workspace.id });
+      return Response.json({ status, removal: 'c'.repeat(64) });
     }
     expect(url).toBe('/api/backup');
     const status = { ...off, devices: [primary, { ...lost, state: removed ? 'retired' : 'waiting' }] };
