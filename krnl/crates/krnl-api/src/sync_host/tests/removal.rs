@@ -23,7 +23,8 @@ async fn sync_member_removal_is_owner_only_retryable_and_projected() {
     let progress = f.bh.pull_next(f.a_address.clone()).await.unwrap();
     assert!(progress.committed > 0);
     let retired = f.bh.profile().device.id();
-    let state = f.bh.profile().state().unwrap();
+    let workspace = TypedRowId::new(Table::Workspaces, f.workspace.clone()).unwrap();
+    let state = signed_state(f.bh.profile(), &workspace).unwrap();
     assert!(state.live_device(&retired).is_none());
     assert!(state.devices[&retired].removed_by.is_some());
     assert!(f.b.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).is_err());
