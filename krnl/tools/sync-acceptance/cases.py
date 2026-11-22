@@ -242,8 +242,8 @@ def exactly_one_start(run):
     run.record("release send/delete with counted integration stand-in", "blocked",
                "H2 release link/feed/send/purge forwarding is unwired")
     run.record("duplicate GitHub imports and lost authority reply", "blocked",
-               "H2 forwards knowledge source imports in the hosted fixture; GitHub integration races "
-               "and lost authority replies still lack a hosted fault and counted integration stand-in")
+               "H2 forwards signed GitHub link and import commands in its integration tests; the native listener "
+               "and two-core counted integration stand-in still need wiring")
 
 
 CASES = {
