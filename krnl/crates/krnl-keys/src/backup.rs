@@ -13,7 +13,13 @@ pub struct BackupEntry {
 
 impl BackupEntry {
     pub fn new(profile: &str, database: &Path) -> Result<Self> {
-        let database = real_path(database)?;
+        Self::for_canonical_database(profile, &real_path(database)?)
+    }
+
+    /// Use a path already resolved by the profile owner. The directory may be gone when
+    /// the owner retries credential removal.
+    pub fn for_canonical_database(profile: &str, database: &Path) -> Result<Self> {
+        ensure!(database.is_absolute() && database.file_name().is_some(), "backup needs a canonical database path");
         let mut scope = Sha256::new();
         scope.update((profile.len() as u64).to_be_bytes());
         scope.update(profile);
@@ -93,6 +99,29 @@ mod tests {
         clear(&entry)?;
         clear(&entry)?;
         assert!(!read(&entry, &mut read_back)?);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_keychain_removal_uses_the_same_account_after_the_profile_is_gone() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("smoke-backup-removal-{:016x}", rand::thread_rng().next_u64()));
+        std::fs::create_dir(&dir)?;
+        let database = dir.join("krnl.db");
+        let profile = "smoke-backup-removal";
+        let installed = BackupEntry::new(profile, &database)?;
+        let entry = keyring::Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
+        let mut secret = [0; 96];
+        rand::thread_rng().fill_bytes(&mut secret);
+        save(&entry, &secret)?;
+        std::fs::remove_dir(&dir)?;
+        assert!(BackupEntry::new(profile, &database).is_err());
+        let retry = BackupEntry::for_canonical_database(profile, &database)?;
+        assert_eq!(retry.account, installed.account);
+        clear(&entry)?;
+        clear(&entry)?;
+        assert!(!read(&entry, &mut secret)?);
         Ok(())
     }
 }
