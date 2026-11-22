@@ -87,3 +87,103 @@ async fn native_background_pulls_publish_attachment_bytes_after_the_manifest_in_
     assert!(downloaded(&f.a, &f.ah, &f.b_address, &from_b).await.as_ref() == large.as_slice());
     f.stop().await;
 }
+
+fn received_offset(app: &App, storage: &str) -> Option<u64> {
+    use krnl_store::rusqlite::OptionalExtension;
+    app.store
+        .read(|r| {
+            let exists: bool = r.conn().query_row(
+                "select exists(select 1 from sqlite_schema where name = 'sync_blobs_v2')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            Ok(r.conn()
+                .query_row("select next_offset from sync_blobs_v2 where storage=?1", [storage], |r| r.get(0))
+                .optional()?)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reclaimed_sync_attachment_requests_bytes_even_with_a_historical_receipt() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Reclaimed attachment").await;
+    let part = krnl_sync::blob_transfer::BLOB_PART_BYTES;
+    let data = vec![0x42; part + 17];
+    let storage = upload(&f.a, &doc, &data).await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    f.round().await;
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id.clone()).await.unwrap());
+    assert_eq!(received_offset(&f.b, &storage), Some(part as u64));
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+
+    // App staging and the transport's old receipts have independent lifetimes.
+    f.b.store
+        .write(|w| {
+            w.conn().execute("delete from sync_blob_parts_v2 where storage=?1", [&storage])?;
+            w.conn().execute("delete from sync_blobs_v2 where storage=?1", [&storage])?;
+            Ok(())
+        })
+        .unwrap();
+    f.bh.stop().await.unwrap();
+    f.bh.start(Net::loopback(), Arc::new(testing::NoAdmission)).await.unwrap();
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id.clone()).await.unwrap());
+    assert_eq!(received_offset(&f.b, &storage), Some(part as u64));
+    assert!(f.bh.pull_attachment(f.a_address.clone(), id).await.unwrap());
+    assert_eq!(downloaded(&f.b, &f.bh, &f.a_address, &storage).await.as_ref(), data);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn background_attachment_page_carries_more_than_one_small_file() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Small attachment backlog").await;
+    let bytes = vec![0x24; 16 * 1024];
+    let mut files = Vec::new();
+    for _ in 0..3 {
+        files.push(upload(&f.a, &doc, &bytes).await);
+    }
+    f.round().await;
+    f.bh.pull_with_imported_files(f.a_address.clone()).await.unwrap();
+    for storage in files {
+        let file = call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await;
+        assert!(file["value"]["url"].is_string(), "first attachment page did not publish {storage}");
+    }
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn attachment_resume_after_both_listeners_restart_uses_the_saved_prefix() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Survives a path change").await;
+    let part = krnl_sync::blob_transfer::BLOB_PART_BYTES;
+    let data = vec![0x37; 2 * part + 17];
+    let storage = upload(&f.a, &doc, &data).await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    f.round().await;
+    assert!(!f.bh.pull_attachment(f.a_address.clone(), id).await.unwrap());
+    assert_eq!(received_offset(&f.b, &storage), Some(part as u64));
+    f.stop().await;
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+
+    // Only the receiver has the good first range now. Re-fetching it would fail or yield the
+    // wrong complete digest. The listeners reopen with new network paths and stable identities.
+    let mut source_bytes = data.clone();
+    source_bytes[..part].fill(0x3f);
+    f.a.store
+        .write(|w| {
+            let row = w.get(Table::Storage, &storage)?.unwrap();
+            let key = row["key"].as_str().unwrap();
+            w.conn().execute("update fileChunks set bytes=?2 where id=?1 and n=0", (key, &source_bytes))?;
+            Ok(())
+        })
+        .unwrap();
+    let source = f.ah.start(Net::loopback(), Arc::new(testing::NoAdmission)).await.unwrap();
+    f.bh.start(Net::loopback(), Arc::new(testing::NoAdmission)).await.unwrap();
+    assert_eq!(source.id, f.a_address.id);
+    assert_eq!(downloaded(&f.b, &f.bh, &source, &storage).await.as_ref(), data);
+    f.stop().await;
+}

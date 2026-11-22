@@ -428,6 +428,11 @@ impl Transport {
         let PageItem::Chunk(chunk) = item else {
             return self.host.commit(peer, target, item, &self.db);
         };
+        if matches!(target, Target::BlobPart { .. }) {
+            // The app owns the durable byte offset. Its staging can be reclaimed
+            // independently of protocol receipts; an old receipt must not skip a part.
+            return self.host.commit(peer, target, item, &self.db);
+        }
         let _gate = self.staging_gate.lock().unwrap();
         let mut stages = self.stages()?;
         if self.host.committed(peer, target, chunk.hash)? {
@@ -439,10 +444,7 @@ impl Transport {
         if chunk.offset == 0 && chunk.total == chunk.bytes.len() {
             // A complete frame has no prefix to recover. Its durable receipt belongs
             // to the host commit, and a lost ACK can replay the complete frame.
-            // Attachment pages use app staging and can run between history pages.
-            if !matches!(target, Target::BlobPart { .. }) {
-                self.discard_stage(&mut stages, peer)?;
-            }
+            self.discard_stage(&mut stages, peer)?;
             return self.host.commit(peer, target, item, &self.db);
         }
         if !stages.iter().any(|(owner, stage)| *owner == peer && stage.matches(target, chunk)) {
