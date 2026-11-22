@@ -566,7 +566,16 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                         | knowledge_moves::MOVE_PATH
                         | release_feeds::SET_PATH
                 )
-            ) | (Some("action"), Some(IMPORT_PATH | github_import::IMPORT_PATH | github_link::LINK_PATH))
+            ) | (
+                Some("action"),
+                Some(
+                    IMPORT_PATH
+                        | github_import::IMPORT_PATH
+                        | github_link::LINK_PATH
+                        | release_links::LINK
+                        | release_links::UNLINK
+                )
+            )
         ) || call["kind"] == "mutation"
             && call["path"].as_str().and_then(crate::functions::QueueIntent::from_path).is_some()
             || release_feeds::is_project_purge(call)
@@ -624,6 +633,10 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             IMPORT_PATH => Some(authority_transport::Command::Import { args: args.clone() }),
             github_import::IMPORT_PATH => Some(authority_transport::Command::GithubImport { args: args.clone() }),
             github_link::LINK_PATH => Some(authority_transport::Command::GithubLink { args: args.clone() }),
+            release_links::LINK | release_links::UNLINK => Some(authority_transport::Command::ReleaseLink {
+                args: args.clone(),
+                unlink: path == release_links::UNLINK,
+            }),
             release_feeds::SET_PATH => Some(authority_transport::Command::ReleaseProject {
                 operation: release_feeds::Operation::SetFeed,
                 args: args.clone(),
@@ -1144,6 +1157,8 @@ mod github_webhook;
 pub(crate) use github_webhook::ingest_verified_github;
 mod knowledge_moves;
 mod release_feeds;
+mod release_links;
+pub(crate) use release_links::SignedReleaseAction;
 mod runner_forward;
 mod runner_move;
 mod work_queue;

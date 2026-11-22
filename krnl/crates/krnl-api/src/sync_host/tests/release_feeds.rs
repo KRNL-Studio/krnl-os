@@ -1,6 +1,79 @@
 use super::*;
 
 #[tokio::test]
+async fn replica_release_links_use_the_authority_lease_and_keep_credentials_local() {
+    use crate::outbound::{Response, Routes};
+    let f = Enrolled::new().await;
+    f.ah.stop().await.unwrap();
+    f.bh.stop().await.unwrap();
+    let address = f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    f.bh.start_local_admission(Net::loopback()).await.unwrap();
+    pull(&f.bh, &address).await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let origin = "https://changes.example.com";
+    f.a.outbound.set_env(&[("WHAT_CHANGED_ORIGINS", origin)]);
+    let routes =
+        f.a.outbound.route(Routes::new().on("POST https://changes.example.com/api/integration/krnl", |request| {
+            let body: Value = serde_json::from_str(&request.text()).unwrap();
+            assert_eq!(body["command"], "workspace.get");
+            let product = &body["productId"];
+            Ok(Response::of_json(
+                200,
+                &json!({"ok":true,"data":{"products":[{"id":product,"name":product,"slug":product}]}}),
+            ))
+        }));
+    let link = |app: &Arc<App>, product: &str| {
+        dispatch_rpc(
+            app.clone(),
+            app.identity.clone(),
+            json!({"calls":[{
+                "kind":"action", "path":"whatChanged:link", "args":{
+                    "projectId":f.project,"origin":origin,"productId":product,"token":"test-scoped-release-credential"
+                }
+            }]}),
+        )
+    };
+    let denied = link(&f.b, "secondary").await;
+    assert_eq!(denied["results"][0]["errorData"]["code"], "forbidden", "{denied}");
+    assert!(routes.seen().is_empty());
+    call(&f.a, "mutation", ROLE_PATH, json!({"memberId":member["_id"],"role":"admin"})).await;
+    pull(&f.bh, &address).await;
+    let (first, second) = tokio::join!(link(&f.a, "primary"), link(&f.b, "secondary"));
+    for (app, product, result) in [(&f.a, "primary", first), (&f.b, "secondary", second)] {
+        if result["results"][0]["status"] != "success" {
+            assert_eq!(result["results"][0]["errorData"]["code"], "conflict", "{result}");
+            let retried = link(app, product).await;
+            assert_eq!(retried["results"][0]["status"], "success", "{retried}");
+        }
+    }
+    seal(&f.ah);
+    pull(&f.bh, &address).await;
+    let links = call(&f.b, "query", "whatChanged:status", json!({"projectId":f.project})).await;
+    assert_eq!(links["value"]["products"].as_array().unwrap().len(), 2);
+    let credentials = |app: &Arc<App>| {
+        app.store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select count(*) from productCredentials where integration = 'releases'",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!((credentials(&f.a), credentials(&f.b)), (2, 0));
+
+    call(&f.b, "action", "whatChanged:unlink", json!({"projectId":f.project,"productId":"secondary"})).await;
+    let links = call(&f.a, "query", "whatChanged:status", json!({"projectId":f.project})).await;
+    assert_eq!(links["value"]["products"].as_array().unwrap().len(), 1);
+    assert_eq!(links["value"]["products"][0]["productId"], "primary");
+    assert_eq!((credentials(&f.a), credentials(&f.b)), (1, 0));
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue() {
     use crate::functions::github::tests::{pr, MERGED};
     use crate::functions::github_http::tests::{delivery, webhook, SECRET};
