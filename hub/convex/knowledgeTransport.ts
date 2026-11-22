@@ -11,6 +11,7 @@ import { agentGrantLive, principalFor } from './mcpOAuth';
 import { createDoc } from './docs';
 import { initializeDocument } from './prosemirror';
 import { blocksNode, documentMarkdown } from './lib/document';
+import { archiveOriginMatches } from './lib/knowledge';
 import { exportPageFor, importDocumentFor, pageFor, type KnowledgeCaller } from './knowledge';
 import { revisionContent } from './lib/revisions';
 
@@ -94,9 +95,7 @@ function archiveBlocks(blocks: unknown[], attachments: { storageId: string; url:
     }
     const storageId = parsed.searchParams.get('storageId');
     const file = storageId && files.get(storageId);
-    // Only a single leading slash is local. The URL parser ignores tabs and newlines and treats backslashes as slashes.
-    const here = value.startsWith('/') && !/^\/[\t\r\n]*[/\\]/.test(value);
-    if (!file || parsed.pathname !== file.pathname || (!here && parsed.origin !== file.origin)) return value;
+    if (!file || parsed.pathname !== file.pathname || !archiveOriginMatches(value, parsed, file)) return value;
     return `atlas://file/${storageId}`;
   };
   const inline = (value: unknown): unknown => {

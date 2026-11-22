@@ -46,7 +46,8 @@ pub(super) async fn quietly(file: &str, args: &[String], timeout: Duration) -> Q
     let mut stdout = child.stdout.take().expect("stdout was piped");
     let read = async {
         let mut out = String::new();
-        let mut bytes = [0; 65_536];
+        // On the heap: inside this future, every caller's future would carry the 64 KB again.
+        let mut bytes = vec![0u8; 65_536];
         loop {
             match stdout.read(&mut bytes).await {
                 Ok(0) | Err(_) => break,
@@ -479,6 +480,17 @@ mod tests {
         assert_eq!(system_command_in(&relative, "systemd-run"), None);
         let both = std::env::join_paths(["bin".into(), t.0.join("bin")]).unwrap();
         assert_eq!(system_command_in(&both, "systemd-run"), Some(t.0.join("bin/systemd-run").display().to_string()));
+    }
+
+    /// What a quiet command reads into is on the heap. Inside the future it was 64 KB that the future
+    /// of every caller carried again, and the end of a scoped run overflowed a 2 MB stack.
+    #[test]
+    fn a_quiet_commands_future_does_not_carry_its_read_buffer() {
+        let quiet = quietly("/bin/true", &[], Duration::from_secs(1));
+        let status = scope_status("atlas-run-none.scope");
+        let cleanup = cleanup_gone(Some("atlas-run-none.scope"), None);
+        let sizes = [std::mem::size_of_val(&quiet), std::mem::size_of_val(&status), std::mem::size_of_val(&cleanup)];
+        assert!(sizes.iter().all(|size| *size < 8192), "{sizes:?}");
     }
 
     #[tokio::test]

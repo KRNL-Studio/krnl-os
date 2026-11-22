@@ -5,6 +5,7 @@ import { sha256 } from './keys';
 import { restoredAttachmentMetadata } from './knowledgeRestore';
 import { blocksNode, documentBlocks } from './lib/document';
 import { recordUpload } from '../server/engine/runtime';
+import { publicOrigin } from '../server/files';
 import { setup, signIn } from '../tests/setup';
 
 async function world() {
@@ -132,6 +133,7 @@ test('links remap full workspace/project paths, parent and successor while prese
     title: 'Child',
     parentId: 'oldParent',
     supersededBy: 'oldNext',
+    sourceUrl: `${publicOrigin()}/docs/oldNext#source`,
     links: [{ id: 'oldNext' }],
     blocks: [
       {
@@ -166,7 +168,10 @@ test('links remap full workspace/project paths, parent and successor while prese
     baseVersion: child.baseVersion,
   });
   const current = await read(child.documentId);
-  expect(current.doc).toMatchObject({ parentId: parent.documentId, supersededBy: next.documentId, status: 'draft' });
+  expect(current.doc).toMatchObject({
+    parentId: parent.documentId, supersededBy: next.documentId, status: 'draft',
+    sourceUrl: `/w/${workspaceId}/p/${projectId}/docs/${next.documentId}#source`,
+  });
   expect(current.blocks).toMatchObject([
     {
       id: 'plain',
@@ -415,7 +420,7 @@ test('restoration refuses OAuth callers and documents from another current works
 
 test('attachment mapping requires exclusive ownership by the current target and a matching object URL', async () => {
   const { t, restore, read, create, workspaceId, owner } = await world();
-  const oldUrl = 'https://old.example/api/storage/oldBlob?storageId=oldStorage';
+  const oldUrl = `${publicOrigin()}/api/storage/oldBlob`;
   const source = {
     _id: 'oldMediaPage',
     title: 'Media',
