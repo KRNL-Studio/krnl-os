@@ -50,3 +50,73 @@ async fn existing_restricted_folder_grant_publishes_keys_and_projects_its_audien
     assert!(audience(&f.a).as_array().unwrap().contains(member));
     f.stop().await;
 }
+
+#[tokio::test]
+async fn replica_admin_forwards_additive_scope_controls_with_stable_receipts() {
+    let (a, workspace, project) = source(true).await;
+    let folder =
+        call(&a, "mutation", "folders:create", json!({"projectId":project,"name":"Restricted"})).await["value"].clone();
+    call(&a, "mutation", "folders:setAccess", json!({"folderId":folder,"members":[]})).await;
+    let f = Enrolled::from_source(a, workspace, project).await;
+    f.stop().await;
+    let address = f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    f.bh.start_local_admission(Net::loopback()).await.unwrap();
+    pull(&f.bh, &address).await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let member = member["_id"].as_str().unwrap();
+
+    let mut levels = f.b.store.read(|r| Ok(project_grant(r, member, &f.project)?.unwrap()["perms"].clone())).unwrap();
+    assert_eq!(levels["chat"], "none");
+    levels["chat"] = json!("view");
+    let grant = json!({"calls":[{
+        "kind":"mutation", "path":ACCESS_PATH, "opId":"replica-project-grant-0001",
+        "args":{"memberId":member, "projectId":f.project, "perms":levels}
+    }]});
+    let actor = f.b.identity.clone();
+    let denied = dispatch_rpc(f.b.clone(), actor.clone(), grant.clone()).await;
+    assert_eq!(denied["results"][0]["errorData"]["code"], "forbidden", "{denied}");
+    call(&f.a, "mutation", ROLE_PATH, json!({"memberId":member,"role":"admin"})).await;
+    pull(&f.bh, &address).await;
+
+    let folder_grant = json!({"calls":[{
+        "kind":"mutation", "path":"folders:setAccess", "opId":"replica-folder-grant-0001",
+        "args":{"folderId":folder,"members":[member]}
+    }]});
+    let denied = dispatch_rpc(f.b.clone(), actor.clone(), folder_grant.clone()).await;
+    assert_eq!(denied["results"][0]["errorData"]["code"], "forbidden", "{denied}");
+    call(&f.a, "mutation", "folders:setAccess", json!({"folderId":folder,"members":[member]})).await;
+    pull(&f.bh, &address).await;
+
+    let before = f.ah.profile().state().unwrap().controls.head;
+    let first = dispatch_rpc(f.b.clone(), actor.clone(), grant.clone()).await;
+    assert_eq!(first["results"][0]["status"], "success", "{first}");
+    let after = f.ah.profile().state().unwrap().controls.head;
+    assert_ne!(before, after);
+    assert_eq!(dispatch_rpc(f.b.clone(), actor.clone(), grant).await, first);
+    assert_eq!(f.ah.profile().state().unwrap().controls.head, after);
+    pull(&f.bh, &address).await;
+    for app in [&f.a, &f.b] {
+        let updated = app.store.read(|r| Ok(project_grant(r, member, &f.project)?.unwrap()["perms"].clone())).unwrap();
+        assert_eq!(updated["chat"], "view");
+    }
+
+    let response = dispatch_rpc(f.b.clone(), actor, folder_grant).await;
+    assert_eq!(response["results"][0]["status"], "success", "{response}");
+    pull(&f.bh, &address).await;
+    let address = krnl_identity::PolicyAddress {
+        place: krnl_identity::ControlPlace::RestrictedFolder(folder.as_str().unwrap().to_owned()),
+        feature: krnl_identity::ControlFeature::Chat,
+    };
+    let workspace = TypedRowId::new(Table::Workspaces, f.workspace.clone()).unwrap();
+    for host in [&f.ah, &f.bh] {
+        let state = signed_state(host.profile(), &workspace).unwrap();
+        let policy = &state.controls.policies[&address];
+        assert_eq!(
+            state.scope_right(&f.bh.profile().device.id(), &address, policy.epoch),
+            Some(krnl_identity::ScopeRight::View)
+        );
+    }
+    f.stop().await;
+}

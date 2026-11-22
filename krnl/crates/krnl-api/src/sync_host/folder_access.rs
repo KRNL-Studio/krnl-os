@@ -4,7 +4,8 @@ use anyhow::{ensure, Context, Result};
 use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId};
 use krnl_core::{AppError, Table};
 use krnl_identity::{
-    Control, ControlFeature, ControlPlace, ControlRecord, PolicyAddress, ScopeRight, SignedEntry, State, UserId,
+    Control, ControlFeature, ControlPlace, ControlRecord, DeviceId, PolicyAddress, ScopeRight, SignedEntry, State,
+    UserId,
 };
 use krnl_store::Write;
 use krnl_sync::scope::v2_address;
@@ -37,11 +38,20 @@ impl SyncHost {
         ctx: &Ctx,
         workspace: &str,
         actor: &str,
+        device: DeviceId,
         args: Value,
     ) -> Result<MemberChange> {
         let folder = args["folderId"].as_str().ok_or_else(|| AppError::BadArgs("Missing folder ID".into()))?;
         let folder = TypedRowId::new(Table::Folders, folder.to_owned())?;
         let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
+        let address = address(folder.id());
+        let metadata = state.controls.policies.get(&address);
+        if let Some(policy) = metadata {
+            ensure!(
+                state.scope_right(&device, &address, policy.epoch) == Some(ScopeRight::Edit),
+                AppError::forbidden()
+            );
+        }
         let changes = trial_member_change(ctx, actor, |w| {
             crate::functions::validate_shared_folder_access(ctx, w, args.clone())?;
             let row = w.get(Table::Folders, folder.id())?.ok_or_else(|| AppError::not_found("Folder"))?;
@@ -62,7 +72,7 @@ impl SyncHost {
                     Ok(principal)
                 })
                 .collect::<Result<BTreeSet<_>>>()?;
-            let metadata = state.controls.policies.get(&address(folder.id())).ok_or_else(|| {
+            let metadata = metadata.ok_or_else(|| {
                 AppError::app("unavailable", "Restricting a shared folder requires moving its signed audience")
             })?;
             for user in metadata.grants.keys() {

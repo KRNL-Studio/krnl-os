@@ -134,7 +134,19 @@ def permissions_and_removal(run):
             eventually("B's signed role promotion", lambda _: membership(b)["member"]["role"] == "admin",
                        harness.timeout)
             require(membership(a)["member"] == membership(b)["member"], "the role promotion diverged")
-            return "invited Chat editor kept accepted history and read the new epoch as a viewer, then received the signed role"
+            promote = {"memberId": member_id, "projectId": project, "perms": {**rights, "chat": "edit"}}
+            op = "h4-replica-admin-chat-grant"
+            first = b.rpc("mutation", "members:setAccess", promote, op_id=op)
+            require(b.rpc("mutation", "members:setAccess", promote, op_id=op) == first,
+                    "the forwarded additive grant changed its receipt")
+            for core in (a, b):
+                eventually(f"{core.name} signed additive Chat grant", lambda _: next(
+                    row["perms"]["chat"] for row in membership(core)["grants"] if row["projectId"] == project
+                ) == "edit", harness.timeout)
+            sent = b.rpc("mutation", "messages:send", {"channelId": channel, "body": "Forwarded admin grant in use"})
+            eventually("the restored editor's write at the authority",
+                       lambda left: sent in json.dumps(messages(a, left)), harness.timeout)
+            return "B kept pre-cut history as viewer, then its signed admin grant restored Chat writes through A"
 
     run.check("invited member Chat grant, signed reduction and promotion", invited_member,
               source="krnl-api/src/sync_host/scope_reduction.rs")
