@@ -5,7 +5,7 @@ import runpy
 import subprocess
 
 from support import (
-    H1, TOOLS, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
+    H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
     provision, require, status, wait_issue,
 )
 
@@ -61,6 +61,8 @@ def data_before_cut(run, *, device_only=False):
         control(a, "pause", paused=False)
         connect(a, b, harness.timeout)
         connect(b, a, harness.timeout)
+        active_user(a, harness.timeout)
+        active_user(b, harness.timeout)
         title = "Written in the rotated epoch"
         replacement = issue(a, project, title)
         wait_issue(b, row, baseline, harness.timeout)
@@ -151,6 +153,8 @@ def cut_before_data(run):
             control(core, "pause", paused=False)
         connect(a, b, harness.timeout)
         connect(b, a, harness.timeout)
+        active_user(a, harness.timeout)
+        active_user(b, harness.timeout)
         marker = issue(a, project, "Authority marker after cut-first delivery")
         wait_issue(b, marker, "Authority marker after cut-first delivery", harness.timeout)
         eventually("B's signed removal projection", lambda _: membership(b, workspace, user) is None, harness.timeout)
@@ -212,6 +216,7 @@ def long_cut(run):
         control(c, "pause", paused=False)
         connect(c, a, harness.timeout)
         connect(a, c, harness.timeout)
+        active_user(c, harness.timeout)
         probe = harness.profile_state
         peak_staged = 0
         peak_rss = 0
