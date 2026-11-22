@@ -1125,6 +1125,8 @@ mod authority_transport;
 mod blobs;
 mod github_import;
 mod github_link;
+mod github_webhook;
+pub(crate) use github_webhook::ingest_verified_github;
 mod knowledge_moves;
 mod runner_forward;
 mod work_queue;

@@ -663,13 +663,17 @@ fn ingest_in(w: &Write, workspace: Option<&str>, delivery: &str, d: &Digest) -> 
 
     match d {
         Digest::Pull(p) => {
-            if workspace.is_none() {
+            if let Some(workspace) = workspace {
+                super::release_feeds::forward_authoritative(w, workspace, &pull_sent(p))?;
+            } else {
                 forward_to_releases(w, &pull_sent(p))?;
             }
             on_pull(w, workspace, p)
         }
         Digest::Push(p) => {
-            if workspace.is_none() {
+            if let Some(workspace) = workspace {
+                super::release_feeds::forward_authoritative(w, workspace, &push_sent(p))?;
+            } else {
                 forward_to_releases(w, &push_sent(p))?;
             }
             on_push(w, workspace, p)
