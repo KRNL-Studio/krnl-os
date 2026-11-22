@@ -11,11 +11,13 @@ use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sync_authority_store::{Action, Phase};
 use krnl_store::{Doc, IndexRange, Order, Read, Write};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::agents::{authority_command, authority_digest, authority_id, local_authority, run_resource};
 use super::args::{args, id_arg, optional};
 use super::chat::{post_message, Kind, PostArgs};
 use super::folders::channel_within;
@@ -919,8 +921,8 @@ pub fn release(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let run_id = run_arg(a)?;
     let Some(run) = w.get(Table::Runs, &run_id)? else { return Err(fail("not_found", "No such run")) };
     let Some(key_id) = text(&run, "deviceKeyId") else { return Err(fail("not_found", "That run holds no device")) };
-    own_device(ctx, w, key_id)?;
-    let_go(w, &run)?;
+    let me = own_device(ctx, w, key_id)?;
+    release_hold(w, &me, &run)?;
     Ok(Value::Null)
 }
 
@@ -936,7 +938,7 @@ struct DeviceArgs {
 pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DeviceArgs { key_id } = args(a)?;
     id_arg(&key_id, Table::ApiKeys, "keyId")?;
-    own_device(ctx, w, &key_id)?;
+    let me = own_device(ctx, w, &key_id)?;
     let rows = device_release_runs(w, &key_id, 100)?;
     // Clear old marks on already-ended runs without counting them as releases.
     let range = index(Table::Runs, "by_heldOn")?.eq("heldOn", key_id.as_str());
@@ -945,7 +947,7 @@ pub fn release_device(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let mut n = 0;
     for run in &rows {
-        if let_go(w, run)? {
+        if release_hold(w, &me, run)? {
             n += 1;
         }
     }
@@ -959,7 +961,43 @@ fn own_device(ctx: &Ctx, w: &Write, key_id: &str) -> AppResult<Doc> {
     if str_of(&me, "kind") != "human" || key.get("createdBy") != me.get("_id") {
         return Err(fail("forbidden", "Only the person who owns this device can release its runs"));
     }
-    Ok(key)
+    Ok(me)
+}
+
+/// Native enrolled profiles settle the exact authority fence with the signed-in release.
+/// Standalone profiles use the same local release as hub/convex/runs.ts.
+fn release_hold(w: &Write, me: &Doc, run: &Doc) -> AppResult<bool> {
+    if !held_run(run) {
+        return let_go(w, run);
+    }
+    let Some(pin) = local_authority(w, str_of(run, "workspaceId"))? else {
+        return let_go(w, run);
+    };
+    let release = || {
+        let mut patch = fields(json!({ "releasedAt": js_number(now_ms()), "heldOn": null }));
+        if !truthy(run.get("endedAt")) {
+            patch.insert("status".into(), json!("cancelled"));
+            patch.insert("endedAt".into(), patch["releasedAt"].clone());
+        }
+        w.patch(Table::Runs, id(run), patch)?;
+        Ok(json!(true))
+    };
+    let resource = run_resource(run);
+    if let Some(reservation) = w.authority_reservation(pin.workspace, resource.as_bytes())? {
+        let action = match reservation.phase {
+            Phase::Reserved => Some(Action::CancelUnstarted(reservation.fence)),
+            Phase::Started => Some(Action::FinishConfirmed(reservation.fence)),
+            Phase::Finished => None,
+        };
+        if let Some(action) = action {
+            let claimant = authority_digest(("signed-in run release", id(me)))?;
+            let request = authority_id(("signed-in run release", claimant, &resource, reservation.fence))?;
+            authority_command(w, pin, (request, claimant), resource.as_bytes(), action, id(me), |_| release())?;
+            return Ok(true);
+        }
+    }
+    release()?;
+    Ok(true)
 }
 
 /// TS: hub/convex/runs.ts:412

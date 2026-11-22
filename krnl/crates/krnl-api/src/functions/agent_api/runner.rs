@@ -1297,7 +1297,35 @@ mod shared_tests {
         f.w.ui("runs:release", json!({"runId": f.run}));
         assert!(!held_run(&f.row()));
         assert_eq!(f.row()["status"], "cancelled");
-        assert_eq!(f.update(FIRST, fence, 8, recover).unwrap()["held"], false);
+        assert!(f.row()["endedAt"].is_number());
+        let settled = f.update(FIRST, fence, 8, recover).unwrap();
+        assert_eq!(settled["phase"], "finished");
+        assert_eq!(settled["held"], false);
+        f.move_agent().unwrap();
+    }
+
+    #[test]
+    fn device_release_cancels_a_reserved_attempt_and_allows_authority_handoff() {
+        let f = Fixture::new("shared-reserved-release", true);
+        let won = f.claim(FIRST, 0).unwrap();
+        let fence = &won["fence"];
+        let key = f.row()["deviceKeyId"].clone();
+        refuses(f.move_agent(), "conflict");
+        assert_eq!(f.w.ui("runs:releaseDevice", json!({"keyId": key})), json!(1));
+        assert_eq!(f.w.ui("runs:releaseDevice", json!({"keyId": key})), json!(0));
+        assert_eq!(f.row()["status"], "cancelled");
+        assert!(f.row()["endedAt"].is_number());
+        refuses(f.update(FIRST, fence, 5, json!({"operation":"redeem"})), "conflict");
+        let settled = f.update(FIRST, fence, 6, json!({"operation":"recover"})).unwrap();
+        assert_eq!(settled["phase"], "finished");
+        let successor = AuthorityPin { device: [3; 32], epoch: 2, ..PIN };
+        f.w.app
+            .store
+            .write(|tx| {
+                tx.drain_authority(PIN)?;
+                tx.retire_authority(PIN, successor)
+            })
+            .unwrap();
     }
 
     #[test]
