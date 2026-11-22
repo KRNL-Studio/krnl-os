@@ -57,7 +57,7 @@ jobs:
   # The token that publishes, checked first, as in krnl-release.yml.
   releases-token:
     name: releases token
-    if: startsWith(github.ref, 'refs/tags/krnld-v')
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Check the token may publish in the releases repository
@@ -71,6 +71,7 @@ jobs:
           echo "KRNL_RELEASES_TOKEN may publish in $RELEASES_REPO"
 
   build:
+    if: ${{ !github.event.deleted }}
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -154,7 +155,7 @@ jobs:
   # step that signs has it.
   sign:
     name: sign
-    if: startsWith(github.ref, 'refs/tags/krnld-v')
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [build, check]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
@@ -263,6 +264,7 @@ jobs:
   # The scripts that lay out a release, krnld's and the desktop app's: what they lay out, and each
   # archive or package they refuse (krnl/tools/release-files-test.sh).
   release-files:
+    if: ${{ !github.event.deleted }}
     name: release files (test)
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
@@ -286,7 +288,7 @@ jobs:
   # the step that publishes has the token.
   publish:
     name: publish
-    if: startsWith(github.ref, 'refs/tags/krnld-v')
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [releases-token, build, sign, check, release-files]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # Shares the group in krnl-release.yml because both jobs write the same branch.
