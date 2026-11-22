@@ -5,7 +5,7 @@ import runpy
 import subprocess
 
 from support import (
-    H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
+    Failure, H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
     provision, require, status, wait_issue,
 )
 
@@ -178,7 +178,7 @@ def cut_before_data(run):
 
 
 def long_cut(run):
-    with run.native() as harness:
+    with run.native(trace_path=True) as harness:
         a, b = harness.a, harness.b
         owner, workspace, project, person, _ = provision(harness)
         author = attach_invite(harness, a, b)["_id"]
@@ -206,7 +206,21 @@ def long_cut(run):
             require(len(results) == len(calls) and all(item["status"] == "success" for item in results),
                     f"author could not commit its long cut history at revision {start}")
         final = f"Long cut fixture {count:03}"
-        wait_issue(a, row, final, harness.timeout)
+        require(issue_row(b, row)["title"] == final, "B's successful edits did not leave the final title locally")
+        try:
+            wait_issue(a, row, final, harness.timeout)
+        except Failure as timeout:
+            evidence = {}
+            for core in (a, b):
+                state = harness.profile_state.sample(core, harness.timeout)
+                evidence[core.name] = {
+                    "title": (issue_row(core, row) or {}).get("title"),
+                    "stream_head": entitled_issue_head(harness, core, project, device, harness.timeout),
+                    "outbox": state["outbox"],
+                    "sealed_through": state["sealed_through"],
+                }
+            (run.root / "long-cut-preflight.json").write_text(json.dumps(evidence, indent=2) + "\n")
+            raise Failure(f"{timeout}; pre-cut app and signed outbox evidence {evidence}") from timeout
         head = entitled_issue_head(harness, a, project, device, harness.timeout)
         require(head is not None and head[0] > 512, "owner did not accept a stream spanning the old single-page limit")
         require(issue_row(c, row)["title"] == initial, "reader obtained the long cut suffix before resuming")
