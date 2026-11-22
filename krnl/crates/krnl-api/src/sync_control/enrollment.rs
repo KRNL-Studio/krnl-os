@@ -73,6 +73,7 @@ pub(super) enum Action {
         request: Option<String>,
         welcome: Option<String>,
     },
+    ReadPendingWords,
     AcknowledgeWords,
     Pause {
         paused: bool,
@@ -194,6 +195,24 @@ impl ProfileControl {
             return Err(CONFLICT);
         }
         match action {
+            Action::ReadPendingWords | Action::AcknowledgeWords => {
+                let read = matches!(action, Action::ReadPendingWords);
+                let job = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let profile = job.host()?.profile();
+                    if read {
+                        let words = profile.pending_words()?;
+                        job.set_words_pending(words.is_some());
+                        return Ok(json!({"recoveryWords": words.map(|words| words.phrase().to_string())}));
+                    }
+                    profile.words_shown()?;
+                    job.set_words_pending(false);
+                    Ok::<_, anyhow::Error>(json!({}))
+                })
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .map_err(|_| UNAVAILABLE)
+            }
             Action::Pause { paused } => {
                 session.settings.paused = paused;
                 write_meta(&self.app.store, SETTINGS, &session.settings).map_err(|_| UNAVAILABLE)?;
@@ -209,6 +228,7 @@ impl ProfileControl {
                 session.settings.left = true;
                 write_meta(&self.app.store, SETTINGS, &session.settings).map_err(|_| UNAVAILABLE)?;
                 // Withdraw app and ingress access before stopping the endpoint.
+                self.set_words_pending(false);
                 self.stopped(SyncState::Removed, false);
                 self.stop(&mut session).await.map_err(|_| UNAVAILABLE)?;
                 self.stopped(SyncState::Removed, false);
@@ -245,7 +265,8 @@ impl ProfileControl {
                 let mut settings = session.settings.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     let result = job.enrollment_action(action, &mut settings, &mut exchange);
-                    (result, settings, exchange)
+                    let refreshed = job.refresh_pending_words();
+                    (result.and_then(|value| refreshed.map(|()| value)), settings, exchange)
                 })
                 .await
                 .map_err(|_| UNAVAILABLE)?;
@@ -262,6 +283,16 @@ impl ProfileControl {
                 Ok(result)
             }
         }
+    }
+
+    pub(super) fn refresh_pending_words(&self) -> Result<()> {
+        let pending = self.host()?.profile().pending_words()?.is_some();
+        self.set_words_pending(pending);
+        Ok(())
+    }
+
+    fn set_words_pending(&self, pending: bool) {
+        self.status.send_modify(|status| status.recovery_words_pending = pending);
     }
 
     pub(super) fn resume(&self, settings: &mut Settings) -> Result<()> {
@@ -291,10 +322,6 @@ impl ProfileControl {
                 let source = Source { workspace: workspace_id, device: name(device_name)? };
                 self.create(&source, settings)?;
                 Ok(json!({"recoveryWords": profile.pending_words()?.map(|words| words.phrase().to_string())}))
-            }
-            Action::AcknowledgeWords => {
-                profile.words_shown()?;
-                Ok(json!({}))
             }
             Action::Invite => {
                 let state = self.active_graph(settings)?;
