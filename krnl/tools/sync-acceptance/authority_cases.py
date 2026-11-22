@@ -258,15 +258,26 @@ def native_runner_host_move(run):
             "memberId": agent, "hostId": hosts[second],
             "authority": {"requestId": uuid4().hex, "expectedHostId": hosts[first]},
         }
+        def replica_authority(path, args, op_id=None):
+            def send_to_authority(left):
+                try:
+                    return (b.rpc("mutation", path, args, op_id=op_id, timeout=left),)
+                except H1["RpcError"] as error:
+                    if error.data.get("code") == "unavailable":
+                        return None
+                    raise
+
+            return eventually(f"authority reply to {path}", send_to_authority, harness.timeout)[0]
+
         try:
-            b.rpc("mutation", "agents:updateAgent", change)
+            replica_authority("agents:updateAgent", change)
         except H1["RpcError"] as error:
             require(error.data.get("code") == "conflict", f"held host move returned {error.data!r}")
         else:
             require(False, "a signed host move succeeded with an unreleased reservation")
-        b.rpc("mutation", "runs:release", {"runId": held}, op_id=uuid4().hex)
-        first_move = b.rpc("mutation", "agents:updateAgent", change)
-        require(b.rpc("mutation", "agents:updateAgent", change) == first_move,
+        replica_authority("runs:release", {"runId": held}, op_id=uuid4().hex)
+        first_move = replica_authority("agents:updateAgent", change)
+        require(replica_authority("agents:updateAgent", change) == first_move,
                 "the same signed host move changed its receipt")
         following = a.rpc("action", "runs:start", {"agentId": agent, "prompt": "Run on the successor host"})
         require(offered(second, following) and not offered(first, following),
