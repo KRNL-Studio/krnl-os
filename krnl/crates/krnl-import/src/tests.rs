@@ -2669,6 +2669,24 @@ fn an_export_from_before_github_import_source_still_imports() {
     assert_eq!(report.tables["githubLinks"], count(1, 1, 0));
 }
 
+#[test]
+fn an_export_from_before_outstanding_holds_still_imports_and_an_unknown_one_is_refused() {
+    let t = Temp::new("schema-before-outstanding-hold");
+    let s = complete_sample();
+    let lines = s.edited(|l| {
+        l[0]["schemaDigest"] = json!("12a009ff0345bb90cf236e802fedc15c07e6a35ad31ac07c9e8d5b774e36a601");
+    });
+    let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["githubLinks"], count(1, 1, 0));
+
+    let t = Temp::new("schema-unknown-digest");
+    let lines = s.edited(|l| {
+        l[0]["schemaDigest"] = json!("12a009ff0345bb90cf236e802fedc15c07e6a35ad31ac07c9e8d5b774e36a602");
+    });
+    let refused = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap_err();
+    assert!(format!("{refused:#}").contains("different version of KRNL OS"), "{refused:#}");
+}
+
 /// JSON with each object's keys sorted, as krnl/tools/export/schema-digest.mts writes it.
 fn canonical(v: &Value) -> String {
     match v {

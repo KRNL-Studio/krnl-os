@@ -815,12 +815,20 @@ function quietly(file, args, timeout = 10_000) {
 }
 
 let scopes = null;
+/** Says that a scope's command is to be handed on as written. From systemd 254 `systemd-run --scope`
+ *  can put its arguments through systemd's own `$NAME` expansion, and newer ones do so unless told not
+ *  to: `$$` became `$`, and a `$NAME` in a prompt became the runner's own environment value. */
+const LITERAL_ARGS = '--expand-environment=no';
+/** Whether this systemd-run takes LITERAL_ARGS. One that does not is older than the expansion. */
+let takesLiteralArgs = false;
+const scopeProbe = (literal) =>
+  spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', ...(literal ? [LITERAL_ARGS] : []), '--', 'true'], { stdio: 'ignore', timeout: 15_000 }).status === 0;
 /** Whether runs can get their own systemd scope here: Linux with a working `systemd-run --user`
  *  (ATLAS_RUNNER_SCOPE=0 turns it off). Asked once. */
 function scopesWork() {
   if (scopes === null) {
     scopes = process.platform === 'linux' && process.env.ATLAS_RUNNER_SCOPE !== '0' && !!resolveCommand('systemd-run') && !!resolveCommand('systemctl') &&
-      spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'], { stdio: 'ignore', timeout: 15_000 }).status === 0;
+      ((takesLiteralArgs = scopeProbe(true)) || scopeProbe(false));
     log(scopes ? 'runs get their own systemd scope' : `runs get their own ${WIN ? 'child process (nothing else is tracked on Windows)' : 'process group'}`);
   }
   return scopes;
@@ -918,7 +926,7 @@ function boxFor(run, p) {
     const unit = `atlas-run-${scratchName(run.id)}.scope`;
     return {
       file: 'systemd-run',
-      args: ['--user', '--scope', '--quiet', '--collect', `--unit=${unit}`, '--', p.file, ...p.args],
+      args: ['--user', '--scope', '--quiet', '--collect', ...(takesLiteralArgs ? [LITERAL_ARGS] : []), `--unit=${unit}`, '--', p.file, ...p.args],
       opts: {},
       unit,
       what: unit,
