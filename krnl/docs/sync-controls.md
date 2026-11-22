@@ -40,7 +40,8 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `pair_accept` | On the receiving device, `approval` installs the admission. The signed person and app user are the same as the enrolling device's. Restart an unfinished pairing from the offer. |
 | `recovery_info` | On a live member, returns `recovery`, signed workspace information. |
 | `recover` | On an empty profile, `recovery`, `recoveryWords`, `deviceName` returns `request`. On a live member, `request` returns `welcome`. On the recovering device, `welcome` installs the admission. Recovery words stay on the recovering device. |
-| `acknowledge_words` | Confirms the user saved the words so the core can clear its pending copy. |
+| `read_pending_words` | No request fields. On a profile with its device root open, returns `recoveryWords` as a space-separated string or `null` if there is no pending copy. Works after relaunch and while paused. |
+| `acknowledge_words` | Confirms the user saved the words. Clears the pending copy and returns status with `recoveryWordsPending: false`. |
 | `pause` | `paused` boolean. Stops or resumes sync. Local edits can continue when pausing an already active launch. A paused restart needs resume before writes. |
 | `leave` | Stops this profile permanently and preserves its database. Workspace administrators manage remote revocation separately. |
 | `peer` | `address`, copied from another signed device's status when using direct loopback transport. |
@@ -64,8 +65,9 @@ running while its profile is withdrawn and will serve a temporary-unavailable
 response. Remove the configuration and restart to disable the connector.
 
 Status contains `state`, `optedIn`, `rolloutEnabled`, `paused`,
-`restartRequired` and `address` (null until sync is running). It can also
-include the signed `workspaceId`, `personId` and app `userId`.
+`restartRequired`, `recoveryWordsPending` (boolean), and `address` (null until
+sync is running). The pending flag survives relaunch. Status never contains the
+words. Read them explicitly before acknowledgement. Status can also include the signed `workspaceId`, `personId` and app `userId`.
 
 | State | Meaning |
 | --- | --- |

@@ -2,6 +2,7 @@
 """Exercise the production loopback controls against isolated SQLCipher profiles."""
 
 import argparse
+import http.client
 import json
 from queue import Empty
 import re
@@ -48,6 +49,17 @@ class Harness(h1["Harness"]):
 
 def control(core, action, **args):
     return core.request("POST", "/api/sync", {"action": action, **args})
+
+
+def refuses_unauthenticated_words(core):
+    connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=core._timeout)
+    try:
+        connection.request("POST", "/api/sync", '{"action":"read_pending_words"}',
+                           {"Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            return response.status == 401 and json.load(response) == {"error": "unauthorized"}
+    finally:
+        connection.close()
 
 
 def eventually(description, check, timeout):
@@ -119,10 +131,23 @@ def world(harness, args, first_enrollment):
     enroll(harness, a)
     enroll(harness, b)
     print("PASS: opt-in persisted and both fresh profiles had no sync endpoint")
-    words = control(a, "create", workspaceId=workspace, deviceName="Source")["recoveryWords"]
-    assert len(words.split()) == 24
-    eventually("source to catch up", lambda: control(a, "status")["status"]["state"] == "up_to_date", args.timeout)
+    created = control(a, "create", workspaceId=workspace, deviceName="Source")
+    words = created["recoveryWords"]
+    assert len(words.split()) == 24 and created["status"]["recoveryWordsPending"]
     print("PASS: workspace owner created a signed source")
+
+    harness.restart(a)
+    status = control(a, "status")
+    assert status["status"]["recoveryWordsPending"]
+    assert "recoveryWords" not in status and "recoveryWords" not in status["status"]
+    assert refuses_unauthenticated_words(a)
+    assert control(a, "read_pending_words")["recoveryWords"] == words
+    assert not control(a, "acknowledge_words")["status"]["recoveryWordsPending"]
+    harness.restart(a)
+    assert not control(a, "status")["status"]["recoveryWordsPending"]
+    assert control(a, "read_pending_words")["recoveryWords"] is None
+    eventually("source to catch up", lambda: control(a, "status")["status"]["state"] == "up_to_date", args.timeout)
+    print("PASS: pending words survived relaunch, required authentication, and stayed cleared after acknowledgement")
 
     first_enrollment(a, b)
     exchange_addrs(a, b, args.timeout)

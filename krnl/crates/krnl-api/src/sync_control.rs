@@ -129,6 +129,7 @@ pub struct Status {
     rollout_enabled: bool,
     paused: bool,
     restart_required: bool,
+    recovery_words_pending: bool,
     pub address: Option<EndpointAddr>,
     pub workspace_id: Option<String>,
     person_id: Option<String>,
@@ -176,6 +177,7 @@ impl Control {
             rollout_enabled: rollout && configured,
             paused: settings.paused,
             restart_required: false,
+            recovery_words_pending: false,
             address: None,
             workspace_id: None,
             person_id: None,
@@ -199,6 +201,7 @@ impl Control {
                 let mut settings = session.settings.clone();
                 session.settings = tokio::task::spawn_blocking(move || {
                     job.resume(&mut settings)?;
+                    job.refresh_pending_words()?;
                     Ok::<_, anyhow::Error>(settings)
                 })
                 .await??;
