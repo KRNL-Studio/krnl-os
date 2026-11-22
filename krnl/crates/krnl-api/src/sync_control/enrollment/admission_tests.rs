@@ -21,6 +21,10 @@ impl TestProfile {
     }
 
     async fn open(&self, source: bool) -> Arc<Shell> {
+        self.open_fixture(source, true).await
+    }
+
+    async fn open_fixture(&self, source: bool, with_project: bool) -> Arc<Shell> {
         let store = Store::open(&self.path, &self.database_key).unwrap();
         let identity = crate::Identity {
             token_identifier: format!("local|{}", store.device()),
@@ -38,10 +42,12 @@ impl TestProfile {
                         Table::Members,
                         fields(json!({"workspaceId":workspace,"userId":user,"name":"Owner","role":"owner","kind":"human"})),
                     )?;
-                    w.insert(Table::Projects, fields(json!({
-                        "workspaceId": workspace, "name": "Follow-ups", "key": "FU",
-                        "status": "active", "nextIssueNumber": 1
-                    })))?;
+                    if with_project {
+                        w.insert(Table::Projects, fields(json!({
+                            "workspaceId": workspace, "name": "Follow-ups", "key": "FU",
+                            "status": "active", "nextIssueNumber": 1
+                        })))?;
+                    }
                     Ok(workspace)
                 }).unwrap())
             } else {
@@ -238,7 +244,8 @@ async fn sync_admission_refuses_invalid_spent_replayed_expired_revoked_or_overpo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_admitted_profile_refuses_writes_after_receiving_a_signed_removal() {
-    let a = TestProfile::new().open(true).await;
+    // This test needs membership and a real catch-up, with no project payload.
+    let a = TestProfile::new().open_fixture(true, false).await;
     let b = TestProfile::new().open(false).await;
     let invitation = a.execute(Action::Invite).await.unwrap();
     let request = b
@@ -262,14 +269,16 @@ async fn sync_admitted_profile_refuses_writes_after_receiving_a_signed_removal()
     })
     .await
     .unwrap();
-    let address = b.status().address.unwrap();
-    a.execute(Action::Peer { address }).await.unwrap();
+    // The welcome includes A's address. B must finish a real pull from A before
+    // removal. Starting a reciprocal pull contends for the same control/key pages.
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut status = b.subscribe();
         status.wait_for(|value| value.state == SyncState::UpToDate).await.unwrap();
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!("replica did not catch up: {error}; source={}; replica={}", json!(a.status()), json!(b.status()))
+    });
 
     // The existing transport refuses removed peers before serving control history. Exercise the
     // receiver with signed records directly and leave the shared removal RPC guard in place.
@@ -313,4 +322,58 @@ async fn sync_admitted_profile_refuses_writes_after_receiving_a_signed_removal()
     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "sync_profile_unavailable");
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_readmitting_the_same_person_uses_the_same_app_member_without_reviving_grants() {
+    let a = TestProfile::new().open_fixture(true, false).await;
+    let b = TestProfile::new().open(false).await;
+    let c = TestProfile::new().open(false).await;
+    let (person, _) = UserKeys::create();
+    let invite = add_invite(&a, Role::Member, now_ms() + EXPIRY_MS).await;
+    let joined = request(&b, &invite, &person, "Returning");
+    a.execute(accept(&joined)).await.unwrap();
+    let state = a.host().unwrap().profile().state().unwrap();
+    let user = &state.controls.bindings[&person.id()];
+    let workspace = a.status().workspace_id.unwrap();
+    let (member, grant) = a
+        .app
+        .store
+        .write(|w| {
+            let row = w.first(Table::Members, &[("workspaceId", json!(workspace)), ("userId", json!(user))])?.unwrap();
+            let member = row["_id"].as_str().unwrap().to_owned();
+            let grant = w.insert(Table::McpGrants, fields(json!({"userId":user,"memberId":member})))?;
+            Ok((member, grant))
+        })
+        .unwrap();
+    let removed = crate::sync_host::dispatch_rpc(
+        a.app.clone(),
+        a.app.identity.clone(),
+        json!({
+            "calls":[{"kind":"mutation","path":"members:remove","args":{"memberId":member}}]
+        }),
+    )
+    .await;
+    assert_eq!(removed["results"][0]["status"], "success", "{removed}");
+    let revoked = a.app.store.read(|r| r.get(Table::McpGrants, &grant)).unwrap().unwrap();
+    assert!(revoked["revokedAt"].is_number());
+
+    let invite = add_invite(&a, Role::Member, now_ms() + EXPIRY_MS).await;
+    let rejoining = request(&c, &invite, &person, "Returning");
+    a.execute(accept(&rejoining)).await.unwrap();
+    let state = a.host().unwrap().profile().state().unwrap();
+    assert!(state.live_device(&joined.device.card.device).is_none());
+    assert!(state.live_device(&rejoining.device.card.device).is_some());
+    assert_eq!(&state.controls.bindings[&person.id()], user);
+    a.app
+        .store
+        .read(|r| {
+            assert!(r.get(Table::Members, &member)?.unwrap()["removed"].is_null());
+            assert_eq!(r.get(Table::McpGrants, &grant)?.unwrap(), revoked);
+            Ok(())
+        })
+        .unwrap();
+    for shell in [&a, &b, &c] {
+        shell.shutdown().await.unwrap();
+    }
 }

@@ -617,7 +617,7 @@ async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts(
     let who = call(&f.b, "query", "users:me", json!({})).await;
     let user = who["value"]["_id"].as_str().unwrap();
     let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
-    let (member, name) = (&member["_id"], &member["name"]);
+    let member = &member["_id"];
     let folder = call(&f.a, "mutation", "folders:create", json!({"projectId":f.project,"name":"Shared folder"})).await
         ["value"]
         .clone();
@@ -636,7 +636,7 @@ async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts(
         (&f.a, "folders:setAccess", json!({"folderId":folder,"members":[member]})),
     ] {
         let body = json!({"calls":[{"kind":"mutation", "path":path, "args":args}]});
-        let results = if matches!(path, "members:remove" | ACCESS_PATH) {
+        let results = if matches!(path, "members:remove" | "members:leave" | ACCESS_PATH) {
             // The normal mutation still refuses cutless changes even on the owner.
             crate::rpc::handle_as(app.clone(), app.identity.clone(), body).await
         } else {
@@ -650,29 +650,6 @@ async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts(
             );
         }
     }
-    let key = "test-cutless-member-agent";
-    let ctx = Ctx::new(&f.a, &f.a.identity);
-    f.a.store
-        .write(|w| {
-            let owner = crate::access::require_member(&ctx, w, &f.workspace)?;
-            w.insert(
-                Table::ApiKeys,
-                crate::functions::fields(json!({
-                    "workspaceId":f.workspace,"createdBy":owner["_id"],"label":"Removal guard agent",
-                    "tokenHash":crate::functions::sha256_hex(key),"perms":crate::access::Perms::ALL_EDIT
-                })),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let agent = "codex@revocation";
-    use crate::functions::agent_dispatch::tests::agent_tool;
-    assert_eq!(agent_tool(&f.a, key, agent, "checkin", json!({})).await.0, 200);
-    let (_, removal) = agent_tool(&f.a, key, agent, "member_remove", json!({"member":name,"confirm":name})).await;
-    assert_eq!(
-        removal["error"],
-        json!({"code":"unavailable","message":"Removing a shared member requires signed stream cuts"})
-    );
     assert_eq!(f.ah.profile().state().unwrap().heads, before.heads);
     assert!(f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).is_ok());
     assert!(f

@@ -280,12 +280,23 @@ pub(super) fn member_access(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verifi
 
 // TS: hub/convex/agentApi.ts:2432 (member_remove)
 pub(super) fn member_remove(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
-    let target = other_member(w, me, a)?;
+    let target = confirmed_removal_target(w, me, a)?;
+    remove_member_for(ctx, w, me, &target)?;
+    Ok(plain(json!({ "ok": true, "removed": target["name"] })))
+}
+
+fn confirmed_removal_target(r: &Read, me: &Doc, a: &Args) -> AppResult<Doc> {
+    let target = other_member(r, me, a)?;
     if js_trim(need_max(a, "confirm", 100)?) != str_of(&target, "name") {
         return Err(bad(format!("Type {} as confirm to remove them", str_of(&target, "name"))));
     }
-    remove_member_for(ctx, w, me, &target)?;
-    Ok(plain(json!({ "ok": true, "removed": target["name"] })))
+    Ok(target)
+}
+
+pub(crate) fn authorize_removal_target(ctx: &Ctx, r: &Read, me: &Doc, args: &Value) -> AppResult<Doc> {
+    let target = confirmed_removal_target(r, me, &super::args_of(args))?;
+    crate::functions::members::validate_remove_member_for(ctx, r, me, &target)?;
+    Ok(target)
 }
 
 // TS: hub/convex/agentApi.ts:2440 (workspace_update)

@@ -3,7 +3,11 @@ use super::*;
 use krnl_identity::{DeviceId, Hash32};
 use krnl_sync::profile::RemovalTarget;
 
+pub(super) mod agent;
+pub(super) mod batch;
+
 pub(super) const PATH: &str = "members:remove";
+pub(super) const LEAVE_PATH: &str = "members:leave";
 
 impl SyncHost {
     pub(crate) fn remove_shared_member(&self, identity: &Identity, args: Value, op: Option<&str>) -> AppResult<Value> {
@@ -21,17 +25,15 @@ impl SyncHost {
             }
         }
         self.sync
-            .author_removal(|state| {
+            .author_membership_ends(|state| {
                 let workspace = self.removal_owner(&ctx, state)?;
-                let user = app.store.read(|r| {
+                Ok(app.store.read(|r| {
                     let member = crate::functions::validate_member_remove(&ctx, r, args)?;
                     ensure!(member["workspaceId"] == workspace, AppError::forbidden());
-                    member["userId"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| AppError::app("unavailable", "This member has no signed principal").into())
-                })?;
-                Ok(RemovalTarget::Member(signed_user(state, &user)?))
+                    let mut selected = batch::Selection::default();
+                    selected.add(state, &member)?;
+                    selected.targets(state)
+                })?)
             })
             .map_err(crate::rpc::app_error)?;
         self.policy.publish(Scopes::default())?;
@@ -45,6 +47,54 @@ impl SyncHost {
                 w.conn().execute("delete from receipts where at < ?1", [at - 86_400_000.0])?;
                 Ok(())
             })?;
+        }
+        Ok(Value::Null)
+    }
+
+    pub(super) fn leave_on_authority(
+        &self,
+        app: &App,
+        peer: EndpointId,
+        epoch: u64,
+        op: Option<&str>,
+        args: Value,
+    ) -> AppResult<Value> {
+        let mut receipt_owner = None;
+        self.sync
+            .author_removals(|state| {
+                let (pin, workspace) = authority(state)?;
+                let local = self.profile.device.id();
+                ensure!(pin.device == local.0 .0 && pin.epoch == epoch, authority_unavailable());
+                let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
+                let (user, row) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
+                let role = state.member(&user).ok_or(AppError::Unauthenticated)?.role;
+                let owner = format!("signed-leave:{}", hex::encode(device.card.device.0 .0));
+                let replay = app.store.read(|r| {
+                    let member = peer_member(r, workspace, row)?;
+                    ensure!(member["role"] == json!(role_name(role)), AppError::Unauthenticated);
+                    if op.map_or(Ok(false), |op| member_receipt(r, &owner, op, LEAVE_PATH))? {
+                        return Ok(true);
+                    }
+                    let ctx = Ctx::new(app, &app.identity).with_signed_user(row);
+                    let member = crate::functions::validate_leave(&ctx, r, args)?;
+                    ensure!(member["workspaceId"] == workspace, AppError::forbidden());
+                    ensure!(
+                        device.card.device != local
+                            && !state.devices.get(&local).is_some_and(|device| device.card.user == user),
+                        AppError::app("unavailable", "Hand off authority before leaving this workspace")
+                    );
+                    Ok(false)
+                })?;
+                if replay {
+                    return Ok(Vec::new());
+                }
+                receipt_owner = Some(owner);
+                Ok(vec![RemovalTarget::Member(user)])
+            })
+            .map_err(crate::rpc::app_error)?;
+        self.policy.publish(Scopes::default())?;
+        if let Some(owner) = receipt_owner {
+            save_member_change(app, MemberChange::default(), &owner, LEAVE_PATH, op)?;
         }
         Ok(Value::Null)
     }

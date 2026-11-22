@@ -70,3 +70,173 @@ async fn sync_project_grant_reduction_projects_view_on_both_profiles() {
     assert_eq!(denied["results"][0]["status"], "error", "{denied}");
     f.stop().await;
 }
+
+#[tokio::test]
+async fn sync_role_and_wide_grant_changes_keep_the_project_grant_and_are_retryable() {
+    let f = Enrolled::new().await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let member_id = &member["_id"];
+
+    let grant = |issues| json!({"issues":issues,"chat":"none","docs":"none","boards":"none","agents":"none"});
+    call(&f.a, "mutation", ACCESS_PATH, json!({"memberId":member_id,"projectId":f.project,"perms":grant("view")}))
+        .await;
+    call(&f.a, "mutation", ACCESS_PATH, json!({"memberId":member_id,"perms":grant("edit")})).await;
+    pull(&f.bh, &f.a_address).await;
+    let principal = |app: &App| app.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let perm = |app: &App, project: Option<&str>| {
+        let member = principal(app);
+        app.store.read(|r| Ok(crate::access::granted_perms(r, &member, project)?.issues)).unwrap()
+    };
+    assert_eq!(perm(&f.b, None), crate::access::Level::Edit);
+
+    call(&f.a, "mutation", ROLE_PATH, json!({"memberId":member_id,"role":"admin"})).await;
+    pull(&f.bh, &f.a_address).await;
+    assert_eq!(principal(&f.b)["role"], "admin");
+    call(&f.a, "mutation", ACCESS_PATH, json!({"memberId":member_id,"perms":null})).await;
+
+    let body = json!({"calls":[{"kind":"mutation","path":ROLE_PATH,"opId":"lower-role-id-0001",
+        "args":{"memberId":member_id,"role":"member"}}]});
+    let first = dispatch_rpc(f.a.clone(), f.a.identity.clone(), body.clone()).await;
+    assert_eq!(first["results"][0]["status"], "success", "{first}");
+    let entries = f.ah.profile().entries().unwrap();
+    assert_eq!(dispatch_rpc(f.a.clone(), f.a.identity.clone(), body).await, first);
+    assert_eq!(f.ah.profile().entries().unwrap(), entries);
+    pull(&f.bh, &f.a_address).await;
+    assert_eq!(principal(&f.b)["role"], "member");
+    assert_eq!(perm(&f.b, None), crate::access::Level::None);
+    assert_eq!(perm(&f.b, Some(&f.project)), crate::access::Level::View);
+
+    let state =
+        signed_state(f.bh.profile(), &TypedRowId::new(Table::Workspaces, f.workspace.clone()).unwrap()).unwrap();
+    let address = PolicyAddress { place: ControlPlace::Project(f.project.clone()), feature: ControlFeature::Issues };
+    let policy = &state.controls.policies[&address];
+    assert_eq!(state.scope_right(&f.bh.profile().device.id(), &address, policy.epoch), Some(ScopeRight::View));
+    assert!(state.controls.cuts.keys().any(|cut| cut.address == address && cut.device == f.bh.profile().device.id()));
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn sync_bulk_removal_replays_its_result_and_projects_credential_teardown_on_both_cores() {
+    let f = Enrolled::new().await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let id = member["_id"].as_str().unwrap();
+    let seed = |app: &App| {
+        app.store
+            .write(|w| {
+                w.project_locally(|w| {
+                    let key = w.insert(
+                        Table::ApiKeys,
+                        crate::functions::fields(json!({
+                            "workspaceId":f.workspace,"createdBy":id,"revoked":false
+                        })),
+                    )?;
+                    let mcp = w.insert(
+                        Table::McpGrants,
+                        crate::functions::fields(json!({
+                            "workspaceId":f.workspace,"userId":user,"memberId":id
+                        })),
+                    )?;
+                    let site = w.insert(Table::SiteConnections, crate::functions::fields(json!({"memberId":id})))?;
+                    let run = w.insert(
+                        Table::Runs,
+                        crate::functions::fields(json!({
+                            "workspaceId":f.workspace,"deviceKeyId":key,"status":"running","tokenHash":"local-token"
+                        })),
+                    )?;
+                    Ok((key, mcp, site, run))
+                })
+            })
+            .unwrap()
+    };
+    let a = seed(&f.a);
+    let b = seed(&f.b);
+    let gone = new_id(Table::Members);
+    let request = json!({"calls":[{"kind":"mutation","path":"members:removeMany","opId":"sync-bulk-removal-01",
+        "args":{"workspaceId":f.workspace,"memberIds":[id,gone,id]}}]});
+    let first = dispatch_rpc(f.a.clone(), f.a.identity.clone(), request.clone()).await;
+    assert_eq!(first["results"][0]["value"], json!({"done":1,"skipped":[{"id":gone,"reason":"gone"}]}), "{first}");
+    let entries = f.ah.profile().entries().unwrap();
+    assert_eq!(dispatch_rpc(f.a.clone(), f.a.identity.clone(), request).await, first);
+    assert_eq!(f.ah.profile().entries().unwrap(), entries);
+    f.bh.pull_next(f.a_address.clone()).await.unwrap();
+    for (app, (key, mcp, site, run)) in [(&f.a, a), (&f.b, b)] {
+        app.store
+            .read(|r| {
+                assert_eq!(r.get(Table::ApiKeys, &key)?.unwrap()["revoked"], true);
+                let mcp = r.get(Table::McpGrants, &mcp)?.unwrap();
+                assert!(mcp["revokedAt"].is_number());
+                assert_eq!(mcp["revokedAt"], r.get(Table::SiteConnections, &site)?.unwrap()["revokedAt"]);
+                let run = r.get(Table::Runs, &run)?.unwrap();
+                assert_eq!(run["status"], "failed");
+                assert!(run["tokenHash"].is_null());
+                assert_eq!(run["endedAt"], mcp["revokedAt"]);
+                Ok(())
+            })
+            .unwrap();
+    }
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn sync_agent_member_remove_confirms_the_name_and_has_a_durable_receipt() {
+    use crate::functions::agent_dispatch::tests::agent_tool;
+    let f = Enrolled::new().await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let name = &member["name"];
+    let key = "test-signed-member-remover";
+    let agent = "codex@revocation";
+    let ctx = Ctx::new(&f.a, &f.a.identity);
+    f.a.store
+        .write(|w| {
+            let owner = crate::access::require_member(&ctx, w, &f.workspace)?;
+            w.insert(
+                Table::ApiKeys,
+                crate::functions::fields(json!({
+                    "workspaceId":f.workspace,"createdBy":owner["_id"],"label":"Removal agent",
+                    "tokenHash":crate::functions::sha256_hex(key),"perms":crate::access::Perms::ALL_EDIT
+                })),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(agent_tool(&f.a, key, agent, "checkin", json!({})).await.0, 200);
+    let rejected = agent_tool(&f.a, key, agent, "member_remove", json!({"member":name,"confirm":"Another name"})).await;
+    assert_eq!(rejected.0, 400);
+    let args = json!({"member":name,"confirm":name});
+    let first = agent_tool(&f.a, key, agent, "member_remove", args.clone()).await;
+    assert_eq!(first.0, 200, "{}", first.1);
+    let entries = f.ah.profile().entries().unwrap();
+    assert_eq!(agent_tool(&f.a, key, agent, "member_remove", args).await, first);
+    assert_eq!(f.ah.profile().entries().unwrap(), entries);
+    f.bh.pull_next(f.a_address.clone()).await.unwrap();
+    assert!(f.b.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).is_err());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn sync_member_can_leave_but_cannot_leave_for_another_workspace() {
+    let f = Enrolled::new().await;
+    f.ah.stop().await.unwrap();
+    let address = f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    pull(&f.bh, &address).await;
+    let denied = dispatch_rpc(
+        f.b.clone(),
+        f.b.identity.clone(),
+        json!({
+            "calls":[{"kind":"mutation","path":"members:leave","args":{"workspaceId":new_id(Table::Workspaces)}}]
+        }),
+    )
+    .await;
+    assert_eq!(denied["results"][0]["status"], "error");
+    let user = call(&f.b, "query", "users:me", json!({})).await["value"]["_id"].as_str().unwrap().to_owned();
+    assert!(call(&f.b, "mutation", "members:leave", json!({"workspaceId":f.workspace})).await["value"].is_null());
+    f.bh.pull_next(address).await.unwrap();
+    assert!(f.b.store.read(|r| Ok(peer_member(r, &f.workspace, &user)?)).is_err());
+    f.stop().await;
+}
