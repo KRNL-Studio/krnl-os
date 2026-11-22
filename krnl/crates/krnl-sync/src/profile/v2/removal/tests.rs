@@ -190,3 +190,43 @@ async fn offline_removed_endpoint_receives_only_missing_causal_controls() {
     b.shutdown().await.unwrap();
     a.shutdown().await.unwrap();
 }
+
+#[test]
+fn authored_downgrade_caps_old_writers_and_still_serves_the_new_epoch_to_viewers() {
+    let f = Fixture::new(true);
+    let row = f.issue(&f.b_profile, "before downgrade");
+    f.b.seal_outbox().unwrap();
+    let stream = f.stream(&f.b_profile);
+    transfer_route(&f.b, &f.a, V2HistoryRoute::Batch(stream.clone())).unwrap();
+    let cut = f.a.db().v2_accepted_head(&stream).unwrap();
+    f.b_profile.store.write(|w| {
+        w.patch(Table::Issues, &row, doc(json!({"title":"outside downgrade cut"})))?;
+        Ok(())
+    }).unwrap();
+    f.b.seal_outbox().unwrap();
+
+    let address = v2_address(&f.issues);
+    let b = f.b_profile.device.id();
+    let choose = |state: &State| {
+        let mut policy = state.controls.policies[&address].clone();
+        policy.grants.insert(state.live_device(&b).unwrap().0.card.user, ScopeRight::View);
+        Ok(vec![policy])
+    };
+    assert!(f.a.author_scope_reduction(choose).unwrap());
+    assert!(!f.a.author_scope_reduction(choose).unwrap());
+    transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+    assert_eq!(f.b.db().v2_accepted_head(&stream).unwrap(), cut);
+    assert_eq!(f.b_profile.store.read(|r| r.get(Table::Issues, &row)).unwrap().unwrap()["title"], "before downgrade");
+    assert!(f.b_profile.store.write(|w| {
+        w.patch(Table::Issues, &row, doc(json!({"title":"viewers cannot write"})))?;
+        Ok(())
+    }).is_err());
+
+    let scope = Scope { epoch: 2, ..f.issues.clone() };
+    transfer_route(&f.a, &f.b, V2HistoryRoute::Key(scope.clone(), b)).unwrap();
+    let shared = f.issue(&f.a_profile, "fresh epoch");
+    f.a.seal_outbox().unwrap();
+    let stream = V2Stream { scope, author: f.a_profile.device.id() };
+    transfer_route(&f.a, &f.b, V2HistoryRoute::Batch(stream)).unwrap();
+    assert_eq!(f.b_profile.store.read(|r| r.get(Table::Issues, &shared)).unwrap().unwrap()["title"], "fresh epoch");
+}

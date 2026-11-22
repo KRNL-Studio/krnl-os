@@ -3,6 +3,8 @@ use super::*;
 use crate::scope::v2_stream;
 use crate::store::{RemovalIntent, RemovalRotation, V2_ROUND_ITEMS};
 
+mod reduction;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalTarget {
     Member(UserId),

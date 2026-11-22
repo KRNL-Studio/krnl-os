@@ -70,7 +70,10 @@ withdrawn when remaining devices receive the removal. A former device can still
 receive its own signed removal and the missing signed entries needed to verify
 it. Once that arrives, its profile reports `removed` and stops accepting app
 requests. Send device revocation to the pinned owner; revoking that device itself
-requires an authority handoff first.
+requires an authority handoff first. The pinned authority can also lower a
+project feature grant through `members:setAccess`. Losing edit access cuts
+the affected streams and advances the epoch. A viewer can still receive the
+new epoch, and a member with no grant is excluded from it.
 
 Admission can return these additional errors.
 

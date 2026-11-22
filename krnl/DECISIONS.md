@@ -11,7 +11,8 @@ The profile signs the accepted batch heads, advances the affected policy epochs
 and commits the removal with replacement wraps for remaining readers. A former
 endpoint can pull its own effective removal and the signed ancestors needed to
 verify it. Each remaining core withdraws contributions outside the signed cut.
-Standalone membership calls retain their existing results.
+Shared project feature downgrades use policy cuts and the same epoch publication
+transaction. Standalone membership calls retain their existing results.
 
 ## 22 Nov 2026: attachment metadata and parts travel under verified scope
 
