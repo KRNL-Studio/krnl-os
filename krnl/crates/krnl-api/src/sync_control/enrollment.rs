@@ -159,6 +159,9 @@ impl ProfileControl {
             return Ok(json!({}));
         }
         let mut session = self.session.lock().await;
+        if session.settings.backup_restoring {
+            return Err(CONFLICT);
+        }
         // Keep application writes out of source and replica installation. The store also
         // checks the snapshot head when a scheduler write changes the source underneath it.
         let _requests = if matches!(

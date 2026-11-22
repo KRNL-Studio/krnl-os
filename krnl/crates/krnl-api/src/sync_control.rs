@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 
 use crate::{sync_host::SyncHost, App, Identity};
 
+mod backup_controls;
 mod backup_tasks;
 mod enrollment;
 
@@ -66,6 +67,10 @@ struct Settings {
     opted_in: bool,
     paused: bool,
     left: bool,
+    #[serde(default)]
+    backup_restoring: bool,
+    #[serde(default)]
+    backup_restored: bool,
     #[serde(default)]
     workspace: Option<krnl_identity::WorkspaceId>,
     #[serde(default)]
@@ -184,7 +189,7 @@ impl Control {
             workspace_id: None,
             person_id: None,
             user_id: None,
-            active: !settings.left && settings.workspace.is_none(),
+            active: !settings.left && !settings.backup_restoring && settings.workspace.is_none(),
         });
         let control = Arc::new(Self {
             app,
@@ -199,7 +204,8 @@ impl Control {
         });
         {
             let mut session = control.session.lock().await;
-            if control.host.is_some() {
+            control.resume_backup_shell(&mut session.settings)?;
+            if control.host.is_some() && !session.settings.backup_restoring {
                 let job = control.clone();
                 let mut settings = session.settings.clone();
                 session.settings = tokio::task::spawn_blocking(move || {
@@ -498,6 +504,7 @@ impl Control {
         let app_routes = crate::router(self.app.clone()).layer(middleware::from_fn_with_state(self.clone(), guard));
         let controls = Router::new()
             .route("/api/sync", post(control_request))
+            .route("/api/backup", post(backup_controls::request))
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(self.app.clone(), crate::local_only))

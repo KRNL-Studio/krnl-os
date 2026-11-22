@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
+import { SettingsBackup } from '@/backup/SettingsBackup';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
@@ -47,17 +48,17 @@ function draftFor(getToken: GetSyncToken, workspaceId: string) {
   return draft;
 }
 
-export function SettingsSync({ workspace }: { workspace?: Workspace }) {
+export function SettingsSync({ workspace, showBackup = false }: { workspace?: Workspace; showBackup?: boolean }) {
   const { deviceSync, getAccessToken } = useAuth();
   const { state } = useLocation();
   const back = (state as { returnTo?: string } | null)?.returnTo ?? '/welcome';
   if (!deviceSync) return null;
-  return <SyncPanel key={workspace?.id ?? ''} getToken={getAccessToken} workspace={workspace} back={back} />;
+  return <SyncPanel key={workspace?.id ?? ''} getToken={getAccessToken} workspace={workspace} back={back} showBackup={showBackup} />;
 }
 
 type StatusRead = { status?: SyncStatus; error?: string };
 
-function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; workspace?: Workspace; back: string }) {
+function SyncPanel({ getToken, workspace, back, showBackup }: { getToken: GetSyncToken; workspace?: Workspace; back: string; showBackup: boolean }) {
   const workspaceId = workspace?.id ?? '';
   const [draft] = useState(() => draftFor(getToken, workspaceId));
   const saved = useSyncExternalStore(draft.subscribe, draft.get);
@@ -219,6 +220,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
     <AuthFrame className="max-w-lg">
       <div className="mb-6"><AuthHeading title="Settings" mark={false} /></div>
       {content}
+      {showBackup && <SettingsBackup />}
       <Button variant="outline" render={<Link to={back} />}>{back === '/welcome' ? 'Back to welcome' : 'Back'}</Button>
     </AuthFrame>
   );

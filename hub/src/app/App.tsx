@@ -113,7 +113,7 @@ export function App() {
     return listenForDesktopMenu(() => { void navigate('/settings', { state: { returnTo: pathname } }); });
   }, [deviceSync, navigate, pathname]);
   if (deviceSync && pathname === '/settings')
-    return <Suspense fallback={<Loading />}><LocalSettings /></Suspense>;
+    return <Suspense fallback={<Loading />}><LocalSettings showBackup /></Suspense>;
   if (isAuthenticated) return <SignedIn />;
   if (isLoading && !(pathname === '/' && !hasSession())) return <Loading />;
   return <SignedOut />;
