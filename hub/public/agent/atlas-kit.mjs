@@ -186,14 +186,21 @@ export async function recordInstalledKit(cfg, opts = {}) {
 }
 
 /** Download, verify and swap in the kit a manifest from checkForUpdate describes, then record
- *  its version. Throws, with the current kit untouched, if anything does not match. If a rename
+ *  its version. The synchronous beforeCommit guard can discard a superseded download.
+ *  Throws, with the current kit untouched, if anything does not match. If a rename
  *  fails part way, it throws with `partial` set and the journal left for the next try. */
 export async function applyUpdate(cfg, manifest, opts = {}) {
   const dir = dirOf(opts);
   const fetchImpl = opts.fetch ?? fetch;
   const rename = opts.rename ?? fs.renameSync; // tests stand in one that fails part way
-  // Finish an interrupted swap first, so this one starts from a whole kit.
-  recoverKit(dir);
+  // Finish an interrupted swap first, even when the press that started it has been superseded.
+  const recovered = recoverKit(dir);
+  if (recovered?.stuck.length) {
+    const err = new Error(`could not finish swapping ${recovered.stuck.join(', ')}`);
+    err.partial = true;
+    throw err;
+  }
+  if (recovered?.version === manifest.version) return { version: manifest.version, changed: recovered.renamed };
   const base = String(cfg.url).replace(/\/+$/, '');
   const names = Object.keys(manifest.files);
   if (!names.length || names.some((n) => !FILE_NAME.test(n))) throw new Error('kit.json names no usable files');
@@ -219,6 +226,10 @@ export async function applyUpdate(cfg, manifest, opts = {}) {
   } catch (e) {
     for (const name of staged) fs.rmSync(path.join(dir, `${name}.new`), { force: true });
     throw e;
+  }
+  if (opts.beforeCommit && !opts.beforeCommit()) {
+    for (const name of staged) fs.rmSync(path.join(dir, `${name}.new`), { force: true });
+    return { superseded: true };
   }
   if (staged.length) {
     // The runner last: until it is swapped, a restart runs the runner that finishes the swap from the journal.

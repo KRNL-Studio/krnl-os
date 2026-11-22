@@ -1,5 +1,5 @@
 import { Fragment, useState } from 'react';
-import { useMutation } from 'convex/react';
+import { useMutation, useQuery } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
 import { toast } from 'sonner';
 import { formatDistanceToNowStrict } from 'date-fns';
@@ -8,6 +8,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { OptionSelect } from '@/components/OptionSelect';
 import { useWorkspace } from '@/shell/workspace';
@@ -33,41 +34,57 @@ function usageText(a: Device['access']) {
 
 export function DeviceRunLimits({ device, members }: { device: Device; members: Member[] }) {
   const w = useWorkspace();
-  if (device.revoked) return <HeldRuns device={device} />;
   if (!device.settings) {
     return <div className="px-3 pb-3 text-xs text-muted-foreground">
       <p>Owned by {device.ownerName} · {usageText(device.access)} in the last 24 hours</p>
       <p className="mt-1">{device.access.reason ?? 'You may start runs on this device where you have agent access.'}</p>
     </div>;
   }
-  return <>
-    <HeldRuns device={device} />
-    <OwnerLimits key={JSON.stringify(device.settings)} device={device} people={members.filter((m) => m.member.kind === 'human' && m.member._id !== w.me._id)} />
-  </>;
+  return <OwnerLimits key={JSON.stringify(device.settings)} device={device} people={members.filter((m) => m.member.kind === 'human' && m.member._id !== w.me._id)} />;
 }
 
-const RELEASE_WARNING = 'Only release if no run is still going on this device. Releasing tells KRNL OS that nothing this run started is left running there, and lifts the limits it puts on the device.';
+const RELEASE_WARNING = 'Confirm that nothing started by the selected runs is still going on this device. Releasing lifts the limits those runs put on the device.';
+type Hold = FunctionReturnType<typeof api.runLimits.releaseHolds>['runs'][number];
 
-/** Runs the device owner can release. */
-function HeldRuns({ device }: { device: Device }) {
+export function HeldRuns({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
+  const [pages, setPages] = useState<string[]>([]);
+  const page = useQuery(api.runLimits.releaseHolds, { workspaceId, cursor: pages[pages.length - 1] });
+  if (!pages.length && !page?.runs.length && !page?.cursor) return null;
+  const devices = new Map<Id<'apiKeys'>, Hold[]>();
+  for (const run of page?.runs ?? []) {
+    const holds = devices.get(run.keyId);
+    if (holds) holds.push(run);
+    else devices.set(run.keyId, [run]);
+  }
+  const next = page?.cursor;
+  return <section className="mt-6" aria-label="Held runs">
+    <h2 className="mb-2 text-base font-semibold">Held runs</h2>
+    <p className="mb-2 text-xs text-muted-foreground">Only release a run once everything it started has stopped.</p>
+    {!page ? <p role="status" className="text-xs text-muted-foreground">Loading held runs…</p> :
+      !page.runs.length ? <p className="text-xs text-muted-foreground">No releasable runs on this page.</p> : null}
+    {[...devices].map(([key, runs]) => <DeviceHolds key={key} runs={runs} />)}
+    {(pages.length > 0 || next) ? <div className="mt-2 flex gap-2">
+      {pages.length > 0 && <Button type="button" variant="outline" size="sm" onClick={() => setPages((p) => p.slice(0, -1))}>Previous</Button>}
+      {next && <Button type="button" variant="outline" size="sm" onClick={() => setPages((p) => [...p, next])}>Next</Button>}
+    </div> : null}
+  </section>;
+}
+
+function DeviceHolds({ runs }: { runs: Hold[] }) {
   const release = useMutation(api.runs.release);
   const releaseAll = useMutation(api.runs.releaseDevice);
-  const held = device.held;
-  if (!held || (!held.unreadable && held.runs.length === 0)) return null;
+  const { keyId, device, disconnected } = runs[0];
   const ask = (what: string) =>
     confirmAction({ title: `Release ${what}?`, description: RELEASE_WARNING, confirmLabel: 'Release', destructive: true });
-  return <div className="space-y-2 border-t border-border/70 px-3 py-3 text-xs">
-    <p className="text-base font-medium">Held to runs</p>
-    <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once everything it started has ended. If its runner was stopped or killed, it stays until you release it.</p>
-    <p className="text-muted-foreground">Only release a run once nothing it started is still going on this device.</p>
-    {held.unreadable && <p className="text-destructive">More runs may be held here. Release all handles them a batch at a time.</p>}
+  return <Card className="mb-2 space-y-2 px-3 py-3 text-xs">
+    <h3 className="text-base font-medium">{device}{disconnected && ' · Disconnected'}</h3>
     <ul className="divide-y divide-border/70">
-      {held.runs.map((r) => <li key={r.runId} className="flex items-center gap-2 py-2">
+      {runs.map((r) => <li key={r.runId} className="flex items-center gap-2 py-2">
         <span className="min-w-0 flex-1">
           <span className="block truncate font-medium">{r.agent}</span>
           <span className="block text-muted-foreground">
             <Facts items={[
-              `started by ${r.foreign ? r.startedBy : 'you'}`,
+              `started by ${r.startedBy}`,
               r.status,
               r.quiet && `runner quiet since ${formatDistanceToNowStrict(r.heardAt, { addSuffix: true })}`,
               r.foreign && 'narrows this device',
@@ -76,13 +93,14 @@ function HeldRuns({ device }: { device: Device }) {
         </span>
         <Button type="button" variant="outline" size="sm" onClick={async () => {
           if (await ask(`${r.agent}'s run, started by ${r.startedBy}`)) void release({ runId: r.runId }).then(() => toast.success('Run released'), (e) => toast.error(errorText(e)));
-        }} aria-label={rowAction('Release', `${r.agent}, started by ${r.foreign ? r.startedBy : 'you'}`)}>Release</Button>
+        }} aria-label={rowAction('Release', `${r.agent}, started by ${r.startedBy}`)}>Release</Button>
       </li>)}
     </ul>
-    {(held.unreadable || held.runs.length > 1) && <Button type="button" variant="outline" size="sm" onClick={async () => {
-      if (await ask(`every run held on ${device.label}`)) void releaseAll({ keyId: device.keyId }).then((n) => toast.success(`${n} ${n === 1 ? 'run' : 'runs'} released`), (e) => toast.error(errorText(e)));
-    }}>Release all</Button>}
-  </div>;
+    {runs.length > 1 && <Button type="button" variant="outline" size="sm" onClick={async () => {
+      const runIds = runs.map((r) => r.runId);
+      if (await ask(`these ${runIds.length} runs on ${device}`)) void releaseAll({ keyId, runIds }).then((n) => toast.success(`${n} ${n === 1 ? 'run' : 'runs'} released`), (e) => toast.error(errorText(e)));
+    }}>Release all shown</Button>}
+  </Card>;
 }
 
 /** Short facts joined by middle dots, each kept whole, so a line never starts with a dot. */

@@ -525,16 +525,23 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
     let channel = &found.ok_or_else(|| AppError::app("not_found", "No such channel"))?;
     need_comment(ctx, w, me, channel, "channel")?;
     not_archived(channel)?;
-    // A post about an issue goes nowhere wider than the issue: its words would reach people its folder keeps out.
+    // Keep the words of a post about an issue inside its project and folder audience.
     if let Some(issue_id) = &a.issue_id {
         let ac = access(ctx, w, me);
         let issue = w.get(Table::Issues, issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
-        let issue_folder = match issue.map(|i| Place::of(&i).folder_id) {
-            Some(folder) if ac.open(folder.as_deref())? => folder,
+        let issue_place = match issue.as_ref().map(Place::of) {
+            Some(place) if ac.open(place.folder_id.as_deref())? => place,
             _ => return Err(AppError::app("not_found", "No such issue")),
         };
+        let channel_place = Place::of(channel);
+        if issue_place.project_id != channel_place.project_id {
+            return Err(AppError::app(
+                "bad_request",
+                "Post about the issue in a channel in its project, or comment on the issue.",
+            ));
+        }
         let folders = ac.folders()?;
-        if widens(&folders, issue_folder.as_deref(), Place::of(channel).folder_id.as_deref()) {
+        if widens(&folders, issue_place.folder_id.as_deref(), channel_place.folder_id.as_deref()) {
             return Err(AppError::app(
                 "bad_request",
                 "That issue is in a folder fewer people can see than this channel. Post about it in a channel in its folder, or comment on the issue.",

@@ -58,6 +58,7 @@ type FakeHubOptions = {
   launchDelay?: number;
   cancelPendingLaunch?: boolean;
   update?: () => number | null;
+  pollsFail?: boolean;
   onClaim?: (call: Call) => void;
 };
 
@@ -66,7 +67,7 @@ type FakeHubOptions = {
  *  secret; with `old`, it cannot grant launch authorisation). A claim with a nonce wins once: the same nonce
  *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
  *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
-async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, recover = () => false, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, cancelPendingLaunch = false, update = () => null, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
+async function fakeHub({ old = false, noToken = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, dropReports = 0, recover = () => false, loseLaunch = false, rejectKey = () => false, cancelled = () => false, launchDelay = 0, cancelPendingLaunch = false, update = () => null, pollsFail = false, onClaim = (_c: Call) => {} }: FakeHubOptions = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const winner = new Map<unknown, unknown>();
@@ -84,6 +85,11 @@ async function fakeHub({ old = false, noToken = false, owner = false, id = `runn
         return;
       }
       let result: unknown = {};
+      if (b.action === 'runner_poll' && pollsFail) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Polling unavailable' } }));
+        return;
+      }
       if (b.action === 'runner_poll') {
         const next = ids.find((i) => !claimed.has(i));
         result = { runs: next ? [{ id: next, agent: 'fake@testbox', prompt: 'hello' }] : [], cancelled: cancelled() ? [id] : [], update: update() };
@@ -343,6 +349,30 @@ test.skipIf(!['linux', 'darwin'].includes(process.platform))('a reused runner PI
   }
 });
 
+test('launch recovery retries while polling fails (KOB-416)', async () => {
+  let attempts = 0;
+  const hub = await fakeHub({ ids: [], pollsFail: true, recover: (res) => {
+    if (++attempts > 1) return false;
+    res.writeHead(503, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Try recovery again' } }));
+    return true;
+  } });
+  const copy = kitCopy(hub.url, () => '');
+  const launches = path.join(copy.dir, '.agent.json.krnld', 'launches');
+  fs.mkdirSync(launches, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(launches, 'old.nonce.json'), JSON.stringify({
+    id: 'old', nonce: 'nonce', scope: null, owner: 2_147_483_647, url: hub.url, device: 'testbox',
+  }), { mode: 0o600 });
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => attempts >= 2 && runner.log.includes('The run is held.'), 3000);
+    expect(hub.calls.filter((c) => c.action === 'runner_poll')).toHaveLength(1);
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
 test('one poll examines a bounded batch of saved launches (KOB-416)', async () => {
   const hub = await fakeHub({ ids: [] });
   const copy = kitCopy(hub.url, () => '');
@@ -570,6 +600,61 @@ export async function applyUpdate(_cfg, manifest) {
   }
 });
 
+test('a failed newer Update refresh supersedes an in-flight download (KOB-483)', async () => {
+  let update = 1;
+  const hub = await fakeHub({ ids: [], update: () => update });
+  const copy = kitCopy(hub.url, () => '');
+  stubUpdateKit(copy.dir, `let checks = 0;
+export async function checkForUpdate() {
+  if (++checks > 1) throw Error('release refresh unavailable');
+  return { available: true, current: '1', latest: '2', manifest: { version: '2' } };
+}
+export async function applyUpdate(_cfg, manifest, opts) {
+  fs.writeFileSync(KIT_DIR + '/downloading', '');
+  while (!fs.existsSync(KIT_DIR + '/ready')) await new Promise((r) => setTimeout(r, 20));
+  const commit = opts?.beforeCommit?.() ?? true;
+  fs.writeFileSync(KIT_DIR + '/downloaded', '');
+  if (!commit) return { superseded: true };
+  fs.writeFileSync(KIT_DIR + '/applied', manifest.version);
+}`);
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => fs.existsSync(path.join(copy.dir, 'downloading')));
+    update = 2;
+    await until(() => runner.log.includes('release refresh unavailable'));
+    fs.writeFileSync(path.join(copy.dir, 'ready'), '');
+    await until(() => fs.existsSync(path.join(copy.dir, 'downloaded')));
+    expect(fs.existsSync(path.join(copy.dir, 'applied'))).toBe(false);
+    expect(fs.readFileSync(path.join(copy.dir, 'kit-request'), 'utf8')).toBe('-2');
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
+test('a failed Update acknowledgement is retried without another press (KOB-483)', async () => {
+  const hub = await fakeHub({ ids: [], update: () => 1 });
+  const copy = kitCopy(hub.url, () => '');
+  const marker = path.join(copy.dir, 'kit-request');
+  stubUpdateKit(copy.dir, `export async function checkForUpdate() {
+    fs.renameSync(KIT_DIR + '/kit-request', KIT_DIR + '/pending-press');
+    fs.mkdirSync(KIT_DIR + '/kit-request');
+    setImmediate(() => console.log('first check finished'));
+    return { available: false, current: '1' };
+  }`);
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => fs.existsSync(path.join(copy.dir, 'pending-press')));
+    expect(fs.readFileSync(path.join(copy.dir, 'pending-press'), 'utf8')).toBe('-1');
+    await until(() => runner.log.includes('first check finished'));
+    fs.rmdirSync(marker);
+    await until(() => fs.existsSync(marker) && fs.readFileSync(marker, 'utf8') === '1', 3000);
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+});
+
 test.skipIf(process.platform === 'win32')('a restart picks up a durable Update press whose check had not finished (KOB-480)', async () => {
   let update: number | null = 1;
   const hub = await fakeHub({ ids: [], update: () => update });
@@ -621,12 +706,35 @@ test.skipIf(process.platform === 'win32')('a saved Update press runs while an un
   }), { mode: 0o600 });
   const runner = startKit(copy, {}, false);
   try {
-    await until(() => fs.readFileSync(request, 'utf8') === '1' && reports(hub.calls).length >= 2, 5000);
+    await until(() => fs.readFileSync(request, 'utf8') === '1' && reports(hub.calls).length >= 2
+      && hub.calls.filter((c) => c.action === 'runner_poll').length >= 2, 5000);
     expect(fs.existsSync(path.join(copy.dir, 'checked'))).toBe(true);
     expect(fs.existsSync(saved)).toBe(true);
-    expect(hub.calls.filter((c) => c.action === 'runner_poll').length).toBeGreaterThanOrEqual(2);
   } finally {
     runner.p.kill('SIGKILL');
+    await runner.closed;
+  }
+});
+
+test('saved report replay retries while polling fails (KOB-480)', async () => {
+  const hub = await fakeHub({ ids: [], pollsFail: true, dropReports: 1 });
+  const copy = kitCopy(hub.url, () => '');
+  const dir = path.join(copy.dir, '.agent.json.krnld', 'reports');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const saved = path.join(dir, 'old.json');
+  fs.writeFileSync(saved, JSON.stringify({ id: 'old', url: hub.url, device: 'testbox',
+    report: { nonce: 'original', status: 'failed', tail: 'old report', retain: true },
+  }), { mode: 0o600 });
+  const runner = startKit(copy, {}, false);
+  try {
+    await until(() => !fs.existsSync(saved), 3000);
+    expect(reports(hub.calls).map((c) => c.args)).toEqual([
+      { id: 'old', nonce: 'original', status: 'failed', tail: 'old report', retain: true },
+      { id: 'old', nonce: 'original', status: 'failed', tail: 'old report', retain: true },
+    ]);
+    expect(hub.calls.filter((c) => c.action === 'runner_poll')).toHaveLength(1);
+  } finally {
+    runner.p.kill('SIGTERM');
     await runner.closed;
   }
 });
@@ -724,6 +832,37 @@ test("the MCP server in a run speaks with the run's token, never the key on disk
 });
 
 const reports = (calls: Call[]) => calls.filter((c) => c.action === 'run_update' && c.args.status);
+
+async function scopedSigpipe(standIn: boolean) {
+  const hub = await fakeHub({ owner: true });
+  const copy = kitCopy(hub.url, () => '');
+  const config = JSON.parse(fs.readFileSync(copy.config, 'utf8'));
+  config.agents.fake.cmd = ['/bin/sh', '-c', 'kill -PIPE $$'];
+  fs.writeFileSync(copy.config, JSON.stringify(config));
+  let env: Record<string, string> = { ATLAS_RUNNER_SCOPE: '1' };
+  if (standIn) {
+    const probe = path.join(copy.dir, 'platform.cjs');
+    fs.writeFileSync(probe, "Object.defineProperty(process, 'platform', { value: 'linux' });");
+    fs.writeFileSync(path.join(copy.dir, 'systemd-run'), [
+      '#!/bin/sh', 'while [ "$1" != "--" ]; do shift; done', 'shift', 'exec "$@"', '',
+    ].join('\n'), { mode: 0o700 });
+    fs.writeFileSync(path.join(copy.dir, 'systemctl'), '#!/bin/sh\nprintf inactive\n', { mode: 0o700 });
+    env = { ...env, PATH: `${copy.dir}:${process.env.PATH}`, NODE_OPTIONS: `--require "${probe}"` };
+  }
+  const runner = startKit(copy, env, true);
+  try {
+    expect(await runner.closed, runner.log).toBe(0);
+    expect(reports(hub.calls)).toHaveLength(1);
+    expect(reports(hub.calls)[0].args).toMatchObject({ status: 'failed', tail: expect.stringContaining('killed by SIGPIPE') });
+    expect(reports(hub.calls)[0].args).not.toHaveProperty('exit');
+  } finally {
+    runner.p.kill('SIGTERM');
+    await runner.closed;
+  }
+}
+
+test.skipIf(process.platform === 'win32')('a scoped SIGPIPE uses the target result through a scope stand-in (KOB-396)', () => scopedSigpipe(true));
+test.skipIf(!scopes)('a systemd-scoped target killed by SIGPIPE is reported failed (KOB-396)', () => scopedSigpipe(false));
 
 test.skipIf(!scopes)("[systemd] a held run is not let go of while a process it left going lives, even in a new session", async () => {
   const id = `test-${randomUUID()}`;

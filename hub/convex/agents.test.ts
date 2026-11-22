@@ -572,8 +572,16 @@ test('an unverified owner cleanup ends the run but holds it for signed-in releas
   expect(row?.releasedAt).toBeUndefined();
   expect((await owner.query(api.runLimits.devices, { workspaceId })).flatMap((d) => d.held?.runs ?? []))
     .toMatchObject([{ runId: id, foreign: false }]);
+  await t.run(async (ctx) => {
+    const past = { workspaceId, agentId: scout, deviceKeyId: row!.deviceKeyId, requestedBy: row!.requestedBy,
+      status: 'done' as const, prompt: 'x', endedAt: 1, expiresAt: 2 };
+    for (let i = 0; i < 1100; i++) await ctx.db.insert('runs', past);
+  });
+  expect((await owner.query(api.runLimits.releaseHolds, { workspaceId })).runs.map((run) => run.runId)).toEqual([id]);
+  await expect(owner.mutation(api.agents.archiveAgent, { memberId: scout })).rejects.toThrow(/is running/);
   await owner.mutation(api.runs.release, { runId: id });
   expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
+  await expect(owner.mutation(api.agents.archiveAgent, { memberId: scout })).resolves.toBeNull();
 });
 
 test('an old claim remains visible for signed-in release after revocation and re-pairing (KOB-434)', async () => {
@@ -591,12 +599,12 @@ test('an old claim remains visible for signed-in release after revocation and re
   await expect(t.mutation(internal.agentApi.call, {
     tokenHash: await sha256(replacement.key), agent: 'claude-code@macbook', action: 'run_update', args,
   })).rejects.toThrow(/No such run/);
-  const device = (await owner.query(api.runLimits.devices, { workspaceId })).find((row) => row.keyId === keyId);
-  expect(device).toMatchObject({ revoked: true, held: { runs: [{ runId: id, foreign: true }] } });
-  expect((await priya.query(api.runLimits.devices, { workspaceId })).some((row) => row.keyId === keyId)).toBe(false);
+  expect((await owner.query(api.runLimits.releaseHolds, { workspaceId })).runs)
+    .toMatchObject([{ keyId, disconnected: true, runId: id, foreign: true }]);
+  expect((await priya.query(api.runLimits.releaseHolds, { workspaceId })).runs).toEqual([]);
   await owner.mutation(api.runs.release, { runId: id });
   expect((await t.run((ctx) => ctx.db.get('runs', id)))?.releasedAt).toEqual(expect.any(Number));
-  expect((await owner.query(api.runLimits.devices, { workspaceId })).some((row) => row.keyId === keyId)).toBe(false);
+  expect((await owner.query(api.runLimits.releaseHolds, { workspaceId })).runs).toEqual([]);
 });
 
 test('a cancellation committed before the permit settles the pending claim immediately (KOB-508)', async () => {

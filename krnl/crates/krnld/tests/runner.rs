@@ -286,7 +286,7 @@ async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
 
 // TS: hub/tests/atlas-runner.test.ts:231
 #[tokio::test]
-async fn a_launch_record_left_by_a_reused_runner_pid_is_reported_after_polling() {
+async fn a_launch_record_left_by_a_reused_runner_pid_is_reported() {
     let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
         "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
         "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": null } })),
@@ -312,7 +312,7 @@ async fn a_launch_record_left_by_a_reused_runner_pid_is_reported_after_polling()
             "tail": "[atlas-runner] runner restarted; its processes could not be accounted for. The run is held.",
         })]
     );
-    assert_eq!(hub.calls.lock().unwrap()[0].body["action"], "runner_poll");
+    assert_eq!(hub.args("runner_poll").len(), 1);
     assert!(file.exists(), "the attempted run is still held");
 }
 
@@ -344,15 +344,49 @@ async fn a_temporary_recovery_failure_is_retried_without_stopping_polls() {
         let runner = runner.clone();
         async move { runner.run_loop().await }
     });
-    eventually("later polls retry recovery", || attempts.load(Ordering::SeqCst) >= 2).await;
+    eventually("recovery retries on its own cadence", || attempts.load(Ordering::SeqCst) >= 2).await;
     runner.stop();
     task.await.unwrap().unwrap();
     assert!(hub.args("runner_poll").len() >= 2);
 }
 
+// TS: atlas-runner.test.ts, launch recovery retries while polling fails (KOB-416).
+#[tokio::test]
+async fn launch_recovery_retries_during_poll_backoff() {
+    use std::sync::atomic::AtomicUsize;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let hub = FakeHub::start(move |body, _| match body["action"].as_str().unwrap() {
+        "run_update" if count.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Answer::Reply(503, json!({ "error": { "message": "Try recovery again" } }))
+        }
+        "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
+        "runner_poll" => Answer::Reply(503, json!({ "error": { "message": "Polling unavailable" } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let mut runner = device.runner_once(Arc::new(Unported), false);
+    Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(50);
+    let folder = device.claims().parent().unwrap().join("launches");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let record =
+        json!({ "id": "r1", "nonce": "nonce", "scope": null, "owner": i32::MAX, "url": hub.url, "device": "dev" });
+    std::fs::write(folder.join("r1.nonce.json"), record.to_string()).unwrap();
+    let task = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.run_loop().await }
+    });
+    eventually("recovery retries before polling leaves backoff", || attempts.load(Ordering::SeqCst) >= 2).await;
+    runner.stop();
+    task.await.unwrap().unwrap();
+    assert_eq!(hub.args("runner_poll").len(), 1);
+}
+
 // TS: atlas-runner.test.ts, bounded launch recovery (KOB-416).
 #[tokio::test]
-async fn a_single_poll_recovers_only_one_batch_of_saved_launch_records() {
+async fn a_one_shot_runner_recovers_only_one_batch_of_saved_launch_records() {
     let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
         "run_update" => Answer::Reply(200, json!({ "result": { "held": true } })),
         "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [] } })),
@@ -371,7 +405,7 @@ async fn a_single_poll_recovers_only_one_batch_of_saved_launch_records() {
         std::fs::write(folder.join(format!("{id}.nonce.json")), record.to_string()).unwrap();
     }
     runner.run_loop().await.unwrap();
-    assert_eq!(hub.calls.lock().unwrap()[0].body["action"], "runner_poll");
+    assert_eq!(hub.args("runner_poll").len(), 1);
     assert_eq!(hub.args("run_update").len(), 8);
 }
 
@@ -683,9 +717,7 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
         json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped",
             "release": "release-secret", "nonce": "original-attempt" })
     );
-    // Polling and replay are independent. The report still addresses its original nonce.
-    let order: Vec<Value> = hub.calls.lock().unwrap().iter().map(|c| c.body["action"].clone()).collect();
-    assert_eq!(order[1..3], [json!("runner_poll"), json!("run_update")]);
+    assert_eq!(hub.args("runner_poll").len(), 1);
     assert!(!kept.exists(), "a report the hub has answered is not kept");
     for left in ["notes.json", "r2.json", "r3.json", "r4.json"] {
         assert!(reports.join(left).exists(), "{left}");
@@ -729,4 +761,38 @@ async fn a_failed_saved_report_does_not_block_polling_or_update_presses() {
     runner.stop();
     task.await.unwrap().unwrap();
     assert!(kept.exists());
+}
+
+// TS: hub/tests/atlas-runner.test.ts, saved report replay retries while polling fails (KOB-480).
+#[tokio::test]
+async fn saved_report_replay_retries_during_poll_backoff() {
+    use std::sync::atomic::AtomicUsize;
+    let attempts = AtomicUsize::new(0);
+    let hub = FakeHub::start(move |body, _| match body["action"].as_str().unwrap() {
+        "run_update" if attempts.fetch_add(1, Ordering::SeqCst) == 0 => Answer::Drop,
+        "run_update" => Answer::Reply(200, json!({ "result": { "status": "failed" } })),
+        "runner_poll" => Answer::Reply(503, json!({ "error": { "message": "Polling unavailable" } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let mut runner = device.runner_once(Arc::new(Unported), false);
+    Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(50);
+    let reports = device.claims().parent().unwrap().join("reports");
+    std::fs::create_dir(&reports).unwrap();
+    let kept = reports.join("old.json");
+    let report = json!({ "nonce": "original", "status": "failed", "tail": "old report", "retain": true });
+    let record = json!({ "url": hub.url, "device": "dev", "id": "old", "report": report });
+    std::fs::write(&kept, record.to_string()).unwrap();
+    let task = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.run_loop().await }
+    });
+    eventually("the saved report is accepted during poll backoff", || !kept.exists()).await;
+    runner.stop();
+    task.await.unwrap().unwrap();
+    let mut expected = report;
+    expected["id"] = json!("old");
+    assert_eq!(hub.args("run_update"), [expected.clone(), expected]);
+    assert_eq!(hub.args("runner_poll").len(), 1);
 }

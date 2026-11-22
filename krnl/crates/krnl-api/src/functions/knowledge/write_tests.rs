@@ -11,10 +11,13 @@
 //! 647's final create-access check in `knowledge_transport/tests.rs`, and 1112's listing case in
 //! `search_tests.rs`. Live board search (153) is still pending.
 
+use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId};
 use krnl_core::{AppError, Table};
+use krnl_store::sync_authority_store::AuthorityPin;
 use serde_json::{json, Value};
 
 use super::agent;
+use super::tests::{apply_docs, pair, AUTHORITY_DEVICE};
 use crate::functions::agent_api::{tests::World as Agents, Args, Verified};
 use crate::functions::docs_node;
 use crate::functions::now_ms;
@@ -104,6 +107,132 @@ fn says(result: Result<Value, AppError>, text: &str) -> String {
     let e = result.unwrap_err().to_string();
     assert!(e.contains(text), "{e:?} does not say {text:?}");
     e
+}
+
+fn enable_source_authority(w: &World) {
+    let pin = AuthorityPin { workspace: [31; 32], device: AUTHORITY_DEVICE, epoch: 1 };
+    w.app.store.write(|w| w.activate_authority(pin, pin.device)).unwrap();
+}
+
+fn replicate_source_docs(w: &World, peer: &World, after: i64) -> i64 {
+    let outbox = w.app.store.read(|r| r.sync_outbox_v2(after, 20)).unwrap();
+    for (sequence, records) in &outbox {
+        let mutations = records.iter().map(|r| r.mutation.clone()).collect::<Vec<_>>();
+        let scope = Scope {
+            workspace: TypedRowId::new(Table::Workspaces, w.ws.clone()).unwrap(),
+            place: Place::Workspace,
+            feature: Feature::Docs,
+            epoch: 1,
+        };
+        apply_docs(peer, scope, *sequence as u64, &mutations);
+    }
+    *outbox.last_key_value().unwrap().0
+}
+
+fn stored_source_count(w: &World, source: &str) -> u64 {
+    w.app.store.read(|r| r.count(Table::Docs, &[("workspaceId", json!(w.ws)), ("sourceId", json!(source))])).unwrap()
+}
+
+#[test]
+fn shared_source_imports_require_the_authority_and_keep_a_conflicting_candidate() {
+    let w = World::new("knowledge-source-authority");
+    let peer = pair(&w);
+    enable_source_authority(&w);
+    let input = json!({"workspaceId": w.ws, "title": "Manual", "markdown": "One draft",
+        "sourceId": "wiki:manual", "sourceHash": "one"});
+    let import = |w: &World, input: &Value| w.call(&w.owner, "knowledge:importDocument", input.clone());
+    let mut alternate = input.clone();
+    alternate["markdown"] = json!("The other draft");
+    alternate["sourceHash"] = json!("two");
+    let error = import(&peer, &alternate).unwrap_err().to_result();
+    assert_eq!(error["errorData"]["code"], "unavailable");
+    assert_eq!(stored_source_count(&peer, "wiki:manual"), 0);
+    assert_eq!(alternate["markdown"], "The other draft");
+
+    // Both request deliveries reach the authority, even before the peer receives the page.
+    let (first, retry) = std::thread::scope(|s| {
+        let a = s.spawn(|| import(&w, &input).unwrap());
+        let b = s.spawn(|| {
+            super::transfer::import_document_from_signed_member(
+                &ActionCtx::new(&w.app, Some(&w.owner)),
+                serde_json::from_value(input.clone()).unwrap(),
+                &peer.me,
+            )
+            .unwrap()
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let canonical = &first["docId"];
+    assert_eq!(retry["docId"], *canonical);
+    assert_ne!(first["changed"], retry["changed"]);
+    let conflict = import(&w, &alternate).unwrap_err().to_result()["errorData"].clone();
+    assert_eq!(conflict["code"], "conflict");
+    assert_eq!(conflict["docId"], *canonical);
+    let draft = &conflict["conflictDocId"];
+    assert!(draft.is_string());
+    assert_ne!(draft, canonical);
+    let repeated = import(&w, &alternate).unwrap_err().to_result();
+    assert_eq!(repeated["errorData"]["conflictDocId"], *draft);
+
+    let read = |w: &World, doc: &Value| w.ok(&w.owner, "knowledge:exportPage", json!({"docId": doc}));
+    let after = replicate_source_docs(&w, &peer, 0);
+    for replica in [&w, &peer] {
+        assert_eq!(stored_source_count(replica, "wiki:manual"), 1);
+        assert!(read(replica, canonical)["markdown"].as_str().unwrap().contains("One draft"));
+        assert!(read(replica, draft)["markdown"].as_str().unwrap().contains("The other draft"));
+    }
+    alternate["expectedRevision"] = first["revision"].clone();
+    alternate["baseVersion"] = first["baseVersion"].clone();
+    assert_eq!(import(&w, &alternate).unwrap()["docId"], *canonical);
+    replicate_source_docs(&w, &peer, after);
+    for replica in [&w, &peer] {
+        assert_eq!(stored_source_count(replica, "wiki:manual"), 1);
+        assert!(read(replica, canonical)["markdown"].as_str().unwrap().contains("The other draft"));
+        assert!(read(replica, draft)["markdown"].as_str().unwrap().contains("The other draft"));
+    }
+}
+
+#[test]
+fn shared_source_imports_disclose_nothing_about_an_inaccessible_canonical_page() {
+    let l = library("knowledge-source-private");
+    let hidden = l.import("private-source", json!({"folderId": l.folder, "title": "Private manual"})).unwrap();
+    let _peer = pair(&l.w);
+    enable_source_authority(&l.w);
+    let count = |w: &World| w.app.store.read(|r| r.count(Table::Docs, &[("workspaceId", json!(w.ws))])).unwrap();
+    let before = count(&l.w);
+    let error = l.import_as(&l.sam.0, "private-source", json!({"sourceHash": "two"})).unwrap_err().to_result();
+    assert_eq!(error["errorData"], json!({"code": "not_found", "message": "No such document"}));
+    assert_eq!(count(&l.w), before);
+    assert_eq!(stored_source_count(&l.w, "private-source"), 1);
+    assert!(l.export(&l.sam.0, &hidden["docId"]).is_err());
+}
+
+#[test]
+fn shared_source_imports_keep_legacy_duplicate_pages_and_their_content() {
+    let w = World::new("knowledge-source-duplicates");
+    let input = |source, text| {
+        json!({"workspaceId": w.ws, "title": "Manual", "markdown": text,
+        "sourceId": source, "sourceHash": "one"})
+    };
+    let import = |value| w.ok(&w.owner, "knowledge:importDocument", value);
+    let older = import(input("wiki:manual", "Original text"));
+    let older_id = older["docId"].as_str().unwrap();
+    let newer = import(input("previous-device", "Independent edits"));
+    let newer_id = newer["docId"].as_str().unwrap();
+    w.backdate(Table::Docs, older_id, 60_000.0);
+    w.patch(Table::Docs, newer_id, json!({"sourceId": "wiki:manual"}));
+    let peer = pair(&w);
+    enable_source_authority(&w);
+    let retry = import(input("wiki:manual", "Original text"));
+    assert_eq!(retry["docId"], older_id);
+    assert_eq!(retry["changed"], false);
+    replicate_source_docs(&w, &peer, 0);
+    for replica in [&w, &peer] {
+        assert_eq!(stored_source_count(replica, "wiki:manual"), 1);
+        let saved = replica.ok(&replica.owner, "knowledge:exportPage", json!({"docId": newer_id}));
+        assert!(saved["markdown"].as_str().unwrap().contains("Independent edits"));
+        assert_eq!(saved["doc"]["syncSourceConflictV1"]["sourceId"], "wiki:manual");
+    }
 }
 
 fn ids(v: &Value) -> Vec<Value> {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useImperativeHandle, useState, useSyncExternalStore, type Ref, type RefObject } from 'react';
+import { lazy, Suspense, useImperativeHandle, useState, type Ref } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
@@ -24,9 +24,6 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubTrigger,
-  DropdownMenuSubContent,
 } from '@/components/ui/dropdown-menu';
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
@@ -35,7 +32,7 @@ const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.D
 export type TemplateActions = { create: (template?: string) => void; manage: () => void };
 
 /** The template chooser: a blank row, a row from each template, and Manage templates. */
-function TemplateChoices({ database, actions }: { database: Doc<'databases'>; actions: TemplateActions }) {
+export function TemplateChoices({ database, actions }: { database: Doc<'databases'>; actions: TemplateActions }) {
   const templates = useQuery(api.databaseTemplates.list, { databaseId: database._id });
   return (
     <>
@@ -49,36 +46,6 @@ function TemplateChoices({ database, actions }: { database: Doc<'databases'>; ac
       <DropdownMenuSeparator />
       <DropdownMenuItem onClick={actions.manage}>Manage templates</DropdownMenuItem>
     </>
-  );
-}
-
-// The toolbar's end (New and the template chooser) gives its room to search below 640px (tableViews.css).
-const narrowToolbar = '(max-width: 639px)';
-function useNarrowToolbar() {
-  return useSyncExternalStore(
-    (change) => {
-      const query = window.matchMedia(narrowToolbar);
-      query.addEventListener('change', change);
-      return () => query.removeEventListener('change', change);
-    },
-    () => window.matchMedia(narrowToolbar).matches,
-  );
-}
-
-/** Where the toolbar hides the template chooser, the database's actions menu holds the same chooser as Templates. */
-export function TemplatesSubmenu({ database, actions }: { database: Doc<'databases'>; actions: RefObject<TemplateActions | null> }) {
-  const narrow = useNarrowToolbar();
-  if (!narrow) return null;
-  return (
-    <DropdownMenuSub>
-      <DropdownMenuSubTrigger>Templates</DropdownMenuSubTrigger>
-      <DropdownMenuSubContent className="min-w-56">
-        <TemplateChoices
-          database={database}
-          actions={{ create: (template) => actions.current?.create(template), manage: () => actions.current?.manage() }}
-        />
-      </DropdownMenuSubContent>
-    </DropdownMenuSub>
   );
 }
 
