@@ -1413,6 +1413,117 @@ mod v2 {
             Ok(())
         }
 
+        /// Keep the policy stable across the host's singleton ledger transaction. A freshly
+        /// authenticated status is required while backup is enabled.
+        pub fn with_backup_authority<R>(
+            &self,
+            status: Option<crate::backup::client::Status>,
+            recovery_reconciled: bool,
+            effect: impl FnOnce(&State) -> Result<R>,
+        ) -> Result<R> {
+            let _gate = self.profile.busy.lock().unwrap();
+            let (state, _) = self.graph()?;
+            ensure!(state.shared_controls().is_some(), "backup authority policy is unavailable");
+            if state.controls.backup.as_ref().is_none_or(|backup| !backup.enabled())
+                && self.pending_backup_control()?.is_some()
+            {
+                anyhow::bail!("backup activation is pending");
+            }
+            crate::backup::require_current_authority(
+                &state,
+                self.profile.device.id(),
+                status.as_ref().map(crate::backup::client::Status::receipt),
+                recovery_reconciled,
+            )?;
+            effect(&state)
+        }
+
+        pub fn backup_control_intent(
+            &self,
+            proposal: &crate::backup::Proposal,
+        ) -> Result<krnl_identity::log::BackupIntent> {
+            let _gate = self.profile.busy.lock().unwrap();
+            proposal.preview(&self.graph()?.0, &self.db().entries()?)
+        }
+
+        pub fn backup_floors(&self) -> Result<crate::backup::client::Floors> {
+            use crate::backup::client::{Floors, Journal};
+            let _gate = self.profile.busy.lock().unwrap();
+            let (state, _) = self.graph()?;
+            Ok(Floors {
+                control: state.controls.backup.as_ref().map(|w| (w.receipt.generation, w.receipt.successor)),
+                checkpoint: Journal(self.db()).floor()?.map(|receipt| receipt.checkpoint.into()),
+            })
+        }
+
+        pub fn remember_backup_status(&self, status: &crate::backup::client::Status) -> Result<()> {
+            use crate::backup::client::Journal;
+            let _gate = self.profile.busy.lock().unwrap();
+            let (state, _) = self.graph()?;
+            ensure!(
+                state.controls.backup.as_ref().is_some_and(|w| w.enabled() && &w.receipt == status.receipt()),
+                "hosted status does not match the native backup head"
+            );
+            if let Some(entry) = status.checkpoints().first() {
+                Journal(self.db()).remember(&entry.receipt)?;
+            }
+            Ok(())
+        }
+
+        pub fn pending_backup_upload(&self) -> Result<Option<crate::backup::client::Upload>> {
+            crate::backup::client::Journal(self.db()).pending()
+        }
+
+        pub fn stage_backup_upload(
+            &self,
+            base: Option<krnl_identity::backup::CheckpointRef>,
+            ciphertext: crate::backup::format::Ciphertext,
+        ) -> Result<crate::backup::client::Upload> {
+            use crate::backup::client::{Journal, Upload};
+            let _gate = self.profile.busy.lock().unwrap();
+            let journal = Journal(self.db());
+            let (state, _) = self.graph()?;
+            let w = state.controls.backup.as_ref().filter(|w| w.enabled()).context("backup is not enabled")?;
+            ensure!(
+                ciphertext.manifest.head.0 == w.receipt.successor.0
+                    && ciphertext.manifest.control_generation == w.receipt.generation
+                    && journal.floor()?.map(|receipt| receipt.checkpoint.into()) == base,
+                "checkpoint or upload base is behind the verified backup state"
+            );
+            let upload = Upload::new(base, ciphertext)?;
+            journal.stage(&upload)?;
+            Ok(upload)
+        }
+
+        pub fn finish_backup_upload(&self, receipt: &crate::backup::client::CheckpointReceipt) -> Result<()> {
+            use crate::backup::client::Journal;
+            use crate::backup::format::{Hex, Target};
+            let _gate = self.profile.busy.lock().unwrap();
+            let journal = Journal(self.db());
+            let Some(upload) = journal.pending()? else {
+                ensure!(journal.floor()?.as_ref() == Some(receipt), "no matching staged backup upload");
+                return Ok(());
+            };
+            let (state, _) = self.graph()?;
+            let w = state.controls.backup.as_ref().filter(|w| w.enabled()).context("backup is not enabled")?;
+            ensure!(
+                receipt.head.0 == w.receipt.successor.0 && receipt.control_generation == w.receipt.generation,
+                "checkpoint receipt is behind the native backup head"
+            );
+            let target = Target { workspace: state.workspace, backup_id: Hex(w.receipt.backup_id.0) };
+            upload.verify_receipt(target, w.receipt_key, receipt)?;
+            // Save the verified floor first. A crash before clearing the stage replays the
+            // exact commit and observes the same floor.
+            journal.remember(receipt)?;
+            journal.clear(upload.ciphertext.manifest.upload_id)
+        }
+
+        /// The host uses this after a verified stale-base refusal or explicit cancellation.
+        pub fn discard_backup_upload(&self, upload_id: crate::backup::format::Hex<16>) -> Result<()> {
+            let _gate = self.profile.busy.lock().unwrap();
+            crate::backup::client::Journal(self.db()).clear(upload_id)
+        }
+
         /// Create policy records from the current exact frontier. The caller translates normal
         /// API authorization and membership/grant intents before entering this method.
         pub fn author_control(&self, change: Control, at: u64) -> Result<Hash32> {
@@ -2045,6 +2156,9 @@ mod v2 {
             let (state, log) = self.graph()?;
             if state.shared_controls().is_none() {
                 return Ok(());
+            }
+            if state.controls.backup.as_ref().is_some_and(|backup| !backup.enabled()) {
+                crate::backup::client::Journal(self.db()).disable()?;
             }
             let mut writes = Scopes::default();
             let mut streams = Vec::new();

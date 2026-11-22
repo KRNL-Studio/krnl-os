@@ -42,6 +42,9 @@ pub enum Domain {
     /// (krnl-sync).
     KeyRecord,
     BackupControlReceipt,
+    BackupCheckpointReceipt,
+    BackupChallenge,
+    BackupRequest,
     BackupAcknowledgement,
 }
 
@@ -58,6 +61,9 @@ impl Domain {
             Domain::Batch => b"krnl v1 sync batch",
             Domain::KeyRecord => b"krnl v1 key record",
             Domain::BackupControlReceipt => b"krnl backup v1 control receipt",
+            Domain::BackupCheckpointReceipt => b"krnl backup v1 checkpoint receipt",
+            Domain::BackupChallenge => b"krnl backup v1 challenge",
+            Domain::BackupRequest => b"krnl backup v1 request",
             Domain::BackupAcknowledgement => b"krnl native backup upgrade acknowledgement v1",
         }
     }

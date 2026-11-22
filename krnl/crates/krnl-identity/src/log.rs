@@ -2015,7 +2015,11 @@ fn apply_witnessed(
     next.controls.backup = Some(Witness {
         owner: intent.owner,
         receipt_key: intent.receipt_key,
-        activation: previous.map_or(hash, |w| w.activation),
+        activation: if intent.kind == ReceiptKind::Activate {
+            hash
+        } else {
+            previous.expect("enabled backup").activation
+        },
         recovered: intent.kind == ReceiptKind::Recover || previous.is_some_and(|w| w.recovered),
         receipt: receipt.clone(),
     });
@@ -2040,7 +2044,11 @@ fn checked_witnessed(
     let (kind, backup_id, key, generation, owner, checkpoint) = match &record.change {
         Control::Backup(change) => match change.as_ref() {
             backup::Change::Activate(opt_in) => {
-                ensure!(witness.is_none() && state.controls.backup.is_none(), "backup was already activated");
+                ensure!(witness.is_none(), "backup is already active");
+                ensure!(
+                    state.controls.backup.as_ref().is_none_or(|old| old.receipt.backup_id != opt_in.backup_id),
+                    "a disabled backup locator cannot be reused"
+                );
                 let Signer::Person(owner) = signer else {
                     anyhow::bail!("backup activation must be signed by the owner")
                 };
