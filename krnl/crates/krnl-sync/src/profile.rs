@@ -1224,6 +1224,14 @@ mod v2 {
         policy: Arc<dyn ProfilePolicy>,
         #[cfg(test)]
         pub(super) interrupt: Mutex<Option<Boundary>>,
+        #[cfg(test)]
+        pub(super) apply_intent_written: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    enum ApplyOutcome {
+        Applied,
+        WaitingForRows,
+        Refused(String),
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1272,6 +1280,8 @@ mod v2 {
                 policy,
                 #[cfg(test)]
                 interrupt: Mutex::new(None),
+                #[cfg(test)]
+                apply_intent_written: Mutex::new(None),
             }
         }
 
@@ -2675,12 +2685,15 @@ mod v2 {
                     );
                 }
                 let verified_import = self.onboarding().verified_import()?;
-                let (applied, writes) = self.profile.store.write_tracked(|tx| {
+                // Recover from a crash by comparing this durable intent with the
+                // app receipt. The app writer only covers the actual admission
+                // and application of this authenticated batch.
+                self.record_apply_intent(stream, link)?;
+                let (outcome, writes) = self.profile.store.write_tracked(|tx| {
                     if let Some(receipt) = tx.apply_receipt_v2(&link.hash.0)? {
                         ensure!(receipt.batch == opened.provenance, "receipt provenance differs from signed batch");
-                        self.record_apply_intent(stream, link)?;
                         tx.repair_sync_batches_v2(&BTreeMap::from([(link.hash.0, BatchEligibilityV2::Eligible)]))?;
-                        return Ok(true);
+                        return Ok(ApplyOutcome::Applied);
                     }
                     let mut view = View::new(tx, &past, self.policy.as_ref())?;
                     view.blob_db = Some(self.db());
@@ -2718,10 +2731,7 @@ mod v2 {
                                 }
                                 Err(AdmissionError::MissingRow(_)) => false,
                                 Err(AdmissionError::Store(error)) => return Err(error),
-                                Err(error) => {
-                                    self.db().refuse(&link.hash, &format!("row admission: {error:?}"))?;
-                                    return Ok(false);
-                                }
+                                Err(error) => return Ok(ApplyOutcome::Refused(format!("row admission: {error:?}"))),
                             };
                             if admitted {
                                 pending.remove(&mutation.row);
@@ -2729,10 +2739,9 @@ mod v2 {
                             }
                         }
                         if count == pending.len() {
-                            return Ok(false);
+                            return Ok(ApplyOutcome::WaitingForRows);
                         }
                     }
-                    self.record_apply_intent(stream, link)?;
                     let mutations: Vec<_> =
                         opened.mutations.into_iter().filter(|mutation| admitted_rows.contains(&mutation.row)).collect();
                     if verified_import {
@@ -2744,12 +2753,20 @@ mod v2 {
                         }
                     }
                     tx.apply_batch_v2(&opened.provenance, &mutations)?;
-                    Ok(true)
+                    Ok(ApplyOutcome::Applied)
                 })?;
-                if !applied {
-                    return Ok(None);
+                match outcome {
+                    ApplyOutcome::Applied => self.boundary(Boundary::AfterApply)?,
+                    ApplyOutcome::WaitingForRows => {
+                        self.db().kv_delete(V2_APPLY_INTENT)?;
+                        return Ok(None);
+                    }
+                    ApplyOutcome::Refused(reason) => {
+                        self.db().refuse(&link.hash, &reason)?;
+                        self.db().kv_delete(V2_APPLY_INTENT)?;
+                        return Ok(None);
+                    }
                 }
-                self.boundary(Boundary::AfterApply)?;
                 writes
             };
             let updated = if stream.author == self.profile.device.id() {
@@ -2764,6 +2781,10 @@ mod v2 {
 
         fn record_apply_intent(&self, stream: &V2Stream, link: V2Link) -> Result<()> {
             self.db().kv_set(V2_APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
+            #[cfg(test)]
+            if let Some(continue_apply) = self.apply_intent_written.lock().unwrap().take() {
+                continue_apply();
+            }
             self.boundary(Boundary::BeforeApply)
         }
 
@@ -3778,6 +3799,51 @@ mod v2_tests {
             assert!(!restarted.profile.store.read(|r| r.pending_sync_dirty_v2(128)).unwrap().is_empty());
             assert!(restarted.seal_outbox().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn v2_profile_prepares_apply_intent_without_holding_the_app_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let f = Fixture::new(true);
+        let id = f.issue(&f.a_profile, "received after preparing its intent");
+        f.a.seal_outbox().unwrap();
+        let route = V2HistoryRoute::Batch(f.stream(&f.a_profile));
+
+        std::thread::scope(|threads| {
+            let (intent_ready, ready) = mpsc::channel();
+            let (resume, stalled) = mpsc::channel::<()>();
+            *f.b.apply_intent_written.lock().unwrap() = Some(Box::new(move || {
+                intent_ready.send(()).unwrap();
+                let _ = stalled.recv();
+            }));
+            let a = &f.a;
+            let b = &f.b;
+            let receiver = threads.spawn(move || transfer_route(a, b, route));
+            ready.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(f.b.db().kv_get(crate::store::V2_APPLY_INTENT).unwrap().is_some());
+
+            let (write_finished, finished) = mpsc::channel();
+            let store = &f.b_profile.store;
+            let writer = threads.spawn(move || {
+                let result = store.write(|tx| {
+                    tx.conn()
+                        .execute("insert into meta (key, value) values ('fixture/intent-writer', 'finished')", [])?;
+                    Ok(())
+                });
+                let _ = write_finished.send(result);
+            });
+            let write_while_waiting = finished.recv_timeout(Duration::from_secs(10));
+            drop(resume);
+            writer.join().unwrap();
+            receiver.join().unwrap().unwrap();
+            write_while_waiting.expect("the apply intent blocked a separate app writer").unwrap();
+        });
+        assert_eq!(
+            f.b_profile.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["title"],
+            "received after preparing its intent"
+        );
     }
 
     #[test]
