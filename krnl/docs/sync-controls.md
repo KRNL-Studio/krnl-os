@@ -97,9 +97,12 @@ edit access cuts the affected streams and advances the epoch. A viewer can
 still receive the new epoch, and a member with no grant is excluded from it.
 A role change preserves the signed audiences of restricted folders.
 
-A returning person can use a fresh invitation with their existing signed
-identity and a new device. The original app member ID remains, and the prior
-membership's device keys and connections stay revoked.
+The authority can accept a fresh signed invitation request for a returning
+person when it names their existing signed identity and a new device. The
+original app member ID remains, and the prior membership's device keys and
+connections stay revoked. The standard invitation form on an empty profile
+generates a new identity. Preparing a request with the existing identity
+requires the person's recovery words and a client that can sign that request.
 
 Admission can return these additional errors.
 
