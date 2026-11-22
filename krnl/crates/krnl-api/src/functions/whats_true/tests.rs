@@ -62,15 +62,18 @@ fn native_configuration_and_management_capability_are_independent() {
     assert!(matches!(find(PATH, "query"), Some(Run::Query(_))));
     assert!(find(PATH, "mutation").is_none());
     assert!(find(PATH, "action").is_none());
-    let empty = json!({ "product": null, "canManage": true, "available": true, "provisioning": null });
-    assert_eq!(f.read(&f.w.owner).unwrap(), empty);
+    let empty = |available| json!({ "product": null, "canManage": true, "available": available, "provisioning": null });
+    assert_eq!(f.read(&f.w.owner).unwrap(), empty(false));
     let (member, id, _) = f.member("editor", "none", "view");
     assert_eq!(
         f.read(&member).unwrap(),
-        json!({ "product": null, "canManage": false, "available": true, "provisioning": null })
+        json!({ "product": null, "canManage": false, "available": false, "provisioning": null })
     );
     f.w.patch(Table::Members, &id, json!({ "role": "admin" }));
-    assert_eq!(f.read(&member).unwrap(), empty);
+    assert_eq!(f.read(&member).unwrap(), empty(false));
+    let _key = lib::TestKey::set();
+    assert_eq!(f.read(&f.w.owner).unwrap(), empty(true));
+    assert_eq!(f.read(&member).unwrap(), empty(true));
 }
 
 // TS: whatsTrue.ts:50-58 (rights), status validation :63. Native refusal/order regression controls.
@@ -145,7 +148,7 @@ fn links_are_projected_without_private_fields_or_changing_the_link() {
     assert_eq!(
         seen,
         json!({ "product": { "name": "Guide", "slug": "guide", "appUrl": "https://true.example/app/p/guide",
-        "provisioned": false }, "canManage": false, "available": true, "provisioning": null })
+        "provisioned": false }, "canManage": false, "available": false, "provisioning": null })
     );
     let text = seen.to_string();
     for private in ["fixture-remote-workspace", "productId"] {

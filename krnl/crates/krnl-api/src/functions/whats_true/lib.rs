@@ -257,9 +257,16 @@ impl Drop for TestKey {
     }
 }
 
-/// TS: lib/whatsTrue.ts:154 canSeal. An opened native profile has its own key.
-pub(crate) fn can_seal(_workspace: &str) -> bool {
-    true
+/// TS: lib/whatsTrue.ts:154 canSeal. Enrolled profiles can configure a device credential.
+pub(super) fn can_seal(app: &App, r: &StoreRead, workspace: &str, link: Option<&Doc>) -> AppResult<bool> {
+    if legacy_key(app).is_some() || crate::functions::doc_content::shared_workspace(r, workspace)? {
+        return Ok(true);
+    }
+    link.map_or(Ok(false), |link| is_configured(app, r, link))
+}
+
+pub(super) fn no_sealing_key() -> AppError {
+    AppError::app("not_configured", "what's true? encryption is not configured on this KRNL OS")
 }
 
 /// TS: lib/whatsTrue.ts:160-167 seal. The token, sealed to one project: a copy moved to another project does
@@ -397,7 +404,11 @@ fn read_credential(app: &App, r: &StoreRead, link: &Doc) -> AppResult<(String, b
         )
         .optional()
         .map_err(anyhow::Error::from)?;
-    let Some((credential, legacy, token_id)) = row else { return Err(configure_here()) };
+    let Some((credential, legacy, token_id)) = row else {
+        let device = str_of(link, "credentialMode") == "device"
+            || crate::functions::doc_content::shared_workspace(r, str_of(link, "workspaceId"))?;
+        return Err(if device { configure_here() } else { no_sealing_key() });
+    };
     let token = if !legacy {
         unseal_with(local_key(r)?, &credential, &binding(link)).map_err(|_| configure_here())?
     } else if is_product_token(&credential) {

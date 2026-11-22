@@ -261,6 +261,14 @@ struct EnableArgs {
     slug: Option<String>,
 }
 
+fn require_sealing(ctx: &ActionCtx, rights: &Rights) -> AppResult<()> {
+    let workspace = str_of(&rights.project, "workspaceId");
+    if !ctx.query(|c, r| lib::can_seal(c.app, r, workspace, rights.link.as_ref()))? {
+        return Err(lib::no_sealing_key());
+    }
+    Ok(())
+}
+
 // TS: whatsTrue.ts:282-343 enable, to its configuration checks (D4).
 pub(super) fn enable(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let a: EnableArgs = args(a)?;
@@ -289,6 +297,7 @@ pub(super) fn enable(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     if a.name.as_deref().map(|n| fit(n, 100)).as_deref() == Some("") {
         return Err(fail("bad_request", "Name the product"));
     }
+    require_sealing(ctx, &r)?;
     leased(ctx, &a.project_id, |held, _| {
         // Enabling again for the linked product replaces its token. Another product means unlinking this
         // one first, so its token is revoked by someone who can see it go.
@@ -324,6 +333,7 @@ pub(super) fn link(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     }
     let approved = lib::approved_origins(ctx.app.outbound.env("WHATS_TRUE_ORIGINS").as_deref());
     let origin = lib::service_origin(js_trim(&a.origin), &approved)?;
+    require_sealing(ctx, &r)?;
     leased(ctx, &a.project_id, |held, lease| {
         if let Some(link) = &r.link {
             if str_of(link, "credentialMode") != "device"

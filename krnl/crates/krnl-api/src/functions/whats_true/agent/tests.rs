@@ -53,6 +53,7 @@ async fn agents_read_a_projects_docs_through_the_docs_tools_with_only_the_argume
     const NAME: &str = "claude-code@laptop";
     const PERSON: &str = "atlas_mcp_product_reader";
     let w = World::new("wt-docs-tools");
+    let _key = TestKey::set();
     let standin = Standin::default();
     w.app.outbound.route(standin.routes());
     let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Cube Arena" }));
@@ -293,7 +294,7 @@ fn a_link_an_import_brought_cannot_be_read_by_the_docs_tools() {
         agent.call("docs_list", json!({ "project": "Cube Arena" })),
         Reply::Refused {
             code: "not_configured".into(),
-            message: "Configure this what's true? link on this device".into(),
+            message: "what's true? encryption is not configured on this KRNL OS".into(),
             status: 400,
             retry_after: None,
         }

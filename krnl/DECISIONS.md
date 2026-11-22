@@ -17,8 +17,10 @@ Decided in the v0.2 sync plan (m-sync-link-credential), revising D5. The encrypt
 holds a random sealing key and the `productCredentials` table. A Docs credential is sealed
 to the link, project, product and origin. Native links carry a non-secret `credentialMode`
 that lets a replica configure the same product locally. Older imported links retain their
-unlink flow. The Docs actions and tools report when this device needs a token.
-Hosted provisioning remains governed by D4.
+unlink flow. A device that has not enrolled keeps the existing unconfigured
+responses unless it already has a usable local credential or an explicitly
+configured legacy key. The Docs actions and tools report when a shared device
+needs a token. Hosted provisioning remains governed by D4.
 
 On upgrade the migration moves live credentials and token IDs out of shared rows and
 removes those fields from legacy outbound operations. A readable legacy credential stays

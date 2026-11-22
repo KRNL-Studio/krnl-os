@@ -92,16 +92,49 @@ fn said(code: &str, message: &str) -> Value {
 }
 
 fn no_key() -> Value {
-    said("not_configured", "Configure this what's true? link on this device")
+    said("not_configured", "what's true? encryption is not configured on this KRNL OS")
 }
 
 fn token_like(c: char) -> String {
     format!("wt_{}", c.to_string().repeat(64))
 }
 
+// TS: hub/convex/whatsTrue.test.ts:131-137. With no key (the desktop's state, D5) nothing can be linked; with
+// one, Enable docs still stops at provisioning, which the desktop does not have (D4).
+#[test]
+fn a_server_without_a_sealing_key_offers_no_way_to_link_docs_and_refuses_one() {
+    let f = Fx::new("wt-no-key");
+    let status =
+        |available: bool| json!({ "product": null, "canManage": true, "available": available, "provisioning": null });
+    assert_eq!(f.owner("whatsTrue:status", json!({})).unwrap(), status(false));
+    assert_eq!(data(f.owner("whatsTrue:enable", json!({ "workspaceId": "ws_acme" }))), no_key());
+    let product = f.standin.add_product("Docs", "docs-site");
+    let token = f.standin.add_token(&product);
+    assert_eq!(data(f.owner("whatsTrue:link", json!({ "origin": TRUE, "token": token }))), no_key());
+    assert_eq!(data(f.owner("whatsTrue:products", json!({}))), said("not_configured", messages::NOT_CONFIGURED));
+    assert!(f.routes.seen().is_empty());
+    assert!(f.project_row().get("whatsTrueLease").is_none());
+
+    let _key = TestKey::set();
+    assert_eq!(f.owner("whatsTrue:status", json!({})).unwrap(), status(true));
+    assert_eq!(
+        data(f.owner("whatsTrue:enable", json!({ "workspaceId": "ws_acme" }))),
+        said("not_configured", messages::NOT_CONFIGURED)
+    );
+    assert_eq!(data(f.owner("whatsTrue:products", json!({}))), said("not_configured", messages::NOT_CONFIGURED));
+    // The change held the project's lease and gave it back.
+    assert!(f.project_row().get("whatsTrueLease").is_none());
+    assert!(f.routes.seen().is_empty());
+    assert!(f.link().is_none());
+}
+
 #[test]
 fn a_native_profile_can_seal_but_provisioning_remains_disabled() {
     let f = Fx::new("wt-local-key");
+    f.w.app
+        .store
+        .write(|w| crate::functions::doc_content::tests::activate_shared_baseline(w, &f.w.ws, None, [], [5; 32]))
+        .unwrap();
     assert_eq!(
         f.owner("whatsTrue:status", json!({})).unwrap(),
         json!({ "product": null, "canManage": true, "available": true, "provisioning": null })
@@ -507,6 +540,7 @@ fn credential_stays_local_across_restart_and_the_peer_can_configure_its_own() {
     use krnl_store::{sign_in, Store};
 
     let mut f = Fx::new("wt-device-credential");
+    let _key = TestKey::set();
     let product = f.standin.add_product("Docs", "docs-site");
     let token = f.standin.add_token(&product);
     f.owner("whatsTrue:link", json!({"origin":TRUE,"token":token})).unwrap();
@@ -543,7 +577,7 @@ fn credential_stays_local_across_restart_and_the_peer_can_configure_its_own() {
             Ok(lib::open_local(&peer.w.app, r, &saved).unwrap_err().to_result()["errorData"].clone())
         })
         .unwrap();
-    assert_eq!(view, no_key());
+    assert_eq!(view, said("not_configured", "Configure this what's true? link on this device"));
     let sign_in::Binding::Bound { user_id, .. } =
         f.w.app.store.read(|r| sign_in::bound_user(r, &f.w.owner.token_identifier)).unwrap()
     else {
@@ -586,6 +620,7 @@ fn credential_stays_local_across_restart_and_the_peer_can_configure_its_own() {
 #[test]
 fn a_link_arriving_during_the_first_outbound_call_is_never_replaced() {
     let f = Fx::new("wt-arriving-link");
+    let _key = TestKey::set();
     let app = Arc::downgrade(&f.w.app);
     let doc = json!({"workspaceId": f.w.ws, "projectId": f.project, "origin": TRUE,
         "productId": "other-product", "name": "Peer docs", "slug": "peer-docs", "credentialMode": "device",
