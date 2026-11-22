@@ -489,10 +489,10 @@ test('attachment mapping requires exclusive ownership by the current target and 
 test.each(['blocks', 'markdown'] as const)('content and revisions hide source attachment capabilities from %s', async (format) => {
   const { t, owner, read, create, restore, workspaceId } = await world();
   const sourcePage = await create('Source attachment');
-  const sourceId = await recordUpload({
+  const sourceId = await t.withEngine(() => recordUpload({
     path: 'source-file', key: 'source-file', store: 'postgres', workspaceId, owner: 'unused-owner',
     size: 3, contentType: 'image/png', sha256: 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=',
-  }) as Id<'_storage'>;
+  })) as Id<'_storage'>;
   const member = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'Rohit')!.member._id;
   await t.run((ctx) => ctx.db.insert('docMedia', {
     workspaceId, docId: sourcePage, storageId: sourceId, createdBy: member,
@@ -545,10 +545,10 @@ test('line terminators in managed URLs still require a destination mapping', asy
 test('Links checks the destination claim before reading any storage metadata', async () => {
   const { t, create, workspaceId } = await world();
   const target = await create('Target');
-  const storageId = await recordUpload({
+  const storageId = await t.withEngine(() => recordUpload({
     path: 'unclaimed', store: 'postgres', key: 'unclaimed', workspaceId, owner: 'unused',
     size: 3, contentType: 'image/png', sha256: 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=',
-  });
+  }));
   const read = vi.fn(() => { throw new Error('unexpected storage read'); });
   await t.run(async (ctx) => {
     const db = { ...ctx.db, system: { ...ctx.db.system, get: read } };
