@@ -28,6 +28,7 @@ use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
 mod membership_projection;
+mod removal;
 
 const DIRTY_PAGE: u32 = 128;
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
@@ -561,6 +562,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                 Some(
                     ROLE_PATH
                         | ACCESS_PATH
+                        | removal::PATH
                         | RELEASE_PATH
                         | RELEASE_DEVICE_PATH
                         | knowledge_moves::MOVE_PATH
@@ -647,12 +649,19 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                 host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
             continue;
         }
-        results[index] =
-            match tokio::task::spawn_blocking(move || host.change_member(&caller, &path, args, op.as_deref())).await {
-                Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
-                Ok(Err(error)) => error.to_result(),
-                Err(error) => AppError::Internal(error.into()).to_result(),
-            };
+        results[index] = match tokio::task::spawn_blocking(move || {
+            if path == removal::PATH {
+                host.remove_shared_member(&caller, args, op.as_deref())
+            } else {
+                host.change_member(&caller, &path, args, op.as_deref())
+            }
+        })
+        .await
+        {
+            Ok(Ok(value)) => json!({"status":"success", "value":value, "writes":[]}),
+            Ok(Err(error)) => error.to_result(),
+            Err(error) => AppError::Internal(error.into()).to_result(),
+        };
     }
     json!({"results": results, "receipts": true})
 }
@@ -756,6 +765,8 @@ fn project_memberships(w: &Write, state: &State, workspace: &str) -> Result<()> 
             }
             if role.is_some() {
                 project_grants(w, state, workspace, id, *user)?;
+            } else {
+                crate::access::clear_grants(w, id)?;
             }
         }
         Ok(())

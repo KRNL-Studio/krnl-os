@@ -461,6 +461,15 @@ pub fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+pub(crate) fn validate_member_remove(ctx: &Ctx, r: &Read, a: Value) -> AppResult<Doc> {
+    let MemberArgs { member_id } = args(a)?;
+    id_arg(&member_id, Table::Members, "memberId")?;
+    let target = r.get(Table::Members, &member_id)?.ok_or_else(|| not_found("No such member"))?;
+    let me = require_member(ctx, r, str_of(&target, "workspaceId"))?;
+    validate_remove_member_for(ctx, r, &me, &target)?;
+    Ok(target)
+}
+
 /// Does `act` to each id once (KOB-147). One refused is skipped in the refusal's own words, and the
 /// rest still go; `act` may also give a reason of its own to skip one. Each refusal comes before its
 /// writes, so a skipped one leaves nothing half done. What is not a refusal (a path not ported, a
@@ -637,16 +646,21 @@ fn apply_access_for(
 /// Remove someone, or leave as a person removing themselves.
 // TS: hub/convex/members.ts:285
 pub(crate) fn remove_member_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc) -> AppResult<()> {
+    validate_remove_member_for(ctx, w, me, target)?;
+    end_membership(ctx, w, target)
+}
+
+fn validate_remove_member_for(ctx: &Ctx, r: &Read, me: &Doc, target: &Doc) -> AppResult<()> {
     let own = id(me) == id(target) && kind(me) == "human";
     let decider =
-        if own { me.clone() } else { decider_over(ctx, w, me, target, "Only an owner or admin can remove people")? };
+        if own { me.clone() } else { decider_over(ctx, r, me, target, "Only an owner or admin can remove people")? };
     if role(target) == "owner" {
         if !own && role(&decider) != "owner" {
             return Err(forbidden("Only an owner can remove an owner"));
         }
-        assert_another_owner(w, target)?;
+        assert_another_owner(r, target)?;
     }
-    end_membership(ctx, w, target)
+    Ok(())
 }
 
 /// Leave a workspace. A sole owner cannot: they make someone else an owner first.
