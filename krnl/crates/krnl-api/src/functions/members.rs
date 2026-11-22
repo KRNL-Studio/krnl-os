@@ -821,8 +821,9 @@ fn end_membership(w: &Write, m: &Doc, end: MembershipEnd<'_>) -> AppResult<()> {
                 ["requestedBy", "starterId", "requesterOwnerId", "agentId"]
                     .iter()
                     .any(|field| set(run, field) == Some(member_id))
-                    || run["accountableStarterIds"]
-                        .as_array()
+                    || run
+                        .get("accountableStarterIds")
+                        .and_then(Value::as_array)
                         .is_some_and(|starters| starters.iter().any(|id| id.as_str() == Some(member_id)))
             },
             &now,
