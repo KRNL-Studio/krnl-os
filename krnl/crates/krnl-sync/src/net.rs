@@ -37,7 +37,9 @@ use crate::seal::Batch;
 use crate::store::SyncDb;
 
 pub mod framing;
-use framing::{AdmissionKind, Continuation, Handler, PageRequest, RoundSlots, Transport, V2Admission, V2Host};
+use framing::{
+    AdmissionKind, Continuation, Handler, PageRequest, RoundKind, RoundSlots, Transport, V2Admission, V2Host,
+};
 
 pub const SYNC_ALPN: &[u8] = b"krnl/sync/1";
 pub const JOIN_ALPN: &[u8] = b"krnl/join/1";
@@ -413,7 +415,7 @@ impl V2Node {
     }
 
     pub async fn pull(&self, peer: EndpointAddr, request: PageRequest) -> Result<Continuation> {
-        let lease = self.transport.slots.start(peer.id)?;
+        let lease = self.transport.slots.start(peer.id, RoundKind::Pull)?;
         tokio::time::timeout(ROUND, async {
             let remote = peer.id;
             self.transport
