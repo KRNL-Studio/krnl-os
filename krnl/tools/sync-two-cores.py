@@ -21,12 +21,17 @@ def main():
     parser.add_argument("--profile-probe", type=Path, help="Optional read-only SQLCipher fixture probe")
     parser.add_argument("--scratch", required=True, type=Path, help="Directory in which to retain clean profiles")
     parser.add_argument("--out", required=True, type=Path, help="Write JSON results here")
+    parser.add_argument("--parity-json", type=Path, help="Full single-device side-by-side comparison to gate")
     parser.add_argument("--findings", type=Path, help="Append reproduced product findings as they occur")
     parser.add_argument("--timeout", type=float, default=45, help="Deadline for an individual barrier")
+    parser.add_argument("--soak-seconds", type=float, default=0, help="Run the local release soak for this many seconds")
+    parser.add_argument("--soak-interval", type=float, default=120, help="Seconds between completed soak cycles")
     parser.add_argument("--case", choices=CASES, action="append", help="Run only the named case (repeatable)")
     args = parser.parse_args()
     if not 0 < args.timeout < float("inf"):
         parser.error("--timeout must be finite and positive")
+    if not 0 <= args.soak_seconds < float("inf") or not 0 < args.soak_interval < float("inf"):
+        parser.error("soak seconds must be finite and nonnegative, with a positive finite interval")
     args.core = args.core.resolve(strict=True)
     if args.seam_core:
         args.seam_core = args.seam_core.resolve(strict=True)

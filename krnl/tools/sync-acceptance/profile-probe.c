@@ -12,6 +12,16 @@ static const char *app_query =
     "(julianday('now') - 2440587.5) * 86400000.0)), "
     "(select count(*) from sync_receipts_v2)";
 
+/* Read counts from already admitted operations; do not return any values. */
+static const char *secrets_query =
+    "select count(case when o.tbl = 10131 then 1 end), "
+    "count(case when (o.tbl = 10131 and o.field in ('token', 'tokenHash')) "
+    "or (o.tbl = 10016 and o.field in ('tokenIdentifier', 'previousTokenIdentifier')) "
+    "or (o.tbl = 10360 and o.field in ('credential', 'tokenId')) then 1 end), "
+    "(select count(*) from databaseFormPublications) "
+    "from sync_batch_ops_v2 b join sync_journal_v2 j on b.op_id = j.op_id "
+    "join ops o on o.seq = j.seq";
+
 static const char *sync_query =
     "select 0, position, 0, '', '' from v2_outbound_cursor "
     "union all select 1, bytes, 0, '', '' from v2_stage_total "
@@ -25,24 +35,26 @@ int main(int argc, char **argv) {
     sqlite3 *db = NULL;
     sqlite3_stmt *statement = NULL;
     int result = SQLITE_ERROR;
-    int app;
+    const char *query;
 
-    if (argc != 3 || (strcmp(argv[1], "app") && strcmp(argv[1], "sync"))) {
-        fputs("usage: profile-probe [app|sync] PATH < hex-key\n", stderr);
+    if (argc != 3 || (strcmp(argv[1], "app") && strcmp(argv[1], "sync") && strcmp(argv[1], "secrets"))) {
+        fputs("usage: profile-probe [app|sync|secrets] PATH < hex-key\n", stderr);
         return 2;
     }
     if (fread(key, 1, 64, stdin) != 64 || strspn(key, "0123456789abcdef") != 64) {
         fputs("missing or malformed fixture key\n", stderr);
         return 2;
     }
-    app = !strcmp(argv[1], "app");
+    query = sync_query;
+    if (!strcmp(argv[1], "app")) query = app_query;
+    if (!strcmp(argv[1], "secrets")) query = secrets_query;
     snprintf(pragma, sizeof(pragma), "pragma key = \"x'%s'\"", key);
     result = sqlite3_open_v2(argv[2], &db, SQLITE_OPEN_READONLY, NULL);
     if (result != SQLITE_OK) goto done;
     sqlite3_busy_timeout(db, 500);
     result = sqlite3_exec(db, pragma, NULL, NULL, NULL);
     if (result != SQLITE_OK) goto done;
-    result = sqlite3_prepare_v2(db, app ? app_query : sync_query, -1, &statement, NULL);
+    result = sqlite3_prepare_v2(db, query, -1, &statement, NULL);
     if (result != SQLITE_OK) goto done;
     while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
         const char *separator = "";

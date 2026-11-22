@@ -4,7 +4,10 @@ from contextlib import redirect_stdout
 from io import StringIO
 import time
 
+from app_cases import editors_and_imports, files_and_secrets, normal_app_behavior
 from faults import OFFLINE_DELIVERY, heal, partition
+from release import release_evidence
+from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
 from support import (
     Blocked, ControlError, HOST, api_barrier, assert_isolation, attach_pair, connect, control, eventually, issue, issue_row,
     opted_in, provision, provision_seam, refused, require, status, user_is, wait_issue,
@@ -198,19 +201,28 @@ def offline_convergence(run):
     run.check("both placement delivery directions", ordered_placement, mode="through the test seam")
 
 
-def pending(run):
-    run.record("checklist", "fail", "case has not been implemented")
+def exactly_one_start(run):
+    run.record("runner claim, counted launch, lost reply and authority outage", "blocked",
+               "H2 KOB-385 has no authenticated runner claim/redemption forwarding or retired-ledger transfer")
+    run.record("stale sweep and host handoff", "blocked",
+               "H2 KOB-386 has no authority forwarding for reassignment and sweep recovery")
+    run.record("human and agent work-queue attempt race", "blocked",
+               "H2 KOB-448 leaves queue claim, submit, cancel and recovery transitions local")
+    run.record("release send/delete with counted integration stand-in", "blocked",
+               "H2 release link/feed/send/purge forwarding is unwired")
+    run.record("duplicate GitHub imports and lost authority reply", "blocked",
+               "H2 import-page forwarding and duplicate preflight are unwired")
 
 
 CASES = {
     "lifecycle": lifecycle,
     "offline-convergence": offline_convergence,
-    "permissions-and-removal": pending,
-    "bounded-catch-up": pending,
-    "editors-and-imports": pending,
-    "files-and-secrets": pending,
-    "exactly-one-start": pending,
-    "normal-app-behavior": pending,
-    "store-and-forward": pending,
-    "release-evidence": pending,
+    "permissions-and-removal": permissions_and_removal,
+    "bounded-catch-up": bounded_catch_up,
+    "editors-and-imports": editors_and_imports,
+    "files-and-secrets": files_and_secrets,
+    "exactly-one-start": exactly_one_start,
+    "normal-app-behavior": normal_app_behavior,
+    "store-and-forward": store_and_forward,
+    "release-evidence": release_evidence,
 }

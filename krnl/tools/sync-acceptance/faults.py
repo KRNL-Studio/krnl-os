@@ -35,3 +35,8 @@ CATCH_UP_RESTARTS = (
     ("blob", "restart after staging the first verified blob page"),
 )
 REMOVAL_ORDERS = ("data-before-cut", "cut-before-data")
+
+
+def restart_after_checkpoint(harness, core, phase):
+    require(phase in dict(CATCH_UP_RESTARTS), f"unknown catch-up phase: {phase}")
+    harness.restart(core)

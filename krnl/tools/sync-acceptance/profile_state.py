@@ -26,6 +26,11 @@ class ProfileState:
             raise RuntimeError(f"{mode} profile probe exited {result.returncode}: {result.stderr.strip()}")
         return [line.split("\t") for line in result.stdout.splitlines()]
 
+    def secret_counts(self, core, timeout):
+        (row,) = self.query(core.db, "secrets", core._key, timeout)
+        forms, rejected_fields, local_publications = map(int, row)
+        return forms, rejected_fields, local_publications
+
     def sample(self, core, timeout):
         (app,) = self.query(core.db, "app", core._key, timeout)
         outbox, dirty, jobs, receipts = map(int, app)

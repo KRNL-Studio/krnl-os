@@ -238,7 +238,7 @@ class Run:
     def native(self, *, rollout=True):
         launcher = self.root / ("opted-in-core" if rollout else "rollout-off-core")
         launcher.write_text(
-            f'#!/bin/sh\nKRNL_SYNC_ROLLOUT={int(rollout)} exec {shlex.quote(str(self.args.core))} "$@"\n',
+            f'#!/bin/sh\nRUST_LOG=krnl_api::sync_control=debug KRNL_SYNC_ROLLOUT={int(rollout)} exec {shlex.quote(str(self.args.core))} "$@"\n',
             encoding="utf-8",
         )
         launcher.chmod(0o700)
@@ -262,11 +262,6 @@ class Run:
         with H1["Harness"](self.args.seam_core, timeout=self.args.timeout, keep=True,
                            transport=transport, sync_profile=True) as harness:
             yield harness
-
-    def step(self, name, operation, *, mode="production controls"):
-        """Record a successful checkpoint and continue within the scenario."""
-        detail = operation()
-        self.record(name, "pass", detail, mode=mode)
 
     def record(self, name, state, detail=None, *, mode="production controls", source=None):
         result = {"check": name, "status": state, "mode": mode}
