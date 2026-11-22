@@ -71,7 +71,7 @@ fn read_file(
     }
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
     ensure!(meta.sha256.is_empty() || meta.sha256 == hex::encode(digest), "a required backup attachment has changed");
-    let manifest = SignedBlobManifest::sign(
+    let manifest = SignedBlobManifest::sign_for_storage(
         BlobManifest {
             format: FORMAT,
             workspace: state.workspace,
@@ -84,6 +84,8 @@ fn read_file(
             frontier: state.heads.clone(),
         },
         device,
+        read,
+        state,
     )?;
     Ok(Attachment { manifest, bytes })
 }
