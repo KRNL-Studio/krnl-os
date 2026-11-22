@@ -5,10 +5,12 @@
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::knowledge::{review_date, tags, MAX_LINKS};
 use krnl_docs::revisions::RevisionKind;
-use krnl_store::{Doc, Index, Order, Read, Write};
-use serde::Deserialize;
+use krnl_store::sync_authority_store::{Action, AuthorityPin};
+use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::super::agents::{authority_command, authority_digest, authority_id, authority_unavailable, local_authority};
 use super::super::args::{args, id_arg, nullable, optional};
 use super::super::docs::{create_doc, CreateDocArgs};
 use super::super::docs_node::{prepare_document, read_document};
@@ -20,7 +22,7 @@ use super::super::{fields, now_ms, str_of};
 use super::details::{details_for, relations};
 use super::page::DocType;
 use super::{editable, member_for, safe_integer, KnowledgeCaller};
-use crate::access::access;
+use crate::access::{access, assert_can_at, Feature, Level};
 use crate::rpc::{ActionCtx, Ctx};
 
 fn bad(message: &str) -> AppError {
@@ -136,7 +138,7 @@ pub(crate) fn export_page(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
 }
 
 /// TS: knowledge.ts:1105 importArgs
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ImportArgs {
     pub workspace_id: String,
@@ -222,19 +224,164 @@ fn number(d: &Doc, field: &str) -> Option<f64> {
     d.get(field).and_then(Value::as_f64)
 }
 
-/// The import's final transaction. TS: knowledge.ts:1149 importCommit
-fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str, caller: &KnowledgeCaller) -> AppResult<Value> {
+/// A shared conflict can commit its recovery page before the action returns the refusal.
+/// TS: knowledge.ts:1149 importCommit
+fn import_commit(
+    ctx: &Ctx,
+    w: &Write,
+    a: &ImportArgs,
+    content: &str,
+    caller: &KnowledgeCaller,
+) -> AppResult<AppResult<Value>> {
     import_valid(a)?;
     let me = member_for(ctx, w, &a.workspace_id, caller, Some(w))?;
     #[cfg(test)]
     if let Some(hook) = AFTER_IMPORT_MEMBER.with(|h| h.borrow_mut().take()) {
         hook(ctx, w, &me)?;
     }
-    let ws = str_of(&me, "workspaceId").to_owned();
-    let range = Index::get(Table::Docs, "by_workspaceId_and_sourceId")?
-        .eq("workspaceId", ws.as_str())
-        .eq("sourceId", a.source_id.as_str());
-    let mut doc = unique_row(w, &range)?;
+    match local_authority(w, &a.workspace_id)? {
+        None => import_source(ctx, w, &me, a, content, unique_row(w, &source_range(a)?)?).map(Ok),
+        Some(pin) => import_at_authority(ctx, w, &me, a, content, pin),
+    }
+}
+
+const SOURCE_CONFLICT: &str = "syncSourceConflictV1";
+
+fn source_range(a: &ImportArgs) -> AppResult<IndexRange> {
+    Ok(Index::get(Table::Docs, "by_workspaceId_and_sourceId")?
+        .eq("workspaceId", a.workspace_id.as_str())
+        .eq("sourceId", a.source_id.as_str()))
+}
+
+fn import_at_authority(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &ImportArgs,
+    content: &str,
+    pin: AuthorityPin,
+) -> AppResult<AppResult<Value>> {
+    let resource = format!("knowledge-source:{}", hex::encode(authority_digest((&a.workspace_id, &a.source_id))?));
+    let claimant = authority_digest(("knowledge-source-member", str_of(me, "_id")))?;
+    let receipt =
+        authority_command(w, pin, (rand::random(), claimant), resource.as_bytes(), Action::Control, a, |_| {
+            let doc = canonical_source(ctx, w, me, &source_range(a)?)?;
+            match w
+                .sync_atomic(|| Ok(import_source(ctx, w, me, a, content, doc.clone())?))
+                .map_err(crate::rpc::app_error)
+            {
+                Ok(result) => Ok(result),
+                Err(AppError::App { code: "conflict", .. } | AppError::AppWithData { code: "conflict", .. })
+                    if doc.as_ref().is_some_and(|doc| doc.get("sourceHash") != Some(&json!(a.source_hash))) =>
+                {
+                    let doc = doc.as_ref().expect("existing source with a different hash");
+                    let mut candidate = fields(serde_json::to_value(a)?);
+                    candidate.remove("expectedRevision");
+                    candidate.remove("baseVersion");
+                    let request = authority_id(("knowledge-source-candidate", claimant, &doc["_id"], &candidate))?;
+                    let saved = authority_command(
+                        w,
+                        pin,
+                        (request, claimant),
+                        resource.as_bytes(),
+                        Action::Control,
+                        (&doc["_id"], candidate),
+                        |_| save_candidate(ctx, w, me, a, content, doc),
+                    )?;
+                    let id = saved.reply.result["docId"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid source conflict receipt"))?;
+                    let kept = match editable(ctx, w, me, id) {
+                        Ok(_) => json!(id),
+                        Err(AppError::App { code: "not_found" | "forbidden", .. }) => Value::Null,
+                        Err(err) => return Err(err),
+                    };
+                    Ok(json!({"docId": doc["_id"], "revision": doc.get("revision").cloned().unwrap_or(json!(0)),
+                    "conflictDocId": kept}))
+                }
+                Err(err) => Err(err),
+            }
+        })?;
+    let result = receipt.reply.result;
+    if let Some(conflict_id) = result.get("conflictDocId") {
+        let mut data = vec![("docId", result["docId"].clone()), ("revision", result["revision"].clone())];
+        let message = if conflict_id.is_null() {
+            "The source changed; read its current revision before replacing it"
+        } else {
+            data.push(("conflictDocId", conflict_id.clone()));
+            "The source changed; the candidate was saved as a separate draft"
+        };
+        return Ok(Err(AppError::AppWithData { code: "conflict", message: message.into(), data }));
+    }
+    Ok(Ok(result))
+}
+
+/// Repair legacy collisions in index order (creation time, then row ID). Losing pages keep
+/// their IDs, placement, content and history. Their former source is recorded in their own scope.
+fn canonical_source(ctx: &Ctx, w: &Write, me: &Doc, range: &IndexRange) -> AppResult<Option<Doc>> {
+    let rows = take_rows(w.walk(range, Order::Asc, None)?, usize::MAX);
+    let mut rows = rows.into_iter();
+    let Some(first) = rows.next() else { return Ok(None) };
+    let first = editable(ctx, w, me, str_of(&first, "_id"))?;
+    let ac = access(ctx, w, me);
+    for copy in rows {
+        let place = ac.doc_place(&copy, None)?;
+        if ac.at(&place)?.docs < Level::View {
+            return Err(AppError::app("not_found", "No such document"));
+        }
+        assert_can_at(ctx, w, me, &place, Feature::Docs, Level::Edit, "document")?;
+        w.patch(
+            Table::Docs,
+            str_of(&copy, "_id"),
+            fields(json!({
+                "sourceId": null,
+                (SOURCE_CONFLICT): {"sourceId":copy["sourceId"], "sourceHash":copy["sourceHash"]},
+            })),
+        )?;
+    }
+    Ok(Some(first))
+}
+
+fn save_candidate(ctx: &Ctx, w: &Write, me: &Doc, a: &ImportArgs, content: &str, canonical: &Doc) -> AppResult<Value> {
+    let field_id = |field| canonical.get(field).and_then(Value::as_str).map(str::to_owned);
+    let canonical_project = field_id("projectId");
+    let use_canonical_place =
+        a.parent_id.is_none() && a.folder_id.is_none() && (a.project_id.is_none() || a.project_id == canonical_project);
+    let (project_id, parent_id, folder_id) = if use_canonical_place {
+        (canonical_project, field_id("parentId"), field_id("folderId"))
+    } else {
+        (a.project_id.clone(), a.parent_id.clone(), a.folder_id.clone())
+    };
+    let id = create_doc(
+        ctx,
+        w,
+        me,
+        CreateDocArgs { project_id, parent_id, folder_id, title: Some(a.title.clone()), markdown: None, icon: None },
+        false,
+    )?;
+    initialize_document(ctx, w, &id, str_of(me, "_id"), content, "Source import conflict", RevisionKind::Created)?;
+    w.patch(
+        Table::Docs,
+        &id,
+        fields(json!({
+            (SOURCE_CONFLICT): {"sourceId":a.source_id, "sourceHash":a.source_hash},
+            "sourceUrl": a.source_url,
+            "docType": a.doc_type.unwrap_or(DocType::Note),
+            "tags": tags(a.tags.as_deref())?,
+            "reviewDueAt": review_date(a.review_due_at.flatten())?.map(js_number),
+        })),
+    )?;
+    Ok(json!({"docId": id}))
+}
+
+fn import_source(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &ImportArgs,
+    content: &str,
+    mut doc: Option<Doc>,
+) -> AppResult<Value> {
     // Typing on the page counts as an edit of the import before the baseline is compared.
     if let Some(found) = &doc {
         let id = str_of(found, "_id").to_owned();
@@ -246,7 +393,7 @@ fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str, caller: &K
         Some(found) => {
             // A colliding inaccessible source responds just like a missing document: no
             // title/id/revision leak.
-            let doc = editable(ctx, w, &me, str_of(&found, "_id"))?;
+            let doc = editable(ctx, w, me, str_of(&found, "_id"))?;
             let explicit = a.expected_revision.is_some() || a.base_version.is_some();
             if doc.get("sourceHash").and_then(Value::as_str) == Some(a.source_hash.as_str()) {
                 // Unchanged only when the page still sits at the source's own baseline; a human
@@ -280,7 +427,7 @@ fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str, caller: &K
             if let Some(base) = a.base_version {
                 commit["baseVersion"] = js_number(base);
             }
-            let result = commit_prepared_document(ctx, w, &me, commit)?;
+            let result = commit_prepared_document(ctx, w, me, commit)?;
             (doc, result)
         }
         None => {
@@ -290,7 +437,7 @@ fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str, caller: &K
             let id = create_doc(
                 ctx,
                 w,
-                &me,
+                me,
                 CreateDocArgs {
                     project_id: a.project_id.clone(),
                     parent_id: a.parent_id.clone(),
@@ -303,7 +450,7 @@ fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str, caller: &K
             )?;
             let doc = w.get(Table::Docs, &id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?;
             let result =
-                initialize_document(ctx, w, &id, str_of(&me, "_id"), content, "Source import", RevisionKind::Created)?;
+                initialize_document(ctx, w, &id, str_of(me, "_id"), content, "Source import", RevisionKind::Created)?;
             (doc, result)
         }
     };
@@ -336,8 +483,7 @@ fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str, caller: &K
     Ok(json!({ "docId": doc["_id"], "changed": true, "revision": result.revision, "baseVersion": result.base_version }))
 }
 
-/// TS: knowledge.ts:1212 importForCaller. Preparation commits no caller effects.
-fn import_for_caller(ctx: &ActionCtx, a: ImportArgs, caller: &KnowledgeCaller) -> AppResult<Value> {
+fn prepare_import(a: &ImportArgs) -> AppResult<String> {
     id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
     for (id, table, field) in [
         (&a.project_id, Table::Projects, "projectId"),
@@ -348,7 +494,7 @@ fn import_for_caller(ctx: &ActionCtx, a: ImportArgs, caller: &KnowledgeCaller) -
             id_arg(id, table, field)?;
         }
     }
-    import_valid(&a)?;
+    import_valid(a)?;
     let mut input = json!({});
     if let Some(markdown) = &a.markdown {
         input["markdown"] = json!(markdown);
@@ -357,12 +503,32 @@ fn import_for_caller(ctx: &ActionCtx, a: ImportArgs, caller: &KnowledgeCaller) -
         input["blocks"] = json!(blocks);
     }
     let prepared = prepare_document(input)?;
-    let content = prepared["content"].as_str().unwrap_or_default().to_owned();
+    Ok(prepared["content"].as_str().unwrap_or_default().to_owned())
+}
+
+/// TS: knowledge.ts:1212 importForCaller. Preparation commits no caller effects.
+fn import_for_caller(ctx: &ActionCtx, a: ImportArgs, caller: &KnowledgeCaller) -> AppResult<Value> {
+    let content = prepare_import(&a)?;
     #[cfg(test)]
     if let Some(hook) = super::super::docs_node::AFTER_PREPARE.with(|h| h.borrow_mut().take()) {
         hook();
     }
-    ctx.mutation(|c, w| import_commit(c, w, &a, &content, caller))
+    ctx.mutation(|c, w| import_commit(c, w, &a, &content, caller))?
+}
+
+/// The sync host authenticates the signed principal and supplies its workspace member ID.
+/// This boundary reloads that member and runs the normal page permission checks at commit.
+#[allow(dead_code, reason = "called by the H2 signed authority host")]
+pub(crate) fn import_document_from_signed_member(ctx: &ActionCtx, a: ImportArgs, member_id: &str) -> AppResult<Value> {
+    let content = prepare_import(&a)?;
+    ctx.mutation(|c, w| {
+        let me = w
+            .get(Table::Members, member_id)?
+            .filter(|me| str_of(me, "workspaceId") == a.workspace_id && me.get("removed") != Some(&Value::Bool(true)))
+            .ok_or_else(AppError::forbidden)?;
+        let pin = local_authority(w, &a.workspace_id)?.ok_or_else(authority_unavailable)?;
+        import_at_authority(c, w, &me, &a, &content, pin)
+    })?
 }
 
 /// TS: hub/convex/knowledge.ts:1220 importDocumentFor.
