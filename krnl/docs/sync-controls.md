@@ -29,8 +29,8 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `status` | Returns the current status. |
 | `opt_in` | Records opt-in. Relaunch the same profile if `restartRequired` is true. |
 | `create` | `workspaceId`, `deviceName`. Enables a native single-owner workspace with a supported baseline. Returns `recoveryWords` until the owner acknowledges them. |
-| `invite` | Returns `invitation`, an opaque, expiring, single-use member invitation. |
-| `accept` | On an empty profile, `invitation`, `personName`, `deviceName` returns `request` and `recoveryWords`. On the inviter, `request` returns `welcome` for an already admitted request. Admission of a new person returns `principal_unavailable` on this base. On the receiving profile, `welcome` installs the admission and starts catch-up. |
+| `invite` | On the pinned authority device, a workspace administrator can create `invitation`, an opaque, expiring, single-use member invitation. |
+| `accept` | On an empty profile, `invitation`, `personName`, `deviceName` returns `request` and `recoveryWords`. On the inviter, `request` admits the person, commits their app user and returns `welcome`. Retry the identical request to recover the same welcome. On the receiving profile, `welcome` installs the admission and starts catch-up. The profile signs in as the new person when their user row arrives. |
 | `pair_offer` | On an enrolled device. Returns an expiring `offer`. |
 | `pair_request` | On the receiving profile, `offer`, `deviceName` returns `request`. |
 | `pair_challenge` | On the enrolled device, `request` returns `challenge`. |
@@ -43,15 +43,34 @@ JSON or action is invalid. `403 rollout_disabled` means the launch cannot opt in
 | `read_pending_words` | No request fields. On a profile with its device root open, returns `recoveryWords` as a space-separated string or `null` if there is no pending copy. Works after relaunch and while paused. |
 | `acknowledge_words` | Confirms the user saved the words. Clears the pending copy and returns status with `recoveryWordsPending: false`. |
 | `pause` | `paused` boolean. Stops or resumes sync. Local edits can continue when pausing an already active launch. A paused restart needs resume before writes. |
-| `leave` | Stops this profile permanently and preserves its database. Workspace administrators manage remote revocation separately. |
+| `leave` | Stops this profile permanently and preserves its database. Owner-initiated remote removal is unavailable through these controls. |
 | `peer` | `address`, copied from another signed device's status when using direct loopback transport. |
 
 The current baseline path supports a native workspace with its owner,
 projects, unrestricted channels and issue rows. Imported profiles, restricted
-audiences and larger baselines require a scoped baseline transfer. Welcome
-and approval payloads are encrypted to the recipient's enrolled device. The
+audiences and larger baselines require additional enrollment support. The
+welcome carries the workspace descriptor, the owner's public profile and
+their original member ID. Projects and issue rows use encrypted scope seeds.
+Welcome and approval payloads are encrypted to the recipient's enrolled device. The
 receiving profile verifies the membership graph, principal and baseline hashes
-before activation. Retry an unfinished artifact exchange from its first step.
+before activation. Keep the signed request until the receiving profile accepts the welcome. For
+loopback profiles, refresh the peer address after the issuing core restarts.
+For pairing and recovery, restart an unfinished exchange from its first step.
+
+Admission can return these additional errors.
+
+| HTTP status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_join_request` | The request is malformed, its signatures are invalid, or the invitation is unknown. |
+| 403 | `admission_authority_required` | The inviting device is no longer the pinned workspace authority. |
+| 403 | `invitation_role_forbidden` | The caller cannot invite, the offered role exceeds their current role, or the invitation offers ownership. |
+| 409 | `wrong_workspace` | The request names a different workspace. |
+| 409 | `invitation_wrong_device` | The request must go back to the device that issued the invitation. |
+| 409 | `invitation_expired` | The invitation expired before the signed admission was prepared. |
+| 409 | `invitation_revoked` | The signed graph excludes the invitation, its issuer, or the admitted device. |
+| 409 | `invitation_spent` | A different person already used the invitation. |
+| 409 | `join_device_replay` | The invitation was reserved with a different request for this person, or the person or device already has an admission. |
+| 409 | `admission_scope_unavailable` | The new member cannot receive the supported baseline under current signed policy. |
 
 On Unix, `krnld member-sync --db PATH --keychain PROFILE` runs the same
 profile without a window. Run it against a profile that is already enrolled.

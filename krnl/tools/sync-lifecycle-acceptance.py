@@ -99,6 +99,7 @@ def invite(a, b):
     invitation = control(a, "invite")["invitation"]
     request = control(b, "accept", invitation=invitation, personName="New Member", deviceName=b.name)["request"]
     welcome = control(a, "accept", request=request)["welcome"]
+    assert control(a, "accept", request=request)["welcome"] == welcome
     control(b, "accept", welcome=welcome)
 
 
@@ -128,6 +129,12 @@ def world(harness, args, first_enrollment):
     owner = a.sign_in()
     workspace = a.rpc("mutation", "workspaces:create", {"name": "Shared"})
     project = a.rpc("mutation", "projects:create", {"workspaceId": workspace, "name": "Follow-ups"})
+    if first_enrollment is invite:
+        source_member = a.rpc("query", "members:list", {"workspaceId": workspace})[0]["member"]
+        original_issue = a.rpc("mutation", "issues:create", {
+            "projectId": project, "title": "Before sync", "status": "todo", "priority": 2,
+            "assigneeId": source_member["_id"],
+        })["id"]
     enroll(harness, a)
     enroll(harness, b)
     print("PASS: opt-in persisted and both fresh profiles had no sync endpoint")
@@ -173,6 +180,53 @@ def world(harness, args, first_enrollment):
     quiescent((a, b), args.timeout)
     print("PASS: ordinary writes crossed in both directions and both replicas quiesced")
 
+    if first_enrollment is invite:
+        assert control(a, "status")["status"]["personId"] != control(b, "status")["status"]["personId"]
+
+        def new_member(core):
+            rows = core.rpc("query", "members:list", {"workspaceId": workspace})
+            return next(row for row in rows if row["member"].get("userId") == b_user)
+
+        seeded = b.rpc("query", "issues:get", {"issueId": original_issue})
+        assert seeded["assignee"]["_id"] == source_member["_id"]
+        assert seeded["creator"]["_id"] == source_member["_id"]
+        admitted = new_member(a)
+        member = admitted["member"]
+        assert member == new_member(b)["member"]
+        assert member["role"] == "member" and member["name"] == "New Member"
+        assert b.rpc("query", "users:me")["name"] == "New Member"
+        assert any(grant.get("projectId") == project and grant["perms"]["issues"] == "edit"
+                   for grant in admitted["grants"])
+        people = {"workspaceId": workspace}
+        assert a.rpc("query", "members:mentionable", people) == b.rpc("query", "members:mentionable", people)
+        assigned = a.rpc("mutation", "issues:create", {
+            "projectId": project, "title": "Assigned to the new member", "status": "todo",
+            "priority": 2, "assigneeId": member["_id"],
+        })["id"]
+
+        def assigned_to_b():
+            row = b.rpc("query", "issues:get", {"issueId": assigned})
+            return (row and row["issue"].get("assigneeId") == member["_id"]
+                    and row.get("assignee", {}).get("_id") == member["_id"])
+
+        eventually("new member's assignment", assigned_to_b, args.timeout)
+        b.rpc("mutation", "issues:comment", {"issueId": assigned, "body": "New member reply"})
+
+        def comment_from_b():
+            activity = a.rpc("query", "issues:activity", {
+                "issueId": assigned, "paginationOpts": {"cursor": None, "numItems": 20},
+            })
+            return any(
+                line["entry"].get("body") == "New member reply"
+                and line.get("author", {}).get("_id") == member["_id"]
+                and line["author"].get("name") == "New Member"
+                for line in activity["page"]
+            )
+
+        eventually("new member's comment and author", comment_from_b, args.timeout)
+        quiescent((a, b), args.timeout)
+        print("PASS: a distinct member signed in, appeared on both cores, received an assignment, and authored a comment")
+
     harness.stop(b)
     after = create(a, "After restart")
     eventually("offline retry", lambda: control(a, "status")["status"]["state"] == "offline_retrying", args.timeout)
@@ -193,6 +247,8 @@ def world(harness, args, first_enrollment):
         exchange_addrs(a, peer, args.timeout)
         assert eventually(f"{name} sign-in", lambda: peer.rpc("query", "users:me"), args.timeout)["_id"] == owner
         assert control(peer, "status")["status"]["personId"] == control(a, "status")["status"]["personId"]
+        if first_enrollment is invite:
+            assert new_member(peer) == new_member(a)
         control(peer, "leave")
         status = control(peer, "status")["status"]
         assert status["state"] == "removed" and status["address"] is None
