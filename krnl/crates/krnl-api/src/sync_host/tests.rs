@@ -64,6 +64,31 @@ async fn source(sync: bool) -> (Arc<App>, String, String) {
 }
 
 #[tokio::test]
+async fn shared_write_rolls_back_when_the_app_projection_does_not_match() {
+    let f = Enrolled::new().await;
+    f.a.store
+        .write(|w| {
+            w.conn().execute(
+                "insert or replace into meta (key, value) values ('sync:capture-projection/2', 'wrong generation')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let before = f.a.store.read(|r| r.count(Table::Issues, &[])).unwrap();
+    let answer = dispatch_rpc(
+        f.a.clone(),
+        f.a.identity.clone(),
+        json!({"calls":[{"kind":"mutation","path":"issues:create","args":{"projectId":f.project,"title":"Stale"}}]}),
+    )
+    .await;
+    assert_ne!(answer["results"][0]["status"], "success", "{answer}");
+    assert_eq!(f.a.store.read(|r| r.count(Table::Issues, &[])).unwrap(), before);
+    f.ah.stop().await.unwrap();
+    f.bh.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn standalone_rpc_keeps_its_existing_membership_mutation() {
     let (a, workspace, _) = source(false).await;
     let member = a

@@ -73,6 +73,49 @@ impl TestProfile {
     }
 }
 
+#[tokio::test]
+async fn exclusive_enrollment_waiting_for_work_leaves_the_app_gate_open() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let fixture = TestProfile::new();
+    let shell = fixture.open(true).await;
+    let workspace_id = shell.status().workspace_id.unwrap();
+    let work = shell.work.lock().await;
+    let enrollment = shell.execute(Action::Create { workspace_id, device_name: "Retry".into() });
+    tokio::pin!(enrollment);
+    poll_fn(|cx| {
+        assert!(enrollment.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(shell.requests.try_read().is_ok(), "an exclusive command queued for a round closed the app gate");
+    drop(work);
+    enrollment.await.unwrap();
+}
+
+#[tokio::test]
+async fn leave_releases_the_app_gate_before_endpoint_teardown() {
+    let shell = TestProfile::new().open(true).await;
+    let host = shell.host().unwrap();
+    let endpoint = host.hold_endpoint().await;
+    let mut status = shell.subscribe();
+    let leaving = tokio::spawn({
+        let shell = shell.clone();
+        async move { shell.execute(Action::Leave).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), status.wait_for(|status| status.state == SyncState::Removed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.borrow().active);
+    assert!(shell.requests.try_read().is_ok(), "endpoint teardown still holds the app gate");
+    drop(endpoint);
+    leaving.await.unwrap().unwrap();
+}
+
 async fn add_invite(shell: &Shell, role: Role, expires_ms: u64) -> InviteLink {
     let _work = shell.work.lock().await;
     let settings = read_meta::<Settings>(&shell.app.store, SETTINGS).unwrap().unwrap();

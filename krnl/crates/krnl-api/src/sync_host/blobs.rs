@@ -197,15 +197,26 @@ impl SyncHost {
 }
 
 impl Policy {
-    pub(super) fn local_attachment_scope(&self, read: &Read, storage: &TypedRowId) -> Result<Option<Scope>> {
-        let Some(profile) = self.profile.upgrade() else { return Ok(None) };
+    pub(super) fn local_attachment_scope(
+        &self,
+        read: &Read,
+        storage: &TypedRowId,
+        capture: Option<&State>,
+    ) -> Result<Option<Scope>> {
         let Some(manifest) = doc_content::active_sync_manifest(read)? else { return Ok(None) };
         if read.get(Table::Storage, storage.id())?.is_none() {
             return Ok(None);
         }
         let Some((claim, row)) = unique_claim(read, storage)? else { return Ok(None) };
-        let state = signed_state(&profile, &manifest.workspace)?;
-        claim_scope(read, &state, &manifest.workspace, &claim, &row).map(Some)
+        let state;
+        let signed = if let Some(capture) = capture {
+            capture
+        } else {
+            let Some(profile) = self.profile.upgrade() else { return Ok(None) };
+            state = signed_state(&profile, &manifest.workspace)?;
+            &state
+        };
+        claim_scope(read, signed, &manifest.workspace, &claim, &row).map(Some)
     }
 
     pub(super) fn stage_attachment(
