@@ -857,6 +857,12 @@ fn end_membership(w: &Write, m: &Doc, end: MembershipEnd<'_>) -> AppResult<()> {
             w.patch(Table::RoomCodes, id(c), fields(json!({ "revoked": true })))?;
         }
     }
+    revoke_connections(w, m, &now)?;
+    fail_asked(w, m, now)
+}
+
+fn revoke_connections(w: &Write, m: &Doc, now: &Value) -> AppResult<()> {
+    let member_id = id(m);
     // TS: hub/convex/members.ts:411-420. Explicit null is defined, so only an absent revokedAt is live here.
     if let Some(user_id) = set(m, "userId") {
         let grants = Index::get(Table::McpGrants, "by_userId")?.eq("userId", user_id);
@@ -882,13 +888,15 @@ fn end_membership(w: &Write, m: &Doc, end: MembershipEnd<'_>) -> AppResult<()> {
             w.patch(Table::SiteConnections, id(&c), fields(json!({ "revokedAt": now })))?;
         }
     }
-    fail_asked(w, m, now)
+    Ok(())
 }
 
 /// The SQL store is device-local for credentials. Only the revoked sync device
 /// applies this device-only teardown; the membership itself remains live elsewhere.
 pub(crate) fn project_signed_device_revocation(w: &Write, member: &Doc, at_ms: u64) -> AppResult<()> {
-    retire_member_keys(w, member, MembershipEnd::Signed(at_ms), &js_number(at_ms as f64))
+    let now = js_number(at_ms as f64);
+    retire_member_keys(w, member, MembershipEnd::Signed(at_ms), &now)?;
+    revoke_connections(w, member, &now)
 }
 
 fn retire_member_keys(w: &Write, m: &Doc, end: MembershipEnd<'_>, now: &Value) -> AppResult<()> {
