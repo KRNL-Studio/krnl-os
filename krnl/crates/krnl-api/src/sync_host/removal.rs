@@ -27,13 +27,13 @@ impl SyncHost {
         self.sync
             .author_membership_ends(|state| {
                 let workspace = self.removal_owner(&ctx, state)?;
-                Ok(app.store.read(|r| {
+                app.store.read(|r| {
                     let member = crate::functions::validate_member_remove(&ctx, r, args)?;
                     ensure!(member["workspaceId"] == workspace, AppError::forbidden());
                     let mut selected = batch::Selection::default();
                     selected.add(state, &member)?;
                     selected.targets(state)
-                })?)
+                })
             })
             .map_err(crate::rpc::app_error)?;
         self.policy.publish(Scopes::default())?;
@@ -80,7 +80,7 @@ impl SyncHost {
                     ensure!(member["workspaceId"] == workspace, AppError::forbidden());
                     ensure!(
                         device.card.device != local
-                            && !state.devices.get(&local).is_some_and(|device| device.card.user == user),
+                            && state.devices.get(&local).is_none_or(|device| device.card.user != user),
                         AppError::app("unavailable", "Hand off authority before leaving this workspace")
                     );
                     Ok(false)
