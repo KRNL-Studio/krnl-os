@@ -389,23 +389,35 @@ impl Controls {
         }
 
         let supplied: BTreeSet<_> = cuts.iter().map(|cut| &cut.stream).collect();
-        for ((address, epoch), editors) in
-            self.edit_admissions.range((policy.address.clone(), 1)..=(policy.address.clone(), previous.epoch))
-        {
-            for (device, card) in &frontier.devices {
-                let user = &card.card.user;
-                if card.removed || editors.get(user).is_none_or(|admission| retained(user, admission, ScopeRight::Edit))
-                {
-                    continue;
-                }
-                let stream = CutStream { address: address.clone(), epoch: *epoch, device: *device };
-                ensure!(
-                    self.cuts.contains_key(&stream) || supplied.contains(&stream),
-                    "losing edit access requires a signed cut for every affected stream"
-                );
-            }
+        for stream in self.retiring_edit_streams(frontier, policy, admissions) {
+            ensure!(supplied.contains(&stream), "losing edit access requires a signed cut for every affected stream");
         }
         Ok(())
+    }
+
+    fn retiring_edit_streams<'a>(
+        &'a self,
+        frontier: &'a State,
+        policy: &'a ScopePolicy,
+        admissions: &'a BTreeMap<UserId, Hash32>,
+    ) -> impl Iterator<Item = CutStream> + 'a {
+        let address = &policy.address;
+        let epochs = self.policies.get(address).map_or(0, |p| p.epoch);
+        self.edit_admissions.range((address.clone(), 0)..=(address.clone(), epochs)).flat_map(
+            move |((address, epoch), editors)| {
+                frontier.devices.iter().filter_map(move |(device, card)| {
+                    let user = &card.card.user;
+                    let admission = editors.get(user)?;
+                    let retained =
+                        admissions.get(user) == Some(admission) && policy.grants.get(user) == Some(&ScopeRight::Edit);
+                    if card.removed || retained {
+                        return None;
+                    }
+                    let stream = CutStream { address: address.clone(), epoch: *epoch, device: *device };
+                    (!self.cuts.contains_key(&stream)).then_some(stream)
+                })
+            },
+        )
     }
 
     fn check_cut(&self, cut: &ScopeCut) -> Result<()> {
@@ -975,6 +987,16 @@ impl State {
         let (device, _) = self.live_device(device)?;
         let user = device.card.user;
         Some((user, self.shared_controls()?.bindings.get(&user)?.as_str()))
+    }
+
+    /// The historical streams a policy change must cut to retire edit grants.
+    pub fn retiring_edit_streams(&self, policy: &ScopePolicy) -> Vec<CutStream> {
+        let admissions = policy
+            .grants
+            .keys()
+            .filter_map(|user| self.member(user).map(|member| (*user, member.admitted_by)))
+            .collect();
+        self.controls.retiring_edit_streams(self, policy, &admissions).collect()
     }
 
     /// A device's read or edit right at this frontier. A later admission needs a fresh grant.

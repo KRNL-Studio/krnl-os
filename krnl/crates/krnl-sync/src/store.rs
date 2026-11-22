@@ -21,6 +21,9 @@ use crate::keys::{ScopeKey, SignedKeyRecord};
 use crate::scope::Scope;
 use crate::seal::{Batch, BatchHeader, V2BatchKey};
 
+mod removal;
+pub(crate) use removal::{RemovalIntent, RemovalRotation};
+
 pub const V2_FRAME_BYTES: usize = 256 * 1024;
 pub const V2_ROUND_BYTES: usize = 8 * 1024 * 1024;
 pub const V2_ROUND_ITEMS: usize = 512;

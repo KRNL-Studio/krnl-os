@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use crate::{sync_host::SyncHost, App, Identity};
 
 mod enrollment;
+mod removal;
 
 const SETTINGS: &str = "sync-shell/settings/2";
 const IDLE: Duration = Duration::from_millis(500);
@@ -582,7 +583,7 @@ async fn control_request(
         return crate::json_answer(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
     }
     let Ok(action) = serde_json::from_slice::<enrollment::Action>(&body) else {
-        return crate::json_answer(StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
+        return removal::request(control, &body).await;
     };
     // Let an admitted operation finish even if its window closes before the reply.
     let request = control.clone();
