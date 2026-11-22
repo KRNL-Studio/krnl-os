@@ -5,6 +5,7 @@ mod github_import;
 mod github_webhook;
 mod knowledge_import;
 mod mentions;
+mod metadata;
 mod number_settlement;
 mod queue;
 mod release_feeds;

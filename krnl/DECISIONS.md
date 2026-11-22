@@ -4,6 +4,12 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 23 Nov 2026: the desktop metadata editor reads its signed base
+
+The desktop uses the native metadata query to choose the write contract.
+An enrolled page submits the base token its editor read. A standalone page
+continues to use the same integer-version mutation as the hosted editor.
+
 ## 23 Nov 2026: turning off a shared release feed holds its queue
 
 An authority stores `off` on the existing shared feed. It stops admitting
