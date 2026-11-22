@@ -253,9 +253,6 @@ impl Control {
                 })
                 .await??;
                 control.start(&mut session).await?;
-                if session.settings.workspace.is_some() && control.status().address.is_none() {
-                    control.status.send_modify(|s| s.active = false);
-                }
             }
         }
         Ok(control)
@@ -365,7 +362,8 @@ impl Control {
         }
         self.status.send_modify(|s| {
             s.state = SyncState::Starting;
-            s.active = false;
+            // An already installed profile can commit locally while the endpoint opens.
+            s.active = phase == Onboarding::Active;
         });
         let (stop, stopped) = watch::channel(false);
         let job = self.clone();
@@ -374,7 +372,7 @@ impl Control {
         let stop_on_exit = stop.clone();
         session.run =
             Some(Run { stop, task: tokio::spawn(async move { job.run(settings, net, stop_on_exit, stopped).await }) });
-        // The transport's own recovery and the first bind attempt finish before enabling writes.
+        // Sync controls still wait for the first bind attempt before returning their status.
         let mut status = self.subscribe();
         let _ = status.wait_for(|status| status.state != SyncState::Starting).await;
         Ok(())
@@ -694,7 +692,8 @@ async fn wait(stopped: &mut watch::Receiver<bool>, duration: Duration) -> bool {
 async fn guard(State(control): State<Arc<Control>>, request: Request, next: Next) -> Response {
     let _gate = control.requests.read().await;
     let path = request.uri().path();
-    if control.status().active
+    let status = control.status();
+    if status.active
         || (matches!(*request.method(), Method::GET | Method::HEAD)
             && ((path == "/"
                 || (!path.starts_with("/api") && !path.starts_with("/.") && !path.starts_with("/realtime")))
@@ -702,7 +701,11 @@ async fn guard(State(control): State<Arc<Control>>, request: Request, next: Next
     {
         return next.run(request).await;
     }
-    crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "sync_profile_unavailable"}))
+    let mut body = json!({"error": "sync_profile_unavailable"});
+    if crate::authorized(&control.app, request.headers()) {
+        body["state"] = json!(status.state);
+    }
+    crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, body)
 }
 
 async fn control_request(
@@ -764,9 +767,13 @@ mod tests {
     }
 
     async fn enrolled() -> Arc<Control> {
+        enrolled_with(|_, _| Ok(())).await.0
+    }
+
+    async fn enrolled_with<T>(fixture: impl FnOnce(&krnl_store::Write, &str) -> Result<T>) -> (Arc<Control>, T) {
         let (_, store, identity) = profile();
         write_meta(&store, SETTINGS, &Settings { opted_in: true, ..Settings::default() }).unwrap();
-        let workspace = store
+        let (workspace, made) = store
             .write(|w| {
                 let user = w.insert(Table::Users, fields(json!({"name":"Owner"})))?;
                 sign_in::bind(w, &identity.token_identifier, &user, sign_in::Via::Ensure)?;
@@ -775,7 +782,8 @@ mod tests {
                     Table::Members,
                     fields(json!({"workspaceId":workspace,"userId":user,"name":"Owner","role":"owner","kind":"human"})),
                 )?;
-                Ok(workspace)
+                let made = fixture(w, &workspace)?;
+                Ok((workspace, made))
             })
             .unwrap();
         let app = build_app(store, identity, None, |_, _| Ok(DeviceRoot::from_bytes([12; 32]))).unwrap();
@@ -785,7 +793,7 @@ mod tests {
             .await
             .unwrap();
         await_state(&control, SyncState::UpToDate).await;
-        control
+        (control, made)
     }
 
     async fn await_state(control: &Control, wanted: SyncState) {
@@ -887,6 +895,80 @@ mod tests {
         assert!(control.session.lock().await.run.is_none());
         assert!(control.status().address.is_none());
         assert_eq!(control.status().state, SyncState::Off);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_local_issue_and_upload_start_complete_while_the_endpoint_is_resuming() {
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+
+        let (control, project) = enrolled_with(|w, workspace| {
+            w.insert(
+                Table::Projects,
+                fields(json!({
+                    "workspaceId":workspace,"name":"Local writes","key":"LOC","status":"active","nextIssueNumber":1
+                })),
+            )
+        })
+        .await;
+        let workspace = control.status().workspace_id.unwrap();
+        let router = crate::router(control.app.clone()).layer(middleware::from_fn_with_state(control.clone(), guard));
+        let request = |uri, body: serde_json::Value| {
+            router.clone().oneshot(
+                Request::post(uri)
+                    .header("host", "127.0.0.1:0")
+                    .header("authorization", format!("Bearer {}", control.app.token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let rpc = |path, args| request("/api/rpc", json!({"calls":[{"kind":"mutation","path":path,"args":args}]}));
+        let rpc_value = |answer: Response| async {
+            assert_eq!(answer.status(), StatusCode::OK);
+            let body = to_bytes(answer.into_body(), 64000).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["results"][0]["status"], "success", "{reply}");
+            reply["results"][0]["value"].clone()
+        };
+        let doc =
+            rpc_value(rpc("docs:create", json!({"workspaceId":workspace,"title":"Local uploads"})).await.unwrap())
+                .await;
+
+        control.execute(enrollment::Action::Pause { paused: true }).await.unwrap();
+        let endpoint = control.host().unwrap().hold_endpoint().await;
+        let resuming = control.clone();
+        let resumed = tokio::spawn(async move { resuming.execute(enrollment::Action::Pause { paused: false }).await });
+        await_state(&control, SyncState::Starting).await;
+
+        let writes = tokio::time::timeout(Duration::from_secs(3), async {
+            let issue = rpc(
+                "issues:create",
+                json!({"projectId":project,"title":"While resuming","status":"todo","priority":2}),
+            )
+            .await
+            .unwrap();
+            let upload = request(
+                "/api/attachments/start",
+                json!({
+                    "docId":doc,"name":"local.txt","contentType":"text/plain","size":1,"sha256":"0".repeat(64)
+                }),
+            )
+            .await
+            .unwrap();
+            (issue, upload.status())
+        })
+        .await;
+        drop(endpoint);
+        resumed.await.unwrap().unwrap();
+        control.shutdown().await.unwrap();
+
+        let (issue, upload) = writes.expect("local requests must finish while endpoint startup is held open");
+        let issue = rpc_value(issue).await;
+        let issue_id = issue["id"].as_str().unwrap();
+        assert_eq!(upload, StatusCode::OK);
+        let outbox = control.app.store.read(|r| r.sync_outbox_v2(0, 128)).unwrap();
+        assert!(outbox.values().flatten().any(|change| change.mutation.row.id() == issue_id));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
