@@ -113,6 +113,22 @@ jobs:
       fail-fast: false
       matrix:
         part: [store, sync, other-crates, api-sync, api-lib, api-targets, api-test-identities-sync, api-test-identities-lib]
+        include:
+          - part: sync
+            backup-fixture: true
+          - part: api-lib
+            backup-fixture: true
+          - part: api-test-identities-lib
+            backup-fixture: true
+    services:
+      # The hosted backup tests exercise the Hub service against real Postgres and fake R2.
+      postgres:
+        image: ${{ matrix.backup-fixture && 'postgres:17-alpine' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['54329:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
     defaults:
       run:
         working-directory: krnl
@@ -120,6 +136,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: matrix.backup-fixture
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: hub/package-lock.json
+      - name: Install the Hub backup fixture's packages
+        if: matrix.backup-fixture
+        working-directory: hub
+        run: npm ci
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
