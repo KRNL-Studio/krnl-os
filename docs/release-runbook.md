@@ -4,11 +4,7 @@ The release owner runs this from a clean source checkout. Use GitHub Actions for
 
 ## 1. Settle the release scope and freeze the commit
 
-Review [the release notes](release-notes/0.1.0.md). The desktop publisher drops the section headed **Only if switched on at release** and everything below it. Move only approved, proven entries above that heading and merge the notes before freezing the candidate.
-
-- **Device sync.** The rollout lane reads `KRNL_SYNC_ROLLOUT=1` at process start and requires a configured profile. Leave the variable unset unless the owner decides to enrol devices. Before enabling it, run the commands in `krnl/tools/sync-acceptance/RELEASE.md` after the rollout lane lands. Require the real direct and relayed two-device runs and the soak evidence. Recheck opt-in and the disabled case on the signed candidate. Keep sync off if any gate is blocked.
-- **Hosted backup.** Before opting in, check that the candidate contains the backup app work and that the hosted [backup setup](backup-protocol.md) and an isolated checkpoint and restore pass. In the source repository, open **Settings → Secrets and variables → Actions → Variables**. Set `KRNL_BACKUP_RECEIPT_PUBLIC_KEY` to the matching **public** Ed25519 key as 64 lower-case hex characters. The desktop and krnld build jobs take it at compile time. Delete the variable for builds without backup. Keep the receipt seed, bucket credentials and recovery words in their existing private stores.
-- **Member-device tunnel.** Leave the tunnel unconfigured unless its member lifecycle wiring is in the candidate and the [owner setup and live checks](member-device-tunnel.md) pass. For the windowless service, use `krnld member-sync --db <db> --keychain <test-profile> --tunnel-config <config.json>`, with `--ui <built-ui>` for Dev mode. The config has `directory`, `hostname`, `workspace`, `executable`, `tunnel` and `credentials_file`; use the dedicated hostname, tunnel UUID and owner-only credentials file. For desktop-owned profiles, use `--public-ingress <config.json>` with `directory`, `hostname` and `workspace` and supervise the connector separately. Set the Dev mode loader's `memberOrigin` and the pass verifier issuer to the same HTTPS origin. Use one owner process per database.
+The 0.1.0 release uses one device per profile. Check the release notes and upgrade guide against the candidate before freezing it. [Release notes](release-notes/0.1.0.md) · [Upgrade guide](upgrade-to-0.1.0.md)
 
 ```sh
 source_repo=KRNL-Studio/krnl-os
@@ -25,7 +21,7 @@ node krnl/tools/check-release-version.mjs "$runner_tag"
 gh run list --repo "$source_repo" --commit "$release_sha" --limit 30
 ```
 
-Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. In **Actions**, check Core CI and Desktop smoke on the chosen SHA, including the Mac jobs. When the nightly jobs have not run on that SHA, use **Run workflow → main** on each and confirm the run SHA. Check Hub CI, side-by-side and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate. Keep the optional capabilities off if their independent gates are open.
+Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. In **Actions**, check Core CI and Desktop smoke on the chosen SHA, including the Mac jobs. When the nightly jobs have not run on that SHA, use **Run workflow → main** on each and confirm the run SHA. Check Hub CI, side-by-side and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate.
 
 ## 2. Check credentials by name and the hosted site
 
