@@ -52,6 +52,16 @@ export const ENROLLMENT_ERRORS = {
   profile_left: 409,
 } as const;
 
+export const SOURCE_ENROLLMENT_ERRORS = {
+  sync_owner_required: 403,
+  sync_workspace_missing: 404,
+  sync_source_sign_in_required: 409,
+  sync_source_changed: 409,
+  sync_channel_scope_required: 409,
+  sync_baseline_handoff_too_large: 409,
+  sync_enrollment_unavailable: 503,
+} as const;
+
 export const HTTP_ERRORS = {
   unauthorized: 401,
   invalid_request: 400,
@@ -61,6 +71,7 @@ export const HTTP_ERRORS = {
   ...ADMISSION_ERRORS,
   ...IMPORT_REPAIR_ERRORS,
   ...ENROLLMENT_ERRORS,
+  ...SOURCE_ENROLLMENT_ERRORS,
 } as const;
 
 type ErrorCode = keyof typeof HTTP_ERRORS;

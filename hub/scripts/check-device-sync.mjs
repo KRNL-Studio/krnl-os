@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { chromium, expect } from '@playwright/test';
-import { ADMISSION_ERRORS, ARTIFACTS, ENROLLMENT_ERRORS, fakeSync, HTTP_ERRORS, IMPORT_ATTACHMENT_REFUSAL, IMPORT_REPAIR_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
+import { ADMISSION_ERRORS, ARTIFACTS, ENROLLMENT_ERRORS, fakeSync, HTTP_ERRORS, IMPORT_ATTACHMENT_REFUSAL, IMPORT_REPAIR_ERRORS, SOURCE_ENROLLMENT_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
 import { SYNC_ERRORS } from '../src/sync/controls.ts';
 
 const { values } = parseArgs({
@@ -530,6 +530,16 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await press(a, 'Turn on device sync');
       await take(a, 'create');
       await fill(a, 'Device name', 'First device');
+      const createAlert = a.getByRole('region', { name: 'Device sync', exact: true }).getByRole('alert');
+      for (const code of Object.keys(SOURCE_ENROLLMENT_ERRORS)) {
+        left.failNext(code, 'create');
+        await press(a, 'Turn on sync');
+        await expect(createAlert).toHaveText(SYNC_ERRORS[code]);
+        await expect(button(a, 'Turn on sync')).toBeEnabled();
+        await expect(box(a, 'Device name')).toHaveValue('First device');
+        await status(a, 'Off');
+        await take(a, `error-${code.replaceAll('_', '-')}`, createAlert);
+      }
       await checkImportRepair(a, left, take);
       await press(a, 'Turn on sync');
       await take(a, 'save-recovery-words');
@@ -578,6 +588,7 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await checkDirectConnection(a, left, take);
       await press(a, 'Invite a person');
       const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in IMPORT_REPAIR_ERRORS) && !(code in ENROLLMENT_ERRORS) &&
+        !(code in SOURCE_ENROLLMENT_ERRORS) &&
         (!(code in ADMISSION_ERRORS) || code === 'admission_authority_required' || code === 'invitation_role_forbidden'));
       for (const code of inviteErrors) {
         left.failNext(code, 'invite');

@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { SettingsSync } from '../src/sync/SettingsSync';
 import { SYNC_ERRORS } from '../src/sync/controls';
-import { ARTIFACTS, fakeSync, fakeSyncFetch, HTTP_ERRORS, TEST_TOKEN, WORKSPACE } from './helpers/sync-control';
+import { ARTIFACTS, fakeSync, fakeSyncFetch, HTTP_ERRORS, SOURCE_ENROLLMENT_ERRORS, TEST_TOKEN, WORKSPACE } from './helpers/sync-control';
 
 const auth = vi.hoisted(() => ({ deviceSync: true, getAccessToken: async () => '' }));
 const client = vi.hoisted(() => ({ query: vi.fn() }));
@@ -464,7 +464,7 @@ test('pause and resume update the status and leaving requires a confirmation', a
   expect(text()).toContain('Removed from the workspace');
 });
 
-test.each(Object.keys(HTTP_ERRORS) as Array<keyof typeof HTTP_ERRORS>)('renders a %s failure in the step and stays open for a retry', async (code) => {
+test.each((Object.keys(HTTP_ERRORS) as Array<keyof typeof HTTP_ERRORS>).filter((code) => !(code in SOURCE_ENROLLMENT_ERRORS)))('renders a %s failure in the step and stays open for a retry', async (code) => {
   const fake = useFake(fakeSync(live));
   await show();
   await press('Invite a person');
@@ -474,6 +474,24 @@ test.each(Object.keys(HTTP_ERRORS) as Array<keyof typeof HTTP_ERRORS>)('renders 
   await submit();
   expect(alerts()).toEqual([]);
   expect(field('Invitation').value).toBe(ARTIFACTS.invitation);
+});
+
+test.each(Object.keys(SOURCE_ENROLLMENT_ERRORS) as Array<keyof typeof SOURCE_ENROLLMENT_ERRORS>)('explains %s and keeps the enrollment form ready to retry', async (code) => {
+  const fake = useFake(fakeSync({ optedIn: true }));
+  await show();
+  await press('Turn on device sync');
+  await type('Device name', 'My Mac');
+  fake.failNext(code, 'create');
+  await submit();
+  const create = { action: 'create', workspaceId: WORKSPACE, deviceName: 'My Mac' };
+  expect(fake.calls.at(-1)).toEqual(create);
+  expect(alerts()).toEqual([SYNC_ERRORS[code]]);
+  expect(field('Device name').value).toBe('My Mac');
+  expect(button('Turn on sync')?.disabled).toBe(false);
+  expect(fake.status.state).toBe('off');
+  await submit();
+  expect(fake.calls.at(-1)).toEqual(create);
+  expect(alerts()).toEqual([]);
 });
 
 test('the expiry refusal keeps the pasted field available for correction', async () => {
