@@ -9,6 +9,7 @@ mod knowledge_import;
 mod mentions;
 mod metadata;
 mod number_settlement;
+mod places;
 mod queue;
 mod release_feeds;
 mod removal;

@@ -115,6 +115,17 @@ pub(crate) fn insert_project(
     color: &str,
     more: NewProject,
 ) -> AppResult<Doc> {
+    insert_project_with_id(w, workspace_id, name, color, more, None)
+}
+
+pub(super) fn insert_project_with_id(
+    w: &Write,
+    workspace_id: &str,
+    name: &str,
+    color: &str,
+    more: NewProject,
+    reserved: Option<&krnl_core::sync_types::TypedRowId>,
+) -> AppResult<Doc> {
     assert_open(w, workspace_id)?;
     let all = by_order(w, workspace_id)?;
     let last = all.last().map(order_of);
@@ -132,7 +143,12 @@ pub(crate) fn insert_project(
     if let Some(d) = more.description {
         doc.insert("description".into(), json!(d));
     }
-    let id = w.insert(Table::Projects, doc)?;
+    let id = if let Some(project) = reserved {
+        w.insert_new_project(project, doc)?;
+        project.id().to_owned()
+    } else {
+        w.insert(Table::Projects, doc)?
+    };
     w.insert(
         Table::Channels,
         fields(json!({ "workspaceId": workspace_id, "projectId": id, "name": "general", "topic": format!("Talk about {name}") })),

@@ -15,7 +15,12 @@ pub struct CaptureSnapshot {
 }
 
 impl CaptureSnapshot {
-    fn new(generation: u64, state: Arc<State>, log: &BTreeMap<Hash32, Entry>, local: DeviceId) -> Result<Self> {
+    pub(super) fn new(
+        generation: u64,
+        state: Arc<State>,
+        log: &BTreeMap<Hash32, Entry>,
+        local: DeviceId,
+    ) -> Result<Self> {
         let mut ready_scopes = BTreeSet::new();
         if let Some(controls) = state.shared_controls() {
             let bootstrap = controls.bootstrap.as_ref().context("missing signed bootstrap")?;

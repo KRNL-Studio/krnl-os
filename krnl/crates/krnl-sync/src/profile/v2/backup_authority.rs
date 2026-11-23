@@ -95,6 +95,7 @@ impl V2Profile {
             ensure!(self.db().pending_v2_removal()?.is_none(), krnl_store::sync_authority_store::Refusal::Unavailable);
             self.backup_state()?.context("backup authority policy is unavailable")?
         } else {
+            self.finish_new_place()?;
             self.graph()?.0
         };
         let controls = state.shared_controls().context("backup authority policy is unavailable")?;
