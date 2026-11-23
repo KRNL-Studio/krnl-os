@@ -235,7 +235,7 @@ Stop a type change part way through. The property keeps its old type and every v
 
 ## db_row_file
 
-Attach a local file (100 MB at most) to a row, at the end of one of its files properties. Needs edit access to docs.
+Attach a local file (100 MiB at most) to a row, at the end of one of its files properties. Needs edit access to docs.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
