@@ -1790,24 +1790,30 @@ mod v2 {
             signed: &'a SignedBlobManifest,
         ) -> Result<VerifiedBlob<'a>> {
             let verified = self.cached_blob_readers(signed, state, log, self.db().capture_generation(), from, to)?;
-            self.check_blob_claim(state, verified.manifest())?;
+            self.check_blob_claims(state, std::iter::once(verified.manifest()))?;
             Ok(verified)
         }
 
-        fn check_blob_claim(&self, state: &State, body: &BlobManifest) -> Result<()> {
+        fn check_blob_claims<'a>(
+            &self,
+            state: &State,
+            bodies: impl IntoIterator<Item = &'a BlobManifest>,
+        ) -> Result<()> {
             self.profile.store.read(|read| {
                 let view = View::new(read, state, self.policy.as_ref())?;
-                let RowState::Live(doc) = view.row(&body.claim)? else {
-                    bail!("attachment claim is not in the signed scope")
-                };
-                ensure!(
-                    doc.get("storageId").and_then(serde_json::Value::as_str) == Some(body.storage.id()),
-                    "attachment claim is not in the signed scope"
-                );
-                ensure!(
-                    routed_scope(&view, &body.claim, &doc).map_err(row_error)? == body.scope,
-                    "attachment claim is not in the signed scope"
-                );
+                for body in bodies {
+                    let RowState::Live(doc) = view.row(&body.claim)? else {
+                        bail!("attachment claim is not in the signed scope")
+                    };
+                    ensure!(
+                        doc.get("storageId").and_then(serde_json::Value::as_str) == Some(body.storage.id()),
+                        "attachment claim is not in the signed scope"
+                    );
+                    ensure!(
+                        routed_scope(&view, &body.claim, &doc).map_err(row_error)? == body.scope,
+                        "attachment claim is not in the signed scope"
+                    );
+                }
                 Ok(())
             })
         }

@@ -72,7 +72,11 @@ impl V2Profile {
                 return Ok(VerifiedBlob::from_checked(signed));
             }
         }
-        let verified = signed.verify_readers(state, log, from, to)?;
+        let verified = signed.verify_readers_at(state, log, from, to, || {
+            self.profile
+                .with_opened(|opened| opened.frontier(state.workspace, &signed.body.frontier))?
+                .context("attachment policy frontier is missing")
+        })?;
         ensure!(self.db().capture_generation() == generation, "attachment signed policy changed");
         let mut cache = self.blob_readers.lock().unwrap();
         if cache.generation != generation {
@@ -103,18 +107,21 @@ impl V2Profile {
             Direction::Send => (local, peer),
             Direction::Receive => (peer, local),
         };
-        spans
+        let mut checked = BTreeSet::new();
+        let grants = spans
             .iter()
             .zip(signed)
             .map(|(span, manifest)| {
-                let target =
-                    Target::BlobPart { scope: span.scope.clone(), manifest: *span.manifest, offset: span.offset };
-                self.check_route(state, peer, direction, &target)?;
-                let verified = self.cached_blob_readers(manifest, state, log, generation, from, to)?;
-                self.check_blob_claim(state, verified.manifest())?;
-                Ok(verified)
+                if checked.insert(span.scope) {
+                    let target =
+                        Target::BlobPart { scope: span.scope.clone(), manifest: *span.manifest, offset: span.offset };
+                    self.check_route(state, peer, direction, &target)?;
+                }
+                self.cached_blob_readers(manifest, state, log, generation, from, to)
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        self.check_blob_claims(state, grants.iter().map(VerifiedBlob::manifest))?;
+        Ok(grants)
     }
 
     pub(super) fn window_read(
@@ -205,7 +212,7 @@ impl V2Profile {
             self.check_route(&state, peer, Direction::Receive, &Target::History(V2HistoryRoute::Blob(scope.clone())))?;
             let verified =
                 self.cached_blob_readers(&signed, &state, &log, generation, peer, self.profile.device.id())?;
-            self.check_blob_claim(&state, verified.manifest())?;
+            self.check_blob_claims(&state, std::iter::once(verified.manifest()))?;
             (state, verified, generation)
         };
         run(&state, &verified, &BlobPolicyFence { db, generation })

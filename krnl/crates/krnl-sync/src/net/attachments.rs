@@ -73,33 +73,28 @@ impl AttachmentSession {
             let started = std::time::Instant::now();
             channel.write(Packet::Open { request: request.clone(), staged: None }).await?;
             let count = request.targets.len() as u16;
-            let mut received = Vec::with_capacity(request.targets.len());
-            for (index, target) in request.targets.iter().enumerate() {
-                let Packet::Attachment { route, hash, bytes } = channel.read().await? else {
-                    bail!("attachment window ended before all requested parts");
-                };
-                let Target::BlobPart { manifest, offset, .. } = target else { unreachable!("validated window") };
-                if route as usize != index
-                    || !(1..=BLOB_PART_BYTES).contains(&bytes.len())
-                    || part_hash(*manifest, *offset, &bytes) != hash
-                {
-                    return Err(BadBlobPart { manifest: *manifest }.into());
-                }
-                received.push(bytes);
-            }
+            let split = split_point(request.targets.len());
+            let (first, remaining) = request.targets.split_at(split);
+            let first_bytes = receive_parts(channel, first, 0).await?;
+            let (last_targets, last_bytes) = if remaining.is_empty() {
+                (first, first_bytes)
+            } else {
+                // Keep receiving while the app writes the durable half. Wait
+                // for that write even if the wire ends in the second half.
+                let (staged, received) = tokio::join!(
+                    commit_parts(transport, endpoint.clone(), remote, generation, first.to_vec(), first_bytes),
+                    receive_parts(channel, remaining, split),
+                );
+                staged?;
+                (remaining, received?)
+            };
             ensure!(
                 matches!(channel.read().await?, Packet::End(Continuation { more: false, next_route: 0, committed }) if committed == count),
                 "attachment window has an invalid end"
             );
             let rx_ms = started.elapsed().as_millis();
             let stage_started = std::time::Instant::now();
-            transport
-                .blocking(None, move |transport| {
-                    ensure!(!endpoint.is_closed(), "attachment endpoint closed");
-                    ensure_epoch(&transport.db, generation)?;
-                    transport.host.commit_blob_window(remote, generation, &request.targets, &received, &transport.db)
-                })
-                .await?;
+            commit_parts(transport, endpoint, remote, generation, last_targets.to_vec(), last_bytes).await?;
             ensure_epoch(&transport.db, generation)?;
             channel.write(Packet::Ack(count - 1)).await?;
             tracing::debug!(parts = count, rx_ms, stage_ms = stage_started.elapsed().as_millis(),
@@ -184,24 +179,33 @@ impl Handler {
             validate(&request)?;
             let transport = &self.transport;
             let generation = transport.db.capture_generation();
-            let wanted = request.targets.clone();
-            let held = slot.clone();
             signed_window(&transport.db, generation, async {
+                let load = |targets: Vec<Target>| {
+                    let held = slot.clone();
+                    async move {
+                        transport
+                            .blocking(None, move |transport| {
+                                let _held = held;
+                                ensure_epoch(&transport.db, generation)?;
+                                transport.host.read_blob_window(remote, generation, &targets)
+                            })
+                            .await
+                    }
+                };
+                let split = split_point(request.targets.len());
+                let (first, remaining) = request.targets.split_at(split);
                 let preparing = std::time::Instant::now();
-                let ranges = transport
-                    .blocking(None, move |transport| {
-                        let _held = held;
-                        ensure_epoch(&transport.db, generation)?;
-                        transport.host.read_blob_window(remote, generation, &wanted)
-                    })
-                    .await?;
+                let first_bytes = load(first.to_vec()).await?;
                 let prepare_ms = preparing.elapsed().as_millis();
-                ensure!(ranges.len() == request.targets.len(), "incomplete attachment source window");
-                let count = ranges.len() as u16;
-                for (index, (target, bytes)) in request.targets.into_iter().zip(ranges).enumerate() {
-                    ensure_epoch(&transport.db, generation)?;
-                    channel.write(frame(&target, index as u16, bytes)?).await?;
+                let first_frames = send_parts(&mut channel, &transport.db, generation, first, 0, first_bytes);
+                if remaining.is_empty() {
+                    first_frames.await?;
+                } else {
+                    // Prefetch at most the unused half of the same window.
+                    let (_, second_bytes) = tokio::try_join!(first_frames, load(remaining.to_vec()))?;
+                    send_parts(&mut channel, &transport.db, generation, remaining, split, second_bytes).await?;
                 }
+                let count = request.targets.len() as u16;
                 channel.write(Packet::End(Continuation { more: false, next_route: 0, committed: count })).await?;
                 channel.read_ack(count - 1).await?;
                 let path = if conn.paths().iter().any(|path| path.is_selected() && path.is_relay()) {
@@ -215,6 +219,67 @@ impl Handler {
             .await?;
         }
     }
+}
+
+/// The relay uses short windows. A full direct window can overlap its
+/// halves without increasing the outstanding payload or the ACK count.
+fn split_point(count: usize) -> usize {
+    if count == ATTACHMENT_WINDOW_PARTS {
+        count / 2
+    } else {
+        count
+    }
+}
+
+async fn receive_parts(channel: &mut Channel, targets: &[Target], start: usize) -> Result<Vec<Vec<u8>>> {
+    let mut received = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
+        let Packet::Attachment { route, hash, bytes } = channel.read().await? else {
+            bail!("attachment window ended before all requested parts");
+        };
+        let Target::BlobPart { manifest, offset, .. } = target else { unreachable!("validated window") };
+        if route as usize != start + index
+            || !(1..=BLOB_PART_BYTES).contains(&bytes.len())
+            || part_hash(*manifest, *offset, &bytes) != hash
+        {
+            return Err(BadBlobPart { manifest: *manifest }.into());
+        }
+        received.push(bytes);
+    }
+    Ok(received)
+}
+
+async fn commit_parts(
+    transport: &Arc<Transport>,
+    endpoint: Endpoint,
+    remote: iroh::EndpointId,
+    generation: u64,
+    targets: Vec<Target>,
+    parts: Vec<Vec<u8>>,
+) -> Result<()> {
+    transport
+        .blocking(None, move |transport| {
+            ensure!(!endpoint.is_closed(), "attachment endpoint closed");
+            ensure_epoch(&transport.db, generation)?;
+            transport.host.commit_blob_window(remote, generation, &targets, &parts, &transport.db)
+        })
+        .await
+}
+
+async fn send_parts(
+    channel: &mut Channel,
+    db: &SyncDb,
+    generation: u64,
+    targets: &[Target],
+    start: usize,
+    bytes: Vec<Vec<u8>>,
+) -> Result<()> {
+    ensure!(targets.len() == bytes.len(), "incomplete attachment source window");
+    for (index, (target, bytes)) in targets.iter().zip(bytes).enumerate() {
+        ensure_epoch(db, generation)?;
+        channel.write(frame(target, (start + index) as u16, bytes)?).await?;
+    }
+    Ok(())
 }
 
 fn frame(target: &Target, route: u16, bytes: Vec<u8>) -> Result<Packet> {
@@ -417,5 +482,91 @@ mod tests {
         let window = signed_window::<()>(&db, generation, std::future::pending());
         let (_, stopped) = timeout(Duration::from_secs(1), async { tokio::join!(change, window) }).await.unwrap();
         assert!(stopped.unwrap_err().to_string().contains("signed policy changed"));
+    }
+
+    #[derive(Debug, Default)]
+    struct CutAfterHalf(AtomicBool);
+
+    impl ProtocolHandler for CutAfterHalf {
+        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+            let interrupted = !self.0.swap(true, Ordering::AcqRel);
+            let result = self.serve_half(&conn, interrupted).await;
+            conn.close(if result.is_ok() { TAKEN } else { NOT_TAKEN }.into(), b"fixture end");
+            Ok(())
+        }
+    }
+
+    impl CutAfterHalf {
+        async fn serve_half(&self, conn: &Connection, interrupted: bool) -> Result<()> {
+            let (send, recv) = conn.accept_bi().await?;
+            let mut wire = Channel::new(send, recv);
+            let Packet::Open { request, .. } = wire.read().await? else { bail!("expected a window") };
+            let expected = if interrupted { 0 } else { 8 * BLOB_PART_BYTES as u64 };
+            ensure!(
+                matches!(request.targets.first(), Some(Target::BlobPart { offset, .. }) if *offset == expected),
+                "resume requested the durable half again"
+            );
+            ensure!(request.targets.len() == if interrupted { 16 } else { 8 }, "wrong window size");
+            for (route, target) in request.targets.iter().take(8).enumerate() {
+                wire.write(frame(target, route as u16, vec![0; BLOB_PART_BYTES])?).await?;
+            }
+            if interrupted {
+                wire.send.finish()?;
+                let _ = wire.send.stopped().await;
+                bail!("source disconnected mid-window");
+            }
+            wire.write(Packet::End(Continuation { committed: 8, more: false, next_route: 0 })).await?;
+            wire.read_ack(7).await?;
+            wire.reset_budget();
+            ensure!(matches!(wire.read().await?, Packet::Done), "missing stream end");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn midwindow_disconnect_keeps_the_committed_half_without_an_ack() {
+        let net = Net::loopback();
+        let recorder = Arc::new(DurablePrefix::default());
+        let endpoint = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let dialler = AttachmentDialler {
+            endpoint: endpoint.clone(),
+            transport: Arc::new(Transport {
+                db: Arc::new(SyncDb::open(Path::new(":memory:"), &[3; 32]).unwrap()),
+                host: recorder.clone(),
+                local: DeviceId(SignPub(*endpoint.id().as_bytes())),
+                slots: Arc::default(),
+                staging_gate: Mutex::default(),
+            }),
+        };
+        let source = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let address = source.addr();
+        let router = iroh::protocol::Router::builder(source).accept(ALPN, CutAfterHalf::default()).spawn();
+        let scope = Scope {
+            workspace: TypedRowId::new(Table::Workspaces, krnl_core::new_id(Table::Workspaces)).unwrap(),
+            place: Place::Workspace,
+            feature: Feature::Docs,
+            epoch: 1,
+        };
+        let targets = |first: usize, end: usize| {
+            (first..end)
+                .map(|index| Target::BlobPart {
+                    scope: scope.clone(),
+                    manifest: Hash32([7; 32]),
+                    offset: (index * BLOB_PART_BYTES) as u64,
+                })
+                .collect()
+        };
+        let mut interrupted = dialler.open(address.clone()).await.unwrap();
+        assert!(interrupted.pull(targets(0, 16)).await.is_err());
+        drop(interrupted);
+        let durable = recorder.0.lock().unwrap().len();
+        assert_eq!(durable, 8);
+
+        let mut resumed = dialler.open(address).await.unwrap();
+        assert_eq!(resumed.pull(targets(durable, 16)).await.unwrap(), 8);
+        resumed.finish().await.unwrap();
+        assert_eq!(recorder.0.lock().unwrap().len(), 16);
+        router.shutdown().await.unwrap();
+        endpoint.close().await;
     }
 }
