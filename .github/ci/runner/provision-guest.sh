@@ -44,7 +44,7 @@ tar -xJf "$node_tar" -C "$node_path" --strip-components=1
 install -o ci -g ci -m 644 /dev/null "$node_path.complete"
 for exe in node npm npx corepack; do ln -s "$node_path/bin/$exe" "/usr/local/bin/$exe"; done
 node --version
-install -m 755 /run/krnl-ci-seed/job-start.sh /usr/local/lib/krnl-ci/job-start
+install -m 755 /run/krnl-ci-seed/job-start.sh /usr/local/lib/krnl-ci/job-start.sh
 install -m 755 /run/krnl-ci-seed/listen.sh /usr/local/lib/krnl-ci/listen
 install -m 644 /run/krnl-ci-seed/runner.service /etc/systemd/system/krnl-actions-runner.service
 install -m 644 /run/krnl-ci-seed/95-krnl-ci-port.rules /etc/udev/rules.d/95-krnl-ci-port.rules

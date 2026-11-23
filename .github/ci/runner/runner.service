@@ -13,7 +13,7 @@ UMask=0022
 Environment=HOME=/home/ci
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
-Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/krnl-ci/job-start
+Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/krnl-ci/job-start.sh
 Environment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache
 Environment=CARGO_BUILD_JOBS=2
 Environment=CARGO_INCREMENTAL=0
