@@ -1150,6 +1150,64 @@ pub struct SyncBlobSpec {
     pub content_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) import: Option<BlobImportReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) route: Option<SyncBlobRoute>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SyncBlobRoute {
+    pub scope: krnl_core::sync_types::Scope,
+    pub claim: krnl_core::sync_types::TypedRowId,
+}
+
+#[derive(Debug)]
+pub(crate) struct SyncBlobDigestMismatch(pub [u8; 32]);
+
+impl std::fmt::Display for SyncBlobDigestMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("attachment digest does not match the signed manifest")
+    }
+}
+
+impl std::error::Error for SyncBlobDigestMismatch {}
+
+#[derive(Debug)]
+struct SyncBlobDiskFull;
+
+impl std::fmt::Display for SyncBlobDiskFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("receiver ran out of disk space staging an attachment")
+    }
+}
+
+impl std::error::Error for SyncBlobDiskFull {}
+
+pub(crate) fn sync_blob_disk_full(error: &anyhow::Error) -> bool {
+    use krnl_store::rusqlite::{Error, ErrorCode};
+    if error.is::<SyncBlobDiskFull>() {
+        return true;
+    }
+    error.chain().any(|error| {
+        matches!(error.downcast_ref::<Error>(), Some(Error::SqliteFailure(sql, _)) if sql.code == ErrorCode::DiskFull)
+            || error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+    })
+}
+
+// SQLITE_FULL may end the SQLite transaction. Retain that diagnosis if a subsequent
+// savepoint rollback reports that the transaction has already closed.
+fn sync_blob_atomic<T>(w: &Write, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut full = false;
+    let result = w.sync_atomic(|| {
+        let result = run();
+        full = result.as_ref().err().is_some_and(sync_blob_disk_full);
+        result
+    });
+    if full {
+        result.context(SyncBlobDiskFull)
+    } else {
+        result
+    }
 }
 
 const SYNC_BLOB_PART: usize = 240 * 1024;
@@ -1178,13 +1236,94 @@ fn blob_progress(r: &Read, spec: &SyncBlobSpec) -> Result<Option<SyncBlobProgres
         .query_row([&spec.storage_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((saved, offset)) = pending {
-        anyhow::ensure!(
-            serde_json::from_str::<SyncBlobSpec>(&saved)? == *spec,
-            "staged attachment differs from manifest"
-        );
+        let mut saved: SyncBlobSpec = serde_json::from_str(&saved)?;
+        if saved.route.is_none() {
+            saved.route.clone_from(&spec.route);
+        }
+        anyhow::ensure!(saved == *spec, "staged attachment differs from manifest");
         return Ok(Some(SyncBlobProgress::Pending(offset)));
     }
     Ok(None)
+}
+
+fn has_sync_blob_table(r: &Read, table: &str) -> Result<bool> {
+    Ok(r.conn().query_row("select exists(select 1 from sqlite_schema where name = ?1)", [table], |row| row.get(0))?)
+}
+
+pub(crate) fn sync_blob_offset(r: &Read, id: &str, manifest: &[u8; 32]) -> Result<Option<u64>> {
+    if !has_sync_blob_table(r, "sync_blobs_v2")? {
+        return Ok(None);
+    }
+    let staged: Option<(String, u64)> = r
+        .conn()
+        .prepare_cached("select spec, next_offset from sync_blobs_v2 where storage = ?1")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    match staged {
+        Some((saved, offset)) if serde_json::from_str::<SyncBlobSpec>(&saved)?.manifest == *manifest => {
+            Ok(Some(offset))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn bind_sync_blob_route(w: &Write, spec: &SyncBlobSpec, route: SyncBlobRoute) -> Result<()> {
+    let previous = serde_json::to_string(spec)?;
+    let mut updated = spec.clone();
+    updated.route = Some(route);
+    w.conn().execute(
+        "update sync_blobs_v2 set spec=?3 where storage=?1 and spec=?2",
+        params![spec.storage_id, previous, serde_json::to_string(&updated)?],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn staged_sync_blobs(r: &Read) -> Result<Vec<(SyncBlobSpec, u64)>> {
+    if !has_sync_blob_table(r, "sync_blobs_v2")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = r.conn().prepare_cached("select spec, next_offset from sync_blobs_v2")?;
+    let mut rows = stmt.query([])?;
+    let mut staged = Vec::new();
+    while let Some(row) = rows.next()? {
+        let spec: String = row.get(0)?;
+        staged.push((serde_json::from_str(&spec)?, row.get(1)?));
+    }
+    Ok(staged)
+}
+
+const MAX_BLOB_FAILURES: u32 = 3;
+
+pub(crate) fn sync_blob_peer_blocked(r: &Read, manifest: &[u8; 32], endpoint: &[u8; 32]) -> Result<bool> {
+    if !has_sync_blob_table(r, "sync_blob_failures_v2")? {
+        return Ok(false);
+    }
+    Ok(r.conn()
+        .prepare_cached("select strikes >= ?3 from sync_blob_failures_v2 where manifest=?1 and endpoint=?2")?
+        .query_row(params![manifest, endpoint, MAX_BLOB_FAILURES], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+pub(crate) fn record_sync_blob_failure(w: &Write, manifest: &[u8; 32], endpoint: &[u8; 32]) -> Result<()> {
+    w.conn().execute_batch(
+        "create table if not exists sync_blob_failures_v2 (
+             manifest blob not null, endpoint blob not null, strikes integer not null,
+             unique (manifest, endpoint)
+         );",
+    )?;
+    w.conn().execute(
+        "insert into sync_blob_failures_v2 (manifest,endpoint,strikes) values (?1,?2,1)
+         on conflict(manifest,endpoint) do update set strikes=min(strikes+1, ?3)",
+        params![manifest, endpoint, MAX_BLOB_FAILURES],
+    )?;
+    w.conn().execute(
+        "delete from sync_blob_failures_v2 where rowid in (
+             select rowid from sync_blob_failures_v2 order by rowid desc limit -1 offset 4096
+         )",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Reserve bounded encrypted staging. The host rechecks the signed claim before calling
@@ -1201,9 +1340,10 @@ pub fn begin_sync_blob(w: &Write, spec: &SyncBlobSpec) -> Result<SyncBlobProgres
     if let Some(content_type) = &spec.content_type {
         valid_content_type(content_type)?;
     }
-    w.sync_atomic(|| {
-        w.conn().execute_batch(
-            "create table if not exists sync_blobs_v2 (
+    sync_blob_atomic(w, || {
+        if !has_sync_blob_table(w, "sync_blobs_v2")? {
+            w.conn().execute_batch(
+                "create table if not exists sync_blobs_v2 (
                  storage text primary key, spec text not null, size integer not null,
                  next_offset integer not null default 0
              ) without rowid;
@@ -1211,7 +1351,8 @@ pub fn begin_sync_blob(w: &Write, spec: &SyncBlobSpec) -> Result<SyncBlobProgres
                  storage text not null, offset integer not null, bytes blob not null,
                  primary key (storage, offset)
              ) without rowid;",
-        )?;
+            )?;
+        }
         if let Some(progress) = blob_progress(w, spec)? {
             return Ok(progress);
         }
@@ -1236,7 +1377,7 @@ pub fn stage_sync_blob_part(w: &Write, spec: &SyncBlobSpec, offset: u64, bytes: 
             && bytes.len() as u64 == (spec.size - offset).min(SYNC_BLOB_PART as u64),
         "invalid attachment part size",
     );
-    w.sync_atomic(|| {
+    sync_blob_atomic(w, || {
         let progress = blob_progress(w, spec)?.context("attachment staging is missing")?;
         let SyncBlobProgress::Pending(next) = progress else { return Ok(progress) };
         if next != offset {
@@ -1257,7 +1398,7 @@ pub fn stage_sync_blob_part(w: &Write, spec: &SyncBlobSpec, offset: u64, bytes: 
 }
 
 pub fn discard_sync_blob(w: &Write, spec: &SyncBlobSpec) -> Result<()> {
-    w.sync_atomic(|| {
+    sync_blob_atomic(w, || {
         if matches!(blob_progress(w, spec)?, Some(SyncBlobProgress::Pending(_))) {
             clear_sync_blob(w, &spec.storage_id)?;
         }
@@ -1274,7 +1415,7 @@ fn clear_sync_blob(w: &Write, id: &str) -> Result<()> {
 /// Atomically publish an attachment after all parts and the full digest have been checked.
 /// Ordinary range reads only see the completed metadata and fileChunks rows.
 pub fn publish_sync_blob(w: &Write, app: &App, spec: &SyncBlobSpec, limits: Limits) -> Result<SyncBlobProgress> {
-    w.sync_atomic(|| {
+    sync_blob_atomic(w, || {
         let progress = blob_progress(w, spec)?.context("attachment staging is missing")?;
         let SyncBlobProgress::Pending(next) = progress else { return Ok(progress) };
         if next != spec.size {
@@ -1287,7 +1428,7 @@ pub fn publish_sync_blob(w: &Write, app: &App, spec: &SyncBlobSpec, limits: Limi
             .conn()
             .prepare_cached("select offset, bytes from sync_blob_parts_v2 where storage = ?1 order by offset")?;
         let mut rows = select.query([&spec.storage_id])?;
-        let mut hasher = Sha256::new();
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
         let (mut offset, mut index) = (0, 0);
         let mut buffer = Vec::with_capacity(ATTACHMENT_CHUNK_BYTES);
         while let Some(row) = rows.next()? {
@@ -1306,11 +1447,10 @@ pub fn publish_sync_blob(w: &Write, app: &App, spec: &SyncBlobSpec, limits: Limi
             }
             buffer.extend_from_slice(rest);
         }
-        let sha256: [u8; 32] = hasher.finalize().into();
-        anyhow::ensure!(
-            offset == spec.size && sha256 == spec.sha256,
-            "attachment digest does not match the signed manifest"
-        );
+        let sha256 = hasher.finish();
+        if offset != spec.size || sha256.as_ref() != spec.sha256 {
+            return Err(SyncBlobDigestMismatch(spec.manifest).into());
+        }
         if !buffer.is_empty() || index == 0 {
             insert.execute(params![key, index, buffer])?;
         }
@@ -1330,6 +1470,9 @@ pub fn publish_sync_blob(w: &Write, app: &App, spec: &SyncBlobSpec, limits: Limi
         w.project_locally(|w| w.insert_moved(Table::Storage, &spec.storage_id, now_ms() as f64, fields))?;
         imported_sync::keep(w, spec)?;
         clear_sync_blob(w, &spec.storage_id)?;
+        if has_sync_blob_table(w, "sync_blob_failures_v2")? {
+            w.conn().execute("delete from sync_blob_failures_v2 where manifest=?1", [&spec.manifest])?;
+        }
         Ok(SyncBlobProgress::Published)
     })
 }
@@ -1350,19 +1493,40 @@ pub fn read_sync_blob_part(r: &Read, id: &str, offset: u64, limit: usize) -> Res
     Ok(bytes)
 }
 
-/// Backfill a manifest from the stored bytes, including a legacy upload that has no saved hash.
+/// Backfill a manifest by reading each canonical chunk once. A saved upload
+/// digest identifies the expected bytes, including uploads with a base64 digest.
 pub fn describe_sync_blob(r: &Read, id: &str) -> Result<(u64, [u8; 32])> {
     let meta = get_metadata(r, id)?.context("attachment is not published")?;
     anyhow::ensure!(meta.size <= ATTACHMENT_MAX_BYTES, "attachment exceeds the transfer limit");
-    let mut hash = Sha256::new();
-    for offset in (0..meta.size).step_by(SYNC_BLOB_PART) {
-        hash.update(read_sync_blob_part(r, id, offset, SYNC_BLOB_PART)?);
+    let row = r.get(Table::Storage, id)?.context("attachment is not published")?;
+    let key =
+        row.get("key").or_else(|| row.get("path")).and_then(Value::as_str).context("attachment path is missing")?;
+    let mut chunks = r.conn().prepare_cached("select bytes from fileChunks where id = ?1 and n = ?2")?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    for (n, offset) in (0..meta.size).step_by(ATTACHMENT_CHUNK_BYTES).enumerate() {
+        let expected = (meta.size - offset).min(ATTACHMENT_CHUNK_BYTES as u64);
+        chunks
+            .query_row(params![key, n], |row| {
+                if let krnl_store::rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(0)? {
+                    if bytes.len() as u64 == expected {
+                        hash.update(bytes);
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .optional()?
+            .filter(|&valid| valid)
+            .context("attachment bytes are unavailable")?;
     }
-    let digest: [u8; 32] = hash.finalize().into();
-    anyhow::ensure!(
-        meta.sha256.is_empty() || meta.sha256 == hex::encode(digest),
-        "stored attachment digest does not match"
-    );
+    let digest = hash.finish();
+    let digest: [u8; 32] = digest.as_ref().try_into().expect("SHA-256 has 32 bytes");
+    let saved = match meta.sha256.len() {
+        0 => None,
+        64 => Some(hex::decode(&meta.sha256)?),
+        _ => Some(STANDARD.decode(&meta.sha256)?),
+    };
+    anyhow::ensure!(saved.as_deref().is_none_or(|saved| saved == digest), "stored attachment digest does not match");
     Ok((meta.size, digest))
 }
 
@@ -1402,6 +1566,7 @@ mod tests {
             sha256: Sha256::digest(bytes).into(),
             content_type: Some("application/octet-stream".into()),
             import: None,
+            route: None,
         }
     }
 

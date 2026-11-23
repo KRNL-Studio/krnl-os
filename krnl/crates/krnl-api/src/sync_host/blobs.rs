@@ -1,26 +1,103 @@
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, EndpointId};
 use krnl_core::sync_types::{Feature, Scope, TypedRowId};
 use krnl_core::Table;
-use krnl_identity::State;
-use krnl_store::{Doc, Read, Store};
+use krnl_identity::{DeviceId, Hash32, SignedEntry, State, WorkspaceId};
+use krnl_store::{Doc, Read, Store, Write};
 use krnl_sync::blob_transfer::{VerifiedBlob, BLOB_PART_BYTES};
-use krnl_sync::net::framing::{PageRequest, Target};
+use krnl_sync::net::framing::{BadBlobPart, PageRequest, Target};
+use krnl_sync::scope::v2_address;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
-use super::{feature_scope, signed_state, Policy, SyncHost};
+use super::{feature_scope, signed_state, Policy, Profile, SyncHost};
 use crate::access::{self, Access, Place};
 use crate::functions::{doc_content, files_access};
 use crate::scheduler;
-use crate::storage::{self, SyncBlobProgress, SyncBlobSpec};
+use crate::storage::{
+    self, describe_sync_blob as describe_attachment, SyncBlobDigestMismatch, SyncBlobProgress, SyncBlobRoute,
+    SyncBlobSpec,
+};
 
 mod imported;
 
 const MANIFEST_CURSOR: &str = "sync:attachment-outbox/2";
 const PAGE: u32 = 64;
+
+struct AttachmentState {
+    entries: Vec<SignedEntry>,
+    state: Arc<State>,
+}
+
+// The transport holds the profile gate while staging. Check the exact durable log on each
+// part and reuse the state only when every signed entry is identical. The writer still
+// checks the live claim and app-local folder route in its own snapshot.
+fn staging_state(profile: &Profile, workspace: WorkspaceId, row: &TypedRowId) -> Result<Arc<State>> {
+    static CACHED: Mutex<Option<AttachmentState>> = Mutex::new(None);
+    let entries = profile.entries()?;
+    let mut cached = CACHED.lock().unwrap();
+    let state = match cached.as_ref() {
+        Some(cached) if cached.state.workspace == workspace && cached.entries == entries => cached.state.clone(),
+        _ => {
+            let state = Arc::new(krnl_identity::replay(&workspace, &entries)?);
+            *cached = Some(AttachmentState { entries, state: state.clone() });
+            state
+        }
+    };
+    ensure!(
+        state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == row.id()),
+        "attachment workspace is not the signed bootstrap row"
+    );
+    Ok(state)
+}
+
+// Disk-full state cannot be written to the exhausted database. Keep it only
+// for live profiles. Durable staging is still recovered from the store.
+static DISK_BLOCKED: Mutex<Vec<Weak<Profile>>> = Mutex::new(Vec::new());
+
+fn set_disk_blocked(profile: &Arc<Profile>, disk_full: bool) {
+    let mut blocked = DISK_BLOCKED.lock().unwrap();
+    blocked.retain(|owner| owner.strong_count() != 0);
+    let owner = Arc::downgrade(profile);
+    if disk_full {
+        if !blocked.iter().any(|entry| entry.ptr_eq(&owner)) {
+            blocked.push(owner);
+        }
+    } else {
+        blocked.retain(|entry| !entry.ptr_eq(&owner));
+    }
+}
+
+fn disk_blocked(profile: &Arc<Profile>) -> bool {
+    DISK_BLOCKED.lock().unwrap().iter().any(|entry| entry.ptr_eq(&Arc::downgrade(profile)))
+}
+
+/// Files with a live signed claim whose verified bytes are still being received.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentStatus {
+    pub pending_files: u64,
+    pub pending_bytes: u64,
+    pub blocked_reason: Option<&'static str>,
+}
+
+struct AttachmentParts {
+    storage: TypedRowId,
+    manifest: Hash32,
+    scope: Scope,
+    offset: u64,
+    size: u64,
+}
+
+impl AttachmentParts {
+    fn targets(&self) -> impl Iterator<Item = Target> + '_ {
+        (self.offset..self.size).step_by(BLOB_PART_BYTES).map(|offset| Target::BlobPart {
+            scope: self.scope.clone(),
+            manifest: self.manifest,
+            offset,
+        })
+    }
+}
 
 impl SyncHost {
     // The app store records each local claim in the committed outbox. A separate cursor makes
@@ -87,7 +164,7 @@ impl SyncHost {
         Ok(more)
     }
 
-    /// Fetch at most one part of an admitted attachment. Repeat with the same peer to resume;
+    /// Fetch at most one part of an admitted attachment. Any authorized peer can resume it;
     /// true means ordinary app range reads can see the fully verified file.
     pub async fn pull_attachment(self: &Arc<Self>, peer: EndpointAddr, storage: TypedRowId) -> Result<bool> {
         ensure!(storage.table() == Table::Storage, "attachment requires a storage row");
@@ -107,28 +184,119 @@ impl SyncHost {
                 let scope = claim_scope(r, &state, &workspace, &claim, &row)?;
                 Ok((claim, scope))
             })?;
-            let manifest = host
-                .sync
-                .verified_attachment(&id, &claim, &scope)?
-                .context("signed attachment manifest is missing")?
-                .id()?;
-            let progress = host
-                .sync
-                .with_verified_blob(device, &scope, manifest, |blob| host.policy.stage_attachment(store, blob, None))?;
-            Ok::<_, anyhow::Error>(match progress {
-                SyncBlobProgress::Published => None,
-                SyncBlobProgress::Pending(offset) => Some((scope, manifest, offset)),
-            })
+            host.attachment_parts(device, endpoint, &state, id, &claim, scope)
         })
         .await??;
-        let Some((scope, manifest, offset)) = pending else { return Ok(true) };
-        node.pull(peer, PageRequest { targets: vec![Target::BlobPart { scope, manifest, offset }], start_at: 0 })
-            .await?;
+        let Some(parts) = pending else { return Ok(false) };
+        if let Some(target) = parts.targets().next() {
+            let result = node.pull(peer.clone(), PageRequest { targets: vec![target], start_at: 0 }).await;
+            if let Err(error) = &result {
+                self.record_attachment_failure(peer.id, error)?;
+            }
+            result?;
+        }
         let host = self.clone();
         tokio::task::spawn_blocking(move || {
             host.profile.store.read(|r| Ok(r.get(Table::Storage, storage.id())?.is_some()))
         })
         .await?
+    }
+
+    fn attachment_parts(
+        &self,
+        peer: DeviceId,
+        endpoint: EndpointId,
+        state: &State,
+        storage: TypedRowId,
+        claim: &TypedRowId,
+        scope: Scope,
+    ) -> Result<Option<AttachmentParts>> {
+        if state.scope_right(&peer, &v2_address(&scope), scope.epoch).is_none()
+            || state.scope_right(&self.profile.device.id(), &v2_address(&scope), scope.epoch).is_none()
+        {
+            return Ok(None);
+        }
+        let Some(signed) = self.sync.verified_attachment(&storage, claim, &scope)? else { return Ok(None) };
+        let manifest = signed.id()?;
+        let size = signed.body.size;
+        let store = &self.profile.store;
+        let Some(offset) = store.read(|r| {
+            if r.get(Table::Storage, storage.id())?.is_some() {
+                return Ok(Some(size));
+            }
+            if storage::sync_blob_peer_blocked(r, &manifest.0, endpoint.as_bytes())? {
+                return Ok(None);
+            }
+            Ok(Some(storage::sync_blob_offset(r, storage.id(), &manifest.0)?.unwrap_or(0)))
+        })?
+        else {
+            return Ok(None);
+        };
+        if offset == size {
+            let result = self
+                .sync
+                .with_verified_blob(peer, &scope, manifest, |blob| self.policy.stage_attachment(store, blob, None));
+            if let Err(error) = &result {
+                self.record_attachment_failure(endpoint, error)?;
+            }
+            result?;
+        }
+        Ok(Some(AttachmentParts { storage, manifest, scope, offset, size }))
+    }
+
+    fn record_attachment_failure(&self, endpoint: EndpointId, error: &anyhow::Error) -> Result<()> {
+        if storage::sync_blob_disk_full(error) {
+            set_disk_blocked(&self.profile, true);
+        }
+        let manifest = error
+            .downcast_ref::<BadBlobPart>()
+            .map(|error| error.manifest.0)
+            .or_else(|| error.downcast_ref::<SyncBlobDigestMismatch>().map(|error| error.0));
+        if let Some(manifest) = manifest {
+            self.profile.store.write(|w| storage::record_sync_blob_failure(w, &manifest, endpoint.as_bytes()))?;
+        }
+        Ok(())
+    }
+
+    /// Reclaim staged bytes after locally applying signed access changes. Call on a blocking
+    /// thread when the session becomes terminal, even if it has no peer left to pull from.
+    pub fn reap_revoked_attachment_staging(&self) -> Result<()> {
+        let store = &self.profile.store;
+        let Some(manifest) = store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? else { return Ok(()) };
+        let state = signed_state(&self.profile, &manifest.workspace)?;
+        self.reap_staged_attachments(&manifest.workspace, &state)
+    }
+
+    fn reap_staged_attachments(&self, workspace: &TypedRowId, state: &State) -> Result<()> {
+        let store = &self.profile.store;
+        let staged = store.read(storage::staged_sync_blobs)?;
+        for (spec, _) in staged {
+            if spec.workspace_id != workspace.id() {
+                continue;
+            }
+            let id = TypedRowId::new(Table::Storage, spec.storage_id.clone())?;
+            let current = store.read(|r| attachment_route(r, state, &self.profile.device.id(), workspace, &id))?;
+            let keep = match (&spec.route, current) {
+                (Some(old), Some(current)) => *old == current,
+                (None, Some(current)) => {
+                    let matches = self
+                        .sync
+                        .verified_attachment(&id, &current.claim, &current.scope)?
+                        .map(|manifest| manifest.id())
+                        .transpose()?
+                        .is_some_and(|manifest| manifest.0 == spec.manifest);
+                    if matches {
+                        store.write(|w| storage::bind_sync_blob_route(w, &spec, current))?;
+                    }
+                    matches
+                }
+                (_, None) => false,
+            };
+            if !keep {
+                store.write(|w| storage::discard_sync_blob(w, &spec))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -161,18 +329,30 @@ impl Policy {
         blob: &VerifiedBlob<'_>,
         part: Option<(u64, &[u8])>,
     ) -> Result<SyncBlobProgress> {
+        let profile = self.profile.upgrade().context("profile has closed")?;
+        let result = self.store_attachment(&profile, store, blob, part);
+        let wrote = part.is_some() || matches!(result, Ok(SyncBlobProgress::Published));
+        if result.as_ref().err().is_some_and(storage::sync_blob_disk_full) {
+            set_disk_blocked(&profile, true);
+        } else if wrote && result.is_ok() {
+            set_disk_blocked(&profile, false);
+        }
+        result
+    }
+
+    fn store_attachment(
+        &self,
+        profile: &Profile,
+        store: &Store,
+        blob: &VerifiedBlob<'_>,
+        part: Option<(u64, &[u8])>,
+    ) -> Result<SyncBlobProgress> {
         let app = self.app.upgrade().context("sync App has closed")?;
         let body = blob.manifest();
-        let profile = self.profile.upgrade().context("profile has closed")?;
-        let (progress, writes) = store.write_tracked(|w| {
-            let row = w
-                .get(body.claim.table(), body.claim.id())?
-                .filter(active)
-                .context("attachment claim is no longer live")?;
-            ensure!(storage_id(&row)? == body.storage, "attachment claim changed");
-            let workspace = &body.scope.workspace;
-            let state = signed_state(&profile, workspace)?;
-            ensure!(claim_scope(w, &state, workspace, &body.claim, &row)? == body.scope, "attachment scope changed");
+        let workspace = &body.scope.workspace;
+        let state = staging_state(profile, body.workspace, workspace)?;
+        let (spec, progress) = store.write(|w| {
+            let row = live_attachment_claim(w, &state, blob)?;
             let owner = match row.get("createdBy").and_then(Value::as_str) {
                 Some(owner) => owner.to_owned(),
                 None => {
@@ -198,37 +378,72 @@ impl Policy {
                     claim: body.claim.id().to_owned(),
                     origin: origin.clone(),
                 }),
+                route: Some(SyncBlobRoute { scope: body.scope.clone(), claim: body.claim.clone() }),
             };
             let mut progress = storage::begin_sync_blob(w, &spec)?;
             if let Some((offset, bytes)) = part {
                 progress = storage::stage_sync_blob_part(w, &spec, offset, bytes)?;
             }
-            if progress == SyncBlobProgress::Pending(spec.size) {
-                progress = storage::publish_sync_blob(w, &app, &spec, storage::Limits::default())?;
-            }
-            Ok(progress)
+            Ok((spec, progress))
         })?;
+        if progress != SyncBlobProgress::Pending(spec.size) {
+            return Ok(progress);
+        }
+        // Keep the final verified part durable even if publication runs out of space.
+        let started = std::time::Instant::now();
+        let published = store.write_tracked(|w| {
+            live_attachment_claim(w, &state, blob)?;
+            storage::publish_sync_blob(w, &app, &spec, storage::Limits::default())
+        });
+        if published.as_ref().err().is_some_and(|error| error.is::<SyncBlobDigestMismatch>()) {
+            // No per-part signature names the expected bytes. Discard the entire
+            // bad candidate and let another attempt start with the signed digest.
+            store.write(|w| storage::discard_sync_blob(w, &spec))?;
+        }
+        let (progress, writes) = published?;
+        tracing::debug!(bytes = spec.size, elapsed_ms = started.elapsed().as_millis(), "verified attachment published");
         scheduler::announce(&app, &writes);
         Ok(progress)
     }
 }
 
-fn describe_attachment(read: &Read, storage_id: &str) -> Result<(u64, [u8; 32])> {
-    let meta = storage::get_metadata(read, storage_id)?.context("attachment is not published")?;
-    if meta.sha256.is_empty() || meta.sha256.len() == 64 {
-        return storage::describe_sync_blob(read, storage_id);
-    }
+fn live_attachment_claim(w: &Write, state: &State, blob: &VerifiedBlob<'_>) -> Result<Doc> {
+    let body = blob.manifest();
+    let (claim, row) = unique_claim(w, &body.storage)?.context("attachment claim is no longer unique or live")?;
+    ensure!(claim == body.claim, "attachment claim changed");
+    ensure!(claim_scope(w, state, &body.scope.workspace, &body.claim, &row)? == body.scope, "attachment scope changed");
+    Ok(row)
+}
 
-    // The ordinary upload route stores its checked hash in base64. Shared storage uses hex.
-    let expected = STANDARD.decode(&meta.sha256)?;
-    ensure!(expected.len() == 32 && meta.size <= storage::ATTACHMENT_MAX_BYTES, "invalid attachment metadata");
-    let mut sha = Sha256::new();
-    for offset in (0..meta.size).step_by(BLOB_PART_BYTES) {
-        sha.update(storage::read_sync_blob_part(read, storage_id, offset, BLOB_PART_BYTES)?);
+fn attachment_route(
+    r: &Read,
+    state: &State,
+    reader: &DeviceId,
+    workspace: &TypedRowId,
+    id: &TypedRowId,
+) -> Result<Option<SyncBlobRoute>> {
+    if state.live_device(reader).is_none() {
+        return Ok(None);
     }
-    let digest: [u8; 32] = sha.finalize().into();
-    ensure!(digest.as_slice() == expected, "stored attachment digest does not match");
-    Ok((meta.size, digest))
+    let Some((claim, row)) = unique_claim(r, id)? else { return Ok(None) };
+    let (table, field, _) = claim_target(claim.table()).context("invalid attachment claim table")?;
+    let Some(parent) = row.get(field).and_then(Value::as_str) else { return Ok(None) };
+    if r.get(table, parent)?.is_none() {
+        return Ok(None);
+    }
+    let scope = match claim_scope(r, state, workspace, &claim, &row) {
+        Ok(scope) => scope,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<krnl_core::AppError>(),
+                Some(krnl_core::AppError::App { code: "forbidden" | "unavailable", .. })
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(state.scope_right(reader, &v2_address(&scope), scope.epoch).map(|_| SyncBlobRoute { scope, claim }))
 }
 
 fn active(row: &Doc) -> bool {
@@ -261,7 +476,9 @@ fn unique_claim(read: &Read, storage: &TypedRowId) -> Result<Option<(TypedRowId,
     .into_iter()
     .flat_map(|(table, docs)| docs.into_iter().filter(active).map(move |doc| (table, doc)));
     let Some((table, row)) = active.next() else { return Ok(None) };
-    ensure!(active.next().is_none(), "attachment has multiple live claims");
+    if active.next().is_some() {
+        return Ok(None);
+    }
     let claim = TypedRowId::new(table, crate::functions::str_of(&row, "_id").to_owned())?;
     Ok(Some((claim, row)))
 }
