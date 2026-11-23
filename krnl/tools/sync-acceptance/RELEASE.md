@@ -41,6 +41,8 @@ python3 krnl/tools/sync-two-cores.py --build-head "$(git rev-parse HEAD)" --core
 
 For editors and imports, stage `workspace.jsonl.gz` and `fixture.json` from the hosted export, and `first.jsonl.gz`, `second.jsonl.gz`, `legacy.jsonl.gz`, `first.json` and `second.json` from the hosted fixtures used by `tools/impsync2-acceptance.py`. Copy the platform's independently built historical importer at `ce718ac1` to `$scratch/bin/krnl-import-ce718ac1`. Preserve the archive bytes. Supply `--older-core` with a v2-only production binary to exercise refusal before installation of a v3 welcome.
 
+Supply `--upgrade-probe "$scratch/bin/upgrade-probe"` to include the fresh used-workspace case in `lifecycle`. Build `krnl/tools/upgrade-probe.c` against the core's bundled SQLCipher and crypto libraries, as for `tools/upgrade-matrix.py`. The check records interruptions during opt-in, exact row preservation, independent reads and writes on both devices, and a queued run executing once.
+
 Generate the editor-only archive on this checkout's isolated hosted verify instance. The generator
 uses the ordinary editor mutation, then the read-only production exporter while the hosted typing
 batch is still pending. It verifies that the body word and link occur only in the retained editor
