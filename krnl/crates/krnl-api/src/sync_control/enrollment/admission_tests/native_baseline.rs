@@ -101,7 +101,7 @@ async fn pair(a: &Arc<Shell>, b: &Arc<Shell>) {
 async fn sync_native_baseline_pins_display_members_without_local_credentials_or_authority() {
     let a = TestProfile::new().open(false).await;
     let b = TestProfile::new().open(false).await;
-    let (workspace_id, person, member, actor, form, project) = a
+    let (workspace_id, person, member, actor, form, project, shared_work, local_work) = a
         .app
         .store
         .write(|w| {
@@ -143,7 +143,41 @@ async fn sync_native_baseline_pins_display_members_without_local_credentials_or_
                 fields(json!({"workspaceId":workspace,"databaseId":database,"name":"Intake","actorId":actor,
                     "enabled":true,"token":"fixture-form-token","tokenHash":"fixture-form-hash"})),
             )?;
-            Ok((workspace, person, member, actor, form, project))
+            let install = w.insert(
+                Table::GithubInstallations,
+                fields(json!({"workspaceId":workspace,"installationId":37,"accountLogin":"fixture"})),
+            )?;
+            let repo = w.insert(
+                Table::GithubRepos,
+                fields(json!({"workspaceId":workspace,"projectId":project,"installationId":37,"repoId":38,
+                    "fullName":"fixture/shared"})),
+            )?;
+            let feed = w.insert(
+                Table::ReleaseFeeds,
+                fields(json!({"workspaceId":workspace,"projectId":project,"githubRepoId":repo,"repoId":38,
+                    "productId":"release"})),
+            )?;
+            let future = now_ms() + 86_400_000;
+            let send = w.insert(
+                Table::ReleaseSends,
+                fields(json!({"workspaceId":workspace,"projectId":project,"until":future})),
+            )?;
+            let queue = w.insert(
+                Table::ReleaseFeedQueue,
+                fields(json!({"workspaceId":workspace,"projectId":project,"feedId":feed,"repoId":38,
+                    "state":"waiting","due":future,"sendId":send})),
+            )?;
+            let digest = w.insert(Table::StaleDigests, fields(json!({"day":"2000-01-01","notices":0})))?;
+            let scheduled = w.insert(
+                Table::ScheduledFunctions,
+                fields(json!({"name":"issueAging:digest","scheduledTime":future,"state":{"kind":"pending"},"args":[]})),
+            )?;
+            let shared_work =
+                [(Table::GithubInstallations, install), (Table::GithubRepos, repo), (Table::ReleaseFeeds, feed),
+                 (Table::ReleaseSends, send)];
+            let local_work =
+                [(Table::ReleaseFeedQueue, queue), (Table::StaleDigests, digest), (Table::ScheduledFunctions, scheduled)];
+            Ok((workspace, person, member, actor, form, project, shared_work, local_work))
         })
         .unwrap();
     a.execute(Action::Create { workspace_id, device_name: "Source".into() }).await.unwrap();
@@ -160,6 +194,11 @@ async fn sync_native_baseline_pins_display_members_without_local_credentials_or_
                 .read(|r| {
                     let Some(form) = r.get(Table::DatabaseForms, &form)? else { return Ok(false) };
                     let Some(project) = r.get(Table::Projects, &project)? else { return Ok(false) };
+                    for (table, id) in &shared_work {
+                        if r.get(*table, id)?.is_none() {
+                            return Ok(false);
+                        }
+                    }
                     let person = r.get(Table::Users, &person)?.unwrap();
                     let member = r.get(Table::Members, &member)?.unwrap();
                     let actor_row = r.get(Table::Members, &actor)?.unwrap();
@@ -175,6 +214,9 @@ async fn sync_native_baseline_pins_display_members_without_local_credentials_or_
                     let publications: usize =
                         r.conn().query_row("select count(*) from databaseFormPublications", [], |row| row.get(0))?;
                     assert_eq!(publications, 0);
+                    for (table, id) in &local_work {
+                        assert!(r.get(*table, id)?.is_none(), "remote execution row in {}", table.name());
+                    }
                     Ok(true)
                 })
                 .unwrap();
@@ -190,6 +232,15 @@ async fn sync_native_baseline_pins_display_members_without_local_credentials_or_
     let state = b.signed(&settings).unwrap().unwrap();
     assert_eq!(state.controls.bindings.len(), 1);
     assert!(state.controls.bindings.values().all(|id| id != &person));
+    a.app
+        .store
+        .read(|r| {
+            for (table, id) in &local_work {
+                assert!(r.get(*table, id)?.is_some(), "source lost {}", table.name());
+            }
+            Ok(())
+        })
+        .unwrap();
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
