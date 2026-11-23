@@ -57,6 +57,41 @@ def save(path, value):
     temp.replace(path)
 
 
+def export_evidence(snapshot):
+    def record(value):
+        return {"rows": len(value), "sha256": digest(canonical(value).encode())}
+
+    return {
+        "sha256": digest(canonical(snapshot).encode()),
+        "export_available": snapshot["export_available"],
+        "rows": {name: record(value) for name, value in snapshot["rows"].items()},
+        "attachments": {name: record(value) for name, value in snapshot["attachments"].items()},
+        "direct": {name: digest(canonical(value).encode()) for name, value in snapshot["direct"].items()},
+        "files": snapshot["files"],
+        "read_errors": snapshot["read_errors"],
+    }
+
+
+def discard_profile(directory):
+    """Remove only the known files of a stopped, generated profile."""
+    require(directory.is_dir() and not directory.is_symlink(), f"unexpected profile path {directory}")
+    sync = directory / "krnl.db.sync"
+    require(not sync.is_symlink(), f"unexpected sync profile path {sync}")
+    removed = 0
+    for database in (directory / "krnl.db", sync / "sync.db"):
+        for suffix in ("", "-wal", "-shm", ".krnl-lock"):
+            path = database.with_name(database.name + suffix)
+            require(not path.is_symlink(), f"unexpected profile file {path}")
+            if path.is_file():
+                removed += path.stat().st_size
+                path.unlink()
+    if sync.is_dir() and not any(sync.iterdir()):
+        sync.rmdir()
+    if not any(directory.iterdir()):
+        directory.rmdir()
+    return removed
+
+
 def stop_requested(*_):
     raise KeyboardInterrupt
 

@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).with_name("sync-acceptance")))
 
 from g5 import joined
 from upgrade_matrix_core import (
-    ApiError, Core, Failure, Probe, Profile, canonical, compare_sql, file_digest, require, running, save, storage_delta,
-    stop_requested,
+    ApiError, Core, Failure, Probe, Profile, canonical, compare_sql, discard_profile, export_evidence, file_digest,
+    require, running, save, storage_delta, stop_requested,
 )
 from upgrade_matrix_fixture import Fixture, export_value, file_read
 
@@ -173,7 +173,7 @@ class Case:
     def snapshot(self, core, label, before=None):
         self.probe.quiet(core.profile)
         value = self.fixture.snapshot(core, before)
-        save(self.root / f"{label}.json", value)
+        save(self.root / f"{label}.json", export_evidence(value))
         return value
 
     def ordinary(self, old, provenance):
@@ -424,7 +424,7 @@ class Case:
                     break
                 time.sleep(0.3)
             peer["direct"] = peer_direct
-            save(self.root / f"{prefix}paired-export.json", peer)
+            save(self.root / f"{prefix}paired-export.json", export_evidence(peer))
             direct_differences = sorted(name for name, result in peer_direct.items()
                                         if result != pair_projection(direct[name][0], before["direct"][name]))
             files = {file_id: {"bytes": item["bytes"], "sha256": item["sha256"]}
@@ -457,7 +457,7 @@ class Case:
             fixture.seed(core, reduced=True)
             self.probe.quiet(origin)
             before = fixture.snapshot(core)
-        save(self.root / "subset-before.json", before)
+        save(self.root / "subset-before.json", export_evidence(before))
         self.sync(origin, fixture, before, prefix="subset-")
 
     def run(self, old, provenance):
@@ -522,6 +522,11 @@ def main():
         save(args.out / "matrix.json", evidence)
         print(f"{rev} {summary['status'].upper()} rows {summary.get('rows_before', '?')} -> "
               f"{summary.get('rows_after', '?')}  {dict(checks)}", flush=True)
+        summary["profile_bytes_discarded"] = sum(
+            discard_profile(path) for path in sorted(case.root.iterdir()) if path.is_dir()
+        )
+        save(case.logs / "result.json", summary)
+        save(args.out / "matrix.json", evidence)
     return int(any(item["status"] != "pass" for item in evidence["cases"]))
 
 

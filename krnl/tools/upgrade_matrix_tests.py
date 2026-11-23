@@ -1,8 +1,10 @@
 """Checks that allowed migration differences cannot conceal loss of fixture rows."""
 
+from pathlib import Path
+from tempfile import mkdtemp
 import unittest
 
-from upgrade_matrix_core import DIGEST, FORM, RELATION, compare_sql, storage_delta
+from upgrade_matrix_core import DIGEST, FORM, RELATION, compare_sql, discard_profile, export_evidence, storage_delta
 
 
 def table(columns, records, **fields):
@@ -59,6 +61,40 @@ class StorageProofTests(unittest.TestCase):
             self.assertTrue(storage_delta(before, after, [], independent_boot=True)[0])
         without_digest["ops"] = table("id field", [])
         self.assertEqual(set(storage_delta(with_digest, without_digest, [DIGEST], independent_boot=True)[0]), {"ops"})
+
+    def test_export_evidence_retains_counts_and_detects_a_changed_row(self):
+        snapshot = {"export_available": True, "rows": {"issues": [{"title": "original"}]},
+                    "attachments": {}, "direct": {"issue": {"title": "original"}}, "files": {}, "read_errors": {}}
+        original = export_evidence(snapshot)
+        self.assertEqual(original["rows"]["issues"]["rows"], 1)
+        self.assertNotIn("original", str(original))
+        snapshot["rows"]["issues"][0]["title"] = "changed"
+        changed = export_evidence(snapshot)
+        self.assertEqual(changed["rows"]["issues"]["rows"], 1)
+        self.assertNotEqual(changed["rows"]["issues"]["sha256"], original["rows"]["issues"]["sha256"])
+
+    def test_profile_cleanup_removes_known_files_and_preserves_evidence(self):
+        root = Path(mkdtemp(prefix="upgrade-cleanup-"))
+        profile = root / "historical"
+        sync = profile / "krnl.db.sync"
+        sync.mkdir(parents=True)
+        files = [profile / "krnl.db", profile / "krnl.db-wal", sync / "sync.db"]
+        evidence = root / "before.json"
+        other = profile / "future-file"
+        try:
+            for path in (*files, evidence, other):
+                path.write_bytes(b"value")
+            self.assertEqual(discard_profile(profile), 15)
+            self.assertTrue(all(not path.exists() for path in files))
+            self.assertEqual(evidence.read_bytes(), b"value")
+            self.assertEqual(other.read_bytes(), b"value")
+        finally:
+            for path in (*files, evidence, other):
+                path.unlink(missing_ok=True)
+            if sync.exists():
+                sync.rmdir()
+            profile.rmdir()
+            root.rmdir()
 
 
 if __name__ == "__main__":
