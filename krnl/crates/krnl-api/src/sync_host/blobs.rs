@@ -379,6 +379,7 @@ impl Policy {
             return Ok(progress);
         }
         // Keep the final verified part durable even if publication runs out of space.
+        let started = std::time::Instant::now();
         let published = store.write_tracked(|w| {
             live_attachment_claim(w, &state, blob)?;
             storage::publish_sync_blob(w, &app, &spec, storage::Limits::default())
@@ -389,6 +390,7 @@ impl Policy {
             store.write(|w| storage::discard_sync_blob(w, &spec))?;
         }
         let (progress, writes) = published?;
+        tracing::debug!(bytes = spec.size, elapsed_ms = started.elapsed().as_millis(), "verified attachment published");
         scheduler::announce(&app, &writes);
         Ok(progress)
     }
