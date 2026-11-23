@@ -648,12 +648,17 @@ async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts(
         } else {
             dispatch_rpc(app.clone(), app.identity.clone(), body).await
         };
-        assert_eq!(results["results"][0]["errorData"]["code"], "unavailable", "{path}: {results}");
-        if path == "members:remove" {
-            assert_eq!(
-                results["results"][0]["errorData"]["message"],
-                "Changing shared access requires a signed control"
-            );
+        let (code, message) = match path {
+            "folders:setAccess" => (
+                "folder_audience_move_required",
+                Some("Create a folder with the access you want and copy the items you need there."),
+            ),
+            "members:remove" => ("unavailable", Some("Changing shared access requires a signed control")),
+            _ => ("unavailable", None),
+        };
+        assert_eq!(results["results"][0]["errorData"]["code"], code, "{path}: {results}");
+        if let Some(message) = message {
+            assert_eq!(results["results"][0]["errorData"]["message"], message, "{path}: {results}");
         }
     }
     assert_eq!(f.ah.profile().state().unwrap().heads, before.heads);
