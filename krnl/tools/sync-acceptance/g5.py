@@ -647,8 +647,11 @@ class Scenario:
                             f"backlog file {expected['file']} did not match its exact source bytes")
                 else:
                     pending.append(expected)
+                    if row_receipt is not None and (digest.get("ready") is False or digest.get("http") == 404):
+                        row_receipt.setdefault("file_not_ready_after_row", expected["file"])
             if pending:
-                time.sleep(0.05)
+                # A sample makes at most 17 RPCs, including the concurrent row read.
+                time.sleep(READBACK_INTERVAL)
         evidence = {"files": len(files), "bytes": sum(receipt["size"] for receipt in files),
                     "verified_files": len(files) - len(pending), "queue_seconds": round(queue_seconds, 3),
                     "receive_seconds": round(time.monotonic() - started, 3), "manifest": str(manifest_path),
@@ -657,6 +660,8 @@ class Scenario:
         require(not pending, f"{len(pending)} attachments remained after {self.args.backlog_timeout:g}s")
         require(row_receipt and row_receipt["row_seconds"] <= self.args.timeout,
                 f"the concurrent row missed its {self.args.timeout:g}s window before the attachment backlog drained")
+        require("file_not_ready_after_row" in row_receipt,
+                "no attachment was independently observed still unavailable after the concurrent row arrived")
         return evidence
 
     def burst(self, sender, receiver):
