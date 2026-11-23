@@ -36,6 +36,7 @@ use crate::profile::{now_ms, Hello, Pack, Profile, Report, Welcome};
 use crate::seal::Batch;
 use crate::store::SyncDb;
 
+pub mod attachments;
 pub mod framing;
 use framing::{
     AdmissionKind, Continuation, Handler, PageRequest, RoundKind, RoundSlots, Transport, V2Admission, V2Host,
@@ -430,11 +431,20 @@ impl V2Node {
         transport.blocking(None, |transport| transport.host.ready()).await?;
         let endpoint = endpoint_builder(&net)?
             .secret_key(SecretKey::from_bytes(&device.endpoint_seed()))
-            .alpns(vec![SYNC_V2_ALPN.to_vec(), JOIN_V2_ALPN.to_vec(), PAIR_V2_ALPN.to_vec()])
+            .alpns(vec![
+                SYNC_V2_ALPN.to_vec(),
+                JOIN_V2_ALPN.to_vec(),
+                PAIR_V2_ALPN.to_vec(),
+                attachments::ALPN.to_vec(),
+            ])
             .bind()
             .await?;
         let router = Router::builder(endpoint)
             .accept(SYNC_V2_ALPN, Handler { transport: transport.clone(), admission: None })
+            .accept(
+                attachments::ALPN,
+                attachments::Handler { transport: transport.clone(), slots: Arc::new(Semaphore::new(1)) },
+            )
             .accept(
                 JOIN_V2_ALPN,
                 Handler { transport: transport.clone(), admission: Some((AdmissionKind::Join, admission.clone())) },
@@ -485,6 +495,10 @@ impl V2Node {
             cancel.0 = None;
         }
         result
+    }
+
+    pub fn attachment_dialler(&self) -> attachments::AttachmentDialler {
+        attachments::AttachmentDialler { endpoint: self.endpoint().clone(), transport: self.transport.clone() }
     }
 
     pub fn command_dialler(&self) -> framing::CommandDialler {
