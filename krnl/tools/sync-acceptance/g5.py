@@ -675,17 +675,21 @@ class Scenario:
                 for i in range(start, min(start + 16, 501))
             ])
         submit = time.monotonic()
-        require(title(sender, row) == "G5 edit 500", "source did not commit its 500th edit")
+        direction = f"{sender.side}-to-{receiver.side}"
+        last_source_title = title(sender, row)
+        measurement = {"edits": 500, "submit_seconds": round(submit - begin, 3),
+                       "last_source_title": last_source_title}
+        self.result.setdefault("burst_timings", {})[direction] = measurement
+        require(last_source_title == "G5 edit 500",
+                f"source acknowledged all 500 edits but read back {last_source_title!r} after "
+                f"{measurement['submit_seconds']:.3f}s of submissions")
         try:
             poll("500th edit at the receiver", self.args.timeout, lambda: title(receiver, row) == "G5 edit 500")
         except CheckError as error:
             raise CheckError(f"{error}; receiver last title {title(receiver, row)!r}; "
                              f"500 commits submitted in {submit - begin:.3f}s") from error
-        receipt = round(time.monotonic() - submit, 3)
-        measurement = {"edits": 500, "submit_seconds": round(submit - begin, 3), "receiver_seconds": receipt}
+        measurement["receiver_seconds"] = round(time.monotonic() - submit, 3)
         self.result["burst_timing"] = measurement
-        direction = f"{sender.side}-to-{receiver.side}"
-        self.result.setdefault("burst_timings", {})[direction] = measurement
         poll("both peers up to date after the burst", self.args.timeout, lambda: ready(sender) and ready(receiver))
         return {**measurement, "after_last_commit_seconds": round(time.monotonic() - submit, 3)}
 
