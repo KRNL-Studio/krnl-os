@@ -130,7 +130,7 @@ impl SyncHost {
         if !claims.is_empty() {
             let workspace = store
                 .read(|r| Ok(doc_content::active_sync_manifest(r)?.context("sync baseline is missing")?.workspace))?;
-            let state = signed_state(&self.profile, &workspace)?;
+            let state = self.sync.attachment_scan_state(&workspace)?;
             for claim in claims {
                 let Some((scope, storage, size, digest)) = store.read(|r| {
                     let Some(row) = r.get(claim.table(), claim.id())?.filter(active) else { return Ok(None) };
@@ -320,7 +320,7 @@ impl SyncHost {
     pub fn reap_revoked_attachment_staging(&self) -> Result<()> {
         let store = &self.profile.store;
         let Some(manifest) = store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? else { return Ok(()) };
-        let state = signed_state(&self.profile, &manifest.workspace)?;
+        let state = self.sync.attachment_scan_state(&manifest.workspace)?;
         self.reap_staged_attachments(&manifest.workspace, &state)
     }
 

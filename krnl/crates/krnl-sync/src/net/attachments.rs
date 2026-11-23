@@ -18,6 +18,7 @@ pub(super) const ALPN: &[u8] = b"krnl/blob/2";
 /// One maximum window carries 3.75 MiB on the wire.
 pub const ATTACHMENT_WINDOW_PARTS: usize = 16;
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(150);
+const RELAY_REQUEST_GAP: Duration = Duration::from_millis(400);
 const POLICY_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone)]
@@ -51,11 +52,15 @@ impl AttachmentSession {
     /// Keep a shorter durable interval on a slow relay without changing the
     /// protocol's absolute window bound or the direct stream capacity.
     pub fn window_parts(&self) -> usize {
-        if self.conn.paths().iter().any(|path| path.is_selected() && path.is_relay()) {
-            4
+        if self.uses_relay() {
+            1
         } else {
             ATTACHMENT_WINDOW_PARTS
         }
+    }
+
+    fn uses_relay(&self) -> bool {
+        self.conn.paths().iter().any(|path| path.is_selected() && path.is_relay())
     }
 
     /// A broken window leaves previously committed offsets unchanged. A later stream
@@ -67,9 +72,15 @@ impl AttachmentSession {
         let generation = transport.db.capture_generation();
         let endpoint = self.dialler.endpoint.clone();
         let remote = self.conn.remote_id();
+        let relay = self.uses_relay();
         self.channel.reset_budget();
         let channel = &mut self.channel;
         signed_window(&transport.db, generation, async {
+            if relay {
+                // Both QUIC connections share the endpoint's relay connection.
+                // Leave time for queued small row/control frames between bursts.
+                tokio::time::sleep(RELAY_REQUEST_GAP).await;
+            }
             let started = std::time::Instant::now();
             channel.write(Packet::Open { request: request.clone(), staged: None }).await?;
             let count = request.targets.len() as u16;

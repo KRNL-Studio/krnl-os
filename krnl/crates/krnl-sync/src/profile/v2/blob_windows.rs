@@ -55,6 +55,18 @@ fn spans(targets: &[Target]) -> Result<Vec<Span<'_>>> {
 }
 
 impl V2Profile {
+    /// An attachment scan can reuse the verified graph without entering the
+    /// profile gate. Exact transfer and publication still recheck live policy.
+    pub fn attachment_scan_state(&self, workspace: &TypedRowId) -> Result<Arc<State>> {
+        let pinned = self.workspace()?;
+        let state = self.profile.with_opened(|log| log.state(pinned))?;
+        ensure!(
+            state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == workspace.id()),
+            "attachment workspace is not the signed bootstrap row"
+        );
+        Ok(state)
+    }
+
     pub(super) fn cached_blob_readers<'a>(
         &self,
         signed: &'a SignedBlobManifest,

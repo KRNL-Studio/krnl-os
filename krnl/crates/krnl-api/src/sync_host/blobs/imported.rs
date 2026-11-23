@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{
-    active, attachment_route, claim_scope, describe_attachment, disk_blocked, signed_state, storage_id,
-    AttachmentParts, AttachmentStatus, SyncHost,
+    active, attachment_route, claim_scope, describe_attachment, disk_blocked, storage_id, AttachmentParts,
+    AttachmentStatus, SyncHost,
 };
 use crate::{functions::doc_content::active_sync_manifest, storage};
 
@@ -25,6 +25,7 @@ const FETCH_PARTS: usize = ATTACHMENT_WINDOW_PARTS;
 
 struct AttachmentPage {
     parts: Vec<AttachmentParts>,
+    previous: ClaimCursor,
     cursor: Option<ClaimCursor>,
     last_requested: Option<ClaimCursor>,
     device: krnl_identity::DeviceId,
@@ -104,7 +105,7 @@ impl SyncHost {
             return Ok(AttachmentStatus::default());
         };
         let workspace = &manifest.workspace;
-        let state = signed_state(&self.profile, workspace)?;
+        let state = self.sync.attachment_scan_state(workspace)?;
         let reader = self.profile.device.id();
         if state.live_device(&reader).is_none() {
             return Ok(AttachmentStatus::default());
@@ -180,7 +181,7 @@ impl SyncHost {
             })?;
             return Ok(false);
         }
-        let state = signed_state(&self.profile, &workspace)?;
+        let state = self.sync.attachment_scan_state(&workspace)?;
         if state.controls.authority.is_none_or(|authority| authority.device != self.profile.device.id()) {
             return Ok(false);
         }
@@ -275,7 +276,9 @@ impl SyncHost {
                 } else {
                     page.last_requested.as_ref().or(page.cursor.as_ref())
                 };
-                save(store, FETCH, cursor)?;
+                if cursor.cloned().unwrap_or_default() != page.previous {
+                    save(store, FETCH, cursor)?;
+                }
                 Ok::<_, anyhow::Error>(published || advanced || page.scan_more)
             })
             .await??;
@@ -301,12 +304,13 @@ impl SyncHost {
             Ok(Some((manifest.workspace, cursor, rows)))
         })?;
         let Some((workspace, previous, rows)) = snapshot else { return Ok(None) };
-        let state = signed_state(&self.profile, &workspace)?;
+        let state = self.sync.attachment_scan_state(&workspace)?;
         self.reap_staged_attachments(&workspace, &state)?;
         let device = state.device_by_endpoint(endpoint.as_bytes()).context("peer is not enrolled")?.card.device;
         let mut page = AttachmentPage {
             parts: Vec::new(),
-            cursor: (!rows.is_empty() && previous != ClaimCursor::default()).then_some(previous),
+            cursor: (!rows.is_empty() && previous != ClaimCursor::default()).then(|| previous.clone()),
+            previous,
             last_requested: None,
             device,
             scan_more: rows.len() == 32,
