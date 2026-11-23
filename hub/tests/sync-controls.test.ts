@@ -26,6 +26,19 @@ test.each(Object.keys(HTTP_ERRORS) as Array<keyof typeof HTTP_ERRORS>)('maps %s 
   expect(new Set(Object.values(SYNC_ERRORS)).size).toBe(Object.keys(HTTP_ERRORS).length);
 });
 
+test.each([
+  [{ action: 'create', workspaceId: WORKSPACE, deviceName: 'My Mac' }, '  '],
+  [{ action: 'status' }, 'Unexpected detail outside enrollment.'],
+] as const)('uses the enrollment fallback when the create message is unavailable for %j', async (request, message) => {
+  const fake = fakeSync();
+  fake.failNext('sync_source_changed', request.action, { message });
+  vi.stubGlobal('fetch', fakeSyncFetch(fake));
+  await expect(syncControl(token, request)).rejects.toMatchObject({
+    code: 'sync_source_changed',
+    message: SYNC_ERRORS.sync_source_changed,
+  });
+});
+
 test('never makes a request without a launch token', async () => {
   const fetch = vi.fn();
   vi.stubGlobal('fetch', fetch);
@@ -63,6 +76,33 @@ test.each([
   { pendingFiles: 1, pendingBytes: 0, blockedReason: 'unknown' },
 ])('refuses malformed attachment progress %j', async (attachments) => {
   vi.stubGlobal('fetch', async () => Response.json({ status: { ...fakeSync().status, attachments } }));
+  await expect(syncControl(token, { action: 'status' })).rejects.toThrow(SYNC_ERRORS.unavailable);
+});
+
+test('saves and clears the preferred relay via the authenticated local control', async () => {
+  const fake = fakeSync();
+  const fetch = vi.fn(fakeSyncFetch(fake));
+  vi.stubGlobal('fetch', fetch);
+  await expect(syncControl(token, { action: 'set_relay', relayUrl: 'https://relay.example.com' })).resolves.toMatchObject({
+    status: { relayUrl: 'https://relay.example.com', relayRestartRequired: true, syncPath: null },
+  });
+  await expect(syncControl(token, { action: 'set_relay', relayUrl: null })).resolves.toMatchObject({
+    status: { relayUrl: null, relayRestartRequired: false, syncPath: null },
+  });
+  expect(fetch.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+    ['/api/sync', { action: 'set_relay', relayUrl: 'https://relay.example.com' }],
+    ['/api/sync', { action: 'set_relay', relayUrl: null }],
+  ]);
+});
+
+test.each([
+  { relayUrl: 12 },
+  { relayRestartRequired: 'true' },
+  { syncPath: { kind: 'relay' } },
+  { syncPath: { kind: 'relay', host: ' ' } },
+  { syncPath: { kind: 'unknown' } },
+])('refuses malformed relay status %j', async (relay) => {
+  vi.stubGlobal('fetch', async () => Response.json({ status: { ...fakeSync().status, ...relay } }));
   await expect(syncControl(token, { action: 'status' })).rejects.toThrow(SYNC_ERRORS.unavailable);
 });
 

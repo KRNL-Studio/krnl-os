@@ -146,7 +146,7 @@ test('it uploads only a file it can read whole: no link, folder, pipe or anythin
   await refused(path.join(home, '.atlas', 'agent.json'), /kit's own config/);
   await refused(path.join(dir, 'kit', 'agent.json'), /kit's own config/);
   await refused(config, /kit's own config/);
-  await refused(big, /limited to 100 MB/);
+  await refused(big, /Files must be 100 MiB or smaller\./);
   await refused(path.join(dir, 'missing.pdf'), /Cannot read .* \(ENOENT\)/);
   expect(seen).toEqual([]);
 });

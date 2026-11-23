@@ -469,6 +469,23 @@ test('a release becomes a changelog entry with the issues merged since the last 
   expect((await page())[0]).toMatchObject({ name: 'Changelog', notes: 'New notes' });
   await send('release', release(1, 'v1.0', '2026-10-02T00:00:00Z', 'deleted'));
   expect((await page()).map((e) => e.tag)).toEqual(['v1.1']);
+
+  const revised = release(2, 'v1.1', '2026-10-06T00:00:00Z', 'edited');
+  revised.release.body = 'Corrected notes';
+  await send('release', revised);
+  await send('release', {
+    ...release(2, 'v1.1', '2026-10-06T00:00:00Z', 'edited'),
+    release: { ...release(2, 'v1.1', '').release, name: 'Changelog', body: 'New notes' },
+  }, { delivery: 'late-edit-another-id' });
+  expect((await page())[0].notes).toBe('Corrected notes');
+  await send('release', {
+    ...release(2, 'v1.1', '2026-10-06T00:00:00Z', 'edited'),
+    release: { ...release(2, 'v1.1', '').release, name: 'Changelog', body: 'New notes' },
+    changes: { body: { from: 'Corrected notes' } },
+  }, { delivery: 'intentional-edit-back' });
+  expect((await page())[0].notes).toBe('New notes');
+  await send('release', release(1, 'v1.0', '2026-10-02T00:00:00Z'), { delivery: 'late-publish-another-id' });
+  expect((await page()).map((e) => e.tag)).toEqual(['v1.1']);
 });
 
 test('uninstalling, or taking a repository away, disconnects it', async () => {
@@ -954,4 +971,65 @@ test('moving an imported issue keeps its source project and does not consume the
     await ctx.db.patch('githubLinks', link._id, { importSource: undefined });
   });
   expect(await owner.mutation(internal.github.importBatch, { id: from, issues })).toEqual({ created: 0, skipped: 1 });
+});
+
+test('losing the setup code reply records an interruption and a replay never spends the code again', async () => {
+  const { t, owner, ws, projectId } = await world();
+  vi.stubEnv('WORKOS_API_KEY', 'test-key');
+  vi.stubEnv('WORKOS_CLIENT_ID', 'test-client');
+  const session = { user: 'Rohit', sid: 'fixture-setup-session' };
+  const callback = async (url: string, code: string) => {
+    const state = new URL(url).searchParams.get('state')!;
+    const cookie = githubSetupCookie(url, session, true)!.split(';')[0] + '; ' + githubSessionCookie(session, 3600).split(';')[0];
+    return t.fetch(`/api/github/setup?installation_id=${INSTALLATION}&code=${code}&state=${encodeURIComponent(state)}`, { headers: { cookie } });
+  };
+  const url = await owner.mutation(api.github.connectUrl, { projectId });
+  let exchanges = 0;
+  const otherCalls = fakeGitHub({
+    'GET /user_management/users/Rohit/sessions': { data: [{ id: session.sid, status: 'active' }] },
+    'GET /user/installations': { installations: [{ id: INSTALLATION }] },
+  });
+  const provider = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+    if (!String(input).endsWith('/login/oauth/access_token')) return provider(input, init);
+    if (++exchanges === 1) throw new TypeError('the provider spent the code and cut the connection');
+    return Response.json({ access_token: 'fixture-only-token' });
+  });
+  const outcome = `/w/${ws}/p/${projectId}/changelog?github=`;
+  expect((await callback(url, 'first-code')).headers.get('location')).toBe(outcome + 'interrupted');
+  expect((await callback(url, 'first-code')).headers.get('location')).toBe(outcome + 'interrupted');
+  expect(exchanges).toBe(1);
+  expect(otherCalls.some((call) => call.startsWith('GET /user/installations'))).toBe(false);
+  expect(await owner.query(api.github.forProject, { projectId })).toMatchObject({ connectionInterrupted: true, installations: [] });
+  const attempts = await t.run((ctx) => ctx.db.query('githubConnectionAttempts').collect());
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0].outcome).toBe('interrupted');
+  expect(JSON.stringify(attempts)).not.toContain('first-code');
+
+  const fresh = await owner.mutation(api.github.connectUrl, { projectId });
+  expect((await callback(fresh, 'fresh-code')).headers.get('location')).toBe(outcome + 'connected');
+  expect(exchanges).toBe(2);
+  expect((await owner.query(api.github.forProject, { projectId }))?.connectionInterrupted).toBeUndefined();
+});
+
+test('losing an installation bearer reply leaves the installation and records reconnect in Settings', async () => {
+  const { t, owner, ws, projectId, ownerId } = await world();
+  await t.run((ctx) => ctx.db.insert('githubInstallations', {
+    workspaceId: ws, installationId: INSTALLATION, account: 'krnl', accountType: 'Organization', addedBy: ownerId,
+  }));
+  let mints = 0;
+  vi.stubGlobal('fetch', async (input: string) => {
+    expect(input).toBe(`https://api.github.com/app/installations/${INSTALLATION}/access_tokens`);
+    const [staged] = await t.run((ctx) => ctx.db.query('githubConnectionAttempts').collect());
+    expect(staged.installation).toMatchObject({ interrupted: false, id: expect.any(String) });
+    mints++;
+    throw new TypeError('mint reply lost');
+  });
+  await expect(owner.action(api.github.availableRepos, { projectId })).rejects.toMatchObject({
+    data: { code: 'github_connection_interrupted' },
+  });
+  expect(mints).toBe(1);
+  expect(await owner.query(api.github.forProject, { projectId })).toMatchObject({
+    connectionInterrupted: true, installed: true, installations: [{ installationId: INSTALLATION }],
+  });
 });

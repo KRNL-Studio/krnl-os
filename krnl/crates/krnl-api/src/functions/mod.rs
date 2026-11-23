@@ -15,7 +15,7 @@ pub mod js;
 pub mod paging;
 pub mod people;
 
-mod account_deletion;
+pub(crate) mod account_deletion;
 pub(crate) mod agent_api;
 mod agent_boards;
 mod agent_caller;
@@ -83,6 +83,7 @@ pub(crate) use folders::validate_shared_folder_access;
 mod form_turnstile;
 pub(crate) mod github;
 pub(crate) mod github_actions;
+mod github_connection;
 pub(crate) mod github_device;
 pub(crate) mod github_http;
 pub(crate) mod github_ingest;
@@ -106,6 +107,7 @@ pub(crate) mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
+pub(crate) use projects::create_reserved_project;
 mod purge;
 pub(crate) mod release_feeds;
 mod run_limits;
@@ -168,8 +170,10 @@ mod link_preview;
 mod live_sessions;
 mod members;
 pub(crate) use members::{
-    project_retired_run, project_signed_agent_retirement, project_signed_device_revocation, project_signed_removal,
-    validate_leave, validate_member_access, validate_member_remove, validate_member_role, validate_removal_batch,
+    prepare_signed_agent_merge, project_retired_run, project_signed_agent_alias, project_signed_agent_retirement,
+    project_signed_device_revocation, project_signed_removal, redact_removed_account, validate_leave,
+    validate_member_access, validate_member_remove, validate_member_role, validate_removal_batch, validate_role_batch,
+    DELETED_USER,
 };
 #[cfg(test)]
 mod messages_tests;
@@ -300,6 +304,7 @@ const MODULES: &[Functions] = &[
 
 const MODULE_JOBS: &[Jobs] = &[
     account_deletion::JOBS,
+    members::JOBS,
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,

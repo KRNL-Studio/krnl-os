@@ -36,6 +36,7 @@ use crate::profile::{now_ms, Hello, Pack, Profile, Report, Welcome};
 use crate::seal::Batch;
 use crate::store::SyncDb;
 
+pub mod attachments;
 pub mod framing;
 use framing::{
     AdmissionKind, Continuation, Handler, PageRequest, RoundKind, RoundSlots, Transport, V2Admission, V2Host,
@@ -69,6 +70,8 @@ const NOT_TAKEN: u32 = 1;
 pub(crate) const ROUND: Duration = Duration::from_secs(30);
 /// Maximum time to establish QUIC to one peer within a v2 round.
 const V2_DIAL: Duration = Duration::from_secs(5);
+/// Time to let QUIC drain before dropping the stopped v2 endpoint.
+const V2_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// How long the person has to compare pairing codes; the offer's own end applies too.
 const CONFIRM: Duration = Duration::from_secs(10 * 60);
 
@@ -397,6 +400,17 @@ fn live_member<'s>(state: &'s krnl_identity::State, endpoint: &[u8; 32]) -> Opti
 pub struct V2Node {
     router: Router,
     transport: Arc<Transport>,
+    public_relay: bool,
+}
+
+struct CancelPull<'a>(Option<&'a Connection>);
+
+impl Drop for CancelPull<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0 {
+            conn.close(NOT_TAKEN.into(), b"pull stopped");
+        }
+    }
 }
 
 impl V2Node {
@@ -418,11 +432,21 @@ impl V2Node {
         transport.blocking(None, |transport| transport.host.ready()).await?;
         let endpoint = endpoint_builder(&net)?
             .secret_key(SecretKey::from_bytes(&device.endpoint_seed()))
-            .alpns(vec![SYNC_V2_ALPN.to_vec(), JOIN_V2_ALPN.to_vec(), PAIR_V2_ALPN.to_vec()])
+            .alpns(vec![
+                SYNC_V2_ALPN.to_vec(),
+                JOIN_V2_ALPN.to_vec(),
+                PAIR_V2_ALPN.to_vec(),
+                attachments::ALPN.to_vec(),
+            ])
             .bind()
             .await?;
+        let public_relay = matches!(net.relays, Relays::Public);
         let router = Router::builder(endpoint)
             .accept(SYNC_V2_ALPN, Handler { transport: transport.clone(), admission: None })
+            .accept(
+                attachments::ALPN,
+                attachments::Handler { transport: transport.clone(), slots: Arc::new(Semaphore::new(1)), public_relay },
+            )
             .accept(
                 JOIN_V2_ALPN,
                 Handler { transport: transport.clone(), admission: Some((AdmissionKind::Join, admission.clone())) },
@@ -432,7 +456,7 @@ impl V2Node {
                 Handler { transport: transport.clone(), admission: Some((AdmissionKind::Pair, admission)) },
             )
             .spawn();
-        Ok(Self { router, transport })
+        Ok(Self { router, transport, public_relay })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -467,7 +491,20 @@ impl V2Node {
             Ok::<_, anyhow::Error>(dial.await??)
         })
         .await??;
-        self.transport.pull(&conn, &lease, request, deadline).await
+        let mut cancel = CancelPull(Some(&conn));
+        let result = self.transport.pull(&conn, &lease, request, deadline).await;
+        if result.is_ok() {
+            cancel.0 = None;
+        }
+        result
+    }
+
+    pub fn attachment_dialler(&self) -> attachments::AttachmentDialler {
+        attachments::AttachmentDialler {
+            endpoint: self.endpoint().clone(),
+            transport: self.transport.clone(),
+            public_relay: self.public_relay,
+        }
     }
 
     pub fn command_dialler(&self) -> framing::CommandDialler {
@@ -486,7 +523,10 @@ impl V2Node {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        self.router.shutdown().await?;
+        match tokio::time::timeout(V2_CLOSE_GRACE, self.router.shutdown()).await {
+            Ok(result) => result?,
+            Err(_) => tracing::debug!("dropping v2 endpoint after its close grace"),
+        }
         Ok(())
     }
 }

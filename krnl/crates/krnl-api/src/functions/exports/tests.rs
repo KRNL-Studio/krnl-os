@@ -475,10 +475,18 @@ fn carries_no_secret_and_reports_every_removed_field_and_skipped_table() {
     }
     let plan = f.w.ok(&f.w.owner, "exports:plan", json!({"workspaceId":f.w.ws}));
     assert_eq!(plan["removed"][0], json!({"table":"apiKeys","fields":["tokenHash","hint"]}));
+    let skipped = plan["skipped"].as_array().unwrap();
+    assert!(skipped.windows(2).any(|receipts| {
+        receipts
+            == [
+                json!({"table":"githubReleaseReceipts","why":"internal GitHub release delivery receipts"}),
+                json!({"table":"releaseCommandAttempts","why":"private provider command attempts and replies"}),
+            ]
+    }));
     for e in export_map::MAP {
         if matches!(e.rule, Rule::Skip(_)) {
             assert!(workspace.get(e.table).is_none());
-            assert!(plan["skipped"].as_array().unwrap().iter().any(|s| s["table"] == e.table));
+            assert!(skipped.iter().any(|s| s["table"] == e.table));
         }
     }
 }
@@ -970,9 +978,14 @@ fn history_checks_leaf_ownership_and_cross_user_cursor() {
 // remain in purge::tests; no deletion logic or engine schema is ported by this unit.
 #[test]
 fn export_map_covers_every_table_and_exact_scope_and_reachability() {
-    assert_eq!(export_map::MAP.iter().map(|e| e.table).collect::<Vec<_>>(), super::super::purge::ORDER);
     let source = include_str!("../../../../../../hub/convex/lib/purge.ts");
-    let next_entry = regex::Regex::new(r"(?m)^  \w+: \{").unwrap();
+    let (_, source) = source.split_once("export const cascade:").unwrap();
+    let (source, _) = source.split_once("\n};").unwrap();
+    let next_entry = regex::Regex::new(r"(?m)^  (\w+): \{").unwrap();
+    let hosted_order: Vec<_> = next_entry.captures_iter(source).map(|m| m.get(1).unwrap().as_str()).collect();
+    let export_order: Vec<_> = export_map::MAP.iter().map(|e| e.table).collect();
+    assert_eq!(export_order, hosted_order);
+    assert_eq!(export_order, super::super::purge::ORDER);
     let quoted = regex::Regex::new(r"'([^']*)'").unwrap();
     for e in export_map::MAP {
         let needle = format!("  {}: {{", e.table);

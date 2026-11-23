@@ -19,7 +19,14 @@ pub(crate) fn find_or_create(
     let existing =
         access::unique(w, Table::Members, &[("workspaceId", json!(workspace)), ("userId", json!(user_row))])?;
     let Some(signed) = signed.filter(|_| existing.is_none()) else { return Ok(existing) };
-    let id = projected_id(Table::Members, workspace, user_row);
+    let mut id = projected_id(Table::Members, workspace, user_row);
+    if w.get(Table::Members, &id)?.is_some_and(|previous| {
+        previous["removed"] == true
+            && previous["userId"].is_null()
+            && previous["name"] == crate::functions::DELETED_USER
+    }) {
+        id = projected_id(Table::Members, &id, &signed.admitted_by.hex());
+    }
     w.insert_moved(
         Table::Members,
         &id,
@@ -112,8 +119,11 @@ pub(super) fn recover_terminal(host: &super::SyncHost) -> Result<()> {
     let manifest = app.store.read(|r| Ok(super::doc_content::active_sync_manifest(r)?))?;
     let Some(manifest) = manifest else { return Ok(()) };
     // An unfinished source or welcome is still recovered by the normal startup path.
-    if let Ok(state) = super::signed_state(&host.profile, &manifest.workspace) {
-        if state.waiting.is_empty() && state.devices.get(&host.profile.device.id()).is_some_and(|device| device.removed)
+    if let Ok(Some(snapshot)) = host.profile.capture_snapshot() {
+        let state = snapshot.state();
+        if state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == manifest.workspace.id())
+            && state.waiting.is_empty()
+            && state.devices.get(&host.profile.device.id()).is_some_and(|device| device.removed)
         {
             host.policy.publish(krnl_store::Scopes::default())?;
         }

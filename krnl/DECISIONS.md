@@ -4,6 +4,73 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+
+## 23 Nov 2026 · Agent name merges carry a signed alias
+
+The native internal merge job uses an authority receipt and one control for
+the aliases and retirements. Replay redirects open assignments and linked
+names to the surviving agent when the affected rows are present. Device-local
+agent and key definitions keep their existing scope.
+
+## 23 Nov 2026 · Shared account deletion runs on the signed authority
+
+The requesting profile checks native confirmation and recent OS proof. The
+authority holds the private seven-day deadline, schedule and cancellation
+receipts. The requesting profile can cancel during the grace period. The due
+job seals the redaction intent before the signed removal, so departed devices
+can receive both in their terminal catch-up. The profile redacts the retained
+member row when that exact admission ends.
+
+The account holding signing authority must transfer it before scheduling
+deletion. Cancel pending account deletions before handing off authority. An
+older local job cannot stand in for an accepted authority schedule.
+
+## 23 Nov 2026 · Shared bulk roles use one signed control
+
+One authority control carries the accepted role changes, scope epochs and stream
+cuts for the batch. A device either accepts the whole control or retains its
+previous roles. The authority keeps the first result, including skips. A member
+without a signed person can be skipped. Older devices must update before using
+a profile that has accepted the new control format.
+
+## 23 Nov 2026 · Signed policy publication keeps its reply
+
+A policy command records its exact canonical arguments, path, operation ID,
+verified workspace and signed person in the authority ledger. The reply and
+the validated publication plan share a transaction. Restart and handoff finish
+the outstanding plan before accepting another command. A replay checks the
+current caller and returns the saved reply across devices and authority epochs.
+Identifiable older receipts without argument evidence are refused on replay.
+
+## 23 Nov 2026 · GitHub release receipts outlast delivery IDs
+
+GitHub release actions retain their repository, release ID and action as a
+durable changelog receipt. Edits distinguish the normalized revision and
+reported previous values, so an intentional edit back can still be accepted.
+External GitHub captures keep their repository and change identity with the
+linked product. Receipt and changelog or queue write share a transaction. The
+signed authority transfers its receipts with its ledger. Delivery IDs still
+expire on their existing schedule.
+
+## 23 Nov 2026 · Durable manual release commands
+
+A manually dispatched provider mutation records the caller and operation ID with
+the exact submitted intent before sending. A provider reply is stored for replay.
+A lost or unreadable reply stops that operation with `outcome_unknown`. A
+confirmed refusal can be followed by a new operation. KRNL OS carries a pending
+operation ID across browser or desktop-window restarts. Native standalone keeps
+attempts in its encrypted profile, and the signed authority keeps its attempts in
+the transfer ledger. Hosted attempts live with their workspace. Release reads
+continue to run directly.
+
+## 23 Nov 2026 · Forwarded runner host moves keep a receipt
+
+A signed host move binds the forwarded operation ID to the signed person and
+the exact arguments. The authority commits the receipt with the host change
+and checks the named agent's current access before replay. Older callers can
+still use their host-change request ID. The standalone host move remains the
+same.
+
 ## 23 Nov 2026 · Signed release-link receipts
 
 An enrolled link or unlink returns the original receipt when its signed caller
@@ -1764,3 +1831,23 @@ nonzero. A passing transport smoke or single-device comparison cannot clear an
 unverified hosted scenario. D9's device-local queues remain part of the local
 projection assertions. The release procedure and external evidence requirements
 are in `krnl/tools/sync-acceptance/RELEASE.md`.
+
+## 23 Nov 2026: existing folder audience transitions
+
+Shared profiles refuse an existing folder's public-to-restricted or
+restricted-to-public transition. A document move alone cannot move the
+folder's subtree, row origins, cross-scope references and attachment
+manifests and keys. This needs a signed, resumable transaction that binds
+the entire move and enforces visibility at every crash boundary. Settings
+can use the specific refusal to guide people to create a folder with the
+desired audience and copy the items they need.
+
+## 23 Nov 2026: hosted release link operation receipts
+
+The browser reuses its operation ID after a lost enable or unlink response.
+A completed enable commits its receipt with the new sealed link. An
+uncertain provider enable fences the operation and uses the provider's
+enable ID to settle it before allowing another explicit attempt. Unlink
+commits its receipt and any required sealed revocation reconciliation with
+the link removal. Reconciliation targets the old credential and preserves
+the first reply. Native hosted provisioning stays disabled under D4.

@@ -1,7 +1,7 @@
 //! V2 pull rounds and explicitly bounded join/pair exchanges. The host owns policy, admission,
 //! receipts, and application of signed records. Iroh supplies authenticated endpoint identities.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -28,12 +28,29 @@ mod removed;
 const FORMAT: u8 = 2;
 const PART_BYTES: usize = V2_FRAME_BYTES - 128;
 const DONE_BYTES: usize = 6;
+// Eight ACKs and End/Done fit inside the existing 128-byte frame reserve.
+const ACK_WINDOW: usize = 8;
+const ACK_WINDOW_FRAME_BYTES: usize = 64 * 1024;
 // A Pair slot was denied before the receiver accepted a stream or invoked its hook.
 const ADMISSION_BUSY: u32 = 2;
 const STAGE_RESERVATIONS: usize = V2_CORE_STAGING_BYTES / V2_PEER_STAGING_BYTES;
 // The stage charges bytes plus per-part overhead. Normal senders finish one logical item
 // before starting another and use full SQL parts except at the end of the item.
 pub const MAX_LOGICAL_ITEM: usize = V2_PEER_STAGING_BYTES - 64 * 1024;
+
+/// An authenticated peer sent a frame with the wrong checksum for the requested range.
+#[derive(Debug)]
+pub struct BadBlobPart {
+    pub manifest: Hash32,
+}
+
+impl std::fmt::Display for BadBlobPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("attachment part differs from its exact request")
+    }
+}
+
+impl std::error::Error for BadBlobPart {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
@@ -78,7 +95,7 @@ pub struct PageRequest {
 }
 
 impl PageRequest {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             !self.targets.is_empty()
                 && self.targets.len() <= V2_ROUND_ITEMS
@@ -97,7 +114,7 @@ pub enum PageItem {
 }
 
 impl PageItem {
-    fn against(&self, target: &Target) -> Result<()> {
+    pub(super) fn against(&self, target: &Target) -> Result<()> {
         match self {
             Self::Inventory { position, stream, sequence, head } => {
                 ensure!(
@@ -153,6 +170,17 @@ pub enum Direction {
     Receive,
 }
 
+#[derive(Debug)]
+pub(crate) struct PayloadPending;
+
+impl std::fmt::Display for PayloadPending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("v2 replica is still activating")
+    }
+}
+
+impl std::error::Error for PayloadPending {}
+
 pub trait V2Host: Send + Sync + 'static {
     /// Written policy, baseline, and migrations are ready for this networking instance.
     fn ready(&self) -> Result<()>;
@@ -164,8 +192,39 @@ pub trait V2Host: Send + Sync + 'static {
         self.member(endpoint).map(|_| None)
     }
     fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()>;
+    fn authorize_endpoint(&self, endpoint: EndpointId, direction: Direction, target: &Target) -> Result<DeviceId> {
+        self.ready()?;
+        let peer = self.member(endpoint)?;
+        self.authorize(peer, direction, target)?;
+        Ok(peer)
+    }
     fn blob_part(&self, _peer: DeviceId, _scope: &Scope, _manifest: Hash32, _offset: u64) -> Result<Vec<u8>> {
         bail!("v2 attachment byte reader is unavailable")
+    }
+    fn read_blob_window(&self, remote: EndpointId, _generation: u64, targets: &[Target]) -> Result<Vec<Vec<u8>>> {
+        targets
+            .iter()
+            .map(|target| {
+                let Target::BlobPart { scope, manifest, offset } = target else { bail!("expected attachment target") };
+                let peer = self.authorize_endpoint(remote, Direction::Send, target)?;
+                self.blob_part(peer, scope, *manifest, *offset)
+            })
+            .collect()
+    }
+    fn commit_blob_window(
+        &self,
+        remote: EndpointId,
+        _generation: u64,
+        targets: &[Target],
+        bytes: &[Vec<u8>],
+        staging: &SyncDb,
+    ) -> Result<()> {
+        for (target, bytes) in targets.iter().zip(bytes) {
+            let peer = self.authorize_endpoint(remote, Direction::Receive, target)?;
+            let item = super::attachments::blob_item(target, bytes.clone())?;
+            self.commit(peer, target, &item, staging)?;
+        }
+        Ok(())
     }
     /// A durable, exact receipt for a complete item. Used when resuming after a lost ACK.
     fn committed(&self, peer: DeviceId, target: &Target, hash: Hash32) -> Result<bool>;
@@ -212,24 +271,62 @@ pub trait V2Admission: Send + Sync + 'static {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Packet {
-    Open { request: PageRequest, staged: Option<Resume> },
-    Data { route: u16, item: PageItem },
+pub(super) enum Packet {
+    Open {
+        request: PageRequest,
+        staged: Option<Resume>,
+    },
+    Data {
+        route: u16,
+        item: PageItem,
+    },
     Ack(u16),
     End(Continuation),
     Admission(Vec<u8>),
     Done,
+    Attachment {
+        route: u16,
+        hash: Hash32,
+        #[serde(with = "attachment_bytes")]
+        bytes: Vec<u8>,
+    },
 }
 
-struct Channel {
-    send: SendStream,
+mod attachment_bytes {
+    use serde::{de::Visitor, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+
+        impl Visitor<'_> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("attachment bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                Ok(bytes.to_vec())
+            }
+        }
+
+        deserializer.deserialize_byte_buf(Bytes)
+    }
+}
+
+pub(super) struct Channel {
+    pub(super) send: SendStream,
     recv: RecvStream,
     bytes: usize,
     items: usize,
 }
 
 impl Channel {
-    fn new(send: SendStream, recv: RecvStream) -> Self {
+    pub(super) fn new(send: SendStream, recv: RecvStream) -> Self {
         Self { send, recv, bytes: V2_ROUND_BYTES, items: V2_ROUND_ITEMS }
     }
 
@@ -242,25 +339,39 @@ impl Channel {
     }
 
     fn charge_item(&mut self, packet: &Packet) -> Result<()> {
-        if matches!(packet, Packet::Data { .. } | Packet::Admission(_)) {
+        if matches!(packet, Packet::Data { .. } | Packet::Admission(_) | Packet::Attachment { .. }) {
             ensure!(self.items > 0, "v2 round item limit exceeded");
             self.items -= 1;
         }
         Ok(())
     }
 
-    async fn write(&mut self, packet: Packet) -> Result<()> {
+    pub(super) async fn write(&mut self, packet: Packet) -> Result<()> {
+        self.write_paced(packet, None).await
+    }
+
+    pub(super) async fn write_paced(&mut self, packet: Packet, rate: Option<usize>) -> Result<()> {
         let body = postcard::to_stdvec(&(FORMAT, &packet))?;
         let size = self.check_length(body.len())?;
         ensure_admission_terminator(&packet, self.bytes - size)?;
         self.charge_item(&packet)?;
         self.bytes -= size;
         self.send.write_all(&(body.len() as u32).to_be_bytes()).await?;
-        self.send.write_all(&body).await?;
+        if let Some(bytes_per_second) = rate {
+            let mut next = tokio::time::Instant::now();
+            for chunk in body.chunks(4 * 1024) {
+                tokio::time::sleep_until(next).await;
+                let delay = std::time::Duration::from_secs_f64(chunk.len() as f64 / bytes_per_second as f64);
+                next = tokio::time::Instant::now() + delay;
+                self.send.write_all(chunk).await?;
+            }
+        } else {
+            self.send.write_all(&body).await?;
+        }
         Ok(())
     }
 
-    async fn read(&mut self) -> Result<Packet> {
+    pub(super) async fn read(&mut self) -> Result<Packet> {
         let mut prefix = [0; 4];
         self.recv.read_exact(&mut prefix).await?;
         let body = u32::from_be_bytes(prefix) as usize;
@@ -273,6 +384,16 @@ impl Channel {
         ensure_admission_terminator(&packet, self.bytes)?;
         self.charge_item(&packet)?;
         Ok(packet)
+    }
+
+    pub(super) fn reset_budget(&mut self) {
+        self.bytes = V2_ROUND_BYTES;
+        self.items = V2_ROUND_ITEMS;
+    }
+
+    pub(super) async fn read_ack(&mut self, expected: u16) -> Result<()> {
+        ensure!(matches!(self.read().await?, Packet::Ack(n) if n == expected), "invalid v2 commit ACK");
+        Ok(())
     }
 
     fn can_send_item(&self) -> bool {
@@ -342,13 +463,11 @@ impl Transport {
 
     fn authorize(&self, remote: EndpointId, direction: Direction, target: &Target) -> Result<DeviceId> {
         target.validate()?;
-        self.host.ready()?;
-        let peer = self.host.member(remote)?;
+        let peer = self.host.authorize_endpoint(remote, direction, target)?;
         if let Target::History(V2HistoryRoute::Key(_, recipient)) = target {
             let receiving = if direction == Direction::Send { peer } else { self.local };
             ensure!(*recipient == receiving, "v2 key is wrapped to a different recipient");
         }
-        self.host.authorize(peer, direction, target)?;
         Ok(peer)
     }
 
@@ -359,7 +478,13 @@ impl Transport {
         staged: Option<&Resume>,
         continuation: Option<V2Cursor>,
     ) -> Result<Option<PageItem>> {
-        let peer = self.authorize(remote, Direction::Send, target)?;
+        let peer = match self.authorize(remote, Direction::Send, target) {
+            Ok(peer) => peer,
+            // A signed replica can exchange controls while installing its app
+            // principal. It has no payload to serve yet.
+            Err(error) if error.is::<PayloadPending>() => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let chunk = match target {
             Target::History(route) => {
                 let cursor = continuation.unwrap_or(self.db.v2_peer_cursor(peer, route)?);
@@ -423,14 +548,53 @@ impl Transport {
         Ok(())
     }
 
+    async fn flush_acks(
+        self: &Arc<Self>,
+        channel: &mut Channel,
+        lease: &Arc<RoundLease>,
+        remote: EndpointId,
+        targets: &[Target],
+        sent: u16,
+        pending: &mut Vec<(usize, V2Cursor)>,
+    ) -> Result<()> {
+        let mut expected = sent - pending.len() as u16;
+        let mut latest = BTreeMap::new();
+        let read = async {
+            for (route, cursor) in pending.drain(..) {
+                channel.read_ack(expected).await?;
+                latest.insert(route, cursor);
+                expected += 1;
+            }
+            Ok(())
+        }
+        .await;
+        // Preserve the acknowledged prefix even if the peer closed before the
+        // final ACK. Unacknowledged records replay from their durable receipt.
+        if !latest.is_empty() {
+            let acknowledged =
+                latest.into_iter().map(|(route, cursor)| (targets[route].clone(), cursor)).collect::<Vec<_>>();
+            self.blocking(Some(lease), move |t| {
+                for (target, cursor) in acknowledged {
+                    t.ack(remote, &target, Some(cursor))?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        read
+    }
+
     fn receive(&self, remote: EndpointId, target: &Target, item: &PageItem) -> Result<()> {
         let peer = self.authorize(remote, Direction::Receive, target)?;
         let PageItem::Chunk(chunk) = item else {
             return self.host.commit(peer, target, item, &self.db);
         };
-        if matches!(target, Target::BlobPart { .. }) {
-            // The app owns the durable byte offset. Its staging can be reclaimed
-            // independently of protocol receipts; an old receipt must not skip a part.
+        if let Target::BlobPart { manifest, offset, .. } = target {
+            // The app owns the durable offset. Historical transport receipts can
+            // outlive app staging and must not skip a newly requested range.
+            if part_hash(*manifest, *offset, &chunk.bytes) != chunk.hash {
+                return Err(BadBlobPart { manifest: *manifest }.into());
+            }
             return self.host.commit(peer, target, item, &self.db);
         }
         let _gate = self.staging_gate.lock().unwrap();
@@ -546,6 +710,11 @@ impl Transport {
         let Packet::Open { request, staged } = channel.read().await? else { bail!("expected v2 page request") };
         request.validate()?;
         let PageRequest { mut targets, start_at } = request;
+        // Scope inventory may announce several authors' batch streams. Keep
+        // their cursors distinct and check signed authority for each frame.
+        let all_batches = targets.iter().all(|target| matches!(target, Target::History(V2HistoryRoute::Batch(_))));
+        let window_history = all_batches || matches!(targets.as_slice(), [Target::History(V2HistoryRoute::Control)]);
+        let mut pending_acks = Vec::new();
         let mut exhausted = vec![false; targets.len()];
         let mut cursors = vec![None; targets.len()];
         let mut active = targets.len();
@@ -561,12 +730,34 @@ impl Transport {
                     self.blocking(Some(lease), move |t| t.next(remote, &requested, resume.as_ref(), cursor)).await?
                 {
                     item.against(&target)?;
+                    // Anchor each batch page before prefetch. If fetching its
+                    // next item stalls, at least this first ACK is durable.
+                    let anchor = committed == 0 && matches!(target, Target::History(V2HistoryRoute::Batch(_)));
+                    let windowed = window_history
+                        && !anchor
+                        && matches!(&item, PageItem::Chunk(chunk) if chunk.offset == 0
+                            && chunk.total == chunk.bytes.len() && chunk.total <= ACK_WINDOW_FRAME_BYTES);
+                    if !windowed && !pending_acks.is_empty() {
+                        self.flush_acks(&mut channel, lease, remote, &targets, committed, &mut pending_acks).await?;
+                        let recheck = target.clone();
+                        self.blocking(Some(lease), move |t| t.authorize(remote, Direction::Send, &recheck)).await?;
+                    }
                     let progress = progress(&mut targets[index], &item);
                     cursors[index] = progress.cursor;
                     channel.write(Packet::Data { route: index as u16, item }).await?;
-                    ensure!(matches!(channel.read().await?, Packet::Ack(n) if n == committed), "invalid v2 commit ACK");
-                    self.blocking(Some(lease), move |t| t.ack(remote, &target, progress.cursor)).await?;
+                    if windowed {
+                        pending_acks.push((index, progress.cursor.expect("a complete frame advances its cursor")));
+                    } else {
+                        ensure!(
+                            matches!(channel.read().await?, Packet::Ack(n) if n == committed),
+                            "invalid v2 commit ACK"
+                        );
+                        self.blocking(Some(lease), move |t| t.ack(remote, &target, progress.cursor)).await?;
+                    }
                     committed += 1;
+                    if pending_acks.len() == ACK_WINDOW {
+                        self.flush_acks(&mut channel, lease, remote, &targets, committed, &mut pending_acks).await?;
+                    }
                     if progress.partial {
                         continue;
                     }
@@ -579,6 +770,9 @@ impl Transport {
                 active -= 1;
             }
             index = (index + 1) % targets.len();
+        }
+        if !pending_acks.is_empty() {
+            self.flush_acks(&mut channel, lease, remote, &targets, committed, &mut pending_acks).await?;
         }
         channel.write(Packet::End(Continuation { more: active != 0, next_route: index as u16, committed })).await?;
         channel.send.finish()?;
@@ -628,6 +822,7 @@ impl Transport {
         let mut targets = request.targets.clone();
         channel.write(Packet::Open { request, staged }).await?;
         let mut committed = 0;
+        let mut reported = BTreeSet::new();
         let mut partial: Option<(u16, Hash32, V2Cursor)> = None;
         loop {
             match channel.read().await? {
@@ -635,9 +830,21 @@ impl Transport {
                     let target = targets.get_mut(usize::from(route)).context("v2 item names an unrequested route")?;
                     item.against(target)?;
                     let requested = target.clone();
+                    let kind = match target {
+                        Target::History(V2HistoryRoute::Control) => "control",
+                        Target::History(V2HistoryRoute::Key(..)) => "scoped_key",
+                        Target::History(V2HistoryRoute::Batch(_)) => "batch",
+                        Target::History(V2HistoryRoute::Blob(_)) => "manifest",
+                        Target::Inventory { .. } => "inventory",
+                        Target::Proof { .. } => "proof",
+                        Target::BlobPart { .. } => "attachment_part",
+                    };
                     receive_progress(&mut partial, route, &item)?;
                     progress(target, &item);
                     self.blocking(Some(lease), move |t| t.receive(remote, &requested, &item)).await?;
+                    if tracing::enabled!(tracing::Level::DEBUG) && reported.insert(kind) {
+                        tracing::debug!(path = selected_path(conn), kind, "first durable v2 frame for route kind");
+                    }
                     let next_route = if partial.is_some() { route } else { (route + 1) % targets.len() as u16 };
                     *checkpoint = Some(Continuation { more: true, next_route, committed: committed + 1 });
                     channel.write(Packet::Ack(committed)).await?;
@@ -691,7 +898,7 @@ enum ResumeRoute {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Resume {
+pub(super) struct Resume {
     route: ResumeRoute,
     position: i64,
     hash: Hash32,
@@ -967,12 +1174,225 @@ mod tests {
         fn authorize(&self, _: DeviceId, _: Direction, _: &Target) -> Result<()> {
             Ok(())
         }
+        fn blob_part(&self, _: DeviceId, _: &Scope, _: Hash32, offset: u64) -> Result<Vec<u8>> {
+            Ok(vec![(offset / BLOB_PART_BYTES as u64) as u8; BLOB_PART_BYTES])
+        }
         fn committed(&self, _: DeviceId, _: &Target, _: Hash32) -> Result<bool> {
             Ok(false)
         }
         fn commit(&self, _: DeviceId, _: &Target, _: &PageItem, _: &SyncDb) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn attachment_stream_sends_a_full_window_before_the_durable_ack() {
+        use krnl_core::sync_types::{Feature, Place, TypedRowId};
+        use krnl_core::{new_id, Table};
+        use std::path::Path;
+
+        use super::super::{endpoint_builder, Net, V2Node, SYNC_V2_ALPN};
+
+        let net = Net::loopback();
+        let db = Arc::new(SyncDb::open(Path::new(":memory:"), &[8; 32]).unwrap());
+        let control = b"control sent during attachment transfer";
+        db.keep_v2_history(&V2HistoryRoute::Control, Hash32::of(control), control, None).unwrap();
+        let device = krnl_identity::DeviceKeys::from_root(krnl_identity::DeviceRoot::generate());
+        let node = V2Node::start(&device, db.clone(), net.clone(), Arc::new(Host), Arc::new(ProbeAdmission(db)))
+            .await
+            .unwrap();
+        let client = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let connection = client.connect(node.addr(), b"krnl/blob/2").await.expect("dedicated attachment ALPN");
+        let (send, recv) = connection.open_bi().await.unwrap();
+        let mut wire = Channel::new(send, recv);
+        let scope = Scope {
+            workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+            place: Place::Workspace,
+            feature: Feature::Docs,
+            epoch: 1,
+        };
+        let manifest = Hash32([7; 32]);
+        let targets = [0, BLOB_PART_BYTES as u64]
+            .map(|offset| Target::BlobPart { scope: scope.clone(), manifest, offset })
+            .to_vec();
+        wire.write(Packet::Open { request: PageRequest { targets, start_at: 0 }, staged: None }).await.unwrap();
+
+        for index in 0..2 {
+            let data = timeout(std::time::Duration::from_secs(2), wire.read())
+                .await
+                .expect("the next attachment frame waited on an ACK")
+                .unwrap();
+            let Packet::Attachment { route, bytes, .. } = data else { panic!("expected attachment data") };
+            assert_eq!(route, index);
+            assert_eq!(bytes, vec![index as u8; BLOB_PART_BYTES]);
+        }
+        assert!(matches!(wire.read().await.unwrap(), Packet::End(Continuation { committed: 2, .. })));
+
+        // Even with the file ACK held, the same endpoint can complete a row exchange.
+        let row = client.connect(node.addr(), SYNC_V2_ALPN).await.unwrap();
+        let (send, recv) = row.open_bi().await.unwrap();
+        let mut rows = Channel::new(send, recv);
+        rows.write(Packet::Open {
+            request: PageRequest { targets: vec![Target::History(V2HistoryRoute::Control)], start_at: 0 },
+            staged: None,
+        })
+        .await
+        .unwrap();
+        let response = timeout(std::time::Duration::from_secs(2), rows.read()).await.unwrap().unwrap();
+        let Packet::Data { route: 0, item: PageItem::Chunk(chunk) } = response else {
+            panic!("the row stream did not send its control");
+        };
+        assert_eq!(chunk.bytes, control);
+        rows.write(Packet::Ack(0)).await.unwrap();
+        assert!(matches!(rows.read().await.unwrap(), Packet::End(Continuation { committed: 1, .. })));
+        rows.write(Packet::Done).await.unwrap();
+        rows.send.finish().unwrap();
+        assert!(matches!(row.closed().await,
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == TAKEN.into()));
+        wire.write(Packet::Ack(1)).await.unwrap();
+        wire.write(Packet::Done).await.unwrap();
+        wire.send.finish().unwrap();
+        assert!(matches!(connection.closed().await,
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == TAKEN.into()));
+        node.shutdown().await.unwrap();
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn complete_controls_can_cross_the_wire_before_the_first_ack() {
+        check_ack_window(&[V2HistoryRoute::Control], false).await;
+    }
+
+    #[tokio::test]
+    async fn complete_batches_cross_the_wire_before_ack_and_replay_the_unacknowledged_tail() {
+        check_ack_window(&[V2HistoryRoute::Batch(test_stream())], true).await;
+    }
+
+    #[tokio::test]
+    async fn multiple_authors_share_an_ack_window_without_sharing_cursors() {
+        let first = test_stream();
+        let second =
+            V2Stream { scope: first.scope.clone(), author: DeviceId(krnl_identity::crypto::SignPub([10; 32])) };
+        check_ack_window(&[V2HistoryRoute::Batch(first), V2HistoryRoute::Batch(second)], true).await;
+    }
+
+    fn test_stream() -> V2Stream {
+        use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId};
+        use krnl_core::{new_id, Table};
+
+        V2Stream {
+            scope: Scope {
+                workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature: Feature::Issues,
+                epoch: 1,
+            },
+            author: DeviceId(krnl_identity::crypto::SignPub([9; 32])),
+        }
+    }
+
+    async fn check_ack_window(routes: &[V2HistoryRoute], lose_last_ack: bool) {
+        use std::path::Path;
+        use std::time::Duration;
+
+        use super::super::{endpoint_builder, Net, SYNC_V2_ALPN};
+        use crate::store::V2Link;
+        use iroh::protocol::Router;
+
+        let db = Arc::new(SyncDb::open(Path::new(":memory:"), &[8; 32]).unwrap());
+        let batch_frames =
+            [(0, b"first".as_slice()), (routes.len() - 1, b"second".as_slice()), (0, b"third".as_slice())];
+        let controls = [(0, b"first".as_slice()), (0, b"second".as_slice())];
+        let frames = if lose_last_ack { batch_frames.as_slice() } else { controls.as_slice() };
+        let mut previous = vec![None::<V2Link>; routes.len()];
+        for &(index, payload) in frames {
+            let route = &routes[index];
+            let hash = Hash32::of(payload);
+            let link = matches!(route, V2HistoryRoute::Batch(_)).then_some(V2Link {
+                sequence: previous[index].map_or(1, |link| link.sequence + 1),
+                hash,
+                previous: previous[index].map(|link| link.hash),
+            });
+            db.keep_v2_history(route, hash, payload, link).unwrap();
+            previous[index] = link;
+        }
+        let transport = Arc::new(Transport {
+            db: db.clone(),
+            host: Arc::new(Host),
+            local: DeviceId(krnl_identity::crypto::SignPub([9; 32])),
+            slots: Arc::default(),
+            staging_gate: Mutex::new(()),
+        });
+        let net = Net::loopback();
+        let endpoint = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let server = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let addr = server.addr();
+        let router = Router::builder(server).accept(SYNC_V2_ALPN, Handler { transport, admission: None }).spawn();
+        let conn = endpoint.connect(addr.clone(), SYNC_V2_ALPN).await.unwrap();
+        let (send, recv) = conn.open_bi().await.unwrap();
+        let mut channel = Channel::new(send, recv);
+        let request = PageRequest { targets: routes.iter().cloned().map(Target::History).collect(), start_at: 0 };
+        channel.write(Packet::Open { request: request.clone(), staged: None }).await.unwrap();
+        let mut cursors = Vec::new();
+        for (index, &(expected_route, expected)) in frames.iter().enumerate() {
+            let frame = timeout(Duration::from_secs(3), channel.read())
+                .await
+                .expect("the next complete history frame waited for a network ACK")
+                .unwrap();
+            let Packet::Data { route, item: PageItem::Chunk(chunk) } = frame else {
+                panic!("expected a complete history frame");
+            };
+            assert_eq!(usize::from(route), expected_route);
+            assert_eq!(chunk.bytes.as_slice(), expected);
+            cursors.push(chunk.continuation());
+            if lose_last_ack && index == 0 {
+                channel.write(Packet::Ack(0)).await.unwrap();
+            }
+        }
+
+        let peer = DeviceId(krnl_identity::crypto::SignPub(*endpoint.id().as_bytes()));
+        let assert_cursors = |count| {
+            for (route_index, route) in routes.iter().enumerate() {
+                let expected = frames[..count]
+                    .iter()
+                    .rposition(|&(index, _)| index == route_index)
+                    .map_or(V2Cursor::default(), |position| cursors[position]);
+                assert_eq!(db.v2_peer_cursor(peer, route).unwrap(), expected);
+            }
+        };
+        assert_cursors(usize::from(lose_last_ack));
+        let (conn, mut channel, committed) = if lose_last_ack {
+            channel.write(Packet::Ack(1)).await.unwrap();
+            channel.send.finish().unwrap();
+            assert!(matches!(conn.closed().await,
+                iroh::endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == NOT_TAKEN.into()));
+            assert_cursors(2);
+
+            let conn = endpoint.connect(addr, SYNC_V2_ALPN).await.unwrap();
+            let (send, recv) = conn.open_bi().await.unwrap();
+            let mut channel = Channel::new(send, recv);
+            channel.write(Packet::Open { request, staged: None }).await.unwrap();
+            let Packet::Data { route: 0, item: PageItem::Chunk(retry) } = channel.read().await.unwrap() else {
+                panic!("expected the unacknowledged history frame");
+            };
+            assert_eq!(retry.bytes.as_slice(), frames[2].1);
+            channel.write(Packet::Ack(0)).await.unwrap();
+            (conn, channel, 1)
+        } else {
+            channel.write(Packet::Ack(0)).await.unwrap();
+            channel.write(Packet::Ack(1)).await.unwrap();
+            (conn, channel, 2)
+        };
+        let Packet::End(end) = channel.read().await.unwrap() else { panic!("expected the page terminator") };
+        assert_eq!(end.committed, committed);
+        assert!(!end.more);
+        assert_cursors(frames.len());
+        channel.write(Packet::Done).await.unwrap();
+        channel.send.finish().unwrap();
+        assert!(matches!(conn.closed().await,
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == TAKEN.into()));
+        router.shutdown().await.unwrap();
+        endpoint.close().await;
     }
 
     struct ProbeAdmission(Arc<SyncDb>);
@@ -1186,6 +1606,51 @@ mod tests {
             .is_err());
         receive_progress(&mut partial, 0, &PageItem::Chunk(last)).unwrap();
         assert!(partial.is_none());
+    }
+
+    #[test]
+    fn a_damaged_attachment_frame_is_rejected_before_the_host_commit() {
+        use krnl_core::{
+            sync_types::{Feature, Place, TypedRowId},
+            Table,
+        };
+
+        let path = std::env::temp_dir()
+            .join(format!("krnl-bad-attachment-{}", hex::encode(*krnl_identity::crypto::random32())));
+        std::fs::create_dir(&path).unwrap();
+        let transport = Transport {
+            db: Arc::new(SyncDb::open(&path.join("sync.db"), &[9; 32]).unwrap()),
+            host: Arc::new(Host),
+            local: DeviceId(krnl_identity::crypto::SignPub([9; 32])),
+            slots: Arc::default(),
+            staging_gate: Mutex::new(()),
+        };
+        let manifest = Hash32([4; 32]);
+        let target = Target::BlobPart {
+            scope: Scope {
+                workspace: TypedRowId::new(Table::Workspaces, krnl_core::new_id(Table::Workspaces)).unwrap(),
+                place: Place::Workspace,
+                feature: Feature::Workspace,
+                epoch: 1,
+            },
+            manifest,
+            offset: 0,
+        };
+        let hash = part_hash(manifest, 0, b"right");
+        let peer = SecretKey::from_bytes(&[8; 32]).public();
+        let mut chunk = V2Chunk { position: 1, hash, offset: 0, total: 5, bytes: b"wrong".to_vec() };
+        let error = transport.receive(peer, &target, &PageItem::Chunk(chunk.clone())).unwrap_err();
+        assert!(error.to_string().contains("exact request"), "{error:#}");
+        chunk.bytes.copy_from_slice(b"right");
+        transport.receive(peer, &target, &PageItem::Chunk(chunk)).unwrap();
+        drop(transport);
+        for suffix in ["", "-wal", "-shm", ".krnl-lock"] {
+            let file = path.join(format!("sync.db{suffix}"));
+            if file.exists() {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[test]

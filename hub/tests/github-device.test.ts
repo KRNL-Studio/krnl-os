@@ -28,8 +28,8 @@ test('device requests stay on the local origin and send only the project and ope
   };
   const fetcher = vi.fn().mockResolvedValue(Response.json(reply));
   vi.stubGlobal('fetch', fetcher);
-  const signal = new AbortController().signal;
-  await expect(githubDevice('local-launch', projectId, { operation: 'start' }, signal)).resolves.toEqual(reply);
+  const caller = new AbortController();
+  await expect(githubDevice('local-launch', projectId, { operation: 'start' }, caller.signal)).resolves.toEqual(reply);
   expect(fetcher).toHaveBeenCalledExactlyOnceWith('/api/native/github', {
     method: 'POST',
     headers: { 'Authorization': 'Bearer local-launch', 'Content-Type': 'application/json' },
@@ -38,8 +38,12 @@ test('device requests stay on the local origin and send only the project and ope
     credentials: 'omit',
     mode: 'same-origin',
     redirect: 'error',
-    signal,
+    signal: expect.any(AbortSignal),
   });
+  const sent: AbortSignal = fetcher.mock.calls[0][1].signal;
+  expect(sent.aborted).toBe(false);
+  caller.abort();
+  expect(sent.aborted).toBe(true);
 });
 
 test('a build without native GitHub is distinct from a refused request', async () => {
@@ -60,7 +64,7 @@ const backend = vi.hoisted(() => ({
   available: vi.fn(),
   link: vi.fn(),
   mutate: vi.fn(),
-  project: { configured: false, canManage: true, repos: [], installations: [] },
+  project: { configured: false, canManage: true, connectionInterrupted: false, repos: [], installations: [] },
 }));
 
 vi.mock('../src/backend/react', async () => {
@@ -158,5 +162,41 @@ test('the desktop shows the code, verifies the account and connects a listed rep
     vi.useRealTimers();
     backend.available.mockReset();
     backend.link.mockReset();
+  }
+});
+
+
+test('an unanswered local sign-in call is bounded even without a caller signal', async () => {
+  const waited = new AbortController();
+  const deadline = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(waited.signal);
+  const fetcher = vi.fn((_path: string, init: RequestInit) =>
+    new Promise<Response>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason))));
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    const answer = githubDevice('launch', projectId, { operation: 'start' });
+    waited.abort(new DOMException('Sign-in timed out', 'TimeoutError'));
+    await expect(answer).rejects.toThrow('Sign-in timed out');
+    expect(deadline).toHaveBeenCalledExactlyOnceWith(25_000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  } finally {
+    deadline.mockRestore();
+  }
+});
+
+test.each(['hosted', 'desktop'])('%s Settings shows a recorded interruption and offers reconnect', async (backendKind) => {
+  backend.project.configured = true;
+  backend.project.connectionInterrupted = backendKind === 'hosted';
+  if (backendKind === 'desktop') {
+    Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ state: 'reconnect', interrupted: true })));
+  }
+  try {
+    await withDialog(async (host) => {
+      await vi.waitFor(() => expect(host.textContent).toContain('The GitHub connection was interrupted.'));
+      expect(button(host, 'Reconnect GitHub')).toBeDefined();
+    });
+  } finally {
+    backend.project.configured = false;
+    backend.project.connectionInterrupted = false;
   }
 });

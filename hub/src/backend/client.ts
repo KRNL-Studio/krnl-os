@@ -27,6 +27,16 @@ type TokenFetcher = (args: { forceRefreshToken: boolean }) => Promise<string | n
 export const nameOf = (ref: any): string => (typeof ref === 'string' ? ref : getFunctionName(ref));
 const keyOf = (name: string, args: any) => `${name}|${JSON.stringify(convexToJson((args ?? {}) as Value))}`;
 
+function isReleaseWrite(name: string, args: Record<string, unknown>) {
+  return name === 'whatChanged:enable' || name === 'whatChanged:unlink' || name === 'whatChanged:captureIssue'
+    || (name === 'whatChanged:command' && typeof args.command === 'string' && !['workspace.get', 'release.revisions', 'import.preview'].includes(args.command));
+}
+
+async function releaseOperationHash(value: string) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 function toError(r: Extract<Result, { status: 'error' }>): Error {
   if (r.errorData !== undefined) {
     const e = new ConvexError(jsonToConvex(r.errorData) as any);
@@ -179,7 +189,12 @@ export class ConvexReactClient {
         }
       });
     }
-    if (kind === 'action') return this.post([{ kind, name, args }], false).then(([r]) => r);
+    if (kind === 'action') {
+      if (args && isReleaseWrite(name, args as Record<string, unknown>) && args.operationId === undefined) {
+        return this.releaseAction(name, args as Record<string, unknown>);
+      }
+      return this.post([{ kind, name, args }], false).then(([r]) => r);
+    }
     // One id for every attempt at this write: a resend after a lost response returns the first result.
     const opId = crypto.randomUUID();
     const send = () => this.post([{ kind, name, args, opId, ...(keepalive ? { keepalive } : {}) }], false).then(([r]) => r);
@@ -188,6 +203,37 @@ export class ConvexReactClient {
     const sent = this.mutations.then(send);
     this.mutations = sent.catch(() => {});
     return sent;
+  }
+
+  private async releaseAction(name: string, args: Record<string, unknown>): Promise<Result> {
+    const canonical = JSON.stringify([name, convexToJson(args as Value)], (_, value: unknown) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+    });
+    const key = `atlas.release-operation.${await releaseOperationHash(canonical)}`;
+    // The same input keeps its generation across reloads, including when the
+    // response is lost. Deriving the ID also makes concurrent tabs agree.
+    const generation = localStorage.getItem(key) ?? '0';
+    const operationId = await releaseOperationHash(`${key}.${generation}`);
+    const outgoing: Record<string, unknown> = { ...args, operationId };
+    if (name === 'whatChanged:command' && args.command === 'entry.create') {
+      const entry = args.args as { sources?: unknown[] } | undefined;
+      if (Array.isArray(entry?.sources)) {
+        // Fill in the manual source after hashing the input, so the provider also sees the same source on a retry.
+        const sources = entry.sources.map((source) => (
+          source && typeof source === 'object' && 'type' in source && source.type === 'manual' && !('id' in source)
+            ? { ...source, id: operationId }
+            : source
+        ));
+        outgoing.args = { ...entry, sources };
+      }
+    }
+    const [reply] = await this.post([{ kind: 'action', name, args: outgoing }], false);
+    const settled = reply.status === 'success' || (name === 'whatChanged:enable' && reply.errorData?.code === 'enable_ended');
+    if (settled && (localStorage.getItem(key) ?? '0') === generation) {
+      localStorage.setItem(key, String(Number(generation) + 1));
+    }
+    return reply;
   }
 
   private async flush() {

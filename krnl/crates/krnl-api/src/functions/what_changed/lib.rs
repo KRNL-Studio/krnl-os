@@ -205,6 +205,16 @@ pub(crate) fn unseal(app: &App, workspace_id: &str, value: &str, project_id: &st
 // `{origin}/api/integration/krnl` with its token, refusing redirects (`redirect: 'error'`), given up
 // after 25 seconds. The answer is what changed?'s `{ ok, data?, error? }` as it sent it.
 pub(crate) fn remote(app: &App, origin: &str, token: &str, body: &Value) -> AppResult<Value> {
+    remote_with_attempt(app, origin, token, body, false)
+}
+
+pub(super) fn remote_with_attempt(
+    app: &App,
+    origin: &str,
+    token: &str,
+    body: &Value,
+    recording_attempt: bool,
+) -> AppResult<Value> {
     let url = format!("{}/api/integration/krnl", service_origin(app, origin)?);
     let request = Request::new("POST", &url, Duration::from_secs(25))
         .reject_redirects()
@@ -219,7 +229,12 @@ pub(crate) fn remote(app: &App, origin: &str, token: &str, body: &Value) -> AppR
         Err(ResponseFailure::Body(_)) => return Err(fail("service_unreachable", NOT_WHAT_CHANGED)),
     };
     match response.json() {
-        Some(result) if result.get("ok").is_some_and(Value::is_boolean) => Ok(result),
+        Some(result)
+            if result.get("ok").is_some_and(Value::is_boolean)
+                && !(recording_attempt && result["ok"] == false && response.status >= 500) =>
+        {
+            Ok(result)
+        }
         _ => Err(fail("service_unreachable", NOT_WHAT_CHANGED)),
     }
 }

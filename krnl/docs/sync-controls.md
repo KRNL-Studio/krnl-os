@@ -83,6 +83,12 @@ and retains the archive digest, plan and signed manifest ID with the storage
 receipt. Import into a separate profile when a profile already uses device
 sync. The importer exits with that instruction before applying any rows.
 
+Source enrollment refusals return a plain `message` for Settings to display.
+`sync_owner_required` returns HTTP 403 and `sync_workspace_missing`
+returns HTTP 404. `sync_source_sign_in_required`, `sync_source_changed`,
+`sync_channel_scope_required` and `sync_baseline_handoff_too_large` return
+HTTP 409. `sync_enrollment_unavailable` returns HTTP 503.
+
 ### Deletions before opt-in
 
 The source keeps completed deletion records locally and sends the live baseline to the new,
@@ -217,11 +223,20 @@ Status contains `state`, `optedIn`, `rolloutEnabled`, `paused`,
 sync is running). The pending flag survives relaunch. Status never contains the
 words. Read them explicitly before acknowledgement. Status can also include the signed `workspaceId`, `personId` and app `userId`.
 
+The `attachments` object always includes `pendingFiles`, `pendingBytes` and
+`blockedReason`. Counts are nonnegative integers. Bytes already saved on this
+device are excluded from `pendingBytes`. A file remains pending while the core
+verifies or publishes it, even after all of its bytes arrive. `blockedReason`
+is `null` or `"disk_full"`. Freeing disk space lets receipt resume. Counts
+remain visible during offline retry and pause. A removed profile or one
+awaiting a protocol upgrade reports zero pending files and bytes, with no
+blocker.
+
 | State | Meaning |
 | --- | --- |
 | `off` | Sync is inactive. Includes opted-in profiles waiting for enrollment and paused profiles. |
 | `starting` | Starting the enrolled profile and finishing recovery. |
-| `catching_up` | Receiving signed history or finishing sign-in activation. |
+| `catching_up` | Receiving signed history, finishing sign-in activation or finishing pending attachments. |
 | `up_to_date` | Active and caught up through the last completed round. |
 | `offline_retrying` | A peer or local sync step is unavailable. The host retries with bounded backoff. |
 | `removed` | The signed graph removed this device, or the profile was left. Sync is stopped. |

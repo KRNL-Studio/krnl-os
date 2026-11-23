@@ -16,6 +16,7 @@ pub(super) enum OAuthError {
     Pending,
     SlowDown(Duration),
     Retry,
+    Interrupted,
     Expired,
     Denied,
     Disabled,
@@ -65,7 +66,10 @@ pub(super) fn oauth(
         .body(form.finish())
         .limit(64 * 1024)
         .reject_redirects();
-    let response = out.send(&request).map_err(|_| OAuthError::Retry)?;
+    let response = out.send(&request).map_err(|_| OAuthError::Interrupted)?;
+    if response.status >= 500 {
+        return Err(OAuthError::Interrupted);
+    }
     let body = response.json().unwrap_or(Value::Null);
     match body["error"].as_str() {
         Some("authorization_pending") => Err(OAuthError::Pending),
@@ -77,7 +81,8 @@ pub(super) fn oauth(
         Some("device_flow_disabled" | "incorrect_client_credentials") => Err(OAuthError::Disabled),
         Some(_) => Err(OAuthError::Failed),
         None if response.ok() && body.is_object() => Ok(OAuth(body)),
-        None if response.status >= 500 || response.status == 429 => Err(OAuthError::Retry),
+        None if response.status == 429 => Err(OAuthError::Retry),
+        None if response.ok() => Err(OAuthError::Interrupted),
         None => Err(OAuthError::Failed),
     }
 }

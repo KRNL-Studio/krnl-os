@@ -13,6 +13,7 @@ use crate::scope::{v2_export_operation, v2_table, V2Routing};
 
 const MAX_DEPTH: usize = 32;
 
+#[derive(Clone)]
 pub enum RowState {
     Missing,
     Tombstoned,

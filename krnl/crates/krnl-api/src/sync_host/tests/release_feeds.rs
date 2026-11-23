@@ -145,8 +145,8 @@ async fn two_products_keep_one_authority_feed_each_and_the_replica_has_no_queue(
     tokio::task::spawn_blocking(move || {
         let repo = json!({"id":571,"full_name":"example/repository","default_branch":"main","private":false});
         let body = delivery(59, &repo, &pr(MERGED));
-        for _ in 0..2 {
-            assert_eq!(webhook(&a, "pull_request", "one-merge-two-feeds", SECRET, &body).status, 200);
+        for delivery_id in ["one-merge-two-feeds", "one-merge-two-feeds", "same-merge-new-delivery"] {
+            assert_eq!(webhook(&a, "pull_request", delivery_id, SECRET, &body).status, 200);
         }
     })
     .await
@@ -309,14 +309,24 @@ async fn sync_release_links_replay_accepted_link_and_unlink_operations() {
     assert_eq!(send(&f.b, "whatChanged:link", "original-link-operation", args("first")).await, linked);
     assert_eq!(routes.seen().len(), before, "replay must not re-read the provider");
 
-    let replica = send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await;
+    let browser_unlink = || {
+        dispatch_rpc(
+            f.b.clone(),
+            f.b.identity.clone(),
+            json!({"calls":[{
+                "kind":"action", "path":"whatChanged:unlink",
+                "args":{"projectId":f.project,"productId":"first","operationId":"replica-unlink-operation"},
+            }]}),
+        )
+    };
+    let replica = browser_unlink().await;
     assert_eq!(replica["results"][0]["status"], "success", "{replica}");
-    assert_eq!(send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await, replica);
+    assert_eq!(browser_unlink().await, replica);
 
     let relink = send(&f.a, "whatChanged:link", "relink-first-operation", args("first")).await;
     assert_eq!(relink["results"][0]["status"], "success", "{relink}");
     // A replay from before relinking must leave the new link alone.
-    assert_eq!(send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await, replica);
+    assert_eq!(browser_unlink().await, replica);
     let operations = [(&f.a, "authority-unlink-operation"), (&f.b, "racing-unlink-operation")];
     let (one, two) = tokio::join!(
         send(operations[0].0, "whatChanged:unlink", operations[0].1, unlink("first")),

@@ -232,3 +232,52 @@ async fn narrowing_a_restricted_folder_cuts_nested_streams_and_rotates_keys() {
     assert_eq!(replica_state.controls.cuts[&cut.stream], *cut);
     f.stop().await;
 }
+
+#[tokio::test]
+async fn sync_folder_audience_toggles_refuse_without_publishing_or_changing_visibility() {
+    let (a, workspace, project) = source(true).await;
+    let public = call(&a, "mutation", "folders:create", json!({"projectId":project,"name":"Public folder"})).await
+        ["value"]
+        .clone();
+    let sealed = call(&a, "mutation", "folders:create", json!({"projectId":project,"name":"Restricted folder"})).await
+        ["value"]
+        .clone();
+    call(&a, "mutation", "folders:setAccess", json!({"folderId":sealed,"members":[]})).await;
+    let mut pages = Vec::new();
+    for folder in [&public, &sealed] {
+        let page = call(
+            &a,
+            "mutation",
+            "docs:create",
+            json!({"workspaceId":workspace,"projectId":project,"folderId":folder,"title":"A page"}),
+        )
+        .await["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        pages.push(page);
+    }
+    let f = Enrolled::from_source(a, workspace, project).await;
+    let head = f.ah.profile().state().unwrap().controls.head;
+    let entries = f.ah.profile().entries().unwrap().len();
+    for (folder, members) in [(&public, json!([])), (&sealed, Value::Null)] {
+        let reply = dispatch_rpc(
+            f.a.clone(), f.a.identity.clone(),
+            json!({"calls":[{"kind":"mutation","path":"folders:setAccess","args":{"folderId":folder,"members":members}}]}),
+        ).await;
+        assert_eq!(reply["results"][0]["errorData"]["code"], "folder_audience_move_required", "{reply}");
+        assert_eq!(
+            reply["results"][0]["errorData"]["message"],
+            "Create a folder with the access you want and copy the items you need there."
+        );
+    }
+    call(&f.a, "mutation", "folders:setAccess", json!({"folderId":public,"members":null})).await;
+    assert_eq!(f.ah.profile().state().unwrap().controls.head, head);
+    assert_eq!(f.ah.profile().entries().unwrap().len(), entries);
+    pull(&f.bh, &f.a_address).await;
+    for (index, page) in pages.iter().enumerate() {
+        assert!(f.a.store.read(|r| r.get(Table::Docs, page)).unwrap().is_some());
+        assert_eq!(f.b.store.read(|r| r.get(Table::Docs, page)).unwrap().is_some(), index == 0);
+    }
+    f.stop().await;
+}

@@ -16,6 +16,13 @@ use crate::functions::{fields, str_of};
 use crate::rpc::Ctx;
 
 pub(super) const PATH: &str = "folders:setAccess";
+
+fn audience_move_required() -> AppError {
+    AppError::app(
+        "folder_audience_move_required",
+        "Create a folder with the access you want and copy the items you need there.",
+    )
+}
 const FEATURES: [Feature; 5] = [Feature::Workspace, Feature::Chat, Feature::Issues, Feature::Docs, Feature::Boards];
 
 fn address(folder: &str) -> PolicyAddress {
@@ -45,7 +52,7 @@ fn descendant_of(read: &Read, child: &str, ancestor: &str, workspace: &str) -> R
     Ok(false)
 }
 
-fn folder_feature(feature: ControlFeature) -> Feature {
+pub(super) fn folder_feature(feature: ControlFeature) -> Feature {
     match feature {
         ControlFeature::Workspace => Feature::Workspace,
         ControlFeature::Chat => Feature::Chat,
@@ -53,6 +60,16 @@ fn folder_feature(feature: ControlFeature) -> Feature {
         ControlFeature::Docs => Feature::Docs,
         ControlFeature::Boards => Feature::Boards,
     }
+}
+
+pub(super) fn authorize_scope(state: &State, device: DeviceId, args: &Value) -> Result<()> {
+    let id = args["folderId"].as_str().ok_or_else(|| AppError::BadArgs("Missing folder ID".into()))?;
+    let folder = TypedRowId::new(Table::Folders, id.to_owned())?;
+    let address = address(folder.id());
+    if let Some(policy) = state.controls.policies.get(&address) {
+        ensure!(state.scope_right(&device, &address, policy.epoch) == Some(ScopeRight::Edit), AppError::forbidden());
+    }
+    Ok(())
 }
 
 pub(super) fn folder_policies(
@@ -68,16 +85,20 @@ pub(super) fn folder_policies(
     let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
     let address = address(folder.id());
     let metadata = state.controls.policies.get(&address);
-    if let Some(policy) = metadata {
-        ensure!(state.scope_right(&device, &address, policy.epoch) == Some(ScopeRight::Edit), AppError::forbidden());
-    }
+    authorize_scope(state, device, &args)?;
     trial_member_change(ctx, actor, |w| {
+        let before = w.get(Table::Folders, folder.id())?;
         crate::functions::validate_shared_folder_access(ctx, w, args.clone())?;
         let row = w.get(Table::Folders, folder.id())?.ok_or_else(|| AppError::not_found("Folder"))?;
         ensure!(str_of(&row, "workspaceId") == workspace.id(), AppError::forbidden());
-        let requested = row.get("restrictedTo").and_then(Value::as_array).ok_or_else(|| {
-            AppError::app("unavailable", "Opening a shared folder requires moving its signed audience")
-        })?;
+        let requested = row.get("restrictedTo").and_then(Value::as_array);
+        if metadata.is_none()
+            && requested.is_none()
+            && before.as_ref().is_some_and(|row| row.get("restrictedTo").is_none_or(Value::is_null))
+        {
+            return Ok(vec![]);
+        }
+        let (metadata, requested) = metadata.zip(requested).ok_or_else(audience_move_required)?;
         let selected = requested
             .iter()
             .map(|value| {
@@ -92,9 +113,6 @@ pub(super) fn folder_policies(
                 Ok(principal)
             })
             .collect::<Result<BTreeSet<_>>>()?;
-        let metadata = metadata.ok_or_else(|| {
-            AppError::app("unavailable", "Restricting a shared folder requires moving its signed audience")
-        })?;
         let removed: BTreeSet<_> = metadata
             .grants
             .keys()
@@ -173,13 +191,8 @@ impl SyncHost {
     pub(super) fn draft_folder_access(
         &self,
         state: &State,
-        ctx: &Ctx,
-        workspace: &str,
-        actor: &str,
-        device: DeviceId,
-        args: Value,
+        changes: Vec<(Scope, ScopePolicy)>,
     ) -> Result<MemberChange> {
-        let changes = folder_policies(state, ctx, workspace, actor, device, args)?;
         ensure!(
             changes.iter().all(|(_, policy)| {
                 state.controls.policies[&policy.address]

@@ -9,6 +9,16 @@ export const SYNC_STATES = {
   upgrade_required: ['This app needs an update', 'Update KRNL OS before this device can sync again.'],
 } as const;
 
+const SOURCE_ENROLLMENT_MESSAGES = {
+  sync_owner_required: 'Ask a workspace owner to turn on sync from their own signed-in profile.',
+  sync_workspace_missing: 'Open an existing workspace on this device before turning on sync.',
+  sync_source_sign_in_required: "Select the workspace owner's sign-in on this device and try again.",
+  sync_source_changed: 'Workspace data or the selected sign-in changed during enrollment. Try turning on sync again.',
+  sync_channel_scope_required: 'A channel has a legacy private audience. Move it into a restricted folder with the same audience before sharing.',
+  sync_baseline_handoff_too_large: "This workspace's membership or scope information exceeds the enrollment limit. Contact support before sharing.",
+  sync_enrollment_unavailable: 'This device could not finish preparing the workspace for sync. Reopen the app and try again.',
+} as const;
+
 export const SYNC_ERRORS = {
   unauthorized: 'This window cannot use device sync. Reopen KRNL OS and try again.',
   invalid_request: 'KRNL OS could not read this request. Check what you pasted and try again.',
@@ -16,6 +26,8 @@ export const SYNC_ERRORS = {
   profile_conflict: 'This profile cannot complete that step. Check that you are on the right device. If you pasted text, check that it is from the current exchange.',
   workspace_already_enrolled: 'This profile is already enrolled for another workspace. Use a separate profile to sync this workspace.',
   profile_left: 'This profile has permanently left device sync. Use a separate profile to turn on sync.',
+  invalid_relay_url: 'Enter an HTTPS relay address without a path or credentials.',
+  ...SOURCE_ENROLLMENT_MESSAGES,
   unavailable: 'Device sync could not finish that step. Try again in a moment.',
   invalid_join_request: 'This join request could not be verified. Ask the person to copy their full join request and paste it here again.',
   admission_authority_required: 'Open Device sync in Settings on the device that manages invitations for this workspace. Make a new invitation there and use that same device to accept the join request.',
@@ -42,6 +54,8 @@ export type SyncAttachments = {
   blockedReason: 'disk_full' | null;
 };
 
+type SyncPath = { kind: 'direct' } | { kind: 'relay'; host: string };
+
 export type SyncStatus = {
   state: keyof typeof SYNC_STATES;
   optedIn: boolean;
@@ -50,6 +64,9 @@ export type SyncStatus = {
   restartRequired: boolean;
   recoveryWordsPending: boolean;
   attachments?: SyncAttachments;
+  relayUrl?: string | null;
+  relayRestartRequired?: boolean;
+  syncPath?: SyncPath | null;
   address: unknown;
   workspaceId?: string | null;
   personId?: string | null;
@@ -70,6 +87,7 @@ export type SyncRequest =
   | { action: 'pair_accept'; approval: string }
   | { action: 'recover'; recovery: string; recoveryWords: string; deviceName: string }
   | { action: 'pause'; paused: boolean }
+  | { action: 'set_relay'; relayUrl: string | null }
   | { action: 'peer'; address: unknown }
   | { action: 'revoke_device'; deviceId: string };
 
@@ -99,7 +117,16 @@ function validStatus(status: unknown): status is SyncStatus {
   return Object.prototype.hasOwnProperty.call(SYNC_STATES, status.state) &&
     ['optedIn', 'rolloutEnabled', 'paused', 'restartRequired', 'recoveryWordsPending'].every((key) =>
       typeof (status as Record<string, unknown>)[key] === 'boolean',
-    ) && (!('attachments' in status) || validAttachments(status.attachments));
+    ) && (!('attachments' in status) || validAttachments(status.attachments)) &&
+    (!('relayUrl' in status) || status.relayUrl === null || typeof status.relayUrl === 'string') &&
+    (!('relayRestartRequired' in status) || typeof status.relayRestartRequired === 'boolean') &&
+    (!('syncPath' in status) || status.syncPath === null || validSyncPath(status.syncPath));
+}
+
+function validSyncPath(value: unknown): value is SyncPath {
+  return !!value && typeof value === 'object' && 'kind' in value &&
+    (value.kind === 'direct' || (value.kind === 'relay' && 'host' in value &&
+      typeof value.host === 'string' && !!value.host.trim()));
 }
 
 function validAttachments(value: unknown): value is SyncAttachments {
@@ -136,9 +163,12 @@ export async function syncControl(getToken: GetSyncToken, request: SyncRequest, 
     const code = body?.error;
     if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(SYNC_ERRORS, code)) {
       const row = request.action === 'repair_import' && code === 'import_row_unverified' ? importRow(body?.row) : undefined;
-      const attachmentMessage = response.status === 409 && row?.table === '_storage' &&
+      const sourceRefusal = request.action === 'create' &&
+        Object.prototype.hasOwnProperty.call(SOURCE_ENROLLMENT_MESSAGES, code);
+      const attachmentRefusal = response.status === 409 && row?.table === '_storage';
+      const message = (sourceRefusal || attachmentRefusal) &&
         typeof body?.message === 'string' && body.message.trim() ? body.message : undefined;
-      throw new SyncControlError(code as keyof typeof SYNC_ERRORS, row, attachmentMessage);
+      throw new SyncControlError(code as keyof typeof SYNC_ERRORS, row, message);
     }
     throw new SyncControlError('unavailable');
   }

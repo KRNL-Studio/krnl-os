@@ -467,7 +467,19 @@ fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
         }
     };
     let marked = app.store.write(|w| match w.get(Table::ScheduledFunctions, id)? {
-        Some(job) if state_of(&job) == was => set_state(w, id, state),
+        Some(job) if state_of(&job) == was => {
+            if name == crate::sync_host::SHARED_ACCOUNT_JOB && result.is_err() {
+                w.patch(
+                    Table::ScheduledFunctions,
+                    id,
+                    fields(json!({
+                        "scheduledTime": now_ms() + 60_000.0, "state": {"kind":"pending"}
+                    })),
+                )?;
+                return Ok(());
+            }
+            set_state(w, id, state)
+        }
         _ => Ok(()),
     });
     if let Err(e) = marked {
@@ -493,6 +505,10 @@ fn recover(app: &App) -> anyhow::Result<usize> {
         };
         for id in &running {
             let Some(job) = w.get(Table::ScheduledFunctions, id)? else { continue };
+            if matches!(str_of(&job, "name"), crate::sync_host::SHARED_ACCOUNT_JOB | crate::sync_host::AGENT_MERGE_JOB) {
+                set_state(w, id, json!({"kind":"pending"}))?;
+                continue;
+            }
             tracing::warn!("[jobs] {} was interrupted; marked failed", str_of(&job, "name"));
             set_state(w, id, json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." }))?;
             let import_id = job.get("args").and_then(|args| args.pointer("/0/importId")).and_then(Value::as_str);
@@ -544,6 +560,9 @@ pub(crate) fn run_periodic(app: &Arc<App>) {
     // Upload housekeeping never holds back the scheduled functions. TS: hub/server/handler.ts:419
     if let Err(e) = app.store.write(crate::attachments::cleanup_expired_uploads) {
         tracing::error!("[jobs] upload cleanup failed: {e:#}");
+    }
+    if let Err(e) = app.store.write(crate::attachments::cleanup_finished_upload_chunks) {
+        tracing::error!("[jobs] finished upload staging cleanup failed: {e:#}");
     }
     // TS: hub/server/handler.ts:421. The file sweep is first in PERIODIC and runs before due jobs.
     let (before_due, after_due) = functions::PERIODIC.split_at(1);

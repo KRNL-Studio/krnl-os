@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { chromium, expect } from '@playwright/test';
-import { ADMISSION_ERRORS, ARTIFACTS, ENROLLMENT_ERRORS, fakeSync, HTTP_ERRORS, IMPORT_ATTACHMENT_REFUSAL, IMPORT_REPAIR_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
+import { ADMISSION_ERRORS, ARTIFACTS, ENROLLMENT_ERRORS, fakeSync, HTTP_ERRORS, IMPORT_ATTACHMENT_REFUSAL, IMPORT_REPAIR_ERRORS, SOURCE_ENROLLMENT_ERRORS, TEST_TOKEN } from '../tests/helpers/sync-control.ts';
 import { SYNC_ERRORS } from '../src/sync/controls.ts';
 
 const { values } = parseArgs({
@@ -145,9 +145,12 @@ function codeOf(value) {
   return typeof value === 'string' && /^[a-z_]{1,64}$/.test(value) ? value : 'no_remote_error_code';
 }
 
-function publicStatus({ address, state, optedIn, rolloutEnabled, paused, restartRequired, recoveryWordsPending, workspaceId, personId, userId, attachments }) {
+function publicStatus({ address, state, optedIn, rolloutEnabled, paused, restartRequired, recoveryWordsPending, workspaceId, personId, userId, attachments, relayUrl, relayRestartRequired, syncPath }) {
   return { state, optedIn, rolloutEnabled, paused, restartRequired, recoveryWordsPending, workspaceId, personId, userId,
     address: address ? '[redacted]' : null,
+    relayUrl: relayUrl ? '[redacted]' : relayUrl,
+    relayRestartRequired,
+    syncPath: syncPath?.kind === 'relay' ? { kind: 'relay', host: '[redacted]' } : syncPath,
     attachments: attachments && {
       pendingFiles: Number.isSafeInteger(attachments.pendingFiles) ? attachments.pendingFiles : null,
       pendingBytes: Number.isSafeInteger(attachments.pendingBytes) ? attachments.pendingBytes : null,
@@ -241,8 +244,7 @@ async function shot(page, width, name, requiredStatus, section = 'Device sync', 
   if (!(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 2))) {
     throw new Error(`${width}px ${name} overflows the page`);
   }
-  const dialog = page.getByRole('alertdialog');
-  if (await dialog.count()) {
+  for (const dialog of await page.getByRole('dialog').or(page.getByRole('alertdialog')).all()) {
     const bounds = await dialog.evaluate((node) => {
       const { left, right, top, bottom } = node.getBoundingClientRect();
       const css = getComputedStyle(node);
@@ -256,6 +258,7 @@ async function shot(page, width, name, requiredStatus, section = 'Device sync', 
     }
   }
   if (focus) {
+    await focus.scrollIntoViewIfNeeded();
     await focus.evaluate((node) => node.scrollIntoView({ block: 'center', behavior: 'instant' }));
     await expect(focus).toBeInViewport();
   }
@@ -481,7 +484,7 @@ async function checkAttachmentProgress(page, fake, take) {
     await page.reload();
     await status(page, label);
     await expect(page.getByText(message, { exact: true })).toBeVisible();
-    await expect(page.getByText('Free up space on this device to finish receiving files.', { exact: true }))
+    await expect(page.getByText('This device’s disk is full. Free up space to finish receiving files.', { exact: true }))
       .toHaveCount(blockedReason ? 1 : 0);
     await take(page, name);
   }
@@ -491,6 +494,68 @@ async function checkAttachmentProgress(page, fake, take) {
   await page.reload();
   await status(page, 'Up to date');
   await expect(page.getByText(/still to arrive/)).toHaveCount(0);
+}
+
+async function checkRelaySettings(page, fake, take) {
+  const trigger = 'Relay settings';
+  const field = 'Preferred relay on this device';
+  const save = 'Save relay';
+  const restart = page.getByText('Restart KRNL OS to use this relay.', { exact: true });
+  const direct = page.getByText('Direct', { exact: true });
+  const relayed = page.getByText('Through relay relay.example.com', { exact: true });
+  const defaultHelp = page.getByText('Uses the default relays.', { exact: true });
+  const relayUrl = 'https://relay.example.com';
+
+  await press(page, trigger);
+  await expect(box(page, field)).toHaveValue('');
+  await expect(defaultHelp).toBeVisible();
+  await expect(button(page, save)).toBeDisabled();
+  await expect(direct).toHaveCount(0);
+  await expect(relayed).toHaveCount(0);
+  await take(page, 'relay-default', box(page, field));
+
+  fake.status.syncPath = { kind: 'direct' };
+  await expect(direct).toBeVisible();
+  await take(page, 'relay-path-direct', direct);
+  fake.status.syncPath = { kind: 'relay', host: 'relay.example.com' };
+  await expect(relayed).toBeVisible();
+  await expect(direct).toHaveCount(0);
+  await take(page, 'relay-path-relayed', relayed);
+
+  const invalid = 'http://relay.example.com';
+  await fill(page, field, invalid);
+  await press(page, save);
+  const error = page.getByRole('region', { name: 'Device sync' }).getByRole('alert');
+  await expect(error).toHaveText(SYNC_ERRORS.invalid_relay_url);
+  await expect(box(page, field)).toHaveValue(invalid);
+  await take(page, 'relay-invalid', error);
+
+  await fill(page, field, relayUrl);
+  await press(page, save);
+  await expect(restart).toBeVisible();
+  await expect(error).toHaveCount(0);
+  await expect(relayed).toBeVisible();
+  await page.reload();
+  await expect(restart).toBeVisible();
+  await press(page, trigger);
+  await expect(box(page, field)).toHaveValue(relayUrl);
+  await take(page, 'relay-saved-restart', box(page, field));
+
+  await fill(page, field, '');
+  await press(page, save);
+  await expect(restart).toHaveCount(0);
+  await expect(defaultHelp).toBeVisible();
+  const writes = fake.calls.filter(({ action }) => action === 'set_relay').map(({ relayUrl }) => relayUrl);
+  if (JSON.stringify(writes) !== JSON.stringify([invalid, relayUrl, null])) {
+    throw new Error('Relay Settings sent an unexpected save or clear request');
+  }
+  const stored = await page.evaluate((value) => [localStorage, sessionStorage].some((storage) =>
+    Object.values(storage).some((entry) => entry.includes(value))), relayUrl);
+  if (stored) throw new Error('The preferred relay reached browser storage');
+  await take(page, 'relay-cleared', box(page, field));
+  fake.status.syncPath = null;
+  await page.reload();
+  await status(page, 'Up to date');
 }
 
 async function screenshots(browser, aCore, bCore, workspaceId) {
@@ -530,6 +595,16 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await press(a, 'Turn on device sync');
       await take(a, 'create');
       await fill(a, 'Device name', 'First device');
+      const createAlert = a.getByRole('region', { name: 'Device sync', exact: true }).getByRole('alert');
+      for (const code of Object.keys(SOURCE_ENROLLMENT_ERRORS)) {
+        left.failNext(code, 'create', { message: SYNC_ERRORS[code] });
+        await press(a, 'Turn on sync');
+        await expect(createAlert).toHaveText(SYNC_ERRORS[code]);
+        await expect(button(a, 'Turn on sync')).toBeEnabled();
+        await expect(box(a, 'Device name')).toHaveValue('First device');
+        await status(a, 'Off');
+        await take(a, `error-${code.replaceAll('_', '-')}`, createAlert);
+      }
       await checkImportRepair(a, left, take);
       await press(a, 'Turn on sync');
       await take(a, 'save-recovery-words');
@@ -574,10 +649,12 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await status(a, 'Up to date');
 
       await checkAttachmentProgress(a, left, take);
+      await checkRelaySettings(a, left, take);
       await checkBackupSection(a, aCore, workspaceId, width);
       await checkDirectConnection(a, left, take);
       await press(a, 'Invite a person');
       const inviteErrors = Object.keys(HTTP_ERRORS).filter((code) => !(code in IMPORT_REPAIR_ERRORS) && !(code in ENROLLMENT_ERRORS) &&
+        !(code in SOURCE_ENROLLMENT_ERRORS) && code !== 'invalid_relay_url' &&
         (!(code in ADMISSION_ERRORS) || code === 'admission_authority_required' || code === 'invitation_role_forbidden'));
       for (const code of inviteErrors) {
         left.failNext(code, 'invite');
@@ -991,8 +1068,71 @@ async function checkRolloutOff(browser) {
   }
 }
 
+async function checkRealRelaySettings(browser, source, receiver, workspaceId) {
+  let page;
+  let phase = 'read native relay settings before opting in';
+  try {
+    const saved = await read(source);
+    if (saved.relayUrl === undefined) return;
+    expect(saved).toMatchObject({ optedIn: false, relayUrl: null, relayRestartRequired: false, syncPath: null });
+    page = await tab(browser, source, 390);
+    const route = source.url + ownerSettings(workspaceId);
+    const field = 'Preferred relay on this device';
+    const restart = page.getByText('Restart KRNL OS to use this relay.', { exact: true });
+    await page.goto(route);
+    await press(page, 'Relay settings');
+    await expect(box(page, field)).toHaveValue('');
+
+    phase = 'receive the native invalid relay URL refusal';
+    await fill(page, field, 'http://relay.example.invalid');
+    const refusal = page.waitForResponse((response) => response.url() === source.url + '/api/sync' &&
+      response.request().postDataJSON()?.action === 'set_relay');
+    await press(page, 'Save relay');
+    const response = await refusal;
+    expect(response.status()).toBe(400);
+    expect(await response.json()).toMatchObject({ error: 'invalid_relay_url' });
+    await expect(page.getByRole('region', { name: 'Device sync' }).getByRole('alert')).toHaveText(SYNC_ERRORS.invalid_relay_url);
+    expect((await read(source)).relayUrl).toBe(null);
+
+    phase = 'save a per-device relay and reopen the same native profile';
+    const relayUrl = 'https://relay.example.invalid';
+    await fill(page, field, relayUrl);
+    await press(page, 'Save relay');
+    await expect(restart).toBeVisible();
+    const checkSaved = async (restartRequired) => {
+      const relay = await read(source);
+      expect(relay).toMatchObject({ optedIn: false, relayRestartRequired: restartRequired, syncPath: null });
+      expect(new URL(relay.relayUrl).origin).toBe(relayUrl);
+    };
+    await checkSaved(true);
+    expect((await read(receiver)).relayUrl).toBe(null);
+    await source.stop();
+    await source.start();
+    await checkSaved(false);
+    await page.goto(route);
+    await press(page, 'Relay settings');
+    expect(new URL(await box(page, field).inputValue()).origin).toBe(relayUrl);
+    await expect(restart).toHaveCount(0);
+
+    phase = 'restore default relays on the native profile';
+    await fill(page, field, '');
+    await press(page, 'Save relay');
+    await expect(restart).toBeVisible();
+    expect(await read(source)).toMatchObject({ optedIn: false, relayUrl: null, relayRestartRequired: true, syncPath: null });
+    await source.stop();
+    await source.start();
+    expect(await read(source)).toMatchObject({ optedIn: false, relayUrl: null, relayRestartRequired: false, syncPath: null });
+    console.log('PASS: native Settings rejected an invalid relay, persisted a per-device preference, and restored the defaults after restart');
+  } catch (error) {
+    await failure(phase, error, [['relay source', source], ['relay receiver', receiver]]);
+  } finally {
+    await page?.close();
+  }
+}
+
 async function real(browser, aCore, bCore, workspaceId, projectId) {
   await checkRolloutOff(browser);
+  await checkRealRelaySettings(browser, aCore, bCore, workspaceId);
   const a = await tab(browser, aCore, 1280);
   const b = await tab(browser, bCore, 1280);
   try {

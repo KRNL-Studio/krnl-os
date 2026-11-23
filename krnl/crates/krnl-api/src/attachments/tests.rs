@@ -1,7 +1,7 @@
 //! The attachment routes (hub/server/files.ts:281-355) through the app's router, as files.test.ts
 //! drives handleAttachment.
 use crate::functions::world::World;
-use crate::{App, Identity};
+use crate::{storage::ATTACHMENT_MAX_BYTES, App, Identity};
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Request};
 use base64::Engine;
@@ -246,11 +246,16 @@ async fn body_whole_file_checksum_content_type_and_zero_byte_rules() {
         send(&w.app, "POST", "/api/attachments/start", Some(&w.app.token), None, &vec![b' '; 16385]).await.error(),
         (413, "Request body too large".into())
     );
-    for size in [json!(-1), json!(1.5), json!(100 * 1024 * 1024 + 1), Value::Null, json!("71")] {
+    for size in [json!(-1), json!(1.5), Value::Null, json!("71")] {
         let mut a = start_body(&d, b"a");
         a["size"] = size;
-        assert_eq!(start_request(&w.app, &a).await.error(), (400, "Invalid upload request (100 MB maximum)".into()));
+        assert_eq!(start_request(&w.app, &a).await.error(), (400, "Invalid upload request".into()));
     }
+    let mut at_limit = start_body(&d, b"a");
+    at_limit["size"] = json!(ATTACHMENT_MAX_BYTES + 1);
+    assert_eq!(start_request(&w.app, &at_limit).await.error(), (400, "Files must be 100 MiB or smaller.".into()));
+    at_limit["size"] = json!(ATTACHMENT_MAX_BYTES);
+    assert_eq!(start_request(&w.app, &at_limit).await.status, 200);
     let mut a = start_body(&d, b"a");
     a["sha256"] = json!("bad");
     assert_eq!(start_request(&w.app, &a).await.error(), (400, "A SHA-256 digest is required".into()));
@@ -611,6 +616,38 @@ async fn a_finish_copies_before_it_commits_and_what_a_stopped_one_left_is_reused
     start(&w.app, &d, b"").await;
     assert_eq!((count(&w.app, "fileUploads"), count(&w.app, "fileChunks")), (1, 6));
     assert_eq!(send(&w.app, "GET", file["url"].as_str().unwrap(), None, None, b"").await.body, bytes);
+}
+
+#[tokio::test]
+async fn periodic_cleanup_reaps_finished_staging_before_expiry() {
+    let w = World::new("attachment-finished-staging");
+    let d = doc(&w);
+    let bytes = b"committed attachment";
+    let completed = start(&w.app, &d, bytes).await;
+    assert_eq!(chunk(&w.app, &completed, 0, bytes).await.status, 200);
+    let file = finish(&w.app, &completed).await.json();
+
+    // A kill between publishing the file and dropping a staged chunk leaves this row.
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+                "insert into fileUploadChunks (upload_id, chunk_index, content, sha256) values (?1, 0, ?2, ?3)",
+                (completed["uploadId"].as_str().unwrap(), bytes.as_slice(), digest(bytes)),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let unfinished = start(&w.app, &d, b"in progress").await;
+    assert_eq!(chunk(&w.app, &unfinished, 0, b"in progress").await.status, 200);
+    assert_eq!(count(&w.app, "fileUploadChunks"), 2);
+    crate::scheduler::run_periodic(&w.app);
+
+    assert_eq!(count(&w.app, "fileUploadChunks"), 1);
+    assert_eq!(count(&w.app, "fileUploads"), 2);
+    assert_eq!(finish(&w.app, &completed).await.json()["storageId"], file["storageId"]);
+    assert_eq!(send(&w.app, "GET", file["url"].as_str().unwrap(), None, None, b"").await.body, bytes);
+    assert_eq!(finish(&w.app, &unfinished).await.status, 200);
 }
 
 // A finish that fails after another finish of its session committed and the expired session was

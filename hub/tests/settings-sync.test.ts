@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { SettingsSync } from '../src/sync/SettingsSync';
 import { SYNC_ERRORS } from '../src/sync/controls';
-import { ARTIFACTS, fakeSync, fakeSyncFetch, HTTP_ERRORS, TEST_TOKEN, WORKSPACE } from './helpers/sync-control';
+import { ARTIFACTS, fakeSync, fakeSyncFetch, HTTP_ERRORS, SOURCE_ENROLLMENT_ERRORS, TEST_TOKEN, WORKSPACE } from './helpers/sync-control';
 
 const auth = vi.hoisted(() => ({ deviceSync: true, getAccessToken: async () => '' }));
 const client = vi.hoisted(() => ({ query: vi.fn() }));
@@ -106,6 +106,90 @@ test.each([
   expect(host.querySelector('[role="status"] p')?.textContent).toBe(message);
 });
 
+const relayField = 'Preferred relay on this device';
+const relayHelp = 'Uses the default relays.';
+const relayRestart = 'Restart KRNL OS to use this relay.';
+const relayUrl = 'https://relay.example.com';
+
+test('an unset relay shows the default before enrollment and can be saved', async () => {
+  const fake = useFake(fakeSync());
+  await show();
+  await press('Relay settings');
+  expect(field(relayField).value).toBe('');
+  expect(text()).toContain(relayHelp);
+  expect(button('Save relay')?.disabled).toBe(true);
+  expect(text()).not.toContain(relayRestart);
+  await type(relayField, ` ${relayUrl} `);
+  await press('Save relay');
+  expect(fake.calls.at(-1)).toEqual({ action: 'set_relay', relayUrl });
+  expect(field(relayField).value).toBe(relayUrl);
+  expect(text()).toContain(relayRestart);
+  expect(text()).not.toContain('Through relay');
+});
+
+test('clearing a previously active relay saves null, while the last pull still shows its path', async () => {
+  const fake = useFake(fakeSync({ ...live, relayUrl, syncPath: { kind: 'relay', host: 'relay.example.com' } }));
+  await show();
+  await press('Relay settings');
+  await type(relayField, ' ');
+  await press('Save relay');
+  expect(fake.calls.at(-1)).toEqual({ action: 'set_relay', relayUrl: null });
+  expect(field(relayField).value).toBe('');
+  expect(text()).toContain(relayHelp);
+  expect(text()).toContain(relayRestart);
+  expect(text()).toContain('Through relay relay.example.com');
+});
+
+test.each(['http://relay.example.com', 'https://sample@relay.example.com', 'https://relay.example.com/path'])(
+  'keeps %s available for editing after the core refuses it', async (invalidUrl) => {
+    const fake = useFake(fakeSync({ ...live, relayUrl }));
+    await show();
+    await press('Relay settings');
+    await type(relayField, invalidUrl);
+    await press('Save relay');
+    expect(fake.calls.at(-1)).toEqual({ action: 'set_relay', relayUrl: invalidUrl });
+    expect(fake.status.relayUrl).toBe(relayUrl);
+    expect(alerts()).toEqual([SYNC_ERRORS.invalid_relay_url]);
+    expect(field(relayField).value).toBe(invalidUrl);
+    expect(field(relayField).getAttribute('aria-invalid')).toBe('true');
+    await type(relayField, 'https://alternate.example.com');
+    expect(alerts()).toEqual([]);
+  },
+);
+
+test('updates the path on each status poll, including clearing it without a completed pull', async () => {
+  vi.useFakeTimers();
+  const fake = useFake(fakeSync({ ...live, syncPath: { kind: 'direct' } }));
+  await show();
+  expect([...host.querySelectorAll('[role="status"] p')].map((p) => p.textContent)).toContain('Direct');
+  fake.status.syncPath = { kind: 'relay', host: 'relay.example.com' };
+  await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(text()).toContain('Through relay relay.example.com');
+  fake.status.syncPath = null;
+  await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(text()).not.toContain('Through relay');
+  expect([...host.querySelectorAll('[role="status"] p')].map((p) => p.textContent)).not.toContain('Direct');
+});
+
+test('a paused profile can still show the path used during its last completed pull', async () => {
+  useFake(fakeSync({ ...live, state: 'off', paused: true, syncPath: { kind: 'relay', host: 'relay.example.com' } }));
+  await show();
+  expect(text()).toContain('Paused');
+  expect(text()).toContain('Through relay relay.example.com');
+});
+
+test('preserves a relay draft while the live status is polled', async () => {
+  vi.useFakeTimers();
+  const fake = useFake(fakeSync({ ...live, relayUrl }));
+  await show();
+  await press('Relay settings');
+  await type(relayField, 'https://another.example.com');
+  fake.status.syncPath = { kind: 'relay', host: 'relay.example.com' };
+  await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(field(relayField).value).toBe('https://another.example.com');
+  expect(text()).toContain('Through relay relay.example.com');
+});
+
 test.each([
   ['catching_up', false, 'Catching up', 3, 2 * 1024 ** 2, null, '3 files still to arrive. 2 MB left to receive.'],
   ['catching_up', false, 'Catching up', 1, 0, null, '1 file still to arrive. Checking and saving files.'],
@@ -116,7 +200,7 @@ test.each([
   await show();
   expect(host.querySelector('[role="status"] p')?.textContent).toBe(label);
   expect(text()).toContain(message);
-  if (blockedReason) expect(text()).toContain('Free up space on this device to finish receiving files.');
+  if (blockedReason) expect(text()).toContain('This device’s disk is full. Free up space to finish receiving files.');
 });
 
 test('clears attachment progress after a poll completes the files', async () => {
@@ -464,7 +548,7 @@ test('pause and resume update the status and leaving requires a confirmation', a
   expect(text()).toContain('Removed from the workspace');
 });
 
-test.each(Object.keys(HTTP_ERRORS) as Array<keyof typeof HTTP_ERRORS>)('renders a %s failure in the step and stays open for a retry', async (code) => {
+test.each((Object.keys(HTTP_ERRORS) as Array<keyof typeof HTTP_ERRORS>).filter((code) => !(code in SOURCE_ENROLLMENT_ERRORS)))('renders a %s failure in the step and stays open for a retry', async (code) => {
   const fake = useFake(fakeSync(live));
   await show();
   await press('Invite a person');
@@ -474,6 +558,25 @@ test.each(Object.keys(HTTP_ERRORS) as Array<keyof typeof HTTP_ERRORS>)('renders 
   await submit();
   expect(alerts()).toEqual([]);
   expect(field('Invitation').value).toBe(ARTIFACTS.invitation);
+});
+
+test.each(Object.keys(SOURCE_ENROLLMENT_ERRORS) as Array<keyof typeof SOURCE_ENROLLMENT_ERRORS>)('explains %s and keeps the enrollment form ready to retry', async (code) => {
+  const fake = useFake(fakeSync({ optedIn: true }));
+  await show();
+  await press('Turn on device sync');
+  await type('Device name', 'My Mac');
+  const message = 'Reopen the chosen workspace and try turning on sync again.';
+  fake.failNext(code, 'create', { message });
+  await submit();
+  const create = { action: 'create', workspaceId: WORKSPACE, deviceName: 'My Mac' };
+  expect(fake.calls.at(-1)).toEqual(create);
+  expect(alerts()).toEqual([message]);
+  expect(field('Device name').value).toBe('My Mac');
+  expect(button('Turn on sync')?.disabled).toBe(false);
+  expect(fake.status.state).toBe('off');
+  await submit();
+  expect(fake.calls.at(-1)).toEqual(create);
+  expect(alerts()).toEqual([]);
 });
 
 test('the expiry refusal keeps the pasted field available for correction', async () => {

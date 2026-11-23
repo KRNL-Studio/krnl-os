@@ -257,3 +257,71 @@ test('a write made before a subscription is live still reaches an open query', a
   off();
   await client.close();
 });
+
+test.each([
+  ['whatChanged:command', {
+    command: 'entry.create',
+    args: { title: 'Saved once', sources: [{ type: 'manual', label: 'Recorded in KRNL OS' }] },
+  }],
+  ['whatChanged:enable', { workspaceId: 'release-workspace', slug: 'saved-once' }],
+  ['whatChanged:unlink', { productId: 'release-product' }],
+])('%s keeps its operation ID after a dropped response and client restart', async (path, parameters) => {
+  const { projectId, client } = await world();
+  const saved = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => { saved.set(key, value); },
+  });
+  const ids: string[] = [];
+  const manualSourceIds: string[] = [];
+  vi.mocked(fetch).mockImplementation(async (_, init) => {
+    const { calls } = JSON.parse(String(init?.body));
+    ids.push(calls[0].args.operationId);
+    if (path === 'whatChanged:command') manualSourceIds.push(calls[0].args.args.sources[0].id);
+    if (ids.length === 1) throw new TypeError('reply lost');
+    return Response.json({ results: [{ status: 'success', value: { ok: true, data: { id: 'entry' } } }] });
+  });
+  const args = { projectId, ...parameters };
+  try {
+    await expect(client.action(path, args)).rejects.toThrow();
+    const restarted = new ConvexReactClient('', { realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
+    await expect(restarted.action(path, args)).resolves.toMatchObject({ ok: true });
+    await restarted.action(path, args);
+    expect(ids[0]).toHaveLength(64);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+    if (path === 'whatChanged:command') expect(manualSourceIds).toEqual(ids);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+
+test('only a confirmed end clears an interrupted enable operation for the next click', async () => {
+  const { projectId, client } = await world();
+  const saved = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => { saved.set(key, value); },
+  });
+  const ids: string[] = [];
+  vi.mocked(fetch).mockImplementation(async (_, init) => {
+    ids.push(JSON.parse(String(init?.body)).calls[0].args.operationId);
+    const code = ids.length === 1 ? 'outcome_unknown' : 'enable_ended';
+    const reply = ids.length <= 2
+      ? { status: 'error', errorMessage: code, errorData: { code } }
+      : { status: 'success', value: { productId: 'release-product' } };
+    return Response.json({ results: [reply] });
+  });
+  const args = { projectId, workspaceId: 'release-workspace' };
+  try {
+    await expect(client.action(api.whatChanged.enable, args)).rejects.toMatchObject({ data: { code: 'outcome_unknown' } });
+    await expect(client.action(api.whatChanged.enable, args)).rejects.toMatchObject({ data: { code: 'enable_ended' } });
+    await client.action(api.whatChanged.enable, args);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+  } finally {
+    vi.unstubAllGlobals();
+    await client.close();
+  }
+});

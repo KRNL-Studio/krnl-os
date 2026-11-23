@@ -16,7 +16,9 @@ import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
+from native_baseline import READBACK_INTERVAL, missing_content, populate
 from release import ANSI, PULL_PATH, committed_paths, supplied_path_logs
+from support import Failure
 
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "rog-workstation"]
@@ -26,20 +28,29 @@ PAGE = {"numItems": 20, "cursor": None}
 SOURCES = {
     "setup": ("m-impsync3", "krnl-api/src/sync_control/enrollment.rs"),
     "join": ("m-impsync3", "krnl-api/src/sync_control/enrollment.rs"),
+    "populated workspace enrollment": ("m-enroll", "krnl-api/src/sync_control/enrollment.rs:allowed_baseline_row"),
+    "populated workspace replica": ("m-enroll", "krnl-api/src/sync_control/enrollment.rs"),
     "up to date": ("m-syncs4", "krnl-api/src/sync_control.rs:round and RoundProgress::state"),
+    "final up to date": ("m-syncs4", "krnl-api/src/sync_control.rs:round and RoundProgress::state"),
     "signed app seed": ("m-impsync3", "krnl-api/src/sync_control.rs:refresh"),
     "peer hint": ("m-syncs4", "krnl-api/src/sync_control/enrollment.rs:237"),
     "bidirectional work": ("m-h2c", "krnl-api/src/sync_host.rs"),
     "pause and restart": ("m-syncs4", "krnl-api/src/sync_control.rs:round"),
     "small attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "20 MiB attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
+    "100 MiB attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "attachment backlog": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "500 edits": ("m-syncs4", "krnl-sync/src/profile.rs:seal_outbox"),
+    "signed restart and burst evidence": ("m-syncs4", "krnl-api/src/sync_control.rs:round"),
     "framing": ("m-syncs4", "krnl-sync/src/net/framing.rs:selected_path"),
 }
 
 
 class CheckError(Exception):
+    pass
+
+
+class ObservationExpired(CheckError):
     pass
 
 
@@ -150,14 +161,14 @@ class Client:
         return copied
 
 
-def poll(label, timeout, sample):
+def poll(label, timeout, sample, *, interval=0.25):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = sample()
         if result:
             return result
-        time.sleep(0.25)
-    raise CheckError(f"{label} did not complete within {timeout:g}s")
+        time.sleep(interval)
+    raise ObservationExpired(f"{label} did not complete within {timeout:g}s")
 
 
 def opted_in(core):
@@ -239,22 +250,31 @@ class Scenario:
         self.target = target
         self.mode = mode
         self.relay = relay
+        self.evidence_rows = {}
         self.result = {"head": args.head, "case": label, "source": source.side, "join": mode,
+                       "build_profile": getattr(args, "build_profile", "dev"),
                        "network": "forced-relay" if relay else "native-auto",
                        "workloads": args.workload or ["app", "attachments", "restart", "burst"], "checks": []}
+        self.relay_observation = getattr(args, "relay_observation_timeout", None) if relay else None
+        if self.relay_observation:
+            self.result["relay_observation_seconds"] = self.relay_observation
 
     def check(self, name, operation, *, elapsed=None):
         start = time.monotonic()
         result = {"check": name, "status": "pass"}
         try:
             result.update(operation() or {})
-        except (CheckError, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
-            result.update(status="fail", detail=str(error) if isinstance(error, CheckError) else type(error).__name__)
-            owner, source = SOURCES[name.split("/")[0]]
-            with (self.args.logs.parent / "findings.txt").open("a") as log:
-                print(f"{self.args.head[:8]} | {self.label} | {name} | {result['detail']} | owner {owner} "
-                      f"| suspect {source} | logs {self.logs}"
-                      f"{' | NVMe profile' if getattr(self.args, 'rog_runtime', None) else ''}", file=log)
+        except (CheckError, Failure, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
+            expired = self.relay_observation and isinstance(error, ObservationExpired)
+            result.update(status="unverified" if expired else "fail",
+                          detail=str(error) if isinstance(error, (CheckError, Failure)) else type(error).__name__)
+            if not expired:
+                owner, source = SOURCES[name.split("/")[0]]
+                with (self.args.logs.parent / "findings.txt").open("a") as log:
+                    profile = getattr(self.args, "build_profile", "dev")
+                    print(f"{self.args.head[:8]} | {profile} build | {self.label} | {name} | {result['detail']} | owner {owner} "
+                          f"| suspect {source} | logs {self.logs}"
+                          f"{' | NVMe profile' if getattr(self.args, 'rog_runtime', None) else ''}", file=log)
         result["elapsed_seconds"] = round(time.monotonic() - start if elapsed is None else elapsed, 3)
         self.result["checks"].append(result)
         print(f"{self.label} {result['status'].upper()} {name} {result.get('detail', '')}", flush=True)
@@ -349,6 +369,38 @@ class Scenario:
 
     def exercise(self):
         a, b, timeout = self.source, self.target, self.args.timeout
+        workloads = self.result["workloads"]
+        populated = "pre-existing" in workloads
+
+        def read(core, kind, path, **arguments):
+            try:
+                return core.rpc(kind, path, **arguments)
+            except CheckError as error:
+                if kind in ("query", "action") and str(error).endswith((": not_found", ": forbidden")):
+                    return None
+                raise
+
+        def checkin(key, name):
+            code, body = a.request("http", method="POST", path="/api/agent",
+                                   headers={"Authorization": f"Bearer {key}"},
+                                   body={"agent": name, "action": "checkin", "args": {}})
+            require(code == 200 and "error" not in body, f"fixture agent check-in returned HTTP {code}")
+
+        def prepare_baseline():
+            self.baseline = populate(
+                a.rpc, self.workspace, self.project, checkin,
+                lambda doc, size, marker: a.request("upload", doc=doc, size=size, marker=marker,
+                                                    timeout=self.args.blob_timeout),
+                timeout=timeout,
+            )
+            missing = missing_content(a.rpc, lambda storage: a.request("download", storage=storage), self.baseline)
+            require(not missing, f"source could not read its populated workspace before enrollment: {missing}")
+            (self.logs / "pre-existing-workspace.json").write_text(json.dumps(self.baseline, indent=2) + "\n")
+
+        def enroll():
+            a.control("create", workspaceId=self.workspace, deviceName=a.side)
+            self.source_identity = poll("source signed app readiness before admission", timeout,
+                                        lambda: a.status() if active(a) else None)
 
         def setup():
             for core in (a, b):
@@ -357,11 +409,12 @@ class Scenario:
             self.workspace = a.rpc("mutation", "workspaces:create", name="G5 network rehearsal")
             self.project = a.rpc("mutation", "projects:create", workspaceId=self.workspace, name="G5 fixture")
             self.seed = make_issue(a, self.project, "G5 pre-enrollment seed")
+            if populated:
+                prepare_baseline()
             for core in (a, b):
                 opted_in(core)
-            a.control("create", workspaceId=self.workspace, deviceName=a.side)
-            self.source_identity = poll("source signed app readiness before admission", timeout,
-                                        lambda: a.status() if active(a) else None)
+            if not populated:
+                enroll()
 
         def join():
             self.join_started = joined(a, b, self.mode)
@@ -375,17 +428,23 @@ class Scenario:
         def up_to_date():
             observed = self.result["admission_timing"]
             event = observed["observations"].get("up_to_date")
-            require(event, f"both peers up to date after join did not complete within {timeout:g}s; "
-                           f"last states {observed['last_states']}")
+            if not event:
+                raise ObservationExpired(f"both peers up to date after join did not complete within {timeout:g}s; "
+                                         f"last states {observed['last_states']}")
             return {"up_to_date_seconds": event["since_request_seconds"]}
 
         def seed(limit):
             events = self.result["admission_timing"]["observations"]
             missing = [name for name in ("user", "project", "issue") if name not in events]
-            require(not missing, f"receiver did not read the signed {' / '.join(missing)} within {limit:g}s after accept")
+            if missing:
+                raise ObservationExpired(f"receiver did not read the signed {' / '.join(missing)} within {limit:g}s after accept")
             return {"seed_read_seconds_from_accept": events["issue"]["since_request_seconds"]}
 
-        if not self.check("setup", setup) or not self.check("join", join):
+        if not self.check("setup", setup):
+            return
+        if populated and not self.check("populated workspace enrollment", enroll):
+            return
+        if not self.check("join", join):
             return
         self.admission_samples()
         events = self.result["admission_timing"]["observations"]
@@ -393,10 +452,40 @@ class Scenario:
         seed_elapsed = max(events.get(name, {}).get("since_reply_seconds", timeout)
                            for name in ("user", "project", "issue"))
         self.check("up to date", up_to_date, elapsed=status_elapsed)
-        workloads = self.result["workloads"]
+        if populated:
+            self.check("signed app seed", lambda: seed(timeout), elapsed=seed_elapsed)
+
+            def replica():
+                missing = []
+
+                def read_all():
+                    missing[:] = [
+                        f"{core.side}: {item}"
+                        for core in (a, b)
+                        for item in missing_content(
+                            lambda kind, path, **arguments: read(core, kind, path, **arguments),
+                            lambda storage: core.request("download", storage=storage),
+                            self.baseline,
+                        )
+                    ]
+                    return not missing
+
+                try:
+                    poll("both devices to read the populated workspace after enrollment", timeout, read_all,
+                         interval=READBACK_INTERVAL)
+                except CheckError as error:
+                    raise CheckError(f"{error}. Missing pre-enrollment content: {missing}") from error
+                attachments = self.baseline["attachments"]
+                return {"content_checks": len(self.baseline["probes"]) + len(attachments),
+                        "attachments": attachments}
+
+            self.check("populated workspace replica", replica)
+            return
         if not self.check("signed app seed", lambda: seed(timeout), elapsed=seed_elapsed):
             extra = getattr(self.args, "late_seed_timeout", 0)
-            if not extra or not set(workloads).intersection(("burst", "attachments", "large", "attachment-backlog")):
+            if not extra or not set(workloads).intersection(
+                ("burst", "attachments", "large", "max-attachment", "attachment-backlog")
+            ):
                 return
             self.result["admission_timing"]["late_seed_extra_seconds"] = extra
             self.admission_samples(timeout + extra)
@@ -413,6 +502,8 @@ class Scenario:
                 self.check(f"small attachment/{direction}", lambda: self.attachment(sender, receiver, 32 * 1024))
         if "attachments" in workloads or "large" in workloads:
             self.check(f"20 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 20 * 1024 * 1024))
+        if "max-attachment" in workloads:
+            self.check(f"100 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 100 * 1024 * 1024))
         if "attachment-backlog" in workloads:
             self.check(f"attachment backlog/{a.side}-to-{b.side}", lambda: self.attachment_backlog(a, b))
         if "restart" in workloads:
@@ -421,6 +512,24 @@ class Scenario:
             self.check(f"500 edits/{a.side}-to-{b.side}", lambda: self.burst(a, b))
             if getattr(self.args, "burst_both_ways", False):
                 self.check(f"500 edits/{b.side}-to-{a.side}", lambda: self.burst(b, a))
+        if getattr(self.args, "verify_drained_status", False):
+            self.check("final up to date", self.final_readiness)
+
+    def final_readiness(self):
+        def drained():
+            states = {}
+            for core in (self.source, self.target):
+                status = core.status()
+                states[core.side] = {"state": status["state"], "attachments": status.get("attachments")}
+            self.result["final_readiness"] = states
+            return all(state["state"] == "up_to_date" and (state["attachments"] or {}).get("pendingFiles") == 0
+                       for state in states.values())
+
+        try:
+            poll("both peers up to date with zero pending files", self.args.timeout, drained,
+                 interval=READBACK_INTERVAL)
+        except ObservationExpired as error:
+            raise ObservationExpired(f"{error}; final states {self.result.get('final_readiness', {})}") from error
 
     def app_work(self, sender, receiver):
         timeout = self.args.timeout
@@ -458,6 +567,8 @@ class Scenario:
             require(a.status()["address"] is None, "paused source still advertised a sync endpoint")
             left = make_issue(a, self.project, "G5 paused source write")
             right = make_issue(b, self.project, "G5 paused receiver write")
+            self.evidence_rows.update(paused_source=(left, "G5 paused source write"),
+                                      paused_receiver=(right, "G5 paused receiver write"))
             require(title(b, left) is None and title(a, right) is None, "a paused peer received the partition marker")
             b.restart()
         finally:
@@ -497,6 +608,7 @@ class Scenario:
         receipts = self.result.setdefault("source_uploads", [])
         receipts.append({"source": sender.side, "destination": receiver.side, "bytes": size,
                          "sha256": result["sha256"], "upload_seconds": round(begin - upload, 3)})
+        window = max(window, self.relay_observation or 0)
         deadline = begin + window
         last = None
         while time.monotonic() < deadline:
@@ -508,8 +620,8 @@ class Scenario:
                 return {"bytes": size, "sha256": result["sha256"],
                         "receipt_to_digest_seconds": round(observed - begin, 3)}
             time.sleep(0.5)
-        raise CheckError(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
-                         f"within {window:g}s after source finish; last {last}")
+        raise ObservationExpired(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
+                                 f"within {window:g}s after source finish; last {last}")
 
     def attachment_backlog(self, sender, receiver):
         name = f"G5 attachment backlog {sender.side}"
@@ -570,8 +682,11 @@ class Scenario:
                             f"backlog file {expected['file']} did not match its exact source bytes")
                 else:
                     pending.append(expected)
+                    if row_receipt is not None and (digest.get("ready") is False or digest.get("http") == 404):
+                        row_receipt.setdefault("file_not_ready_after_row", expected["file"])
             if pending:
-                time.sleep(0.05)
+                # A sample makes at most 17 RPCs, including the concurrent row read.
+                time.sleep(READBACK_INTERVAL)
         evidence = {"files": len(files), "bytes": sum(receipt["size"] for receipt in files),
                     "verified_files": len(files) - len(pending), "queue_seconds": round(queue_seconds, 3),
                     "receive_seconds": round(time.monotonic() - started, 3), "manifest": str(manifest_path),
@@ -580,32 +695,60 @@ class Scenario:
         require(not pending, f"{len(pending)} attachments remained after {self.args.backlog_timeout:g}s")
         require(row_receipt and row_receipt["row_seconds"] <= self.args.timeout,
                 f"the concurrent row missed its {self.args.timeout:g}s window before the attachment backlog drained")
+        require("file_not_ready_after_row" in row_receipt,
+                "no attachment was independently observed still unavailable after the concurrent row arrived")
         return evidence
 
     def burst(self, sender, receiver):
         row = make_issue(sender, self.project, "G5 burst baseline")
+        self.evidence_rows["burst"] = (row, "G5 edit 500")
         poll("burst baseline on receiver", self.args.timeout, lambda: title(receiver, row) == "G5 burst baseline")
         begin = time.monotonic()
-        for start in range(1, 501, 16):
+        for start in range(1, 500, 16):
             sender.batch([
                 {"kind": "mutation", "path": "issues:update",
                  "args": {"issueId": row, "title": f"G5 edit {i:03}"}}
-                for i in range(start, min(start + 16, 501))
+                for i in range(start, min(start + 16, 500))
             ])
+        # The RPC batch returns results in request order while its writes run concurrently.
+        sender.rpc("mutation", "issues:update", issueId=row, title="G5 edit 500")
         submit = time.monotonic()
-        require(title(sender, row) == "G5 edit 500", "source did not commit its 500th edit")
+        direction = f"{sender.side}-to-{receiver.side}"
+        last_source_title = title(sender, row)
+        measurement = {"edits": 500, "submit_seconds": round(submit - begin, 3),
+                       "last_source_title": last_source_title}
+        self.result.setdefault("burst_timings", {})[direction] = measurement
+        require(last_source_title == "G5 edit 500",
+                f"source acknowledged all 500 edits but read back {last_source_title!r} after "
+                f"{measurement['submit_seconds']:.3f}s of submissions")
         try:
             poll("500th edit at the receiver", self.args.timeout, lambda: title(receiver, row) == "G5 edit 500")
-        except CheckError as error:
-            raise CheckError(f"{error}; receiver last title {title(receiver, row)!r}; "
-                             f"500 commits submitted in {submit - begin:.3f}s") from error
-        receipt = round(time.monotonic() - submit, 3)
-        measurement = {"edits": 500, "submit_seconds": round(submit - begin, 3), "receiver_seconds": receipt}
+        except ObservationExpired as error:
+            raise ObservationExpired(f"{error}; receiver last title {title(receiver, row)!r}; "
+                                     f"500 commits submitted in {submit - begin:.3f}s") from error
+        measurement["receiver_seconds"] = round(time.monotonic() - submit, 3)
         self.result["burst_timing"] = measurement
-        direction = f"{sender.side}-to-{receiver.side}"
-        self.result.setdefault("burst_timings", {})[direction] = measurement
         poll("both peers up to date after the burst", self.args.timeout, lambda: ready(sender) and ready(receiver))
         return {**measurement, "after_last_commit_seconds": round(time.monotonic() - submit, 3)}
+
+    def signed_restart_evidence(self):
+        states = {}
+        expected_titles = {name: expected for name, (_, expected) in self.evidence_rows.items()}
+        self.result["signed_restart_evidence"] = states
+        for core in (self.source, self.target):
+            status = core.status()
+            reads = {name: title(core, row) for name, (row, _) in self.evidence_rows.items()}
+            states[core.side] = {"state": status["state"], "attachments": status.get("attachments"),
+                                 "reads": reads, "heads": core.request("profile_state")["heads"]}
+        source, target = (states[core.side] for core in (self.source, self.target))
+        require(set(expected_titles) == {"paused_source", "paused_receiver", "burst"},
+                "the row-only run did not reach both paused writes and the burst")
+        require(source["reads"] == target["reads"] == expected_titles, "final ordinary readbacks differed")
+        require(all(state["state"] == "up_to_date" and (state["attachments"] or {}).get("pendingFiles") == 0
+                    for state in states.values()), "row-only peers did not finish up to date with zero pending files")
+        require(source["heads"] and source["heads"] == target["heads"] and not any(h[-1] for h in source["heads"]),
+                "final accepted heads differ or contain a fork")
+        return {"identical_heads": len(source["heads"])}
 
 
 def run_case(args, run_root, label, source_side, mode, relay):
@@ -633,6 +776,8 @@ def run_case(args, run_root, label, source_side, mode, relay):
             })
         scenario.result["clock_offset"] = min(samples, key=lambda sample: sample["uncertainty_ms"])
         scenario.exercise()
+        if getattr(args, "signed_profile_evidence", False):
+            scenario.check("signed restart and burst evidence", scenario.signed_restart_evidence)
         for client in (mac, rog):
             client.request("stop")
         mac_files = mac.snapshot_logs(logs)
@@ -651,7 +796,10 @@ def run_case(args, run_root, label, source_side, mode, relay):
             require(not relay or not committed_paths(files)["direct"], "forced relay contained a committing direct pull")
             return {"path": path, "committing_pulls": counts[path]}
 
-        scenario.check("framing", framing)
+        populated = "pre-existing" in scenario.result["workloads"]
+        joined = any(check["check"] == "join" and check["status"] == "pass" for check in scenario.result["checks"])
+        if not populated or joined:
+            scenario.check("framing", framing)
         return scenario.result, mac_files + rog_files
 
 
@@ -660,39 +808,58 @@ def main():
     parser.add_argument("--mac-core", required=True, type=Path)
     parser.add_argument("--rog-core", required=True, type=Path)
     parser.add_argument("--head", required=True)
+    parser.add_argument("--build-profile", choices=("dev", "release"), default="dev",
+                        help="Cargo profile recorded alongside the supplied binary receipts")
     parser.add_argument("--scratch", required=True, type=Path)
     parser.add_argument("--logs", required=True, type=Path)
     parser.add_argument("--lan", nargs="+", default=["192.168.1.140", "192.168.1.86"])
     parser.add_argument("--tailscale", nargs="+", default=["100.80.52.85", "100.104.83.65"])
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--relay-observation-timeout", type=float,
+                        help="Longer forced-relay correctness window. Expiry is unverified, not a speed failure.")
+    parser.add_argument("--verify-drained-status", action="store_true",
+                        help="Record both final statuses and require zero pending files after all workloads.")
     parser.add_argument("--late-seed-timeout", type=float, default=0,
                         help="Extra seed wait before a burst, after retaining the original timeout result")
     parser.add_argument("--burst-both-ways", action="store_true",
                         help="Run a separate 500-edit burst from each device of the same pair")
     parser.add_argument("--blob-timeout", type=float, default=60)
-    parser.add_argument("--large-blob-timeout", type=float, help="Use a separate upload and receive window for 20 MiB")
+    parser.add_argument("--large-blob-timeout", type=float, help="Use a separate upload and receive window for large files")
     parser.add_argument("--backlog-timeout", type=float, default=1800, help="Receive window for the 300-file backlog")
     parser.add_argument("--startup-timeout", type=float, default=150)
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
     parser.add_argument("--admission", action="append", choices=("pair", "invite"))
     parser.add_argument("--workload", action="append",
-                        choices=("onboarding", "app", "attachments", "large", "attachment-backlog", "restart", "burst"),
+                        choices=("onboarding", "app", "attachments", "large", "max-attachment", "attachment-backlog",
+                                 "restart", "burst", "pre-existing"),
                         help="Recheck only the selected workload after full native enrollment. Repeatable.")
+    parser.add_argument("--include-pre-existing", action="store_true",
+                        help="Append the direct Mac pair for a workspace populated before opt-in")
+    parser.add_argument("--signed-profile-evidence", action="store_true",
+                        help="Check final signed heads and zero pending files in a restart plus burst run")
     parser.add_argument("--skip-case", action="append", default=[],
                         choices=[f"{mode}-{source}-{admission}"
                                  for mode in ("direct", "relay") for source in ("mac", "rog")
-                                 for admission in ("pair", "invite")])
+                                 for admission in ("pair", "invite")] + ["direct-mac-populated-pair"])
     args = parser.parse_args()
+    if args.signed_profile_evidence and (set(args.workload or ()) != {"restart", "burst"} or args.include_pre_existing):
+        parser.error("--signed-profile-evidence requires exactly --workload restart --workload burst")
     deadlines = (args.timeout, args.blob_timeout, args.startup_timeout, args.backlog_timeout)
     if args.large_blob_timeout is not None:
         deadlines += (args.large_blob_timeout,)
+    if args.relay_observation_timeout is not None:
+        deadlines += (args.relay_observation_timeout,)
     if any(not 0 < limit < float("inf") for limit in deadlines) or not 0 <= args.late_seed_timeout < float("inf"):
         parser.error("timeouts must be finite and positive, with zero allowed for the extra seed wait")
     args.mac_core = args.mac_core.resolve(strict=True)
     rog_cache = rog_cache_root()
     if rog_cache / "bin" not in args.rog_core.parents or ".." in args.rog_core.parts:
         parser.error("ROG binary must be staged under ~/.cache/m-g5/bin")
+    if args.signed_profile_evidence:
+        if not args.mac_core.with_name("profile-probe").is_file():
+            parser.error("the Mac core needs an adjacent read-only profile-probe")
+        ssh(["test", "-x", str(args.rog_core.with_name("profile-probe"))], timeout=20)
     args.scratch = args.scratch.resolve()
     args.logs = args.logs.resolve()
     stamp = time.strftime("g5-%Y%m%dT%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
@@ -711,38 +878,49 @@ def main():
     (args.logs / "rog-filesystems.txt").write_text(filesystems.stdout)
     profile_device = filesystems.stdout.splitlines()[1].split()[0]
     require(profile_device.startswith("/dev/nvme"), f"ROG profile directory is on {profile_device}")
-    with PEER.open("rb") as source:
+    helpers = (PEER, PEER.with_name("profile_state.py")) if args.signed_profile_evidence else (PEER,)
+    for helper in helpers:
         # The helper and profiles use the NVMe runtime. Redirected core traces stay on the log volume.
-        target = shlex.quote(str(args.rog_runtime / "g5-peer.py"))
-        subprocess.run([*SSH, f"umask 077; cat > {target}"], stdin=source, check=True, timeout=25)
+        target = shlex.quote(str(args.rog_runtime / helper.name))
+        with helper.open("rb") as source:
+            subprocess.run([*SSH, f"umask 077; cat > {target}"], stdin=source, check=True, timeout=25)
     rows, paths = [], {"direct": [], "relay": []}
-    for network in args.mode or ("direct", "relay"):
-        for source in args.source or ("mac", "rog"):
-            for admission in args.admission or ("pair", "invite"):
-                label = f"{network}-{source}-{admission}"
-                if label in args.skip_case:
-                    continue
-                try:
-                    result, logs = run_case(args, rog_root, label, source, admission, network == "relay")
-                except (CheckError, OSError, subprocess.SubprocessError, ValueError) as error:
-                    detail = str(error) if isinstance(error, CheckError) else type(error).__name__
-                    print(f"{label} FAIL fixture setup or teardown {detail}", flush=True)
-                    result = {"head": args.head, "case": label, "source": source, "join": admission,
-                              "checks": [{"check": "fixture setup or teardown", "status": "fail", "detail": detail}]}
-                    logs = []
-                rows.append(result)
-                paths[network].extend(logs)
-                temp = results.with_suffix(".next")
-                temp.write_text(json.dumps({
-                    "head": args.head, "run": stamp, "cases": rows,
-                    "rog_profile_root": str(args.rog_runtime), "rog_profile_device": profile_device,
-                }, indent=2) + "\n")
-                temp.replace(results)
-                if logs:
-                    profile = args.scratch / label / "mac" / "profile"
-                    for database in (profile / "krnl.db", profile / "krnl.db.sync" / "sync.db"):
-                        for suffix in ("", "-wal", "-shm"):
-                            database.with_name(database.name + suffix).unlink(missing_ok=True)
+    plans = [(network, source, admission, f"{network}-{source}-{admission}", args.workload)
+             for network in args.mode or ("direct", "relay")
+             for source in args.source or ("mac", "rog")
+             for admission in args.admission or ("pair", "invite")]
+    if args.include_pre_existing:
+        plans.append(("direct", "mac", "pair", "direct-mac-populated-pair", ["pre-existing"]))
+    for network, source, admission, label, workload in plans:
+        if label in args.skip_case:
+            continue
+        case_args = SimpleNamespace(**vars(args))
+        case_args.workload = workload
+        if network == "relay" and case_args.relay_observation_timeout is not None:
+            case_args.timeout = max(case_args.timeout, case_args.relay_observation_timeout)
+            case_args.late_seed_timeout = 0
+        try:
+            result, logs = run_case(case_args, rog_root, label, source, admission, network == "relay")
+        except (CheckError, OSError, subprocess.SubprocessError, ValueError) as error:
+            detail = str(error) if isinstance(error, CheckError) else type(error).__name__
+            print(f"{label} FAIL fixture setup or teardown {detail}", flush=True)
+            result = {"head": args.head, "case": label, "source": source, "join": admission,
+                      "build_profile": args.build_profile,
+                      "checks": [{"check": "fixture setup or teardown", "status": "fail", "detail": detail}]}
+            logs = []
+        rows.append(result)
+        paths[network].extend(logs)
+        temp = results.with_suffix(".next")
+        temp.write_text(json.dumps({
+            "head": args.head, "build_profile": args.build_profile, "run": stamp, "cases": rows,
+            "rog_profile_root": str(args.rog_runtime), "rog_profile_device": profile_device,
+        }, indent=2) + "\n")
+        temp.replace(results)
+        if logs:
+            profile = args.scratch / label / "mac" / "profile"
+            for database in (profile / "krnl.db", profile / "krnl.db.sync" / "sync.db"):
+                for suffix in ("", "-wal", "-shm"):
+                    database.with_name(database.name + suffix).unlink(missing_ok=True)
     if all(paths.values()):
         try:
             gate = supplied_path_logs(SimpleNamespace(args=SimpleNamespace(

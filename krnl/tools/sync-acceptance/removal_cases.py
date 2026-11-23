@@ -5,13 +5,27 @@ import runpy
 import subprocess
 
 from support import (
-    Failure, H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
+    ControlError, Failure, H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
     provision, require, status, wait_issue,
 )
 
 
 def owner_gate():
     return runpy.run_path(str(TOOLS / "sync-removal-acceptance.py"))
+
+
+def connect_after_admission(receiver, sender, timeout):
+    # An endpoint can appear before the existing replica has received its signed admission.
+    def hint(left):
+        try:
+            connect(receiver, sender, left)
+        except ControlError as error:
+            if (error.status, error.code) == (409, "profile_conflict"):
+                return False
+            raise
+        return True
+
+    eventually(f"{receiver.name} to admit {sender.name}'s signed endpoint", hint, timeout)
 
 
 def data_before_cut(run, *, device_only=False):
@@ -25,8 +39,8 @@ def data_before_cut(run, *, device_only=False):
             user = owner
         else:
             user = attach_invite(harness, a, retired)["_id"]
-        connect(b, retired, harness.timeout)
-        connect(retired, b, harness.timeout)
+        connect_after_admission(b, retired, harness.timeout)
+        connect_after_admission(retired, b, harness.timeout)
         warmup = issue(a, project, "All three profiles can read the pre-cut project")
         for core in (b, retired):
             wait_issue(core, warmup, "All three profiles can read the pre-cut project", harness.timeout)
@@ -123,8 +137,8 @@ def cut_before_data(run):
         attach_invite(harness, a, b)
         retired = harness.add_core("retired")
         user = attach_invite(harness, a, retired)["_id"]
-        connect(b, retired, harness.timeout)
-        connect(retired, b, harness.timeout)
+        connect_after_admission(b, retired, harness.timeout)
+        connect_after_admission(retired, b, harness.timeout)
         warmup = issue(a, project, "Retired author can read the project before its first write")
         wait_issue(retired, warmup, "Retired author can read the project before its first write", harness.timeout)
         device = device_id(a, retired.name)
@@ -187,8 +201,9 @@ def long_cut(run, *, checkpoints=False):
         rights = next(row["perms"] for row in member["grants"] if row["projectId"] == project)
         c = harness.add_core("reader")
         attach_pair(harness, a, c, owner, person)
-        connect(b, c, harness.timeout)
-        connect(c, b, harness.timeout)
+
+        connect_after_admission(b, c, harness.timeout)
+        connect_after_admission(c, b, harness.timeout)
         anchor = issue(a, project, "Long cut receives an initial project write")
         for core in (b, c):
             wait_issue(core, anchor, "Long cut receives an initial project write", harness.timeout)
@@ -200,13 +215,18 @@ def long_cut(run, *, checkpoints=False):
         count = 520
         for start in range(1, count + 1, 16):
             end = min(start + 16, count + 1)
+            checkpoint = checkpoints and (end - 1) % 64 == 0
+            ordered_last = checkpoint or end - 1 == count
             calls = [{"kind": "mutation", "path": "issues:update", "args": {
                 "issueId": row, "title": f"Long cut fixture {step:03}",
-            }} for step in range(start, end)]
+            }} for step in range(start, end - int(ordered_last))]
             results = b.request("POST", "/api/rpc", {"calls": calls})["results"]
             require(len(results) == len(calls) and all(item["status"] == "success" for item in results),
                     f"author could not commit its long cut history at revision {start}")
-            if checkpoints and (end - 1) % 64 == 0:
+            # A checkpoint title must follow the writes that ran concurrently inside the batch.
+            if ordered_last:
+                b.rpc("mutation", "issues:update", {"issueId": row, "title": f"Long cut fixture {end - 1:03}"})
+            if checkpoint:
                 wait_issue(a, row, f"Long cut fixture {end - 1:03}", harness.timeout)
         final = f"Long cut fixture {count:03}"
         try:

@@ -14,13 +14,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
+use super::attempts::{self, Operation, Start};
 use super::lib::{
-    bound_args, carries_krnl_source, permitted, remote, seal, service_origin, unseal, NOT_WHAT_CHANGED,
-    TOKEN_MORE_PRODUCTS, TOKEN_OTHER_PRODUCT, TOKEN_REJECTED,
+    bound_args, carries_krnl_source, permitted, remote, remote_with_attempt, seal, service_origin, unseal,
+    NOT_WHAT_CHANGED, TOKEN_MORE_PRODUCTS, TOKEN_OTHER_PRODUCT, TOKEN_REJECTED,
 };
 use super::{links_of, rights, Rights};
 use crate::access::{access, decider_for, live_project, Decision, Feature, Level, Place};
 use crate::functions::agent_caller::{agent_member, Caller};
+use crate::functions::agents::authority_digest;
 use crate::functions::args::{args, id_arg, optional};
 use crate::functions::database_relations::random_uuid;
 use crate::functions::delete_forever::{
@@ -146,25 +148,52 @@ fn current_lease(r: &Read, project: &Doc) -> AppResult<Option<Value>> {
     Ok(project.get("whatChangedLease").cloned())
 }
 
-/// A signed link operation's receipt shares the transaction that edits the link.
-pub(crate) struct LinkOperation<'a> {
-    pub pin: AuthorityPin,
-    pub command: Command<'a>,
+/// The receipt shares the transaction that edits the link.
+pub(crate) enum LinkOperation<'a> {
+    Signed { pin: AuthorityPin, command: Command<'a> },
+    Local { key: String, intent: [u8; 32] },
 }
 
 impl LinkOperation<'_> {
     pub(super) fn replay(&self, read: &Read) -> AppResult<Option<Value>> {
-        Ok(read
-            .authority_receipt(self.pin.workspace, &self.command)
-            .map_err(link_receipt_error)?
-            .map(|receipt| receipt.reply.result))
+        match self {
+            Self::Signed { pin, command } => Ok(read
+                .authority_receipt(pin.workspace, command)
+                .map_err(link_receipt_error)?
+                .map(|receipt| receipt.reply.result)),
+            Self::Local { key, intent } => {
+                let saved: Option<String> = read
+                    .conn()
+                    .query_row("select value from meta where key = ?1", [key], |row| row.get(0))
+                    .optional()
+                    .map_err(anyhow::Error::from)?;
+                let Some(saved) = saved else { return Ok(None) };
+                let (prior, reply): ([u8; 32], Value) = serde_json::from_str(&saved)?;
+                if intent != &prior {
+                    return Err(bad("This operation id was already used for a different change."));
+                }
+                Ok(Some(reply))
+            }
+        }
     }
 
     fn finish(&self, w: &Write, effect: impl FnOnce(&Write) -> AppResult<Value>) -> AppResult<Value> {
-        Ok(w.execute_authority(self.pin, &self.command, |w, _| Ok(effect(w)?))
-            .map_err(link_receipt_error)?
-            .reply
-            .result)
+        match self {
+            Self::Signed { pin, command } => {
+                Ok(w.execute_authority(*pin, command, |w, _| Ok(effect(w)?)).map_err(link_receipt_error)?.reply.result)
+            }
+            Self::Local { key, intent } => {
+                if let Some(reply) = self.replay(w)? {
+                    return Ok(reply);
+                }
+                let reply = effect(w)?;
+                let saved = serde_json::to_string(&(intent, &reply))?;
+                w.conn()
+                    .execute("insert into meta (key, value) values (?1, ?2)", (key, saved))
+                    .map_err(anyhow::Error::from)?;
+                Ok(reply)
+            }
+        }
     }
 }
 
@@ -193,14 +222,14 @@ fn claim(
     operation: Option<&LinkOperation<'_>>,
 ) -> AppResult<Claim> {
     ctx.mutation(|ctx, w| {
+        let me = agent_member(ctx, w, by)?;
+        let r = rights(ctx, w, project_id, me.as_ref())?;
+        must_manage(ctx, w, &r, MANAGE)?;
         if let Some(operation) = operation {
             if let Some(reply) = operation.replay(w)? {
                 return Ok(Claim::Replayed(reply));
             }
         }
-        let me = agent_member(ctx, w, by)?;
-        let r = rights(ctx, w, project_id, me.as_ref())?;
-        must_manage(ctx, w, &r, MANAGE)?;
         let now = now_ms();
         let held = current_lease(w, &r.project)?;
         let held = held.as_ref();
@@ -755,6 +784,8 @@ pub(super) struct EnableArgs {
     #[allow(dead_code)]
     #[serde(default, deserialize_with = "optional")]
     pub timezone: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    pub operation_id: Option<String>,
 }
 
 // TS: whatChanged.ts:572-585 enable
@@ -783,6 +814,7 @@ pub(super) fn enable_for(ctx: &ActionCtx, a: &EnableArgs, by: Option<&Caller>) -
     if a.name.as_deref().is_some_and(|n| tidy(n).is_empty()) {
         return Err(bad("Name the product"));
     }
+    attempts::validate_operation_id(a.operation_id.as_deref())?;
     // knownZone (:602) refuses nothing, and the zone is first read after openSession.
     // A token that cannot be stored must not be made: the encryption key is checked before anything is sent.
     seal(ctx.app, str_of(&r.project, "workspaceId"), "check", &a.project_id)?;
@@ -795,6 +827,8 @@ struct UnlinkArgs {
     project_id: String,
     #[serde(default, deserialize_with = "optional")]
     product_id: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    operation_id: Option<String>,
 }
 
 // TS: whatChanged.ts:673-677 unlink
@@ -809,7 +843,20 @@ pub(super) fn unlink_with_operation(
 ) -> AppResult<Value> {
     let a: UnlinkArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
-    unlink_project(ctx, &a.project_id, a.product_id.as_deref(), None, operation)
+    attempts::validate_operation_id(a.operation_id.as_deref())?;
+    let local = match (operation, a.operation_id) {
+        (None, Some(id)) => {
+            let rights = managing(ctx, &a.project_id, None)?;
+            let owner = str_of(rights.member.get(), "_id");
+            let key = hex::encode(authority_digest((owner, id))?);
+            Some(LinkOperation::Local {
+                key: format!("release-unlink-reply/1:{key}"),
+                intent: authority_digest((&a.project_id, &a.product_id))?,
+            })
+        }
+        _ => None,
+    };
+    unlink_project(ctx, &a.project_id, a.product_id.as_deref(), None, operation.or(local.as_ref()))
 }
 
 // TS: whatChanged.ts:680-697 unlinkFor: unlinks one product. The project's other products keep theirs.
@@ -867,6 +914,7 @@ pub(super) fn dispatch(
     command: &str,
     a: &Value,
     by: Option<&Caller>,
+    operation: Option<Operation>,
 ) -> AppResult<Value> {
     let r = authority(ctx, project_id, by)?;
     let link = link_for(links_of(&r.project), product_id)?.clone();
@@ -883,7 +931,19 @@ pub(super) fn dispatch(
     let linked = link.get("productId").and_then(Value::as_str).unwrap_or_default();
     let body = json!({ "command": command, "args": bound_args(given, linked)?, "productId": linked,
         "maxRole": r.role, "actor": actor(r.member.get()) });
-    let result = remote(ctx.app, origin, &token, &body)?;
+    let result = if let Some(operation) = operation {
+        let attempt = match operation.begin(ctx, project_id, command, by, &r)? {
+            Start::Replay(reply) => return Ok(reply),
+            Start::Send(attempt) => attempt,
+        };
+        let reply = remote_with_attempt(ctx.app, origin, &token, &body, true).map_err(|_| attempts::unknown())?;
+        attempt.finish(ctx, reply).map_err(|e| {
+            tracing::warn!("[whatChanged] could not settle provider command: {e}");
+            attempts::unknown()
+        })?
+    } else {
+        remote(ctx.app, origin, &token, &body)?
+    };
     let called = (command == "workspace.get" && result.get("ok") == Some(&Value::Bool(true)))
         .then(|| name_of(result.get("data"), linked))
         .flatten();
@@ -902,6 +962,8 @@ pub(super) fn dispatch(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommandArgs {
+    #[serde(default, deserialize_with = "optional")]
+    operation_id: Option<String>,
     project_id: String,
     #[serde(default, deserialize_with = "optional")]
     product_id: Option<String>,
@@ -918,7 +980,12 @@ pub(super) fn command(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
             return Err(bad("Use Capture completed issues for KRNL OS issues, so the server checks them first"));
         }
     }
-    dispatch(ctx, &a.project_id, a.product_id.as_deref(), &a.command, &a.args, None)
+    let operation = if attempts::read_only(&a.command) {
+        None
+    } else {
+        Some(Operation::new(a.operation_id, (&a.project_id, &a.product_id, &a.command, &a.args))?)
+    };
+    dispatch(ctx, &a.project_id, a.product_id.as_deref(), &a.command, &a.args, None, operation)
 }
 
 // TS: whatChanged.ts:729-750 issueCapture: the issue read again at capture time, folder visibility
@@ -966,6 +1033,8 @@ pub(super) fn issue_capture(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CaptureArgs {
+    #[serde(default, deserialize_with = "optional")]
+    operation_id: Option<String>,
     project_id: String,
     issue_id: String,
     #[serde(default, deserialize_with = "optional")]
@@ -979,7 +1048,8 @@ pub(super) fn capture_issue(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     id_arg(&a.project_id, Table::Projects, "projectId")?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     let entry = issue_capture(ctx, &a.project_id, &a.issue_id, None)?;
-    dispatch(ctx, &a.project_id, a.product_id.as_deref(), "entry.create", &entry, None)
+    let operation = Operation::new(a.operation_id, (&a.project_id, &a.product_id, "captureIssue", &a.issue_id))?;
+    dispatch(ctx, &a.project_id, a.product_id.as_deref(), "entry.create", &entry, None, Some(operation))
 }
 
 #[cfg(test)]

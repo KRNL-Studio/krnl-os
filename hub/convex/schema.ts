@@ -161,6 +161,7 @@ export const whatChangedLink = v.object({
  *  names the enable there, so its token can be revoked without KRNL OS ever having seen it. `subject` is the WorkOS
  *  user who pressed Enable, in whose name it is ended, and `tries` counts the later tries to end it. */
 export const whatChangedOpen = v.object({
+  operation: v.optional(v.id('releaseCommandAttempts')),
   id: v.string(),
   origin: v.string(),
   workspaceId: v.string(),
@@ -858,6 +859,22 @@ export default defineSchema({
     .index('by_installationId', ['installationId'])
     .index('by_workspaceId', ['workspaceId']),
 
+  // A manager's local GitHub connection status. It holds no provider credentials.
+  githubConnectionAttempts: defineTable({
+    projectId: v.id('projects'),
+    memberId: v.id('members'),
+    exchange: v.optional(v.string()),
+    outcome: v.optional(v.union(v.literal('started'), v.literal('interrupted'), v.literal('connected'))),
+    installation: v.optional(v.object({
+      id: v.string(),
+      interrupted: v.boolean(),
+      startedAt: v.number(),
+    })),
+    changedAt: v.number(),
+  })
+    .index('by_projectId_and_memberId', ['projectId', 'memberId'])
+    .index('by_memberId', ['memberId']),
+
   // A repository connected to a project. One repository can be connected to several projects.
   githubRepos: defineTable({
     workspaceId: v.id('workspaces'),
@@ -924,6 +941,25 @@ export default defineSchema({
   })
     .index('by_projectId_and_until', ['projectId', 'until'])
     .index('by_until', ['until']),
+
+  // GitHub changes already accepted for a changelog or a linked product.
+  githubReleaseReceipts: defineTable({
+    workspaceId: v.id('workspaces'),
+    key: v.string(),
+  })
+    .index('by_workspaceId_and_key', ['workspaceId', 'key'])
+    .index('by_workspaceId', ['workspaceId']),
+
+  // Durable attempts at commands sent by a person or agent to a linked provider.
+  releaseCommandAttempts: defineTable({
+    workspaceId: v.id('workspaces'),
+    memberId: v.id('members'),
+    operationId: v.string(),
+    intent: v.string(),
+    reply: v.optional(v.any()),
+  })
+    .index('by_memberId_and_operationId', ['memberId', 'operationId'])
+    .index('by_workspaceId', ['workspaceId']),
 
   // A pull request in a repository the workspace's GitHub App can see but no project is connected to, naming one of
   // this project's issues (KOB-128). Merging it moves nothing, so the project says so, with Connect. One row per project

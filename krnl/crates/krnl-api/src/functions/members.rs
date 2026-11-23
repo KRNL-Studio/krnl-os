@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg, optional, required};
 use super::js::{js_number, truthy};
 use super::keys::disconnect_key;
-use super::{fields, now_ms, str_of, Functions, Run};
+use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     agent_in_project, ask_page, clear_grants, current_members, decider_for, directory_of, is_admin, key_agents,
     perms_for, require_member, seen_member, unique, visible_project_ids, workspace_key_of, Decision, Level, Perms,
@@ -36,6 +36,8 @@ pub const FUNCTIONS: Functions = &[
     ("members:removeMany", Run::Mutation(remove_many)),
     ("members:leave", Run::Mutation(leave)),
 ];
+
+pub const JOBS: Jobs = &[(crate::sync_host::AGENT_MERGE_JOB, Job::Action(crate::sync_host::run_agent_merge))];
 
 /// Members read per kind for a listing.
 const LISTED: usize = 500;
@@ -59,6 +61,15 @@ pub(super) enum Role {
 }
 
 impl Role {
+    pub(super) fn signed(self) -> krnl_identity::Role {
+        match self {
+            Self::Owner => krnl_identity::Role::Owner,
+            Self::Admin => krnl_identity::Role::Admin,
+            Self::Member => krnl_identity::Role::Member,
+            Self::Guest => krnl_identity::Role::Guest,
+        }
+    }
+
     pub(super) fn name(self) -> &'static str {
         match self {
             Role::Owner => "owner",
@@ -510,6 +521,31 @@ fn current_target(w: &Read, member_id: &str, workspace_id: &str) -> AppResult<Op
 /// refused is skipped, saying why, and the rest still change.
 // TS: hub/convex/members.ts:216
 pub fn set_role_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    role_batch(ctx, w, a, |me, target, to| set_role_for(ctx, w, me, target, to))
+}
+
+pub(crate) fn validate_role_batch<T>(
+    ctx: &Ctx,
+    w: &Write,
+    a: Value,
+    mut select: impl FnMut(&Doc, krnl_identity::Role) -> AppResult<T>,
+) -> AppResult<(Value, Vec<T>)> {
+    let mut changes = Vec::new();
+    let reply = role_batch(ctx, w, a, |me, target, to| {
+        let planned = select(target, to.signed())?;
+        apply_role_for(ctx, w, me, target, to)?;
+        changes.push(planned);
+        Ok(())
+    })?;
+    Ok((reply, changes))
+}
+
+fn role_batch(
+    ctx: &Ctx,
+    w: &Write,
+    a: Value,
+    mut change: impl FnMut(&Doc, &Doc, Role) -> AppResult<()>,
+) -> AppResult<Value> {
     let SetRoleManyArgs { workspace_id, member_ids, role: to } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
     for m in &member_ids {
@@ -527,7 +563,7 @@ pub fn set_role_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         if role(&target) == to.name() {
             return Ok(Some(format!("already {}", to.name())));
         }
-        set_role_for(ctx, w, &me, &target, to)?;
+        change(&me, &target, to)?;
         Ok(None)
     })
 }
@@ -607,7 +643,7 @@ pub(crate) fn set_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Rol
     apply_role_for(ctx, w, me, target, to)
 }
 
-fn apply_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Role) -> AppResult<()> {
+pub(super) fn apply_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Role) -> AppResult<()> {
     let decider = decider_over(ctx, w, me, target, "Only an owner or admin can change roles")?;
     if (to == Role::Owner || role(target) == "owner") && role(&decider) != "owner" {
         return Err(forbidden("Only an owner can make or unmake owners"));
@@ -635,7 +671,7 @@ pub(crate) fn set_access_for(
     apply_access_for(ctx, w, me, target, project_id, perms)
 }
 
-fn apply_access_for(
+pub(super) fn apply_access_for(
     ctx: &Ctx,
     w: &Write,
     me: &Doc,
@@ -724,28 +760,66 @@ fn merge_agent(w: &Write, from: &Doc, into: &Doc, dry_run: bool) -> AppResult<(u
     if removed(into) || truthy(into.get("mergedInto")) {
         return Err(bad(format!("{} is not a current agent", str_of(into, "name"))));
     }
+    let counts = move_agent_items(w, from, id(into), Some(key), dry_run)?;
+    if !dry_run {
+        w.patch(Table::Members, id(from), fields(json!({ "mergedInto": id(into) })))?;
+        end_membership(w, from, MembershipEnd::MergedAgent)?;
+    }
+    Ok(counts)
+}
+
+fn move_agent_items(w: &Write, from: &Doc, into: &str, key: Option<&str>, dry_run: bool) -> AppResult<(usize, usize)> {
     let workspace_id = str_of(from, "workspaceId");
     let assigned = Index::get(Table::Issues, "by_workspaceId_and_assigneeId")?
         .eq("workspaceId", workspace_id)
         .eq("assigneeId", id(from));
     let issues =
         for_change(w.walk(&assigned, Order::Asc, None)?, 500, |i| !matches!(str_of(i, "status"), "done" | "canceled"));
-    let named = for_change(key_agents(w, key, workspace_id)?, 200, |m| agent_field(m, "hostId") == Some(id(from)));
+    let named = if let Some(key) = key {
+        for_change(key_agents(w, key, workspace_id)?, 200, |m| agent_field(m, "hostId") == Some(id(from)))
+    } else {
+        Vec::new()
+    };
     if !dry_run {
-        for i in &issues {
-            w.patch(Table::Issues, id(i), fields(json!({ "assigneeId": id(into), "claim": null })))?;
+        for issue in &issues {
+            w.patch(Table::Issues, id(issue), fields(json!({ "assigneeId": into, "claim": null })))?;
         }
-        for m in &named {
-            let mut agent = m["agent"].clone();
-            agent["hostId"] = json!(id(into));
-            w.patch(Table::Members, id(m), fields(json!({ "agent": agent })))?;
+        for member in &named {
+            let mut agent = member["agent"].clone();
+            agent["hostId"] = json!(into);
+            w.patch(Table::Members, id(member), fields(json!({ "agent": agent })))?;
         }
-        w.patch(Table::Members, id(from), fields(json!({ "mergedInto": id(into) })))?;
-        // For an agent, endMembership marks it removed, clears its grants and fails its queued requests.
-        // TS: hub/convex/members.ts:341,367-371
-        end_membership(w, from, MembershipEnd::MergedAgent)?;
     }
     Ok((issues.len(), named.len()))
+}
+
+pub(crate) fn prepare_signed_agent_merge(
+    w: &Write,
+    workspace: &str,
+    into: &str,
+    from: &[String],
+    dry_run: bool,
+) -> AppResult<(String, Vec<String>, Value)> {
+    let mut sources = Vec::new();
+    let (target, reply) = merge_name_batch(w, workspace, into, from, dry_run, |member, target| {
+        let counts = merge_agent(w, member, target, true)?;
+        sources.push(id(member).to_owned());
+        Ok(counts)
+    })?;
+    Ok((target, sources, reply))
+}
+
+pub(crate) fn project_signed_agent_alias(w: &Write, workspace: &str, source: &str, into: &str) -> AppResult<()> {
+    if let Some(member) = w
+        .get(Table::Members, source)?
+        .filter(|member| str_of(member, "workspaceId") == workspace && kind(member) == "agent")
+    {
+        move_agent_items(w, &member, into, agent_field(&member, "keyId"), false)?;
+        if member.get("mergedInto").and_then(Value::as_str) != Some(into) {
+            w.patch(Table::Members, source, fields(json!({"mergedInto":into})))?;
+        }
+    }
+    Ok(())
 }
 
 /// The approved merge of made-up names (KOB-13), run by scripts/merge-agent-names.ts as an internal
@@ -763,22 +837,35 @@ pub(crate) fn merge_agents(
     from: &[String],
     dry_run: bool,
 ) -> AppResult<Value> {
-    let named = |name: &str| w.first(Table::Members, &[("workspaceId", json!(workspace_id)), ("name", json!(name))]);
+    merge_name_batch(w, workspace_id, into, from, dry_run, |member, target| merge_agent(w, member, target, dry_run))
+        .map(|(_, result)| result)
+}
+
+fn merge_name_batch(
+    w: &Write,
+    workspace: &str,
+    into: &str,
+    from: &[String],
+    dry_run: bool,
+    mut merge: impl FnMut(&Doc, &Doc) -> AppResult<(usize, usize)>,
+) -> AppResult<(String, Value)> {
+    let named = |name: &str| w.first(Table::Members, &[("workspaceId", json!(workspace)), ("name", json!(name))]);
     let target = named(into)?.ok_or_else(|| not_found(format!("No agent {into} here")))?;
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for name in from {
         match named(name)? {
-            Some(m) if !truthy(m.get("mergedInto")) => {
-                let (issues, moved) = merge_agent(w, &m, &target, dry_run)?;
+            Some(member) if !truthy(member.get("mergedInto")) && (dry_run || seen.insert(id(&member).to_owned())) => {
+                let (issues, moved) = merge(&member, &target)?;
                 out.push(json!({ "name": name, "merged": !dry_run, "issues": issues, "named": moved }));
             }
-            m => {
-                let note = if m.is_some() { "already merged" } else { "not found" };
+            row => {
+                let note = if row.is_some() { "already merged" } else { "not found" };
                 out.push(json!({ "name": name, "merged": false, "issues": 0, "named": 0, "note": note }));
             }
         }
     }
-    Ok(Value::Array(out))
+    Ok((id(&target).to_owned(), Value::Array(out)))
 }
 
 #[derive(Clone, Copy)]
@@ -1048,7 +1135,11 @@ pub(crate) const DELETED_USER: &str = "Deleted user";
 // TS: hub/convex/members.ts:452-455
 pub(crate) fn end_for_deleted_account(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
     end_membership(w, m, MembershipEnd::Standalone(ctx))?;
-    w.patch(Table::Members, id(m), fields(json!({ "name": DELETED_USER, "userId": null })))?;
+    redact_removed_account(w, id(m))
+}
+
+pub(crate) fn redact_removed_account(w: &Write, member: &str) -> AppResult<()> {
+    w.patch(Table::Members, member, fields(json!({ "name": DELETED_USER, "userId": null })))?;
     Ok(())
 }
 

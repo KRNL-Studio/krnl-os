@@ -318,7 +318,14 @@ export async function handleAttachment(req: Request, deps: AttachmentDeps): Prom
       await cleanupExpiredUploads(sql, schema);
       const raw = await boundedBody(req, 16 * 1024); let a: Record<string, unknown>;
       try { a = JSON.parse(raw.toString()); } catch { throw new FileError('Invalid upload request', 400); }
-      if (!a || Array.isArray(a) || typeof a.docId !== 'string' || typeof a.name !== 'string' || typeof a.contentType !== 'string' || typeof a.sha256 !== 'string' || !Number.isSafeInteger(a.size) || Number(a.size) < 0 || Number(a.size) > ATTACHMENT_MAX_BYTES) throw new FileError('Invalid upload request (100 MB maximum)', 400);
+      if (
+        !a || Array.isArray(a) || typeof a.docId !== 'string' || typeof a.name !== 'string'
+        || typeof a.contentType !== 'string' || typeof a.sha256 !== 'string'
+        || typeof a.size !== 'number' || !Number.isInteger(a.size) || a.size < 0
+      ) {
+        throw new FileError('Invalid upload request', 400);
+      }
+      if (a.size > ATTACHMENT_MAX_BYTES) throw new FileError('Files must be 100 MiB or smaller.', 400);
       const hash = /^[a-fA-F0-9]{64}$/.test(a.sha256) ? a.sha256.toLowerCase() : /^[A-Za-z0-9+/]{43}=$/.test(a.sha256) ? Buffer.from(a.sha256, 'base64').toString('hex') : '';
       if (!hash) throw new FileError('A SHA-256 digest is required', 400);
       const target = await runQuery(callerRoot(trusted), { component: '', udfPath: 'filesAccess:canUpload' }, { docId: a.docId, ...(trusted.credential ? { credential: trusted.credential } : {}) });

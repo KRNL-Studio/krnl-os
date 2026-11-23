@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{ensure, Context, Result};
@@ -9,7 +10,8 @@ use iroh::{EndpointAddr, EndpointId};
 use krnl_core::sync_types::{Change, Feature, Field, Place, Scope, TypedRowId};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_identity::{
-    Body, Control, ControlFeature, ControlPlace, ControlRecord, PolicyAddress, Role, ScopeRight, SignedEntry, State,
+    Body, Control, ControlFeature, ControlPlace, ControlRecord, Hash32, PolicyAddress, Role, ScopeRight, SignedEntry,
+    State,
 };
 use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::sync_authority_store::{Action, AuthorityPin};
@@ -17,7 +19,7 @@ use krnl_store::{Doc, Read, Scopes, Store, Write};
 use krnl_sync::net::framing::V2Admission;
 use krnl_sync::net::{framing::CommandDialler, Net, V2Node};
 use krnl_sync::profile::welcome_v2::Onboarding;
-use krnl_sync::profile::{now_ms, Profile, ProfilePolicy, PullProgress, V2Profile};
+use krnl_sync::profile::{now_ms, CaptureSnapshot, Profile, ProfilePolicy, PullProgress, V2Profile};
 use krnl_sync::scope::v2_address;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,12 +29,17 @@ use crate::rpc::Ctx;
 use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
+mod bulk_roles;
 mod member_access;
 pub(crate) mod membership_projection;
 mod removal;
+pub(crate) use policy_commands::account::{due as run_shared_account_due, AccountRequest, JOB as SHARED_ACCOUNT_JOB};
+pub(crate) use policy_commands::agent::{change_agent_member_policy, shared_agent_policy};
+pub(crate) use policy_commands::agent_merge::{merge as run_agent_merge, JOB as AGENT_MERGE_JOB};
 pub(crate) use removal::agent::remove_agent_member;
 
 const DIRTY_PAGE: u32 = 128;
+const CAPTURE_PROJECTION: &str = "sync:capture-projection/2";
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
 const ROLE_PATH: &str = "members:setRole";
 const ACCESS_PATH: &str = "members:setAccess";
@@ -57,7 +64,7 @@ pub struct AppStore(StoreOwner);
 
 enum StoreOwner {
     Standalone(Box<Store>),
-    Shared(Arc<Profile>),
+    Shared { profile: Arc<Profile>, sync_dir: PathBuf },
 }
 
 impl AppStore {
@@ -65,8 +72,8 @@ impl AppStore {
         Self(StoreOwner::Standalone(Box::new(store)))
     }
 
-    pub(crate) fn profile(profile: Arc<Profile>) -> Self {
-        Self(StoreOwner::Shared(profile))
+    pub(crate) fn profile(profile: Arc<Profile>, sync_dir: PathBuf) -> Self {
+        Self(StoreOwner::Shared { profile, sync_dir })
     }
 }
 
@@ -76,7 +83,7 @@ impl Deref for AppStore {
     fn deref(&self) -> &Store {
         match &self.0 {
             StoreOwner::Standalone(store) => store,
-            StoreOwner::Shared(profile) => &profile.store,
+            StoreOwner::Shared { profile, .. } => &profile.store,
         }
     }
 }
@@ -89,12 +96,17 @@ pub(crate) struct Slot(Mutex<Weak<SyncHost>>);
 pub struct SyncHost {
     app: Weak<App>,
     profile: Arc<Profile>,
+    sync_dir: PathBuf,
     sync: Arc<V2Profile>,
     policy: Arc<Policy>,
     node: tokio::sync::Mutex<Option<V2Node>>,
     command_dialler: Mutex<Option<CommandDialler>>,
     membership: Mutex<()>,
+    account_requests: tokio::sync::Mutex<()>,
     sealing: Mutex<()>,
+    attachment_transfer: Arc<tokio::sync::Semaphore>,
+    #[cfg(not(any(test, feature = "test-identities")))]
+    attachment_manifests: Arc<tokio::sync::Semaphore>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
     hosted_backup_allowed: bool,
 }
@@ -114,23 +126,31 @@ impl SyncHost {
     pub(crate) fn prepare_with_hosted_backup(app: &Arc<App>, hosted_backup_allowed: bool) -> Result<Arc<Self>> {
         let mut slot = app.sync.0.lock().unwrap();
         ensure!(slot.upgrade().is_none(), "this App already has a sync profile");
-        let StoreOwner::Shared(profile) = &app.store.0 else { anyhow::bail!("sync is disabled for this App") };
+        let StoreOwner::Shared { profile, sync_dir } = &app.store.0 else {
+            anyhow::bail!("sync is disabled for this App")
+        };
         let profile = profile.clone();
         let policy = Arc::new(Policy {
             app: Arc::downgrade(app),
             profile: Arc::downgrade(&profile),
             pending: Mutex::new(Publication::default()),
+            attachment_hashes: Mutex::default(),
         });
         let sync = Arc::new(V2Profile::new(profile.clone(), policy.clone()));
         let host = Arc::new(Self {
             app: Arc::downgrade(app),
             profile,
+            sync_dir: sync_dir.clone(),
             sync,
             policy,
             node: Default::default(),
             command_dialler: Default::default(),
             membership: Default::default(),
+            account_requests: Default::default(),
             sealing: Default::default(),
+            attachment_transfer: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(not(any(test, feature = "test-identities")))]
+            attachment_manifests: Arc::new(tokio::sync::Semaphore::new(1)),
             command_peers: Default::default(),
             hosted_backup_allowed,
         });
@@ -207,9 +227,6 @@ impl SyncHost {
     /// shell's usual scheduler budget. A transient failure leaves a durable scan checkpoint.
     pub fn seal_next(&self) -> Result<Option<usize>> {
         let _sealing = self.sealing.lock().unwrap();
-        if self.publish_local_attachments()? {
-            return Ok(Some(0));
-        }
         let settled = match self.settle_next_issue_number_page() {
             Ok(settled) => settled,
             Err(error) => {
@@ -217,7 +234,19 @@ impl SyncHost {
                 false
             }
         };
-        Ok(self.sync.seal_outbox()?.or(settled.then_some(0)))
+        let sealed = self.sync.seal_outbox()?;
+        #[cfg(not(any(test, feature = "test-identities")))]
+        if self.queue_attachment_manifests() {
+            return Ok(sealed.or(settled.then_some(0)));
+        }
+        let attachments = match self.publish_local_attachments() {
+            Ok(remaining) => remaining,
+            Err(error) => {
+                tracing::warn!("attachment manifests remain pending: {error:#}");
+                false
+            }
+        };
+        Ok(sealed.or((attachments || settled).then_some(0)))
     }
 
     fn finish_member_change(&self, app: &App) -> Result<()> {
@@ -238,7 +267,8 @@ impl SyncHost {
                 Ok(())
             })?;
         }
-        self.finish_removal_batch(app)
+        self.finish_removal_batch(app)?;
+        self.finish_policy_change(app)
     }
 
     /// Execute one typed authority RPC from the endpoint authenticated by the peer transport.
@@ -322,7 +352,7 @@ impl SyncHost {
 
 // Use the hosted RPC path only after an established profile has installed its app baseline.
 pub(crate) fn is_hosted(app: &App, read: &Read) -> AppResult<bool> {
-    Ok(matches!(app.store.0, StoreOwner::Shared(_)) && doc_content::active_sync_manifest(read)?.is_some())
+    Ok(matches!(app.store.0, StoreOwner::Shared { .. }) && doc_content::active_sync_manifest(read)?.is_some())
 }
 
 pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Value> {
@@ -331,7 +361,9 @@ pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Valu
     }
     let host = ctx.app.sync.0.lock().unwrap().upgrade().ok_or_else(authority_unavailable)?;
     let manifest = doc_content::active_sync_manifest(w)?.ok_or_else(authority_unavailable)?;
-    let state = signed_state(&host.profile, &manifest.workspace)?;
+    let snapshot = host.profile.current_capture().ok_or_else(authority_unavailable)?;
+    host.policy.check_capture_projection(w, snapshot.projection())?;
+    let state = snapshot.state();
     ensure_app(state.waiting.is_empty(), authority_unavailable())?;
     let (principal, user) = state.shared_principal(&host.profile.device.id()).ok_or(AppError::Unauthenticated)?;
     ensure_app(
@@ -341,7 +373,7 @@ pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Valu
     )?;
     let checked = std::cell::RefCell::new(Vec::<Scope>::with_capacity(2));
     knowledge::move_in_signed_scope(ctx, w, args, &|place| {
-        let scope = doc_scope(w, &state, &manifest.workspace, place)?;
+        let scope = doc_scope(w, state, &manifest.workspace, place)?;
         let mut checked = checked.borrow_mut();
         // The leaf resolves origin and destination before it mutates either audience.
         if checked.len() == 1 && checked[0] != scope {
@@ -442,6 +474,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                         | RELEASE_PATH
                         | RELEASE_DEVICE_PATH
                         | knowledge_moves::MOVE_PATH
+                        | places::PATH
                         | release_feeds::SET_PATH
                 )
             ) | (
@@ -457,6 +490,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
         ) || call["kind"] == "mutation"
             && call["path"].as_str().is_some_and(|path| {
                 policy_commands::PolicyIntent::of(path).is_some()
+                    || AccountRequest::from_path(path).is_some()
                     || crate::functions::QueueIntent::from_path(path).is_some()
             })
             || release_feeds::is_project_purge(call)
@@ -505,6 +539,13 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             continue;
         }
         let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+        if let Some(intent) = AccountRequest::from_path(&path) {
+            results[index] = host
+                .account_request(caller, intent, op.as_deref(), args)
+                .await
+                .unwrap_or_else(|error| error.to_result());
+            continue;
+        }
         if matches!(path.as_str(), removal::PATH | removal::batch::PATH) {
             results[index] = match tokio::task::spawn_blocking(move || {
                 if path == removal::batch::PATH {
@@ -540,6 +581,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             RELEASE_PATH | RELEASE_DEVICE_PATH => {
                 Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
             }
+            places::PATH => Some(authority_transport::Command::CreateProject { args: args.clone() }),
             runner_move::PATH => Some(authority_transport::Command::RunnerHostMove { args: args.clone() }),
             path => match policy_commands::PolicyIntent::of(path) {
                 Some(intent) => Some(authority_transport::Command::Policy { intent, op: op.clone(), args }),
@@ -548,35 +590,34 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             },
         }
         .expect("registered signed call");
-        let request = op.as_deref().map_or_else(rand::random, |op| {
-            krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
-        });
+        let legacy_host_move = match &command {
+            authority_transport::Command::RunnerHostMove { args } => {
+                args["authority"]["requestId"].as_str().map(|id| format!("runner-host-move/1/{id}"))
+            }
+            _ => None,
+        };
+        let release_operation = match &command {
+            authority_transport::Command::ReleaseLink { args, unlink: true } => match args.get("operationId") {
+                None => None,
+                Some(Value::String(id))
+                    if policy_commands::valid_op_id(id) && op.as_ref().is_none_or(|old| old == id) =>
+                {
+                    Some(id.as_str())
+                }
+                _ => {
+                    results[index] = AppError::BadArgs("Invalid release operation ID".into()).to_result();
+                    continue;
+                }
+            },
+            _ => None,
+        };
+        let request =
+            op.as_deref().or(release_operation).or(legacy_host_move.as_deref()).map_or_else(rand::random, |op| {
+                krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
+            });
         results[index] = host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
     }
     json!({"results": results, "receipts": true})
-}
-
-fn save_member_change(app: &App, change: MemberChange, owner: &str, path: &str, op: Option<&str>) -> Result<()> {
-    app.store.write(|w| {
-        if let Some(op) = op {
-            if member_receipt(w, owner, op, path)? {
-                return Ok(());
-            }
-            let at = now_ms() as f64;
-            w.conn().execute(
-                "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, 'null', '{}', ?4)",
-                (owner, op, path, at),
-            )?;
-            w.conn().execute("delete from receipts where at < ?1", [at - 86_400_000.0])?;
-        }
-        if !change.entries.is_empty() {
-            w.conn().execute(
-                "insert into meta (key, value) values (?1, ?2)",
-                (PENDING_CHANGE, serde_json::to_string(&change)?),
-            )?;
-        }
-        Ok(())
-    })
 }
 
 fn member_receipt(read: &Read, owner: &str, op: &str, expected: &str) -> Result<bool> {
@@ -661,6 +702,13 @@ fn project_memberships(
             };
             let id = crate::functions::str_of(&member, "_id");
             let ended = membership_projection::apply_retirement(w, state, *user, &member, removal_times)?;
+            if signed.is_none()
+                && state.members.get(user).is_some_and(|member| {
+                    member.removed && state.controls.account_erasures.contains(&(*user, member.admitted_by))
+                })
+            {
+                crate::functions::redact_removed_account(w, id)?;
+            }
             if let Some(signed) = signed {
                 let role = json!(role_name(signed.role));
                 let mut patch = Doc::new();
@@ -679,6 +727,9 @@ fn project_memberships(
             }
         }
         for (agent, hash) in &state.controls.retired_agents {
+            if let Some((into, _)) = state.controls.agent_aliases.get(agent) {
+                crate::functions::project_signed_agent_alias(w, workspace, agent, into)?;
+            }
             let at = *removal_times.get(hash).context("signed agent retirement time is missing")?;
             crate::functions::project_signed_agent_retirement(w, workspace, agent, at)?;
         }
@@ -814,12 +865,13 @@ struct Policy {
     app: Weak<App>,
     profile: Weak<Profile>,
     pending: Mutex<Publication>,
+    attachment_hashes: Mutex<std::collections::VecDeque<(String, crate::storage::SyncBlobHash)>>,
 }
 
 #[derive(Default)]
 struct Publication {
     writes: Scopes,
-    heads: Vec<krnl_identity::Hash32>,
+    projection: Option<Hash32>,
     settlement_pin: Option<AuthorityPin>,
 }
 
@@ -829,7 +881,11 @@ impl ProfilePolicy for Policy {
     }
 
     fn attachment_scope(&self, read: &Read, storage: &TypedRowId) -> Option<Scope> {
-        self.local_attachment_scope(read, storage).ok().flatten()
+        self.local_attachment_scope(read, storage, None).ok().flatten()
+    }
+
+    fn capture_attachment_scope(&self, read: &Read, state: &State, storage: &TypedRowId) -> Option<Scope> {
+        self.local_attachment_scope(read, storage, Some(state)).ok().flatten()
     }
 
     fn read_blob_part(
@@ -842,6 +898,26 @@ impl ProfilePolicy for Policy {
         crate::storage::read_sync_blob_part(read, blob.manifest().storage.id(), offset, size)
     }
 
+    fn read_blob_window_parts(
+        &self,
+        read: &Read<'_>,
+        blob: &krnl_sync::blob_transfer::VerifiedBlob<'_>,
+        offset: u64,
+        count: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        crate::storage::read_sync_blob_window(read, blob.manifest().storage.id(), offset, count)
+    }
+
+    fn stage_blob_window(
+        &self,
+        store: &Store,
+        state: &State,
+        windows: &[krnl_sync::profile::VerifiedBlobWindow<'_>],
+        fence: &krnl_sync::profile::BlobPolicyFence<'_>,
+    ) -> Result<()> {
+        self.stage_attachment_window(store, state, windows, fence)
+    }
+
     fn stage_blob_part(
         &self,
         store: &Store,
@@ -850,6 +926,16 @@ impl ProfilePolicy for Policy {
         bytes: &[u8],
     ) -> Result<()> {
         self.stage_attachment(store, blob, Some((offset, bytes)))?;
+        Ok(())
+    }
+
+    fn check_capture_projection(&self, read: &Read<'_>, projection: Hash32) -> Result<()> {
+        let projected: Option<String> = read
+            .conn()
+            .prepare_cached("select value from meta where key = ?1")?
+            .query_row([CAPTURE_PROJECTION], |row| row.get(0))
+            .optional()?;
+        ensure!(projected.as_deref() == Some(&projection.hex()), "signed capture policy has not been projected");
         Ok(())
     }
 
@@ -883,39 +969,38 @@ impl Policy {
         let mut pending = self.pending.lock().unwrap();
         pending.writes.merge(writes);
         let mut settlement_workspace = None;
+        let mut projected = None;
         if let Some(manifest) = app.store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? {
-            let state = signed_state(&profile, &manifest.workspace)?;
+            let snapshot = profile.capture_snapshot()?.context("signed scope policy is not ready")?;
+            let state = snapshot.state();
+            ensure!(
+                state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == manifest.workspace.id()),
+                "signed scope policy belongs to another workspace"
+            );
             if state.waiting.is_empty() && state.shared_controls().is_some() {
-                let (pin, workspace) = authority(&state)?;
+                let (pin, workspace) = authority(state)?;
                 if pin.device == profile.device.id().0 .0 {
                     if pending.settlement_pin != Some(pin) {
                         app.store.write(|w| number_settlement::seed(w, workspace))?;
                         pending.settlement_pin = Some(pin);
                     }
-                    settlement_workspace = Some(manifest.workspace);
+                    settlement_workspace = Some(manifest.workspace.clone());
                 }
-                if pending.heads != state.heads {
-                    let retired_local = state.devices.get(&profile.device.id()).and_then(|device| device.removed_by);
-                    let removals: BTreeSet<_> = state
-                        .removals
-                        .values()
-                        .flatten()
-                        .chain(state.controls.retired_agents.values())
-                        .copied()
-                        .chain(retired_local)
-                        .collect();
-                    let mut removal_times = BTreeMap::new();
-                    if !removals.is_empty() {
-                        for entry in profile.entries()?.into_iter().filter(|entry| removals.contains(&entry.hash())) {
-                            removal_times.insert(entry.hash(), entry.open()?.at_ms);
-                        }
-                    }
-                    let (_, writes) =
-                        app.store.write_tracked(|w| project_policy(w, &state, profile.device.id(), &removal_times))?;
+                let projection = snapshot.projection();
+                if pending.projection != Some(projection) {
+                    let (_, writes) = app.store.write_tracked(|w| {
+                        project_policy(w, state, profile.device.id(), snapshot.removal_times())?;
+                        w.conn().execute(
+                            "insert or replace into meta (key, value) values (?1, ?2)",
+                            (CAPTURE_PROJECTION, projection.hex()),
+                        )?;
+                        Ok(())
+                    })?;
                     pending.writes.merge(writes);
-                    pending.heads = state.heads;
+                    pending.projection = Some(projection);
                 }
             }
+            projected = Some((manifest.workspace, snapshot));
         }
         loop {
             if app.store.read(|read| Ok(read.pending_sync_dirty_v2(1)?.is_empty()))? {
@@ -926,7 +1011,13 @@ impl Policy {
                 if let Some(workspace) = &settlement_workspace {
                     number_settlement::enqueue(w, workspace.id(), &dirty)?;
                 }
-                refresh(w, &dirty, &profile, &app)
+                refresh(
+                    w,
+                    &dirty,
+                    projected.as_ref().map(|(workspace, snapshot)| (workspace, snapshot.as_ref())),
+                    profile.device.id(),
+                    &app,
+                )
             })?;
             pending.writes.merge(writes);
         }
@@ -953,13 +1044,71 @@ fn project_policy(
     folder_access::project_folders(w, state, workspace)
 }
 
-fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App) -> Result<()> {
-    if dirty.iter().any(|(_, row)| row.table() == Table::Folders) {
-        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
-            let state = signed_state(profile, &manifest.workspace)?;
-            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
-                folder_access::project_folder(w, &state, manifest.workspace.id(), row.id())?;
+fn project_dirty_agent_aliases(
+    w: &Write,
+    state: &State,
+    workspace: &str,
+    dirty: &[(i64, TypedRowId)],
+    removal_times: &BTreeMap<Hash32, u64>,
+) -> Result<()> {
+    let aliases = &state.controls.agent_aliases;
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    w.project_locally(|w| {
+        for (_, row) in dirty {
+            match row.table() {
+                Table::Issues => {
+                    let Some(issue) = w.get(Table::Issues, row.id())? else { continue };
+                    let target = issue.get("assigneeId").and_then(Value::as_str).and_then(|id| aliases.get(id));
+                    if let Some((target, _)) =
+                        target.filter(|_| !matches!(crate::functions::str_of(&issue, "status"), "done" | "canceled"))
+                    {
+                        w.patch(
+                            Table::Issues,
+                            row.id(),
+                            crate::functions::fields(json!({"assigneeId":target,"claim":null})),
+                        )?;
+                    }
+                }
+                Table::Members => {
+                    if let Some((target, hash)) = aliases.get(row.id()) {
+                        crate::functions::project_signed_agent_alias(w, workspace, row.id(), target)?;
+                        let at = *removal_times.get(hash).context("signed alias retirement time is missing")?;
+                        crate::functions::project_signed_agent_retirement(w, workspace, row.id(), at)?;
+                    } else if let Some(member) = w.get(Table::Members, row.id())? {
+                        let target = member
+                            .get("agent")
+                            .and_then(|agent| agent["hostId"].as_str())
+                            .and_then(|id| aliases.get(id));
+                        if let Some((target, _)) = target {
+                            let mut agent = member["agent"].clone();
+                            agent["hostId"] = json!(target);
+                            w.patch(Table::Members, row.id(), crate::functions::fields(json!({"agent":agent})))?;
+                        }
+                    }
+                }
+                _ => {}
             }
+        }
+        Ok(())
+    })
+}
+
+fn refresh(
+    w: &Write,
+    dirty: &[(i64, TypedRowId)],
+    signed: Option<(&TypedRowId, &CaptureSnapshot)>,
+    local: krnl_identity::DeviceId,
+    app: &App,
+) -> Result<()> {
+    if let Some((workspace, snapshot)) = signed {
+        let state = snapshot.state();
+        if state.waiting.is_empty() && state.shared_controls().is_some() {
+            project_dirty_agent_aliases(w, state, workspace.id(), dirty, snapshot.removal_times())?;
+        }
+        for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
+            folder_access::project_folder(w, state, workspace.id(), row.id())?;
         }
     }
     if dirty.iter().any(|(_, row)| row.table() == Table::Runs) {
@@ -971,18 +1120,17 @@ fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App)
             }
             Ok(())
         })?;
-        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
-            let state = signed_state(profile, &manifest.workspace)?;
-            if state
+        if signed.is_some_and(|(_, snapshot)| {
+            snapshot
+                .state()
                 .shared_controls()
                 .and_then(|controls| controls.authority)
-                .is_some_and(|pin| pin.device == profile.device.id())
-            {
-                let ctx = Ctx::new(app, &app.identity);
-                for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
-                    if let Some(run) = w.get(Table::Runs, row.id())? {
-                        crate::functions::reconcile_run_mentions(&ctx, w, &run)?;
-                    }
+                .is_some_and(|pin| pin.device == local)
+        }) {
+            let ctx = Ctx::new(app, &app.identity);
+            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
+                if let Some(run) = w.get(Table::Runs, row.id())? {
+                    crate::functions::reconcile_run_mentions(&ctx, w, &run)?;
                 }
             }
         }
@@ -1044,9 +1192,8 @@ fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App)
                 drop_doc_links(w, &id)?;
             }
         }
-        if let Some(manifest) = doc_content::active_sync_manifest(w)?.filter(|_| !placements.is_empty()) {
-            let state = signed_state(profile, &manifest.workspace)?;
-            let resolve = |place: &crate::access::Place| doc_scope(w, &state, &manifest.workspace, place);
+        if let Some((workspace, snapshot)) = signed {
+            let resolve = |place: &crate::access::Place| doc_scope(w, snapshot.state(), workspace, place);
             let mut seen = BTreeSet::new();
             for mut location in placements {
                 let mut parent = location.row_id.clone();
@@ -1097,6 +1244,7 @@ mod tests;
 mod authority_transport;
 mod backup_authority;
 mod blobs;
+pub use blobs::AttachmentStatus;
 mod folder_access;
 mod github_import;
 mod github_link;
@@ -1105,6 +1253,7 @@ pub(crate) use github_webhook::ingest_verified_github;
 mod knowledge_import;
 mod knowledge_moves;
 mod number_settlement;
+mod places;
 mod policy_commands;
 mod release_feeds;
 mod release_links;

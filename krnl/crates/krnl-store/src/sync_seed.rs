@@ -18,6 +18,7 @@ use crate::{Read, Write, SYNC_CAPTURE_MIGRATION};
 
 mod archive_people;
 mod deleted_source;
+mod native_people;
 pub use archive_people::ArchivePersonPin;
 
 pub(crate) const MIGRATION: Migration = Migration {
@@ -48,11 +49,13 @@ pub struct BaselineManifestV2 {
     pub pages: Vec<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     people: Vec<ArchivePersonPin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    native_users: Vec<TypedRowId>,
 }
 
 impl BaselineManifestV2 {
     pub fn new(workspace: TypedRowId, import: Option<ImportOrigin>, pages: Vec<[u8; 32]>) -> Self {
-        Self { format: FORMAT, workspace, import, pages, people: Vec::new() }
+        Self { format: FORMAT, workspace, import, pages, people: Vec::new(), native_users: Vec::new() }
     }
 
     pub fn digest(&self, sha256: BaselineSha256) -> Result<[u8; 32]> {
@@ -61,7 +64,10 @@ impl BaselineManifestV2 {
     }
 
     fn validate(&self) -> Result<()> {
-        self.validate_archive_people()?;
+        if !self.native_people_format() {
+            self.validate_archive_people()?;
+        }
+        self.validate_native_people()?;
         ensure!(self.workspace.table() == Table::Workspaces, "invalid baseline workspace");
         ensure!(!self.pages.is_empty() && u32::try_from(self.pages.len()).is_ok(), "invalid baseline page count");
         Ok(())
@@ -108,7 +114,7 @@ impl BaselinePageV2 {
 
 fn manifest_format<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
     let format = u16::deserialize(deserializer)?;
-    if matches!(format, FORMAT | archive_people::ARCHIVE_PEOPLE_FORMAT) {
+    if matches!(format, FORMAT | archive_people::ARCHIVE_PEOPLE_FORMAT | native_people::NATIVE_PEOPLE_FORMAT) {
         Ok(format)
     } else {
         Err(serde::de::Error::custom(format!("unsupported baseline manifest format {format}")))

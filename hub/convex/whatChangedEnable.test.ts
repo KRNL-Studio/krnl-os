@@ -1,6 +1,8 @@
 // KOB-8 step 4: Enable releases. KRNL OS makes the product and the token in what changed? for a project, on the
 // real engine, against a stand-in what changed? that checks the assertion the way lib/server/krnl-provision.ts
 // does (tests/helpers/provision-standin.mjs). WorkOS is a stand-in too.
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { ConvexError } from 'convex/values';
 import { decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
 import postgres from 'postgres';
@@ -1282,4 +1284,87 @@ test('a later try that fails books the next, and keeps going until one works', a
   expect(await openEnables(w)).toEqual([]);
   expect(w.standin.liveTokens()).toEqual([]);
   vi.useRealTimers();
+});
+
+test('a completed hosted enable replays after losing the caller reply and restarting the worker', async () => {
+  const w = await world();
+  const args = enableArgs(w, { operationId: 'hosted-enable-replay-0001' });
+  await expect(w.asha.action(api.whatChanged.enable, args).then(() => {
+    throw new Error('caller reply was lost');
+  })).rejects.toThrow('caller reply was lost');
+
+  const old = await w.stored();
+  const credential = old.credential;
+  const input = JSON.stringify({
+    schema: w.t.schema,
+    identity: { issuer: 'test', subject: PEOPLE.asha.sub, tokenIdentifier: 'test|' + PEOPLE.asha.sub },
+    args,
+  });
+  // Run a fresh process against the same fixture database. There is no provider
+  // in that process, so any attempted provider request is a test failure.
+  const script = `
+    import postgres from 'postgres';
+    import { withEngineConfig, newRoot, runAction } from './server/engine/runtime.ts';
+    import { moduleLoaders } from './server/modules.ts';
+    const { schema, identity, args } = JSON.parse(process.argv[1]);
+    const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres');
+    globalThis.fetch = async () => { throw new Error('A replay made a provider request'); };
+    try {
+      const reply = await withEngineConfig({
+        sql, schema, modules: moduleLoaders(), topicSecret: 'test-secret', notify: async () => {},
+      }, () => runAction(newRoot(identity), { component: '', udfPath: 'whatChanged:enable' }, args));
+      process.stdout.write(JSON.stringify(reply));
+    } finally {
+      await sql.end();
+    }
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath,
+    ['--import', 'tsx', '--input-type=module', '-e', script, input], { timeout: 30_000 });
+  expect(JSON.parse(stdout)).toEqual({
+    productId: old.productId, slug: old.slug, publicUrl: CHANGES + '/' + old.slug, notice: null,
+  });
+  expect((await w.stored()).credential).toBe(credential);
+  expect(w.standin.tokens).toHaveLength(1);
+  expect(commands(w.standin)).toEqual(['product.enable']);
+  expect((await refusal(w.asha.action(api.whatChanged.enable, { ...args, slug: 'different' }))).code).toBe('bad_request');
+  expect(commands(w.standin)).toEqual(['product.enable']);
+});
+
+test('losing the provider enable reply fences that operation ID after compensation', async () => {
+  const w = await world();
+  const args = enableArgs(w, { operationId: 'hosted-enable-interrupted-01' });
+  cut(w, 'product.enable', 'after');
+  expect((await refusal(w.asha.action(api.whatChanged.enable, args))).code).toBe('service_unreachable');
+  expect((await refusal(w.asha.action(api.whatChanged.enable, args))).code).toBe('enable_ended');
+  expect(commands(w.standin)).toEqual(['product.enable', 'token.revoke']);
+  expect(w.standin.liveTokens()).toEqual([]);
+});
+
+test('a hosted unlink with a lost revoke reply keeps its exact reply and a sealed reconciliation request', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  const link = await w.stored();
+  cut(w, 'token.revoke', 'after');
+  const args = { projectId: w.projectId, operationId: 'hosted-unlink-replay-0001', productId: link.productId };
+  const first = await w.asha.action(api.whatChanged.unlink, args);
+  expect(first).toMatchObject({ revoked: false, notice: expect.stringContaining('could not be revoked') });
+  expect(await w.stored()).toBeUndefined();
+  expect(await w.asha.action(api.whatChanged.unlink, args)).toEqual(first);
+  expect(commands(w.standin)).toEqual(['product.enable', 'token.revoke']);
+  const saved = () => w.t.run(async (ctx) => (await ctx.db.query('releaseCommandAttempts').withIndex(
+    'by_workspaceId', (q: any) => q.eq('workspaceId', w.workspaceId),
+  ).collect()).find((row: any) => row.operationId === args.operationId));
+  expect((await saved())?.reply).toMatchObject({ state: 'done', result: first, reconciliation: {
+    projectId: w.projectId, link: { credential: link.credential }, tries: 0,
+  } });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(Date.now() + 5 * 60_000 + 1000);
+    await w.t.withEngine(() => runDueJobs());
+    expect((await saved())?.reply).toEqual({ state: 'done', result: first });
+    expect(await w.asha.action(api.whatChanged.unlink, args)).toEqual(first);
+    expect(commands(w.standin)).toEqual(['product.enable', 'token.revoke', 'token.revoke']);
+  } finally {
+    vi.useRealTimers();
+  }
 });

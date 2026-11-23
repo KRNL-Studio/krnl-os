@@ -40,6 +40,23 @@ def prove(run, admitted):
         page = a.rpc("mutation", "docs:create", {
             "workspaceId": workspace, "projectId": project, "folderId": folder, "title": "Private page",
         })
+        channel = a.rpc("mutation", "channels:create", {
+            "workspaceId": workspace, "projectId": project, "folderId": folder, "name": "private-channel",
+        })
+        secret_body = "The restricted channel baseline body"
+        root = a.rpc("mutation", "messages:send", {"channelId": channel, "body": secret_body})
+        reply = a.rpc("mutation", "messages:send", {
+            "channelId": channel, "parentId": root, "body": "The private reply",
+        })
+        database = a.rpc("mutation", "databases:create", {
+            "workspaceId": workspace, "projectId": project, "folderId": folder, "name": "Private database",
+            "properties": [{"id": "title", "name": "Name", "type": "title"}],
+        })
+        private_form = "Restricted form name stays in the folder"
+        a.rpc("mutation", "databaseForms:save", {
+            "databaseId": database, "name": private_form, "defaults": {}, "thankYou": "Sent",
+            "fields": [{"propertyId": "title", "label": "Name", "help": "", "required": True}],
+        })
         public = issue(a, project, "Public issue")
 
         opted_in(harness, a)
@@ -52,21 +69,41 @@ def prove(run, admitted):
         eventually("both cores caught up", lambda left: all(
             status(core, left)["state"] == "up_to_date" for core in (a, b)
         ), harness.timeout)
+        eventually("public issue reached the second core", lambda _: issue_row(b, public), harness.timeout)
         require(issue_row(b, public)["title"] == issue_row(a, public)["title"], "the public positive control did not arrive")
         workspace_args = {"workspaceId": workspace}
         names = lambda core: {row["name"] for row in core.rpc("query", "workspaces:get", workspace_args)["folders"]}
         contents = lambda core: core.rpc("query", "folders:contents", {"projectId": project})
+        chat = lambda core: core.rpc("query", "messages:thread", {"rootId": root})
         require("Private plans" in names(a), "source lost the folder")
+        require(secret_body in json.dumps(chat(a)), "source lost the private thread")
         if admitted:
+            eventually("private issue and thread reached the paired owner", lambda _: (
+                issue_row(b, private) and secret_body in json.dumps(chat(b))
+            ), harness.timeout)
             require(names(a) == names(b), "the owner device did not receive the restricted folder name")
             require(issue_row(b, private)["title"] == issue_row(a, private)["title"], "the owner device did not get the issue")
             require(b.rpc("query", "docs:get", {"docId": page})["doc"]["title"] == "Private page",
                     "the owner device did not get the private page")
+            require(chat(a) == chat(b), "the paired owner did not receive the channel thread")
+            forms = b.rpc("query", "databaseForms:list", {"databaseId": database})
+            require(private_form in json.dumps(forms), "the paired owner did not receive the form definition")
         else:
             require("Private plans" not in names(b), "the unentitled device learned the private folder name")
             require(issue_row(b, private) is None, "the unentitled device read the private issue or its title")
             require("Private issue" not in json.dumps(contents(b)) and "Private page" not in json.dumps(contents(b)),
                     "a private title entered the unentitled device's folder listing")
+            require(b.rpc("query", "messages:channel", {"channelId": channel}) is None,
+                    "the unentitled device could read the restricted channel")
+            require(secret_body not in json.dumps(chat(b)), "the unentitled device could read the private thread")
+            people = b.rpc("query", "members:list", {"workspaceId": workspace})
+            require(private_form not in json.dumps(people), "a form actor disclosed a restricted form name")
+            require(all(isinstance(item["member"].get("name"), str) for item in people),
+                    "a private form actor broke the directory display name contract")
+            source_people = a.rpc("query", "members:list", {"workspaceId": workspace})
+            actor, = (item["member"] for item in source_people if private_form in item["member"]["name"])
+            replica_actor, = (item["member"] for item in people if item["member"]["_id"] == actor["_id"])
+            require(replica_actor["name"] == "Form submission", "the private form actor needs a neutral display name")
 
         probe = harness.profile_state
         for core, expected in ((a, 1), (b, int(admitted))):
@@ -78,6 +115,9 @@ def prove(run, admitted):
         for table, row_id in (("folders", folder), ("issues", private), ("docs", page)):
             ((count,),) = probe.query(b.db, table, b._key, harness.timeout, row_id)
             require(int(count) == int(admitted), "restricted row presence differed from the signed audience")
+        for message in (root, reply):
+            require(probe.admitted_message(b, message, harness.timeout) == int(admitted),
+                    "restricted message admission differed from the signed audience")
         return "ordinary reads, stored rows and held keys match the signed audience"
 
 

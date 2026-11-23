@@ -1,5 +1,5 @@
 //! Translate explicit app grants and workspace roles into effective signed scope policies.
-use super::*;
+use super::{policy_commands::SavedPolicy, *};
 use krnl_identity::{GrantLevels, Hash32, MemberGrants, ScopePolicy, UserId};
 use krnl_sync::profile::MemberAccessChange;
 
@@ -114,7 +114,7 @@ pub(super) fn inherited_folder_right(
     }
 }
 
-fn effective_policies(
+pub(super) fn effective_policies(
     r: &Read,
     state: &State,
     user: UserId,
@@ -180,18 +180,7 @@ fn draft_access(
         let (_, user_row) = human_target(w, workspace, &args)?;
         let user = signed_user(state, &user_row)?;
         let after = find_grant(w, member_id, project)?.map(|row| Perms::of(&row["perms"])).transpose()?;
-        let perms = after.unwrap_or(Perms::NONE);
-        ensure!(
-            before.unwrap_or(Perms::NONE).agents == perms.agents,
-            AppError::app("unavailable", "Shared agent access has no signed scope")
-        );
-        let levels = levels(perms)?;
-        let mut grants = app_grants(state, user).cloned().unwrap_or_else(|| original_grants(state, user));
-        if let Some(project) = project {
-            grants.projects.insert(project.to_owned(), levels);
-        } else {
-            grants.workspace = Some(levels);
-        }
+        let grants = changed_grants(state, user, project, before.unwrap_or(Perms::NONE), after.unwrap_or(Perms::NONE))?;
         Ok((user, None, grants))
     })
 }
@@ -206,58 +195,70 @@ fn draft_role(
     let (user, role) = check_role_change(ctx, workspace, actor, args)?;
     let user = signed_user(state, &user)?;
     let before = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?.role;
-    let grants = app_grants(state, user).cloned().unwrap_or_else(|| original_grants(state, user));
-    Ok((user, (before != role).then_some(role), grants))
+    Ok((user, (before != role).then_some(role), role_grants(state, user)))
 }
 
-impl SyncHost {
-    pub(super) fn change_member_access(
-        &self,
-        app: &App,
-        peer: EndpointId,
-        epoch: u64,
-        path: &str,
-        op: Option<&str>,
-        args: Value,
-    ) -> AppResult<Value> {
-        let mut owner = None;
-        self.sync
-            .author_member_access(|state| {
-                let Some(caller) = self.authorize_policy_caller(app, state, peer, epoch, path, op)? else {
-                    return Ok(None);
-                };
-                let operation = op.map(|op| {
-                    Hash32::of(format!("krnl/member-access/3/{}/{path}/{op}", caller.receipt_owner).as_bytes())
-                });
-                owner = Some(caller.receipt_owner);
-                if operation.is_some_and(|id| state.controls.access_operations.contains(&id)) {
-                    return Ok(None);
-                }
-                let ctx = Ctx::new(app, &app.identity).with_signed_user(caller.row);
-                let (user, role, grants) = if path == ROLE_PATH {
-                    draft_role(state, &ctx, caller.workspace, caller.row, args)?
-                } else {
-                    draft_access(state, &ctx, caller.workspace, caller.row, args)?
-                };
-                let member = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?;
-                let after = role.unwrap_or(member.role);
-                let authority = state.controls.authority.ok_or_else(authority_unavailable)?;
-                let retains_authority_role =
-                    if member.role == Role::Owner { after == Role::Owner } else { after.can_admin() };
-                ensure!(
-                    retains_authority_role
-                        || state.devices.get(&authority.device).is_none_or(|device| device.card.user != user),
-                    AppError::app("unavailable", "Hand off authority before lowering its role")
-                );
-                let policies = app.store.read(|r| effective_policies(r, state, user, after, &grants))?;
-                Ok(Some(MemberAccessChange { user, role, grants, policies, operation }))
-            })
-            .map_err(crate::rpc::app_error)?;
-        self.policy.publish(Scopes::default())?;
-        if let Some(owner) = owner {
-            save_member_change(app, MemberChange::default(), &owner, path, op)?;
+#[derive(Serialize, Deserialize)]
+pub(super) struct MemberPolicy {
+    user: UserId,
+    role: Option<Role>,
+    grants: MemberGrants,
+    policies: Vec<SavedPolicy>,
+}
+
+impl MemberPolicy {
+    pub(super) fn signed(self, operation: Hash32) -> MemberAccessChange {
+        MemberAccessChange {
+            user: self.user,
+            role: self.role,
+            grants: self.grants,
+            policies: self.policies.into_iter().map(Into::into).collect(),
+            operation: Some(operation),
         }
-        Ok(Value::Null)
+    }
+}
+
+pub(super) fn plan(
+    state: &State,
+    ctx: &Ctx,
+    workspace: &str,
+    actor: &str,
+    path: &str,
+    args: Value,
+) -> Result<MemberPolicy> {
+    let (user, role, grants) = if path == ROLE_PATH {
+        draft_role(state, ctx, workspace, actor, args)?
+    } else {
+        draft_access(state, ctx, workspace, actor, args)?
+    };
+    finish_plan(state, ctx, user, role, grants)
+}
+
+fn finish_plan(
+    state: &State,
+    ctx: &Ctx,
+    user: UserId,
+    role: Option<Role>,
+    grants: MemberGrants,
+) -> Result<MemberPolicy> {
+    let member = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?;
+    let after = role.unwrap_or(member.role);
+    check_authority_role(state, user, member.role, after)?;
+    let policies = ctx.app.store.read(|r| effective_policies(r, state, user, after, &grants))?;
+    Ok(MemberPolicy { user, role, grants, policies: policies.into_iter().map(Into::into).collect() })
+}
+
+pub(super) fn role_grants(state: &State, user: UserId) -> MemberGrants {
+    app_grants(state, user).cloned().unwrap_or_else(|| original_grants(state, user))
+}
+
+pub(super) fn check_authority_role(state: &State, user: UserId, before: Role, after: Role) -> AppResult<()> {
+    let authority = state.controls.authority.ok_or_else(authority_unavailable)?;
+    let retaining = if before == Role::Owner { after == Role::Owner } else { after.can_admin() };
+    if retaining || state.devices.get(&authority.device).is_none_or(|device| device.card.user != user) {
+        Ok(())
+    } else {
+        Err(AppError::app("unavailable", "Hand off authority before lowering its role"))
     }
 }
 
@@ -295,4 +296,65 @@ pub(super) fn project(w: &Write, state: &State, workspace: &str, member: &str, u
         }
     }
     Ok(true)
+}
+
+pub(super) fn plan_agent_policy(
+    state: &State,
+    ctx: &Ctx,
+    actor: &str,
+    agent: &Doc,
+    action: &str,
+    args: &Value,
+) -> Result<(MemberPolicy, super::policy_commands::PermissionReply)> {
+    use crate::functions::agent_api::{self, SignedMemberChange};
+
+    let (change, result) =
+        trial_member_change(ctx, actor, |w| Ok(agent_api::trial_member_policy(ctx, w, agent, action, args)?))?;
+    let principal = |target: &Doc| {
+        let row = target
+            .get("userId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::app("unavailable", "This member has no signed principal"))?;
+        signed_user(state, row)
+    };
+    let (user, role, grants, targets, owner_required) = match change {
+        SignedMemberChange::Role { target, role } => {
+            let user = principal(&target)?;
+            let before = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?.role;
+            (
+                user,
+                (before != role).then_some(role),
+                role_grants(state, user),
+                vec![user],
+                before == Role::Owner || role == Role::Owner,
+            )
+        }
+        SignedMemberChange::Access { target, project, before, after } => {
+            let user = principal(&target)?;
+            let grants = changed_grants(state, user, project.as_deref(), before, after)?;
+            (user, None, grants, Vec::new(), false)
+        }
+    };
+    Ok((
+        finish_plan(state, ctx, user, role, grants)?,
+        super::policy_commands::PermissionReply::new(result, targets, owner_required),
+    ))
+}
+
+fn changed_grants(
+    state: &State,
+    user: UserId,
+    project: Option<&str>,
+    before: Perms,
+    after: Perms,
+) -> Result<MemberGrants> {
+    ensure!(before.agents == after.agents, AppError::app("unavailable", "Shared agent access has no signed scope"));
+    let levels = levels(after)?;
+    let mut grants = role_grants(state, user);
+    if let Some(project) = project {
+        grants.projects.insert(project.to_owned(), levels);
+    } else {
+        grants.workspace = Some(levels);
+    }
+    Ok(grants)
 }

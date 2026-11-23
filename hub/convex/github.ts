@@ -11,7 +11,7 @@ import { projectFor } from './agentApi';
 import { agentMember, caller, type Caller } from './lib/agentCaller';
 import { takeVisible } from './lib/scan';
 import { dropRepo } from './lib/releaseFeeds';
-import { forwardToReleases } from './releaseFeeds';
+import { forwardToReleases, rememberGithubRelease } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
 import { issueAt } from './lib/issueKeys';
 import { hadKey, projectsWithKey, workspaceProjects } from './lib/projectKeys';
@@ -21,12 +21,15 @@ import {
   githubConfig,
   gh,
   hasDoneWhen,
+  GITHUB_INTERRUPTED,
+  GitHubExchangeInterrupted,
   installationToken,
   issueKeys,
   pullKeys,
   signState,
   type Digest,
   type GitHubRepo,
+  type GitHubConfig,
 } from './lib/github';
 import { sha256 } from './keys';
 /* GitHub in Atlas (docs/github.md): connecting repositories to projects, linking pull requests
@@ -93,6 +96,102 @@ const strayOut = v.object({
 // One row per repository, and a project's repositories are few: dismissed ones are hidden, not deleted.
 const STRAYS_SHOWN = 20;
 
+const connectionFor = (ctx: QueryCtx, projectId: Id<'projects'>, memberId: Id<'members'>) =>
+  ctx.db.query('githubConnectionAttempts').withIndex('by_projectId_and_memberId', (q) =>
+    q.eq('projectId', projectId).eq('memberId', memberId)).unique();
+
+const setupScope = { workspaceId: v.string(), memberId: v.string(), projectId: v.string(), exchange: v.string() };
+const setupOutcome = v.union(v.literal('started'), v.literal('interrupted'), v.literal('connected'));
+
+async function authorisedSetup(ctx: MutationCtx, a: { workspaceId: string; memberId: string; projectId: string }) {
+  const projectId = ctx.db.normalizeId('projects', a.projectId);
+  const memberId = ctx.db.normalizeId('members', a.memberId);
+  const project = projectId ? await liveProject(ctx, projectId) : null;
+  const member = memberId ? await ctx.db.get('members', memberId) : null;
+  if (!project || !member || member.removed || !isAdmin(member) || project.workspaceId !== a.workspaceId
+    || member.workspaceId !== project.workspaceId) fail('forbidden', 'Only an owner or admin can connect GitHub');
+  return { project, member };
+}
+
+export const beginSetupExchange = internalMutation({
+  args: setupScope,
+  returns: setupOutcome,
+  handler: async (ctx, a) => {
+    const { project, member } = await authorisedSetup(ctx, a);
+    const prior = await connectionFor(ctx, project._id, member._id);
+    if (prior?.exchange === a.exchange) {
+      if (prior.outcome === 'connected') return 'connected' as const;
+      return 'interrupted' as const;
+    }
+    const values = { exchange: a.exchange, outcome: 'started' as const, changedAt: Date.now() };
+    if (prior) await ctx.db.patch('githubConnectionAttempts', prior._id, values);
+    else await ctx.db.insert('githubConnectionAttempts', { projectId: project._id, memberId: member._id, ...values });
+    return 'started' as const;
+  },
+});
+
+export const finishSetupExchange = internalMutation({
+  args: { ...setupScope, interrupted: v.boolean() },
+  handler: async (ctx, a) => {
+    const { project, member } = await authorisedSetup(ctx, a);
+    const prior = await connectionFor(ctx, project._id, member._id);
+    if (prior?.exchange !== a.exchange || prior.outcome !== 'started') return;
+    if (a.interrupted)
+      await ctx.db.patch('githubConnectionAttempts', prior._id, { outcome: 'interrupted', changedAt: Date.now() });
+    else if (prior.installation)
+      await ctx.db.patch('githubConnectionAttempts', prior._id, { outcome: undefined, exchange: undefined });
+    else
+      await ctx.db.delete('githubConnectionAttempts', prior._id);
+  },
+});
+
+export const recordInstallationExchange = internalMutation({
+  args: {
+    projectId: v.id('projects'), id: v.string(),
+    phase: v.union(v.literal('started'), v.literal('interrupted'), v.literal('finished')),
+    caller: v.optional(v.object(caller)),
+  },
+  handler: async (ctx, { projectId, id, phase, caller: c }) => {
+    const { me } = await managed(ctx, projectId, await agentMember(ctx, c));
+    const owner = c ? await deciderFor(ctx, me, 'decide') : me;
+    const prior = await connectionFor(ctx, projectId, owner._id);
+    if (phase === 'started') {
+      const installation = { id, interrupted: false, startedAt: Date.now() };
+      if (prior) await ctx.db.patch('githubConnectionAttempts', prior._id, { installation });
+      else await ctx.db.insert('githubConnectionAttempts', {
+        projectId, memberId: owner._id, installation, changedAt: Date.now(),
+      });
+    } else if (prior?.installation?.id === id) {
+      if (phase === 'interrupted')
+        await ctx.db.patch('githubConnectionAttempts', prior._id, { installation: { ...prior.installation, interrupted: true } });
+      else if (prior.outcome)
+        await ctx.db.patch('githubConnectionAttempts', prior._id, { installation: undefined });
+      else
+        await ctx.db.delete('githubConnectionAttempts', prior._id);
+    }
+  },
+});
+
+async function tokenForProject(
+  ctx: ActionCtx, projectId: Id<'projects'>, c: GitHubConfig, installationId: number, by?: Caller,
+) {
+  const args = { projectId, id: crypto.randomUUID(), ...(by ? { caller: by } : {}) };
+  const record = (phase: 'started' | 'interrupted' | 'finished') =>
+    ctx.runMutation(internal.github.recordInstallationExchange, { ...args, phase });
+  await record('started');
+  let token: string;
+  try {
+    token = await installationToken(c, installationId);
+  } catch (error) {
+    const interrupted = error instanceof GitHubExchangeInterrupted;
+    await record(interrupted ? 'interrupted' : 'finished');
+    if (interrupted) return fail('github_connection_interrupted', GITHUB_INTERRUPTED);
+    throw error;
+  }
+  await record('finished');
+  return token;
+}
+
 /** What a project has connected, and, for those who manage it, the GitHub accounts Atlas is installed on. */
 export const forProject = query({
   args: { projectId: v.id('projects') },
@@ -101,6 +200,7 @@ export const forProject = query({
     v.object({
       configured: v.boolean(),
       canManage: v.boolean(),
+      connectionInterrupted: v.optional(v.literal(true)),
       repos: v.array(repoOut),
       installations: v.array(
         v.object({ installationId: v.number(), account: v.string(), accountType: v.string(), suspended: v.boolean() }),
@@ -123,6 +223,12 @@ export async function forProjectFor(ctx: QueryCtx, projectId: Id<'projects'>, as
   // In a run nobody decides, so the page reads as a viewer's.
   const decider = as ? await deciderFor(ctx, as, 'decide').catch(() => null) : r.me;
   const canManage = !!decider && isAdmin(decider);
+  const connection = canManage && !as ? await connectionFor(ctx, projectId, r.me._id) : null;
+  const at = Date.now();
+  const installation = connection?.installation;
+  const interrupted = connection?.outcome === 'interrupted'
+    || (connection?.outcome === 'started' && at - connection.changedAt >= 120_000)
+    || (installation && (installation.interrupted || at - installation.startedAt >= 30_000));
   const all = await installations(ctx, r.project.workspaceId);
   const strays = canManage
     ? await ctx.db
@@ -133,6 +239,7 @@ export async function forProjectFor(ctx: QueryCtx, projectId: Id<'projects'>, as
   return {
     configured: githubConfig() !== null,
     canManage,
+    ...(interrupted ? { connectionInterrupted: true as const } : {}),
     repos: (await projectRepos(ctx, projectId)).map((x) => ({
       _id: x._id,
       fullName: x.fullName,
@@ -190,6 +297,7 @@ export const saveInstallation = internalMutation({
     installationId: v.number(),
     account: v.string(),
     accountType: v.string(),
+    setup: v.optional(v.object({ projectId: v.string(), exchange: v.string() })),
   },
   returns: v.null(),
   handler: async (ctx, a) => {
@@ -198,6 +306,15 @@ export const saveInstallation = internalMutation({
     const me = memberId ? await ctx.db.get('members', memberId) : null;
     if (!workspaceId || !me || me.workspaceId !== workspaceId || me.removed || !isAdmin(me))
       fail('forbidden', 'Only an owner or admin can connect GitHub');
+    if (a.setup) {
+      const { project } = await authorisedSetup(ctx, { ...a, projectId: a.setup.projectId });
+      const attempt = await connectionFor(ctx, project._id, me._id);
+      if (attempt?.exchange !== a.setup.exchange || attempt.outcome !== 'started')
+        fail('github_connection_interrupted', GITHUB_INTERRUPTED);
+      await ctx.db.patch('githubConnectionAttempts', attempt._id, {
+        outcome: 'connected', installation: undefined, changedAt: Date.now(),
+      });
+    }
     const had = await ctx.db
       .query('githubInstallations')
       .withIndex('by_installationId', (q) => q.eq('installationId', a.installationId))
@@ -265,7 +382,7 @@ async function availableFor(ctx: ActionCtx, projectId: Id<'projects'>, by?: Call
     linked: boolean;
   }[] = [];
   for (const i of m.installations) {
-    const token = await installationToken(c, i.installationId);
+    const token = await tokenForProject(ctx, projectId, c, i.installationId, by);
     for (let page = 1; page <= 5; page++) {
       const r = await gh<{ repositories: GitHubRepo[] }>(
         `/installation/repositories?per_page=100&page=${page}`,
@@ -299,7 +416,7 @@ async function linkRepoFor(ctx: ActionCtx, { projectId, installationId, repoId }
   const m = await ctx.runQuery(internal.github.managedInstallations, { projectId, ...(by ? { caller: by } : {}) });
   if (!m.installations.some((i) => i.installationId === installationId))
     fail('forbidden', 'That GitHub account is not connected to this workspace');
-  const token = await installationToken(c, installationId);
+  const token = await tokenForProject(ctx, projectId, c, installationId, by);
   const repo = await gh<GitHubRepo>(`/repositories/${repoId}`, token);
   const saved = await ctx.runMutation(internal.github.saveRepo, {
     ...(by ? { caller: by } : {}),
@@ -699,10 +816,10 @@ export async function dismissProposalsFor(ctx: MutationCtx, ids: Id<'githubPropo
 
 export const importTarget = internalQuery({
   args: { id: v.id('githubRepos'), caller: v.optional(v.object(caller)) },
-  returns: v.object({ installationId: v.number(), fullName: v.string() }),
+  returns: v.object({ projectId: v.id('projects'), installationId: v.number(), fullName: v.string() }),
   handler: async (ctx, { id, caller: c }) => {
     const { repo } = await managedRepo(ctx, id, await agentMember(ctx, c));
-    return { installationId: repo.installationId, fullName: repo.fullName };
+    return { projectId: repo.projectId, installationId: repo.installationId, fullName: repo.fullName };
   },
 });
 
@@ -730,7 +847,7 @@ async function importIssuesFor(ctx: ActionCtx, id: Id<'githubRepos'>, by?: Calle
   if (!c) fail('bad_request', 'GitHub is not set up here yet');
   const as = by ? { caller: by } : {};
   const t = await ctx.runQuery(internal.github.importTarget, { id, ...as });
-  const token = await installationToken(c, t.installationId);
+  const token = await tokenForProject(ctx, t.projectId, c, t.installationId, by);
   let created = 0;
   let skipped = 0;
   let more = false;
@@ -1152,14 +1269,22 @@ async function onRelease(ctx: MutationCtx, d: Extract<Digest, { kind: 'release' 
   const { rows: entries } = await takeVisible(
     ctx.db.query('changelogEntries').withIndex('by_releaseId', (q) => q.eq('releaseId', d.id)),
     50,
-    async (e) => !!(await liveProject(ctx, e.projectId)),
+    async (e) => e.repoId === d.repo.id && !!(await liveProject(ctx, e.projectId)),
   );
+  const identity = ['release', d.repo.id, d.id, d.action,
+    d.action === 'edited' ? [d.tag, d.name, d.notes, d.url, d.prerelease, d.previous ?? [null, null]] : null];
+  const workspaces = new Set([...places.map(({ project }) => project.workspaceId), ...entries.map((entry) => entry.workspaceId)]);
+  const fresh = new Set<Id<'workspaces'>>();
+  for (const workspaceId of workspaces) {
+    if (await rememberGithubRelease(ctx, workspaceId, identity)) fresh.add(workspaceId);
+  }
   if (d.action === 'deleted') {
-    for (const e of entries) await ctx.db.delete('changelogEntries', e._id);
+    for (const e of entries)
+      if (fresh.has(e.workspaceId)) await ctx.db.delete('changelogEntries', e._id);
     return;
   }
   if (d.action === 'edited') {
-    for (const e of entries)
+    for (const e of entries.filter((entry) => fresh.has(entry.workspaceId)))
       await ctx.db.patch('changelogEntries', e._id, {
         tag: d.tag,
         name: d.name,
@@ -1171,7 +1296,7 @@ async function onRelease(ctx: MutationCtx, d: Extract<Digest, { kind: 'release' 
   }
   const already = new Set(entries.map((e) => e.projectId));
   for (const { project } of places) {
-    if (already.has(project._id)) continue;
+    if (!fresh.has(project.workspaceId) || already.has(project._id)) continue;
     const previous = await ctx.db
       .query('changelogEntries')
       .withIndex('by_projectId_and_repoId_and_publishedAt', (q) =>

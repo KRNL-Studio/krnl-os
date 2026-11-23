@@ -83,6 +83,19 @@ pub(crate) fn cleanup_expired_uploads(w: &Write) -> Result<()> {
     Ok(())
 }
 
+/// Reclaim a bounded amount of staging left by a stop after a finish commit. Keep the
+/// session and its storage pointer so retrying finish still returns the committed file.
+pub(crate) fn cleanup_finished_upload_chunks(w: &Write) -> Result<()> {
+    w.conn().execute(
+        "delete from fileUploadChunks where (upload_id, chunk_index) in (
+             select u.id, c.chunk_index from fileUploads u
+             cross join fileUploadChunks c on c.upload_id = u.id where u.storage_id is not null limit 16
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
 struct Start {
     doc: String,
     name: String,
@@ -93,16 +106,15 @@ struct Start {
 
 // TS: hub/server/files.ts:294-297. Extra properties supply no authority and are ignored as today.
 fn parse_start(bytes: &[u8]) -> Result<Start> {
-    let invalid = || error("Invalid upload request (100 MB maximum)", StatusCode::BAD_REQUEST);
+    let invalid = || error("Invalid upload request", StatusCode::BAD_REQUEST);
     let a: Value = serde_json::from_str(&String::from_utf8_lossy(bytes))
         .map_err(|_| error("Invalid upload request", StatusCode::BAD_REQUEST))?;
     let text = |k| a.get(k).and_then(Value::as_str).ok_or_else(invalid);
     let (doc, name, content_type, hash) = (text("docId")?, text("name")?, text("contentType")?, text("sha256")?);
-    let size = a
-        .get("size")
-        .and_then(Value::as_f64)
-        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= ATTACHMENT_MAX_BYTES as f64)
-        .ok_or_else(invalid)? as u64;
+    let size = a.get("size").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 0.0).ok_or_else(invalid)?;
+    if size > ATTACHMENT_MAX_BYTES as f64 {
+        return Err(error("Files must be 100 MiB or smaller.", StatusCode::BAD_REQUEST));
+    }
     let sha256 = if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         hash.to_ascii_lowercase()
     } else if hash.len() == 44
@@ -118,7 +130,7 @@ fn parse_start(bytes: &[u8]) -> Result<Start> {
     } else {
         return Err(error("A SHA-256 digest is required", StatusCode::BAD_REQUEST));
     };
-    Ok(Start { doc: doc.into(), name: name.into(), content_type: content_type.into(), size, sha256 })
+    Ok(Start { doc: doc.into(), name: name.into(), content_type: content_type.into(), size: size as u64, sha256 })
 }
 
 // TS: hub/server/files.ts:298-309. SQLite's single write transaction replaces both advisory locks.

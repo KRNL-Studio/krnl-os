@@ -14,7 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import { LinkPanel, UnlinkQuestion } from './LinkPanel';
-import { changelogAddress, productLabel, validAddress, type LinkedProduct } from './model';
+import { changelogAddress, productLabel, unlinkUnconfirmed, validAddress, type LinkedProduct } from './model';
 
 type Choice = { id: string; name: string; products: { id: string; name: string; slug: string; linkedElsewhere: boolean }[] };
 type Mode = 'new' | 'existing' | 'manual';
@@ -104,7 +104,7 @@ export function EnableDialog({
       toast.success(`Releases are on. The changelog is at ${host}/${made.slug}.`);
       done(made.notice);
     } catch (e) {
-      setError(problem(e, 'Could not enable releases. Nothing was saved. Try again in a moment.'));
+      setError(problem(e, 'Could not confirm whether releases were enabled. Check the project’s releases before trying again.'));
     } finally {
       setBusy(false);
     }
@@ -117,7 +117,7 @@ export function EnableDialog({
       const result = await unlink({ projectId, productId: current.productId });
       done(result.notice);
     } catch (e) {
-      setError(problem(e, 'Could not unlink this product.'));
+      setError(problem(e, unlinkUnconfirmed));
     } finally {
       setBusy(false);
     }

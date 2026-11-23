@@ -52,35 +52,53 @@ export const ENROLLMENT_ERRORS = {
   profile_left: 409,
 } as const;
 
+export const SOURCE_ENROLLMENT_ERRORS = {
+  sync_owner_required: 403,
+  sync_workspace_missing: 404,
+  sync_source_sign_in_required: 409,
+  sync_source_changed: 409,
+  sync_channel_scope_required: 409,
+  sync_baseline_handoff_too_large: 409,
+  sync_enrollment_unavailable: 503,
+} as const;
+
 export const HTTP_ERRORS = {
   unauthorized: 401,
   invalid_request: 400,
   rollout_disabled: 403,
   profile_conflict: 409,
+  invalid_relay_url: 400,
   unavailable: 503,
   ...ADMISSION_ERRORS,
   ...IMPORT_REPAIR_ERRORS,
   ...ENROLLMENT_ERRORS,
+  ...SOURCE_ENROLLMENT_ERRORS,
 } as const;
 
 type ErrorCode = keyof typeof HTTP_ERRORS;
-type RowRefusal = { row: { table: string; id: string }; message?: string };
-type Answer = { status: number; body: SyncReply | ({ error: ErrorCode } & Partial<RowRefusal>) };
+type RefusalDetail = { row?: { table: string; id: string }; message?: string };
+type Answer = { status: number; body: SyncReply | ({ error: ErrorCode } & RefusalDetail) };
 
 export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = false, workspaceId = WORKSPACE) {
   const status: SyncStatus = {
     state: 'off', optedIn: false, rolloutEnabled: true, paused: false, restartRequired: false,
     recoveryWordsPending: false, address: null,
     attachments: { pendingFiles: 0, pendingBytes: 0, blockedReason: null },
+    relayUrl: null, relayRestartRequired: false, syncPath: null,
     ...overrides,
   };
   const calls: SyncRequest[] = [];
-  let failure: { code: ErrorCode; action?: SyncRequest['action']; detail?: RowRefusal } | undefined;
+  const launchRelay = status.relayUrl;
+  let failure: { code: ErrorCode; action?: SyncRequest['action']; detail?: RefusalDetail } | undefined;
   let approvalShown = false;
   const ok = (fields: Omit<SyncReply, 'status'> = {}): Answer => ({ status: 200, body: { status: { ...status }, ...fields } });
-  const refuse = (error: ErrorCode, detail?: RowRefusal): Answer => ({
+  const refuse = (error: ErrorCode, detail?: RefusalDetail): Answer => ({
     status: HTTP_ERRORS[error],
-    body: error === 'import_row_unverified' ? { error, ...(detail ?? { row: { table: 'issues', id: 'legacy-issue' } }) } : { error },
+    body: {
+      error,
+      ...(error === 'import_row_unverified' ? { row: { table: 'issues', id: 'legacy-issue' } } : {}),
+      ...detail,
+    },
   });
   const complete = () => {
     Object.assign(status, { state: 'catching_up', workspaceId, personId: 'signed-person', userId: 'signed-user' });
@@ -91,7 +109,7 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
     status,
     calls,
     user: { _id: 'provisional-user', name: 'Local person' },
-    failNext: (code: ErrorCode, action?: SyncRequest['action'], detail?: RowRefusal) => {
+    failNext: (code: ErrorCode, action?: SyncRequest['action'], detail?: RefusalDetail) => {
       failure = { code, action, detail };
     },
     reply(body: SyncRequest, authorization = `Bearer ${TEST_TOKEN}`): Answer {
@@ -104,6 +122,16 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
       }
       if (body.action === 'status') return ok();
       if (!status.rolloutEnabled) return refuse('rollout_disabled');
+      if (body.action === 'set_relay') {
+        if (body.relayUrl !== null) {
+          const url = URL.parse(body.relayUrl);
+          if (!url || url.protocol !== 'https:' || !url.hostname || url.pathname !== '/' ||
+              url.username || url.password || url.search || url.hash) return refuse('invalid_relay_url');
+        }
+        status.relayUrl = body.relayUrl;
+        status.relayRestartRequired = status.relayUrl !== launchRelay;
+        return ok();
+      }
       if (body.action === 'repair_import') {
         if (status.workspaceId) return refuse('profile_conflict');
         if (body.workspaceId !== workspaceId) return refuse('import_archive_wrong_workspace');

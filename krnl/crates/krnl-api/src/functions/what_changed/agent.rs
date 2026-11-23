@@ -6,6 +6,7 @@
 use krnl_core::{AppError, AppResult, Table};
 use serde_json::{json, Map, Value};
 
+use super::attempts::Operation;
 use super::links::{dispatch, enable_for, issue_capture, js_string, products_for, unlink_for, EnableArgs};
 use super::links_of;
 use crate::access::access;
@@ -178,7 +179,16 @@ pub(crate) fn agent_call(ctx: &ActionCtx, by: &Caller, action: &str, args: &Valu
         let t = agent_target(ctx, by, project, Some(issue), product)?;
         let issue_id = t.issue_id.as_deref().unwrap_or_default();
         let entry = issue_capture(ctx, &t.project_id, issue_id, Some(by))?;
-        return answered(dispatch(ctx, &t.project_id, t.product_id.as_deref(), "entry.create", &entry, Some(by))?);
+        let operation = Operation::for_agent((&t.project_id, &t.product_id, "captureIssue", &t.issue_id))?;
+        return answered(dispatch(
+            ctx,
+            &t.project_id,
+            t.product_id.as_deref(),
+            "entry.create",
+            &entry,
+            Some(by),
+            Some(operation),
+        )?);
     }
     let Some(project) = project else { return Err(bad("Name the project: its name, key or id")) };
     if action == "release_products" {
@@ -200,6 +210,7 @@ pub(crate) fn agent_call(ctx: &ActionCtx, by: &Caller, action: &str, args: &Valu
             slug: owned(slug),
             name: owned(name),
             timezone: owned(timezone),
+            operation_id: None,
         };
         let made = enable_for(ctx, &enable, Some(by))?;
         let mut out = json!({ "product": made["productId"], "slug": made["slug"], "url": made["publicUrl"] });
@@ -213,7 +224,7 @@ pub(crate) fn agent_call(ctx: &ActionCtx, by: &Caller, action: &str, args: &Valu
         return unlink_for(ctx, &t.project_id, t.product_id.as_deref(), Some(by));
     }
     if action == "release_drafts" {
-        let read = dispatch(ctx, &t.project_id, t.product_id.as_deref(), "workspace.get", &json!({}), Some(by))?;
+        let read = dispatch(ctx, &t.project_id, t.product_id.as_deref(), "workspace.get", &json!({}), Some(by), None)?;
         return drafts_of(&answered(read)?);
     }
     Err(bad("Unknown Releases tool"))

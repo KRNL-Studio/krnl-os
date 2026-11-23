@@ -27,8 +27,11 @@ impl SyncDb {
 
     pub(crate) fn prepare_v2_removal(&self, intent: &RemovalIntent) -> Result<()> {
         let bytes = postcard::to_stdvec(intent)?;
-        self.db.lock().unwrap().execute("insert into kv (k, v) values (?1, ?2)", (INTENT, bytes))?;
-        Ok(())
+        let db = self.db.lock().unwrap();
+        self.publish_capture_change(true, || {
+            db.execute("insert into kv (k, v) values (?1, ?2)", (INTENT, bytes))?;
+            Ok(())
+        })
     }
 
     pub(crate) fn has_pending_v2_removal(&self) -> Result<bool> {
@@ -64,7 +67,6 @@ impl SyncDb {
             )?;
         }
         ensure!(tx.execute("delete from kv where k = ?1", [INTENT])? == 1, "removal intent is missing");
-        tx.commit()?;
-        Ok(())
+        self.publish_capture_change(true, || Ok(tx.commit()?))
     }
 }

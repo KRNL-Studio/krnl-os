@@ -9,6 +9,7 @@ mod knowledge_import;
 mod mentions;
 mod metadata;
 mod number_settlement;
+mod places;
 mod queue;
 mod release_feeds;
 mod removal;
@@ -80,6 +81,31 @@ async fn source(sync: bool) -> (Arc<App>, String, String) {
 }
 
 #[tokio::test]
+async fn shared_write_rolls_back_when_the_app_projection_does_not_match() {
+    let f = Enrolled::new().await;
+    f.a.store
+        .write(|w| {
+            w.conn().execute(
+                "insert or replace into meta (key, value) values ('sync:capture-projection/2', 'wrong generation')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let before = f.a.store.read(|r| r.count(Table::Issues, &[])).unwrap();
+    let answer = dispatch_rpc(
+        f.a.clone(),
+        f.a.identity.clone(),
+        json!({"calls":[{"kind":"mutation","path":"issues:create","args":{"projectId":f.project,"title":"Stale"}}]}),
+    )
+    .await;
+    assert_ne!(answer["results"][0]["status"], "success", "{answer}");
+    assert_eq!(f.a.store.read(|r| r.count(Table::Issues, &[])).unwrap(), before);
+    f.ah.stop().await.unwrap();
+    f.bh.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn standalone_rpc_keeps_its_existing_membership_mutation() {
     let (a, workspace, _) = source(false).await;
     let member = a
@@ -139,10 +165,10 @@ impl Enrolled {
     }
 
     async fn from_source(a: Arc<App>, workspace: String, project: String) -> Self {
-        Self::with_replica(a, app(true), workspace, project).await
+        Self::from_pair(a, app(true), workspace, project).await
     }
 
-    async fn with_replica(a: Arc<App>, b: Arc<App>, workspace: String, project: String) -> Self {
+    async fn from_pair(a: Arc<App>, b: Arc<App>, workspace: String, project: String) -> Self {
         let ah = SyncHost::prepare(&a).unwrap();
         let bh = SyncHost::prepare(&b).unwrap();
         let invite = testing::invite(&ah, &workspace).unwrap();
@@ -664,12 +690,17 @@ async fn shared_member_and_folder_revocations_cannot_commit_without_signed_cuts(
         } else {
             dispatch_rpc(app.clone(), app.identity.clone(), body).await
         };
-        assert_eq!(results["results"][0]["errorData"]["code"], "unavailable", "{path}: {results}");
-        if path == "members:remove" {
-            assert_eq!(
-                results["results"][0]["errorData"]["message"],
-                "Changing shared access requires a signed control"
-            );
+        let (code, message) = match path {
+            "folders:setAccess" => (
+                "folder_audience_move_required",
+                Some("Create a folder with the access you want and copy the items you need there."),
+            ),
+            "members:remove" => ("unavailable", Some("Changing shared access requires a signed control")),
+            _ => ("unavailable", None),
+        };
+        assert_eq!(results["results"][0]["errorData"]["code"], code, "{path}: {results}");
+        if let Some(message) = message {
+            assert_eq!(results["results"][0]["errorData"]["message"], message, "{path}: {results}");
         }
     }
     assert_eq!(f.ah.profile().state().unwrap().heads, before.heads);

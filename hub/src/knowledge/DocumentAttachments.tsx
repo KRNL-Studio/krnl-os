@@ -117,7 +117,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
                   Cancel upload
                 </Button>
               )}
-              <span className="text-xs text-muted-foreground">Up to 100 MB per file.</span>
+              <span className="text-xs text-muted-foreground">Up to 100 MiB per file.</span>
             </div>
             <input
               ref={input}

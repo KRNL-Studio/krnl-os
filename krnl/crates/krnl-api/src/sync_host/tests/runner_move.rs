@@ -55,16 +55,16 @@ async fn replica_host_move_waits_for_authority_only_hold_to_finish() {
     let args = json!({"memberId":agent,"hostId":new_host,"authority":{
         "requestId":"01818181818181818181818181818181","expectedHostId":old_host
     }});
-    let move_agent = || {
+    let move_agent = |app: &Arc<App>, args: &Value| {
         dispatch_rpc(
-            f.b.clone(),
-            f.b.identity.clone(),
+            app.clone(),
+            app.identity.clone(),
             json!({"calls":[{
-                "kind":"mutation", "path":"agents:updateAgent", "args":args,
+                "kind":"mutation", "path":"agents:updateAgent", "opId":"host-move-exact-operation", "args":args,
             }]}),
         )
     };
-    let blocked = move_agent().await;
+    let blocked = move_agent(&f.b, &args).await;
     assert_eq!(blocked["results"][0]["errorData"]["code"], "conflict", "{blocked}");
     assert!(f.b.store.read(|r| r.get(Table::Members, &agent)).unwrap().is_none());
     f.a.store
@@ -80,10 +80,21 @@ async fn replica_host_move_waits_for_authority_only_hold_to_finish() {
             Ok(())
         })
         .unwrap();
-    let moved = move_agent().await;
+    let moved = move_agent(&f.b, &args).await;
     assert_eq!(moved["results"][0]["status"], "success", "{moved}");
-    assert_eq!(move_agent().await, moved);
+    assert_eq!(move_agent(&f.b, &args).await, moved);
     let row = f.a.store.read(|r| r.get(Table::Members, &agent)).unwrap().unwrap();
     assert_eq!(row["agent"]["hostId"], new_host);
+    f.a.store
+        .write(|w| {
+            w.patch(Table::Members, &new_host, crate::functions::fields(json!({"archivedAt":1})))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(move_agent(&f.b, &args).await, moved);
+    let mut different = args.clone();
+    different["authority"]["requestId"] = json!("01919191919191919191919191919191");
+    let refused = move_agent(&f.b, &different).await;
+    assert_eq!(refused["results"][0]["errorData"]["code"], "bad_request", "{refused}");
     f.stop().await;
 }

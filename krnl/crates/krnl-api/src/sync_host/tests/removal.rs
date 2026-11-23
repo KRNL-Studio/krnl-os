@@ -24,9 +24,15 @@ async fn sync_member_removal_is_owner_only_retryable_and_projected() {
     assert!(progress.committed > 0);
     let retired = f.bh.profile().device.id();
     let workspace = TypedRowId::new(Table::Workspaces, f.workspace.clone()).unwrap();
-    let state = signed_state(f.bh.profile(), &workspace).unwrap();
-    assert!(state.live_device(&retired).is_none());
-    assert!(state.devices[&retired].removed_by.is_some());
+    // Native replicas retain a v2 pin. The legacy Profile::state reads the v1 workspace key.
+    let owner = signed_state(f.ah.profile(), &workspace).unwrap();
+    let received = signed_state(f.bh.profile(), &workspace).unwrap();
+    let removal = owner.devices[&retired].removed_by.expect("owner signed a removal");
+    assert!(received.live_device(&retired).is_none());
+    assert_eq!(received.devices[&retired].removed_by, Some(removal));
+    let projected = f.b.store.read(|r| r.get(Table::Members, member_id)).unwrap().unwrap();
+    assert_eq!(projected["removed"], true);
+    assert_eq!(projected["userId"], user);
     assert!(f.b.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).is_err());
     f.stop().await;
 }
@@ -250,7 +256,7 @@ async fn sync_removal_reopens_after_interrupted_teardown_and_keeps_a_late_run_re
 
     let disk = AppFixture::new();
     let (a, workspace, project) = source(true).await;
-    let f = Enrolled::with_replica(a, disk.open(true), workspace.clone(), project).await;
+    let f = Enrolled::from_pair(a, disk.open(true), workspace.clone(), project).await;
     let user = call(&f.b, "query", "users:me", json!({})).await["value"]["_id"].as_str().unwrap().to_owned();
     let member = f.a.store.read(|r| Ok(peer_member(r, &workspace, &user)?)).unwrap();
     let member = member["_id"].as_str().unwrap();

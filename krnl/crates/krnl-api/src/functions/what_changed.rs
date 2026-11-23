@@ -137,6 +137,7 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 mod agent;
+mod attempts;
 mod lib;
 mod links;
 

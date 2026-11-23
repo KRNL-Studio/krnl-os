@@ -96,7 +96,7 @@ impl SyncHost {
         let mut parameters = args.clone();
         parameters.sort_all_objects();
         let intent = Hash32::of(&serde_json::to_vec(&(&resource, unlink, parameters))?).0;
-        let operation = what_changed::LinkOperation {
+        let operation = what_changed::LinkOperation::Signed {
             pin,
             command: Command {
                 request,

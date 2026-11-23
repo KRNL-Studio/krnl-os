@@ -36,6 +36,7 @@ def main():
     parser.add_argument("--core", required=True, type=Path, help="Production krnl-serve binary")
     parser.add_argument("--seam-core", type=Path, help="Optional krnl-serve built with test-identities")
     parser.add_argument("--profile-probe", type=Path, help="Optional read-only SQLCipher fixture probe")
+    parser.add_argument("--upgrade-probe", type=Path, help="Read-only SQLCipher probe for the fresh used-workspace matrix")
     parser.add_argument("--import-tool", type=Path, help="Production krnl-import binary")
     parser.add_argument("--import-fixture", type=Path, help="Directory containing hosted exports and their fixture IDs")
     parser.add_argument("--legacy-import-tool", type=Path, help="Pre-provenance importer for the legacy repair case")
@@ -60,6 +61,10 @@ def main():
         args.seam_core = args.seam_core.resolve(strict=True)
     if args.profile_probe:
         args.profile_probe = args.profile_probe.resolve(strict=True)
+    if args.upgrade_probe:
+        if not args.build_head:
+            parser.error("--upgrade-probe requires --build-head")
+        args.upgrade_probe = args.upgrade_probe.resolve(strict=True)
     if bool(args.import_tool) != bool(args.import_fixture):
         parser.error("--import-tool and --import-fixture must be supplied together")
     if args.legacy_import_tool or args.older_core:

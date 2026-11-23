@@ -48,7 +48,9 @@ def assert_terminal_write(core, project):
             "Content-Type": "application/json", "Authorization": f"Bearer {core._token}",
         })
         with connection.getresponse() as response:
-            assert response.status == 503 and json.load(response) == {"error": "sync_profile_unavailable"}
+            body = json.load(response)
+            assert response.status == 503 and body.get("error") == "sync_profile_unavailable", (response.status, body)
+            assert body.get("state", "removed") == "removed", body
     finally:
         connection.close()
 
@@ -174,7 +176,7 @@ def scenario(harness, device_only, removal_control, bulk):
     assert_terminal_write(removed, project)
     if retired_key:
         result = agent_call(removed, retired_key, retired_agent, "checkin", {}, expected=503)
-        assert result == {"error": "sync_profile_unavailable"}
+        assert result.get("error") == "sync_profile_unavailable", result
         print("PASS: the formerly working runner key cannot use the restarted terminal profile")
     print("PASS: the offline device learned its signed removal from the remaining member, stopped accepting app writes, and stayed removed after restart")
 

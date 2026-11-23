@@ -42,12 +42,18 @@ def main():
     args = parser.parse_args()
     args.scratch.mkdir(parents=True)
     tempfile.tempdir = str(args.scratch)
-    for name, path, feature in (("default", args.default, False), ("feature", args.feature, True)):
-        with path.open("rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-            for marker in (*(route.encode() for route in FIXTURES), b"--h4-memory-github",
-                           b"h4_decrypted_markers", b"h4_release_fixture"):
-                require((mapped.find(marker) >= 0) == feature, f"{name} binary has incorrect fixture marker {marker!r}")
-        print(f"{name}: fixture markers {'present' if feature else 'absent'}")
+    routes = tuple(route.encode() for route in FIXTURES)
+    markers = (*routes, b"--h4-memory-github", b"h4_decrypted_markers", b"h4_release_fixture")
+    with args.default.open("rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+        for marker in markers:
+            require(mapped.find(marker) < 0, f"default binary contains fixture marker {marker!r}")
+    print("default: fixture routes and markers absent")
+    # Release optimization can inline a flag comparison and strip private symbols.
+    # The feature binary's HTTP checks below exercise its routes independently.
+    with args.feature.open("rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+        for route in routes:
+            require(mapped.find(route) >= 0, f"feature binary is missing route {route!r}")
+    print("feature: fixture routes present")
 
     with LIFECYCLE["Harness"](args.default, timeout=20, keep=True) as harness:
         for route in FIXTURES:

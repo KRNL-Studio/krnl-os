@@ -182,6 +182,13 @@ export class GitHubError extends Error {
   }
 }
 
+export const GITHUB_INTERRUPTED = 'The GitHub connection was interrupted. Reconnect to try again.';
+
+/** GitHub may have issued a credential that KRNL OS did not receive. */
+export class GitHubExchangeInterrupted extends Error {
+  constructor() { super(GITHUB_INTERRUPTED); }
+}
+
 /** One call to GitHub's REST API. */
 export async function gh<T>(path: string, auth: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const res = await fetch(path.startsWith('https://') ? path : `${GITHUB_API}${path}`, {
@@ -208,23 +215,37 @@ export async function gh<T>(path: string, auth: string, init: { method?: string;
 
 /** A ten-minute token to act as one installation. Asked for each time, never kept. */
 export async function installationToken(c: GitHubConfig, installationId: number) {
-  const r = await gh<{ token: string }>(`/app/installations/${installationId}/access_tokens`, `Bearer ${appJwt(c)}`, {
-    method: 'POST',
-  });
-  return `Bearer ${r.token}`;
+  const auth = `Bearer ${appJwt(c)}`;
+  try {
+    const r = await gh<{ token: string }>(`/app/installations/${installationId}/access_tokens`, auth, { method: 'POST' });
+    if (!r || typeof r.token !== 'string' || !r.token) throw new GitHubExchangeInterrupted();
+    return `Bearer ${r.token}`;
+  } catch (e) {
+    if (e instanceof GitHubError && e.status < 500) throw e;
+    throw new GitHubExchangeInterrupted();
+  }
 }
 
 /** Trades the code GitHub gives back after installing for a token that speaks as that person. */
 export async function userToken(c: GitHubConfig, code: string) {
-  const res = await fetch('https://github.com/login/oauth/access_token', {
-    method: 'POST',
-    headers: { 'accept': 'application/json', 'content-type': 'application/json', 'user-agent': 'KRNL-OS' },
-    body: JSON.stringify({ client_id: c.clientId, client_secret: c.clientSecret, code }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  const r = (await res.json().catch(() => ({}))) as { access_token?: string };
-  if (!res.ok || !r.access_token) throw new GitHubError(res.status, 'GitHub did not accept the sign-in code');
-  return `Bearer ${r.access_token}`;
+  let res: Response;
+  try {
+    res = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: { 'accept': 'application/json', 'content-type': 'application/json', 'user-agent': 'KRNL-OS' },
+      body: JSON.stringify({ client_id: c.clientId, client_secret: c.clientSecret, code }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    throw new GitHubExchangeInterrupted();
+  }
+  if (res.status >= 500) throw new GitHubExchangeInterrupted();
+  const refusal = () => new GitHubError(res.status, 'GitHub did not accept the sign-in code');
+  if (!res.ok) throw refusal();
+  const result = await res.json().catch(() => null) as { access_token?: unknown; error?: unknown } | null;
+  if (result && typeof result.error === 'string') throw refusal();
+  if (!result || typeof result.access_token !== 'string' || !result.access_token) throw new GitHubExchangeInterrupted();
+  return `Bearer ${result.access_token}`;
 }
 
 export type GitHubRepo = {
@@ -265,6 +286,7 @@ export type Digest =
       installationId: number;
       repo: RepoRef;
       branch?: string;
+      after?: string;
       commits: { sha: string; message: string; url: string; author?: string; at: number }[];
       /** Commits the push had beyond the ones kept here. */
       dropped?: number;
@@ -277,6 +299,7 @@ export type Digest =
       repo: RepoRef;
       action: 'published' | 'edited' | 'deleted';
       id: number;
+      previous: [string | null, string | null];
       tag: string;
       name: string;
       notes: string;
@@ -362,11 +385,13 @@ export function digest(event: string, p: Any): Digest | null {
       at: time(c?.timestamp),
     }));
     const all = Array.isArray(p.commits) ? p.commits.length : 0;
+    const after = str(p.after, 64);
     return {
       kind: 'push',
       installationId,
       repo,
       branch: ref.slice('refs/heads/'.length),
+      ...(after ? { after } : {}),
       commits: commits.filter((c: { sha: string }) => c.sha),
       ...(all > commits.length ? { dropped: all - commits.length } : {}),
       ...(all >= GITHUB_PUSH_MAX ? { capped: true } : {}),
@@ -376,12 +401,16 @@ export function digest(event: string, p: Any): Digest | null {
     const r = p.release as Any | undefined;
     if (!r || !num(r.id) || !['published', 'edited', 'deleted'].includes(p.action)) return null;
     if (r.draft) return null;
+    const bodyFrom: unknown = p.changes?.body?.from;
+    const nameFrom: unknown = p.changes?.name?.from;
     return {
       kind: 'release',
       installationId,
       repo,
       action: p.action,
       id: num(r.id),
+      previous: [typeof bodyFrom === 'string' ? str(bodyFrom, 50_000) : null,
+        typeof nameFrom === 'string' ? str(nameFrom, 300) : null],
       tag: str(r.tag_name, 200),
       name: str(r.name, 300) || str(r.tag_name, 200),
       notes: str(r.body, 50_000),

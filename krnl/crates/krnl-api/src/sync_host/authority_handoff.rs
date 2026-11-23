@@ -140,6 +140,10 @@ impl SyncHost {
                             )? == 0,
                         AppError::app("conflict", "Resolve pending release sends before transferring authority")
                     );
+                    ensure!(
+                        super::policy_commands::account::Schedules::load(write)?.is_empty(),
+                        AppError::app("conflict", "Cancel pending account deletions before transferring authority.")
+                    );
                     let ledger = write.prepare_authority_transfer(from, to)?;
                     let runners = super::runner_handoff::RunnerRows::capture(write, workspace, local)?;
                     ensure!(
