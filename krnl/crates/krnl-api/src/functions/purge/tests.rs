@@ -1422,6 +1422,8 @@ fn the_map_is_in_todays_order() {
         "releaseFeeds",
         "releaseFeedQueue",
         "releaseSends",
+        "githubReleaseReceipts",
+        "releaseCommandAttempts",
         "githubLinks",
         "githubStrays",
         "githubProposals",
