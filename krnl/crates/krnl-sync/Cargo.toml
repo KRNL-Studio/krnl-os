@@ -9,6 +9,10 @@ license.workspace = true
 [features]
 test-identities = []
 
+[[example]]
+name = "scale_history"
+required-features = ["test-identities"]
+
 [dependencies]
 krnl-core.workspace = true
 krnl-store.workspace = true

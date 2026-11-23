@@ -66,11 +66,32 @@ pub struct Profile {
 struct OpenedLog {
     generation: u64,
     entries: Arc<BTreeMap<Hash32, Entry>>,
+    signatures: BTreeMap<Hash32, krnl_identity::Sig>,
     current: Option<Arc<State>>,
     historical: Option<(Vec<Hash32>, Arc<State>)>,
 }
 
 impl OpenedLog {
+    fn load(generation: u64, signed: Vec<SignedEntry>, previous: Option<&Self>) -> Self {
+        let mut entries = BTreeMap::new();
+        let mut signatures = BTreeMap::new();
+        for signed in signed {
+            let hash = signed.hash();
+            // The bytes and signature must both match a record verified by this process.
+            // Reconstruct from the rows now on disk so dropped entries cannot survive a rebuild.
+            let entry = previous
+                .filter(|log| log.signatures.get(&hash) == Some(&signed.sig))
+                .and_then(|log| log.entries.get(&hash))
+                .cloned()
+                .or_else(|| signed.open().ok());
+            if let Some(entry) = entry {
+                entries.insert(hash, entry);
+                signatures.insert(hash, signed.sig);
+            }
+        }
+        Self { generation, entries: Arc::new(entries), signatures, current: None, historical: None }
+    }
+
     fn state(&mut self, workspace: WorkspaceId) -> Result<Arc<State>> {
         if let Some(state) = self.current.as_ref().filter(|state| state.workspace == workspace) {
             return Ok(state.clone());
@@ -296,8 +317,8 @@ impl Profile {
         if let Some(log) = cache.as_mut().filter(|log| log.generation == generation) {
             return read(log);
         }
-        let entries = self.db.entries()?.iter().filter_map(|e| Some((e.hash(), e.open().ok()?))).collect();
-        read(cache.insert(OpenedLog { generation, entries: Arc::new(entries), current: None, historical: None }))
+        let log = OpenedLog::load(generation, self.db.entries()?, cache.as_ref());
+        read(cache.insert(log))
     }
 
     /// Refuse to act on a log this version does not understand enough of: until it is updated, the
@@ -328,6 +349,12 @@ impl Profile {
     }
 
     // The membership log.
+
+    #[cfg(feature = "test-identities")]
+    #[doc(hidden)]
+    pub fn retain_scale_fixture_history(&self, entries: &[SignedEntry]) -> Result<()> {
+        self.db.keep_v2_controls(entries)
+    }
 
     pub fn entries(&self) -> Result<Vec<SignedEntry>> {
         self.db.entries()
@@ -1631,7 +1658,6 @@ mod v2 {
                 &entries,
                 &V2OutboundBatch { stream: &stream, link, bytes: &postcard::to_stdvec(&batch)? },
             )?;
-            *self.profile.opened.lock().unwrap() = None;
             self.reconcile()?;
             Ok(Some(1))
         }
@@ -1824,7 +1850,6 @@ mod v2 {
             let item = signed.open()?;
             ensure!(item.workspace == Some(workspace) || hash == workspace.0, "control belongs to another workspace");
             self.db().keep_v2_controls(std::slice::from_ref(signed))?;
-            *self.profile.opened.lock().unwrap() = None;
             Ok(())
         }
 
@@ -2032,7 +2057,7 @@ mod v2 {
 
         pub fn recover(&self) -> Result<Onboarding> {
             let _gate = self.profile.busy.lock().unwrap();
-            *self.profile.opened.lock().unwrap() = None;
+            self.db().observe_external_changes()?;
             self.recover_source()?;
             let progress = match self.workspace() {
                 Ok(_) => {
@@ -2049,7 +2074,6 @@ mod v2 {
                 }
                 Err(_) => self.onboarding().resume_onboarding_v2()?,
             };
-            *self.profile.opened.lock().unwrap() = None;
             if progress == Onboarding::AwaitingLog {
                 return Ok(progress);
             }
@@ -2060,13 +2084,15 @@ mod v2 {
             };
             let entries: Vec<_> = self
                 .db()
-                .entries()?
+                .unindexed_v2_controls()?
                 .into_iter()
                 .filter(|signed| {
                     signed.open().is_ok_and(|entry| entry.workspace == Some(workspace) || signed.hash() == workspace.0)
                 })
                 .collect();
-            self.db().keep_v2_controls(&entries)?;
+            if !entries.is_empty() {
+                self.db().keep_v2_controls(&entries)?;
+            }
             self.reconcile()?;
             if progress == Onboarding::CatchingUp {
                 return self.onboarding().resume_onboarding_v2();
@@ -2783,9 +2809,6 @@ mod v2 {
             let pins = self.baseline_pins(&state, &baseline_hashes)?;
             self.boundary(Boundary::BeforeOutbox)?;
             ensure!(self.db().keep_v2_outbound_with_controls(cursor, next, &batches, &pins)?, "outbox cursor changed");
-            if !pins.is_empty() {
-                *self.profile.opened.lock().unwrap() = None;
-            }
             self.boundary(Boundary::AfterOutbox)?;
             // Publish this transaction before the next seal reads its stream heads.
             // A bounded general sweep can end before reaching these streams. The
@@ -5866,6 +5889,58 @@ mod v2_tests {
         assert_eq!(f.a.db().v2_stream_page(0, 17).unwrap().len(), 16);
         f.a.db().kv_delete("reconcile-cursor/3").unwrap();
         assert!(!f.a.reconcile_work().unwrap(), "exactly one quiet page reported a continuation");
+    }
+
+    #[test]
+    fn rebuilding_a_verified_log_requires_the_same_signature_and_a_present_row() {
+        let f = Fixture::new(true);
+        let mut rows = f.a_profile.entries().unwrap();
+        let before = OpenedLog::load(0, rows.clone(), None);
+        assert!(before.entries.len() > 2);
+
+        let mut changed = rows.pop().unwrap();
+        let changed_hash = changed.hash();
+        changed.sig.0[0] ^= 1;
+        let missing = rows.pop().unwrap();
+        rows.push(changed);
+        let after = OpenedLog::load(1, rows, Some(&before));
+        assert!(!after.entries.contains_key(&changed_hash));
+        assert!(!after.entries.contains_key(&missing.hash()));
+        assert_eq!(before.entries.len() - 2, after.entries.len());
+    }
+
+    #[test]
+    fn v2_startup_reuses_verified_state_and_indexes_legacy_controls() {
+        let f = Fixture::new(true);
+        let workspace = f.enrollment.pin.workspace;
+        let current = || f.a_profile.with_opened(|log| log.state(workspace)).unwrap();
+        let before = current();
+        assert_eq!(f.a.recover().unwrap(), Onboarding::Active);
+        assert!(Arc::ptr_eq(&before, &current()), "startup rebuilt a verified generation");
+
+        let merge =
+            SignedEntry::sign(Some(workspace), before.heads.clone(), now_ms(), &Body::Merge, &f.a_profile.device);
+        let mut forged =
+            SignedEntry::sign(Some(workspace), before.heads.clone(), now_ms() + 1, &Body::Merge, &f.a_profile.device);
+        forged.sig.0[0] ^= 1;
+        assert!(f.a.db().add_entry(&merge).unwrap());
+        assert!(f.a.db().add_entry(&forged).unwrap());
+        let retained = |entry: &SignedEntry| {
+            f.a.db().v2_chunk_by_hash(&V2HistoryRoute::Control, entry.hash(), 0, 1).unwrap().is_some()
+        };
+        assert!(!retained(&merge));
+        assert_eq!(f.a.recover().unwrap(), Onboarding::Active);
+        assert_eq!(current().heads, [merge.hash()]);
+        assert!(retained(&merge));
+        assert!(!retained(&forged));
+
+        let external = SyncDb::open(&f.a_disk.dir.join("sync.db"), &f.a_profile.device.sync_database_key()).unwrap();
+        let another =
+            SignedEntry::sign(Some(workspace), vec![merge.hash()], now_ms(), &Body::Merge, &f.a_profile.device);
+        assert!(external.add_entry(&another).unwrap());
+        assert_eq!(f.a.recover().unwrap(), Onboarding::Active);
+        assert_eq!(current().heads, [another.hash()]);
+        assert!(retained(&another));
     }
 
     #[test]

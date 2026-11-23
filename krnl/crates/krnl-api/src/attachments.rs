@@ -83,6 +83,19 @@ pub(crate) fn cleanup_expired_uploads(w: &Write) -> Result<()> {
     Ok(())
 }
 
+/// Reclaim a bounded amount of staging left by a stop after a finish commit. Keep the
+/// session and its storage pointer so retrying finish still returns the committed file.
+pub(crate) fn cleanup_finished_upload_chunks(w: &Write) -> Result<()> {
+    w.conn().execute(
+        "delete from fileUploadChunks where (upload_id, chunk_index) in (
+             select u.id, c.chunk_index from fileUploads u
+             cross join fileUploadChunks c on c.upload_id = u.id where u.storage_id is not null limit 16
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
 struct Start {
     doc: String,
     name: String,
