@@ -106,6 +106,9 @@ checks mappings and versions and makes recovered pages drafts. See
 [knowledge import and verified recovery](docs/knowledge-import.md) for CLI commands,
 client instructions and database backups.
 
+See [device sync](docs/device-sync.md), [hosted backup and recovery](docs/backup.md),
+and [upgrading an existing profile](docs/upgrade-to-0.1.0.md) for the desktop app.
+
 ## Databases in Knowledge
 
 Create a database from **Knowledge → New → Database**, or drop a CSV into its import dialog. Typed properties, shared table/board/list/gallery/calendar views, filters, sorts, groups and totals use the same Docs permissions as the containing project/folder. Rows open as pages with the synced Docs editor, comments, attachments, cell history and batch undo. Copy/paste ranges from Sheets, upsert imports by a key column, export the current view as CSV or archive the database as JSON.
