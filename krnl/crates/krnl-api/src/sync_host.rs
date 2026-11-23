@@ -104,6 +104,7 @@ pub struct SyncHost {
     membership: Mutex<()>,
     account_requests: tokio::sync::Mutex<()>,
     sealing: Mutex<()>,
+    attachment_transfer: Arc<tokio::sync::Semaphore>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
     hosted_backup_allowed: bool,
 }
@@ -144,6 +145,7 @@ impl SyncHost {
             membership: Default::default(),
             account_requests: Default::default(),
             sealing: Default::default(),
+            attachment_transfer: Arc::new(tokio::sync::Semaphore::new(1)),
             command_peers: Default::default(),
             hosted_backup_allowed,
         });
@@ -220,9 +222,6 @@ impl SyncHost {
     /// shell's usual scheduler budget. A transient failure leaves a durable scan checkpoint.
     pub fn seal_next(&self) -> Result<Option<usize>> {
         let _sealing = self.sealing.lock().unwrap();
-        if self.publish_local_attachments()? {
-            return Ok(Some(0));
-        }
         let settled = match self.settle_next_issue_number_page() {
             Ok(settled) => settled,
             Err(error) => {
@@ -230,7 +229,15 @@ impl SyncHost {
                 false
             }
         };
-        Ok(self.sync.seal_outbox()?.or(settled.then_some(0)))
+        let sealed = self.sync.seal_outbox()?;
+        let attachments = match self.publish_local_attachments() {
+            Ok(remaining) => remaining,
+            Err(error) => {
+                tracing::warn!("attachment manifests remain pending: {error:#}");
+                false
+            }
+        };
+        Ok(sealed.or((attachments || settled).then_some(0)))
     }
 
     fn finish_member_change(&self, app: &App) -> Result<()> {
@@ -861,6 +868,25 @@ impl ProfilePolicy for Policy {
         size: usize,
     ) -> Result<Vec<u8>> {
         crate::storage::read_sync_blob_part(read, blob.manifest().storage.id(), offset, size)
+    }
+
+    fn read_blob_window_parts(
+        &self,
+        read: &Read<'_>,
+        blob: &krnl_sync::blob_transfer::VerifiedBlob<'_>,
+        offset: u64,
+        count: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        crate::storage::read_sync_blob_window(read, blob.manifest().storage.id(), offset, count)
+    }
+
+    fn stage_blob_window(
+        &self,
+        store: &Store,
+        state: &State,
+        windows: &[krnl_sync::profile::VerifiedBlobWindow<'_>],
+    ) -> Result<()> {
+        self.stage_attachment_window(store, state, windows)
     }
 
     fn stage_blob_part(

@@ -5,6 +5,7 @@ use krnl_core::Table;
 use krnl_identity::{DeviceId, Hash32, SignedEntry, State, WorkspaceId};
 use krnl_store::{Doc, Read, Store, Write};
 use krnl_sync::blob_transfer::{VerifiedBlob, BLOB_PART_BYTES};
+use krnl_sync::net::attachments::AttachmentDialler;
 use krnl_sync::net::framing::{BadBlobPart, PageRequest, Target};
 use krnl_sync::scope::v2_address;
 use serde_json::{json, Value};
@@ -184,7 +185,7 @@ impl SyncHost {
                 let scope = claim_scope(r, &state, &workspace, &claim, &row)?;
                 Ok((claim, scope))
             })?;
-            host.attachment_parts(device, endpoint, &state, id, &claim, scope)
+            host.attachment_parts((device, endpoint), &state, id, &claim, scope, true)
         })
         .await??;
         let Some(parts) = pending else { return Ok(false) };
@@ -202,15 +203,62 @@ impl SyncHost {
         .await?
     }
 
-    fn attachment_parts(
+    fn publish_staged_attachment(
         &self,
         peer: DeviceId,
-        endpoint: EndpointId,
+        parts: &AttachmentParts,
+        dialler: &AttachmentDialler,
+    ) -> Result<bool> {
+        let store = &self.profile.store;
+        let app = self.app.upgrade().context("sync App has closed")?;
+        if store.read(|r| Ok(r.get(Table::Storage, parts.storage.id())?.is_some()))? {
+            return Ok(false);
+        }
+        let staged = store.read(|r| storage::staged_sync_blob(r, parts.storage.id()))?;
+        let spec = match staged {
+            Some((spec, offset)) if offset == parts.size && spec.manifest == parts.manifest.0 => spec,
+            None if parts.size == 0 => {
+                self.sync.with_blob_publication(peer, &parts.scope, parts.manifest, |state, blob, _| {
+                    store.write(|w| {
+                        let spec = attachment_spec(w, state, blob)?;
+                        storage::begin_sync_blob(w, &spec)?;
+                        Ok(spec)
+                    })
+                })?
+            }
+            _ => return Ok(false),
+        };
+        ensure!(!dialler.is_closed(), "attachment endpoint closed");
+        let started = std::time::Instant::now();
+        let candidate = storage::prepare_sync_blob(store, &spec)?;
+        let (_, writes) =
+            self.sync.with_blob_publication(peer, &parts.scope, parts.manifest, |state, blob, fence| {
+                let mut policy_guard = None;
+                let result = store.write_tracked(|w| {
+                    policy_guard = Some(fence.guard()?);
+                    ensure!(!dialler.is_closed(), "attachment endpoint closed");
+                    live_attachment_claim(w, state, blob)?;
+                    storage::publish_sync_blob(w, &app, &spec, &candidate, storage::Limits::default())
+                });
+                drop(policy_guard);
+                result
+            })?;
+        tracing::debug!(bytes = spec.size, elapsed_ms = started.elapsed().as_millis(), "verified attachment published");
+        set_disk_blocked(&self.profile, false);
+        scheduler::announce(&app, &writes);
+        Ok(true)
+    }
+
+    fn attachment_parts(
+        &self,
+        authenticated_peer: (DeviceId, EndpointId),
         state: &State,
         storage: TypedRowId,
         claim: &TypedRowId,
         scope: Scope,
+        manual: bool,
     ) -> Result<Option<AttachmentParts>> {
+        let (peer, endpoint) = authenticated_peer;
         if state.scope_right(&peer, &v2_address(&scope), scope.epoch).is_none()
             || state.scope_right(&self.profile.device.id(), &v2_address(&scope), scope.epoch).is_none()
         {
@@ -232,7 +280,7 @@ impl SyncHost {
         else {
             return Ok(None);
         };
-        if offset == size {
+        if manual && offset == size {
             let result = self
                 .sync
                 .with_verified_blob(peer, &scope, manifest, |blob| self.policy.stage_attachment(store, blob, None));
@@ -345,6 +393,30 @@ impl Policy {
         result
     }
 
+    pub(super) fn stage_attachment_window(
+        &self,
+        store: &Store,
+        state: &State,
+        windows: &[krnl_sync::profile::VerifiedBlobWindow<'_>],
+    ) -> Result<()> {
+        let profile = self.profile.upgrade().context("profile has closed")?;
+        let result = store.write(|w| {
+            let mut copy_budget = storage::SYNC_BLOB_COPY_BYTES;
+            for window in windows {
+                let spec = attachment_spec(w, state, &window.blob)?;
+                storage::begin_sync_blob(w, &spec)?;
+                storage::stage_sync_blob_window(w, &spec, window.offset, window.parts, &mut copy_budget)?;
+            }
+            Ok(())
+        });
+        if result.as_ref().err().is_some_and(storage::sync_blob_disk_full) {
+            set_disk_blocked(&profile, true);
+        } else if result.is_ok() {
+            set_disk_blocked(&profile, false);
+        }
+        result
+    }
+
     fn store_attachment(
         &self,
         profile: &Profile,
@@ -357,34 +429,7 @@ impl Policy {
         let workspace = &body.scope.workspace;
         let state = staging_state(profile, body.workspace, workspace)?;
         let (spec, progress) = store.write(|w| {
-            let row = live_attachment_claim(w, &state, blob)?;
-            let owner = match row.get("createdBy").and_then(Value::as_str) {
-                Some(owner) => owner.to_owned(),
-                None => {
-                    let (_, user) = state.shared_principal(&body.signer).context("attachment owner is not bound")?;
-                    let member = access::unique(
-                        w,
-                        Table::Members,
-                        &[("workspaceId", json!(workspace.id())), ("userId", json!(user))],
-                    )?
-                    .context("attachment owner is missing")?;
-                    crate::functions::str_of(&member, "_id").to_owned()
-                }
-            };
-            let spec = SyncBlobSpec {
-                manifest: blob.manifest_id()?.0,
-                storage_id: body.storage.id().to_owned(),
-                workspace_id: workspace.id().to_owned(),
-                owner,
-                size: body.size,
-                sha256: body.sha256,
-                content_type: row.get("contentType").and_then(Value::as_str).map(str::to_owned),
-                import: blob.import_origin().map(|origin| storage::BlobImportReceipt {
-                    claim: body.claim.id().to_owned(),
-                    origin: origin.clone(),
-                }),
-                route: Some(SyncBlobRoute { scope: body.scope.clone(), claim: body.claim.clone() }),
-            };
+            let spec = attachment_spec(w, &state, blob)?;
             let mut progress = storage::begin_sync_blob(w, &spec)?;
             if let Some((offset, bytes)) = part {
                 progress = storage::stage_sync_blob_part(w, &spec, offset, bytes)?;
@@ -405,6 +450,35 @@ impl Policy {
         scheduler::announce(&app, &writes);
         Ok(progress)
     }
+}
+
+fn attachment_spec(w: &Write, state: &State, blob: &VerifiedBlob<'_>) -> Result<SyncBlobSpec> {
+    let body = blob.manifest();
+    let workspace = &body.scope.workspace;
+    let row = live_attachment_claim(w, state, blob)?;
+    let owner = match row.get("createdBy").and_then(Value::as_str) {
+        Some(owner) => owner.to_owned(),
+        None => {
+            let (_, user) = state.shared_principal(&body.signer).context("attachment owner is not bound")?;
+            let member =
+                access::unique(w, Table::Members, &[("workspaceId", json!(workspace.id())), ("userId", json!(user))])?
+                    .context("attachment owner is missing")?;
+            crate::functions::str_of(&member, "_id").to_owned()
+        }
+    };
+    Ok(SyncBlobSpec {
+        manifest: blob.manifest_id()?.0,
+        storage_id: body.storage.id().to_owned(),
+        workspace_id: workspace.id().to_owned(),
+        owner,
+        size: body.size,
+        sha256: body.sha256,
+        content_type: row.get("contentType").and_then(Value::as_str).map(str::to_owned),
+        import: blob
+            .import_origin()
+            .map(|origin| storage::BlobImportReceipt { claim: body.claim.id().to_owned(), origin: origin.clone() }),
+        route: Some(SyncBlobRoute { scope: body.scope.clone(), claim: body.claim.clone() }),
+    })
 }
 
 fn live_attachment_claim(w: &Write, state: &State, blob: &VerifiedBlob<'_>) -> Result<Doc> {

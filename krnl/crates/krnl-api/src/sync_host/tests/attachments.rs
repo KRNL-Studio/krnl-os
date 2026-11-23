@@ -385,3 +385,73 @@ async fn attachment_status_tracks_missing_bytes_until_the_whole_file_is_readable
     assert_eq!(status(&f.bh), json!({"pendingFiles":0,"pendingBytes":0,"blockedReason":null}));
     f.stop().await;
 }
+
+#[tokio::test]
+async fn windowed_attachment_restarts_from_its_durable_canonical_prefix() {
+    let f = Enrolled::new().await;
+    let doc = f.doc("Windowed native attachment").await;
+    let part = krnl_sync::blob_transfer::BLOB_PART_BYTES;
+    let total = 9 * part + 7;
+    let bytes = (0..total).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    let storage = upload(&f.a, &doc, &bytes).await;
+    let scope = Scope {
+        workspace: TypedRowId::new(Table::Workspaces, f.workspace.clone()).unwrap(),
+        place: Place::Project(TypedRowId::new(Table::Projects, f.project.clone()).unwrap()),
+        feature: Feature::Docs,
+        epoch: 1,
+    };
+    f.round().await;
+    let id = TypedRowId::new(Table::Storage, storage.clone()).unwrap();
+    let claim =
+        f.b.store
+            .read(|r| {
+                let claims = crate::functions::files_access::claims_of(r, &storage)?;
+                let row = claims.doc_media.first().unwrap();
+                TypedRowId::new(Table::DocMedia, row["_id"].as_str().unwrap().to_owned())
+            })
+            .unwrap();
+    let manifest = f.bh.sync.verified_attachment(&id, &claim, &scope).unwrap().unwrap().id().unwrap();
+    let dialler = f.bh.node.lock().await.as_ref().unwrap().attachment_dialler();
+    let mut stream = dialler.open(f.a_address.clone()).await.unwrap();
+    let targets = (0..7)
+        .map(|index| krnl_sync::net::framing::Target::BlobPart {
+            scope: scope.clone(),
+            manifest,
+            offset: (index * part) as u64,
+        })
+        .collect();
+    assert_eq!(stream.pull(targets).await.unwrap(), 7);
+    assert_eq!(received_offset(&f.b, &storage), Some((7 * part) as u64));
+    let copied: u64 =
+        f.b.store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select copied from sync_blob_publications_v2 where storage=?1",
+                    [&storage],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(copied, 1);
+    assert!(call(&f.b, "query", "filesAccess:read", json!({"storageId":storage})).await["value"].is_null());
+
+    drop(stream);
+    f.stop().await;
+    assert!(dialler.is_closed());
+    // A sender cannot provide the original saved prefix any more. Resuming
+    // from that prefix still yields the exact, whole signed bytes.
+    let mut broken = bytes[..1024 * 1024].to_vec();
+    broken.fill(0x7d);
+    f.a.store
+        .write(|w| {
+            let row = w.get(Table::Storage, &storage)?.unwrap();
+            let key = row["key"].as_str().unwrap();
+            w.conn().execute("update fileChunks set bytes=?2 where id=?1 and n=0", (key, &broken))?;
+            Ok(())
+        })
+        .unwrap();
+    let source = f.ah.start(Net::loopback(), Arc::new(testing::NoAdmission)).await.unwrap();
+    f.bh.start(Net::loopback(), Arc::new(testing::NoAdmission)).await.unwrap();
+    assert_eq!(downloaded(&f.b, &f.bh, &source, &storage).await.as_ref(), bytes);
+    f.stop().await;
+}

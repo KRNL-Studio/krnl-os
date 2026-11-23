@@ -48,6 +48,16 @@ pub struct AttachmentSession {
 }
 
 impl AttachmentSession {
+    /// Keep a shorter durable interval on a slow relay without changing the
+    /// protocol's absolute window bound or the direct stream capacity.
+    pub fn window_parts(&self) -> usize {
+        if self.conn.paths().iter().any(|path| path.is_selected() && path.is_relay()) {
+            4
+        } else {
+            ATTACHMENT_WINDOW_PARTS
+        }
+    }
+
     /// A broken window leaves previously committed offsets unchanged. A later stream
     /// requests the app's offset even when the durable ACK did not reach the sender.
     pub async fn pull(&mut self, targets: Vec<Target>) -> Result<u16> {
@@ -148,6 +158,16 @@ impl ProtocolHandler for Handler {
 impl Handler {
     async fn serve(&self, conn: &Connection, slot: Arc<tokio::sync::OwnedSemaphorePermit>) -> Result<()> {
         let remote = conn.remote_id();
+        let held = slot.clone();
+        timeout(
+            V2_DIAL,
+            self.transport.blocking(None, move |transport| {
+                let _held = held;
+                transport.host.member(remote)?;
+                Ok(())
+            }),
+        )
+        .await??;
         let (send, recv) = timeout(V2_DIAL, conn.accept_bi()).await??;
         let mut channel = Channel::new(send, recv);
         loop {
@@ -237,4 +257,154 @@ async fn signed_window<T>(db: &SyncDb, generation: u64, action: impl Future<Outp
         }
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::{endpoint_builder, Net};
+    use krnl_core::{
+        sync_types::{Feature, Place, Scope, TypedRowId},
+        Table,
+    };
+    use krnl_identity::{crypto::SignPub, DeviceId, DeviceKeys, DeviceRoot, Hash32, Role, SignedEntry, UserId};
+    use std::{
+        path::Path,
+        sync::atomic::{AtomicBool, Ordering},
+        sync::Mutex,
+    };
+
+    #[derive(Default)]
+    struct DurablePrefix(Mutex<Vec<u64>>);
+
+    impl super::super::framing::V2Host for DurablePrefix {
+        fn ready(&self) -> Result<()> {
+            Ok(())
+        }
+        fn member(&self, endpoint: iroh::EndpointId) -> Result<DeviceId> {
+            Ok(DeviceId(SignPub(*endpoint.as_bytes())))
+        }
+        fn authorize(&self, _: DeviceId, _: super::super::framing::Direction, _: &Target) -> Result<()> {
+            Ok(())
+        }
+        fn committed(&self, _: DeviceId, _: &Target, _: Hash32) -> Result<bool> {
+            Ok(false)
+        }
+        fn commit(&self, _: DeviceId, target: &Target, _: &PageItem, _: &SyncDb) -> Result<()> {
+            let Target::BlobPart { offset, .. } = target else { bail!("blob expected") };
+            let mut prefix = self.0.lock().unwrap();
+            ensure!(*offset == (prefix.len() * BLOB_PART_BYTES) as u64, "durable range was refetched");
+            prefix.push(*offset);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct InterruptedSource(AtomicBool);
+
+    impl ProtocolHandler for InterruptedSource {
+        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+            let result = self.serve(&conn).await;
+            conn.close(if result.is_ok() { TAKEN } else { NOT_TAKEN }.into(), b"fixture complete");
+            Ok(())
+        }
+    }
+
+    impl InterruptedSource {
+        async fn serve(&self, conn: &Connection) -> Result<()> {
+            let initial = !self.0.swap(true, Ordering::AcqRel);
+            let (send, recv) = conn.accept_bi().await?;
+            let mut wire = Channel::new(send, recv);
+            for (index, offset) in (if initial { vec![0, 2] } else { vec![2] }).into_iter().enumerate() {
+                wire.reset_budget();
+                let Packet::Open { request, .. } = wire.read().await? else { bail!("missing probe request") };
+                let [first, second] = request.targets.as_slice() else { bail!("two parts expected") };
+                ensure!(
+                    matches!(first, Target::BlobPart { offset: start, .. } if *start == (offset * BLOB_PART_BYTES) as u64),
+                    "a resumed request did not start after the durable prefix"
+                );
+                wire.write(Packet::Data { route: 0, item: blob_item(first, vec![0; BLOB_PART_BYTES])? }).await?;
+                if initial && index == 1 {
+                    // Send a real prefix of the window before closing the stream.
+                    wire.send.finish()?;
+                    let _ = wire.send.stopped().await;
+                    bail!("intentional mid-window disconnect");
+                }
+                wire.write(Packet::Data { route: 1, item: blob_item(second, vec![0; BLOB_PART_BYTES])? }).await?;
+                wire.write(Packet::End(Continuation { committed: 2, more: false, next_route: 0 })).await?;
+                wire.read_ack(1).await?;
+            }
+            wire.reset_budget();
+            ensure!(matches!(wire.read().await?, Packet::Done), "missing final message");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_attachment_window_reopens_at_the_durable_offset() {
+        let net = Net::loopback();
+        let recorder = Arc::new(DurablePrefix::default());
+        let endpoint = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let dialler = AttachmentDialler {
+            endpoint: endpoint.clone(),
+            transport: Arc::new(Transport {
+                db: Arc::new(SyncDb::open(Path::new(":memory:"), &[3; 32]).unwrap()),
+                host: recorder.clone(),
+                local: DeviceId(SignPub(*endpoint.id().as_bytes())),
+                slots: Arc::default(),
+                staging_gate: Mutex::default(),
+            }),
+        };
+        let source = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let address = source.addr();
+        let router = iroh::protocol::Router::builder(source).accept(ALPN, InterruptedSource::default()).spawn();
+        let scope = Scope {
+            workspace: TypedRowId::new(Table::Workspaces, krnl_core::new_id(Table::Workspaces)).unwrap(),
+            place: Place::Workspace,
+            feature: Feature::Docs,
+            epoch: 1,
+        };
+        let targets = |first: usize| {
+            (first..first + 2)
+                .map(|index| Target::BlobPart {
+                    scope: scope.clone(),
+                    manifest: Hash32([7; 32]),
+                    offset: (index * BLOB_PART_BYTES) as u64,
+                })
+                .collect()
+        };
+        let mut first = dialler.open(address.clone()).await.unwrap();
+        assert_eq!(first.pull(targets(0)).await.unwrap(), 2);
+        assert!(first.pull(targets(2)).await.is_err());
+        assert_eq!(*recorder.0.lock().unwrap(), [0, BLOB_PART_BYTES as u64]);
+        drop(first);
+
+        let mut resumed = dialler.open(address).await.unwrap();
+        let next = recorder.0.lock().unwrap().len();
+        assert_eq!(resumed.pull(targets(next)).await.unwrap(), 2);
+        resumed.finish().await.unwrap();
+        assert_eq!(recorder.0.lock().unwrap().len(), 4);
+        router.shutdown().await.unwrap();
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn signed_policy_change_cancels_a_waiting_attachment_window() {
+        let db = SyncDb::open(Path::new(":memory:"), &[5; 32]).unwrap();
+        let generation = db.capture_generation();
+        let entry = SignedEntry::sign(
+            None,
+            Vec::new(),
+            1,
+            &krnl_identity::log::Body::SetRole { user: UserId(SignPub([9; 32])), role: Role::Member },
+            &DeviceKeys::from_root(DeviceRoot::generate()),
+        );
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            db.add_entry(&entry).unwrap();
+        };
+        let window = signed_window::<()>(&db, generation, std::future::pending());
+        let (_, stopped) = timeout(Duration::from_secs(1), async { tokio::join!(change, window) }).await.unwrap();
+        assert!(stopped.unwrap_err().to_string().contains("signed policy changed"));
+    }
 }

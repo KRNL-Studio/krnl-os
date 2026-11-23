@@ -233,6 +233,13 @@ pub struct VerifiedBlob<'a> {
     manifest: &'a SignedBlobManifest,
 }
 
+impl<'a> VerifiedBlob<'a> {
+    /// Reborrow an exact manifest whose reader proof was checked for this generation.
+    pub(crate) fn from_checked(manifest: &'a SignedBlobManifest) -> Self {
+        Self { manifest }
+    }
+}
+
 impl VerifiedBlob<'_> {
     pub fn manifest(&self) -> &BlobManifest {
         &self.manifest.body

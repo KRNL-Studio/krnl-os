@@ -43,7 +43,9 @@ mod capture;
 mod imported_source;
 pub mod welcome_v2;
 pub use capture::CaptureSnapshot;
-pub use v2::{MemberAccessChange, ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
+pub use v2::{
+    BlobPublicationFence, MemberAccessChange, ProfilePolicy, PullProgress, RemovalTarget, V2Profile, VerifiedBlobWindow,
+};
 
 pub struct Profile {
     pub store: Store,
@@ -1120,6 +1122,8 @@ impl Profile {
 mod v2 {
     mod backup_authority;
     mod backup_replay;
+    mod blob_windows;
+    pub use blob_windows::{BlobPublicationFence, VerifiedBlobWindow};
     #[cfg(feature = "test-identities")]
     mod h4_inspection;
     mod import_attachments;
@@ -1202,6 +1206,36 @@ mod v2 {
             bail!("attachment staging adapter is unavailable")
         }
 
+        /// Read consecutive parts in one application snapshot.
+        fn read_blob_window_parts(
+            &self,
+            read: &Read<'_>,
+            blob: &VerifiedBlob<'_>,
+            offset: u64,
+            count: usize,
+        ) -> Result<Vec<Vec<u8>>> {
+            (0..count)
+                .map(|index| {
+                    blob.page(offset + (index * BLOB_PART_BYTES) as u64, BLOB_PART_BYTES, |_, start, size| {
+                        self.read_blob_part(read, blob, start, size)
+                    })
+                })
+                .collect()
+        }
+
+        /// Durably commit the receiver's complete window before the cumulative ACK.
+        fn stage_blob_window(&self, store: &Store, _state: &State, windows: &[VerifiedBlobWindow<'_>]) -> Result<()> {
+            for window in windows {
+                for (index, bytes) in window.parts.iter().enumerate() {
+                    let offset = window.offset + (index * BLOB_PART_BYTES) as u64;
+                    window.blob.stage(offset, bytes, |_, offset, bytes| {
+                        self.stage_blob_part(store, &window.blob, offset, bytes)
+                    })?;
+                }
+            }
+            Ok(())
+        }
+
         fn optional_target_scope(&self, _read: &Read<'_>, _row: &TypedRowId) -> Option<Scope> {
             None
         }
@@ -1255,6 +1289,7 @@ mod v2 {
     pub struct V2Profile {
         pub(super) profile: Arc<Profile>,
         policy: Arc<dyn ProfilePolicy>,
+        blob_readers: Mutex<blob_windows::BlobReaders>,
         #[cfg(test)]
         pub(super) interrupt: Mutex<Option<Boundary>>,
         #[cfg(test)]
@@ -1308,6 +1343,7 @@ mod v2 {
             Self {
                 profile,
                 policy,
+                blob_readers: Mutex::new(blob_windows::BlobReaders::default()),
                 #[cfg(test)]
                 interrupt: Mutex::new(None),
                 #[cfg(test)]
@@ -1717,9 +1753,11 @@ mod v2 {
             scope: &Scope,
         ) -> Result<Option<SignedBlobManifest>> {
             let Some(signed) = self.db().v2_blob_for_claim(scope, storage, claim)? else { return Ok(None) };
+            let _gate = self.profile.busy.lock().unwrap();
+            let generation = self.db().capture_generation();
             let (state, log) = self.graph()?;
             let local = self.profile.device.id();
-            signed.verify_readers(&state, &log, local, local)?;
+            self.cached_blob_readers(&signed, &state, &log, generation, local, local)?;
             Ok(Some(signed))
         }
 
@@ -1747,15 +1785,26 @@ mod v2 {
             to: DeviceId,
             signed: &'a SignedBlobManifest,
         ) -> Result<VerifiedBlob<'a>> {
-            signed.authorize(state, log, from, to, |storage, claim| {
-                self.profile.store.read(|read| {
-                    let view = View::new(read, state, self.policy.as_ref())?;
-                    let RowState::Live(doc) = view.row(claim)? else { return Ok(None) };
-                    if doc.get("storageId").and_then(serde_json::Value::as_str) != Some(storage.id()) {
-                        return Ok(None);
-                    }
-                    routed_scope(&view, claim, &doc).map(Some).map_err(row_error)
-                })
+            let verified = self.cached_blob_readers(signed, state, log, self.db().capture_generation(), from, to)?;
+            self.check_blob_claim(state, verified.manifest())?;
+            Ok(verified)
+        }
+
+        fn check_blob_claim(&self, state: &State, body: &BlobManifest) -> Result<()> {
+            self.profile.store.read(|read| {
+                let view = View::new(read, state, self.policy.as_ref())?;
+                let RowState::Live(doc) = view.row(&body.claim)? else {
+                    bail!("attachment claim is not in the signed scope")
+                };
+                ensure!(
+                    doc.get("storageId").and_then(serde_json::Value::as_str) == Some(body.storage.id()),
+                    "attachment claim is not in the signed scope"
+                );
+                ensure!(
+                    routed_scope(&view, &body.claim, &doc).map_err(row_error)? == body.scope,
+                    "attachment claim is not in the signed scope"
+                );
+                Ok(())
             })
         }
 
@@ -3709,6 +3758,26 @@ mod v2 {
                     self.policy.read_blob_part(read, &verified, offset, size)
                 })
             })
+        }
+
+        fn read_blob_window(
+            &self,
+            remote: iroh::EndpointId,
+            generation: u64,
+            targets: &[Target],
+        ) -> Result<Vec<Vec<u8>>> {
+            self.window_read(remote, generation, targets)
+        }
+
+        fn commit_blob_window(
+            &self,
+            remote: iroh::EndpointId,
+            generation: u64,
+            targets: &[Target],
+            parts: &[Vec<u8>],
+            _: &SyncDb,
+        ) -> Result<()> {
+            self.window_commit(remote, generation, targets, parts)
         }
 
         fn committed(&self, peer: DeviceId, target: &Target, hash: Hash32) -> Result<bool> {
