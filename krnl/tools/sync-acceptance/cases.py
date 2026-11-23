@@ -10,6 +10,7 @@ from authority_cases import human_queue_race, mixed_queue_race, native_launch_fe
 from faults import heal, partition
 from hosted import MODE, delivery_faults
 from integrations import github_import_race, release_send_delete
+from native_baseline import CHECK, native_populated_workspace
 from release import release_evidence
 from release_races import concurrent_product_unlink, lost_external_send
 from transport_cases import bounded_catch_up, permissions_and_removal, store_and_forward
@@ -122,6 +123,8 @@ def lifecycle(run):
     run.check("invite new person and rejoin", invite, source="sync_control/enrollment.rs:373")
     run.check("pair, restart, pause, resume and leave", pairing_and_restart, source="sync_control.rs:290")
     run.check("recover same user and reject a changed welcome", recovery, source="sync_control/enrollment.rs:446")
+    run.check(CHECK, lambda: native_populated_workspace(run),
+              source="krnl-api/src/sync_control/enrollment.rs:allowed_baseline_row", owner="m-enroll")
 
 
 def ambiguous_key(harness, workspace, project):
