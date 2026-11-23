@@ -400,6 +400,7 @@ fn live_member<'s>(state: &'s krnl_identity::State, endpoint: &[u8; 32]) -> Opti
 pub struct V2Node {
     router: Router,
     transport: Arc<Transport>,
+    public_relay: bool,
 }
 
 struct CancelPull<'a>(Option<&'a Connection>);
@@ -439,11 +440,12 @@ impl V2Node {
             ])
             .bind()
             .await?;
+        let public_relay = matches!(net.relays, Relays::Public);
         let router = Router::builder(endpoint)
             .accept(SYNC_V2_ALPN, Handler { transport: transport.clone(), admission: None })
             .accept(
                 attachments::ALPN,
-                attachments::Handler { transport: transport.clone(), slots: Arc::new(Semaphore::new(1)) },
+                attachments::Handler { transport: transport.clone(), slots: Arc::new(Semaphore::new(1)), public_relay },
             )
             .accept(
                 JOIN_V2_ALPN,
@@ -454,7 +456,7 @@ impl V2Node {
                 Handler { transport: transport.clone(), admission: Some((AdmissionKind::Pair, admission)) },
             )
             .spawn();
-        Ok(Self { router, transport })
+        Ok(Self { router, transport, public_relay })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -498,7 +500,11 @@ impl V2Node {
     }
 
     pub fn attachment_dialler(&self) -> attachments::AttachmentDialler {
-        attachments::AttachmentDialler { endpoint: self.endpoint().clone(), transport: self.transport.clone() }
+        attachments::AttachmentDialler {
+            endpoint: self.endpoint().clone(),
+            transport: self.transport.clone(),
+            public_relay: self.public_relay,
+        }
     }
 
     pub fn command_dialler(&self) -> framing::CommandDialler {

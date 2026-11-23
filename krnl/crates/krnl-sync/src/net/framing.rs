@@ -347,13 +347,27 @@ impl Channel {
     }
 
     pub(super) async fn write(&mut self, packet: Packet) -> Result<()> {
+        self.write_paced(packet, None).await
+    }
+
+    pub(super) async fn write_paced(&mut self, packet: Packet, rate: Option<usize>) -> Result<()> {
         let body = postcard::to_stdvec(&(FORMAT, &packet))?;
         let size = self.check_length(body.len())?;
         ensure_admission_terminator(&packet, self.bytes - size)?;
         self.charge_item(&packet)?;
         self.bytes -= size;
         self.send.write_all(&(body.len() as u32).to_be_bytes()).await?;
-        self.send.write_all(&body).await?;
+        if let Some(bytes_per_second) = rate {
+            let mut next = tokio::time::Instant::now();
+            for chunk in body.chunks(4 * 1024) {
+                tokio::time::sleep_until(next).await;
+                let delay = std::time::Duration::from_secs_f64(chunk.len() as f64 / bytes_per_second as f64);
+                next = tokio::time::Instant::now() + delay;
+                self.send.write_all(chunk).await?;
+            }
+        } else {
+            self.send.write_all(&body).await?;
+        }
         Ok(())
     }
 
