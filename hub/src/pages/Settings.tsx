@@ -41,6 +41,9 @@ import { isAgent } from '@/lib/members';
 import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
 import { Card } from '@/components/ui/card';
 import { SettingsSection as Section } from '@/pages/SettingsSection';
+import { WalkProfileAccount } from '@/pages/WalkProfileAccount';
+import { SettingsSync } from '@/sync/SettingsSync';
+import { SettingsBackup } from '@/backup/SettingsBackup';
 
 const TABS = [
   { key: 'general', label: 'General' },
@@ -118,6 +121,7 @@ function General() {
   };
   return (
     <>
+      <WalkProfileAccount />
       <Section title="Your name" desc="How people and agents see you in every workspace.">
         <Card variant="padded">
           <form className="flex max-w-md gap-2" onSubmit={(e) => { e.preventDefault(); void save(() => rename({ name: myName })); }}>
@@ -140,6 +144,8 @@ function General() {
         </Section>
       )}
       {isAdmin(w) && <AgentTriage />}
+      <SettingsSync workspace={{ id: w.workspace._id, owner: w.me.role === 'owner', admin: isAdmin(w) }} />
+      <SettingsBackup workspace={{ id: w.workspace._id, owner: w.me.role === 'owner' }} />
       <LeaveWorkspace />
       <DeleteWorkspace />
       <DeleteAccount />

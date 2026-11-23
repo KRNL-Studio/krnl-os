@@ -28,8 +28,7 @@ impl SyncHost {
         let issue = args["issueId"].as_str().ok_or_else(|| AppError::BadArgs("Missing issue ID".into()))?;
         let issue = TypedRowId::new(Table::Issues, issue.to_owned())?;
         let committed = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (principal, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;

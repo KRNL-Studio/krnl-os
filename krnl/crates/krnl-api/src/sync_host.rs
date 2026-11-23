@@ -29,7 +29,7 @@ use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
 mod member_access;
-mod membership_projection;
+pub(crate) mod membership_projection;
 mod removal;
 pub(crate) use removal::agent::remove_agent_member;
 
@@ -98,6 +98,7 @@ pub struct SyncHost {
     membership: Mutex<()>,
     sealing: Mutex<()>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
+    hosted_backup_allowed: bool,
 }
 
 impl SyncHost {
@@ -109,6 +110,10 @@ impl SyncHost {
     /// Install the application policy on the profile built with `App::with_sync`.
     /// Prepare before enrollment or recovery. Preparing alone binds no network socket.
     pub fn prepare(app: &Arc<App>) -> Result<Arc<Self>> {
+        Self::prepare_with_hosted_backup(app, true)
+    }
+
+    pub(crate) fn prepare_with_hosted_backup(app: &Arc<App>, hosted_backup_allowed: bool) -> Result<Arc<Self>> {
         let mut slot = app.sync.0.lock().unwrap();
         ensure!(slot.upgrade().is_none(), "this App already has a sync profile");
         let StoreOwner::Shared(profile) = &app.store.0 else { anyhow::bail!("sync is disabled for this App") };
@@ -129,9 +134,11 @@ impl SyncHost {
             membership: Default::default(),
             sealing: Default::default(),
             command_peers: Default::default(),
+            hosted_backup_allowed,
         });
         *slot = Arc::downgrade(&host);
         drop(slot);
+        backup_authority::install(&host);
         membership_projection::recover_terminal(&host)?;
         Ok(host)
     }
@@ -249,8 +256,7 @@ impl SyncHost {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let local = self.profile.device.id().0 .0;
         let committed = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (principal, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
@@ -1115,6 +1121,7 @@ pub(crate) mod testing;
 mod tests;
 
 mod authority_transport;
+mod backup_authority;
 mod blobs;
 mod folder_access;
 mod github_import;

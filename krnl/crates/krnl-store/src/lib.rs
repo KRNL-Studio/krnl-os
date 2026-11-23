@@ -486,6 +486,15 @@ impl DbLock {
     }
 }
 
+type AuthorityEffect<'a> = dyn FnMut() -> Result<sync_authority_store::AuthorityReceipt> + 'a;
+type BackupAuthorityCheck = dyn Fn(
+        &Write<'_>,
+        sync_authority_store::AuthorityPin,
+        &mut AuthorityEffect<'_>,
+    ) -> Result<sync_authority_store::AuthorityReceipt>
+    + Send
+    + Sync;
+
 /// Brackets the app commit with the capture provider's freshness fence.
 pub type SyncCommit = Box<dyn FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>>;
 type SyncWriteCheck = dyn Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<Option<SyncCommit>> + Send + Sync;
@@ -500,6 +509,7 @@ pub struct Store {
     writer: Writer,
     readers: Mutex<Vec<Connection>>,
     sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
+    backup_authority_check: Mutex<Option<std::sync::Arc<BackupAuthorityCheck>>>,
 }
 
 const MAX_IDLE_READERS: usize = 4;
@@ -545,6 +555,7 @@ impl Store {
             writer: Writer::new(writer),
             readers: Mutex::new(Vec::new()),
             sync_write_check: Mutex::new(None),
+            backup_authority_check: Mutex::new(None),
         })
     }
 
@@ -597,6 +608,21 @@ impl Store {
         check: impl Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<Option<SyncCommit>> + Send + Sync + 'static,
     ) {
         *self.sync_write_check.lock().unwrap() = Some(std::sync::Arc::new(check));
+    }
+
+    /// Install the profile's witness check around each new singleton effect.
+    pub fn set_backup_authority_check(
+        &self,
+        check: impl Fn(
+                &Write<'_>,
+                sync_authority_store::AuthorityPin,
+                &mut AuthorityEffect<'_>,
+            ) -> Result<sync_authority_store::AuthorityReceipt>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        *self.backup_authority_check.lock().unwrap() = Some(std::sync::Arc::new(check));
     }
 
     /// Run `f` in a write transaction, committed if it returns Ok and rolled back otherwise.
@@ -763,6 +789,8 @@ const SYNC_MIGRATIONS: &[&schema::Migration] = &[
     &SYNC_PROJECTION_MIGRATION,
     &sync_authority_store::MIGRATION,
     &docs::OUTBOX_PLAN_MIGRATION,
+    &sync_authority_store::BACKUP_RECOVERY,
+    &sync_authority_store::BACKUP_WORK_REVIEW,
 ];
 
 /// Runs every migration this database has not run yet, each with its record in one transaction.

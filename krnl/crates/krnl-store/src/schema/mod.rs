@@ -114,6 +114,7 @@ mod mcp_oauth;
 pub(crate) mod normalize_text;
 mod people;
 mod projects;
+mod release_boundary;
 mod reviews;
 mod rooms;
 mod run_issues;
@@ -195,6 +196,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &board_comments::SCHEMA,
     &reviews::SCHEMA,
     &working_rules::SCHEMA,
+    &release_boundary::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

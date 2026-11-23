@@ -11,9 +11,9 @@ pub(super) use crate::functions::js::js_slice as clip;
 pub(super) const PIN_LABEL: &str = "pin";
 pub(super) const ORIGINS_MAX: usize = 20;
 pub(super) const CONNECTION_DAYS: f64 = 30.0;
-pub(super) const SHOT_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
+pub(in crate::functions) const SHOT_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 pub(super) const TITLE_MAX: usize = 120;
-pub(super) const SHOT_MAX_BYTES: f64 = 8.0 * 1024.0 * 1024.0;
+pub(in crate::functions) const SHOT_MAX_BYTES: f64 = 8.0 * 1024.0 * 1024.0;
 fn re(p: &str) -> Regex {
     Regex::new(p).expect("constant pattern")
 }

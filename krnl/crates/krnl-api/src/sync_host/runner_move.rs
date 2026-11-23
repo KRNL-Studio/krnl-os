@@ -29,8 +29,7 @@ impl SyncHost {
         let resource = format!("runner-host-move/1/{agent}");
         let local = self.profile.device.id().0 .0;
         let committed = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (principal, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;

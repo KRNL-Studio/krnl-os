@@ -218,6 +218,7 @@ async fn every_private_route_is_refused_before_dispatch() {
         "/api/rpc",
         "/api/realtime-token",
         "/api/native/reauthenticate",
+        "/api/native/devmode",
         "/api/config",
         "/api/client-error",
         "/api/storage/upload",
@@ -230,8 +231,8 @@ async fn every_private_route_is_refused_before_dispatch() {
         "/api/devmode",
         "/api/devmode/frame",
         "/api/devmode/frame.js",
-        "/api/devmode/call",
-        "/.well-known/devmode-jwks.json",
+        "/api/devmode/call/other",
+        "/.well-known/devmode-jwks.json/other",
         "/api/history",
         "/api/history/",
         "/api/history/other",
@@ -259,6 +260,17 @@ async fn every_private_route_is_refused_before_dispatch() {
             .await;
             assert_status(&answer, 404);
         }
+    }
+    for (method, path) in [
+        ("GET", "/api/devmode/call"),
+        ("POST", "/.well-known/devmode-jwks.json"),
+        ("POST", "/devmode-frame.js"),
+        ("GET", "/api/devmode/screenshot"),
+        ("GET", "/api/devmode/handoff/start"),
+        ("GET", "/api/devmode/handoff/poll"),
+    ] {
+        let answer = exchange(&ingress, format!("{}\r\n", start_request(method, path))).await;
+        assert_status(&answer, 404);
     }
 }
 

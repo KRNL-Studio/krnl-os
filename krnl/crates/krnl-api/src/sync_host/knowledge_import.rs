@@ -40,8 +40,7 @@ impl SyncHost {
         let args: knowledge::ImportArgs = args::args(value.clone())?;
         let local = self.profile.device.id().0 .0;
         let (reply, writes) = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 ensure!(pin.device == local && epoch == pin.epoch, authority_unavailable());
                 ensure!(args.workspace_id == workspace, AppError::forbidden());

@@ -7,6 +7,8 @@ use krnl_store::{sign_in, Store};
 use krnl_sync::{invite::InviteLink, net::Net};
 use std::{path::PathBuf, time::Duration};
 
+mod native_baseline;
+
 struct TestProfile {
     path: PathBuf,
     database_key: [u8; 32],

@@ -1,3 +1,5 @@
+#![deny(clippy::large_futures)]
+
 //! The `krnld` command: the daemon itself, the bridge SSH runs, and a small terminal client.
 //!
 //! ```text

@@ -170,6 +170,22 @@ oldest page as canonical, breaking creation-time ties by row ID. It frees the lo
 on the other pages and keeps their content, IDs, history and original audience. The
 standalone and hosted source import contract continues to apply outside shared workspaces.
 
+## 22 Nov 2026: member Dev mode uses the home device's ingress
+
+The T3 member tunnel plan adds an approval hand-off to an attached native profile. The remote
+iframe holds a polling proof. The local app's launch credential permits reviewing and answering
+the short code. Only a poll with the proof can create and collect the connection after access is
+rechecked. This transport is opt-in and has no hosted counterpart.
+
+The public call cap is 64 KiB. Member passes keep the hosted claims and budgets, use the configured
+HTTPS publication origin as issuer, and are signed under a separate purpose derived from the
+device root. JWKS publishes only the public P-256 coordinates. The ordinary app listener still
+uses its existing Dev mode routes and pass configuration.
+
+Member screenshots use a separate one-minute ticket, spent with its connection bearer. The upload
+controller checks the site, member, workspace and current Issues access again before storing bytes.
+It accepts up to 8 MiB. Generic upload and download routes remain on the private listener.
+
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 
 Decided for KOB-437 after review. Both restore implementations normalize route names

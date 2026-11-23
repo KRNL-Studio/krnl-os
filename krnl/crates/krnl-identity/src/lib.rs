@@ -17,6 +17,7 @@
 //!
 //! Nothing here touches the network or the disk.
 
+pub mod backup;
 pub mod crypto;
 pub mod device;
 pub mod license;

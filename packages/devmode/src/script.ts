@@ -3,11 +3,11 @@
 
      <script src="/devmode-loader.js" data-site="SITE_ID"></script>
 
-   It takes data-site, and optionally data-build, data-mount and data-origin, as startDevmode() takes them. */
+   It takes data-site, and optionally data-build, data-mount and data-origin and data-member-origin, as startDevmode() takes them. */
 import { startDevmode } from './loader.js';
 
 const script = document.currentScript;
 if (script instanceof HTMLScriptElement) {
-  const { site = '', build, mount, origin } = script.dataset;
-  startDevmode({ site, build, mount, origin });
+  const { site = '', build, mount, origin, memberOrigin } = script.dataset;
+  startDevmode({ site, build, mount, origin, memberOrigin });
 }

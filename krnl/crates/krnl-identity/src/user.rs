@@ -111,6 +111,15 @@ impl RecoveryWords {
         Zeroizing::new(bytes[..len].try_into().expect("24 words hold 32 bytes"))
     }
 
+    /// Derive the backup wrapping key without exposing the recovery entropy.
+    pub fn backup_wrapping_key(&self, workspace: crate::WorkspaceId) -> Zeroizing<[u8; 32]> {
+        let mut key = Zeroizing::new([0; 32]);
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(&workspace.0 .0), self.entropy().as_ref())
+            .expand(b"krnl backup v1 recovery wrapping key", key.as_mut())
+            .expect("32 bytes is a valid HKDF length");
+        key
+    }
+
     /// The words, to show the person, in a buffer that is wiped and never grows.
     pub fn phrase(&self) -> Zeroizing<String> {
         let mut phrase = Zeroizing::new(String::with_capacity(MOST));

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
-import { Navigate, Route, Routes, useLocation } from 'react-router';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
 import { AlreadySignedIn, SignIn } from '@/pages/SignIn';
@@ -15,6 +15,7 @@ import { Landing } from '@/pages/Landing';
 import { useVisualViewport } from '@/hooks/use-visual-viewport';
 import { useInputModality } from '@/hooks/use-input-modality';
 import { legalShown } from '@/lib/legal';
+import { listenForDesktopMenu } from '@/lib/desktopNavigation';
 import { LEGAL_LIVE, LEGAL_PAGES, needsTerms } from '../../shared/legal';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
@@ -26,6 +27,8 @@ const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell
 const Inbox = lazy(() => import('@/inbox/Inbox').then((m) => ({ default: m.Inbox })));
 const ProjectPage = lazy(() => import('@/pages/Project').then((m) => ({ default: m.ProjectPage })));
 const Settings = lazy(() => import('@/pages/Settings').then((m) => ({ default: m.Settings })));
+const Restore = lazy(() => import('@/backup/RestorePage').then((m) => ({ default: m.RestorePage })));
+const LocalSettings = lazy(() => import('@/sync/SettingsSync').then((m) => ({ default: m.SettingsSync })));
 const WorkspaceChat = lazy(() => import('@/chat/ChatPage').then((m) => ({ default: m.WorkspaceChat })));
 const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: m.MyIssues })));
 const HistoryPage = lazy(() => import('@/history/HistoryPage').then((m) => ({ default: m.HistoryPage })));
@@ -103,7 +106,17 @@ export function App() {
   useVisualViewport();
   useInputModality();
   const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const { deviceSync } = useAuth();
   const { isLoading, isAuthenticated } = useConvexAuth();
+  useEffect(() => {
+    if (!deviceSync || pathname === '/settings') return;
+    return listenForDesktopMenu(() => { void navigate('/settings', { state: { returnTo: pathname } }); });
+  }, [deviceSync, navigate, pathname]);
+  if (deviceSync && pathname === '/restore')
+    return <Suspense fallback={<Loading />}><Restore /></Suspense>;
+  if (deviceSync && pathname === '/settings')
+    return <Suspense fallback={<Loading />}><LocalSettings /></Suspense>;
   if (isAuthenticated) return <SignedIn />;
   if (isLoading && !(pathname === '/' && !hasSession())) return <Loading />;
   return <SignedOut />;

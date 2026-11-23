@@ -3,6 +3,8 @@ import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
+import { SettingsBackup } from '@/backup/SettingsBackup';
+import { useAuth } from '@/auth';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
@@ -10,6 +12,7 @@ import { takePendingCode } from '@/lib/pending';
 import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
 
 export function Welcome() {
+  const { deviceSync } = useAuth();
   const me = useQuery(api.users.me);
   const create = useMutation(api.workspaces.create);
   const navigate = useNavigate();
@@ -65,6 +68,7 @@ export function Welcome() {
         <Button variant="outline" className="h-9 w-full" render={<Link to="/join" />}>
           I have a room code
         </Button>
+        {deviceSync && <div className="mt-6 text-left"><SettingsBackup surface="welcome" /></div>}
         {/* In a paragraph, so the phone's tap-target rule for links (mobile.css) keeps it centred. */}
         <p className="mt-6 text-center">
           <Link to="/connections" className="text-base text-muted-foreground underline underline-offset-4">

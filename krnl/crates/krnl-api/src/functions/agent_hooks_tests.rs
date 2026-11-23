@@ -492,7 +492,8 @@ fn shared_run_links_survive_missing_parents_and_terminal_cut_repair() {
     use crate::functions::world::World as ApiWorld;
     let world = ApiWorld::new("shared-run-link");
     let agent = new_id(Table::Members);
-    let issue = new_id(Table::Issues);
+    // Cut repair withdraws a link when its issue is missing.
+    let issue = world.put(Table::Issues, json!({ "workspaceId": world.ws, "title": "Linked issue" }));
     let parent = new_id(Table::Runs);
     world.put(
         Table::RunIssues,

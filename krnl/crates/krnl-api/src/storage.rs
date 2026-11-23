@@ -33,7 +33,7 @@ use crate::functions::js::js_trim;
 use crate::{App, Identity};
 
 mod imported_sync;
-pub(crate) use imported_sync::BlobImportReceipt;
+pub(crate) use imported_sync::{remember_blob_import, BlobImportReceipt};
 
 // TS: hub/server/files.ts:12-21; hub/server/blobs.ts:16-20,239
 pub const SMALL_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -668,7 +668,7 @@ pub(crate) struct NewFile<'a> {
 }
 
 // TS: hub/server/files.ts:131
-fn store_new(w: &Write, app: &App, f: NewFile<'_>, bytes: &[u8], limits: Limits) -> Result<String> {
+pub(crate) fn store_new(w: &Write, app: &App, f: NewFile<'_>, bytes: &[u8], limits: Limits) -> Result<String> {
     reserve_storage(w, app, f.workspace_id, bytes.len() as u64, f.upload_id, limits)?;
     let path = new_path();
     put_bytes(w, &path, bytes)?;

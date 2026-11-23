@@ -94,7 +94,7 @@ impl SyncHost {
                     Ok(result) => result,
                     Err(receipt) => return Ok(receipt),
                 };
-                stage_batch(&app, owner, op, PATH, selected, &result)?;
+                stage_batch(&app, state, owner, op, PATH, selected, &result)?;
                 Ok(result)
             })
             .map_err(crate::rpc::app_error)?;
@@ -129,12 +129,17 @@ impl SyncHost {
 
 pub(super) fn stage_batch(
     app: &App,
+    state: &State,
     owner: &str,
     op: Option<&str>,
     path: &str,
     selected: Selection,
     result: &Value,
 ) -> Result<()> {
+    ensure!(
+        selected.is_empty() || state.controls.backup.as_ref().is_none_or(|backup| !backup.enabled()),
+        AppError::app("unavailable", "Member retirement is unavailable while hosted backup is active")
+    );
     let batch = Batch {
         owner: owner.to_owned(),
         op: op.map(str::to_owned),

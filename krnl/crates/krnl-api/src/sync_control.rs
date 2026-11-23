@@ -26,6 +26,9 @@ use tokio::time::Instant;
 
 use crate::{sync_host::SyncHost, App, Identity};
 
+pub(crate) mod backup_controls;
+mod backup_review;
+mod backup_tasks;
 mod enrollment;
 mod import_repair;
 mod peer_sweep;
@@ -70,6 +73,10 @@ struct Settings {
     opted_in: bool,
     paused: bool,
     left: bool,
+    #[serde(default)]
+    backup_restoring: bool,
+    #[serde(default)]
+    backup_restored: bool,
     #[serde(default)]
     workspace: Option<krnl_identity::WorkspaceId>,
     #[serde(default)]
@@ -210,6 +217,7 @@ type Withdrawal = Box<dyn Fn() + Send + Sync>;
 pub struct Control {
     pub app: Arc<App>,
     host: Option<Arc<SyncHost>>,
+    backup: backup_tasks::BackupTasks,
     status: watch::Sender<Status>,
     session: Mutex<Session>,
     work: Mutex<()>,
@@ -223,11 +231,17 @@ impl Control {
     /// a sync endpoint. Paused and terminal profiles remain inspectable through local controls.
     pub async fn open(app: Arc<App>, net: Net, configured: bool, rollout: bool) -> Result<Arc<Self>> {
         let settings: Settings = read_meta(&app.store, SETTINGS)?.unwrap_or_default();
-        let host = if settings.opted_in && !settings.left { Some(SyncHost::prepare(&app)?) } else { None };
+        let loopback = matches!(net.relays, Relays::Loopback);
+        let rollout_enabled = rollout && configured;
+        let host = if settings.opted_in && !settings.left {
+            Some(SyncHost::prepare_with_hosted_backup(&app, rollout_enabled && !loopback)?)
+        } else {
+            None
+        };
         let (status, _) = watch::channel(Status {
             state: if settings.left { SyncState::Removed } else { SyncState::Off },
             opted_in: settings.opted_in,
-            rollout_enabled: rollout && configured,
+            rollout_enabled,
             paused: settings.paused,
             restart_required: false,
             recovery_words_pending: false,
@@ -235,21 +249,23 @@ impl Control {
             workspace_id: None,
             person_id: None,
             user_id: None,
-            active: !settings.left && settings.workspace.is_none(),
+            active: !settings.left && !settings.backup_restoring && settings.workspace.is_none(),
         });
         let control = Arc::new(Self {
             app,
             host,
+            backup: Default::default(),
             status,
             work: Mutex::new(()),
             requests: RwLock::new(()),
-            loopback: matches!(net.relays, Relays::Loopback),
+            loopback,
             withdrawal: Default::default(),
             session: Mutex::new(Session { settings, net, run: None, exchange: Default::default() }),
         });
         {
             let mut session = control.session.lock().await;
-            if control.host.is_some() {
+            control.resume_backup_shell(&mut session.settings)?;
+            if control.host.is_some() && !session.settings.backup_restoring {
                 let job = control.clone();
                 let mut settings = session.settings.clone();
                 session.settings = tokio::task::spawn_blocking(move || {
@@ -410,6 +426,7 @@ impl Control {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        self.stop_backup().await?;
         let mut session = self.session.lock().await;
         if session.settings.opted_in {
             self.status.send_modify(|s| s.active = false);
@@ -678,6 +695,7 @@ impl Control {
         let app_routes = crate::router(self.app.clone()).layer(middleware::from_fn_with_state(self.clone(), guard));
         let controls = Router::new()
             .route("/api/sync", post(control_request))
+            .route("/api/backup", post(backup_controls::request))
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(self.app.clone(), crate::local_only))
@@ -877,9 +895,23 @@ mod tests {
     async fn sync_does_not_open_a_device_root_or_endpoint_before_opt_in() {
         let (db, store, identity) = profile();
         let app = build_app(store, identity, None, |_, _| panic!("off profile asked for a key")).unwrap();
-        let control = Control::open(Arc::new(app), Net::loopback(), true, false).await.unwrap();
+        let control = Control::open(Arc::new(app), Net::default(), true, false).await.unwrap();
+        control.install_backup("rollout-off-test").unwrap();
+        assert!(control.backup.entry.get().is_none());
         assert_eq!(control.status().state, SyncState::Off);
-        assert_eq!(control.execute(enrollment::Action::OptIn).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", control.app.token).parse().unwrap());
+        let reply = control_request(
+            State(control.clone()),
+            ConnectInfo("127.0.0.1:41001".parse().unwrap()),
+            headers,
+            axum::body::Bytes::from_static(br#"{"action":"opt_in"}"#),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, json!({"error":"rollout_disabled"}));
         assert!(control.status().address.is_none());
         assert!(control.host.is_none());
         assert!(!profile_dir(&db).exists());
