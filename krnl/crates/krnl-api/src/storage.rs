@@ -1278,6 +1278,18 @@ pub(crate) fn bind_sync_blob_route(w: &Write, spec: &SyncBlobSpec, route: SyncBl
     Ok(())
 }
 
+pub(crate) fn staged_sync_blob(r: &Read, id: &str) -> Result<Option<(SyncBlobSpec, u64)>> {
+    if !has_sync_blob_table(r, "sync_blobs_v2")? {
+        return Ok(None);
+    }
+    let row: Option<(String, u64)> = r
+        .conn()
+        .prepare_cached("select spec, next_offset from sync_blobs_v2 where storage=?1")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    row.map(|(spec, offset)| Ok((serde_json::from_str(&spec)?, offset))).transpose()
+}
+
 pub(crate) fn staged_sync_blobs(r: &Read) -> Result<Vec<(SyncBlobSpec, u64)>> {
     if !has_sync_blob_table(r, "sync_blobs_v2")? {
         return Ok(Vec::new());
@@ -1397,8 +1409,143 @@ pub fn stage_sync_blob_part(w: &Write, spec: &SyncBlobSpec, offset: u64, bytes: 
     })
 }
 
+/// Commit the requested window's exact prefix in the caller's app transaction.
+/// Pack complete canonical chunks directly from the incoming bytes. Keep only
+/// raw parts needed at a chunk boundary or left by a legacy staging prefix.
+pub(crate) fn stage_sync_blob_window(
+    w: &Write,
+    spec: &SyncBlobSpec,
+    offset: u64,
+    parts: &[Vec<u8>],
+    copy_budget: &mut u64,
+    checkpoint: Option<&SyncBlobHash>,
+) -> Result<Option<SyncBlobHash>> {
+    let part_size = SYNC_BLOB_PART as u64;
+    anyhow::ensure!(
+        !parts.is_empty()
+            && parts.len() <= krnl_sync::net::attachments::ATTACHMENT_WINDOW_PARTS
+            && offset.is_multiple_of(part_size)
+            && offset < spec.size,
+        "invalid attachment window"
+    );
+    let mut end = offset;
+    for bytes in parts {
+        anyhow::ensure!(
+            end < spec.size && bytes.len() as u64 == (spec.size - end).min(part_size),
+            "invalid attachment part size"
+        );
+        end += bytes.len() as u64;
+    }
+
+    sync_blob_atomic(w, || {
+        let progress = blob_progress(w, spec)?.context("attachment staging is missing")?;
+        let SyncBlobProgress::Pending(next) = progress else { return Ok(None) };
+        anyhow::ensure!(next == offset, "attachment window does not continue durable staging");
+        let publication = reserve_sync_blob_publication(w, &spec.storage_id)?;
+        anyhow::ensure!(!publication.discarding, "attachment preparation was discarded");
+        let chunk_size = ATTACHMENT_CHUNK_BYTES as u64;
+        let ready = if end == spec.size { sync_blob_chunks(spec.size) } else { end / chunk_size };
+        let mut copy_end = publication.copied;
+        let mut hash = match checkpoint.filter(|hash| hash.matches(&publication)) {
+            Some(hash) => Some(hash.clone()),
+            None if copy_end == 0 => Some(SyncBlobHash {
+                path: publication.path.clone(),
+                copied: 0,
+                digest: ring::digest::Context::new(&ring::digest::SHA256),
+            }),
+            None => None,
+        };
+        while copy_end < ready {
+            let bytes = (spec.size - copy_end * chunk_size).min(chunk_size);
+            if bytes > *copy_budget {
+                break;
+            }
+            let chunk = sync_blob_window_chunk(w, spec, copy_end, offset, parts)?;
+            w.conn().execute(
+                "insert into fileChunks (id,n,bytes) values (?1,?2,?3)",
+                params![publication.path, copy_end, &chunk],
+            )?;
+            if let Some(hash) = hash.as_mut() {
+                hash.digest.update(&chunk);
+                hash.copied += 1;
+            }
+            *copy_budget -= bytes;
+            copy_end += 1;
+        }
+        let canonical = (copy_end * chunk_size).min(spec.size);
+        for (index, bytes) in parts.iter().enumerate() {
+            let start = offset + index as u64 * part_size;
+            if start + bytes.len() as u64 > canonical {
+                w.conn().execute(
+                    "insert into sync_blob_parts_v2 values (?1,?2,?3)",
+                    params![spec.storage_id, start, bytes],
+                )?;
+            }
+        }
+        let keep = if canonical == spec.size { canonical } else { canonical / part_size * part_size };
+        w.conn()
+            .execute("delete from sync_blob_parts_v2 where storage=?1 and offset<?2", params![spec.storage_id, keep])?;
+        w.conn().execute(
+            "update sync_blob_publications_v2 set copied=?2 where storage=?1",
+            params![spec.storage_id, copy_end],
+        )?;
+        w.conn().execute("update sync_blobs_v2 set next_offset=?2 where storage=?1", params![spec.storage_id, end])?;
+        Ok(hash)
+    })
+}
+
+fn sync_blob_window_chunk(
+    w: &Write,
+    spec: &SyncBlobSpec,
+    index: u64,
+    incoming: u64,
+    parts: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    use std::borrow::Cow;
+
+    let start = index * ATTACHMENT_CHUNK_BYTES as u64;
+    let end = (start + ATTACHMENT_CHUNK_BYTES as u64).min(spec.size);
+    let part_size = SYNC_BLOB_PART as u64;
+    let mut cursor = start;
+    let mut chunk = Vec::with_capacity((end - start) as usize);
+    let mut previous =
+        w.conn().prepare_cached("select bytes from sync_blob_parts_v2 where storage=?1 and offset=?2")?;
+    while cursor < end {
+        let offset = cursor / part_size * part_size;
+        let bytes: Cow<'_, [u8]> = if offset < incoming {
+            Cow::Owned(previous.query_row(params![spec.storage_id, offset], |row| row.get(0))?)
+        } else {
+            Cow::Borrowed(
+                parts.get(((offset - incoming) / part_size) as usize).context("attachment window is incomplete")?,
+            )
+        };
+        let first = (cursor - offset) as usize;
+        let stop = ((end - offset) as usize).min(bytes.len());
+        anyhow::ensure!(first < stop, "attachment window has a gap");
+        chunk.extend_from_slice(&bytes[first..stop]);
+        cursor = offset + stop as u64;
+    }
+    Ok(chunk)
+}
+
 const SYNC_BLOB_COPY_CHUNKS: u64 = 4;
+pub(crate) const SYNC_BLOB_COPY_BYTES: u64 = SYNC_BLOB_COPY_CHUNKS * ATTACHMENT_CHUNK_BYTES as u64;
 const SYNC_BLOB_DISCARD_PARTS: u64 = 16;
+
+/// In-process digest of canonical chunks written in committed staging windows.
+/// The private path and copied position pin the exact bytes covered.
+#[derive(Clone)]
+pub(crate) struct SyncBlobHash {
+    path: String,
+    copied: u64,
+    digest: ring::digest::Context,
+}
+
+impl SyncBlobHash {
+    fn matches(&self, publication: &SyncBlobPublication) -> bool {
+        self.path == publication.path && self.copied == publication.copied && !publication.discarding
+    }
+}
 
 struct SyncBlobPublication {
     path: String,
@@ -1535,20 +1682,41 @@ fn copy_sync_blob_publication_page(store: &Store, spec: &SyncBlobSpec) -> Result
 /// Repack a fully staged file through small committed writes. The unadvertised canonical path and
 /// copied count survive restart. Ordinary reads still require a verified, published storage row.
 pub(crate) fn prepare_sync_blob(store: &Store, spec: &SyncBlobSpec) -> Result<VerifiedSyncBlobPublication> {
-    let mut publication = store.write(|w| {
+    prepare_sync_blob_from_hash(store, spec, None)
+}
+
+pub(crate) fn prepare_sync_blob_from_hash(
+    store: &Store,
+    spec: &SyncBlobSpec,
+    checkpoint: Option<&SyncBlobHash>,
+) -> Result<VerifiedSyncBlobPublication> {
+    let chunks = sync_blob_chunks(spec.size);
+    let packed = store.read(|r| {
         anyhow::ensure!(
-            blob_progress(w, spec)? == Some(SyncBlobProgress::Pending(spec.size)),
+            blob_progress(r, spec)? == Some(SyncBlobProgress::Pending(spec.size)),
             "attachment staging is incomplete"
         );
-        reserve_sync_blob_publication(w, &spec.storage_id)
+        Ok(sync_blob_publication(r, &spec.storage_id)?.filter(|publication| publication.copied == chunks))
     })?;
-    let chunks = sync_blob_chunks(spec.size);
+    let mut publication = match packed {
+        Some(publication) => publication,
+        None => store.write(|w| {
+            anyhow::ensure!(
+                blob_progress(w, spec)? == Some(SyncBlobProgress::Pending(spec.size)),
+                "attachment staging is incomplete"
+            );
+            reserve_sync_blob_publication(w, &spec.storage_id)
+        })?,
+    };
     while publication.copied < chunks {
         publication = copy_sync_blob_publication_page(store, spec)?;
     }
     anyhow::ensure!(!publication.discarding, "attachment preparation was discarded");
-    let digest = store.read(|r| hash_sync_blob_path(r, &publication.path, spec.size))?;
-    if digest != spec.sha256 {
+    let matches_digest = match checkpoint.filter(|hash| hash.matches(&publication)) {
+        Some(hash) => hash.digest.clone().finish().as_ref() == spec.sha256,
+        None => store.read(|r| hash_sync_blob_path(r, &publication.path, spec.size))? == spec.sha256,
+    };
+    if !matches_digest {
         discard_sync_blob(store, spec)?;
         return Err(SyncBlobDigestMismatch(spec.manifest).into());
     }
@@ -1615,6 +1783,45 @@ pub fn read_sync_blob_part(r: &Read, id: &str, offset: u64, limit: usize) -> Res
     let bytes = read_range(r, key, size, offset, end - 1)?;
     anyhow::ensure!(bytes.len() as u64 == end - offset, "attachment bytes are unavailable");
     Ok(bytes)
+}
+
+pub(crate) fn read_sync_blob_window(r: &Read, id: &str, offset: u64, count: usize) -> Result<Vec<Vec<u8>>> {
+    anyhow::ensure!(
+        (1..=krnl_sync::net::attachments::ATTACHMENT_WINDOW_PARTS).contains(&count),
+        "invalid attachment window size"
+    );
+    let row = r.get(Table::Storage, id)?.context("attachment is not published")?;
+    let size = row.get("size").and_then(Value::as_u64).context("attachment size is missing")?;
+    let key =
+        row.get("key").or_else(|| row.get("path")).and_then(Value::as_str).context("attachment path is missing")?;
+    anyhow::ensure!(offset < size, "invalid attachment offset");
+    let end = size.min(offset + (count * SYNC_BLOB_PART) as u64);
+    let mut parts = (0..count)
+        .map(|slot| {
+            let start = offset + (slot * SYNC_BLOB_PART) as u64;
+            Vec::with_capacity(end.saturating_sub(start).min(SYNC_BLOB_PART as u64) as usize)
+        })
+        .collect::<Vec<_>>();
+    let mut select = r.conn().prepare_cached("select bytes from fileChunks where id = ?1 and n = ?2")?;
+    let chunk_size = ATTACHMENT_CHUNK_BYTES as u64;
+    let mut cursor = offset;
+    while cursor < end {
+        let mut rows = select.query(params![key, cursor / chunk_size])?;
+        let row = rows.next()?.context("attachment file chunk is unavailable")?;
+        let bytes = row.get_ref(0)?.as_blob()?;
+        let first = (cursor % chunk_size) as usize;
+        let count = (chunk_size - first as u64).min(end - cursor) as usize;
+        let mut range = bytes.get(first..first + count).context("attachment file chunk is truncated")?;
+        while !range.is_empty() {
+            let slot = ((cursor - offset) / SYNC_BLOB_PART as u64) as usize;
+            let count = (SYNC_BLOB_PART - parts[slot].len()).min(range.len());
+            let (window, tail) = range.split_at(count);
+            parts[slot].extend_from_slice(window);
+            range = tail;
+            cursor += count as u64;
+        }
+    }
+    Ok(parts)
 }
 
 /// Backfill a manifest by reading each canonical chunk once. A saved upload
@@ -1827,6 +2034,84 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_fully_packed_sync_attachment_verifies_while_the_app_writer_is_busy() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let test = app("packed-sync-blob");
+        let store = &test.app.store;
+        let parts = [b"fixture".to_vec()];
+        let spec = blob_spec(&parts[0]);
+        let checkpoint = store
+            .write(|w| {
+                begin_sync_blob(w, &spec)?;
+                let mut budget = SYNC_BLOB_COPY_BYTES;
+                stage_sync_blob_window(w, &spec, 0, &parts, &mut budget, None)
+            })
+            .unwrap()
+            .unwrap();
+
+        thread::scope(|scope| {
+            let (locked, lock_seen) = mpsc::channel();
+            let (release, unlock) = mpsc::channel();
+            let (prepared, verified) = mpsc::channel();
+            scope.spawn(move || {
+                store
+                    .write(|_| {
+                        locked.send(())?;
+                        unlock.recv()?;
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            lock_seen.recv().unwrap();
+            let (spec_ref, checkpoint_ref) = (&spec, &checkpoint);
+            scope.spawn(move || {
+                let result = prepare_sync_blob_from_hash(store, spec_ref, Some(checkpoint_ref));
+                let _ = prepared.send(result);
+            });
+
+            let result = verified.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            let ready = result.expect("verification waited for the app writer").unwrap();
+            assert_eq!(ready.0, checkpoint.path);
+        });
+        assert!(store.read(|r| get_metadata(r, &spec.storage_id)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_shared_blob_rejects_corrupt_windows_and_stale_digest_checkpoints() {
+        let test = app("corrupt-windowed-blob");
+        let store = &test.app.store;
+        let data = vec![42; SYNC_BLOB_PART + 17];
+        let spec = blob_spec(&data);
+        let mut invalid = data.clone();
+        invalid[SYNC_BLOB_PART] ^= 1;
+        let stage = |data: &[u8]| {
+            let parts = data.chunks(SYNC_BLOB_PART).map(<[u8]>::to_vec).collect::<Vec<_>>();
+            store
+                .write(|w| {
+                    begin_sync_blob(w, &spec)?;
+                    let mut budget = SYNC_BLOB_COPY_BYTES;
+                    stage_sync_blob_window(w, &spec, 0, &parts, &mut budget, None)
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let corrupt = stage(&invalid);
+        let Err(error) = prepare_sync_blob_from_hash(store, &spec, Some(&corrupt)) else {
+            panic!("the corrupt window was prepared")
+        };
+        assert!(error.is::<SyncBlobDigestMismatch>());
+        assert!(store.read(|r| get_metadata(r, &spec.storage_id)).unwrap().is_none());
+
+        let repaired = stage(&data);
+        let prepared = prepare_sync_blob_from_hash(store, &spec, Some(&corrupt)).unwrap();
+        assert_eq!(prepared.0, repaired.path);
+        assert_ne!(prepared.0, corrupt.path);
+        assert!(store.read(|r| get_metadata(r, &spec.storage_id)).unwrap().is_none());
     }
 
     #[test]

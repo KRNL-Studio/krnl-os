@@ -357,9 +357,14 @@ impl SyncDb {
     }
 
     pub(crate) fn commit_capture(&self, generation: u64, commit: impl FnOnce() -> Result<()>) -> Result<()> {
-        let _capture = self.capture_commit.try_read().map_err(|_| anyhow!("signed capture policy is changing"))?;
-        ensure!(generation == self.capture_generation(), "signed capture policy changed before commit");
+        let _capture = self.capture_guard(generation)?;
         commit()
+    }
+
+    pub(crate) fn capture_guard(&self, generation: u64) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
+        let capture = self.capture_commit.try_read().map_err(|_| anyhow!("signed capture policy is changing"))?;
+        ensure!(generation == self.capture_generation(), "signed capture policy changed before commit");
+        Ok(capture)
     }
 
     #[cfg(test)]

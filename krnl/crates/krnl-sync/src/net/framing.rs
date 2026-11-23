@@ -95,7 +95,7 @@ pub struct PageRequest {
 }
 
 impl PageRequest {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             !self.targets.is_empty()
                 && self.targets.len() <= V2_ROUND_ITEMS
@@ -114,7 +114,7 @@ pub enum PageItem {
 }
 
 impl PageItem {
-    fn against(&self, target: &Target) -> Result<()> {
+    pub(super) fn against(&self, target: &Target) -> Result<()> {
         match self {
             Self::Inventory { position, stream, sequence, head } => {
                 ensure!(
@@ -201,6 +201,31 @@ pub trait V2Host: Send + Sync + 'static {
     fn blob_part(&self, _peer: DeviceId, _scope: &Scope, _manifest: Hash32, _offset: u64) -> Result<Vec<u8>> {
         bail!("v2 attachment byte reader is unavailable")
     }
+    fn read_blob_window(&self, remote: EndpointId, _generation: u64, targets: &[Target]) -> Result<Vec<Vec<u8>>> {
+        targets
+            .iter()
+            .map(|target| {
+                let Target::BlobPart { scope, manifest, offset } = target else { bail!("expected attachment target") };
+                let peer = self.authorize_endpoint(remote, Direction::Send, target)?;
+                self.blob_part(peer, scope, *manifest, *offset)
+            })
+            .collect()
+    }
+    fn commit_blob_window(
+        &self,
+        remote: EndpointId,
+        _generation: u64,
+        targets: &[Target],
+        bytes: &[Vec<u8>],
+        staging: &SyncDb,
+    ) -> Result<()> {
+        for (target, bytes) in targets.iter().zip(bytes) {
+            let peer = self.authorize_endpoint(remote, Direction::Receive, target)?;
+            let item = super::attachments::blob_item(target, bytes.clone())?;
+            self.commit(peer, target, &item, staging)?;
+        }
+        Ok(())
+    }
     /// A durable, exact receipt for a complete item. Used when resuming after a lost ACK.
     fn committed(&self, peer: DeviceId, target: &Target, hash: Hash32) -> Result<bool>;
     /// On success, a complete item (or an explicit refusal or inventory cursor) is durably
@@ -246,24 +271,62 @@ pub trait V2Admission: Send + Sync + 'static {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Packet {
-    Open { request: PageRequest, staged: Option<Resume> },
-    Data { route: u16, item: PageItem },
+pub(super) enum Packet {
+    Open {
+        request: PageRequest,
+        staged: Option<Resume>,
+    },
+    Data {
+        route: u16,
+        item: PageItem,
+    },
     Ack(u16),
     End(Continuation),
     Admission(Vec<u8>),
     Done,
+    Attachment {
+        route: u16,
+        hash: Hash32,
+        #[serde(with = "attachment_bytes")]
+        bytes: Vec<u8>,
+    },
 }
 
-struct Channel {
-    send: SendStream,
+mod attachment_bytes {
+    use serde::{de::Visitor, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+
+        impl Visitor<'_> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("attachment bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                Ok(bytes.to_vec())
+            }
+        }
+
+        deserializer.deserialize_byte_buf(Bytes)
+    }
+}
+
+pub(super) struct Channel {
+    pub(super) send: SendStream,
     recv: RecvStream,
     bytes: usize,
     items: usize,
 }
 
 impl Channel {
-    fn new(send: SendStream, recv: RecvStream) -> Self {
+    pub(super) fn new(send: SendStream, recv: RecvStream) -> Self {
         Self { send, recv, bytes: V2_ROUND_BYTES, items: V2_ROUND_ITEMS }
     }
 
@@ -276,25 +339,39 @@ impl Channel {
     }
 
     fn charge_item(&mut self, packet: &Packet) -> Result<()> {
-        if matches!(packet, Packet::Data { .. } | Packet::Admission(_)) {
+        if matches!(packet, Packet::Data { .. } | Packet::Admission(_) | Packet::Attachment { .. }) {
             ensure!(self.items > 0, "v2 round item limit exceeded");
             self.items -= 1;
         }
         Ok(())
     }
 
-    async fn write(&mut self, packet: Packet) -> Result<()> {
+    pub(super) async fn write(&mut self, packet: Packet) -> Result<()> {
+        self.write_paced(packet, None).await
+    }
+
+    pub(super) async fn write_paced(&mut self, packet: Packet, rate: Option<usize>) -> Result<()> {
         let body = postcard::to_stdvec(&(FORMAT, &packet))?;
         let size = self.check_length(body.len())?;
         ensure_admission_terminator(&packet, self.bytes - size)?;
         self.charge_item(&packet)?;
         self.bytes -= size;
         self.send.write_all(&(body.len() as u32).to_be_bytes()).await?;
-        self.send.write_all(&body).await?;
+        if let Some(bytes_per_second) = rate {
+            let mut next = tokio::time::Instant::now();
+            for chunk in body.chunks(4 * 1024) {
+                tokio::time::sleep_until(next).await;
+                let delay = std::time::Duration::from_secs_f64(chunk.len() as f64 / bytes_per_second as f64);
+                next = tokio::time::Instant::now() + delay;
+                self.send.write_all(chunk).await?;
+            }
+        } else {
+            self.send.write_all(&body).await?;
+        }
         Ok(())
     }
 
-    async fn read(&mut self) -> Result<Packet> {
+    pub(super) async fn read(&mut self) -> Result<Packet> {
         let mut prefix = [0; 4];
         self.recv.read_exact(&mut prefix).await?;
         let body = u32::from_be_bytes(prefix) as usize;
@@ -307,6 +384,16 @@ impl Channel {
         ensure_admission_terminator(&packet, self.bytes)?;
         self.charge_item(&packet)?;
         Ok(packet)
+    }
+
+    pub(super) fn reset_budget(&mut self) {
+        self.bytes = V2_ROUND_BYTES;
+        self.items = V2_ROUND_ITEMS;
+    }
+
+    pub(super) async fn read_ack(&mut self, expected: u16) -> Result<()> {
+        ensure!(matches!(self.read().await?, Packet::Ack(n) if n == expected), "invalid v2 commit ACK");
+        Ok(())
     }
 
     fn can_send_item(&self) -> bool {
@@ -474,7 +561,7 @@ impl Transport {
         let mut latest = BTreeMap::new();
         let read = async {
             for (route, cursor) in pending.drain(..) {
-                ensure!(matches!(channel.read().await?, Packet::Ack(n) if n == expected), "invalid v2 commit ACK");
+                channel.read_ack(expected).await?;
                 latest.insert(route, cursor);
                 expected += 1;
             }
@@ -811,7 +898,7 @@ enum ResumeRoute {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Resume {
+pub(super) struct Resume {
     route: ResumeRoute,
     position: i64,
     hash: Hash32,
@@ -1087,12 +1174,88 @@ mod tests {
         fn authorize(&self, _: DeviceId, _: Direction, _: &Target) -> Result<()> {
             Ok(())
         }
+        fn blob_part(&self, _: DeviceId, _: &Scope, _: Hash32, offset: u64) -> Result<Vec<u8>> {
+            Ok(vec![(offset / BLOB_PART_BYTES as u64) as u8; BLOB_PART_BYTES])
+        }
         fn committed(&self, _: DeviceId, _: &Target, _: Hash32) -> Result<bool> {
             Ok(false)
         }
         fn commit(&self, _: DeviceId, _: &Target, _: &PageItem, _: &SyncDb) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn attachment_stream_sends_a_full_window_before_the_durable_ack() {
+        use krnl_core::sync_types::{Feature, Place, TypedRowId};
+        use krnl_core::{new_id, Table};
+        use std::path::Path;
+
+        use super::super::{endpoint_builder, Net, V2Node, SYNC_V2_ALPN};
+
+        let net = Net::loopback();
+        let db = Arc::new(SyncDb::open(Path::new(":memory:"), &[8; 32]).unwrap());
+        let control = b"control sent during attachment transfer";
+        db.keep_v2_history(&V2HistoryRoute::Control, Hash32::of(control), control, None).unwrap();
+        let device = krnl_identity::DeviceKeys::from_root(krnl_identity::DeviceRoot::generate());
+        let node = V2Node::start(&device, db.clone(), net.clone(), Arc::new(Host), Arc::new(ProbeAdmission(db)))
+            .await
+            .unwrap();
+        let client = endpoint_builder(&net).unwrap().bind().await.unwrap();
+        let connection = client.connect(node.addr(), b"krnl/blob/2").await.expect("dedicated attachment ALPN");
+        let (send, recv) = connection.open_bi().await.unwrap();
+        let mut wire = Channel::new(send, recv);
+        let scope = Scope {
+            workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
+            place: Place::Workspace,
+            feature: Feature::Docs,
+            epoch: 1,
+        };
+        let manifest = Hash32([7; 32]);
+        let targets = [0, BLOB_PART_BYTES as u64]
+            .map(|offset| Target::BlobPart { scope: scope.clone(), manifest, offset })
+            .to_vec();
+        wire.write(Packet::Open { request: PageRequest { targets, start_at: 0 }, staged: None }).await.unwrap();
+
+        for index in 0..2 {
+            let data = timeout(std::time::Duration::from_secs(2), wire.read())
+                .await
+                .expect("the next attachment frame waited on an ACK")
+                .unwrap();
+            let Packet::Attachment { route, bytes, .. } = data else { panic!("expected attachment data") };
+            assert_eq!(route, index);
+            assert_eq!(bytes, vec![index as u8; BLOB_PART_BYTES]);
+        }
+        assert!(matches!(wire.read().await.unwrap(), Packet::End(Continuation { committed: 2, .. })));
+
+        // Even with the file ACK held, the same endpoint can complete a row exchange.
+        let row = client.connect(node.addr(), SYNC_V2_ALPN).await.unwrap();
+        let (send, recv) = row.open_bi().await.unwrap();
+        let mut rows = Channel::new(send, recv);
+        rows.write(Packet::Open {
+            request: PageRequest { targets: vec![Target::History(V2HistoryRoute::Control)], start_at: 0 },
+            staged: None,
+        })
+        .await
+        .unwrap();
+        let response = timeout(std::time::Duration::from_secs(2), rows.read()).await.unwrap().unwrap();
+        let Packet::Data { route: 0, item: PageItem::Chunk(chunk) } = response else {
+            panic!("the row stream did not send its control");
+        };
+        assert_eq!(chunk.bytes, control);
+        rows.write(Packet::Ack(0)).await.unwrap();
+        assert!(matches!(rows.read().await.unwrap(), Packet::End(Continuation { committed: 1, .. })));
+        rows.write(Packet::Done).await.unwrap();
+        rows.send.finish().unwrap();
+        assert!(matches!(row.closed().await,
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == TAKEN.into()));
+        wire.write(Packet::Ack(1)).await.unwrap();
+        wire.write(Packet::Done).await.unwrap();
+        wire.send.finish().unwrap();
+        assert!(matches!(connection.closed().await,
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == TAKEN.into()));
+        node.shutdown().await.unwrap();
+        client.close().await;
     }
 
     #[tokio::test]

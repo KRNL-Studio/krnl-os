@@ -5,28 +5,31 @@ use anyhow::{Context, Result};
 use iroh::{EndpointAddr, EndpointId};
 use krnl_core::{sync_types::TypedRowId, Table};
 use krnl_store::{rusqlite::OptionalExtension, Read, Store};
-use krnl_sync::{net::framing::PageRequest, profile::PullProgress};
+use krnl_sync::{
+    net::attachments::{AttachmentDialler, ATTACHMENT_WINDOW_PARTS},
+    profile::PullProgress,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{
-    active, attachment_route, claim_scope, describe_attachment, disk_blocked, signed_state, storage_id,
-    AttachmentParts, AttachmentStatus, SyncHost,
+    active, attachment_route, claim_scope, describe_attachment, disk_blocked, storage_id, AttachmentParts,
+    AttachmentStatus, SyncHost,
 };
 use crate::{functions::doc_content::active_sync_manifest, storage};
 
 const PUBLISH: &str = "sync:imported-attachment-publish/1";
 // Retain the cursor key from the archive-only implementation.
 const FETCH: &str = "sync:imported-attachment-fetch/1";
-// 32 parts carry at most 7.5 MiB. Leave the remaining half MiB of the 8 MiB
-// framed round for the request, frame headers, acknowledgments and close.
-const FETCH_PARTS: usize = 32;
+const FETCH_PARTS: usize = ATTACHMENT_WINDOW_PARTS;
 
 struct AttachmentPage {
     parts: Vec<AttachmentParts>,
+    previous: ClaimCursor,
     cursor: Option<ClaimCursor>,
     last_requested: Option<ClaimCursor>,
-    finished: bool,
+    device: krnl_identity::DeviceId,
+    scan_more: bool,
 }
 
 impl AttachmentPage {
@@ -102,7 +105,7 @@ impl SyncHost {
             return Ok(AttachmentStatus::default());
         };
         let workspace = &manifest.workspace;
-        let state = signed_state(&self.profile, workspace)?;
+        let state = self.sync.attachment_scan_state(workspace)?;
         let reader = self.profile.device.id();
         if state.live_device(&reader).is_none() {
             return Ok(AttachmentStatus::default());
@@ -178,7 +181,7 @@ impl SyncHost {
             })?;
             return Ok(false);
         }
-        let state = signed_state(&self.profile, &workspace)?;
+        let state = self.sync.attachment_scan_state(&workspace)?;
         if state.controls.authority.is_none_or(|authority| authority.device != self.profile.device.id()) {
             return Ok(false);
         }
@@ -201,54 +204,94 @@ impl SyncHost {
     }
 
     pub(crate) async fn pull_with_imported_files(self: &Arc<Self>, peer: EndpointAddr) -> Result<PullProgress> {
-        let mut progress = self.pull_next(peer.clone()).await?;
-        // Share one bounded page among claims and return to rows before requesting
-        // another attachment page. The transport owns the round deadline and lease.
-        let node = self.node.lock().await;
-        let node = node.as_ref().context("sync transport is stopped")?;
+        let progress = self.pull_next(peer.clone()).await?;
+        let job = self.queue_attachments(peer).await;
+        // The explicit host-step fixtures await the same detached worker so
+        // they can inspect its durable effects before taking the next step.
+        #[cfg(test)]
+        if let Some(job) = job {
+            job.await?;
+        }
+        #[cfg(not(test))]
+        drop(job);
+        Ok(progress)
+    }
+
+    async fn queue_attachments(self: &Arc<Self>, peer: EndpointAddr) -> Option<tokio::task::JoinHandle<()>> {
+        let permit = self.attachment_transfer.clone().try_acquire_owned().ok()?;
+        let dialler = self.node.lock().await.as_ref()?.attachment_dialler();
         let host = self.clone();
+        Some(tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = host.drain_attachments(peer, dialler).await {
+                tracing::debug!("attachment drain deferred: {error:#}");
+            }
+        }))
+    }
+
+    async fn drain_attachments(self: &Arc<Self>, peer: EndpointAddr, dialler: AttachmentDialler) -> Result<()> {
         let endpoint = peer.id;
-        let Some(page) = tokio::task::spawn_blocking(move || host.attachment_page(endpoint)).await?? else {
-            return Ok(progress);
-        };
-        let targets = page.parts.iter().flat_map(AttachmentParts::targets).take(FETCH_PARTS).collect::<Vec<_>>();
-        let mut completed_page = false;
-        if !targets.is_empty() {
-            let requested = targets.len();
-            let started = std::time::Instant::now();
-            let request = PageRequest { targets, start_at: 0 };
-            match node.pull(peer, request).await {
-                Ok(round) => {
-                    progress.committed = progress.committed.saturating_add(round.committed);
-                    completed_page = round.committed > 0;
-                    tracing::debug!(
-                        peer = %endpoint.fmt_short(), requested, committed = round.committed,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "attachment page finished"
-                    );
-                }
-                Err(error) => {
-                    tracing::debug!("attachment page deferred: {error:#}");
-                    let host = self.clone();
-                    tokio::task::spawn_blocking(move || host.record_attachment_failure(endpoint, &error)).await??;
+        let mut stream = None;
+        while !dialler.is_closed() {
+            let host = self.clone();
+            let Some(page) = tokio::task::spawn_blocking(move || host.attachment_page(endpoint)).await?? else {
+                break;
+            };
+            let mut targets =
+                page.parts.iter().flat_map(AttachmentParts::targets).take(FETCH_PARTS).collect::<Vec<_>>();
+            if !targets.is_empty() {
+                let started = std::time::Instant::now();
+                let session = match &mut stream {
+                    Some(session) => session,
+                    None => stream.insert(dialler.open(peer.clone()).await?),
+                };
+                targets.truncate(session.window_parts());
+                let requested = targets.len();
+                match session.pull(targets).await {
+                    Ok(count) => tracing::debug!(
+                        peer = %endpoint.fmt_short(), requested, committed = count,
+                        elapsed_ms = started.elapsed().as_millis(), "attachment page finished"
+                    ),
+                    Err(error) => {
+                        let host = self.clone();
+                        tokio::task::spawn_blocking(move || host.record_attachment_failure(endpoint, &error)).await??;
+                        return Ok(());
+                    }
                 }
             }
+            let host = self.clone();
+            let session = dialler.clone();
+            let advanced = tokio::task::spawn_blocking(move || {
+                let store = &host.profile.store;
+                let mut published = false;
+                for parts in &page.parts {
+                    match host.publish_staged_attachment(page.device, parts, &session) {
+                        Ok(done) => published |= done,
+                        Err(error) => host.record_attachment_failure(endpoint, &error)?,
+                    }
+                }
+                let (advanced, unfinished) = page.observed(store)?;
+                let cursor = if unfinished && advanced {
+                    page.cursor.as_ref()
+                } else {
+                    page.last_requested.as_ref().or(page.cursor.as_ref())
+                };
+                if cursor.cloned().unwrap_or_default() != page.previous {
+                    save(store, FETCH, cursor)?;
+                }
+                Ok::<_, anyhow::Error>(published || advanced || page.scan_more)
+            })
+            .await??;
+            if !advanced {
+                break;
+            }
         }
-        let host = self.clone();
-        let advanced = tokio::task::spawn_blocking(move || {
-            let store = &host.profile.store;
-            let (advanced, unfinished) = page.observed(store)?;
-            let cursor = if unfinished && advanced {
-                page.cursor.as_ref()
-            } else {
-                page.last_requested.as_ref().or(page.cursor.as_ref())
-            };
-            save(store, FETCH, cursor)?;
-            Ok::<_, anyhow::Error>(page.finished || advanced)
-        })
-        .await??;
-        progress.more |= completed_page || advanced;
-        Ok(progress)
+        if let Some(stream) = stream {
+            if !dialler.is_closed() {
+                stream.finish().await?;
+            }
+        }
+        Ok(())
     }
 
     fn attachment_page(&self, endpoint: EndpointId) -> Result<Option<AttachmentPage>> {
@@ -261,14 +304,16 @@ impl SyncHost {
             Ok(Some((manifest.workspace, cursor, rows)))
         })?;
         let Some((workspace, previous, rows)) = snapshot else { return Ok(None) };
-        let state = signed_state(&self.profile, &workspace)?;
+        let state = self.sync.attachment_scan_state(&workspace)?;
         self.reap_staged_attachments(&workspace, &state)?;
         let device = state.device_by_endpoint(endpoint.as_bytes()).context("peer is not enrolled")?.card.device;
         let mut page = AttachmentPage {
             parts: Vec::new(),
-            cursor: (!rows.is_empty() && previous != ClaimCursor::default()).then_some(previous),
+            cursor: (!rows.is_empty() && previous != ClaimCursor::default()).then(|| previous.clone()),
+            previous,
             last_requested: None,
-            finished: false,
+            device,
+            scan_more: rows.len() == 32,
         };
         let mut remaining = FETCH_PARTS;
         for entry in rows {
@@ -280,15 +325,11 @@ impl SyncHost {
                 Ok(route.filter(|route| route.claim == claim).map(|route| (storage, route.scope)))
             })?;
             if let Some((storage, scope)) = routed {
-                match self.attachment_parts(device, endpoint, &state, storage, &claim, scope) {
+                match self.attachment_parts((device, endpoint), &state, storage, &claim, scope, false) {
                     Ok(Some(part)) => {
                         let count = part.targets().take(remaining).count();
-                        if count == 0 {
-                            page.finished = true;
-                        } else {
-                            page.parts.push(part);
-                            remaining -= count;
-                        }
+                        page.parts.push(part);
+                        remaining -= count;
                     }
                     Ok(None) => {}
                     Err(error) => tracing::debug!("attachment claim deferred: {error:#}"),
