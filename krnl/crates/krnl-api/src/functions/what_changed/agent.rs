@@ -210,6 +210,7 @@ pub(crate) fn agent_call(ctx: &ActionCtx, by: &Caller, action: &str, args: &Valu
             slug: owned(slug),
             name: owned(name),
             timezone: owned(timezone),
+            operation_id: None,
         };
         let made = enable_for(ctx, &enable, Some(by))?;
         let mut out = json!({ "product": made["productId"], "slug": made["slug"], "url": made["publicUrl"] });

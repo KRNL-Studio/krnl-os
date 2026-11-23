@@ -28,7 +28,7 @@ export const nameOf = (ref: any): string => (typeof ref === 'string' ? ref : get
 const keyOf = (name: string, args: any) => `${name}|${JSON.stringify(convexToJson((args ?? {}) as Value))}`;
 
 function isReleaseWrite(name: string, args: Record<string, unknown>) {
-  return name === 'whatChanged:captureIssue'
+  return name === 'whatChanged:enable' || name === 'whatChanged:unlink' || name === 'whatChanged:captureIssue'
     || (name === 'whatChanged:command' && typeof args.command === 'string' && !['workspace.get', 'release.revisions', 'import.preview'].includes(args.command));
 }
 
@@ -216,7 +216,8 @@ export class ConvexReactClient {
     const generation = localStorage.getItem(key) ?? '0';
     const operationId = await releaseOperationHash(`${key}.${generation}`);
     const [reply] = await this.post([{ kind: 'action', name, args: { ...args, operationId } }], false);
-    if (reply.status === 'success' && (localStorage.getItem(key) ?? '0') === generation) {
+    const settled = reply.status === 'success' || (name === 'whatChanged:enable' && reply.errorData?.code === 'enable_ended');
+    if (settled && (localStorage.getItem(key) ?? '0') === generation) {
       localStorage.setItem(key, String(Number(generation) + 1));
     }
     return reply;

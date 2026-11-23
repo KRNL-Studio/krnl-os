@@ -465,6 +465,26 @@ fn an_unlink_with_nothing_to_revoke_with_still_drops_the_link_and_says_what_to_d
     assert_eq!(result, json!({ "revoked": false, "notice": null }));
 }
 
+#[test]
+fn a_local_unlink_receipt_replays_the_warning_and_leaves_a_new_link_alone() {
+    let p = people("changed-unlink-receipt");
+    let routes = p.f.w.app.outbound.route(Routes::new().on(URL, |_| ok_products(&["prod_a"])));
+    p.f.link(&p.f.w.owner, "prod_a", "wc_typed").unwrap();
+    let args = json!({
+        "projectId": p.f.project, "productId": "prod_a", "operationId": "unlink-with-receipt-0001",
+    });
+    let first = p.f.w.ok(&p.f.w.owner, "whatChanged:unlink", args.clone());
+    assert_eq!(first, json!({"revoked":false,"notice":NOT_REVOKED}));
+    assert_eq!(p.f.w.ok(&p.f.w.owner, "whatChanged:unlink", args.clone()), first);
+    p.f.link(&p.f.w.owner, "prod_a", "wc_typed").unwrap();
+    assert_eq!(p.f.w.ok(&p.f.w.owner, "whatChanged:unlink", args.clone()), first);
+    let mut changed = args;
+    changed["productId"] = json!("prod_b");
+    assert_eq!(said(p.f.w.call(&p.f.w.owner, "whatChanged:unlink", changed)).0, "bad_request");
+    assert_eq!(p.f.links().len(), 1);
+    assert_eq!(routes.seen().len(), 2);
+}
+
 // TS: hub/convex/whatChangedEnable.test.ts:648-655
 #[test]
 fn unlinking_needs_the_same_rights_as_linking_and_asks_nobody_anything_without_them() {

@@ -31,6 +31,15 @@ fn conflict() -> AppError {
     AppError::app("bad_request", "This operation id was already used for a different change.")
 }
 
+pub(super) fn validate_operation_id(id: Option<&str>) -> AppResult<()> {
+    if id.is_some_and(|id| {
+        !(16..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) {
+        return Err(AppError::app("bad_request", "Invalid release operation ID"));
+    }
+    Ok(())
+}
+
 pub(super) struct Operation {
     id: String,
     intent: [u8; 32],
@@ -39,9 +48,7 @@ pub(super) struct Operation {
 impl Operation {
     pub(super) fn new(id: Option<String>, parameters: impl Serialize) -> AppResult<Self> {
         let id = id.unwrap_or_else(random_uuid);
-        if !(16..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            return Err(AppError::app("bad_request", "Invalid release operation ID"));
-        }
+        validate_operation_id(Some(&id))?;
         Ok(Self { id, intent: authority_digest(parameters)? })
     }
 

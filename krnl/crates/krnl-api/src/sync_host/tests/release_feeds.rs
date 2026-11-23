@@ -309,14 +309,24 @@ async fn sync_release_links_replay_accepted_link_and_unlink_operations() {
     assert_eq!(send(&f.b, "whatChanged:link", "original-link-operation", args("first")).await, linked);
     assert_eq!(routes.seen().len(), before, "replay must not re-read the provider");
 
-    let replica = send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await;
+    let browser_unlink = || {
+        dispatch_rpc(
+            f.b.clone(),
+            f.b.identity.clone(),
+            json!({"calls":[{
+                "kind":"action", "path":"whatChanged:unlink",
+                "args":{"projectId":f.project,"productId":"first","operationId":"replica-unlink-operation"},
+            }]}),
+        )
+    };
+    let replica = browser_unlink().await;
     assert_eq!(replica["results"][0]["status"], "success", "{replica}");
-    assert_eq!(send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await, replica);
+    assert_eq!(browser_unlink().await, replica);
 
     let relink = send(&f.a, "whatChanged:link", "relink-first-operation", args("first")).await;
     assert_eq!(relink["results"][0]["status"], "success", "{relink}");
     // A replay from before relinking must leave the new link alone.
-    assert_eq!(send(&f.b, "whatChanged:unlink", "replica-unlink-operation", unlink("first")).await, replica);
+    assert_eq!(browser_unlink().await, replica);
     let operations = [(&f.a, "authority-unlink-operation"), (&f.b, "racing-unlink-operation")];
     let (one, two) = tokio::join!(
         send(operations[0].0, "whatChanged:unlink", operations[0].1, unlink("first")),
