@@ -232,7 +232,7 @@ jobs:
   # runs and says its version. Check the supported Ubuntu releases, including the arm64 archives
   # under QEMU with the target Ubuntu release's arm64 libc.
   check:
-    name: run (${{ matrix.target }}, ${{ matrix.os }})
+    name: run (${{ matrix.target }}, ${{ matrix.check_label }})
     needs: &release_builds [build, build-mac-arm64, build-mac-intel]
     # Each target's runs go ahead once the builds have ended, whichever failed: a target whose build
     # failed has no archive, and its runs fail on that. Publishing still needs every one to pass.
@@ -241,11 +241,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204, runner: krnl-2204 }
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2604, runner: krnl-2604 }
-          - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204-arm, runner: krnl-2204 }
-          - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404-arm, runner: krnl-2404 }
+          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2204, runner: krnl-2204 }
+          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
+          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2604, runner: krnl-2604 }
+          - { target: aarch64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2204-arm, runner: krnl-2204 }
+          - { target: aarch64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2404-arm, runner: krnl-2404 }
     runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
     env:
       TARGET: ${{ matrix.target }}

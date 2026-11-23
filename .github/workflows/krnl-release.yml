@@ -424,16 +424,16 @@ jobs:
   # app's own libraries, and the AppImage carries them. Blacksmith's runners, as GitHub's own Linux
   # runners are refused while the organisation's billing is stuck (6 Nov 2026).
   open-linux:
-    name: open (${{ matrix.package }}, ${{ matrix.os }})
+    name: open (${{ matrix.package }}, ${{ matrix.check_label }})
     needs: linux
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { package: deb, os: blacksmith-2vcpu-ubuntu-2204, runner: krnl-2204 }
-          - { package: deb, os: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
-          - { package: deb, os: blacksmith-2vcpu-ubuntu-2604, runner: krnl-2604 }
-          - { package: appimage, os: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
+          - { package: deb, check_label: blacksmith-2vcpu-ubuntu-2204, runner: krnl-2204 }
+          - { package: deb, check_label: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
+          - { package: deb, check_label: blacksmith-2vcpu-ubuntu-2604, runner: krnl-2604 }
+          - { package: appimage, check_label: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
     runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
     steps:
       - uses: actions/checkout@v4
@@ -481,14 +481,14 @@ jobs:
       - name: Open the app
         env:
           BIN: ${{ steps.deb.outputs.bin || steps.appimage.outputs.bin }}
-          SHOT: shots/${{ matrix.package }}-${{ matrix.os }}.png
+          SHOT: shots/${{ matrix.package }}-${{ matrix.check_label }}.png
           # A runner has no FUSE to mount the AppImage, so it unpacks itself into the test's folder.
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: mkdir -p shots && node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: shot-${{ matrix.package }}-${{ matrix.os }}
+          name: shot-${{ matrix.package }}-${{ matrix.check_label }}
           path: shots/
           if-no-files-found: warn
 
