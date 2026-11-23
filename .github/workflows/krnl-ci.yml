@@ -102,31 +102,9 @@ jobs:
         run: cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
 
   core-tests:
-    name: core test (${{ matrix.part }})
+    name: core tests
     if: github.event.action != 'labeled'
     runs-on: blacksmith-2vcpu-ubuntu-2604
-    strategy:
-      fail-fast: false
-      matrix:
-        part:
-          - krnl-core
-          - krnl-docs
-          - krnl-identity
-          - krnl-import
-          - krnl-keys
-          - krnl-mcp
-          - krnl-store
-          - krnl-sync
-          - krnld
-          - api-lib-1
-          - api-lib-2
-          - api-lib-3
-          - api-lib-4
-          - api-targets
-          - api-test-identities-lib-1
-          - api-test-identities-lib-2
-          - api-test-identities-lib-3
-          - api-test-identities-lib-4
     defaults:
       run:
         working-directory: krnl
@@ -147,43 +125,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
-          shared-key: core-tests-${{ matrix.part }}
-      - name: Test partition
-        env:
-          PART: ${{ matrix.part }}
+          # Reuse the default API shard's cache across this one target directory.
+          shared-key: core-tests-api-lib-1
+      - name: Test the workspace and the side-by-side build
         run: |
-          api_lib_shard() {
-            local shard=$1
-            shift
-            local listed
-            local -a names
-            listed=$(cargo test -p krnl-api --lib --locked "$@" -- --list) || return
-            # Spread tests from each module across the four jobs, including newer tests.
-            mapfile -t names < <(awk -v shard="$shard" '/: test$/ {
-              if ((n++ % 4) + 1 == shard) {
-                sub(/: test$/, "")
-                print
-              }
-            }' <<< "$listed")
-            if (( ${#names[@]} == 0 )); then
-              echo "No API library tests discovered for shard $shard" >&2
-              return 1
-            fi
-            cargo test -p krnl-api --lib --locked "$@" -- --exact "${names[@]}"
-          }
-          case "$PART" in
-            krnl-identity) cargo test -p krnl-identity --features testkit --locked --no-fail-fast ;;
-            krnl-*|krnld) cargo test -p "$PART" --locked --no-fail-fast ;;
-            api-lib-[1-4]) api_lib_shard "${PART##*-}" ;;
-            api-targets)
-              result=0
-              cargo test -p krnl-api --bins --test '*' --locked --no-fail-fast || result=$?
-              cargo test -p krnl-api --doc --locked || result=$?
-              exit "$result"
-              ;;
-            api-test-identities-lib-[1-4]) api_lib_shard "${PART##*-}" --features test-identities ;;
-            *) exit 2 ;;
-          esac
+          # Run both configurations even when one fails. A second Cargo invocation keeps
+          # test-identities out of the production-feature tests and reuses common dependencies.
+          result=0
+          cargo test --workspace --exclude krnl-desktop --features krnl-identity/testkit --locked --no-fail-fast || result=$?
+          cargo test -p krnl-api --lib --features test-identities --locked || result=$?
+          exit "$result"
 
   core:
     name: core (fmt, clippy, test)
@@ -191,7 +142,7 @@ jobs:
     needs: [core-checks, core-tests]
     runs-on: blacksmith-2vcpu-ubuntu-2604
     steps:
-      - name: Require all core checks and test partitions
+      - name: Require all core checks and tests
         env:
           CHECKS: ${{ needs.core-checks.result }}
           TESTS: ${{ needs.core-tests.result }}
