@@ -136,11 +136,17 @@ python3 krnl/tools/sync-acceptance/g5.py \
   --mac-core "$scratch/bin/$head/$g5_profile/krnl-serve" --rog-core "$rog_cache/bin/$head/$g5_profile/krnl-serve" \
   --head "$head" --build-profile "$g5_profile" --scratch "$scratch" --logs "$logs" --startup-timeout 240 \
   --timeout 90 --blob-timeout 120 --large-blob-timeout 150 --late-seed-timeout 180 \
+  --include-pre-existing \
   --lan 192.168.1.140 192.168.1.86 fdb6:22cd:6c5b:40f4:18ea:2995:a1a2:8875 fdb6:22cd:6c5b:40f4:6bda:8acb:6931:c8bf \
   --tailscale 100.80.52.85 100.104.83.65
 ```
 
 The command runs separate fresh profiles for paired and invited identities in both creator directions. It uses normal networking and then launches both cores with `KRNL_SYNC_RELAY_ONLY=1`. The run records opt-in, the join-to-ready time, ordinary edits, comments and database rows, partition writes, restarts, attachment integrity and timing, and the 500-edit burst. One burst and one 20 MiB file originate from the creator in each case. The reverse creator cases cover the other source. To isolate a case, use `--mode direct|relay`, `--source mac|rog`, and `--admission pair|invite` with one value per flag. To continue an interrupted rehearsal, supply `--skip-case` once per previously completed case and keep both runs' logs. Add `--workload attachments` or `--workload restart` to recheck just that workload after native enrollment.
+
+`--include-pre-existing` appends a ninth case, `direct-mac-populated-pair`. It writes and reads a
+folder, issue and comment, edited page, database and row, board and card, chat message, named agent
+and attachment before opting in. The paired receiver must independently read the same content
+and match the attachment SHA-256. The source manifest is retained if enrollment refuses the workspace.
 
 For the dev-profile comparison, repeat the build block with `G5_BUILD_PROFILE=dev` at the same
 commit. Use fresh profiles on the same NVMe filesystem and archive each run's JSON and binary hashes.

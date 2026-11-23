@@ -16,7 +16,9 @@ import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
+from native_baseline import FILE_BYTES, FILE_MARKER, missing_content, populate
 from release import ANSI, PULL_PATH, committed_paths, supplied_path_logs
+from support import Failure
 
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "rog-workstation"]
@@ -26,6 +28,8 @@ PAGE = {"numItems": 20, "cursor": None}
 SOURCES = {
     "setup": ("m-impsync3", "krnl-api/src/sync_control/enrollment.rs"),
     "join": ("m-impsync3", "krnl-api/src/sync_control/enrollment.rs"),
+    "populated workspace enrollment": ("m-enroll", "krnl-api/src/sync_control/enrollment.rs:allowed_baseline_row"),
+    "populated workspace replica": ("m-enroll", "krnl-api/src/sync_control/enrollment.rs"),
     "up to date": ("m-syncs4", "krnl-api/src/sync_control.rs:round and RoundProgress::state"),
     "signed app seed": ("m-impsync3", "krnl-api/src/sync_control.rs:refresh"),
     "peer hint": ("m-syncs4", "krnl-api/src/sync_control/enrollment.rs:237"),
@@ -249,8 +253,9 @@ class Scenario:
         result = {"check": name, "status": "pass"}
         try:
             result.update(operation() or {})
-        except (CheckError, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
-            result.update(status="fail", detail=str(error) if isinstance(error, CheckError) else type(error).__name__)
+        except (CheckError, Failure, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
+            result.update(status="fail",
+                          detail=str(error) if isinstance(error, (CheckError, Failure)) else type(error).__name__)
             owner, source = SOURCES[name.split("/")[0]]
             with (self.args.logs.parent / "findings.txt").open("a") as log:
                 profile = getattr(self.args, "build_profile", "dev")
@@ -351,6 +356,37 @@ class Scenario:
 
     def exercise(self):
         a, b, timeout = self.source, self.target, self.args.timeout
+        workloads = self.result["workloads"]
+        populated = "pre-existing" in workloads
+
+        def read(core, kind, path, **arguments):
+            try:
+                return core.rpc(kind, path, **arguments)
+            except CheckError as error:
+                if kind in ("query", "action") and str(error).endswith((": not_found", ": forbidden")):
+                    return None
+                raise
+
+        def checkin(key, name):
+            code, body = a.request("http", method="POST", path="/api/agent",
+                                   headers={"Authorization": f"Bearer {key}"},
+                                   body={"agent": name, "action": "checkin", "args": {}})
+            require(code == 200 and "error" not in body, f"fixture agent check-in returned HTTP {code}")
+
+        def prepare_baseline():
+            self.baseline = populate(
+                a.rpc, self.workspace, self.project, checkin,
+                lambda doc: a.request("upload", doc=doc, size=FILE_BYTES, marker=FILE_MARKER,
+                                      timeout=self.args.blob_timeout),
+            )
+            missing = missing_content(a.rpc, lambda storage: a.request("download", storage=storage), self.baseline)
+            require(not missing, f"source could not read its populated workspace before enrollment: {missing}")
+            (self.logs / "pre-existing-workspace.json").write_text(json.dumps(self.baseline, indent=2) + "\n")
+
+        def enroll():
+            a.control("create", workspaceId=self.workspace, deviceName=a.side)
+            self.source_identity = poll("source signed app readiness before admission", timeout,
+                                        lambda: a.status() if active(a) else None)
 
         def setup():
             for core in (a, b):
@@ -359,11 +395,12 @@ class Scenario:
             self.workspace = a.rpc("mutation", "workspaces:create", name="G5 network rehearsal")
             self.project = a.rpc("mutation", "projects:create", workspaceId=self.workspace, name="G5 fixture")
             self.seed = make_issue(a, self.project, "G5 pre-enrollment seed")
+            if populated:
+                prepare_baseline()
             for core in (a, b):
                 opted_in(core)
-            a.control("create", workspaceId=self.workspace, deviceName=a.side)
-            self.source_identity = poll("source signed app readiness before admission", timeout,
-                                        lambda: a.status() if active(a) else None)
+            if not populated:
+                enroll()
 
         def join():
             self.join_started = joined(a, b, self.mode)
@@ -387,7 +424,11 @@ class Scenario:
             require(not missing, f"receiver did not read the signed {' / '.join(missing)} within {limit:g}s after accept")
             return {"seed_read_seconds_from_accept": events["issue"]["since_request_seconds"]}
 
-        if not self.check("setup", setup) or not self.check("join", join):
+        if not self.check("setup", setup):
+            return
+        if populated and not self.check("populated workspace enrollment", enroll):
+            return
+        if not self.check("join", join):
             return
         self.admission_samples()
         events = self.result["admission_timing"]["observations"]
@@ -395,7 +436,29 @@ class Scenario:
         seed_elapsed = max(events.get(name, {}).get("since_reply_seconds", timeout)
                            for name in ("user", "project", "issue"))
         self.check("up to date", up_to_date, elapsed=status_elapsed)
-        workloads = self.result["workloads"]
+        if populated:
+            self.check("signed app seed", lambda: seed(timeout), elapsed=seed_elapsed)
+
+            def replica():
+                missing = []
+
+                def read_all():
+                    missing[:] = missing_content(
+                        lambda kind, path, **arguments: read(b, kind, path, **arguments),
+                        lambda storage: b.request("download", storage=storage),
+                        self.baseline,
+                    )
+                    return not missing
+
+                try:
+                    poll("paired device to read the populated workspace", timeout, read_all)
+                except CheckError as error:
+                    raise CheckError(f"{error}. Missing pre-enrollment content: {missing}") from error
+                return {"content_checks": len(self.baseline["probes"]) + 1,
+                        "attachment_sha256": self.baseline["attachment"]["sha256"]}
+
+            self.check("populated workspace replica", replica)
+            return
         if not self.check("signed app seed", lambda: seed(timeout), elapsed=seed_elapsed):
             extra = getattr(self.args, "late_seed_timeout", 0)
             if not extra or not set(workloads).intersection(("burst", "attachments", "large", "attachment-backlog")):
@@ -653,7 +716,10 @@ def run_case(args, run_root, label, source_side, mode, relay):
             require(not relay or not committed_paths(files)["direct"], "forced relay contained a committing direct pull")
             return {"path": path, "committing_pulls": counts[path]}
 
-        scenario.check("framing", framing)
+        populated = "pre-existing" in scenario.result["workloads"]
+        joined = any(check["check"] == "join" and check["status"] == "pass" for check in scenario.result["checks"])
+        if not populated or joined:
+            scenario.check("framing", framing)
         return scenario.result, mac_files + rog_files
 
 
@@ -681,12 +747,15 @@ def main():
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
     parser.add_argument("--admission", action="append", choices=("pair", "invite"))
     parser.add_argument("--workload", action="append",
-                        choices=("onboarding", "app", "attachments", "large", "attachment-backlog", "restart", "burst"),
+                        choices=("onboarding", "app", "attachments", "large", "attachment-backlog", "restart", "burst",
+                                 "pre-existing"),
                         help="Recheck only the selected workload after full native enrollment. Repeatable.")
+    parser.add_argument("--include-pre-existing", action="store_true",
+                        help="Append the direct Mac pair for a workspace populated before opt-in")
     parser.add_argument("--skip-case", action="append", default=[],
                         choices=[f"{mode}-{source}-{admission}"
                                  for mode in ("direct", "relay") for source in ("mac", "rog")
-                                 for admission in ("pair", "invite")])
+                                 for admission in ("pair", "invite")] + ["direct-mac-populated-pair"])
     args = parser.parse_args()
     deadlines = (args.timeout, args.blob_timeout, args.startup_timeout, args.backlog_timeout)
     if args.large_blob_timeout is not None:
@@ -720,34 +789,39 @@ def main():
         target = shlex.quote(str(args.rog_runtime / "g5-peer.py"))
         subprocess.run([*SSH, f"umask 077; cat > {target}"], stdin=source, check=True, timeout=25)
     rows, paths = [], {"direct": [], "relay": []}
-    for network in args.mode or ("direct", "relay"):
-        for source in args.source or ("mac", "rog"):
-            for admission in args.admission or ("pair", "invite"):
-                label = f"{network}-{source}-{admission}"
-                if label in args.skip_case:
-                    continue
-                try:
-                    result, logs = run_case(args, rog_root, label, source, admission, network == "relay")
-                except (CheckError, OSError, subprocess.SubprocessError, ValueError) as error:
-                    detail = str(error) if isinstance(error, CheckError) else type(error).__name__
-                    print(f"{label} FAIL fixture setup or teardown {detail}", flush=True)
-                    result = {"head": args.head, "case": label, "source": source, "join": admission,
-                              "build_profile": args.build_profile,
-                              "checks": [{"check": "fixture setup or teardown", "status": "fail", "detail": detail}]}
-                    logs = []
-                rows.append(result)
-                paths[network].extend(logs)
-                temp = results.with_suffix(".next")
-                temp.write_text(json.dumps({
-                    "head": args.head, "build_profile": args.build_profile, "run": stamp, "cases": rows,
-                    "rog_profile_root": str(args.rog_runtime), "rog_profile_device": profile_device,
-                }, indent=2) + "\n")
-                temp.replace(results)
-                if logs:
-                    profile = args.scratch / label / "mac" / "profile"
-                    for database in (profile / "krnl.db", profile / "krnl.db.sync" / "sync.db"):
-                        for suffix in ("", "-wal", "-shm"):
-                            database.with_name(database.name + suffix).unlink(missing_ok=True)
+    plans = [(network, source, admission, f"{network}-{source}-{admission}", args.workload)
+             for network in args.mode or ("direct", "relay")
+             for source in args.source or ("mac", "rog")
+             for admission in args.admission or ("pair", "invite")]
+    if args.include_pre_existing:
+        plans.append(("direct", "mac", "pair", "direct-mac-populated-pair", ["pre-existing"]))
+    for network, source, admission, label, workload in plans:
+        if label in args.skip_case:
+            continue
+        case_args = SimpleNamespace(**vars(args))
+        case_args.workload = workload
+        try:
+            result, logs = run_case(case_args, rog_root, label, source, admission, network == "relay")
+        except (CheckError, OSError, subprocess.SubprocessError, ValueError) as error:
+            detail = str(error) if isinstance(error, CheckError) else type(error).__name__
+            print(f"{label} FAIL fixture setup or teardown {detail}", flush=True)
+            result = {"head": args.head, "case": label, "source": source, "join": admission,
+                      "build_profile": args.build_profile,
+                      "checks": [{"check": "fixture setup or teardown", "status": "fail", "detail": detail}]}
+            logs = []
+        rows.append(result)
+        paths[network].extend(logs)
+        temp = results.with_suffix(".next")
+        temp.write_text(json.dumps({
+            "head": args.head, "build_profile": args.build_profile, "run": stamp, "cases": rows,
+            "rog_profile_root": str(args.rog_runtime), "rog_profile_device": profile_device,
+        }, indent=2) + "\n")
+        temp.replace(results)
+        if logs:
+            profile = args.scratch / label / "mac" / "profile"
+            for database in (profile / "krnl.db", profile / "krnl.db.sync" / "sync.db"):
+                for suffix in ("", "-wal", "-shm"):
+                    database.with_name(database.name + suffix).unlink(missing_ok=True)
     if all(paths.values()):
         try:
             gate = supplied_path_logs(SimpleNamespace(args=SimpleNamespace(
