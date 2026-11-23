@@ -48,12 +48,12 @@ def free_space():
     return shutil.disk_usage(ROOT).free
 
 
-def require_volume():
+def require_volume(*, for_job=True):
     if not os.path.ismount(VOLUME):
         raise RuntimeError("CI quota volume is not mounted")
     if (ROOT / "ci.ext4").stat().st_size != CAP:
         raise RuntimeError("CI quota volume has an unexpected size")
-    if free_space() < RESERVE:
+    if for_job and free_space() < RESERVE:
         raise RuntimeError("CI stops below 60 GiB free on the workstation SSD")
 
 
@@ -301,7 +301,7 @@ def main():
     elif args.command == "wait-volume":
         for _ in range(40):
             if os.path.ismount(VOLUME):
-                require_volume()
+                require_volume(for_job=False)
                 return
             time.sleep(0.25)
         raise RuntimeError("CI quota mount did not start")
@@ -333,15 +333,22 @@ def main():
             print("CI volume is stopped")
         run("systemctl", "--user", "list-units", "--all", "krnl-ci*.service", "krnl-ci.target", "--no-pager")
     elif args.command == "prune":
-        require_volume()
-        for release in RELEASES:
-            with (CONTROL / f"{release}.lock").open("a") as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                prune(paths(release))
-        run("df", "-h", VOLUME)
+        mounted = os.path.ismount(VOLUME)
+        if not mounted:
+            run("systemctl", "--user", "start", "krnl-ci-volume.service")
+        try:
+            require_volume(for_job=False)
+            for release in RELEASES:
+                with (CONTROL / f"{release}.lock").open("a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    prune(paths(release))
+            run("df", "-h", VOLUME)
+        finally:
+            if not mounted:
+                run("systemctl", "--user", "stop", "krnl-ci-volume.service")
 
 
 if __name__ == "__main__":

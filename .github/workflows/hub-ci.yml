@@ -79,7 +79,7 @@ jobs:
 
   test:
     runs-on: [self-hosted, linux, x64, krnl-2604]
-    # The suite is most of the run, so it is split across three machines by test file.
+    # Split the suite by test file to keep each job bounded.
     strategy:
       fail-fast: false
       matrix:

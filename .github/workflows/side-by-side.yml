@@ -52,7 +52,7 @@ env:
 jobs:
   side-by-side:
     name: side-by-side (G1)
-    # Four cores: the core's build, and then today's backend (Vite and its server) beside krnl-serve.
+    # Keep the Ubuntu 24.04 environment for both backends and the comparison.
     runs-on: [self-hosted, linux, x64, krnl-2404]
     timeout-minutes: 45
     env:
