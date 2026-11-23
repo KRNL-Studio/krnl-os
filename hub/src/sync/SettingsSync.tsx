@@ -230,7 +230,7 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
                     : 'Checking and saving files.'}
                 </p>
                 {attachments.blockedReason === 'disk_full' && (
-                  <p className="text-destructive">Free up space on this device to finish receiving files.</p>
+                  <p className="text-destructive">This device’s disk is full. Free up space to finish receiving files.</p>
                 )}
               </>
             )}

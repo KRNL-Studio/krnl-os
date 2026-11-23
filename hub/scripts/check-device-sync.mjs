@@ -481,7 +481,7 @@ async function checkAttachmentProgress(page, fake, take) {
     await page.reload();
     await status(page, label);
     await expect(page.getByText(message, { exact: true })).toBeVisible();
-    await expect(page.getByText('Free up space on this device to finish receiving files.', { exact: true }))
+    await expect(page.getByText('This device’s disk is full. Free up space to finish receiving files.', { exact: true }))
       .toHaveCount(blockedReason ? 1 : 0);
     await take(page, name);
   }

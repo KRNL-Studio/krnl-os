@@ -116,7 +116,7 @@ test.each([
   await show();
   expect(host.querySelector('[role="status"] p')?.textContent).toBe(label);
   expect(text()).toContain(message);
-  if (blockedReason) expect(text()).toContain('Free up space on this device to finish receiving files.');
+  if (blockedReason) expect(text()).toContain('This device’s disk is full. Free up space to finish receiving files.');
 });
 
 test('clears attachment progress after a poll completes the files', async () => {
