@@ -73,3 +73,123 @@ async fn sync_native_baseline_seeds_existing_board_chat_and_agent_without_rewrit
     assert!(baseline.pages.iter().flat_map(|page| &page.rows).all(|row| row.row.id() != agent));
     shell.shutdown().await.unwrap();
 }
+
+async fn pair(a: &Arc<Shell>, b: &Arc<Shell>) {
+    let field = |reply: Value, key: &str| reply[key].as_str().unwrap().to_owned();
+    let offer = field(a.execute(Action::PairOffer).await.unwrap(), "offer");
+    let request =
+        field(b.execute(Action::PairRequest { offer, device_name: "Replica".into() }).await.unwrap(), "request");
+    let challenge = field(a.execute(Action::PairChallenge { request }).await.unwrap(), "challenge");
+    let answer = field(b.execute(Action::PairAnswer { challenge }).await.unwrap(), "answer");
+    let code = field(a.execute(Action::PairCompare { answer }).await.unwrap(), "code");
+    let approval = field(a.execute(Action::PairApprove { code }).await.unwrap(), "approval");
+    b.execute(Action::PairAccept { approval }).await.unwrap();
+    for (local, remote) in [(a, b), (b, a)] {
+        let mut status = remote.subscribe();
+        let address = tokio::time::timeout(Duration::from_secs(10), status.wait_for(|value| value.address.is_some()))
+            .await
+            .unwrap()
+            .unwrap()
+            .address
+            .clone()
+            .unwrap();
+        local.execute(Action::Peer { address }).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_native_baseline_pins_display_members_without_local_credentials_or_authority() {
+    let a = TestProfile::new().open(false).await;
+    let b = TestProfile::new().open(false).await;
+    let (workspace_id, person, member, actor, form, project) = a
+        .app
+        .store
+        .write(|w| {
+            let owner = w.insert(Table::Users, fields(json!({"name":"Owner"})))?;
+            sign_in::bind(w, &a.app.identity.token_identifier, &owner, sign_in::Via::Ensure)?;
+            let workspace = w.insert(Table::Workspaces, fields(json!({"name":"Forms","createdBy":owner})))?;
+            w.insert(
+                Table::Members,
+                fields(json!({"workspaceId":workspace,"userId":owner,"name":"Owner","role":"owner","kind":"human"})),
+            )?;
+            let person = w.insert(
+                Table::Users,
+                fields(json!({"name":"Existing member","email":"private@example.test","tokenIdentifier":"fixture"})),
+            )?;
+            for i in 0..64 {
+                w.insert(
+                    Table::Members,
+                    fields(json!({"workspaceId":workspace,"name":format!("Display agent {i}"),"role":"member","kind":"agent"})),
+                )?;
+            }
+            let member = w.insert(
+                Table::Members,
+                fields(json!({"workspaceId":workspace,"userId":person,"name":"Existing member","role":"admin","kind":"human"})),
+            )?;
+            let actor = w.insert(
+                Table::Members,
+                fields(json!({"workspaceId":workspace,"name":"Form: Intake","kind":"agent","role":"member",
+                    "agent":{"keyId":"local-test-key","runtime":"local"}})),
+            )?;
+            let project = w.insert(
+                Table::Projects,
+                fields(json!({"workspaceId":workspace,"name":"Releases","key":"R","status":"active",
+                    "whatChanged":[{"productId":"release","origin":"https://example.test","token":"fixture-token"}],
+                    "whatsTrue":{"credential":"legacy-fixture-credential"}})),
+            )?;
+            let database = w.insert(Table::Databases, fields(json!({"workspaceId":workspace,"name":"Intake"})))?;
+            let form = w.insert(
+                Table::DatabaseForms,
+                fields(json!({"workspaceId":workspace,"databaseId":database,"name":"Intake","actorId":actor,
+                    "enabled":true,"token":"fixture-form-token","tokenHash":"fixture-form-hash"})),
+            )?;
+            Ok((workspace, person, member, actor, form, project))
+        })
+        .unwrap();
+    a.execute(Action::Create { workspace_id, device_name: "Source".into() }).await.unwrap();
+    pair(&a, &b).await;
+
+    let baseline: Baseline = read_meta(&a.app.store, BASELINE).unwrap().unwrap();
+    assert!(baseline.manifest.native_people_format());
+    assert!(baseline.pages.len() > 1);
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let arrived = b
+                .app
+                .store
+                .read(|r| {
+                    let Some(form) = r.get(Table::DatabaseForms, &form)? else { return Ok(false) };
+                    let Some(project) = r.get(Table::Projects, &project)? else { return Ok(false) };
+                    let person = r.get(Table::Users, &person)?.unwrap();
+                    let member = r.get(Table::Members, &member)?.unwrap();
+                    let actor_row = r.get(Table::Members, &actor)?.unwrap();
+                    assert_eq!(form["actorId"], actor);
+                    assert_eq!(member["role"], "admin");
+                    assert_eq!(actor_row["name"], "Form: Intake");
+                    assert!(!person.contains_key("email") && !person.contains_key("tokenIdentifier"));
+                    assert!(!actor_row.contains_key("agent"));
+                    assert!(!form.contains_key("token") && !form.contains_key("tokenHash"));
+                    assert_eq!(project["whatChanged"][0]["productId"], "release");
+                    assert!(project["whatChanged"][0].get("token").is_none());
+                    assert!(!project.contains_key("whatsTrue"));
+                    let publications: usize =
+                        r.conn().query_row("select count(*) from databaseFormPublications", [], |row| row.get(0))?;
+                    assert_eq!(publications, 0);
+                    Ok(true)
+                })
+                .unwrap();
+            if arrived {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("pinned display members and their existing form arrived on the paired device");
+    let settings: Settings = read_meta(&b.app.store, SETTINGS).unwrap().unwrap();
+    let state = b.signed(&settings).unwrap().unwrap();
+    assert_eq!(state.controls.bindings.len(), 1);
+    assert!(state.controls.bindings.values().all(|id| id != &person));
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

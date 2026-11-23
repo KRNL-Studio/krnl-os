@@ -660,6 +660,8 @@ impl ProfileControl {
             let mut places = vec![Place::Workspace];
             let mut rows = Vec::new();
             let mut people = Vec::new();
+            let mut native_users = Vec::new();
+            let mut native_display_members = false;
             for row in r.baseline_workspace_rows_v2(&workspace)? {
                 let table = row.table();
                 let Some(doc) = r.baseline_source_document_v2(&row)? else {
@@ -676,16 +678,17 @@ impl ProfileControl {
                 } else if table == Table::Folders && doc.get("restrictedTo").is_some_and(|members| !members.is_null()) {
                     places.push(Place::RestrictedFolder(row.clone()));
                 }
-                // A native common page has one signed principal and its original Member ID.
-                // Other rows still take their ordinary scoped seed path during installation.
-                let native_projection = match table {
-                    Table::Users => doc["_id"] == user["_id"],
-                    Table::Members => doc["_id"] == member["_id"],
-                    _ => true,
-                };
-                if origin.is_some() || native_projection {
-                    rows.extend(import_source::common(r, row, origin.as_ref(), &mut people)?);
+                if origin.is_none() {
+                    if table == Table::Members && doc["_id"] != member["_id"] {
+                        if !import_source::portable_native_member(&doc) {
+                            continue;
+                        }
+                        native_display_members = true;
+                    } else if table == Table::Users {
+                        native_users.push(row.clone());
+                    }
                 }
+                rows.extend(import_source::common(r, row, origin.as_ref(), &mut people)?);
             }
             let pages = rows
                 .chunks(64)
@@ -693,7 +696,11 @@ impl ProfileControl {
                 .map(|(index, rows)| BaselinePageV2::new(index as u32, rows.to_vec()))
                 .collect::<Vec<_>>();
             let hashes = pages.iter().map(|page| page.digest(sha)).collect::<Result<Vec<_>>>()?;
-            let manifest = import_source::manifest(r, workspace.clone(), origin, hashes, people)?;
+            let manifest = if origin.is_none() && (native_display_members || native_users.len() > 1) {
+                BaselineManifestV2::with_native_people(workspace.clone(), hashes, native_users)?
+            } else {
+                import_source::manifest(r, workspace.clone(), origin, hashes, people)?
+            };
             let scopes = places
                 .into_iter()
                 .flat_map(|place| {
