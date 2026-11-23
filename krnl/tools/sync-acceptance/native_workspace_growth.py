@@ -1,17 +1,25 @@
 """Check that opted-in peers can establish new scopes through ordinary app writes."""
 
 import json
+from uuid import uuid4
 
 from app_cases import paired_workspace
 from native_baseline import READBACK_INTERVAL
 from support import Failure, H1, api_barrier, eventually, require
+from transport_cases import restricted_folder
 
 
 def native_workspace_growth(run):
-    with paired_workspace(run) as (harness, workspace, existing_project):
+    parents = {}
+
+    def seed_parents(core, owner, workspace, project):
+        parents["ordinary"] = core.rpc("mutation", "folders:create", {"projectId": project, "name": "Ordinary parent"})
+        parents["restricted"] = restricted_folder(core, owner, workspace, project, "Restricted parent")
+
+    with paired_workspace(run, before_create=seed_parents) as (harness, workspace, existing_project):
         a, b = harness.a, harness.b
         api_barrier(harness, existing_project, "paired workspace growth", compare_heads=False)
-        failures, probes = [], []
+        failures, probes, projects, child_folders = [], [], [], []
 
         def attempt(source, label, operation):
             try:
@@ -22,16 +30,39 @@ def native_workspace_growth(run):
 
         def expect(source, target, label, row, marker, query, arguments):
             if row is not None:
-                markers = (row, marker) if query == "workspaces:get" else (marker,)
-                probes.append((target, query, arguments, markers, f"{source.name} → {target.name} {label}"))
+                probes.append((target, query, arguments, (marker,), f"{source.name} → {target.name} {label}"))
 
         workspace_query = {"workspaceId": workspace}
+
+        def project_visible(value, project, name):
+            matching = [row["project"] for row in value["projects"] if row["project"]["name"] == name]
+            general = [row for row in value["channels"] if row.get("projectId") == project and row["name"] == "general"]
+            return len(matching) == len(general) == 1 and matching[0]["_id"] == project
+
         for source, target in ((a, b), (b, a)):
             suffix = source.name
             project_name = f"New scope from {suffix}"
-            project = attempt(source, "project", lambda: source.rpc(
-                "mutation", "projects:create", {"workspaceId": workspace, "name": project_name}))
-            expect(source, target, "project", project, project_name, "workspaces:get", workspace_query)
+            project_args = {"workspaceId": workspace, "name": project_name}
+            op_id = uuid4().hex
+
+            def create_project():
+                return source.rpc("mutation", "projects:create", project_args, op_id=op_id)
+
+            project = attempt(source, "project", create_project)
+            if project is not None:
+                replay = attempt(source, "project replay", create_project)
+                if replay is not None and replay != project:
+                    failures.append(f"{source.name} project: replay returned a different project ID")
+                label = f"{source.name} → {target.name} project"
+                projects.append((source, target, project, label))
+                probes.append((target, "workspaces:get", workspace_query, (project, project_name), label))
+                try:
+                    eventually("the creating device to see its project and default channel",
+                               lambda _: project_visible(source.rpc("query", "workspaces:get", workspace_query),
+                                                         project, project_name), harness.timeout, interval=READBACK_INTERVAL)
+                except Failure as error:
+                    failures.append(f"{source.name} project: {error}")
+                    project = None
             # A project refusal should still expose failures in the other ordinary controls.
             project = project if project is not None else existing_project
             folder_name = f"New restricted folder from {suffix}"
@@ -83,6 +114,13 @@ def native_workspace_growth(run):
                 **shared, "name": channel_name,
             }))
             expect(source, target, "channel", channel, channel_name, "messages:channel", {"channelId": channel})
+            for audience, parent in parents.items():
+                name = f"{audience} child from {suffix}"
+                child = attempt(source, name, lambda: source.rpc("mutation", "folders:create", {
+                    "projectId": existing_project, "parentId": parent, "name": name,
+                }))
+                if child is not None:
+                    child_folders.append((target, parent, child, name))
 
         observed = []
 
@@ -96,7 +134,11 @@ def native_workspace_growth(run):
                         continue
                     raise
                 encoded = json.dumps(value)
-                if all(marker in encoded for marker in markers):
+                if path == "workspaces:get":
+                    visible = project_visible(value, *markers)
+                else:
+                    visible = all(marker in encoded for marker in markers)
+                if visible:
                     observed.append(label)
                     probes.remove(probe)
             return not probes
@@ -106,7 +148,46 @@ def native_workspace_growth(run):
                        interval=READBACK_INTERVAL)
         except Failure:
             failures.extend(f"{probe[-1]} was absent at the receive deadline" for probe in probes)
-        receipt = {"observed": observed, "failures": failures}
+
+        received_children = []
+        for target, parent, child, name in child_folders:
+            def child_visible(_left):
+                value = target.rpc("query", "workspaces:get", workspace_query)
+                return any(row["_id"] == child and row.get("parentId") == parent and row["name"] == name
+                           for row in value["folders"])
+
+            try:
+                eventually(f"the peer to see {name} under its parent", child_visible, harness.timeout,
+                           interval=READBACK_INTERVAL)
+            except Failure as error:
+                failures.append(str(error))
+            else:
+                received_children.append(name)
+
+        archived_and_restored = []
+        for source, target, project, label in projects:
+            if label not in observed:
+                continue
+            try:
+                for state in ("archived", "active"):
+                    source.rpc("mutation", "projects:update", {"projectId": project, "status": state})
+
+                    def state_visible(_left):
+                        value = target.rpc("query", "workspaces:get", workspace_query)
+                        return any(row["project"]["_id"] == project and row["project"].get("status") == state
+                                   for row in value["projects"])
+
+                    eventually(f"the peer to see the new project as {state}", state_visible, harness.timeout,
+                               interval=READBACK_INTERVAL)
+            except (Failure, H1["RpcError"]) as error:
+                failures.append(f"{label} {state}: {error}")
+            else:
+                archived_and_restored.append(label)
+        receipt = {"observed": observed, "archived_and_restored": archived_and_restored,
+                   "received_children": received_children, "failures": failures}
         (run.root / "post-enrollment-growth.json").write_text(json.dumps(receipt, indent=2) + "\n")
-        require(not failures and len(observed) == 12, f"{len(observed)} of 12 peer reads matched. {failures}")
+        require(not failures and len(observed) == 12 and len(received_children) == 4
+                and len(archived_and_restored) == 2,
+                f"{len(observed)} of 12 peer reads, {len(received_children)} of 4 child folders and "
+                f"{len(archived_and_restored)} of 2 project archive/reopen cycles matched. {failures}")
         return "each paired device created and received a project, restricted folder, page, database, board and channel"
