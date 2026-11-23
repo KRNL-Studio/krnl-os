@@ -7,7 +7,7 @@ import subprocess
 from faults import restart_after_checkpoint
 from hosted import MODE, competing_branch, control_and_key_restarts
 from profile_state import caught_up, sync_key
-from removal_cases import cut_before_data, data_before_cut, long_cut
+from removal_cases import connect_after_admission, cut_before_data, data_before_cut, long_cut
 from support import (
     Blocked, H1, TOOLS, active_user, attach_invite, attach_pair, blob_restart, connect, control, eventually, issue,
     issue_row, opted_in, paired, provision, provision_seam, require, status, user_is, wait_issue,
@@ -374,8 +374,8 @@ def store_and_forward(run):
                 opted_in(harness, c)
                 paired(a, c)
             for peer in (a, b):
-                connect(c, peer, harness.timeout)
-                connect(peer, c, harness.timeout)
+                connect_after_admission(c, peer, harness.timeout)
+                connect_after_admission(peer, c, harness.timeout)
             if not restricted:
                 user_is(c, owner, person, harness.timeout)
             warmup = "B and C received the Issues key before A stopped"

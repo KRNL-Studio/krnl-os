@@ -14,6 +14,20 @@ def owner_gate():
     return runpy.run_path(str(TOOLS / "sync-removal-acceptance.py"))
 
 
+def connect_after_admission(receiver, sender, timeout):
+    # An endpoint can appear before the existing replica has received its signed admission.
+    def hint(left):
+        try:
+            connect(receiver, sender, left)
+        except ControlError as error:
+            if (error.status, error.code) == (409, "profile_conflict"):
+                return False
+            raise
+        return True
+
+    eventually(f"{receiver.name} to admit {sender.name}'s signed endpoint", hint, timeout)
+
+
 def data_before_cut(run, *, device_only=False):
     with run.native() as harness:
         a, b = harness.a, harness.b
@@ -25,8 +39,8 @@ def data_before_cut(run, *, device_only=False):
             user = owner
         else:
             user = attach_invite(harness, a, retired)["_id"]
-        connect(b, retired, harness.timeout)
-        connect(retired, b, harness.timeout)
+        connect_after_admission(b, retired, harness.timeout)
+        connect_after_admission(retired, b, harness.timeout)
         warmup = issue(a, project, "All three profiles can read the pre-cut project")
         for core in (b, retired):
             wait_issue(core, warmup, "All three profiles can read the pre-cut project", harness.timeout)
@@ -123,8 +137,8 @@ def cut_before_data(run):
         attach_invite(harness, a, b)
         retired = harness.add_core("retired")
         user = attach_invite(harness, a, retired)["_id"]
-        connect(b, retired, harness.timeout)
-        connect(retired, b, harness.timeout)
+        connect_after_admission(b, retired, harness.timeout)
+        connect_after_admission(retired, b, harness.timeout)
         warmup = issue(a, project, "Retired author can read the project before its first write")
         wait_issue(retired, warmup, "Retired author can read the project before its first write", harness.timeout)
         device = device_id(a, retired.name)
@@ -188,17 +202,8 @@ def long_cut(run, *, checkpoints=False):
         c = harness.add_core("reader")
         attach_pair(harness, a, c, owner, person)
 
-        def reader_admitted(left):
-            try:
-                connect(b, c, left)
-            except ControlError as error:
-                if (error.status, error.code) == (409, "profile_conflict"):
-                    return False
-                raise
-            return True
-
-        eventually("author to admit the reader's signed endpoint", reader_admitted, harness.timeout)
-        connect(c, b, harness.timeout)
+        connect_after_admission(b, c, harness.timeout)
+        connect_after_admission(c, b, harness.timeout)
         anchor = issue(a, project, "Long cut receives an initial project write")
         for core in (b, c):
             wait_issue(core, anchor, "Long cut receives an initial project write", harness.timeout)
