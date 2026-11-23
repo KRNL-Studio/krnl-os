@@ -99,6 +99,7 @@ fn projection_id(state: &State, local: DeviceId) -> Result<Hash32> {
         members,
         &state.removals,
         &controls.retired_agents,
+        &controls.agent_aliases,
         local_removal,
     );
     Ok(Hash32::of(&postcard::to_stdvec(&facts)?))

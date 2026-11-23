@@ -91,6 +91,7 @@ const RECEIPT_PREFIX: &[u8] = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xffKRNL rec
 const ACCESS_FORMAT: u16 = 4;
 const BULK_ROLE_FORMAT: u16 = 5;
 const ACCOUNT_ERASURE_FORMAT: u16 = 6;
+const AGENT_ALIAS_FORMAT: u16 = 7;
 const MAX_BULK_ROLES: usize = 100;
 
 /// The most entries one entry may follow. An entry follows the heads its author held, which are
@@ -346,6 +347,11 @@ pub enum Control {
         user: UserId,
         admission: Hash32,
     },
+    MergeAgentAliases {
+        into: String,
+        from: Vec<String>,
+        operation: Hash32,
+    },
     Backup(Box<backup::Change>),
 }
 
@@ -364,6 +370,7 @@ impl Control {
     fn format(&self) -> u16 {
         match self {
             Self::EraseAccount { .. } => ACCOUNT_ERASURE_FORMAT,
+            Self::MergeAgentAliases { .. } => AGENT_ALIAS_FORMAT,
             Self::SetMemberAccess { .. } | Self::RetireAgent { .. } => ACCESS_FORMAT,
             Self::SetMemberRoles { .. } => BULK_ROLE_FORMAT,
             Self::Backup(_) => BACKUP_FORMAT,
@@ -412,6 +419,7 @@ impl TryFrom<ControlRecord> for WitnessedControlRecord {
             Control::SetMemberAccess { .. }
             | Control::SetMemberRoles { .. }
             | Control::EraseAccount { .. }
+            | Control::MergeAgentAliases { .. }
             | Control::RetireAgent { .. } => {
                 anyhow::bail!("hosted backup does not support combined member changes")
             }
@@ -446,6 +454,7 @@ pub struct Controls {
     pub access_operations: BTreeSet<Hash32>,
     pub retired_agents: BTreeMap<String, Hash32>,
     pub account_erasures: BTreeSet<(UserId, Hash32)>,
+    pub agent_aliases: BTreeMap<String, (String, Hash32)>,
     grant_admissions: BTreeMap<PolicyAddress, BTreeMap<UserId, Hash32>>,
     edit_admissions: BTreeMap<(PolicyAddress, u64), BTreeMap<UserId, Hash32>>,
     pub cuts: BTreeMap<CutStream, ScopeCut>,
@@ -498,6 +507,18 @@ impl Controls {
                     self.validate_member_grants(member.user, &member.grants)?;
                 }
                 self.validate_policy_set(policies)?;
+            }
+            Control::MergeAgentAliases { into, from, operation } => {
+                check_app_id(into, 10009)?;
+                ensure!(!self.access_operations.contains(operation), "agent merge operation already applied");
+                ensure!(!self.retired_agents.contains_key(into), "agent merge target is already retired");
+                ensure!(!from.is_empty(), "agent merge names no sources");
+                let mut seen = BTreeSet::new();
+                for source in from {
+                    check_app_id(source, 10009)?;
+                    ensure!(source != into && seen.insert(source), "invalid agent merge source");
+                    ensure!(!self.retired_agents.contains_key(source), "agent merge source is already retired");
+                }
             }
             Control::EraseAccount { user, admission } => {
                 ensure!(self.bindings.contains_key(user), "unbound account erasure principal");
@@ -652,6 +673,18 @@ impl Controls {
                     self.member_grants.insert(member.user, (admissions[&member.user], member.grants.clone()));
                 }
                 self.apply_policy_set(policies, &admissions);
+            }
+            Control::MergeAgentAliases { into, from, operation } => {
+                self.access_operations.insert(*operation);
+                for (target, _) in self.agent_aliases.values_mut() {
+                    if from.contains(target) {
+                        target.clone_from(into);
+                    }
+                }
+                for source in from {
+                    self.agent_aliases.insert(source.clone(), (into.clone(), hash));
+                    self.retired_agents.insert(source.clone(), hash);
+                }
             }
             Control::EraseAccount { user, admission } => {
                 self.account_erasures.insert((*user, *admission));
@@ -1033,8 +1066,10 @@ impl SignedEntry {
         let recognized_backup = wire.format == BACKUP_FORMAT
             && (wire.body == BACKUP_UPGRADE_BODY
                 || matches!(postcard::take_from_bytes::<WitnessedControlRecord>(&wire.body), Ok((_, []))));
-        if matches!(wire.format, CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT | ACCOUNT_ERASURE_FORMAT)
-            || recognized_backup
+        if matches!(
+            wire.format,
+            CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT | ACCOUNT_ERASURE_FORMAT | AGENT_ALIAS_FORMAT
+        ) || recognized_backup
         {
             ensure!(postcard::to_stdvec(&wire)? == self.bytes, "noncanonical control envelope");
         }
@@ -1050,7 +1085,7 @@ impl SignedEntry {
             return Err(anyhow!("an entry naming a parent twice"));
         }
         let (body, control) = match wire.format {
-            CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT | ACCOUNT_ERASURE_FORMAT => {
+            CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT | ACCOUNT_ERASURE_FORMAT | AGENT_ALIAS_FORMAT => {
                 let control: ControlRecord = postcard::from_bytes(&wire.body)?;
                 ensure!(control.change.format() == wire.format, "control is in the wrong format");
                 ensure!(postcard::to_stdvec(&control)? == wire.body, "noncanonical control body");
@@ -2506,7 +2541,7 @@ fn control_admissions(
             ensure!(state.live_device(&next.device).is_some(), "successor is not enrolled at the handoff");
         }
         Control::ResolveStream(cut) => check_cut(cut)?,
-        Control::PinBaselineBatch(_) | Control::RetireAgent { .. } => {}
+        Control::PinBaselineBatch(_) | Control::RetireAgent { .. } | Control::MergeAgentAliases { .. } => {}
         Control::Backup(_) => unreachable!("witnessed backup changes use signed replay"),
     }
     Ok(admissions)
@@ -2723,6 +2758,7 @@ fn checked_witnessed(
                 Control::SetMemberAccess { .. }
                 | Control::SetMemberRoles { .. }
                 | Control::EraseAccount { .. }
+                | Control::MergeAgentAliases { .. }
                 | Control::RetireAgent { .. } => {
                     anyhow::bail!("hosted backup does not support combined member changes")
                 }

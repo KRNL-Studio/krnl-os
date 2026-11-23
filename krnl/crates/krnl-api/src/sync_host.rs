@@ -19,7 +19,7 @@ use krnl_store::{Doc, Read, Scopes, Store, Write};
 use krnl_sync::net::framing::V2Admission;
 use krnl_sync::net::{framing::CommandDialler, Net, V2Node};
 use krnl_sync::profile::welcome_v2::Onboarding;
-use krnl_sync::profile::{now_ms, Profile, ProfilePolicy, PullProgress, V2Profile};
+use krnl_sync::profile::{now_ms, CaptureSnapshot, Profile, ProfilePolicy, PullProgress, V2Profile};
 use krnl_sync::scope::v2_address;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,6 +35,7 @@ pub(crate) mod membership_projection;
 mod removal;
 pub(crate) use policy_commands::account::{due as run_shared_account_due, AccountRequest, JOB as SHARED_ACCOUNT_JOB};
 pub(crate) use policy_commands::agent::{change_agent_member_policy, shared_agent_policy};
+pub(crate) use policy_commands::agent_merge::{merge as run_agent_merge, JOB as AGENT_MERGE_JOB};
 pub(crate) use removal::agent::remove_agent_member;
 
 const DIRTY_PAGE: u32 = 128;
@@ -692,6 +693,9 @@ fn project_memberships(
             }
         }
         for (agent, hash) in &state.controls.retired_agents {
+            if let Some((into, _)) = state.controls.agent_aliases.get(agent) {
+                crate::functions::project_signed_agent_alias(w, workspace, agent, into)?;
+            }
             let at = *removal_times.get(hash).context("signed agent retirement time is missing")?;
             crate::functions::project_signed_agent_retirement(w, workspace, agent, at)?;
         }
@@ -955,7 +959,7 @@ impl Policy {
                 refresh(
                     w,
                     &dirty,
-                    projected.as_ref().map(|(workspace, snapshot)| (workspace, snapshot.state())),
+                    projected.as_ref().map(|(workspace, snapshot)| (workspace, snapshot.as_ref())),
                     profile.device.id(),
                     &app,
                 )
@@ -985,14 +989,69 @@ fn project_policy(
     folder_access::project_folders(w, state, workspace)
 }
 
+fn project_dirty_agent_aliases(
+    w: &Write,
+    state: &State,
+    workspace: &str,
+    dirty: &[(i64, TypedRowId)],
+    removal_times: &BTreeMap<Hash32, u64>,
+) -> Result<()> {
+    let aliases = &state.controls.agent_aliases;
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    w.project_locally(|w| {
+        for (_, row) in dirty {
+            match row.table() {
+                Table::Issues => {
+                    let Some(issue) = w.get(Table::Issues, row.id())? else { continue };
+                    let target = issue.get("assigneeId").and_then(Value::as_str).and_then(|id| aliases.get(id));
+                    if let Some((target, _)) =
+                        target.filter(|_| !matches!(crate::functions::str_of(&issue, "status"), "done" | "canceled"))
+                    {
+                        w.patch(
+                            Table::Issues,
+                            row.id(),
+                            crate::functions::fields(json!({"assigneeId":target,"claim":null})),
+                        )?;
+                    }
+                }
+                Table::Members => {
+                    if let Some((target, hash)) = aliases.get(row.id()) {
+                        crate::functions::project_signed_agent_alias(w, workspace, row.id(), target)?;
+                        let at = *removal_times.get(hash).context("signed alias retirement time is missing")?;
+                        crate::functions::project_signed_agent_retirement(w, workspace, row.id(), at)?;
+                    } else if let Some(member) = w.get(Table::Members, row.id())? {
+                        let target = member
+                            .get("agent")
+                            .and_then(|agent| agent["hostId"].as_str())
+                            .and_then(|id| aliases.get(id));
+                        if let Some((target, _)) = target {
+                            let mut agent = member["agent"].clone();
+                            agent["hostId"] = json!(target);
+                            w.patch(Table::Members, row.id(), crate::functions::fields(json!({"agent":agent})))?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+}
+
 fn refresh(
     w: &Write,
     dirty: &[(i64, TypedRowId)],
-    signed: Option<(&TypedRowId, &State)>,
+    signed: Option<(&TypedRowId, &CaptureSnapshot)>,
     local: krnl_identity::DeviceId,
     app: &App,
 ) -> Result<()> {
-    if let Some((workspace, state)) = signed {
+    if let Some((workspace, snapshot)) = signed {
+        let state = snapshot.state();
+        if state.waiting.is_empty() && state.shared_controls().is_some() {
+            project_dirty_agent_aliases(w, state, workspace.id(), dirty, snapshot.removal_times())?;
+        }
         for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
             folder_access::project_folder(w, state, workspace.id(), row.id())?;
         }
@@ -1006,8 +1065,12 @@ fn refresh(
             }
             Ok(())
         })?;
-        if signed.is_some_and(|(_, state)| {
-            state.shared_controls().and_then(|controls| controls.authority).is_some_and(|pin| pin.device == local)
+        if signed.is_some_and(|(_, snapshot)| {
+            snapshot
+                .state()
+                .shared_controls()
+                .and_then(|controls| controls.authority)
+                .is_some_and(|pin| pin.device == local)
         }) {
             let ctx = Ctx::new(app, &app.identity);
             for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
@@ -1074,8 +1137,8 @@ fn refresh(
                 drop_doc_links(w, &id)?;
             }
         }
-        if let Some((workspace, state)) = signed {
-            let resolve = |place: &crate::access::Place| doc_scope(w, state, workspace, place);
+        if let Some((workspace, snapshot)) = signed {
+            let resolve = |place: &crate::access::Place| doc_scope(w, snapshot.state(), workspace, place);
             let mut seen = BTreeSet::new();
             for mut location in placements {
                 let mut parent = location.row_id.clone();

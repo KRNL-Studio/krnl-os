@@ -426,3 +426,108 @@ async fn sync_account_deletion_waits_for_the_authority_and_erases_the_same_membe
     assert_eq!(f.ah.profile().entries().unwrap().len(), before);
     f.stop().await;
 }
+
+#[tokio::test]
+async fn sync_agent_name_merge_is_signed_once_and_projects_late_rows() {
+    use crate::functions::{find, job, Job};
+    use crate::rpc::ActionCtx;
+
+    let f = Enrolled::new().await;
+    let credential =
+        call(&f.a, "mutation", "keys:create", json!({"workspaceId":f.workspace,"label":"Merge agents"})).await;
+    let key = credential["value"]["key"].as_str().unwrap();
+    let from = "claude-code@merge";
+    let into = "codex@merge";
+    for agent in [from, into] {
+        let (status, result) = agent_tool(&f.a, key, agent, "checkin", json!({})).await;
+        assert_eq!(status, 200, "{result}");
+    }
+    let lookup = |name| {
+        f.a.store
+            .read(|r| r.first(Table::Members, &[("workspaceId", json!(f.workspace)), ("name", json!(name))]))
+            .unwrap()
+            .unwrap()["_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let from_id = lookup(from);
+    let into_id = lookup(into);
+    let issue = call(
+        &f.a,
+        "mutation",
+        "issues:create",
+        json!({"projectId":f.project,"title":"Follow the live agent","assigneeId":from_id}),
+    )
+    .await["value"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let named = call(
+        &f.a,
+        "mutation",
+        "agents:createAgent",
+        json!({"workspaceId":f.workspace,"name":"Merge follower","hostId":from_id}),
+    )
+    .await["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The v2 data matrix keeps agent and key definitions device-local. Seed the
+    // same previously known member IDs on the replica, with no API keys there.
+    let known =
+        f.a.store
+            .read(|r| {
+                [&from_id, &into_id, &named]
+                    .into_iter()
+                    .map(|id| Ok((id.to_owned(), r.get(Table::Members, id)?.unwrap())))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .unwrap();
+    f.b.store
+        .write(|w| {
+            w.project_locally(|w| {
+                for (id, mut member) in known {
+                    let created = member.remove("_creationTime").unwrap().as_f64().unwrap();
+                    member.remove("_id");
+                    w.insert_moved(Table::Members, &id, created, member)?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    seal(&f.ah);
+
+    let job_name = crate::sync_host::AGENT_MERGE_JOB;
+    assert!(find(job_name, "action").is_none());
+    let Some(Job::Action(merge)) = job(job_name) else { panic!("agent merge must be available as an internal job") };
+    let args = json!({"workspaceId":f.workspace,"into":into,"from":[from],"operationId":"signed-agent-alias-0001"});
+    let ctx = ActionCtx::new(&f.a, None);
+    let first = merge(&ctx, args.clone()).unwrap();
+    assert_eq!(first, json!([{"name":from,"merged":true,"issues":1,"named":1}]));
+    let head = f.ah.profile().state().unwrap().controls.head;
+    let entries = f.ah.profile().entries().unwrap().len();
+    assert_eq!(merge(&ctx, args.clone()).unwrap(), first);
+    let mut different = args;
+    different["from"] = json!([]);
+    assert!(merge(&ctx, different).is_err());
+    assert_eq!(f.ah.profile().state().unwrap().controls.head, head);
+    assert_eq!(f.ah.profile().entries().unwrap().len(), entries);
+
+    pull(&f.bh, &f.a_address).await;
+    for core in [&f.a, &f.b] {
+        core.store
+            .read(|r| {
+                let old = r.get(Table::Members, &from_id)?.unwrap();
+                assert_eq!(old["mergedInto"], into_id);
+                assert_eq!(old["removed"], true);
+                assert_eq!(r.get(Table::Issues, &issue)?.unwrap()["assigneeId"], into_id);
+                assert_eq!(r.get(Table::Members, &named)?.unwrap()["agent"]["hostId"], into_id);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let resumed = agent_tool(&f.a, key, from, "checkin", json!({})).await;
+    assert_eq!(resumed.0, 200, "{}", resumed.1);
+    f.stop().await;
+}

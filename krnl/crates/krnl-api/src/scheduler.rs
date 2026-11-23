@@ -505,7 +505,7 @@ fn recover(app: &App) -> anyhow::Result<usize> {
         };
         for id in &running {
             let Some(job) = w.get(Table::ScheduledFunctions, id)? else { continue };
-            if str_of(&job, "name") == crate::sync_host::SHARED_ACCOUNT_JOB {
+            if matches!(str_of(&job, "name"), crate::sync_host::SHARED_ACCOUNT_JOB | crate::sync_host::AGENT_MERGE_JOB) {
                 set_state(w, id, json!({"kind":"pending"}))?;
                 continue;
             }
