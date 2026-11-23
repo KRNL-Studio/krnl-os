@@ -10,12 +10,13 @@ from support import Failure, H1, attach_pair, eventually, provision, require
 
 
 CHECK = "sync turns on for a workspace that already holds every kind of content, and the second device gets all of it"
-FILE_MARKER = "pre-existing-attachment"
-FILE_BYTES = 32 * 1024
+ATTACHMENTS = ((32 * 1024, "pre-existing-small-file"), (960 * 1024 + 17, "pre-existing-multichunk-file"))
 PAGE = {"numItems": 20, "cursor": None}
+# Each complete readback makes 13 RPCs per core. Keep it within the app request budget.
+READBACK_INTERVAL = 1.0
 
 
-def populate(rpc, workspace, project, checkin, upload):
+def populate(rpc, workspace, project, checkin, upload, *, timeout):
     names = {kind: f"Pre-existing {kind} marker" for kind in (
         "folder", "issue", "comment", "page", "editor body", "database", "database row",
         "board", "board card", "chat channel", "chat message", "agent",
@@ -25,8 +26,9 @@ def populate(rpc, workspace, project, checkin, upload):
     rpc("mutation", "issues:comment", issueId=issue, body=names["comment"])
     doc = rpc("mutation", "docs:create", workspaceId=workspace, projectId=project, folderId=folder,
               title=names["page"])
-    version = rpc("query", "prosemirror:latestVersion", id=doc)
-    change = rpc("mutation", "prosemirror:submitSteps", id=doc, version=version or 1,
+    version = eventually("ordinary editor initialization",
+                         lambda _left: rpc("query", "prosemirror:latestVersion", id=doc), timeout)
+    change = rpc("mutation", "prosemirror:submitSteps", id=doc, version=version,
                  clientId="pre-existing-fixture",
                  steps=[editor_insert("baseline-fixture-block", names["editor body"])])
     require(change["status"] == "synced", "the ordinary editor did not accept the pre-enrollment text")
@@ -52,7 +54,7 @@ def populate(rpc, workspace, project, checkin, upload):
     require(host, "the fixture host was not visible before enrollment")
     agent = rpc("mutation", "agents:createAgent", workspaceId=workspace, name=names["agent"], hostId=host,
                 instructions="Ordinary saved agent instructions")
-    attachment = upload(doc)
+    attachments = [dict(upload(doc, size, marker), marker=marker) for size, marker in ATTACHMENTS]
     probes = [
         ("workspace, project and folder", "workspaces:get", {"workspaceId": workspace},
          (workspace, project, folder, names["folder"])),
@@ -66,9 +68,10 @@ def populate(rpc, workspace, project, checkin, upload):
         ("chat message", "messages:list", {"channelId": channel, "paginationOpts": PAGE},
          (message, names["chat message"])),
         ("standing agent", "members:list", {"workspaceId": workspace}, (agent, names["agent"])),
-        ("attachment claim", "filesAccess:list", {"docId": doc}, (attachment["file"], FILE_MARKER)),
+        ("attachment claims", "filesAccess:list", {"docId": doc},
+         tuple(marker for receipt in attachments for marker in (receipt["file"], receipt["marker"]))),
     ]
-    return {"probes": probes, "attachment": attachment}
+    return {"probes": probes, "attachments": attachments}
 
 
 def missing_content(rpc, download, baseline):
@@ -78,17 +81,16 @@ def missing_content(rpc, download, baseline):
         data = json.dumps(rpc(kind, path, **arguments))
         if not all(marker in data for marker in markers):
             missing.append(name)
-    receipt = baseline["attachment"]
-    expected = {"ready": True, "size": receipt["size"], "sha256": receipt["sha256"]}
-    if download(receipt["file"]) != expected:
-        missing.append("exact attachment bytes")
+    for receipt in baseline["attachments"]:
+        expected = {"ready": True, "size": receipt["size"], "sha256": receipt["sha256"]}
+        if download(receipt["file"]) != expected:
+            missing.append(f"exact attachment bytes ({receipt['size']})")
     return missing
 
 
 def native_populated_workspace(run):
     with run.native() as harness:
         source, receiver = harness.a, harness.b
-        payload = hashlib.shake_256(FILE_MARKER.encode()).digest(FILE_BYTES)
 
         def request(core, method, path, body=None, *, key=None, extra=None, waiting_for_bytes=False):
             connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=harness.timeout)
@@ -109,10 +111,11 @@ def native_populated_workspace(run):
                                 key=key, extra={"Content-Type": "application/json"}))
             require("error" not in answer, "the fixture agent could not check in before enrollment")
 
-        def upload(doc):
+        def upload(doc, size, marker):
+            payload = hashlib.shake_256(marker.encode()).digest(size)
             digest = hashlib.sha256(payload).hexdigest()
             start = source.request("POST", "/api/attachments/start", {
-                "docId": doc, "name": FILE_MARKER + ".bin", "contentType": "application/octet-stream",
+                "docId": doc, "name": marker + ".bin", "contentType": "application/octet-stream",
                 "size": len(payload), "sha256": digest,
             })
             route = f"/api/attachments/{start['uploadId']}"
@@ -149,7 +152,7 @@ def native_populated_workspace(run):
         def before_create(core, _owner, workspace, project):
             nonlocal baseline
             rpc = lambda kind, path, **args: read(core, kind, path, **args)
-            baseline = populate(rpc, workspace, project, checkin, upload)
+            baseline = populate(rpc, workspace, project, checkin, upload, timeout=harness.timeout)
             missing = missing_content(rpc, lambda storage: download(core, storage), baseline)
             require(not missing, f"source could not read its populated workspace before enrollment: {missing}")
             (run.root / "pre-existing-workspace.json").write_text(json.dumps(baseline, indent=2) + "\n")
@@ -168,7 +171,8 @@ def native_populated_workspace(run):
             return not missing
 
         try:
-            eventually("both devices to read the populated workspace after enrollment", preserved, harness.timeout)
+            eventually("both devices to read the populated workspace after enrollment", preserved, harness.timeout,
+                       interval=READBACK_INTERVAL)
         except Failure as error:
             raise Failure(f"{error}. Missing pre-enrollment content: {missing}") from error
-        return "source and paired receiver read every recorded content item and the exact 32 KiB attachment"
+        return "source and paired receiver read every recorded content item and both exact attachments"
