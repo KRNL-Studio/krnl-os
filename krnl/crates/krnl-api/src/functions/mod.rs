@@ -15,7 +15,7 @@ pub mod js;
 pub mod paging;
 pub mod people;
 
-mod account_deletion;
+pub(crate) mod account_deletion;
 pub(crate) mod agent_api;
 mod agent_boards;
 mod agent_caller;
@@ -169,8 +169,8 @@ mod live_sessions;
 mod members;
 pub(crate) use members::{
     project_retired_run, project_signed_agent_retirement, project_signed_device_revocation, project_signed_removal,
-    validate_leave, validate_member_access, validate_member_remove, validate_member_role, validate_removal_batch,
-    validate_role_batch,
+    redact_removed_account, validate_leave, validate_member_access, validate_member_remove, validate_member_role,
+    validate_removal_batch, validate_role_batch, DELETED_USER,
 };
 #[cfg(test)]
 mod messages_tests;

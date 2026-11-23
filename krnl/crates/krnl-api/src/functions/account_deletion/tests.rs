@@ -226,7 +226,7 @@ fn lifecycle_registration_is_public_only_for_schedule_and_cancel() {
     }
 }
 // Test-only trusted verifier; proof is still obtained through the real launch-bearer native route.
-struct OsSuccess;
+pub(crate) struct OsSuccess;
 impl crate::native_auth::Verifier for OsSuccess {
     fn verify(
         &self,
@@ -259,15 +259,19 @@ fn native_world(name: &str) -> World {
 }
 
 async fn os_auth(w: &World) {
+    authenticate_app(&w.app).await;
+}
+
+pub(crate) async fn authenticate_app(app: &std::sync::Arc<App>) {
     use tower::ServiceExt;
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/api/native/reauthenticate")
         .header("host", "127.0.0.1:12345")
-        .header("authorization", format!("Bearer {}", w.app.token))
+        .header("authorization", format!("Bearer {}", app.token))
         .body(axum::body::Body::from("{}"))
         .unwrap();
-    let res = crate::router(w.app.clone()).oneshot(req).await.unwrap();
+    let res = crate::router(app.clone()).oneshot(req).await.unwrap();
     assert_eq!(res.status(), axum::http::StatusCode::OK);
 }
 

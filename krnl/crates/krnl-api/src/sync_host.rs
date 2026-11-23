@@ -32,6 +32,7 @@ mod bulk_roles;
 mod member_access;
 mod membership_projection;
 mod removal;
+pub(crate) use policy_commands::account::{due as run_shared_account_due, AccountRequest, JOB as SHARED_ACCOUNT_JOB};
 pub(crate) use policy_commands::agent::{change_agent_member_policy, shared_agent_policy};
 pub(crate) use removal::agent::remove_agent_member;
 
@@ -98,6 +99,7 @@ pub struct SyncHost {
     node: tokio::sync::Mutex<Option<V2Node>>,
     command_dialler: Mutex<Option<CommandDialler>>,
     membership: Mutex<()>,
+    account_requests: tokio::sync::Mutex<()>,
     sealing: Mutex<()>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
 }
@@ -132,6 +134,7 @@ impl SyncHost {
             node: Default::default(),
             command_dialler: Default::default(),
             membership: Default::default(),
+            account_requests: Default::default(),
             sealing: Default::default(),
             command_peers: Default::default(),
         });
@@ -459,6 +462,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
         ) || call["kind"] == "mutation"
             && call["path"].as_str().is_some_and(|path| {
                 policy_commands::PolicyIntent::of(path).is_some()
+                    || AccountRequest::from_path(path).is_some()
                     || crate::functions::QueueIntent::from_path(path).is_some()
             })
             || release_feeds::is_project_purge(call)
@@ -507,6 +511,13 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             continue;
         }
         let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+        if let Some(intent) = AccountRequest::from_path(&path) {
+            results[index] = host
+                .account_request(caller, intent, op.as_deref(), args)
+                .await
+                .unwrap_or_else(|error| error.to_result());
+            continue;
+        }
         if matches!(path.as_str(), removal::PATH | removal::batch::PATH) {
             results[index] = match tokio::task::spawn_blocking(move || {
                 if path == removal::batch::PATH {
@@ -646,6 +657,13 @@ fn project_memberships(
             };
             let id = crate::functions::str_of(&member, "_id");
             let ended = membership_projection::apply_retirement(w, state, *user, &member, removal_times)?;
+            if signed.is_none()
+                && state.members.get(user).is_some_and(|member| {
+                    member.removed && state.controls.account_erasures.contains(&(*user, member.admitted_by))
+                })
+            {
+                crate::functions::redact_removed_account(w, id)?;
+            }
             if let Some(signed) = signed {
                 let role = json!(role_name(signed.role));
                 let mut patch = Doc::new();

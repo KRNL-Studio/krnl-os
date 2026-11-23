@@ -18,6 +18,7 @@ use super::{
 use crate::rpc::Ctx;
 use crate::App;
 
+pub(crate) mod account;
 pub(crate) mod agent;
 
 const PENDING: &str = "sync:pending-policy-receipt/1";
@@ -96,6 +97,7 @@ enum Effect {
     BulkRoles(MemberChange),
     FolderReduction(Vec<SavedPolicy>),
     Leave(UserId),
+    AccountEnd { user: UserId, admission: Hash32, scheduled: Hash32 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,6 +352,9 @@ impl SyncHost {
             }
             Effect::FolderReduction(policies) => {
                 self.sync.author_scope_reduction(|_| Ok(policies.into_iter().map(Into::into).collect()))?;
+            }
+            Effect::AccountEnd { user, admission, scheduled } => {
+                self.publish_account_erasure(app, user, admission, scheduled)?;
             }
             Effect::Leave(person) => {
                 self.sync.author_removals(|state| {

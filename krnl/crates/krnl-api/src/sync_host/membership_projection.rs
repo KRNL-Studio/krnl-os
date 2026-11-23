@@ -19,7 +19,14 @@ pub(super) fn find_or_create(
     let existing =
         access::unique(w, Table::Members, &[("workspaceId", json!(workspace)), ("userId", json!(user_row))])?;
     let Some(signed) = signed.filter(|_| existing.is_none()) else { return Ok(existing) };
-    let id = projected_id(Table::Members, workspace, user_row);
+    let mut id = projected_id(Table::Members, workspace, user_row);
+    if w.get(Table::Members, &id)?.is_some_and(|previous| {
+        previous["removed"] == true
+            && previous["userId"].is_null()
+            && previous["name"] == crate::functions::DELETED_USER
+    }) {
+        id = projected_id(Table::Members, &id, &signed.admitted_by.hex());
+    }
     w.insert_moved(
         Table::Members,
         &id,

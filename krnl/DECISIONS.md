@@ -5,6 +5,19 @@ order, the same refusals and the same results. This file lists the few places wh
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
 
+## 23 Nov 2026 · Shared account deletion runs on the signed authority
+
+The requesting profile checks native confirmation and recent OS proof. The
+authority holds the private seven-day deadline, schedule and cancellation
+receipts. The requesting profile can cancel during the grace period. The due
+job seals the redaction intent before the signed removal, so departed devices
+can receive both in their terminal catch-up. The profile redacts the retained
+member row when that exact admission ends.
+
+The account holding signing authority must transfer it before scheduling
+deletion. Cancel pending account deletions before handing off authority. An
+older local job cannot stand in for an accepted authority schedule.
+
 ## 23 Nov 2026 · Shared bulk roles use one signed control
 
 One authority control carries the accepted role changes, scope epochs and stream

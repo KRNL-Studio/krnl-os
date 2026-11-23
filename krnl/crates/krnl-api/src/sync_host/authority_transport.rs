@@ -48,6 +48,7 @@ pub(super) enum Command {
     ReleaseProject { operation: super::release_feeds::Operation, args: Value },
     ReleaseLink { args: Value, unlink: bool },
     Policy { intent: super::policy_commands::PolicyIntent, op: Option<String>, args: Value },
+    Account { intent: super::AccountRequest, op: String },
 }
 
 async fn write<T: Serialize>(channel: &mut AdmissionChannel, value: &T) -> Result<()> {
@@ -156,6 +157,7 @@ impl SyncHost {
                 self.release_link_on_authority(peer, request.id, request.epoch, args, unlink)
             }
             Command::Policy { intent, op, args } => self.signed_policy_change(peer, request.epoch, intent, op, args),
+            Command::Account { intent, op } => self.change_account_schedule(peer, request.epoch, intent, &op),
         };
         match result {
             Ok(value) => json!({"status":"success", "value":value, "writes":[]}),
