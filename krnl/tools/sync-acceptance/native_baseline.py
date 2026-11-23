@@ -3,10 +3,12 @@
 import hashlib
 import http.client
 import json
+import runpy
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from app_cases import editor_insert
-from support import Failure, H1, attach_pair, eventually, provision, require
+from support import Failure, H1, TOOLS, attach_pair, eventually, provision, require
 
 
 CHECK = "sync turns on for a workspace that already holds every kind of content, and the second device gets all of it"
@@ -176,3 +178,27 @@ def native_populated_workspace(run):
         except Failure as error:
             raise Failure(f"{error}. Missing pre-enrollment content: {missing}") from error
         return "source and paired receiver read every recorded content item and both exact attachments"
+
+
+def fresh_used_profile(run):
+    driver = runpy.run_path(str(TOOLS / "upgrade-matrix.py"))
+    core = run.args.core
+    scratch = run.root / "fresh-upgrade-profile"
+    evidence = run.root / "fresh-upgrade-evidence"
+    scratch.mkdir()
+    evidence.mkdir()
+    args = SimpleNamespace(probe=run.args.upgrade_probe, timeout=run.args.timeout, sync_timeout=run.args.timeout,
+                           delay_ms=[0, 5, 15, 30, 60, 100], out=evidence,
+                           findings=run.root / "fresh-upgrade-findings.txt")
+    build = {"head": run.args.build_head, "sha256": driver["file_digest"](core)}
+    case = driver["Case"](args, "fresh", core, build, scratch)
+    try:
+        case.run(core, build)
+    finally:
+        case.result["profile_bytes_discarded"] = sum(driver["discard_profile"](profile)
+            for profile in sorted(case.root.iterdir()) if profile.is_dir())
+        driver["save"](case.logs / "result.json", case.result)
+    checks = case.result["checks"]
+    failed = [name for name, result in checks.items() if result["status"] != "pass"]
+    require(checks and not failed, f"fresh used-workspace upgrade failed {failed}. Evidence {case.logs / 'result.json'}")
+    return f"{len(checks)} fresh upgrade checks passed with {case.result['rows_after']} original rows preserved"
