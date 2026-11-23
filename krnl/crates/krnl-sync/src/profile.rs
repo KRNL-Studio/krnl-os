@@ -1151,8 +1151,6 @@ mod v2 {
     mod backup_replay;
     mod blob_windows;
     pub use blob_windows::{BlobPolicyFence, VerifiedBlobWindow};
-    pub(super) mod removal;
-    pub use removal::{MemberAccessChange, RemovalTarget};
 
     #[cfg(feature = "test-identities")]
     mod h4_inspection;
