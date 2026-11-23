@@ -10,8 +10,9 @@ use krnl_identity::State;
 use krnl_store::{
     sync_rebuild::SyncRowStateV2,
     sync_seed::{BaselineManifestV2, BaselineOriginV2, BaselineRowV2},
-    Read,
+    Read, Write,
 };
+use serde_json::Value;
 
 use super::WelcomeV2;
 
@@ -36,6 +37,29 @@ pub(super) fn validate_member(manifest: &BaselineManifestV2, pin: &WelcomeV2, ro
         |user| Ok(manifest.carries_native_user(user)),
         true,
     )
+}
+
+/// Materialize the required directory field as part of replica activation.
+pub(super) fn label_private_actors(tx: &Write<'_>, workspace: &TypedRowId) -> Result<()> {
+    if !tx.baseline_manifest_v2()?.is_some_and(|manifest| manifest.native_people_format()) {
+        return Ok(());
+    }
+    let ids = tx
+        .conn()
+        .prepare_cached(
+            "select id from members where json_extract(doc, '$.workspaceId') = ?1
+             and json_extract(doc, '$.kind') = 'agent' and json_type(doc, '$.userId') is null
+             and json_type(doc, '$.name') is null",
+        )?
+        .query_map([workspace.id()], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    tx.project_locally(|tx| {
+        for id in ids {
+            let fields = [("name".into(), Value::String("Form submission".into()))].into_iter().collect();
+            tx.patch(Table::Members, &id, fields)?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn complete(read: &Read<'_>, pin: &WelcomeV2) -> Result<()> {

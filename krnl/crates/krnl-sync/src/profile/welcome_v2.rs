@@ -557,7 +557,11 @@ impl<'a> WelcomeOnboarding<'a> {
             if !ready {
                 return Ok(Onboarding::CatchingUp);
             }
+            let activating = w.sync_capture_device_v2()?.is_none();
             w.activate_baseline_v2(pin.baseline.0, self.device.id().0 .0)?;
+            if activating {
+                native_people::label_private_actors(w, &pin.workspace_row)?;
+            }
             sign_in::bind(w, &self.token, pin.user_row.id(), Via::Sync)?;
             Ok(Onboarding::Active)
         })
