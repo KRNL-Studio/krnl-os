@@ -1,3 +1,4 @@
+mod attachments;
 mod authority_handoff;
 mod cross_audience;
 mod folder_access;
