@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{ensure, Context, Result};
@@ -28,6 +29,7 @@ use crate::rpc::Ctx;
 use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
+mod bulk_roles;
 mod member_access;
 pub(crate) mod membership_projection;
 mod removal;
@@ -59,7 +61,7 @@ pub struct AppStore(StoreOwner);
 
 enum StoreOwner {
     Standalone(Box<Store>),
-    Shared(Arc<Profile>),
+    Shared { profile: Arc<Profile>, sync_dir: PathBuf },
 }
 
 impl AppStore {
@@ -67,8 +69,8 @@ impl AppStore {
         Self(StoreOwner::Standalone(Box::new(store)))
     }
 
-    pub(crate) fn profile(profile: Arc<Profile>) -> Self {
-        Self(StoreOwner::Shared(profile))
+    pub(crate) fn profile(profile: Arc<Profile>, sync_dir: PathBuf) -> Self {
+        Self(StoreOwner::Shared { profile, sync_dir })
     }
 }
 
@@ -78,7 +80,7 @@ impl Deref for AppStore {
     fn deref(&self) -> &Store {
         match &self.0 {
             StoreOwner::Standalone(store) => store,
-            StoreOwner::Shared(profile) => &profile.store,
+            StoreOwner::Shared { profile, .. } => &profile.store,
         }
     }
 }
@@ -91,6 +93,7 @@ pub(crate) struct Slot(Mutex<Weak<SyncHost>>);
 pub struct SyncHost {
     app: Weak<App>,
     profile: Arc<Profile>,
+    sync_dir: PathBuf,
     sync: Arc<V2Profile>,
     policy: Arc<Policy>,
     node: tokio::sync::Mutex<Option<V2Node>>,
@@ -116,7 +119,9 @@ impl SyncHost {
     pub(crate) fn prepare_with_hosted_backup(app: &Arc<App>, hosted_backup_allowed: bool) -> Result<Arc<Self>> {
         let mut slot = app.sync.0.lock().unwrap();
         ensure!(slot.upgrade().is_none(), "this App already has a sync profile");
-        let StoreOwner::Shared(profile) = &app.store.0 else { anyhow::bail!("sync is disabled for this App") };
+        let StoreOwner::Shared { profile, sync_dir } = &app.store.0 else {
+            anyhow::bail!("sync is disabled for this App")
+        };
         let profile = profile.clone();
         let policy = Arc::new(Policy {
             app: Arc::downgrade(app),
@@ -127,6 +132,7 @@ impl SyncHost {
         let host = Arc::new(Self {
             app: Arc::downgrade(app),
             profile,
+            sync_dir: sync_dir.clone(),
             sync,
             policy,
             node: Default::default(),
@@ -325,7 +331,7 @@ impl SyncHost {
 
 // Use the hosted RPC path only after an established profile has installed its app baseline.
 pub(crate) fn is_hosted(app: &App, read: &Read) -> AppResult<bool> {
-    Ok(matches!(app.store.0, StoreOwner::Shared(_)) && doc_content::active_sync_manifest(read)?.is_some())
+    Ok(matches!(app.store.0, StoreOwner::Shared { .. }) && doc_content::active_sync_manifest(read)?.is_some())
 }
 
 pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Value> {

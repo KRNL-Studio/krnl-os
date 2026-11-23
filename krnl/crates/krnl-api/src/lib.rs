@@ -176,7 +176,7 @@ impl App {
         #[cfg(unix)]
         let signing = functions::devmode::pass::device_keys(&root.to_bytes());
         let profile = krnl_sync::profile::Profile::open(dir, root, store)?;
-        let app = Self::with_store(sync_host::AppStore::profile(Arc::new(profile)), identity, ui);
+        let app = Self::with_store(sync_host::AppStore::profile(Arc::new(profile), dir.to_owned()), identity, ui);
         #[cfg(unix)]
         let app = Self { devmode_signing: Some(signing), ..app };
         Ok(app)

@@ -45,7 +45,7 @@ fn descendant_of(read: &Read, child: &str, ancestor: &str, workspace: &str) -> R
     Ok(false)
 }
 
-fn folder_feature(feature: ControlFeature) -> Feature {
+pub(super) fn folder_feature(feature: ControlFeature) -> Feature {
     match feature {
         ControlFeature::Workspace => Feature::Workspace,
         ControlFeature::Chat => Feature::Chat,
