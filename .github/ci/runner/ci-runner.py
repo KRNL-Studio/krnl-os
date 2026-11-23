@@ -152,14 +152,12 @@ def guest(release, *, listening=False, maintenance=False):
                 "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
                 "-qmp", f"unix:{p['qmp']},server=on,wait=off", "-nic", network,
                 "-drive", f"file={disk},if=virtio,format=qcow2,cache=writeback",
+                "-device", "virtio-serial-pci", "-chardev", f"socket,id=admit,path={p['admit']},server=on,wait=off",
+                "-device", "virtserialport,chardev=admit,name=krnl-ci-admit",
             ]
             if listening:
                 seed(p, release)
-                argv.extend([
-                    "-drive", f"file={p['seed']},if=virtio,format=raw,readonly=on",
-                    "-device", "virtio-serial-pci", "-chardev", f"socket,id=admit,path={p['admit']},server=on,wait=off",
-                    "-device", "virtserialport,chardev=admit,name=krnl-ci-admit",
-                ])
+                argv.extend(["-drive", f"file={p['seed']},if=virtio,format=raw,readonly=on"])
             process = subprocess.Popen(argv)
             yield process, p
         finally:
