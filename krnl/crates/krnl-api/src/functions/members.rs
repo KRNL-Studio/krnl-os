@@ -502,7 +502,7 @@ struct SetRoleManyArgs {
 }
 
 /// A member of this workspace a change to several names, unless it is gone.
-fn current_target(w: &Write, member_id: &str, workspace_id: &str) -> AppResult<Option<Doc>> {
+fn current_target(w: &Read, member_id: &str, workspace_id: &str) -> AppResult<Option<Doc>> {
     Ok(w.get(Table::Members, member_id)?.filter(|t| str_of(t, "workspaceId") == workspace_id && !removed(t)))
 }
 
@@ -543,6 +543,28 @@ struct RemoveManyArgs {
 /// leaving has its own place, which checks you are not the last owner.
 // TS: hub/convex/members.ts:234
 pub fn remove_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    removal_batch(ctx, w, a, |me, target| remove_member_for(ctx, w, me, target))
+}
+
+pub(crate) fn validate_removal_batch(
+    ctx: &Ctx,
+    r: &Read,
+    args: Value,
+    select: impl FnMut(&Doc) -> AppResult<()>,
+) -> AppResult<Value> {
+    let mut select = select;
+    removal_batch(ctx, r, args, |me, target| {
+        validate_remove_member_for(ctx, r, me, target)?;
+        select(target)
+    })
+}
+
+fn removal_batch(
+    ctx: &Ctx,
+    w: &Read,
+    a: Value,
+    mut remove: impl FnMut(&Doc, &Doc) -> AppResult<()>,
+) -> AppResult<Value> {
     let RemoveManyArgs { workspace_id, member_ids } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
     for m in &member_ids {
@@ -557,7 +579,7 @@ pub fn remove_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         if id(&target) == id(&me) {
             return Ok(Some("that’s you: leave in General instead".into()));
         }
-        remove_member_for(ctx, w, &me, &target)?;
+        remove(&me, &target)?;
         Ok(None)
     })
 }
@@ -647,10 +669,10 @@ fn apply_access_for(
 // TS: hub/convex/members.ts:285
 pub(crate) fn remove_member_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc) -> AppResult<()> {
     validate_remove_member_for(ctx, w, me, target)?;
-    end_membership(ctx, w, target)
+    end_membership(w, target, MembershipEnd::Standalone(ctx))
 }
 
-fn validate_remove_member_for(ctx: &Ctx, r: &Read, me: &Doc, target: &Doc) -> AppResult<()> {
+pub(super) fn validate_remove_member_for(ctx: &Ctx, r: &Read, me: &Doc, target: &Doc) -> AppResult<()> {
     let own = id(me) == id(target) && kind(me) == "human";
     let decider =
         if own { me.clone() } else { decider_over(ctx, r, me, target, "Only an owner or admin can remove people")? };
@@ -666,16 +688,21 @@ fn validate_remove_member_for(ctx: &Ctx, r: &Read, me: &Doc, target: &Doc) -> Ap
 /// Leave a workspace. A sole owner cannot: they make someone else an owner first.
 // TS: hub/convex/members.ts:296
 pub fn leave(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let me = validate_leave(ctx, w, a)?;
+    end_membership(w, &me, MembershipEnd::Standalone(ctx))?;
+    Ok(Value::Null)
+}
+
+pub(crate) fn validate_leave(ctx: &Ctx, r: &Read, a: Value) -> AppResult<Doc> {
     let workspace_id = workspace_args(a)?;
-    let me = require_member(ctx, w, &workspace_id)?;
+    let me = require_member(ctx, r, &workspace_id)?;
     if kind(&me) != "human" {
         return Err(forbidden("Only a person can leave a workspace"));
     }
     if role(&me) == "owner" {
-        assert_another_owner(w, &me)?;
+        assert_another_owner(r, &me)?;
     }
-    end_membership(ctx, w, &me)?;
-    Ok(Value::Null)
+    Ok(me)
 }
 
 /// Merge a name a session made up into its device agent (KOB-13). The name stays on what it wrote;
@@ -716,8 +743,7 @@ fn merge_agent(w: &Write, from: &Doc, into: &Doc, dry_run: bool) -> AppResult<(u
         w.patch(Table::Members, id(from), fields(json!({ "mergedInto": id(into) })))?;
         // For an agent, endMembership marks it removed, clears its grants and fails its queued requests.
         // TS: hub/convex/members.ts:341,367-371
-        mark_removed(w, from)?;
-        fail_asked(w, from, js_number(now_ms()))?;
+        end_membership(w, from, MembershipEnd::MergedAgent)?;
     }
     Ok((issues.len(), named.len()))
 }
@@ -755,6 +781,18 @@ pub(crate) fn merge_agents(
     Ok(Value::Array(out))
 }
 
+#[derive(Clone, Copy)]
+enum MembershipEnd<'a> {
+    Standalone(&'a Ctx<'a>),
+    MergedAgent,
+    Signed(u64),
+}
+
+/// Project an accepted membership removal. The signed entry supplies the same time on each core.
+pub(crate) fn project_signed_removal(w: &Write, member: &Doc, at_ms: u64) -> AppResult<()> {
+    end_membership(w, member, MembershipEnd::Signed(at_ms))
+}
+
 /// Someone stops being a member, by leaving or by being removed. The member row stays, marked, so
 /// what they wrote stays under their name. For a person, everything that acted for them is revoked,
 /// not just refused while they are out, so a person let back in with a room code comes back to none
@@ -762,36 +800,41 @@ pub(crate) fn merge_agents(
 /// connecting a device that were not used, and the room codes they made; their MCP connections and
 /// dev mode sign-ins; and runs they asked for that have not started.
 // TS: hub/convex/members.ts:367
-fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
-    require_signed_change(w, m, "Removing a shared member requires signed stream cuts")?;
+fn end_membership(w: &Write, m: &Doc, end: MembershipEnd<'_>) -> AppResult<()> {
+    if !matches!(end, MembershipEnd::Signed(_)) && super::doc_content::shared_workspace(w, str_of(m, "workspaceId"))? {
+        return Err(AppError::app("unavailable", "Removing a shared member requires signed stream cuts"));
+    }
     let member_id = id(m);
-    mark_removed(w, m)?;
-    let now = js_number(now_ms());
+    if !removed(m) {
+        w.patch(Table::Members, member_id, fields(json!({ "removed": true })))?;
+    }
+    clear_grants(w, member_id)?;
+    let now = match end {
+        MembershipEnd::Signed(at_ms) => js_number(at_ms as f64),
+        _ => js_number(now_ms()),
+    };
+    if let MembershipEnd::Signed(_) = end {
+        finish_signed_runs(
+            w,
+            str_of(m, "workspaceId"),
+            |run| {
+                ["requestedBy", "starterId", "requesterOwnerId", "agentId"]
+                    .iter()
+                    .any(|field| set(run, field) == Some(member_id))
+                    || run
+                        .get("accountableStarterIds")
+                        .and_then(Value::as_array)
+                        .is_some_and(|starters| starters.iter().any(|id| id.as_str() == Some(member_id)))
+            },
+            &now,
+            "Ended: a member responsible for this run was removed.",
+        )?;
+    }
     if kind(m) != "human" {
         return fail_asked(w, m, now);
     }
     let workspace_id = str_of(m, "workspaceId");
-    // Each loop takes a batch, and changes every row in it so that the next read no longer finds it.
-    loop {
-        let theirs = |k: &Doc| set(k, "createdBy") == Some(member_id) && k.get("revoked") != Some(&Value::Bool(true));
-        let keys =
-            for_change(w.scan(Table::ApiKeys, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?, 100, theirs);
-        if keys.is_empty() {
-            break;
-        }
-        for key in &keys {
-            loop {
-                let agents = for_change(key_agents(w, id(key), workspace_id)?, 200, |_| true);
-                if agents.is_empty() {
-                    break;
-                }
-                for agent in &agents {
-                    end_membership(ctx, w, agent)?;
-                }
-            }
-            disconnect_key(ctx, w, key)?;
-        }
-    }
+    retire_member_keys(w, m, end, &now)?;
     // TS: hub/convex/members.ts:393 deletes the codes for connecting a device they made and never used.
     let pairings = Index::get(Table::Pairings, "by_workspaceId")?.eq("workspaceId", workspace_id);
     loop {
@@ -815,6 +858,12 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
             w.patch(Table::RoomCodes, id(c), fields(json!({ "revoked": true })))?;
         }
     }
+    revoke_connections(w, m, &now)?;
+    fail_asked(w, m, now)
+}
+
+fn revoke_connections(w: &Write, m: &Doc, now: &Value) -> AppResult<()> {
+    let member_id = id(m);
     // TS: hub/convex/members.ts:411-420. Explicit null is defined, so only an absent revokedAt is live here.
     if let Some(user_id) = set(m, "userId") {
         let grants = Index::get(Table::McpGrants, "by_userId")?.eq("userId", user_id);
@@ -840,12 +889,129 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
             w.patch(Table::SiteConnections, id(&c), fields(json!({ "revokedAt": now })))?;
         }
     }
-    fail_asked(w, m, now)
+    Ok(())
+}
+
+/// The SQL store is device-local for credentials. Only the revoked sync device
+/// applies this device-only teardown; the membership itself remains live elsewhere.
+pub(crate) fn project_signed_device_revocation(w: &Write, member: &Doc, at_ms: u64) -> AppResult<()> {
+    let now = js_number(at_ms as f64);
+    retire_member_keys(w, member, MembershipEnd::Signed(at_ms), &now)?;
+    revoke_connections(w, member, &now)
+}
+
+fn retire_member_keys(w: &Write, m: &Doc, end: MembershipEnd<'_>, now: &Value) -> AppResult<()> {
+    let member_id = id(m);
+    let workspace_id = str_of(m, "workspaceId");
+    // Each loop takes a batch, and changes every row in it so that the next read no longer finds it.
+    loop {
+        let theirs = |k: &Doc| set(k, "createdBy") == Some(member_id) && k.get("revoked") != Some(&Value::Bool(true));
+        let keys =
+            for_change(w.scan(Table::ApiKeys, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?, 100, theirs);
+        if keys.is_empty() {
+            break;
+        }
+        for key in &keys {
+            loop {
+                let agents = for_change(key_agents(w, id(key), workspace_id)?, 200, |_| true);
+                if agents.is_empty() {
+                    break;
+                }
+                for agent in &agents {
+                    end_membership(w, agent, end)?;
+                }
+            }
+            match end {
+                MembershipEnd::Standalone(ctx) => disconnect_key(ctx, w, key)?,
+                MembershipEnd::Signed(_) => {
+                    w.patch(Table::ApiKeys, id(key), fields(json!({ "revoked": true })))?;
+                    finish_signed_runs(
+                        w,
+                        workspace_id,
+                        |run| ["deviceKeyId", "requesterKeyId"].iter().any(|field| set(run, field) == Some(id(key))),
+                        now,
+                        "Ended: its device key was revoked.",
+                    )?;
+                }
+                MembershipEnd::MergedAgent => unreachable!("agent merge ends only an agent's membership"),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn require_signed_change(w: &Write, target: &Doc, message: &'static str) -> AppResult<()> {
     if kind(target) == "human" && super::doc_content::shared_workspace(w, str_of(target, "workspaceId"))? {
         return Err(AppError::app("unavailable", message));
+    }
+    Ok(())
+}
+
+pub(crate) fn project_signed_agent_retirement(w: &Write, workspace: &str, agent: &str, at_ms: u64) -> AppResult<()> {
+    if let Some(member) = w
+        .get(Table::Members, agent)?
+        .filter(|member| str_of(member, "workspaceId") == workspace && kind(member) == "agent")
+    {
+        end_membership(w, &member, MembershipEnd::Signed(at_ms))?;
+    }
+    finish_signed_runs(
+        w,
+        workspace,
+        |run| set(run, "agentId") == Some(agent),
+        &js_number(at_ms as f64),
+        "Ended: its agent was removed.",
+    )
+}
+
+fn finish_signed_runs(
+    w: &Write,
+    workspace: &str,
+    affected: impl Fn(&Doc) -> bool,
+    at: &Value,
+    reason: &str,
+) -> AppResult<()> {
+    for status in ["queued", "running"] {
+        loop {
+            let runs =
+                w.scan(Table::Runs, &[("workspaceId", json!(workspace)), ("status", json!(status))], Order::Asc, None)?;
+            let batch = for_change(runs, 200, &affected);
+            if batch.is_empty() {
+                break;
+            }
+            for run in batch {
+                let patch = fields(json!({
+                    "status": "failed", "endedAt": at, "tail": reason,
+                    "tokenHash": null, "releaseHash": null, "claimNonceHash": null,
+                }));
+                w.conn()
+                    .execute(
+                        "insert or ignore into meta (key, value) values (?1, ?2)",
+                        (run_retirement_key(id(&run)), serde_json::to_string(&patch).map_err(anyhow::Error::from)?),
+                    )
+                    .map_err(anyhow::Error::from)?;
+                w.patch(Table::Runs, id(&run), patch)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_retirement_key(run: &str) -> String {
+    format!("sync:retired-run/2/{run}")
+}
+
+pub(crate) fn project_retired_run(w: &Write, run: &Doc) -> anyhow::Result<()> {
+    use krnl_store::rusqlite::OptionalExtension;
+
+    if !matches!(str_of(run, "status"), "queued" | "running") {
+        return Ok(());
+    }
+    let patch: Option<String> = w
+        .conn()
+        .query_row("select value from meta where key = ?1", [run_retirement_key(id(run))], |row| row.get(0))
+        .optional()?;
+    if let Some(patch) = patch {
+        w.patch(Table::Runs, id(run), serde_json::from_str(&patch)?)?;
     }
     Ok(())
 }
@@ -881,16 +1047,9 @@ pub(crate) const DELETED_USER: &str = "Deleted user";
 /// End the membership before removing its account link. Authored content keeps this member ID.
 // TS: hub/convex/members.ts:452-455
 pub(crate) fn end_for_deleted_account(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
-    end_membership(ctx, w, m)?;
+    end_membership(w, m, MembershipEnd::Standalone(ctx))?;
     w.patch(Table::Members, id(m), fields(json!({ "name": DELETED_USER, "userId": null })))?;
     Ok(())
-}
-
-/// The part of ending a membership that is all of it for an agent: the row stays, marked, and its
-/// grants go. TS: hub/convex/members.ts:367
-fn mark_removed(w: &Write, m: &Doc) -> AppResult<()> {
-    w.patch(Table::Members, id(m), fields(json!({ "removed": true })))?;
-    clear_grants(w, id(m))
 }
 
 /// Refuses a change that would leave the workspace with no owner.

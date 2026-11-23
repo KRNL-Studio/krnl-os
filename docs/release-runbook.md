@@ -1,0 +1,159 @@
+# Release KRNL OS 0.1.0
+
+The release owner runs this from a clean source checkout. Use GitHub Actions for builds and an isolated Mac or macOS VM for the signed app checks. The app uses the login keychain's `default` profile even with a different `--db` path.
+
+## 1. Settle the release scope and freeze the commit
+
+Review [the release notes](release-notes/0.1.0.md). The desktop publisher drops the section headed **Only if switched on at release** and everything below it. Move only approved, proven entries above that heading and merge the notes before freezing the candidate.
+
+- **Device sync.** The rollout lane reads `KRNL_SYNC_ROLLOUT=1` at process start and requires a configured profile. Leave the variable unset unless the owner decides to enrol devices. Before enabling it, run the commands in `krnl/tools/sync-acceptance/RELEASE.md` after the rollout lane lands. Require the real direct and relayed two-device runs and the soak evidence. Recheck opt-in and the disabled case on the signed candidate. Keep sync off if any gate is blocked.
+- **Hosted backup.** Before opting in, check that the candidate contains the backup app work and that the hosted [backup setup](backup-protocol.md) and an isolated checkpoint and restore pass. In the source repository, open **Settings → Secrets and variables → Actions → Variables**. Set `KRNL_BACKUP_RECEIPT_PUBLIC_KEY` to the matching **public** Ed25519 key as 64 lower-case hex characters. The desktop and krnld build jobs take it at compile time. Delete the variable for builds without backup. Keep the receipt seed, bucket credentials and recovery words in their existing private stores.
+- **Member-device tunnel.** Leave the tunnel unconfigured unless its member lifecycle wiring is in the candidate and the [owner setup and live checks](member-device-tunnel.md) pass. For the windowless service, use `krnld member-sync --db <db> --keychain <test-profile> --tunnel-config <config.json>`, with `--ui <built-ui>` for Dev mode. The config has `directory`, `hostname`, `workspace`, `executable`, `tunnel` and `credentials_file`; use the dedicated hostname, tunnel UUID and owner-only credentials file. For desktop-owned profiles, use `--public-ingress <config.json>` with `directory`, `hostname` and `workspace` and supervise the connector separately. Set the Dev mode loader's `memberOrigin` and the pass verifier issuer to the same HTTPS origin. Use one owner process per database.
+
+```sh
+source_repo=KRNL-Studio/krnl-os
+releases_repo=KRNL-Studio/krnl-os-releases
+version=0.1.0
+app_tag=app-v$version
+runner_tag=krnld-v$version
+git fetch --no-tags origin main
+release_sha=$(git rev-parse FETCH_HEAD)
+test -z "$(git status --short)" && test "$(git rev-parse HEAD)" = "$release_sha"
+node --test krnl/tools/check-release-version.test.mjs
+node krnl/tools/check-release-version.mjs "$app_tag"
+node krnl/tools/check-release-version.mjs "$runner_tag"
+gh run list --repo "$source_repo" --commit "$release_sha" --limit 30
+```
+
+Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. In **Actions**, check Core CI and Desktop smoke on the chosen SHA, including the Mac jobs. When the nightly jobs have not run on that SHA, use **Run workflow → main** on each and confirm the run SHA. Check Hub CI, side-by-side and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate. Keep the optional capabilities off if their independent gates are open.
+
+## 2. Check credentials by name and the hosted site
+
+In the source repository's **Settings → Secrets and variables → Actions → Secrets**, add `KRNL_RELEASES_TOKEN` just before release. Use an owner-provisioned fine-grained token with **Contents: Read and write** for the public releases repository. Record its expiry. The workflows check write access by creating and deleting a draft. The source repo's automatic token has access to the source repo.
+
+```sh
+gh secret list --repo "$source_repo"
+gh variable list --repo "$source_repo" --json name --jq '.[].name'
+curl -fsSL https://os.krnl.studio/api/health | jq -e '.ok and .database == "ok" and (.commit | length == 40)'
+curl -fsSL https://os.krnl.studio/api/health | jq -r .commit
+node hub/scripts/smoke.mjs https://os.krnl.studio --kit
+node --input-type=module -e 'import { manifestFor } from "./hub/scripts/kit-sign.mjs"; console.log(manifestFor("hub/public/agent").version)'
+curl -fsSL https://os.krnl.studio/agent/kit.json | jq -r .version
+```
+
+Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Restore or renew any missing or expired item in the owner console. Check that the public `KRNL_GITHUB_APP_CLIENT_ID` variable names the right GitHub App and that **GitHub App settings → General → Device Flow** is enabled. Keep these build inputs fixed from rehearsal through publication.
+
+The health commit must match the chosen hosted deployment. The kit signature and all file hashes must pass. Compare the two kit versions when deploying the same checkout. The kit version is a content hash and the web version is a Git commit. The GitHub releases and their manifests carry the desktop and krnld version. If the web rollout needs a new deploy, use `npm run deploy` in `hub/` with the owner's approved credentials as described in [Go live](go-live.md), then repeat the checks. If the hosted kit stays on an earlier deploy by design, record its SHA and kit hash.
+
+## 3. Rehearse the signed candidate
+
+Open **Actions → Desktop release → Run workflow → main** and **Actions → krnld release → Run workflow → main**. These branch runs build and check the packages. The desktop Mac signing job should sign and notarise when its credentials are present. Publication and release-key signing run on the tag push.
+
+```sh
+gh run list --repo "$source_repo" --workflow krnl-release.yml --event workflow_dispatch --commit "$release_sha"
+gh run list --repo "$source_repo" --workflow krnld-release.yml --event workflow_dispatch --commit "$release_sha"
+gh run view "$desktop_run" --repo "$source_repo" --json headSha,conclusion,jobs
+gh run view "$runner_run" --repo "$source_repo" --json headSha,conclusion,jobs
+gh run download "$desktop_run" --repo "$source_repo" -n mac-packages-signed -D "$test_dir/mac"
+gh run download "$desktop_run" --repo "$source_repo" -n linux-packages -D "$test_dir/linux"
+```
+
+Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, the two Mac opens, all Linux installs/opens and both fixture update jobs. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If artifact upload reports a storage quota, check organisation **Billing and licensing → Usage**, free or raise Actions storage and wait for recalculation before retrying. If the repo or inputs change, rehearse the new candidate.
+
+### Signed Mac checklist
+
+On a disposable test Mac or VM, set `dmg` to the signed image from the artifact and `test_dir` to a private, empty test folder. Use a fresh login keychain for this user. Open from a writable copy of the signed app so it can restart normally.
+
+```sh
+codesign --verify --verbose=2 "$dmg"
+xcrun stapler validate "$dmg"
+hdiutil attach -readonly -nobrowse -mountpoint "$test_dir/mounted" "$dmg"
+app="$test_dir/KRNL OS.app"
+ditto "$test_dir/mounted/KRNL OS.app" "$app"
+hdiutil detach "$test_dir/mounted"
+codesign --verify --deep --strict --verbose=2 "$app"
+codesign -dvv "$app" 2>&1 | grep '^Authority=Developer ID Application:'
+xcrun stapler validate "$app"
+spctl --assess --type execute --verbose=4 "$app"
+exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+lipo -archs "$app/Contents/MacOS/$exe"
+open -na "$app" --args --db "$test_dir/krnl.db" --windows 2
+```
+
+Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `0.1.0` and `arm64` plus `x86_64`. Mark each item with the run ID and Mac/OS used.
+
+- [ ] **Settings.** In the focused window choose **KRNL OS → Settings…**. Return to the workspace and press **Cmd+comma**. Both open Settings in the focused window.
+- [ ] **Title bars.** With two windows open, switch **Settings → Appearance** between Light and Dark. Focus and drag each by its title bar in both modes. Check text contrast, traffic lights, no overlapping controls and independent movement.
+- [ ] **GitHub sign-in.** As a workspace owner or admin, open a project's **GitHub** dialog and choose **Sign in to GitHub**. Check that the message gives the verification address and code. Use **Open GitHub**, approve with a test account and confirm the app shows the right account and asks to use it. Choose **Use this account** and check the signed-in message. Keep codes out of screenshots.
+- [ ] **MCP approve and discard.** Copy the local **Server URL** from **Account menu → MCP connections**. In a disposable Claude Code project run `claude mcp add --transport http krnl-release-check <server-url>`, then use `/mcp` to start sign-in. The browser waits while the KRNL OS app opens the review. Approve one read-only request and check the client can use a read tool. Start another fresh client connection, choose **Discard this request** in the app and check that it gets no access.
+- [ ] **Restore last page.** Open a specific project page, note its title, then quit with **Cmd+Q**. Reopen the same app and database with `open -na "$app" --args --db "$test_dir/krnl.db"`. The window returns to that page.
+- [ ] **Mac picker and export.** Attach a uniquely named small text file with known contents to a message in the test workspace. Use the Mac file picker to select it, send the message and open the attachment. As an admin choose **Settings → Export workspace**. Use `unzip -l <export.zip>` and extract the entry to compare its bytes to the picked file. Expect the file and its original contents in the ZIP.
+
+For a failed item, record the step, build SHA, run ID and visible error. Keep the tags off the remote until the six items and the package checks pass.
+
+## 4. Retire any stale source tags ahead of the release push
+
+On 8 November 2026, both source tags were pushed for a failed release attempt and pointed to `7ec79d520bf67c2d0ecc8e09ce12bee06f4f38c1`. Check both repositories again. The release owner handles this preparation before the final push.
+
+```sh
+git ls-remote --tags origin "refs/tags/$app_tag" "refs/tags/$app_tag^{}" "refs/tags/$runner_tag" "refs/tags/$runner_tag^{}"
+git ls-remote --tags "https://github.com/$releases_repo.git" "refs/tags/$app_tag" "refs/tags/$runner_tag"
+gh release list --repo "$releases_repo" --limit 100 --json tagName,isDraft
+```
+
+If the public repo has either release, draft or tag, inspect it before proceeding. A version people could already have installed must get a new version, since the updaters only move forwards. If the public repo is clear and the source refs are the known failed attempt, record their tag object and target IDs, then retire only the stale source refs. A protected ref must be handled by the repository owner under its existing rules.
+
+```sh
+git push --atomic origin ":refs/tags/$app_tag" ":refs/tags/$runner_tag"
+for tag in "$app_tag" "$runner_tag"; do
+  if git show-ref --verify --quiet "refs/tags/$tag"; then git tag -d "$tag"; fi
+done
+git ls-remote --tags origin "refs/tags/$app_tag" "refs/tags/$runner_tag"
+```
+
+Expect no matches from the final command. With one stale remote ref, delete only that ref. If either ref differs from the failed attempt or has a downstream user, stop and resolve that history first. Keep an ordinary non-force push for the actual release.
+
+## 5. Push the two tags together
+
+Fetch main once more. If it moved, stop and revalidate the new SHA. Wait for any other publish jobs to finish before starting this pair.
+
+```sh
+(
+  set -e
+  git fetch --no-tags origin main
+  test "$(git rev-parse FETCH_HEAD)" = "$release_sha"
+  git tag -a "$app_tag" "$release_sha" -m "KRNL OS $version"
+  git tag -a "$runner_tag" "$release_sha" -m "krnld $version"
+  git push --atomic origin "refs/tags/$app_tag" "refs/tags/$runner_tag"
+  gh run list --repo "$source_repo" --event push --commit "$release_sha" --limit 20
+)
+```
+
+Expect two new runs at that SHA. Each checks the token, builds, checks and signs its packages, then publishes. The two publish jobs queue so they can safely update the same public branch. The desktop live update jobs run after publication. If the push is rejected, read back both refs and check the ruleset and the SHA before retrying. If a run fails, inspect the failed job, the public releases and the feeds before deciding what to retry. Resolve any leftover draft with the release owner. After a publish job partly succeeded, retry the failed jobs with the original artifacts and tag. Published asset bytes are immutable to the publisher. If a rebuild is needed after public exposure, use a new version.
+
+## 6. Check what clients see
+
+```sh
+feed_base="https://raw.githubusercontent.com/$releases_repo/refs/heads/main/updates"
+gh release view "$app_tag" --repo "$releases_repo" --json url,isDraft,assets
+gh release view "$runner_tag" --repo "$releases_repo" --json url,isDraft,assets
+gh api "repos/$releases_repo/releases/latest" --jq .tag_name
+for feed in app krnld; do
+  curl -fsSL "$feed_base/$feed.json" |
+    jq -e --arg v "$version" '.version == $v and (.platforms | length > 0)'
+  curl -fsSL "$feed_base/$feed.json" | jq -r '.platforms[].url' | sort -u |
+    while IFS= read -r url; do curl -fsIL "$url" > /dev/null || exit 1; done
+done
+```
+
+Expect `app-v0.1.0` as latest, two public releases and both feeds at `0.1.0`. Expect the Mac DMG and app archive, the Linux packages, the four krnld archives, their update signatures and the respective manifest. The live AppImage and Mac app jobs must update their fixture from `0.0.1` and relaunch on `0.1.0`. Prepare a disposable runner with an older test binary that pins the production feed and key, since this is the first public release. Use `krnld update --check` to see the offer and `krnld update` while idle to exercise verification and installation. Confirm `krnld version` says `krnld 0.1.0`. The hosted Node kit does not install the Rust runner; its separate smoke check is in step 2.
+
+If a feed or asset still serves an older version, allow the publisher's ten-minute readback to finish. Check its log before retrying. If an already-offered artifact fails the live update or the signed app checks, withdraw the affected release.
+
+## Withdraw an offered release
+
+1. In the source repo's **Actions**, cancel any queued or running publish for the affected tag. Stop reruns while withdrawing it. Record the release tag, failing run and current feed contents. Identify the bad manifest (`app.json` or `krnld.json`) and the public branch commit `Offer <tag> to installed clients`. Review it with `git show <offer-sha>` in a clean checkout of the releases repository.
+2. Revert that feed commit on the public repo's `main` with `git revert --no-edit <offer-sha>`. This restores the previous manifest, or removes the file if this was the first offer. Check `git show --stat HEAD`, then push with `git push origin HEAD:main`, or open and merge the revert via the repo's normal protected-branch path. If a newer safe offer is already live, leave it in place. If the old `updates` release exists, check the matching manifest and any `.prev` asset. Remove any that point to the bad release using `gh release delete-asset updates <name> --repo "$releases_repo" --yes`. Keep a verified previous legacy offer where one exists.
+3. Withdraw the GitHub release so direct and cached feed links stop resolving. Use `gh release edit <bad-tag> --repo "$releases_repo" --draft --latest=false`. If GitHub refuses to draft an already published release, preserve the incident evidence and have the owner use **Releases → bad release → Delete**. Retain the tags for audit. When there is a previous safe desktop release, mark it latest with `gh release edit <safe-app-tag> --repo "$releases_repo" --latest`. If the CDN still serves a bad asset, recheck after its cache expires.
+4. Verify the public raw feed returns the previous version or 404, the bad asset URLs no longer download without authentication and **Releases → Latest** shows only a safe desktop release if one exists. Take the same checks from another network. An installed bad version will stay installed. Publish a higher signed version to move it forward, and review database compatibility before any manual reinstall. To undo a separate hosted kit deploy, use [Go live's kit recovery guidance](go-live.md#agent-kit-updates).

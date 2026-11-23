@@ -21,7 +21,8 @@ use super::docs_node::{prepare_document, read_document, write_document};
 use super::js::{js_len, js_trim, truthy};
 use super::knowledge::agent::doc_for;
 use super::knowledge::{
-    export_page_for, import_document_for, page_for, safe_integer, ImportArgs, KnowledgeCaller, PageArgs,
+    archive_origin_matches, export_page_for, import_document_for, page_for, safe_integer, ImportArgs, KnowledgeCaller,
+    PageArgs,
 };
 use super::mcp_oauth::{agent_grant_live, principal_for};
 use super::prosemirror::{initialize_document, unique_row};
@@ -163,11 +164,7 @@ fn archive_blocks(blocks: &Value, attachments: &[Value]) -> AppResult<Value> {
             return value.to_owned();
         };
         let Some(file) = files.get(storage_id.as_ref()) else { return value.to_owned() };
-        // Only a single leading slash is local. Ignore the same characters the URL parser does.
-        let here = value
-            .strip_prefix('/')
-            .is_some_and(|rest| !rest.trim_start_matches(['\t', '\r', '\n']).starts_with(['/', '\\']));
-        if parsed.path() != file.path() || (!here && parsed.origin() != file.origin()) {
+        if parsed.path() != file.path() || !archive_origin_matches(value, &parsed, file) {
             return value.to_owned();
         }
         format!("atlas://file/{storage_id}")

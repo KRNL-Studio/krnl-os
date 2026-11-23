@@ -30,6 +30,7 @@ on:
       - 'krnl/tools/release-signature.mjs'
       - 'krnl/tools/release-files-test.sh'
       - 'krnl/tools/release-publish.sh'
+      - 'krnl/tools/release-backup-pin.sh'
   # Actions, krnld release, Run workflow: the archives of any branch.
   workflow_dispatch:
 
@@ -56,7 +57,7 @@ jobs:
   # The token that publishes, checked first, as in krnl-release.yml.
   releases-token:
     name: releases token
-    if: startsWith(github.ref, 'refs/tags/krnld-v')
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Check the token may publish in the releases repository
@@ -70,6 +71,7 @@ jobs:
           echo "KRNL_RELEASES_TOKEN may publish in $RELEASES_REPO"
 
   build:
+    if: ${{ !github.event.deleted }}
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -92,6 +94,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check the release versions
+        id: version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          version=$(node tools/check-release-version.mjs "$TAG")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Set the optional hosted backup receipt pin
+        env:
+          BACKUP_RECEIPT_PIN: ${{ vars.KRNL_BACKUP_RECEIPT_PUBLIC_KEY }}
+        run: bash tools/release-backup-pin.sh
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -103,21 +119,6 @@ jobs:
         with:
           workspaces: krnl
           key: ${{ matrix.target }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Read krnld's version
-        id: version
-        run: |
-          # path+file:///.../krnld#0.1.0, or ...#krnld@0.1.0
-          id=$(cargo pkgid -p krnld)
-          echo "version=${id##*[#@]}" >> "$GITHUB_OUTPUT"
-      - name: Check the tag names this version
-        if: startsWith(github.ref, 'refs/tags/krnld-v')
-        env:
-          TAG: ${{ github.ref_name }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: '[ "$TAG" = "krnld-v$VERSION" ] || { echo "the tag $TAG is not krnld-v$VERSION, the version in krnl/Cargo.toml"; exit 1; }'
       - name: Build krnld
         run: cargo build --release --locked -p krnld --target ${{ matrix.target }}
       - name: Pack it
@@ -154,16 +155,16 @@ jobs:
   # step that signs has it.
   sign:
     name: sign
-    if: startsWith(github.ref, 'refs/tags/krnld-v')
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [build, check]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Install the signer
         run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: krnld-*
           path: archives
@@ -189,7 +190,7 @@ jobs:
       # Only the signatures, each in its target's folder (krnld-<target>/<archive>.sig): the archives
       # published are the ones the build uploaded and the runs below checked. Named apart from the
       # archives' krnld-*, so a re-run takes only archives.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: signatures
           path: archives/*/*.sig
@@ -208,7 +209,7 @@ jobs:
     needs: build
     # Each target's runs go ahead once the builds have ended, whichever failed: a target whose build
     # failed has no archive, and its runs fail on that. Publishing still needs every one to pass.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !github.event.deleted }}
     strategy:
       fail-fast: false
       matrix:
@@ -263,6 +264,7 @@ jobs:
   # The scripts that lay out a release, krnld's and the desktop app's: what they lay out, and each
   # archive or package they refuse (krnl/tools/release-files-test.sh).
   release-files:
+    if: ${{ !github.event.deleted }}
     name: release files (test)
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
@@ -286,12 +288,12 @@ jobs:
   # the step that publishes has the token.
   publish:
     name: publish
-    if: startsWith(github.ref, 'refs/tags/krnld-v')
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [releases-token, build, sign, check, release-files]
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    # One krnld release published at a time, as for the app (krnl-release.yml).
+    # Shares the group in krnl-release.yml because both jobs write the same branch.
     concurrency:
-      group: krnl-os-releases-krnld
+      group: krnl-os-releases-publish
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4

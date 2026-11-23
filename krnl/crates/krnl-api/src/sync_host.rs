@@ -9,7 +9,8 @@ use iroh::{EndpointAddr, EndpointId};
 use krnl_core::sync_types::{Change, Feature, Field, Place, Scope, TypedRowId};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_identity::{
-    Body, Control, ControlFeature, ControlPlace, ControlRecord, PolicyAddress, Role, ScopeRight, SignedEntry, State,
+    Body, Control, ControlFeature, ControlPlace, ControlRecord, Hash32, PolicyAddress, Role, ScopeRight, SignedEntry,
+    State,
 };
 use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::sync_authority_store::{Action, AuthorityPin};
@@ -27,11 +28,13 @@ use crate::rpc::Ctx;
 use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
+mod member_access;
 mod membership_projection;
 mod removal;
-mod scope_reduction;
+pub(crate) use removal::agent::remove_agent_member;
 
 const DIRTY_PAGE: u32 = 128;
+const CAPTURE_PROJECTION: &str = "sync:capture-projection/2";
 const PENDING_CHANGE: &str = "sync:pending-member-change/2";
 const ROLE_PATH: &str = "members:setRole";
 const ACCESS_PATH: &str = "members:setAccess";
@@ -98,6 +101,11 @@ pub struct SyncHost {
 }
 
 impl SyncHost {
+    #[cfg(test)]
+    pub(crate) async fn hold_endpoint(&self) -> impl Drop + '_ {
+        self.node.lock().await
+    }
+
     /// Install the application policy on the profile built with `App::with_sync`.
     /// Prepare before enrollment or recovery. Preparing alone binds no network socket.
     pub fn prepare(app: &Arc<App>) -> Result<Arc<Self>> {
@@ -123,6 +131,8 @@ impl SyncHost {
             command_peers: Default::default(),
         });
         *slot = Arc::downgrade(&host);
+        drop(slot);
+        membership_projection::recover_terminal(&host)?;
         Ok(host)
     }
 
@@ -223,110 +233,7 @@ impl SyncHost {
                 Ok(())
             })?;
         }
-        Ok(())
-    }
-
-    fn draft_role(&self, state: &State, ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Result<MemberChange> {
-        let (target, role) = check_role_change(ctx, workspace, actor, args)?;
-        let target = signed_user(state, &target)?;
-        let member = state.member(&target).ok_or_else(|| AppError::not_found("Member"))?;
-        if member.role == role {
-            return Ok(MemberChange::default());
-        }
-        ensure!(
-            rank(role) >= rank(member.role),
-            AppError::app("unavailable", "Reducing a shared role requires retiring its signed scope grants")
-        );
-        let at = now_ms();
-        let following = state.follow_all(&self.profile.device, at);
-        let signed = SignedEntry::sign(
-            Some(state.workspace),
-            following.parents,
-            at,
-            &Body::SetRole { user: target, role },
-            &self.profile.device,
-        );
-        let entries: Vec<_> = following.merges.into_iter().chain(std::iter::once(signed)).collect();
-        let mut proposed = self.profile.entries()?;
-        proposed.extend(entries.iter().cloned());
-        let checked = krnl_identity::replay(&state.workspace, &proposed)?;
-        ensure!(checked.member(&target).is_some_and(|member| member.role == role), authority_unavailable());
-        Ok(MemberChange { entries, ..MemberChange::default() })
-    }
-
-    fn draft_grant(&self, state: &State, ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Result<MemberChange> {
-        let (user, project, before, after) = check_grant_change(ctx, workspace, actor, args)?;
-        let user = signed_user(state, &user)?;
-        ensure!(state.member(&user).is_some(), AppError::not_found("Member"));
-        ensure!(
-            before["agents"] == after["agents"],
-            AppError::app("unavailable", "Shared agent access has no signed scope")
-        );
-        let project = TypedRowId::new(Table::Projects, project)?;
-        let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
-        let mut change = MemberChange::default();
-        let mut entries = self.profile.entries()?;
-        let mut state = state.clone();
-        for (feature, label) in SCOPED_LEVELS {
-            if before[label] == after[label] {
-                continue;
-            }
-            let right = match after[label].as_str() {
-                Some("none") => None,
-                Some("view") => Some(ScopeRight::View),
-                Some("edit") => Some(ScopeRight::Edit),
-                _ => return Err(AppError::app("unavailable", "This access level has no signed equivalent").into()),
-            };
-            let address = PolicyAddress { place: ControlPlace::Project(project.id().to_owned()), feature };
-            let mut policy = state
-                .controls
-                .policies
-                .get(&address)
-                .cloned()
-                .ok_or_else(|| AppError::app("unavailable", "This project's signed scope is unavailable"))?;
-            let previous = policy.grants.get(&user).copied();
-            if right == previous {
-                continue;
-            }
-            ensure!(
-                right >= previous,
-                AppError::app("unavailable", "Reducing shared access requires a signed stream cut")
-            );
-            policy.grants.insert(user, right.expect("a higher right is present"));
-            let scope = Scope {
-                workspace: workspace.clone(),
-                place: Place::Project(project.clone()),
-                epoch: policy.epoch,
-                feature: match feature {
-                    ControlFeature::Boards => Feature::Boards,
-                    ControlFeature::Chat => Feature::Chat,
-                    ControlFeature::Docs => Feature::Docs,
-                    ControlFeature::Issues => Feature::Issues,
-                    ControlFeature::Workspace => unreachable!("workspace metadata has no member permission"),
-                },
-            };
-            let at = now_ms();
-            let following = state.follow_all(&self.profile.device, at);
-            let signed = SignedEntry::sign_control(
-                state.workspace,
-                following.parents,
-                at,
-                &ControlRecord {
-                    predecessor: state.controls.head.ok_or_else(authority_unavailable)?,
-                    change: Control::SetPolicy { policy, cuts: vec![] },
-                },
-                &self.profile.device,
-            );
-            let head = signed.hash();
-            for entry in following.merges.into_iter().chain(std::iter::once(signed)) {
-                entries.push(entry.clone());
-                change.entries.push(entry);
-            }
-            state = krnl_identity::replay(&state.workspace, &entries)?;
-            ensure!(state.controls.head == Some(head), authority_unavailable());
-            change.keys.push(scope);
-        }
-        Ok(change)
+        self.finish_removal_batch(app)
     }
 
     /// Execute one typed authority RPC from the endpoint authenticated by the peer transport.
@@ -420,7 +327,9 @@ pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Valu
     }
     let host = ctx.app.sync.0.lock().unwrap().upgrade().ok_or_else(authority_unavailable)?;
     let manifest = doc_content::active_sync_manifest(w)?.ok_or_else(authority_unavailable)?;
-    let state = signed_state(&host.profile, &manifest.workspace)?;
+    let snapshot = host.profile.current_capture().ok_or_else(authority_unavailable)?;
+    host.policy.check_capture_projection(w, snapshot.projection())?;
+    let state = snapshot.state();
     ensure_app(state.waiting.is_empty(), authority_unavailable())?;
     let (principal, user) = state.shared_principal(&host.profile.device.id()).ok_or(AppError::Unauthenticated)?;
     ensure_app(
@@ -430,7 +339,7 @@ pub(crate) fn move_document(ctx: &Ctx, w: &Write, args: Value) -> AppResult<Valu
     )?;
     let checked = std::cell::RefCell::new(Vec::<Scope>::with_capacity(2));
     knowledge::move_in_signed_scope(ctx, w, args, &|place| {
-        let scope = doc_scope(w, &state, &manifest.workspace, place)?;
+        let scope = doc_scope(w, state, &manifest.workspace, place)?;
         let mut checked = checked.borrow_mut();
         // The leaf resolves origin and destination before it mutates either audience.
         if checked.len() == 1 && checked[0] != scope {
@@ -527,6 +436,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                 Some("mutation"),
                 Some(
                     removal::PATH
+                        | removal::batch::PATH
                         | RELEASE_PATH
                         | RELEASE_DEVICE_PATH
                         | knowledge_moves::MOVE_PATH
@@ -593,9 +503,13 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             continue;
         }
         let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-        if path == removal::PATH {
+        if matches!(path.as_str(), removal::PATH | removal::batch::PATH) {
             results[index] = match tokio::task::spawn_blocking(move || {
-                host.remove_shared_member(&caller, args, op.as_deref())
+                if path == removal::batch::PATH {
+                    host.remove_shared_members(&caller, args, op.as_deref())
+                } else {
+                    host.remove_shared_member(&caller, args, op.as_deref())
+                }
             })
             .await
             {
@@ -690,15 +604,6 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
-fn rank(role: Role) -> u8 {
-    match role {
-        Role::Owner => 3,
-        Role::Admin => 2,
-        Role::Member => 1,
-        Role::Guest => 0,
-    }
-}
-
 fn project_grants(w: &Write, state: &State, workspace: &str, member: &str, user: krnl_identity::UserId) -> Result<()> {
     let mut levels = BTreeMap::<&str, Doc>::new();
     let device = state
@@ -740,31 +645,40 @@ fn project_grants(w: &Write, state: &State, workspace: &str, member: &str, user:
     Ok(())
 }
 
-fn project_memberships(w: &Write, state: &State, workspace: &str) -> Result<()> {
+fn project_memberships(
+    w: &Write,
+    state: &State,
+    workspace: &str,
+    removal_times: &BTreeMap<krnl_identity::Hash32, u64>,
+) -> Result<()> {
     w.project_locally(|w| {
         for (user, row) in &state.controls.bindings {
             let signed = state.member(user);
             let Some(member) = membership_projection::find_or_create(w, workspace, row, signed)? else {
                 continue;
             };
-            let role = signed.map(|member| role_name(member.role));
             let id = crate::functions::str_of(&member, "_id");
-            let mut patch = Doc::new();
-            if let Some(role) = role {
-                if member.get("role") != Some(&json!(role)) {
-                    patch.insert("role".into(), json!(role));
+            let ended = membership_projection::apply_retirement(w, state, *user, &member, removal_times)?;
+            if let Some(signed) = signed {
+                let role = json!(role_name(signed.role));
+                let mut patch = Doc::new();
+                if member.get("role") != Some(&role) {
+                    patch.insert("role".into(), role);
                 }
-            } else if member.get("removed") != Some(&Value::Bool(true)) {
-                patch.insert("removed".into(), Value::Bool(true));
+                if ended || member.get("removed") == Some(&Value::Bool(true)) {
+                    patch.insert("removed".into(), Value::Null);
+                }
+                if !patch.is_empty() {
+                    w.patch(Table::Members, id, patch)?;
+                }
+                if !member_access::project(w, state, workspace, id, *user)? {
+                    project_grants(w, state, workspace, id, *user)?;
+                }
             }
-            if !patch.is_empty() {
-                w.patch(Table::Members, id, patch)?;
-            }
-            if role.is_some() {
-                project_grants(w, state, workspace, id, *user)?;
-            } else {
-                crate::access::clear_grants(w, id)?;
-            }
+        }
+        for (agent, hash) in &state.controls.retired_agents {
+            let at = *removal_times.get(hash).context("signed agent retirement time is missing")?;
+            crate::functions::project_signed_agent_retirement(w, workspace, agent, at)?;
         }
         Ok(())
     })
@@ -817,26 +731,6 @@ fn check_role_change(ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Re
             _ => anyhow::bail!("invalid authorized member role"),
         };
         Ok((user, role))
-    })
-}
-
-fn check_grant_change(ctx: &Ctx, workspace: &str, actor: &str, args: Value) -> Result<(String, String, Value, Value)> {
-    trial_member_change(ctx, actor, |w| {
-        let project = args["projectId"].as_str().unwrap_or_default();
-        let member = args["memberId"].as_str().unwrap_or_default();
-        let before = project_grant(w, member, project)?.map(|row| row["perms"].clone());
-        crate::functions::validate_member_access(ctx, w, args.clone())?;
-        let project = args["projectId"]
-            .as_str()
-            .ok_or_else(|| AppError::app("unavailable", "Changing shared workspace access requires scope grants"))?;
-        ensure!(
-            w.get(Table::Projects, project)?.is_some_and(|row| row["workspaceId"] == workspace),
-            AppError::forbidden()
-        );
-        let (_, user) = human_target(w, workspace, &args)?;
-        let after = project_grant(w, member, project)?.map(|row| row["perms"].clone());
-        let none = json!(crate::access::Perms::NONE);
-        Ok((user, project.to_owned(), before.unwrap_or_else(|| none.clone()), after.unwrap_or(none)))
     })
 }
 
@@ -923,7 +817,7 @@ struct Policy {
 #[derive(Default)]
 struct Publication {
     writes: Scopes,
-    heads: Vec<krnl_identity::Hash32>,
+    projection: Option<Hash32>,
     settlement_pin: Option<AuthorityPin>,
 }
 
@@ -933,7 +827,11 @@ impl ProfilePolicy for Policy {
     }
 
     fn attachment_scope(&self, read: &Read, storage: &TypedRowId) -> Option<Scope> {
-        self.local_attachment_scope(read, storage).ok().flatten()
+        self.local_attachment_scope(read, storage, None).ok().flatten()
+    }
+
+    fn capture_attachment_scope(&self, read: &Read, state: &State, storage: &TypedRowId) -> Option<Scope> {
+        self.local_attachment_scope(read, storage, Some(state)).ok().flatten()
     }
 
     fn read_blob_part(
@@ -954,6 +852,16 @@ impl ProfilePolicy for Policy {
         bytes: &[u8],
     ) -> Result<()> {
         self.stage_attachment(store, blob, Some((offset, bytes)))?;
+        Ok(())
+    }
+
+    fn check_capture_projection(&self, read: &Read<'_>, projection: Hash32) -> Result<()> {
+        let projected: Option<String> = read
+            .conn()
+            .prepare_cached("select value from meta where key = ?1")?
+            .query_row([CAPTURE_PROJECTION], |row| row.get(0))
+            .optional()?;
+        ensure!(projected.as_deref() == Some(&projection.hex()), "signed capture policy has not been projected");
         Ok(())
     }
 
@@ -987,23 +895,38 @@ impl Policy {
         let mut pending = self.pending.lock().unwrap();
         pending.writes.merge(writes);
         let mut settlement_workspace = None;
+        let mut projected = None;
         if let Some(manifest) = app.store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? {
-            let state = signed_state(&profile, &manifest.workspace)?;
+            let snapshot = profile.capture_snapshot()?.context("signed scope policy is not ready")?;
+            let state = snapshot.state();
+            ensure!(
+                state.controls.bootstrap.as_ref().is_some_and(|pin| pin.workspace_row == manifest.workspace.id()),
+                "signed scope policy belongs to another workspace"
+            );
             if state.waiting.is_empty() && state.shared_controls().is_some() {
-                let (pin, workspace) = authority(&state)?;
+                let (pin, workspace) = authority(state)?;
                 if pin.device == profile.device.id().0 .0 {
                     if pending.settlement_pin != Some(pin) {
                         app.store.write(|w| number_settlement::seed(w, workspace))?;
                         pending.settlement_pin = Some(pin);
                     }
-                    settlement_workspace = Some(manifest.workspace);
+                    settlement_workspace = Some(manifest.workspace.clone());
                 }
-                if pending.heads != state.heads {
-                    let (_, writes) = app.store.write_tracked(|w| project_policy(w, &state, profile.device.id()))?;
+                let projection = snapshot.projection();
+                if pending.projection != Some(projection) {
+                    let (_, writes) = app.store.write_tracked(|w| {
+                        project_policy(w, state, profile.device.id(), snapshot.removal_times())?;
+                        w.conn().execute(
+                            "insert or replace into meta (key, value) values (?1, ?2)",
+                            (CAPTURE_PROJECTION, projection.hex()),
+                        )?;
+                        Ok(())
+                    })?;
                     pending.writes.merge(writes);
-                    pending.heads = state.heads;
+                    pending.projection = Some(projection);
                 }
             }
+            projected = Some((manifest.workspace, snapshot));
         }
         loop {
             if app.store.read(|read| Ok(read.pending_sync_dirty_v2(1)?.is_empty()))? {
@@ -1014,7 +937,13 @@ impl Policy {
                 if let Some(workspace) = &settlement_workspace {
                     number_settlement::enqueue(w, workspace.id(), &dirty)?;
                 }
-                refresh(w, &dirty, &profile, &app)
+                refresh(
+                    w,
+                    &dirty,
+                    projected.as_ref().map(|(workspace, snapshot)| (workspace, snapshot.state())),
+                    profile.device.id(),
+                    &app,
+                )
             })?;
             pending.writes.merge(writes);
         }
@@ -1023,7 +952,12 @@ impl Policy {
     }
 }
 
-fn project_policy(w: &Write, state: &State, local: krnl_identity::DeviceId) -> Result<()> {
+fn project_policy(
+    w: &Write,
+    state: &State,
+    local: krnl_identity::DeviceId,
+    removal_times: &BTreeMap<krnl_identity::Hash32, u64>,
+) -> Result<()> {
     let (pin, workspace) = authority(state)?;
     if let Some((device, _)) = state.live_device(&krnl_identity::DeviceId(krnl_identity::SignPub(pin.device))) {
         if pin.device == local.0 .0 && pin.epoch == 1 {
@@ -1031,32 +965,39 @@ fn project_policy(w: &Write, state: &State, local: krnl_identity::DeviceId) -> R
         }
         crate::functions::release_feeds::remember_release_authority_label(w, workspace, &device.card.name)?;
     }
-    project_memberships(w, state, workspace)?;
+    project_memberships(w, state, workspace, removal_times)?;
+    w.project_locally(|w| membership_projection::retire_local_device(w, state, workspace, local, removal_times))?;
     folder_access::project_folders(w, state, workspace)
 }
 
-fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App) -> Result<()> {
-    if dirty.iter().any(|(_, row)| row.table() == Table::Folders) {
-        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
-            let state = signed_state(profile, &manifest.workspace)?;
-            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
-                folder_access::project_folder(w, &state, manifest.workspace.id(), row.id())?;
-            }
+fn refresh(
+    w: &Write,
+    dirty: &[(i64, TypedRowId)],
+    signed: Option<(&TypedRowId, &State)>,
+    local: krnl_identity::DeviceId,
+    app: &App,
+) -> Result<()> {
+    if let Some((workspace, state)) = signed {
+        for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Folders) {
+            folder_access::project_folder(w, state, workspace.id(), row.id())?;
         }
     }
     if dirty.iter().any(|(_, row)| row.table() == Table::Runs) {
-        if let Some(manifest) = doc_content::active_sync_manifest(w)? {
-            let state = signed_state(profile, &manifest.workspace)?;
-            if state
-                .shared_controls()
-                .and_then(|controls| controls.authority)
-                .is_some_and(|pin| pin.device == profile.device.id())
-            {
-                let ctx = Ctx::new(app, &app.identity);
-                for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
-                    if let Some(run) = w.get(Table::Runs, row.id())? {
-                        crate::functions::reconcile_run_mentions(&ctx, w, &run)?;
-                    }
+        w.project_locally(|w| {
+            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
+                if let Some(run) = w.get(Table::Runs, row.id())? {
+                    crate::functions::project_retired_run(w, &run)?;
+                }
+            }
+            Ok(())
+        })?;
+        if signed.is_some_and(|(_, state)| {
+            state.shared_controls().and_then(|controls| controls.authority).is_some_and(|pin| pin.device == local)
+        }) {
+            let ctx = Ctx::new(app, &app.identity);
+            for (_, row) in dirty.iter().filter(|(_, row)| row.table() == Table::Runs) {
+                if let Some(run) = w.get(Table::Runs, row.id())? {
+                    crate::functions::reconcile_run_mentions(&ctx, w, &run)?;
                 }
             }
         }
@@ -1118,9 +1059,8 @@ fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App)
                 drop_doc_links(w, &id)?;
             }
         }
-        if let Some(manifest) = doc_content::active_sync_manifest(w)?.filter(|_| !placements.is_empty()) {
-            let state = signed_state(profile, &manifest.workspace)?;
-            let resolve = |place: &crate::access::Place| doc_scope(w, &state, &manifest.workspace, place);
+        if let Some((workspace, state)) = signed {
+            let resolve = |place: &crate::access::Place| doc_scope(w, state, workspace, place);
             let mut seen = BTreeSet::new();
             for mut location in placements {
                 let mut parent = location.row_id.clone();

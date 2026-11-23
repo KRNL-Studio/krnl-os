@@ -27,6 +27,7 @@ pub mod sync_authority_store;
 pub mod sync_rebuild;
 pub mod sync_seed;
 pub mod track;
+mod writer;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -37,6 +38,7 @@ use anyhow::{bail, ensure, Context, Result};
 use krnl_core::sync_types::{ApplyReceipt, BatchProvenance, Change, Operation, RowMutation, TransactionId, TypedRowId};
 use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
+use writer::{Lane, Writer};
 
 pub use docs::{refuse_nul, strip_nul, CapturedV2Mutation, Doc, Order, Page, Tracked};
 pub use index::{held_run, Cursor, Index, IndexRange};
@@ -484,7 +486,9 @@ impl DbLock {
     }
 }
 
-type SyncWriteCheck = dyn Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync;
+/// Brackets the app commit with the capture provider's freshness fence.
+pub type SyncCommit = Box<dyn FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>>;
+type SyncWriteCheck = dyn Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<Option<SyncCommit>> + Send + Sync;
 
 pub struct Store {
     _lock: DbLock,
@@ -493,7 +497,7 @@ pub struct Store {
     device: String,
     clock: Mutex<Clock>,
     last_created: Mutex<f64>,
-    writer: Mutex<Connection>,
+    writer: Writer,
     readers: Mutex<Vec<Connection>>,
     sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
 }
@@ -538,7 +542,7 @@ impl Store {
             device,
             clock: Mutex::new(clock),
             last_created: Mutex::new(last_created),
-            writer: Mutex::new(writer),
+            writer: Writer::new(writer),
             readers: Mutex::new(Vec::new()),
             sync_write_check: Mutex::new(None),
         })
@@ -562,7 +566,8 @@ impl Store {
     /// fails the read with that error, whatever `f` made of the rows before it: a partial answer is
     /// never given as the whole one. TS: a failed query throws.
     pub fn read_tracked<T>(&self, f: impl FnOnce(&Read) -> Result<T>) -> Result<(T, Scopes)> {
-        let conn = match self.readers.lock().unwrap().pop() {
+        let idle = self.readers.lock().unwrap().pop();
+        let conn = match idle {
             Some(c) => c,
             None => connect(&self.path, &self.key)?,
         };
@@ -585,10 +590,11 @@ impl Store {
         out.map(|v| (v, reads))
     }
 
-    /// Install the shared profile's precommit check. It runs in the app transaction.
+    /// Install the shared profile's precommit check. It can supply a freshness fence
+    /// for the commit after preparing capture from the app transaction's row images.
     pub fn set_sync_write_check(
         &self,
-        check: impl Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync + 'static,
+        check: impl Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<Option<SyncCommit>> + Send + Sync + 'static,
     ) {
         *self.sync_write_check.lock().unwrap() = Some(std::sync::Arc::new(check));
     }
@@ -598,12 +604,26 @@ impl Store {
         self.write_tracked(f).map(|(v, _)| v)
     }
 
+    /// Commit an application request with a turn ahead of waiting background transactions.
+    pub fn write_for_request<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<T> {
+        self.write_tracked_for_request(f).map(|(value, _)| value)
+    }
+
+    /// As `write_tracked`, giving a foreground request priority at transaction boundaries.
+    pub fn write_tracked_for_request<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
+        self.write_in_lane(Lane::Request, f)
+    }
+
     /// Run `f` in a write transaction, and say what it wrote once it has committed. A walk inside it
     /// that met a row it could not load rolls the whole write back with that error, even when `f`
     /// returned Ok: what it changed was decided on a walk that stopped short (a removal that missed
     /// a key, say). TS: a failed query throws and the mutation rolls back.
     pub fn write_tracked<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
-        let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_in_lane(Lane::Background, f)
+    }
+
+    fn write_in_lane<T>(&self, lane: Lane, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
+        let conn = self.writer.take(lane);
         // A write that panicked or failed to commit can leave its transaction open: end it first.
         if !conn.is_autocommit() {
             conn.execute_batch("rollback").ok();
@@ -619,24 +639,35 @@ impl Store {
             local_projection: std::cell::Cell::new(false),
         };
         let ran = f(&w).and_then(|value| {
-            if let (Some(id), Some(check)) = (w.sync_transaction.get(), self.sync_write_check.lock().unwrap().clone()) {
-                if let Some((seq, rows)) = w.sync_outbox_transaction_v2(*id)? {
-                    check(&w, seq, rows)?;
+            let check = w
+                .sync_transaction
+                .get()
+                .and_then(|id| self.sync_write_check.lock().unwrap().clone().map(|check| (*id, check)));
+            let mut fence = None;
+            if let Some((id, check)) = check {
+                if let Some((seq, rows)) = w.sync_outbox_transaction_v2(id)? {
+                    fence = check(&w, seq, rows)?;
                 }
             }
-            Ok(value)
+            Ok((value, fence))
         });
         let ran = match w.read.broken.take() {
             Some(e) => Err(e),
             None => ran,
         };
         match ran {
-            Ok(v) => {
+            Ok((v, fence)) => {
                 let writes = w.writes.take();
-                // A commit that errs is taken as not made, and its undo runs: SQLite then rolls back
-                // or leaves the transaction for the next write to roll back. Only a WAL hook could
-                // fail after committing, and the store installs none.
-                conn.execute_batch("commit")?;
+                // The store installs no WAL hook, so a failed commit is taken as not made.
+                let mut commit = || Ok(conn.execute_batch("commit")?);
+                let result = match fence {
+                    Some(fence) => fence(&mut commit),
+                    None => commit(),
+                };
+                if let Err(error) = result {
+                    conn.execute_batch("rollback").ok();
+                    return Err(error);
+                }
                 w.committed.set(true);
                 Ok((v, writes))
             }

@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use krnl_identity::crypto::{random32, SignSecret};
-use krnl_identity::log::{genesis, replay, replay_opened, Cut, Device, Entry, Following};
+use krnl_identity::log::{genesis, replay, replay_at, replay_opened, Cut, Device, Entry, Following};
 use krnl_identity::{
     Asking, Body, DeviceCard, DeviceId, DeviceKeys, DeviceRoot, Hash32, Join, License, Origin, PairApproval, Pending,
     RecoveryWords, Role, SignedCard, SignedEntry, State, UserId, UserKeys, WorkspaceId,
@@ -38,8 +38,12 @@ use crate::scope::Scope;
 use crate::seal::{self, Batch, BatchHeader, Refusal};
 use crate::store::SyncDb;
 
+#[path = "profile/capture.rs"]
+mod capture;
+mod imported_source;
 pub mod welcome_v2;
-pub use v2::{ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
+pub use capture::CaptureSnapshot;
+pub use v2::{MemberAccessChange, ProfilePolicy, PullProgress, RemovalTarget, V2Profile};
 
 pub struct Profile {
     pub store: Store,
@@ -52,8 +56,39 @@ pub struct Profile {
     /// admitting, removing, sealing, receiving), so two connections served at once cannot both use
     /// one invite or one batch number, and sealing chooses its key on a log that holds still.
     busy: Mutex<()>,
-    /// The log entries kept, each opened once with its signature checked as it arrived.
-    opened: Mutex<Option<BTreeMap<Hash32, Entry>>>,
+    /// Verified entries and their replay results, invalidated together on log changes.
+    opened: Mutex<Option<OpenedLog>>,
+    capture: Mutex<(u64, Option<Arc<CaptureSnapshot>>)>,
+}
+
+struct OpenedLog {
+    generation: u64,
+    entries: Arc<BTreeMap<Hash32, Entry>>,
+    current: Option<Arc<State>>,
+    historical: Option<(Vec<Hash32>, Arc<State>)>,
+}
+
+impl OpenedLog {
+    fn state(&mut self, workspace: WorkspaceId) -> Result<Arc<State>> {
+        if let Some(state) = self.current.as_ref().filter(|state| state.workspace == workspace) {
+            return Ok(state.clone());
+        }
+        let state = Arc::new(replay_opened(&workspace, &self.entries)?);
+        self.current = Some(state.clone());
+        Ok(state)
+    }
+
+    fn frontier(&mut self, workspace: WorkspaceId, heads: &[Hash32]) -> Result<Option<Arc<State>>> {
+        if let Some((_, state)) =
+            self.historical.as_ref().filter(|(cached, state)| state.workspace == workspace && cached == heads)
+        {
+            return Ok(Some(state.clone()));
+        }
+        let Some(state) = replay_at(&workspace, &self.entries, heads)? else { return Ok(None) };
+        let state = Arc::new(state);
+        self.historical = Some((heads.to_vec(), state.clone()));
+        Ok(Some(state))
+    }
 }
 
 /// What a device says it has, at the start of a catch-up.
@@ -182,7 +217,15 @@ impl Profile {
         let device = DeviceKeys::from_root(root);
         let db = Arc::new(SyncDb::open(&dir.join("sync.db"), &device.sync_database_key())?);
         let token = format!("local|{}", store.device());
-        let profile = Profile { store, device, token, db, busy: Mutex::new(()), opened: Mutex::new(None) };
+        let profile = Profile {
+            store,
+            device,
+            token,
+            db,
+            busy: Mutex::new(()),
+            opened: Mutex::new(None),
+            capture: Mutex::new((u64::MAX, None)),
+        };
         // Before the app writes anything, so a change it makes now is stamped after the kept ones.
         // A store holding another export of the workspace takes nothing (`receive` says why).
         if !profile.v2_pinned()? && profile.workspace()?.is_some() {
@@ -233,16 +276,26 @@ impl Profile {
     }
 
     pub fn state(&self) -> Result<State> {
-        replay_opened(&self.workspace_id()?, &self.opened()?)
+        self.state_in(self.workspace_id()?)
+    }
+
+    /// Replay the verified log for an explicitly pinned workspace.
+    pub fn state_in(&self, workspace: WorkspaceId) -> Result<State> {
+        self.with_opened(|log| Ok(log.state(workspace)?.as_ref().clone()))
     }
 
     fn opened(&self) -> Result<BTreeMap<Hash32, Entry>> {
+        self.with_opened(|log| Ok(log.entries.as_ref().clone()))
+    }
+
+    fn with_opened<T>(&self, read: impl FnOnce(&mut OpenedLog) -> Result<T>) -> Result<T> {
         let mut cache = self.opened.lock().unwrap();
-        if cache.is_none() {
-            let entries = self.db.entries()?;
-            *cache = Some(entries.iter().filter_map(|e| Some((e.hash(), e.open().ok()?))).collect());
+        let generation = self.db.capture_generation();
+        if let Some(log) = cache.as_mut().filter(|log| log.generation == generation) {
+            return read(log);
         }
-        Ok(cache.clone().unwrap_or_default())
+        let entries = self.db.entries()?.iter().filter_map(|e| Some((e.hash(), e.open().ok()?))).collect();
+        read(cache.insert(OpenedLog { generation, entries: Arc::new(entries), current: None, historical: None }))
     }
 
     /// Refuse to act on a log this version does not understand enough of: until it is updated, the
@@ -296,6 +349,7 @@ impl Profile {
     /// workspace its own: a crash between the two leaves it in no workspace, free to try again.
     fn add_entries_to(&self, ws: WorkspaceId, entries: &[SignedEntry]) -> Result<usize> {
         let mut cache = self.opened.lock().unwrap();
+        let generation = self.db.capture_generation();
         let mut added = 0;
         for e in entries {
             let hash = e.hash();
@@ -306,8 +360,16 @@ impl Profile {
             if self.db.add_entry(e)? {
                 added += 1;
             }
-            if let Some(cache) = cache.as_mut() {
-                cache.entry(hash).or_insert(entry);
+            let Some(log) = cache.as_mut() else { continue };
+            if let std::collections::btree_map::Entry::Vacant(slot) = Arc::make_mut(&mut log.entries).entry(hash) {
+                slot.insert(entry);
+                log.current = None;
+                log.historical = None;
+            }
+        }
+        if let Some(log) = cache.as_mut().filter(|log| log.generation == generation) {
+            if self.db.capture_generation() == generation + added as u64 {
+                log.generation = generation + added as u64;
             }
         }
         Ok(added)
@@ -422,6 +484,18 @@ impl Profile {
         license: Option<License>,
         row: Option<&str>,
     ) -> Result<RecoveryWords> {
+        self.create_workspace_checked(name, person, device_name, license, row, false)
+    }
+
+    fn create_workspace_checked(
+        &self,
+        name: &str,
+        person: &str,
+        device_name: &str,
+        license: Option<License>,
+        row: Option<&str>,
+        scoped_import: bool,
+    ) -> Result<RecoveryWords> {
         let _busy = self.busy.lock().unwrap();
         self.legacy_only()?;
         if self.workspace()?.is_some() {
@@ -431,7 +505,7 @@ impl Profile {
             Some(row) => Some(self.origin_of(row)?),
             None => None,
         };
-        self.store.read(|r| no_other_workspace(r.conn(), row))?;
+        self.store.read(|r| imported_source::check_source_workspace(r, row, scoped_import))?;
         let (user, words) = UserKeys::create();
         let first = genesis(name, &user, person, self.card(user.id(), device_name)?, now_ms(), license, origin);
         drop(user);
@@ -1045,7 +1119,7 @@ impl Profile {
 
 mod v2 {
     pub(super) mod removal;
-    pub use removal::RemovalTarget;
+    pub use removal::{MemberAccessChange, RemovalTarget};
 
     #[cfg(feature = "test-identities")]
     mod h4_inspection;
@@ -1058,7 +1132,6 @@ mod v2 {
         Change, Feature, Field, Place, Placement, RowMutation, Scope, TypedRowId, WriteKind, FORMAT,
     };
     use krnl_core::Table;
-    use krnl_identity::log::replay_at;
     use krnl_identity::{Control, ControlFeature, ControlPlace, ControlRecord, ScopeRight};
     use krnl_store::import_provenance::{require_matching_origin, source_seed_origin, workspace_origin};
     use krnl_store::sync_rebuild::{BatchEligibilityV2, SyncRowStateV2};
@@ -1073,25 +1146,30 @@ mod v2 {
         advance_proof, cut_heads, eligibility, repair_limit, uncapped_stream, Eligibility, ProofStep, RepairLimit,
     };
     use crate::keys::{make_v2_epoch_key, v2_key_reader, wrap_v2_page, SignedScopedWrap};
-    use crate::net::framing::{Direction, PageItem, PageRequest, Target, V2Admission, V2Host};
+    use crate::net::framing::{Direction, PageItem, PageRequest, PayloadPending, Target, V2Admission, V2Host};
     use crate::net::{Net, V2Node};
     use crate::row_admission::{
         admit_row, candidate_row, page_pair_target, reciprocal_page, routed_scope, AdmissionError, AdmissionView,
         RowState,
     };
     use crate::scope::{v2_address, v2_export_operation, v2_scope_needs_rotation, v2_table};
-    use crate::seal::{ReferencePlan, ResolvedReferences, V2Batch, V2BatchHeader, V2BatchKey, V2Refusal};
-    use crate::store::{V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_OUTBOUND_INTENT};
+    use crate::seal::{
+        AuthenticatedV2Batch, OpenedV2Batch, ReferencePlan, ResolvedReferences, V2Batch, V2BatchHeader, V2BatchKey,
+        V2Refusal,
+    };
+    use crate::store::{
+        V2Head, V2HistoryRoute, V2Link, V2OutboundBatch, V2Stream, V2_APPLY_INTENT, V2_OUTBOUND_INTENT,
+    };
 
-    const MODE: &str = "workspace/2";
+    pub(super) const MODE: &str = "workspace/2";
     const CONTROL: V2HistoryRoute = V2HistoryRoute::Control;
-    const SOURCE_INTENT: &str = "source-intent/2";
+    pub(super) const SOURCE_INTENT: &str = "source-intent/2";
     const SCOPED_SEED_CURSOR: &str = "scoped-seed-cursor/2";
-    const APPLY_INTENT: &str = "apply-intent/2";
     const RECONCILE_CURSOR: &str = "reconcile-cursor/3";
     const STREAMS_PER_STEP: usize = 16;
     const PROOF_NODES_PER_STEP: usize = 16;
-    const EMPTY_PAGES_PER_PULL: usize = 32;
+    const PAGES_PER_PULL: usize = 32;
+    const _: () = assert!((PAGES_PER_PULL + 1) * crate::store::V2_ROUND_ITEMS <= u16::MAX as usize);
 
     /// App-specific admission facts. These reads share the same app snapshot as batch admission.
     /// Attachments and optional data need separately verified scope evidence.
@@ -1100,6 +1178,11 @@ mod v2 {
         fn attachment_scope(&self, _read: &Read<'_>, _row: &TypedRowId) -> Option<Scope> {
             None
         }
+        /// Resolve a local reference using the same verified snapshot as the capture plan.
+        fn capture_attachment_scope(&self, read: &Read<'_>, _state: &State, row: &TypedRowId) -> Option<Scope> {
+            self.attachment_scope(read, row)
+        }
+
         /// Read a bounded part from the current published attachment.
         fn read_blob_part(
             &self,
@@ -1120,6 +1203,11 @@ mod v2 {
         fn optional_target_scope(&self, _read: &Read<'_>, _row: &TypedRowId) -> Option<Scope> {
             None
         }
+        /// Validate that this app transaction used the projection of the same signed policy.
+        fn check_capture_projection(&self, _read: &Read<'_>, _projection: Hash32) -> Result<()> {
+            Ok(())
+        }
+
         /// Called after the app-store and sync head commits. Consume durable dirty generations
         /// separately on startup and after successful apply/repair, including a lost callback.
         fn committed(&self, writes: Scopes);
@@ -1137,14 +1225,13 @@ mod v2 {
         pub(super) inventory: bool,
         pub(super) after_author: i64,
         pub(super) request: Option<PageRequest>,
-        progressed: bool,
     }
 
     #[derive(Serialize, Deserialize)]
-    struct SourceIntent {
-        workspace: WorkspaceId,
+    pub(super) struct SourceIntent {
+        pub(super) workspace: WorkspaceId,
         manifest: [u8; 32],
-        entries: Vec<SignedEntry>,
+        pub(super) entries: Vec<SignedEntry>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1168,6 +1255,14 @@ mod v2 {
         policy: Arc<dyn ProfilePolicy>,
         #[cfg(test)]
         pub(super) interrupt: Mutex<Option<Boundary>>,
+        #[cfg(test)]
+        pub(super) apply_intent_written: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    enum ApplyOutcome {
+        Applied,
+        WaitingForRows,
+        Refused(String),
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1190,32 +1285,31 @@ mod v2 {
             let policy_check = policy.clone();
             profile.store.set_sync_write_check(move |tx, seq, rows| {
                 if !rows.iter().any(shared_capture) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let profile = weak.upgrade().context("v2 profile was closed")?;
-                let db = &profile.db;
-                ensure!(!db.has_pending_v2_removal()?, "signed removal is awaiting publication");
-                let (workspace, pending) = if let Some(bytes) = db.kv_get(MODE)? {
-                    (postcard::from_bytes(&bytes)?, Vec::new())
-                } else if let Some(bytes) = db.kv_get(SOURCE_INTENT)? {
-                    let intent: SourceIntent = postcard::from_bytes(&bytes)?;
-                    (intent.workspace, intent.entries)
-                } else {
-                    (WelcomeOnboarding::pending_workspace(db)?.context("v2 workspace is not pinned")?, Vec::new())
-                };
-                let mut log = profile.opened()?;
-                for entry in pending {
-                    log.insert(entry.hash(), entry.open()?);
-                }
-                let state = replay_opened(&workspace, &log)?;
-                let plan = plan_outbox(tx, &state, &log, profile.device.id(), policy_check.as_ref(), rows, None)?;
-                tx.save_sync_outbox_plan_v2(seq, &serde_json::to_vec(&plan)?)
+                let snapshot = profile.current_capture().context("signed capture policy is not ready")?;
+                policy_check.check_capture_projection(tx, snapshot.projection())?;
+                let plan = plan_outbox_with_rotation(
+                    tx,
+                    snapshot.state(),
+                    profile.device.id(),
+                    policy_check.as_ref(),
+                    rows,
+                    None,
+                    |scope| Ok(snapshot.needs_rotation(scope)),
+                )?;
+                tx.save_sync_outbox_plan_v2(seq, &serde_json::to_vec(&plan)?)?;
+                let generation = snapshot.generation();
+                Ok(Some(Box::new(move |commit| profile.db.commit_capture(generation, commit))))
             });
             Self {
                 profile,
                 policy,
                 #[cfg(test)]
                 interrupt: Mutex::new(None),
+                #[cfg(test)]
+                apply_intent_written: Mutex::new(None),
             }
         }
 
@@ -1247,10 +1341,25 @@ mod v2 {
             self.onboarding().pending_welcome()?.map(|pin| pin.workspace).context("v2 sync is not enabled")
         }
 
-        pub(super) fn graph(&self) -> Result<(State, BTreeMap<Hash32, Entry>)> {
+        pub(super) fn graph(&self) -> Result<(State, Arc<BTreeMap<Hash32, Entry>>)> {
             self.resume_removal()?;
-            let log = self.profile.opened()?;
-            Ok((replay_opened(&self.workspace()?, &log)?, log))
+            let workspace = self.workspace()?;
+            if let Err(error) = self.profile.capture_snapshot() {
+                tracing::debug!(%error, "signed capture snapshot is awaiting publication");
+            }
+            self.profile.with_opened(|log| Ok((log.state(workspace)?.as_ref().clone(), log.entries.clone())))
+        }
+
+        fn frontier(&self, workspace: WorkspaceId, heads: &[Hash32]) -> Result<Option<Arc<State>>> {
+            self.profile.with_opened(|log| log.frontier(workspace, heads))
+        }
+
+        fn authenticate<'a>(
+            &self,
+            state: &State,
+            batch: &'a V2Batch,
+        ) -> std::result::Result<AuthenticatedV2Batch<'a>, V2Refusal> {
+            batch.authenticate_with(state, |heads| self.frontier(state.workspace, heads))
         }
 
         /// Serialize join, pair and recovery acceptance with network and outbox activity.
@@ -1304,10 +1413,17 @@ mod v2 {
                 self.profile.workspace()?.is_none_or(|existing| existing == workspace),
                 "another workspace is pinned"
             );
-            self.profile.store.read(|r| no_other_workspace(r.conn(), Some(pin.workspace_row.id())))?;
+            self.profile.store.read(|r| {
+                super::imported_source::check_source_workspace(
+                    r,
+                    Some(pin.workspace_row.id()),
+                    manifest.archive_people_format(),
+                )
+            })?;
             let intent = SourceIntent { workspace, manifest: pin.baseline.0, entries: entries.to_vec() };
             self.db().kv_set(SOURCE_INTENT, &postcard::to_stdvec(&intent)?)?;
             self.boundary(Boundary::BeforeSource)?;
+            self.profile.capture_snapshot()?;
             let installed = self.profile.store.write(|tx| {
                 require_matching_origin(workspace_origin(tx, pin.workspace_row.id())?.as_ref(), pin.origin.as_ref())?;
                 WelcomeOnboarding::begin_pinned_baseline(
@@ -1349,7 +1465,10 @@ mod v2 {
                 return Err(error);
             }
             self.boundary(Boundary::AfterSource)?;
-            self.recover_source()
+            self.recover_source()?;
+            self.profile.capture_snapshot()?;
+            self.policy.committed(Scopes::default());
+            Ok(())
         }
 
         fn stage_scoped_baseline(&self, tx: &krnl_store::Write<'_>, state: &State, pin: &WelcomeV2) -> Result<()> {
@@ -1363,7 +1482,7 @@ mod v2 {
                 if v2_table(row.table()).is_none() || matches!(row.table(), Table::Workspaces | Table::Users) {
                     continue;
                 }
-                let doc = tx.get(row.table(), row.id())?.context("scoped baseline has no live placement")?;
+                let Some(doc) = tx.scoped_baseline_source_document_v2(&row, pin.origin.as_ref())? else { continue };
                 if row.table() == Table::DatabaseViews
                     && doc.get("visibility").and_then(serde_json::Value::as_str) == Some("personal")
                 {
@@ -1457,7 +1576,7 @@ mod v2 {
                 &key,
                 &self.profile.device,
             )?;
-            let auth = batch.authenticate(state, log).map_err(batch_error)?;
+            let auth = self.authenticate(state, &batch).map_err(batch_error)?;
             let link = auth.link();
             let entries = self.baseline_pins(state, &[link.hash])?;
             self.db().keep_v2_scoped_baseline(
@@ -1645,9 +1764,8 @@ mod v2 {
             let hash = signed.hash();
             let item = signed.open()?;
             ensure!(item.workspace == Some(workspace) || hash == workspace.0, "control belongs to another workspace");
-            self.db().add_entry(signed)?;
+            self.db().keep_v2_controls(std::slice::from_ref(signed))?;
             *self.profile.opened.lock().unwrap() = None;
-            self.db().keep_v2_history(&CONTROL, hash, &postcard::to_stdvec(signed)?, None)?;
             Ok(())
         }
 
@@ -1724,11 +1842,15 @@ mod v2 {
                 Err(_) if progress == Onboarding::NotStarted => return Ok(progress),
                 Err(error) => return Err(error),
             };
-            for signed in self.db().entries()? {
-                if signed.open().is_ok_and(|entry| entry.workspace == Some(workspace) || signed.hash() == workspace.0) {
-                    self.keep_control(workspace, &signed)?;
-                }
-            }
+            let entries: Vec<_> = self
+                .db()
+                .entries()?
+                .into_iter()
+                .filter(|signed| {
+                    signed.open().is_ok_and(|entry| entry.workspace == Some(workspace) || signed.hash() == workspace.0)
+                })
+                .collect();
+            self.db().keep_v2_controls(&entries)?;
             self.reconcile()?;
             if progress == Onboarding::CatchingUp {
                 return self.onboarding().resume_onboarding_v2();
@@ -1737,6 +1859,32 @@ mod v2 {
                 return Ok(Onboarding::Active);
             }
             Ok(progress)
+        }
+
+        /// Refresh a running profile. Startup recovery indexes legacy controls once;
+        /// newly retained controls enter the log and its history in one transaction.
+        pub fn poll_onboarding(&self) -> Result<Onboarding> {
+            {
+                let _gate = self.profile.busy.lock().unwrap();
+                if self.db().kv_get(SOURCE_INTENT)?.is_none() {
+                    let welcome = self.onboarding().pending_welcome()?;
+                    if self.db().kv_get(MODE)?.is_some() || welcome.is_some() {
+                        let (state, _) = self.graph()?;
+                        if self.is_active(&state)? {
+                            return Ok(Onboarding::Active);
+                        }
+                        if self.baseline_ready(&state)? && welcome.is_some() && !self.has_app_principal(&state)? {
+                            return Ok(Onboarding::CatchingUp);
+                        }
+                    }
+                }
+            }
+            self.recover()
+        }
+
+        fn has_app_principal(&self, state: &State) -> Result<bool> {
+            let pin = WelcomeV2::from_state(state, self.profile.device.id())?;
+            self.profile.store.read(|r| Ok(r.get(Table::Users, pin.user_row.id())?.is_some()))
         }
 
         fn baseline_ready(&self, state: &State) -> Result<bool> {
@@ -1760,7 +1908,8 @@ mod v2 {
         }
 
         pub async fn start(self: &Arc<Self>, net: Net, admission: Arc<dyn V2Admission>) -> Result<V2Node> {
-            self.recover()?;
+            let profile = self.clone();
+            tokio::task::spawn_blocking(move || profile.recover()).await??;
             V2Node::start(&self.profile.device, self.profile.db.clone(), net, self.clone(), admission).await
         }
 
@@ -1779,16 +1928,16 @@ mod v2 {
             PageRequest { targets: vec![Target::History(CONTROL)], start_at: 0 }
         }
 
-        /// Pull controls before payloads. Empty payload pages share a deadline and a
-        /// page limit, so a quiescent peer can finish an empty sweep in one call.
-        /// The first page with data ends this call and a productive sweep is followed
-        /// by a fresh inventory pass.
-        /// The host serializes calls per peer and schedules the next call when `more` is true.
+        /// Pull controls before payloads. Fully drained pages share a deadline and
+        /// a page limit. A bounded partial page leaves its continuation for the
+        /// next poll. Each wire page retains its own frame and byte limits.
         pub async fn pull_next(self: &Arc<Self>, node: &V2Node, address: iroh::EndpointAddr) -> Result<PullProgress> {
-            let control = node.pull(address.clone(), Self::control_request()).await?;
-            if control.more || control.committed != 0 {
+            let deadline = tokio::time::Instant::now() + crate::net::ROUND;
+            let control = node.pull_until(address.clone(), Self::control_request(), deadline).await?;
+            if control.more {
                 return Ok(PullProgress { committed: control.committed, more: true });
             }
+            let mut committed = control.committed;
             let local = self.clone();
             let endpoint = address.id;
             let (peer, key, mut checkpoint, resume_local) = tokio::task::spawn_blocking(move || {
@@ -1806,8 +1955,7 @@ mod v2 {
                 Ok::<_, anyhow::Error>((peer, key, checkpoint, resume_local))
             })
             .await??;
-            let deadline = tokio::time::Instant::now() + crate::net::ROUND;
-            for empty_pages in 0..EMPTY_PAGES_PER_PULL {
+            for _ in 0..PAGES_PER_PULL {
                 if checkpoint.scope.is_none() {
                     break;
                 }
@@ -1817,20 +1965,20 @@ mod v2 {
                 };
                 let end = match node.pull_until(address.clone(), request, deadline).await {
                     Ok(end) => end,
-                    Err(error) if empty_pages != 0 && error.is::<tokio::time::error::Elapsed>() => break,
+                    Err(error)
+                        if error.is::<tokio::time::error::Elapsed>() && tokio::time::Instant::now() >= deadline =>
+                    {
+                        break;
+                    }
                     Err(error) => return Err(error),
                 };
-                checkpoint.progressed |= end.committed != 0;
+                committed += end.committed;
                 if end.more {
                     checkpoint.request.as_mut().expect("request retained").start_at = end.next_route;
-                } else {
-                    checkpoint.request = None;
+                    break;
                 }
-                if end.committed != 0 || end.more {
-                    self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-                    return Ok(PullProgress { committed: end.committed, more: true });
-                }
-                // Empty pages can be scanned again after interruption. Receipts,
+                checkpoint.request = None;
+                // Completed pages can be scanned again after interruption. Receipts,
                 // history cursors and partial fragments persist independently.
                 let local = self.clone();
                 checkpoint = tokio::task::spawn_blocking(move || {
@@ -1842,10 +1990,10 @@ mod v2 {
             }
             if checkpoint.scope.is_none() {
                 self.db().kv_delete(&key)?;
-                return Ok(PullProgress { committed: 0, more: checkpoint.progressed || resume_local });
+                return Ok(PullProgress { committed, more: resume_local });
             }
             self.db().kv_set(&key, &serde_json::to_vec(&checkpoint)?)?;
-            Ok(PullProgress { committed: 0, more: true })
+            Ok(PullProgress { committed, more: true })
         }
 
         pub(super) fn plan_pull(&self, peer: DeviceId, checkpoint: &mut PullCheckpoint) -> Result<()> {
@@ -2112,31 +2260,7 @@ mod v2 {
             let (state, log) = self.graph()?;
             ensure!(self.is_active(&state)?, "v2 profile is not active");
             ensure!(!self.key_conflicted(scope)?, "scope epoch has competing keys; rotate to a new epoch");
-            let key = match make_v2_epoch_key(&state, &log, scope, &self.profile.device) {
-                Ok(key) => key,
-                Err(error) => {
-                    let route = V2HistoryRoute::Key(scope.clone(), self.profile.device.id());
-                    let Some(mut chunk) =
-                        self.db().v2_chunk(&route, Default::default(), crate::store::V2_FRAME_BYTES)?
-                    else {
-                        return Err(error);
-                    };
-                    let mut bytes = std::mem::take(&mut chunk.bytes);
-                    while bytes.len() < chunk.total {
-                        let part = self
-                            .db()
-                            .v2_chunk_by_hash(&route, chunk.hash, bytes.len(), crate::store::V2_FRAME_BYTES)?
-                            .context("historical wrap is missing a fragment")?;
-                        bytes.extend_from_slice(&part.bytes);
-                    }
-                    let wrap: SignedScopedWrap = postcard::from_bytes(&bytes)?;
-                    wrap.verify(&state, &log)?.context("historical wrap lacks its signed frontier")?.open(
-                        &state,
-                        &log,
-                        &self.profile.device,
-                    )?
-                }
-            };
+            let key = self.scope_key_for_publication(&state, &log, scope)?;
             let mut after = None;
             loop {
                 let page = wrap_v2_page(&state, &log, &key, &self.profile.device, after, 64)?;
@@ -2154,6 +2278,39 @@ mod v2 {
                 }
             }
             self.reconcile()
+        }
+
+        fn scope_key_for_publication(
+            &self,
+            state: &State,
+            log: &BTreeMap<Hash32, Entry>,
+            scope: &Scope,
+        ) -> Result<crate::keys::ScopedEpochKey> {
+            Ok(match make_v2_epoch_key(state, log, scope, &self.profile.device) {
+                Ok(key) => key,
+                Err(error) => {
+                    let route = V2HistoryRoute::Key(scope.clone(), self.profile.device.id());
+                    let Some(mut chunk) =
+                        self.db().v2_chunk(&route, Default::default(), crate::store::V2_FRAME_BYTES)?
+                    else {
+                        return Err(error);
+                    };
+                    let mut bytes = std::mem::take(&mut chunk.bytes);
+                    while bytes.len() < chunk.total {
+                        let part = self
+                            .db()
+                            .v2_chunk_by_hash(&route, chunk.hash, bytes.len(), crate::store::V2_FRAME_BYTES)?
+                            .context("historical wrap is missing a fragment")?;
+                        bytes.extend_from_slice(&part.bytes);
+                    }
+                    let wrap: SignedScopedWrap = postcard::from_bytes(&bytes)?;
+                    wrap.verify(state, log)?.context("historical wrap lacks its signed frontier")?.open(
+                        state,
+                        log,
+                        &self.profile.device,
+                    )?
+                }
+            })
         }
 
         /// Seal one complete captured local transaction. Repeating after interruption either
@@ -2180,8 +2337,9 @@ mod v2 {
             })?;
             let Some((next, plan)) = next else { return Ok(None) };
             let written_at =
-                replay_at(&state.workspace, &log, &plan.frontier)?.context("missing captured write frontier")?;
+                self.frontier(state.workspace, &plan.frontier)?.context("missing captured write frontier")?;
             let mut sealed = Vec::new();
+            let mut receipts = Vec::new();
             let mut baseline_hashes = Vec::new();
             let mut proposed = state.clone();
             for (scope, mut mutations) in plan.groups {
@@ -2243,9 +2401,12 @@ mod v2 {
                     baseline_hashes.push(hash);
                     proposed.controls.baseline_batches.insert(hash, authority);
                 }
-                let authenticated = batch.authenticate(&proposed, &log).map_err(batch_error)?;
+                let authenticated = self.authenticate(&proposed, &batch).map_err(batch_error)?;
                 let link = authenticated.link();
-                authenticated.open(&proposed, &log, self.db(), |_, _| Some(key)).map_err(batch_error)?;
+                let mut opened =
+                    authenticated.open(&proposed, &log, self.db(), |_, _| Some(key)).map_err(batch_error)?;
+                opened.resolve_references(|_| true, |scope, id| self.batch_key(scope, id)).map_err(batch_error)?;
+                receipts.push(opened);
                 sealed.push((stream, link, postcard::to_stdvec(&batch)?));
             }
             let batches = sealed
@@ -2259,10 +2420,31 @@ mod v2 {
                 *self.profile.opened.lock().unwrap() = None;
             }
             self.boundary(Boundary::AfterOutbox)?;
-            // Local materialization already committed with F4's transaction, so restart can
-            // publish the durable local envelope without generating an apply receipt for itself.
-            self.reconcile()?;
+            // Publish this transaction before the next seal reads its stream heads.
+            // A bounded general sweep can end before reaching these streams. The
+            // intent remains durable until every association and head is published.
+            if !receipts.is_empty() {
+                self.profile.store.write(|tx| {
+                    for receipt in receipts {
+                        Self::associate_local_receipt(tx, &receipt)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            for (stream, link, _) in &sealed {
+                self.publish_outbound_head(stream, *link)?;
+            }
+            if !sealed.is_empty() {
+                self.db().kv_delete(V2_OUTBOUND_INTENT)?;
+            }
             Ok(Some(batches.len()))
+        }
+
+        fn publish_outbound_head(&self, stream: &V2Stream, link: V2Link) -> Result<()> {
+            if self.db().v2_accepted_head(stream)?.hash != Some(link.hash) {
+                ensure!(self.db().accept_v2_head(stream, link)?, "local outbound head changed during publication");
+            }
+            Ok(())
         }
 
         fn protect_references(
@@ -2290,14 +2472,13 @@ mod v2 {
         fn keep_batch(
             &self,
             state: &State,
-            log: &BTreeMap<Hash32, Entry>,
             stream: &V2Stream,
             hash: Hash32,
             bytes: &[u8],
             exact_proof: bool,
         ) -> Result<()> {
             let batch: V2Batch = postcard::from_bytes(bytes)?;
-            let authenticated = batch.authenticate(state, log).map_err(batch_error)?;
+            let authenticated = self.authenticate(state, &batch).map_err(batch_error)?;
             let link = authenticated.link();
             ensure!(
                 authenticated.stream() == *stream && link.hash == hash,
@@ -2329,18 +2510,12 @@ mod v2 {
             Ok(postcard::from_bytes(&bytes)?)
         }
 
-        fn associate_outbound(
-            &self,
-            state: &State,
-            log: &BTreeMap<Hash32, Entry>,
-            stream: &V2Stream,
-            link: V2Link,
-        ) -> Result<()> {
+        fn associate_outbound(&self, state: &State, stream: &V2Stream, link: V2Link) -> Result<()> {
             if self.profile.store.read(|r| r.apply_receipt_v2(&link.hash.0))?.is_some() {
                 return Ok(());
             }
             let batch = self.batch_bytes(stream, link.hash)?;
-            let auth = batch.authenticate(state, log).map_err(batch_error)?;
+            let auth = self.authenticate(state, &batch).map_err(batch_error)?;
             ensure!(auth.link() == link && auth.stream() == *stream, "outbound intent differs from the retained batch");
             let mut key_error = None;
             let opened = auth.open_payload(|scope, id| match self.batch_key(scope, id) {
@@ -2355,16 +2530,18 @@ mod v2 {
             }
             let mut opened = opened.map_err(batch_error)?;
             opened.resolve_references(|_| true, |scope, id| self.batch_key(scope, id)).map_err(batch_error)?;
-            self.profile.store.write(|tx| {
-                if opened.mutations.iter().flat_map(|row| &row.operations).all(|op| op.kind == WriteKind::Baseline)
-                    && tx.sync_outbox_transaction_v2(opened.mutations[0].transaction)?.is_none()
-                {
-                    tx.apply_batch_v2(&opened.provenance, &opened.mutations)?;
-                    Ok(())
-                } else {
-                    tx.associate_outbound_v2(&opened.provenance, &opened.mutations, v2_export_operation)
-                }
-            })
+            self.profile.store.write(|tx| Self::associate_local_receipt(tx, &opened))
+        }
+
+        fn associate_local_receipt(tx: &krnl_store::Write<'_>, opened: &OpenedV2Batch) -> Result<()> {
+            if opened.mutations.iter().flat_map(|row| &row.operations).all(|op| op.kind == WriteKind::Baseline)
+                && tx.sync_outbox_transaction_v2(opened.mutations[0].transaction)?.is_none()
+            {
+                tx.apply_batch_v2(&opened.provenance, &opened.mutations)?;
+                Ok(())
+            } else {
+                tx.associate_outbound_v2(&opened.provenance, &opened.mutations, v2_export_operation)
+            }
         }
 
         fn reconcile(&self) -> Result<()> {
@@ -2383,19 +2560,20 @@ mod v2 {
                 .map(|bytes| postcard::from_bytes(&bytes))
                 .transpose()?
                 .unwrap_or_default();
-            let page = self.db().v2_stream_page(cursor, STREAMS_PER_STEP)?;
-            let page_full = page.len() == STREAMS_PER_STEP;
-            let next = page.last().filter(|_| page_full).map_or(0, |(position, _)| *position);
+            let mut page = self.db().v2_stream_page(cursor, STREAMS_PER_STEP + 1)?;
+            let more_streams = page.len() > STREAMS_PER_STEP;
+            page.truncate(STREAMS_PER_STEP);
+            let next = page.last().filter(|_| more_streams).map_or(0, |(position, _)| *position);
             let mut advanced = false;
             let streams: Vec<_> = page.into_iter().map(|(_, stream)| stream).collect();
             let outbound: Option<Vec<(V2Stream, V2Link)>> =
                 self.db().kv_get(V2_OUTBOUND_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
             for (stream, link) in outbound.iter().flatten() {
-                self.associate_outbound(&state, &log, stream, *link)?;
+                self.associate_outbound(&state, stream, *link)?;
             }
             let mut repair = BTreeMap::new();
             let intent: Option<(V2Stream, V2Link)> =
-                self.db().kv_get(APPLY_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+                self.db().kv_get(V2_APPLY_INTENT)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
             let mut heads = Vec::new();
             for stream in &streams {
                 let cuts = cut_heads(&state, stream)?;
@@ -2415,7 +2593,7 @@ mod v2 {
                             break;
                         }
                         let link = self.db().v2_branch_link(stream, at)?.context("local head has no retained link")?;
-                        self.associate_outbound(&state, &log, stream, link)?;
+                        self.associate_outbound(&state, stream, link)?;
                         hash = link.previous;
                     }
                 }
@@ -2438,7 +2616,9 @@ mod v2 {
                 }
             }
             for (stream, link) in outbound.iter().flatten() {
-                if eligibility(self.db(), &state, stream, *link)? != Eligibility::Eligible {
+                if self.key_conflicted(&stream.scope)?
+                    || eligibility(self.db(), &state, stream, *link)? != Eligibility::Eligible
+                {
                     repair.insert(link.hash.0, BatchEligibilityV2::Excluded);
                 }
             }
@@ -2461,11 +2641,16 @@ mod v2 {
                     ensure!(self.db().replace_v2_head(stream, before, after)?, "accepted head changed during repair");
                 }
                 if exclude_intent {
-                    self.db().kv_delete(APPLY_INTENT)?;
+                    self.db().kv_delete(V2_APPLY_INTENT)?;
                 }
                 writes.merge(affected);
             }
-            if outbound.is_some() {
+            if let Some(outbound) = outbound {
+                for (stream, link) in outbound {
+                    if !repair.contains_key(&link.hash.0) {
+                        self.publish_outbound_head(&stream, link)?;
+                    }
+                }
                 self.db().kv_delete(V2_OUTBOUND_INTENT)?;
             }
             if let Some((stream, link)) = intent.filter(|_| !exclude_intent) {
@@ -2473,12 +2658,12 @@ mod v2 {
                 if head.hash == Some(link.hash)
                     || self.profile.store.read(|r| r.apply_receipt_v2(&link.hash.0))?.is_none()
                 {
-                    self.db().kv_delete(APPLY_INTENT)?;
+                    self.db().kv_delete(V2_APPLY_INTENT)?;
                 } else if let Some(affected) = self.apply_next(&state, &log, &stream)? {
                     writes.merge(affected);
                 } else {
                     self.policy.committed(writes);
-                    return Ok(page_full || advanced_in_sweep || advanced);
+                    return Ok(more_streams || advanced_in_sweep || advanced);
                 }
             }
             for stream in &streams {
@@ -2490,14 +2675,18 @@ mod v2 {
             if self.onboarding().pending_welcome()?.is_some()
                 && state.waiting.is_empty()
                 && self.baseline_ready(&state)?
+                && self.has_app_principal(&state)?
                 && !self.is_active(&state)?
             {
                 self.onboarding().resume_onboarding_v2()?;
             }
-            let advanced_in_sweep = advanced_in_sweep || advanced;
-            self.db().kv_set(RECONCILE_CURSOR, &postcard::to_stdvec(&(next, page_full && advanced_in_sweep))?)?;
+            let pending_apply = advanced_in_sweep || advanced;
+            let checkpoint = (next, more_streams && pending_apply);
+            if checkpoint != (cursor, advanced_in_sweep) {
+                self.db().kv_set(RECONCILE_CURSOR, &postcard::to_stdvec(&checkpoint)?)?;
+            }
             self.policy.committed(writes);
-            Ok(page_full || advanced_in_sweep)
+            Ok(more_streams || pending_apply)
         }
 
         fn next_link(&self, state: &State, stream: &V2Stream, head: V2Head) -> Result<Option<V2Link>> {
@@ -2535,7 +2724,7 @@ mod v2 {
                 return Ok(None);
             }
             let batch = self.batch_bytes(stream, link.hash)?;
-            let auth = match batch.authenticate(state, log) {
+            let auth = match self.authenticate(state, &batch) {
                 Ok(auth) => auth,
                 Err(error) => return self.wait_or_refuse(link.hash, error),
             };
@@ -2556,14 +2745,14 @@ mod v2 {
                 Err(error) => return self.wait_or_refuse(link.hash, error),
             };
             let writes = if stream.author == self.profile.device.id() {
-                self.associate_outbound(state, log, stream, link)?;
+                self.associate_outbound(state, stream, link)?;
                 let (_, writes) = self.profile.store.write_tracked(|tx| {
                     tx.repair_sync_batches_v2(&BTreeMap::from([(link.hash.0, BatchEligibilityV2::Eligible)]))
                 })?;
                 writes
             } else {
                 let past =
-                    replay_at(&state.workspace, log, &opened.header.frontier)?.context("verified frontier vanished")?;
+                    self.frontier(state.workspace, &opened.header.frontier)?.context("verified frontier vanished")?;
                 let references = opened.resolve_references(
                     |scope| v2_key_reader(state, scope, self.profile.device.id()),
                     |scope, id| self.batch_key(scope, id),
@@ -2579,12 +2768,15 @@ mod v2 {
                     );
                 }
                 let verified_import = self.onboarding().verified_import()?;
-                let (applied, writes) = self.profile.store.write_tracked(|tx| {
+                // Recover from a crash by comparing this durable intent with the
+                // app receipt. The app writer only covers the actual admission
+                // and application of this authenticated batch.
+                self.record_apply_intent(stream, link)?;
+                let (outcome, writes) = self.profile.store.write_tracked(|tx| {
                     if let Some(receipt) = tx.apply_receipt_v2(&link.hash.0)? {
                         ensure!(receipt.batch == opened.provenance, "receipt provenance differs from signed batch");
-                        self.record_apply_intent(stream, link)?;
                         tx.repair_sync_batches_v2(&BTreeMap::from([(link.hash.0, BatchEligibilityV2::Eligible)]))?;
-                        return Ok(true);
+                        return Ok(ApplyOutcome::Applied);
                     }
                     let mut view = View::new(tx, &past, self.policy.as_ref())?;
                     view.blob_db = Some(self.db());
@@ -2622,10 +2814,7 @@ mod v2 {
                                 }
                                 Err(AdmissionError::MissingRow(_)) => false,
                                 Err(AdmissionError::Store(error)) => return Err(error),
-                                Err(error) => {
-                                    self.db().refuse(&link.hash, &format!("row admission: {error:?}"))?;
-                                    return Ok(false);
-                                }
+                                Err(error) => return Ok(ApplyOutcome::Refused(format!("row admission: {error:?}"))),
                             };
                             if admitted {
                                 pending.remove(&mutation.row);
@@ -2633,10 +2822,9 @@ mod v2 {
                             }
                         }
                         if count == pending.len() {
-                            return Ok(false);
+                            return Ok(ApplyOutcome::WaitingForRows);
                         }
                     }
-                    self.record_apply_intent(stream, link)?;
                     let mutations: Vec<_> =
                         opened.mutations.into_iter().filter(|mutation| admitted_rows.contains(&mutation.row)).collect();
                     if verified_import {
@@ -2648,24 +2836,38 @@ mod v2 {
                         }
                     }
                     tx.apply_batch_v2(&opened.provenance, &mutations)?;
-                    Ok(true)
+                    Ok(ApplyOutcome::Applied)
                 })?;
-                if !applied {
-                    return Ok(None);
+                match outcome {
+                    ApplyOutcome::Applied => self.boundary(Boundary::AfterApply)?,
+                    ApplyOutcome::WaitingForRows => {
+                        self.db().kv_delete(V2_APPLY_INTENT)?;
+                        return Ok(None);
+                    }
+                    ApplyOutcome::Refused(reason) => {
+                        self.db().refuse(&link.hash, &reason)?;
+                        self.db().kv_delete(V2_APPLY_INTENT)?;
+                        return Ok(None);
+                    }
                 }
-                self.boundary(Boundary::AfterApply)?;
                 writes
             };
-            let next = V2Head::checked(link.sequence, Some(link.hash))?;
-            ensure!(self.db().replace_v2_head(stream, head, next)?, "accepted head changed during apply");
-            if stream.author != self.profile.device.id() {
-                self.db().kv_delete(APPLY_INTENT)?;
-            }
+            let updated = if stream.author == self.profile.device.id() {
+                let next = V2Head::checked(link.sequence, Some(link.hash))?;
+                self.db().replace_v2_head(stream, head, next)?
+            } else {
+                self.db().finish_v2_apply(stream, head, link)?
+            };
+            ensure!(updated, "accepted head changed during apply");
             Ok(Some(writes))
         }
 
         fn record_apply_intent(&self, stream: &V2Stream, link: V2Link) -> Result<()> {
-            self.db().kv_set(APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
+            self.db().kv_set(V2_APPLY_INTENT, &serde_json::to_vec(&(stream, link))?)?;
+            #[cfg(test)]
+            if let Some(continue_apply) = self.apply_intent_written.lock().unwrap().take() {
+                continue_apply();
+            }
             self.boundary(Boundary::BeforeApply)
         }
 
@@ -2706,10 +2908,25 @@ mod v2 {
         rows: Vec<CapturedV2Mutation>,
         legacy_at: Option<i64>,
     ) -> Result<OutboxPlan> {
+        plan_outbox_with_rotation(read, state, local, policy, rows, legacy_at, |scope| {
+            v2_scope_needs_rotation(state, log, scope)
+        })
+    }
+
+    fn plan_outbox_with_rotation(
+        read: &Read<'_>,
+        state: &State,
+        local: DeviceId,
+        policy: &dyn ProfilePolicy,
+        rows: Vec<CapturedV2Mutation>,
+        legacy_at: Option<i64>,
+        needs_rotation: impl Fn(&Scope) -> Result<bool>,
+    ) -> Result<OutboxPlan> {
         let mut groups = BTreeMap::<Scope, Vec<RowMutation>>::new();
         let mut view = View::new(read, state, policy)?;
         view.legacy_at = legacy_at;
         view.protect_references = true;
+        view.capture_rows = Some(Default::default());
         let mut references = Vec::new();
         // The app transaction already authorized all of these rows. Keep that snapshot's
         // dependency decisions, including the before images of rows deleted together.
@@ -2757,13 +2974,12 @@ mod v2 {
             let route = admit_row(&view, &mutation, captured.before.as_ref(), &scope).map_err(row_error)?;
             for reference in reference_plan(&mutation.row, route) {
                 ensure!(
-                    v2_key_reader(state, &reference.target, local)
-                        && !v2_scope_needs_rotation(state, log, &reference.target)?,
+                    v2_key_reader(state, &reference.target, local) && !needs_rotation(&reference.target)?,
                     "reference target is outside readable scope or needs rotation"
                 );
                 references.push(reference);
             }
-            ensure!(!v2_scope_needs_rotation(state, log, &scope)?, "scope needs rotation before capturing writes");
+            ensure!(!needs_rotation(&scope)?, "scope needs rotation before capturing writes");
             groups.entry(scope).or_default().push(mutation);
         }
         seal::check_outbox(state, local, &groups)?;
@@ -2788,6 +3004,7 @@ mod v2 {
         policy: &'a dyn ProfilePolicy,
         workspace: TypedRowId,
         overlay: BTreeMap<TypedRowId, Option<Doc>>,
+        capture_rows: Option<std::cell::RefCell<BTreeMap<TypedRowId, RowState>>>,
         legacy_at: Option<i64>,
         protect_references: bool,
         source_seed: bool,
@@ -2805,11 +3022,42 @@ mod v2 {
                 policy,
                 workspace: TypedRowId::new(Table::Workspaces, bootstrap.workspace_row.clone())?,
                 overlay: BTreeMap::new(),
+                capture_rows: None,
                 legacy_at: None,
                 protect_references: false,
                 source_seed: false,
                 resolved_references: BTreeMap::new(),
                 blob_db: None,
+            })
+        }
+
+        fn stored_row(&self, id: &TypedRowId) -> Result<RowState> {
+            if id.table() == Table::Members {
+                let doc = self.read.get(Table::Members, id.id())?;
+                let historical = super::welcome_v2::has_pinned_member(self.read, self.state, id)?;
+                return Ok(doc
+                    .filter(|doc| {
+                        doc.get("workspaceId").and_then(serde_json::Value::as_str) == Some(self.workspace.id())
+                            && (historical
+                                || doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
+                                    self.state.devices.keys().any(|device| {
+                                        self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
+                                    })
+                                }))
+                    })
+                    .map_or(RowState::Missing, RowState::Live));
+            }
+            if let Some(seq) = self.legacy_at {
+                if let Some(before) = self.read.next_sync_before_v2(seq, id)? {
+                    return Ok(before.map_or(RowState::Missing, RowState::Live));
+                }
+            }
+            Ok(match self.read.sync_row_state_v2(id)? {
+                SyncRowStateV2::Live(_) => {
+                    self.read.get(id.table(), id.id())?.map_or(RowState::Missing, RowState::Live)
+                }
+                SyncRowStateV2::Tombstoned(_) => RowState::Tombstoned,
+                _ => RowState::Missing,
             })
         }
 
@@ -2942,33 +3190,13 @@ mod v2 {
             if let Some(doc) = self.overlay.get(id) {
                 return Ok(doc.clone().map_or(RowState::Tombstoned, RowState::Live));
             }
-            if id.table() == Table::Members {
-                let doc = self.read.get(Table::Members, id.id())?;
-                let historical = super::welcome_v2::has_pinned_member(self.read, self.state, id)?;
-                return Ok(doc
-                    .filter(|doc| {
-                        doc.get("workspaceId").and_then(serde_json::Value::as_str) == Some(self.workspace.id())
-                            && (historical
-                                || doc.get("userId").and_then(serde_json::Value::as_str).is_some_and(|user_row| {
-                                    self.state.devices.keys().any(|device| {
-                                        self.state.shared_principal(device).is_some_and(|(_, row)| row == user_row)
-                                    })
-                                }))
-                    })
-                    .map_or(RowState::Missing, RowState::Live));
+            let Some(cache) = &self.capture_rows else { return self.stored_row(id) };
+            if let Some(row) = cache.borrow().get(id) {
+                return Ok(row.clone());
             }
-            if let Some(seq) = self.legacy_at {
-                if let Some(before) = self.read.next_sync_before_v2(seq, id)? {
-                    return Ok(before.map_or(RowState::Missing, RowState::Live));
-                }
-            }
-            Ok(match self.read.sync_row_state_v2(id)? {
-                SyncRowStateV2::Live(_) => {
-                    self.read.get(id.table(), id.id())?.map_or(RowState::Missing, RowState::Live)
-                }
-                SyncRowStateV2::Tombstoned(_) => RowState::Tombstoned,
-                _ => RowState::Missing,
-            })
+            let row = self.stored_row(id)?;
+            cache.borrow_mut().insert(id.clone(), row.clone());
+            Ok(row)
         }
 
         fn epoch(&self, place: &Place, feature: Feature) -> Option<u64> {
@@ -3018,6 +3246,9 @@ mod v2 {
         }
 
         fn attachment_scope(&self, id: &TypedRowId) -> Option<Scope> {
+            if self.capture_rows.is_some() && self.legacy_at.is_none() {
+                return self.policy.capture_attachment_scope(self.read, self.state, id);
+            }
             self.policy.attachment_scope(self.read, id)
         }
 
@@ -3044,13 +3275,19 @@ mod v2 {
             if let Target::History(CONTROL) = target {
                 return Ok(());
             }
-            ensure!(
-                match direction {
-                    Direction::Send => self.is_active(state)?,
-                    Direction::Receive => self.baseline_ready(state)?,
-                },
-                "v2 profile is not ready for this direction"
-            );
+            let ready = match direction {
+                Direction::Send => self.is_active(state)?,
+                Direction::Receive => self.baseline_ready(state)?,
+            };
+            if !ready
+                && direction == Direction::Send
+                && state.up_to_date()
+                && self.baseline_ready(state)?
+                && self.onboarding().pending_welcome()?.is_some()
+            {
+                return Err(PayloadPending.into());
+            }
+            ensure!(ready, "v2 profile is not ready for this direction");
             let scope = match target {
                 Target::History(V2HistoryRoute::Key(scope, recipient)) => {
                     let expected = match direction {
@@ -3085,6 +3322,12 @@ mod v2 {
         format!("blob-part/2/{}/{offset}", hex::encode(manifest.0))
     }
 
+    fn live_peer(state: &State, endpoint: iroh::EndpointId) -> Result<DeviceId> {
+        let device = state.device_by_endpoint(endpoint.as_bytes()).context("unknown authenticated endpoint")?;
+        ensure!(state.live_device(&device.card.device).is_some(), "peer is no longer enrolled");
+        Ok(device.card.device)
+    }
+
     impl V2Host for V2Profile {
         fn ready(&self) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
@@ -3095,10 +3338,7 @@ mod v2 {
 
         fn member(&self, endpoint: iroh::EndpointId) -> Result<DeviceId> {
             let _gate = self.profile.busy.lock().unwrap();
-            let (state, _) = self.graph()?;
-            let device = state.device_by_endpoint(endpoint.as_bytes()).context("unknown authenticated endpoint")?;
-            ensure!(state.live_device(&device.card.device).is_some(), "peer is no longer enrolled");
-            Ok(device.card.device)
+            live_peer(&self.graph()?.0, endpoint)
         }
 
         fn removed_peer(&self, endpoint: iroh::EndpointId) -> Result<Option<(DeviceId, Hash32)>> {
@@ -3108,6 +3348,22 @@ mod v2 {
         fn authorize(&self, peer: DeviceId, direction: Direction, target: &Target) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
             self.check_route(&self.graph()?.0, peer, direction, target)
+        }
+
+        fn authorize_endpoint(
+            &self,
+            endpoint: iroh::EndpointId,
+            direction: Direction,
+            target: &Target,
+        ) -> Result<DeviceId> {
+            let _gate = self.profile.busy.lock().unwrap();
+            let (state, _) = self.graph()?;
+            let peer = live_peer(&state, endpoint)?;
+            if matches!(target, Target::History(CONTROL)) {
+                ensure!(self.baseline_ready(&state)?, "v2 policy, baseline or enrollment is not ready");
+            }
+            self.check_route(&state, peer, direction, target)?;
+            Ok(peer)
         }
 
         fn blob_part(&self, peer: DeviceId, scope: &Scope, hash: Hash32, offset: u64) -> Result<Vec<u8>> {
@@ -3201,7 +3457,7 @@ mod v2 {
                     self.db().kv_set(&blob_part_receipt(*manifest, *offset), &chunk.hash.0)?;
                 }
                 Target::History(V2HistoryRoute::Batch(stream)) | Target::Proof { stream, .. } => {
-                    self.keep_batch(&state, &log, stream, chunk.hash, &bytes, matches!(target, Target::Proof { .. }))?;
+                    self.keep_batch(&state, stream, chunk.hash, &bytes, matches!(target, Target::Proof { .. }))?;
                 }
                 _ => bail!("unexpected v2 profile item"),
             }
@@ -3238,6 +3494,7 @@ mod v2_tests {
     };
     use crate::net::Net;
     use crate::scope::{v2_address, v2_stream};
+    use crate::store::V2Link;
     use crate::store::{V2Cursor, V2HistoryRoute, V2Stream};
 
     fn sha(bytes: &[u8]) -> [u8; 32] {
@@ -3459,7 +3716,7 @@ mod v2_tests {
                 None => {
                     // Exercise the legacy outbox fallback for a captured user created
                     // before the authority installed its precommit check and binding.
-                    a_profile.store.set_sync_write_check(|_, _, _| Ok(()));
+                    a_profile.store.set_sync_write_check(|_, _, _| Ok(None));
                     let id = a_profile.store.write(|w| w.insert(Table::Users, doc(json!({"name":"Alex"})))).unwrap();
                     a = Arc::new(V2Profile::new(a_profile.clone(), a_pub.clone()));
                     TypedRowId::new(Table::Users, id).unwrap()
@@ -3578,6 +3835,21 @@ mod v2_tests {
             V2Stream { scope: self.issues.clone(), author: author.device.id() }
         }
 
+        fn retain_ungranted_streams(&self, count: usize) {
+            for n in 0..count {
+                let scope = Scope {
+                    place: Place::Project(
+                        TypedRowId::new(Table::Projects, krnl_core::new_id(Table::Projects)).unwrap(),
+                    ),
+                    ..self.issues.clone()
+                };
+                let stream = V2Stream { scope, author: self.b_profile.device.id() };
+                let bytes = n.to_le_bytes();
+                let link = V2Link { sequence: 1, hash: Hash32::of(&bytes), previous: None };
+                self.a.db().keep_v2_history(&V2HistoryRoute::Batch(stream), link.hash, &bytes, Some(link)).unwrap();
+            }
+        }
+
         fn removal(&self, author: &Profile, stream: &V2Stream, link: crate::store::V2Head) -> SignedEntry {
             let state = self.a.graph().unwrap().0;
             SignedEntry::sign(
@@ -3652,6 +3924,31 @@ mod v2_tests {
     }
 
     #[test]
+    fn v2_profile_seals_and_recovers_a_stream_beyond_the_reconcile_page() {
+        let f = Fixture::new(true);
+        f.retain_ungranted_streams(40);
+        let reconcile_cursor = "reconcile-cursor/3";
+        f.a.db().kv_delete(reconcile_cursor).unwrap();
+        let id = f.issue(&f.a_profile, "first edit");
+        let stream = f.stream(&f.a_profile);
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        assert_eq!(f.a.db().v2_accepted_head(&stream).unwrap().sequence, 1, "seal left its stream unpublished");
+
+        f.a_profile.store.write(|w| w.patch(Table::Issues, &id, doc(json!({"title":"second edit"})))).unwrap();
+        *f.a.interrupt.lock().unwrap() = Some(Boundary::AfterOutbox);
+        assert!(f.a.seal_outbox().is_err());
+        assert_eq!(f.a.db().v2_accepted_head(&stream).unwrap().sequence, 1);
+        f.a.db().kv_delete(reconcile_cursor).unwrap();
+        drop(f.a);
+        drop(f.a_profile);
+        let restarted = f.a_disk.reopen(f.a_pub.clone());
+        assert_eq!(restarted.recover().unwrap(), Onboarding::Active);
+        assert_eq!(restarted.db().v2_accepted_head(&stream).unwrap().sequence, 2);
+        transfer_route(&restarted, &f.b, V2HistoryRoute::Batch(stream)).unwrap();
+        assert_eq!(f.b_profile.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["title"], "second edit");
+    }
+
+    #[test]
     fn v2_profile_apply_receipt_and_head_recover_across_both_app_commit_boundaries() {
         for boundary in [Boundary::BeforeApply, Boundary::AfterApply] {
             let f = Fixture::new(true);
@@ -3680,6 +3977,51 @@ mod v2_tests {
             assert!(!restarted.profile.store.read(|r| r.pending_sync_dirty_v2(128)).unwrap().is_empty());
             assert!(restarted.seal_outbox().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn v2_profile_prepares_apply_intent_without_holding_the_app_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let f = Fixture::new(true);
+        let id = f.issue(&f.a_profile, "received after preparing its intent");
+        f.a.seal_outbox().unwrap();
+        let route = V2HistoryRoute::Batch(f.stream(&f.a_profile));
+
+        std::thread::scope(|threads| {
+            let (intent_ready, ready) = mpsc::channel();
+            let (resume, stalled) = mpsc::channel::<()>();
+            *f.b.apply_intent_written.lock().unwrap() = Some(Box::new(move || {
+                intent_ready.send(()).unwrap();
+                let _ = stalled.recv();
+            }));
+            let a = &f.a;
+            let b = &f.b;
+            let receiver = threads.spawn(move || transfer_route(a, b, route));
+            ready.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(f.b.db().kv_get(crate::store::V2_APPLY_INTENT).unwrap().is_some());
+
+            let (write_finished, finished) = mpsc::channel();
+            let store = &f.b_profile.store;
+            let writer = threads.spawn(move || {
+                let result = store.write(|tx| {
+                    tx.conn()
+                        .execute("insert into meta (key, value) values ('fixture/intent-writer', 'finished')", [])?;
+                    Ok(())
+                });
+                let _ = write_finished.send(result);
+            });
+            let write_while_waiting = finished.recv_timeout(Duration::from_secs(10));
+            drop(resume);
+            writer.join().unwrap();
+            receiver.join().unwrap().unwrap();
+            write_while_waiting.expect("the apply intent blocked a separate app writer").unwrap();
+        });
+        assert_eq!(
+            f.b_profile.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["title"],
+            "received after preparing its intent"
+        );
     }
 
     #[test]
@@ -3830,9 +4172,58 @@ mod v2_tests {
     }
 
     #[test]
+    fn v2_capture_commits_while_the_sync_transaction_and_graph_are_held() {
+        use std::{sync::mpsc, time::Duration};
+
+        let f = Fixture::new(true);
+        f.issue(&f.a_profile, "warm capture");
+        let frontier = f.a.graph().unwrap().0.heads;
+        let cursor = f.a.db().v2_outbound_cursor().unwrap() as i64;
+        let (written, completion) = mpsc::channel();
+        let result = std::thread::scope(|threads| {
+            let _graph = f.a_profile.opened.lock().unwrap();
+            f.a.db().hold_write_transaction(|| {
+                let f = &f;
+                threads.spawn(move || {
+                    let id = f
+                        .a_profile
+                        .store
+                        .write_for_request(|w| {
+                            w.insert(
+                                Table::Issues,
+                                doc(json!({
+                                    "title":"independent local issue", "projectId":f.project.id(),
+                                    "workspaceId":f.issues.workspace.id()
+                                })),
+                            )
+                        })
+                        .unwrap();
+                    written.send(id).unwrap();
+                });
+                completion.recv_timeout(Duration::from_secs(3))
+            })
+        });
+        let id = result.expect("local create waited for the sync transaction or verified graph");
+        f.a_profile
+            .store
+            .read(|r| {
+                assert!(r.get(Table::Issues, &id)?.is_some());
+                let outbox = r.sync_outbox_v2(cursor, 16)?;
+                let (seq, rows) = outbox.last_key_value().expect("local create was captured");
+                assert!(rows.iter().any(|row| row.mutation.row.id() == id));
+                let plan = r.sync_outbox_plan_v2(*seq)?.expect("capture plan committed with the local create");
+                let plan: serde_json::Value = serde_json::from_slice(&plan)?;
+                assert_eq!(plan["frontier"], serde_json::to_value(&frontier)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn v2_profile_known_removal_blocks_capture_until_a_fresh_key_can_seal() {
         let f = Fixture::new(true);
         let (before, log) = f.a.graph().unwrap();
+        assert!(f.a_profile.current_capture().is_some());
         let old = crate::keys::make_v2_epoch_key(&before, &log, &f.issues, &f.a_profile.device).unwrap();
         let retired = f.stream(&f.b_profile);
         f.a.retain_controls(&[f.removal(&f.b_profile, &retired, Default::default())]).unwrap();
@@ -4227,9 +4618,11 @@ mod v2_tests {
             let stream = V2Stream { scope: f.issues.clone(), author };
             f.a.db().v2_record_peer_stream(peer, &stream, position).unwrap();
         }
-        let mut cursor = v2::PullCheckpoint::default();
-        cursor.scope = Some((v2_address(&f.issues), f.issues.epoch));
-        cursor.inventory = true;
+        let mut cursor = v2::PullCheckpoint {
+            scope: Some((v2_address(&f.issues), f.issues.epoch)),
+            inventory: true,
+            ..Default::default()
+        };
         let mut visited = BTreeSet::new();
         for _ in 0..6 {
             f.a.plan_pull(peer, &mut cursor).unwrap();
@@ -4253,8 +4646,8 @@ mod v2_tests {
 
         let f = Fixture::new(true);
         let peer = f.b_profile.device.id();
-        let mut checkpoint = v2::PullCheckpoint::default();
-        checkpoint.scope = Some((v2_address(&f.issues), f.issues.epoch));
+        let mut checkpoint =
+            v2::PullCheckpoint { scope: Some((v2_address(&f.issues), f.issues.epoch)), ..Default::default() };
         f.a.plan_pull(peer, &mut checkpoint).unwrap();
         assert!(checkpoint
             .request
@@ -4508,7 +4901,7 @@ mod v2_tests {
         for legacy in [false, true] {
             let f = Fixture::new(true);
             if legacy {
-                f.a_profile.store.set_sync_write_check(|_, _, _| Ok(()));
+                f.a_profile.store.set_sync_write_check(|_, _, _| Ok(None));
             }
             let parent = f.issue(&f.a_profile, "parent");
             f.a.seal_outbox().unwrap();
@@ -4630,6 +5023,43 @@ mod v2_tests {
     }
 
     #[tokio::test]
+    async fn v2_profile_dropping_a_pull_closes_its_open_connection() {
+        use std::time::Duration;
+
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = Arc::new(f.a.start(Net::loopback(), admission).await.unwrap());
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(iroh::SecretKey::from_bytes(&f.b_profile.device.endpoint_seed()))
+            .alpns(vec![crate::net::SYNC_V2_ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = server.addr();
+        let (opened, pending) = tokio::sync::oneshot::channel();
+        let remote = server.clone();
+        let waiting = tokio::spawn(async move {
+            let connection = remote.accept().await.unwrap().await.unwrap();
+            let _streams = connection.accept_bi().await.unwrap();
+            opened.send(()).unwrap();
+            connection.closed().await
+        });
+        let node = a.clone();
+        let pull = tokio::spawn(async move { node.pull(addr, V2Profile::control_request()).await });
+        tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        pull.abort();
+        assert!(pull.await.unwrap_err().is_cancelled());
+        let close = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+        assert!(matches!(close, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+            if close.reason.as_ref() == b"pull stopped"));
+        Arc::try_unwrap(a).ok().unwrap().shutdown().await.unwrap();
+        server.close().await;
+    }
+
+    #[tokio::test]
     async fn v2_profile_removal_interrupts_the_next_frame_in_an_open_round() {
         use crate::net::framing::{Direction, PageRequest, Target};
 
@@ -4732,6 +5162,131 @@ mod v2_tests {
             }
         }
         anyhow::bail!("v2 prototype did not quiesce")
+    }
+
+    #[test]
+    fn v2_profile_active_poll_leaves_recovery_and_reconciliation_to_their_workers() {
+        let f = Fixture::new(true);
+        let cursor = "reconcile-cursor/3";
+        let checkpoint = postcard::to_stdvec(&(i64::MAX, true)).unwrap();
+        for profile in [&f.a, &f.b] {
+            assert_eq!(profile.recover().unwrap(), welcome_v2::Onboarding::Active);
+            profile.db().kv_set(cursor, &checkpoint).unwrap();
+            assert_eq!(profile.poll_onboarding().unwrap(), welcome_v2::Onboarding::Active);
+            assert_eq!(&*profile.db().kv_get(cursor).unwrap().unwrap(), &checkpoint);
+        }
+    }
+
+    #[test]
+    fn v2_profile_replica_awaiting_its_principal_leaves_recovery_to_the_pull() {
+        let f = Fixture::new(false);
+        assert_eq!(f.accept(&f.enrollment), Onboarding::CatchingUp);
+        let cursor = "reconcile-cursor/3";
+        let checkpoint = postcard::to_stdvec(&(i64::MAX, true)).unwrap();
+        f.b.db().kv_set(cursor, &checkpoint).unwrap();
+        assert_eq!(f.b.poll_onboarding().unwrap(), Onboarding::CatchingUp);
+        assert_eq!(&*f.b.db().kv_get(cursor).unwrap().unwrap(), &checkpoint);
+    }
+
+    #[test]
+    fn v2_profile_an_exact_page_of_quiet_streams_finishes_reconciliation() {
+        let f = Fixture::new(true);
+        let existing = f.a.db().v2_stream_page(0, 17).unwrap().len();
+        assert!(existing <= 16);
+        f.retain_ungranted_streams(16 - existing);
+        assert_eq!(f.a.db().v2_stream_page(0, 17).unwrap().len(), 16);
+        f.a.db().kv_delete("reconcile-cursor/3").unwrap();
+        assert!(!f.a.reconcile_work().unwrap(), "exactly one quiet page reported a continuation");
+    }
+
+    #[test]
+    fn v2_profile_reuses_replay_until_durable_controls_change() {
+        let f = Fixture::new(true);
+        let workspace = f.enrollment.pin.workspace;
+        let current = || f.a_profile.with_opened(|log| log.state(workspace)).unwrap();
+        let before = current();
+        let exact = || f.a_profile.with_opened(|log| log.frontier(workspace, &before.heads)).unwrap().unwrap();
+        let historical = exact();
+        assert!(Arc::ptr_eq(&before, &current()));
+        assert!(Arc::ptr_eq(&historical, &exact()));
+
+        let merge =
+            SignedEntry::sign(Some(workspace), before.heads.clone(), now_ms(), &Body::Merge, &f.a_profile.device);
+        f.a.retain_controls(std::slice::from_ref(&merge)).unwrap();
+        assert_eq!(current().heads, [merge.hash()]);
+        let previous_frontier = exact();
+        assert_eq!(previous_frontier.heads, before.heads);
+        assert!(!Arc::ptr_eq(&historical, &previous_frontier));
+    }
+
+    #[tokio::test]
+    async fn v2_profile_completed_peer_sweep_reaches_idle_after_previous_progress() {
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+        catch_up(&a, &b, &f.a).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+
+        // A saved checkpoint can still carry the previous page's productive flag
+        // when an entirely quiet sweep reaches its end.
+        let peer = f.a_profile.device.id();
+        let key = format!("pull-page/3/{}", hex::encode(peer.0 .0));
+        let mut checkpoint = serde_json::to_value(v2::PullCheckpoint::default()).unwrap();
+        checkpoint["progressed"] = json!(true);
+        f.b.db().kv_set(&key, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let progress = f.b.pull_next(&b, a.addr()).await.unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        assert_eq!(progress, PullProgress { committed: 0, more: false });
+    }
+
+    #[tokio::test]
+    async fn v2_profile_drains_a_new_stream_after_its_inventory_in_one_poll() {
+        let f = Fixture::new(true);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        catch_up(&b, &a, &f.b).await.unwrap();
+
+        let issue = f.issue(&f.a_profile, "issue on a newly advertised stream");
+        f.a.seal_outbox().unwrap();
+        let peer = f.a_profile.device.id();
+        let key = format!("pull-page/3/{}", hex::encode(peer.0 .0));
+        let checkpoint =
+            v2::PullCheckpoint { scope: Some((v2_address(&f.issues), f.issues.epoch)), ..Default::default() };
+        f.b.db().kv_set(&key, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let progress = f.b.pull_next(&b, a.addr()).await.unwrap();
+        let received = f.b_profile.store.read(|r| r.get(Table::Issues, &issue)).unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        assert!(progress.committed >= 2, "inventory and its batch should commit in the same poll");
+        assert_eq!(received.unwrap()["title"], "issue on a newly advertised stream");
+    }
+
+    #[tokio::test]
+    async fn v2_profile_activating_replica_can_answer_an_empty_payload_pull() {
+        let f = Fixture::new(false);
+        assert_eq!(f.accept(&f.enrollment), Onboarding::CatchingUp);
+        let admission = Arc::new(JoinServer { expected: f.join.clone(), enrollment: f.enrollment.clone() });
+        let a = f.a.start(Net::loopback(), admission.clone()).await.unwrap();
+        let b = f.b.start(Net::loopback(), admission).await.unwrap();
+        let inventory = || crate::net::framing::PageRequest {
+            targets: vec![crate::net::framing::Target::Inventory { scope: f.issues.clone(), after: 0 }],
+            start_at: 0,
+        };
+        let pending = a.pull(b.addr(), inventory()).await.unwrap();
+        assert_eq!(pending.committed, 0);
+        assert!(!pending.more);
+
+        catch_up(&b, &a, &f.b).await.unwrap();
+        assert_eq!(f.b.recover().unwrap(), Onboarding::Active);
+        f.issue(&f.b_profile, "now active");
+        f.b.seal_outbox().unwrap();
+        assert_eq!(a.pull(b.addr(), inventory()).await.unwrap().committed, 1);
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
     }
 
     #[tokio::test]

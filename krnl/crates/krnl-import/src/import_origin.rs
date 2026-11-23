@@ -12,7 +12,7 @@ pub(super) use krnl_store::import_provenance::{record_archive, record_row};
 pub use krnl_store::import_provenance::{require_matching_origin, row_origin, workspace_origin};
 
 /// Increment when the importer's baseline classification or normalization changes.
-pub const IMPORTER_PLAN: u32 = 2;
+pub const IMPORTER_PLAN: u32 = 3;
 
 pub(super) fn managed_payload(table: &str) -> bool {
     matches!(table, "docs" | "docRevisions" | "prosemirrorSync/snapshots" | "prosemirrorSync/deltas")
@@ -76,8 +76,8 @@ fn rewrite_editor(content: &mut String, inventory: &Inventory) -> Result<()> {
     Ok(())
 }
 
-// Version 1 hosted archives identify no source URL. Their canonical source is
-// os.krnl.studio. Explicit atlas links and local routes also travel in archives.
+// Version 1 hosted archives identify no source URL. Their canonical origin is
+// https://os.krnl.studio. Explicit atlas links and local routes also travel in archives.
 fn managed_destination(value: &str) -> bool {
     let value = value.trim();
     if value.starts_with("atlas://") {
@@ -88,7 +88,7 @@ fn managed_destination(value: &str) -> bool {
     let host = if let Some(tail) = normalized.strip_prefix("//") {
         tail
     } else if let Some((scheme, tail)) = normalized.split_once("://") {
-        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        if !scheme.eq_ignore_ascii_case("https") {
             return false;
         }
         tail
@@ -96,7 +96,7 @@ fn managed_destination(value: &str) -> bool {
         return !normalized.split(['/', '?', '#']).next().unwrap_or_default().contains(':');
     };
     let authority = host.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
-    authority.eq_ignore_ascii_case("os.krnl.studio")
+    authority.eq_ignore_ascii_case("os.krnl.studio") || authority.eq_ignore_ascii_case("os.krnl.studio:443")
 }
 
 fn rewrite_url(url: &mut String, inventory: &Inventory) -> Result<()> {
@@ -271,6 +271,46 @@ mod tests {
         rewrite("prosemirrorSync/snapshots", &mut snapshot, &inventory).unwrap();
         assert_eq!(snapshot["content"], content);
         assert!(rewrite_markdown("[missing](https://os.krnl.studio/docs/missing)", &inventory).is_err());
+    }
+
+    #[test]
+    fn foreign_storage_destinations_stay_literal_in_live_and_kept_rows() {
+        let targets = HashMap::new();
+        let inventory = Inventory { workspace: "workspace", targets: &targets };
+        let file = new_id(Table::Storage);
+        let path = format!("/%61pi/StOrAgE/blob?storageId={file}");
+        let missing = new_id(Table::Docs);
+        for origin in [
+            "//archive.invalid",
+            "/\\archive.invalid",
+            "///archive.invalid",
+            "http://os.krnl.studio",
+            "https://os.krnl.studio:8443",
+        ] {
+            let url = format!("{origin}{path}");
+            let content = json!({"type":"doc","content":[{"type":"file","attrs":{"url":url}}]}).to_string();
+            let mut snapshot = json!({"content":content}).as_object().unwrap().clone();
+            rewrite("prosemirrorSync/snapshots", &mut snapshot, &inventory).unwrap();
+            assert_eq!(snapshot["content"], content);
+            let mut page = json!({
+                "sourceUrl": url,
+                "blocks": [
+                    {"type":"file","props":{"url":url}},
+                    {"type":"paragraph","content":[{"type":"link","href":format!("{origin}/w/old/p/old/%64OCS/{missing}")}]}
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let original = page.clone();
+            rewrite("docs", &mut page, &inventory).unwrap();
+            assert_eq!(page, original);
+        }
+        for origin in ["", "https://os.krnl.studio", "//os.krnl.studio:443"] {
+            let mut url = format!("{origin}{path}");
+            rewrite_url(&mut url, &inventory).unwrap();
+            assert_eq!(url, "#attachment-unavailable");
+        }
     }
 
     #[test]

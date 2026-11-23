@@ -8,8 +8,8 @@
 # (krnld's) laid them out and checked them, its manifest among them: app.json for a tag app-vX.Y.Z,
 # krnld.json for krnld-vX.Y.Z. GH_TOKEN must be a token that may write the releases repository's
 # contents (the repository secret KRNL_RELEASES_TOKEN), as this repository's own token reaches only
-# this repository. The workflows run one publish of each product at a time (their publish jobs'
-# concurrency), so nothing below races another release of the same product.
+# this repository. The workflows use a shared publish concurrency group, so their writes to the
+# releases repository do not overlap.
 #
 # 1. Never back to an older version: refuse when the update channel offers a newer one.
 # 2. The release TAG is made there, on its main, holding every file in DIR: the app's is the

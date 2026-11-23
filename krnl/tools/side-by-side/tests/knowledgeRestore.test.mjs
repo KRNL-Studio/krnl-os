@@ -10,6 +10,8 @@ test('restore fixture carries result IDs and revision guards through agent envel
   };
   const results = {
     restoreParent: { documentId: 'parent', revision: 1, baseVersion: 2 },
+    originPage: { documentId: 'origins', revision: 3, baseVersion: 4 },
+    originLinked: { documentId: 'origins', revision: 5, baseVersion: 6 },
     restorePage: { documentId: 'page', revision: 3, baseVersion: 4 },
     restoreLinked: { documentId: 'page', revision: 5, baseVersion: 6 },
     restoreUpdated: { documentId: 'page', revision: 7, baseVersion: 8 },
@@ -20,7 +22,6 @@ test('restore fixture carries result IDs and revision guards through agent envel
     // The runner serialises arguments and passes the HTTP body, { result }, to pick.
     const request = JSON.parse(JSON.stringify(makeArgs(state)));
     requests.push({ path, keep, request, linked: 'restoreLinked' in state });
-    if (path === 'agentApi:doc_read') assert.equal(request.args.id, 'page');
     if (keep === 'restorePage') assert.equal(request.args.document.parentId, 'parent');
     if (keep === 'restoreLinked' || keep === 'restoreUpdated') {
       assert.equal(request.args.idMap.archivePage, 'page');
@@ -33,6 +34,13 @@ test('restore fixture carries result IDs and revision guards through agent envel
       state[keep] = pick ? pick(body, state) : body;
     }
   }
+  assert.deepEqual(requests.filter(({ path }) => path === 'agentApi:doc_read').map(({ request }) => request.args.id),
+    ['origins', 'origins', 'page', 'page', 'page']);
+  const originRestore = requests.find(({ keep }) => keep === 'originLinked').request.args;
+  assert.deepEqual(originRestore.idMap, { archiveOrigins: 'origins', archiveParent: 'parent' });
+  assert.equal(originRestore.expectedRevision, results.originPage.revision);
+  assert.equal(originRestore.baseVersion, results.originPage.baseVersion);
+  assert.match(originRestore.document.blocks[0].content[0].href, /^\/\/archive\.invalid\/api\/storage\//);
   // After the links, the first replacement still carries the page's original guards.
   const stale = requests.find(({ keep, request, linked }) => linked && !keep && request.agent === 'recovery@rog' && request.args.document?.title === 'Restored title' && request.args.folder === 'folder');
   assert.equal(stale.request.args.expectedRevision, results.restorePage.revision);

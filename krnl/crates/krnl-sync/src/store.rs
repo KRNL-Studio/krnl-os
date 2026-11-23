@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use krnl_core::sync_types::{Scope as V2Scope, TypedRowId};
@@ -64,6 +65,7 @@ impl V2Link {
 }
 
 pub(crate) const V2_OUTBOUND_INTENT: &str = "outbound-intent/2";
+pub(crate) const V2_APPLY_INTENT: &str = "apply-intent/2";
 
 /// A newly sealed item accompanying an outbound journal scan.
 pub struct V2OutboundBatch<'a> {
@@ -287,6 +289,12 @@ fn v2_payload_chunk(
 /// The log, keys, batches and settings this device keeps for sync.
 pub struct SyncDb {
     db: Mutex<rusqlite::Connection>,
+    capture_generation: AtomicU64,
+    capture_commit: RwLock<()>,
+}
+
+fn capture_setting(key: &str) -> bool {
+    matches!(key, "workspace/2" | "source-intent/2" | "onboarding/2")
 }
 
 impl SyncDb {
@@ -311,7 +319,35 @@ impl SyncDb {
         )
         .context("opening the sync database")?;
         db.execute_batch(V2_STORE_SCHEMA).context("opening native v2 sync history")?;
-        Ok(SyncDb { db: Mutex::new(db) })
+        Ok(SyncDb { db: Mutex::new(db), capture_generation: AtomicU64::new(0), capture_commit: RwLock::new(()) })
+    }
+
+    pub(crate) fn capture_generation(&self) -> u64 {
+        self.capture_generation.load(Ordering::Acquire)
+    }
+
+    /// Only a durable control change competes with the local capture commit.
+    fn publish_capture_change<T>(&self, changed: bool, publish: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !changed {
+            return publish();
+        }
+        let _publication = self.capture_commit.write().unwrap();
+        let result = publish()?;
+        self.capture_generation.fetch_add(1, Ordering::Release);
+        Ok(result)
+    }
+
+    pub(crate) fn commit_capture(&self, generation: u64, commit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let _capture = self.capture_commit.try_read().map_err(|_| anyhow!("signed capture policy is changing"))?;
+        ensure!(generation == self.capture_generation(), "signed capture policy changed before commit");
+        commit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_write_transaction<T>(&self, run: impl FnOnce() -> T) -> T {
+        let mut db = self.db.lock().unwrap();
+        let _transaction = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        run()
     }
 
     /// Read a setting into a buffer wiped when dropped.
@@ -326,6 +362,9 @@ impl SyncDb {
 
     /// Write a setting, replacing the value already kept for its name.
     pub fn kv_set(&self, k: &str, v: &[u8]) -> Result<()> {
+        if capture_setting(k) {
+            return self.kv_set_all(&[(k, v)]);
+        }
         self.db
             .lock()
             .unwrap()
@@ -337,17 +376,26 @@ impl SyncDb {
     pub fn kv_set_all(&self, pairs: &[(&str, &[u8])]) -> Result<()> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
+        let mut changed = false;
         for &(k, v) in pairs {
-            tx.execute("insert into kv (k, v) values (?1, ?2) on conflict (k) do update set v = ?2", params![k, v])?;
+            let updated = tx.execute(
+                "insert into kv (k, v) values (?1, ?2) on conflict (k) do update set v = ?2 where v != ?2",
+                params![k, v],
+            )?;
+            changed |= updated != 0 && capture_setting(k);
         }
-        tx.commit()?;
-        Ok(())
+        self.publish_capture_change(changed, || Ok(tx.commit()?))
     }
 
     /// Forget a setting, if it is kept.
     pub fn kv_delete(&self, k: &str) -> Result<()> {
-        self.db.lock().unwrap().execute("delete from kv where k = ?1", [k])?;
-        Ok(())
+        let db = self.db.lock().unwrap();
+        let changed =
+            capture_setting(k) && db.query_row("select exists(select 1 from kv where k = ?1)", [k], |r| r.get(0))?;
+        self.publish_capture_change(changed, || {
+            db.execute("delete from kv where k = ?1", [k])?;
+            Ok(())
+        })
     }
 
     /// Revert a source pin written by the old activation code before its app commit.
@@ -369,8 +417,7 @@ impl SyncDb {
             tx.execute("delete from v2_history where route = ?1 and hash = ?2", params![control, hash.0])?;
         }
         tx.execute("delete from kv where k = ?1", [mode])?;
-        tx.commit()?;
-        Ok(())
+        self.publish_capture_change(true, || Ok(tx.commit()?))
     }
 
     /// Read the signed membership log entries kept by this device.
@@ -383,10 +430,16 @@ impl SyncDb {
 
     /// Keep an entry by its hash, returning whether it was new.
     pub fn add_entry(&self, entry: &SignedEntry) -> Result<bool> {
-        Ok(self.db.lock().unwrap().execute(
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let added = tx.execute(
             "insert into entries (hash, body) values (?1, ?2) on conflict do nothing",
             params![entry.hash().0.as_slice(), postcard::to_stdvec(entry)?],
-        )? != 0)
+        )? != 0;
+        self.publish_capture_change(added, || {
+            tx.commit()?;
+            Ok(added)
+        })
     }
 
     /// Read the signed key records kept by this device.
@@ -479,8 +532,10 @@ impl SyncDb {
 
     /// Forget every log entry and key record: the device is in no workspace.
     pub fn forget_log(&self) -> Result<()> {
-        self.db.lock().unwrap().execute_batch("delete from entries; delete from key_records;")?;
-        Ok(())
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute_batch("delete from entries; delete from key_records;")?;
+        self.publish_capture_change(true, || Ok(tx.commit()?))
     }
 
     /// Forget a kept batch: one refused after it was kept.
@@ -541,6 +596,14 @@ impl SyncDb {
 }
 
 impl SyncDb {
+    /// Keep signed controls and their transport history together.
+    pub(crate) fn keep_v2_controls(&self, entries: &[SignedEntry]) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = Self::put_v2_controls(&tx, entries)?;
+        self.publish_capture_change(changed, || Ok(tx.commit()?))
+    }
+
     /// Retain signed payloads unchanged. A competing verified batch is kept as evidence.
     pub fn keep_v2_history(
         &self,
@@ -743,7 +806,7 @@ impl SyncDb {
         if !updated {
             return Ok(false);
         }
-        Self::put_v2_controls(&tx, controls)?;
+        let changed = Self::put_v2_controls(&tx, controls)?;
         for batch in batches {
             Self::put_v2_history(
                 &tx,
@@ -757,8 +820,10 @@ impl SyncDb {
             let links = batches.iter().map(|batch| (batch.stream, batch.link)).collect::<Vec<_>>();
             tx.execute("insert into kv (k, v) values (?1, ?2)", (V2_OUTBOUND_INTENT, serde_json::to_vec(&links)?))?;
         }
-        tx.commit()?;
-        Ok(true)
+        self.publish_capture_change(changed, || {
+            tx.commit()?;
+            Ok(true)
+        })
     }
 
     /// Keep a scoped source seed's exact signed pin and envelope together.
@@ -771,7 +836,7 @@ impl SyncDb {
     ) -> Result<()> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::put_v2_controls(&tx, entries)?;
+        let changed = Self::put_v2_controls(&tx, entries)?;
         Self::put_v2_history(
             &tx,
             &V2HistoryRoute::Batch(batch.stream.clone()),
@@ -783,17 +848,17 @@ impl SyncDb {
             "insert into kv (k, v) values (?1, ?2) on conflict(k) do update set v = excluded.v",
             (position_key, postcard::to_stdvec(&position)?),
         )?;
-        tx.commit()?;
-        Ok(())
+        self.publish_capture_change(changed, || Ok(tx.commit()?))
     }
 
-    fn put_v2_controls(tx: &rusqlite::Transaction<'_>, entries: &[SignedEntry]) -> Result<()> {
+    fn put_v2_controls(tx: &rusqlite::Transaction<'_>, entries: &[SignedEntry]) -> Result<bool> {
+        let mut changed = false;
         for signed in entries {
             let bytes = postcard::to_stdvec(signed)?;
-            tx.execute("insert or ignore into entries values (?1, ?2)", (signed.hash().0, &bytes))?;
+            changed |= tx.execute("insert or ignore into entries values (?1, ?2)", (signed.hash().0, &bytes))? != 0;
             Self::put_v2_history(tx, &V2HistoryRoute::Control, signed.hash(), &bytes, None)?;
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn put_v2_history(
@@ -907,16 +972,31 @@ impl SyncDb {
         let before = V2Head::checked(link.sequence - 1, link.previous)?;
         let after = V2Head::checked(link.sequence, Some(link.hash))?;
         ensure!(v2_link(&self.db.lock().unwrap(), &key, link.hash)? == Some(link), "batch link is not retained");
-        self.replace_v2_head_at(&key, before, after, true)
+        self.replace_v2_head_at(&key, before, after, true, None)
     }
 
     /// Publish the accepted head after the corresponding app-store row repair is durable.
     pub fn replace_v2_head(&self, stream: &V2Stream, before: V2Head, after: V2Head) -> Result<bool> {
         let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
-        self.replace_v2_head_at(&key, before, after, false)
+        self.replace_v2_head_at(&key, before, after, false, None)
     }
 
-    fn replace_v2_head_at(&self, key: &[u8], before: V2Head, after: V2Head, check_fork: bool) -> Result<bool> {
+    /// Publish a received batch's head and clear its recovery intent together.
+    /// The corresponding app-store receipt must already be durable.
+    pub(crate) fn finish_v2_apply(&self, stream: &V2Stream, before: V2Head, link: V2Link) -> Result<bool> {
+        let key = V2HistoryRoute::Batch(stream.clone()).encoded()?;
+        let after = V2Head::checked(link.sequence, Some(link.hash))?;
+        self.replace_v2_head_at(&key, before, after, false, Some((stream, link)))
+    }
+
+    fn replace_v2_head_at(
+        &self,
+        key: &[u8],
+        before: V2Head,
+        after: V2Head,
+        check_fork: bool,
+        applied: Option<(&V2Stream, V2Link)>,
+    ) -> Result<bool> {
         V2Head::checked(before.sequence, before.hash)?;
         V2Head::checked(after.sequence, after.hash)?;
         let mut db = self.db.lock().unwrap();
@@ -928,6 +1008,12 @@ impl SyncDb {
         }
         if current == after || current != before {
             return Ok(false);
+        }
+        if let Some((stream, link)) = applied {
+            let intent: Vec<u8> =
+                tx.query_row("delete from kv where k = ?1 returning v", [V2_APPLY_INTENT], |r| r.get(0))?;
+            let (pending_stream, pending_link): (V2Stream, V2Link) = serde_json::from_slice(&intent)?;
+            ensure!(&pending_stream == stream && pending_link == link, "apply intent differs from accepted link");
         }
         if let Some(hash) = after.hash {
             ensure!(
@@ -1573,6 +1659,39 @@ mod tests {
                 },
                 author: peer(1),
             }
+        }
+
+        #[test]
+        fn received_head_and_pending_apply_intent_commit_together() {
+            let dir = TestDir::new();
+            let path = dir.0.join("v2-apply.db");
+            let key = [9; 32];
+            let db = SyncDb::open(&path, &key).unwrap();
+            let stream = stream();
+            let body = b"received batch";
+            let link = V2Link { sequence: 1, hash: Hash32::of(body), previous: None };
+            db.keep_v2_pending_batch(&stream, link, body, false).unwrap();
+            let intent = serde_json::to_vec(&(&stream, link)).unwrap();
+            db.kv_set(V2_APPLY_INTENT, &intent).unwrap();
+            db.db
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "create trigger reject_intent_cleanup before delete on kv when old.k = 'apply-intent/2'
+                     begin select raise(abort, 'interrupted cleanup'); end;",
+                )
+                .unwrap();
+
+            assert!(db.finish_v2_apply(&stream, V2Head::default(), link).is_err());
+            assert_eq!(db.v2_accepted_head(&stream).unwrap(), V2Head::default());
+            assert_eq!(db.kv_get(V2_APPLY_INTENT).unwrap().unwrap().as_slice(), intent.as_slice());
+
+            db.db.lock().unwrap().execute_batch("drop trigger reject_intent_cleanup").unwrap();
+            assert!(db.finish_v2_apply(&stream, V2Head::default(), link).unwrap());
+            drop(db);
+            let db = SyncDb::open(&path, &key).unwrap();
+            assert_eq!(db.v2_accepted_head(&stream).unwrap(), V2Head::checked(1, Some(link.hash)).unwrap());
+            assert!(db.kv_get(V2_APPLY_INTENT).unwrap().is_none());
         }
 
         #[test]

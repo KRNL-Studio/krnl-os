@@ -11,17 +11,20 @@ from support import Blocked, api_barrier, control, eventually, issue, issue_row,
 
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-PULL_PATH = re.compile(r'\bpath="(direct|relay|other|unknown)"\s+committed=(\d+)\b')
+PULL_PATH = re.compile(
+    r'krnl_sync::net::framing: (completed|bounded) v2 sync pull '
+    r'path="(direct|relay|other|unknown)"\s+committed=(\d+)\b'
+)
 
 
-def committed_paths(files):
+def committed_paths(files, *, completed_only=False):
     paths = Counter()
     for file in files:
         with file.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 sample = PULL_PATH.search(ANSI.sub("", line))
-                if sample and int(sample[2]) > 0:
-                    paths[sample[1]] += 1
+                if sample and int(sample[3]) > 0 and (not completed_only or sample[1] == "completed"):
+                    paths[sample[2]] += 1
     return paths
 
 
@@ -29,9 +32,10 @@ def supplied_path_logs(run):
     direct, relay = run.args.direct_path_log, run.args.relay_path_log
     if not direct or not relay:
         raise Blocked("G5 requires the Mac and ROG physical framing logs for both paths")
-    direct_paths, forced_paths = committed_paths(direct), committed_paths(relay)
+    direct_paths = committed_paths(direct, completed_only=True)
+    forced_paths = committed_paths(relay, completed_only=True)
     require(direct_paths["direct"] > 0, "the direct logs include no successful direct pull")
-    require(forced_paths["relay"] > 0 and not forced_paths["direct"],
+    require(forced_paths["relay"] > 0 and not committed_paths(relay)["direct"],
             "the forced-relay logs include no successful relay pull or still show direct traffic")
     return f"{direct_paths['direct']} direct and {forced_paths['relay']} forced-relay pulls committed signed items"
 

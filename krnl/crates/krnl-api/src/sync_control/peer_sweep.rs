@@ -16,7 +16,7 @@ impl PeerSweep {
     }
 
     pub(super) fn observe(&mut self, peer: EndpointId, progress: PullProgress) {
-        if !progress.more && progress.committed == 0 {
+        if !progress.more {
             self.complete.insert(peer);
         }
     }
@@ -44,11 +44,23 @@ mod tests {
         assert!(sweep.visited(a));
         assert!(!sweep.visited(b));
         assert!(sweep.pending(&[a, b]));
-        sweep.observe(b, PullProgress { committed: 1, more: false });
+        sweep.observe(b, PullProgress { committed: 1, more: true });
         assert!(sweep.pending(&[a, b]));
         sweep.observe(b, PullProgress { committed: 0, more: false });
         assert!(!sweep.pending(&[a, b]));
         assert!(!sweep.visited(a));
         assert!(!sweep.visited(b));
+    }
+
+    #[test]
+    fn sync_a_completed_productive_sweep_can_show_up_to_date_immediately() {
+        use super::super::{RoundProgress, SyncState};
+
+        let peer = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let mut sweep = PeerSweep::default();
+        sweep.observe(peer, PullProgress { committed: 2, more: false });
+        let progress = RoundProgress { changed: true, more: sweep.pending(&[peer]) };
+        assert_eq!(progress.state(SyncState::CatchingUp, true), SyncState::UpToDate);
+        assert!(!sweep.visited(peer));
     }
 }

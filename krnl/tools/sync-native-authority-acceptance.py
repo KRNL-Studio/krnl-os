@@ -112,15 +112,16 @@ def transfer_runner_authority(run):
         agent = f"codex@{device}"
         key = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
 
+        retry_authority = getattr(run.args, "retry_authority", False)
+
         def runner(action, args):
-            retry = run.args.retry_authority and action in ("runner_poll", "run_claim")
+            retry = retry_authority and action in ("runner_poll", "run_claim")
 
             def send(left):
                 code, body = runner_call(b, left, key, agent, action, args)
                 error = body.get("error", {})
-                if retry and error.get("code") == "unavailable" and (
-                    error.get("message") == "The shared workspace authority is unavailable"
-                ):
+                unavailable = run.authority_refused(action, error)
+                if retry and unavailable:
                     return None
                 require(code == 200, f"{action} returned HTTP {code} ({error.get('code')}): {error.get('message', '')}")
                 return body["result"]
@@ -161,12 +162,13 @@ def transfer_runner_authority(run):
             try:
                 b.rpc("mutation", "runs:release", {"runId": first}, op_id=release_op, timeout=left)
             except H1["RpcError"] as error:
-                if run.args.retry_authority and error.data.get("code") == "unavailable":
+                unavailable = run.authority_refused("runs:release", error.data)
+                if retry_authority and unavailable:
                     return False
                 raise
             return True
 
-        if run.args.retry_authority:
+        if retry_authority:
             eventually("release to reach the signed authority", release, harness.timeout)
         else:
             release(harness.timeout)

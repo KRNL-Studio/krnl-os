@@ -3,7 +3,10 @@ use super::*;
 use crate::scope::v2_stream;
 use crate::store::{RemovalIntent, RemovalRotation, V2_ROUND_ITEMS};
 
+mod access;
 mod reduction;
+
+pub use access::MemberAccessChange;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalTarget {
@@ -31,10 +34,41 @@ impl V2Profile {
         select: impl FnOnce(&State) -> Result<RemovalTarget>,
         checkpoint: impl Fn(Stage) -> Result<()>,
     ) -> Result<Hash32> {
+        let hashes = self.author_removals_at(|state| Ok(vec![select(state)?]), checkpoint)?;
+        Ok(hashes[0])
+    }
+
+    /// Resolve a batch at one frontier and publish all removals and replacement epochs together.
+    pub fn author_removals(&self, select: impl FnOnce(&State) -> Result<Vec<RemovalTarget>>) -> Result<Vec<Hash32>> {
+        self.author_removals_at(select, |_| Ok(()))
+    }
+
+    pub(in crate::profile) fn author_removals_at(
+        &self,
+        select: impl FnOnce(&State) -> Result<Vec<RemovalTarget>>,
+        checkpoint: impl Fn(Stage) -> Result<()>,
+    ) -> Result<Vec<Hash32>> {
+        self.author_membership_ends_at(|state| Ok((select(state)?, Vec::new())), checkpoint)
+    }
+
+    /// End human and app agent memberships at one signed frontier.
+    pub fn author_membership_ends(
+        &self,
+        select: impl FnOnce(&State) -> Result<(Vec<RemovalTarget>, Vec<TypedRowId>)>,
+    ) -> Result<Vec<Hash32>> {
+        self.author_membership_ends_at(select, |_| Ok(()))
+    }
+
+    fn author_membership_ends_at(
+        &self,
+        select: impl FnOnce(&State) -> Result<(Vec<RemovalTarget>, Vec<TypedRowId>)>,
+        checkpoint: impl Fn(Stage) -> Result<()>,
+    ) -> Result<Vec<Hash32>> {
         let _gate = self.profile.busy.lock().unwrap();
-        let (state, mut log) = self.graph()?;
+        let (state, log) = self.graph()?;
+        let mut log = log.as_ref().clone();
         self.reconcile()?;
-        let target = select(&state)?;
+        let (targets, agents) = select(&state)?;
         let local = self.profile.device.id();
         let controls = state.shared_controls().context("shared policy is unavailable")?;
         ensure!(
@@ -44,62 +78,99 @@ impl V2Profile {
                 && self.is_active(&state)?,
             "removal requires the active pinned owner's device"
         );
-        if let Some(hash) = target.removed_by(&state)? {
-            self.reconcile()?;
-            return Ok(hash);
-        }
-        let devices = target.devices(&state);
-        ensure!(!devices.contains(&local), "hand off authority before removing its device");
-        let cuts = self.snapshot_removal_cuts(&devices)?;
+        let mut hashes = Vec::new();
+        let mut retired_devices = BTreeSet::new();
+        let mut retired_people = BTreeSet::new();
         let at = now_ms();
         let following = state.follow_all(&self.profile.device, at);
-        let removal =
-            SignedEntry::sign(Some(state.workspace), following.parents, at, &target.body(cuts), &self.profile.device);
-        let hash = removal.hash();
         let mut entries = following.merges;
-        entries.push(removal);
+        let mut parents = following.parents;
+        let mut removals = Vec::new();
+        for target in targets {
+            if let Some(hash) = target.removed_by(&state)? {
+                hashes.push(hash);
+                continue;
+            }
+            let devices = target.devices(&state);
+            ensure!(!devices.contains(&local), "hand off authority before removing its device");
+            ensure!(devices.is_disjoint(&retired_devices), "duplicate removal target");
+            if let RemovalTarget::Member(user) = target {
+                ensure!(retired_people.insert(user), "duplicate removal target");
+            }
+            let cuts = self.snapshot_removal_cuts(&devices)?;
+            retired_devices.extend(devices);
+            let removal =
+                SignedEntry::sign(Some(state.workspace), parents, at, &target.body(cuts), &self.profile.device);
+            let hash = removal.hash();
+            parents = vec![hash];
+            hashes.push(hash);
+            removals.push((target, hash));
+            entries.push(removal);
+        }
+        let mut retired_agents = BTreeSet::new();
+        let mut predecessor = controls.head.context("missing signed control head")?;
+        for agent in agents {
+            ensure!(agent.table() == Table::Members, "retired agent must name a member row");
+            if controls.retired_agents.contains_key(agent.id()) {
+                continue;
+            }
+            ensure!(retired_agents.insert(agent.clone()), "duplicate retirement target");
+            let signed = SignedEntry::sign_control(
+                state.workspace,
+                parents,
+                at,
+                &ControlRecord { predecessor, change: Control::RetireAgent { member: agent.id().into() } },
+                &self.profile.device,
+            );
+            predecessor = signed.hash();
+            parents = vec![predecessor];
+            entries.push(signed);
+        }
+        if retired_agents.is_empty() && removals.is_empty() {
+            return Ok(hashes);
+        }
 
         let workspace = TypedRowId::new(
             Table::Workspaces,
             controls.bootstrap.as_ref().context("missing workspace bootstrap")?.workspace_row.clone(),
         )?;
         let mut scopes = Vec::new();
-        let mut predecessor = controls.head.context("missing signed control head")?;
-        let mut parent = hash;
         for previous in controls.policies.values().filter(|policy| {
-            matches!(target, RemovalTarget::Member(user) if policy.grants.contains_key(&user))
-                || devices.iter().any(|device| state.scope_right(device, &policy.address, policy.epoch).is_some())
+            retired_people.iter().any(|user| policy.grants.contains_key(user))
+                || retired_devices
+                    .iter()
+                    .any(|device| state.scope_right(device, &policy.address, policy.epoch).is_some())
         }) {
             let mut policy = previous.clone();
             policy.epoch = policy.epoch.checked_add(1).context("scope epoch overflow")?;
-            if let RemovalTarget::Member(user) = target {
-                policy.grants.remove(&user);
-            }
+            policy.grants.retain(|user, _| !retired_people.contains(user));
             scopes.push(scope_at(&workspace, &policy.address, policy.epoch)?);
             // The preceding membership record already carries the exact cuts for retired devices.
             // Policy validation only requires separate cuts for editors still live at its frontier.
             let signed = SignedEntry::sign_control(
                 state.workspace,
-                vec![parent],
+                parents,
                 at,
                 &ControlRecord { predecessor, change: Control::SetPolicy { policy, cuts: vec![] } },
                 &self.profile.device,
             );
-            parent = signed.hash();
-            predecessor = parent;
+            predecessor = signed.hash();
+            parents = vec![predecessor];
             entries.push(signed);
         }
 
         let proposed = replay_removal(&state.workspace, &mut log, &entries)?;
+        for (target, hash) in removals {
+            ensure!(target.removed_by(&proposed)? == Some(hash), "signed removal was refused");
+        }
         ensure!(
-            target.removed_by(&proposed)? == Some(hash)
-                && proposed.shared_controls().is_some_and(|controls| controls.head == Some(predecessor)),
-            "signed removal or rotation was refused"
+            proposed.shared_controls().is_some_and(|controls| controls.head == Some(predecessor)),
+            "signed rotation was refused"
         );
         let rotations = self.prepare_rotations(&proposed, &log, scopes)?;
         checkpoint(Stage::Drafted)?;
         self.publish_retirement(RemovalIntent { entries, rotations }, checkpoint)?;
-        Ok(hash)
+        Ok(hashes)
     }
 
     fn prepare_rotations(
@@ -113,12 +184,17 @@ impl V2Profile {
             if !proposed.devices.keys().any(|device| v2_key_reader(proposed, &scope, *device)) {
                 continue;
             }
-            let key = make_v2_epoch_key(proposed, log, &scope, &self.profile.device)?;
+            ensure!(!self.key_conflicted(&scope)?, "scope epoch has competing keys; rotate to a new epoch");
+            let key = self.scope_key_for_publication(proposed, log, &scope)?;
             let mut wraps = Vec::new();
             let mut cursor = None;
             loop {
                 let page = wrap_v2_page(proposed, log, &key, &self.profile.device, cursor, 64)?;
-                wraps.extend(page.records);
+                for (recipient, wrap) in page.records {
+                    if !self.db().v2_has_history(&V2HistoryRoute::Key(scope.clone(), recipient), Default::default())? {
+                        wraps.push((recipient, wrap));
+                    }
+                }
                 cursor = page.continuation;
                 if cursor.is_none() {
                     break;
@@ -176,9 +252,12 @@ impl V2Profile {
         let mut keys = Vec::new();
         for rotation in &intent.rotations {
             let scope = &rotation.scope;
+            let slot = route_key("scope-key/2", scope)?;
+            if self.db().kv_get(&slot)?.is_some() {
+                continue;
+            }
             let epoch = make_v2_epoch_key(&proposed, &log, scope, &self.profile.device)?;
             let key = epoch.batch_key();
-            let slot = route_key("scope-key/2", scope)?;
             let secret = format!("batch-key/2/{}", hex::encode(key.id().0));
             keys.push((slot, secret, V2BatchKey::new(scope.clone(), key.secret_bytes())?));
         }

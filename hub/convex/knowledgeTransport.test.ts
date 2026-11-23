@@ -5,7 +5,10 @@ import * as docsNode from './docsNode';
 import { blocksNode, documentBlocks } from './lib/document';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
-import { pathOf, recordUpload, runAction } from '../server/engine/runtime';
+import { pathOf, recordUpload, runAction, runQuery } from '../server/engine/runtime';
+import postgres from 'postgres';
+import { handleAttachment, publicOrigin, serveFile } from '../server/files';
+import { exportArchive, restoreArchive, uploadAttachment } from '../public/agent/atlas-knowledge.mjs';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -560,6 +563,118 @@ test('exports include owned attachment metadata and canonicalize only recognized
     expect(docs[0].markdown).toContain(`atlas://file/${storageId}`);
   });
   expect((await t.run((ctx) => ctx.db.get('apiKeys', keyId)))!.revoked).toBe(false);
+});
+
+test('archive round trip preserves foreign destinations and remaps local documents and attachments', async () => {
+  const { t, owner, call, create, read, key, agent, caller, workspaceId, projectId } = await world();
+  const page = await create('Foreign destinations');
+  const other = await create('Linked document');
+  const project = await owner.mutation(api.projects.create, { workspaceId, name: 'Restored' });
+  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 1 });
+  const origin = new URL(publicOrigin());
+  const url = origin.origin;
+  const secret = 'test-secret';
+  const bytes = Buffer.from('archive attachment');
+  const media = { name: 'attachment.txt', contentType: 'text/plain' };
+  const upload = (body: Buffer, file: typeof media, target: { docId: string }) =>
+    uploadAttachment({ url, key, agent }, body, file, target, async (input, init) =>
+      t.withEngine(async () => (await handleAttachment(new Request(input, init), {
+        sql, schema: t.schema, secret, authenticate: async () => ({ identity: null, credential: caller }),
+      }))!),
+    );
+  const download = async (value: string) => {
+    const request = new Request(value);
+    const path = decodeURIComponent(new URL(value).pathname.slice('/api/storage/'.length));
+    const response = await t.withEngine(() => serveFile(sql, t.schema, path, request, secret));
+    expect(response.status, response.ok ? undefined : await response.text()).toBe(200);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const rich = async (action: string, args: unknown) => {
+    if (action === 'file_read') {
+      // The HTTP fixture bypasses server/handler.ts, which sets the credential on the request root.
+      return t.withEngine(async root => {
+        root.credential = caller;
+        return (await runQuery(root, pathOf(internal.agentApi.read), { ...caller, action, args })).result;
+      });
+    }
+    const reply = await call(action, args);
+    expect(reply.status, reply.error?.message).toBe(200);
+    return reply.result;
+  };
+  try {
+    const stored = await upload(bytes, media, { docId: page.id });
+    const path = new URL(stored.url).pathname;
+    const query = `?storageId=${stored.storageId}`;
+    const local = path + query;
+    const doc = `/w/${workspaceId}/p/${projectId}/docs/${other.id}#section`;
+    const foreignOrigins = [
+      '//archive.invalid', '/\\archive.invalid', '/\t\\archive.invalid', '///archive.invalid', 'https://other.invalid',
+      `${origin.protocol === 'http:' ? 'https:' : 'http:'}//${origin.host}`, `${origin.protocol}//${origin.hostname}:9`,
+    ];
+    const foreign = foreignOrigins.flatMap((host) => [
+      host + local,
+      host + local.replace('/api/storage/', '/%61PI/StOrAgE/'),
+      host + doc.replace('/docs/', '/%64OCS/'),
+      `${host}/atlas://doc/${other.id}`,
+    ]);
+    foreign.push('//other.invalid/api/storage/someone-elses-file', 'https://other.invalid/api/storage/foreign-blob?storageId=foreign-file');
+    const sourceUrl = foreign[2];
+    const destinations = [
+      local, local.replace('/api/storage/', '/%61PI/StOrAgE/'), doc.replace('/docs/', '/%64OCS/'), `atlas://doc/${other.id}`, ...foreign,
+    ];
+    const mediaTypes = ['image', 'video', 'audio', 'file'];
+    const blocks = [
+      { id: 'links', type: 'paragraph', content: destinations.flatMap((href, i) => [
+        { type: 'link', href, content: text(`Link ${i}`) }, ...text(' '),
+      ]) },
+      ...destinations.flatMap((value, i) => mediaTypes.map((type) => ({
+        id: `${type}-${i}`, type, props: { url: value },
+      }))),
+    ];
+    await owner.action(internal.docsNode.writeDocument, { docId: page.id, blocks, expectedRevision: page.revision });
+    await owner.mutation(api.knowledge.updateMetadata, { docId: page.id, sourceUrl });
+    const archive = await exportArchive(rich, { project: projectId, includeFiles: true, download });
+    expect(archive.files).toMatchObject([{ storageId: stored.storageId, data: bytes.toString('base64') }]);
+    const linksOf = (blocks: unknown[]) =>
+      (blocks[0] as { content: { href?: string }[] }).content.flatMap(({ href }) => href === undefined ? [] : [href]);
+    const archived = archive.records.find((record: { document: { _id: string } }) => record.document._id === page.id)!.document;
+    expect(linksOf(archived.blocks)).toEqual([`atlas://file/${stored.storageId}`, ...destinations.slice(1)]);
+    let preview: Awaited<ReturnType<typeof read>> | undefined;
+    const restoring = await restoreArchive(archive, async (action: string, args: any) => {
+      const result = await rich(action, args);
+      if (args.phase === 'content' && args.document._id === page.id) preview = await read(result.documentId);
+      return result;
+    }, { project, upload });
+    const restoredId = restoring.idMap[page.id];
+    const [{ storageId: newFile }] = await owner.query(api.filesAccess.list, { docId: restoredId });
+    const newDoc = restoring.idMap[other.id];
+    const restored = await read(restoredId);
+    const stable = `atlas://file/${newFile}`;
+    const expected = [stable, stable, `/w/${workspaceId}/p/${project}/docs/${newDoc}#section`, `atlas://doc/${newDoc}`, ...foreign];
+    expect(restored.doc.projectId).toBe(project);
+    expect(restored.doc.sourceUrl).toBe(sourceUrl);
+    expect(newFile).not.toBe(stored.storageId);
+    expect(linksOf(restored.blocks)).toEqual(expected);
+    expect(linksOf(preview!.blocks).slice(4)).toEqual(foreign);
+    expect(preview!.doc.sourceUrl).toBe(sourceUrl);
+    expect(restored.blocks.slice(1).map((block: any) => block.props.url)).toEqual(expected.flatMap(value => mediaTypes.map(() => value)));
+    const file = await rich('file_read', { docId: restoredId, storageId: newFile });
+    expect(await download(file.url)).toEqual(bytes);
+
+    // An old attachment inventory may give the same spelling as a foreign URL in the page.
+    const document = { ...archived, attachments: [{ ...archived.attachments[0], url: foreign[0] }] };
+    const contentOnly = await rich('knowledge_restore', { document, mode: 'copy', phase: 'content', project });
+    expect(linksOf((await read(contentOnly.documentId)).blocks).slice(4)).toEqual(foreign);
+    await rich('knowledge_restore', {
+      document, mode: 'copy', phase: 'links', project,
+      idMap: restoring.idMap,
+      storageMap: { [stored.storageId]: { storageId: newFile, url: file.url } },
+      expectedRevision: restored.revision, baseVersion: restored.baseVersion,
+    });
+    expect(linksOf((await read(restoredId)).blocks)).toEqual(expected);
+  } finally {
+    await sql.end();
+  }
 });
 
 test('a heading that repeats the page title is not written twice, and a page keeps its chosen font', async () => {

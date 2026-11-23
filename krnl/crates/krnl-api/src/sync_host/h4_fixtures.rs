@@ -25,7 +25,7 @@ type Counter = (Weak<App>, Arc<Counts>);
 static COUNTERS: Mutex<Option<Counter>> = Mutex::new(None);
 
 pub(crate) fn router() -> Router<Arc<App>> {
-    Router::new().route("/api/test/h4-fixtures", post(handle))
+    Router::new().route("/api/test/h4-fixtures", post(handle)).merge(crate::outbound::h4_release_fixture::router())
 }
 
 #[derive(Deserialize)]

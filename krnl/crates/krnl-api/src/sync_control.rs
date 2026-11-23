@@ -12,7 +12,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::{routing::post, Router};
 use iroh::{EndpointAddr, EndpointId};
-use krnl_identity::{replay, DeviceRoot, State as SignedState};
+use krnl_identity::{DeviceRoot, State as SignedState};
 use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::Store;
 use krnl_sync::net::{Net, Relays};
@@ -27,6 +27,7 @@ use tokio::time::Instant;
 use crate::{sync_host::SyncHost, App, Identity};
 
 mod enrollment;
+mod import_repair;
 mod peer_sweep;
 mod removal;
 
@@ -34,7 +35,9 @@ use peer_sweep::PeerSweep;
 
 const SETTINGS: &str = "sync-shell/settings/2";
 const IDLE: Duration = Duration::from_millis(500);
+const CATCH_UP: Duration = Duration::from_millis(25);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const STOP_STATUS_GRACE: Duration = Duration::from_secs(1);
 const BUDGET: usize = 8;
 
 /// A database has one sync directory, even when there are several databases in its parent.
@@ -189,6 +192,18 @@ struct PullRound {
     peer_offline: bool,
 }
 
+enum ProfileRefresh {
+    Terminal(SyncState),
+    Enrolled { phase: Onboarding, signed: Box<SignedState> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SealProgress {
+    Pending,
+    Idle,
+    Retry,
+}
+
 type Withdrawal = Box<dyn Fn() + Send + Sync>;
 
 /// The launch owns this handle and awaits shutdown before releasing the profile.
@@ -244,9 +259,6 @@ impl Control {
                 })
                 .await??;
                 control.start(&mut session).await?;
-                if session.settings.workspace.is_some() && control.status().address.is_none() {
-                    control.status.send_modify(|s| s.active = false);
-                }
             }
         }
         Ok(control)
@@ -266,7 +278,7 @@ impl Control {
 
     fn signed(&self, settings: &Settings) -> Result<Option<SignedState>> {
         let Some(workspace) = settings.workspace else { return Ok(None) };
-        Ok(Some(replay(&workspace, &self.host()?.profile().entries()?)?))
+        Ok(Some(self.host()?.profile().state_in(workspace)?))
     }
 
     fn terminal(&self, settings: &Settings) -> Result<Option<SyncState>> {
@@ -289,23 +301,35 @@ impl Control {
         }
     }
 
-    fn refresh(&self, settings: &Settings) -> Result<Onboarding> {
+    fn load_profile(&self, settings: &Settings, startup: bool) -> Result<ProfileRefresh> {
         if let Some(terminal) = self.terminal(settings)? {
-            self.stopped(terminal, false);
-            return Ok(Onboarding::NotStarted);
+            return Ok(ProfileRefresh::Terminal(terminal));
         }
-        let result = self.host()?.enrollment().recover()?;
-        if let Some(state) = self.signed(settings)? {
-            let device = self.host()?.profile().device.id();
-            let principal = state.shared_principal(&device);
-            self.status.send_modify(|s| {
-                s.workspace_id = state.controls.bootstrap.as_ref().map(|pin| pin.workspace_row.clone());
-                s.person_id = principal.map(|(person, _)| person.0.hex());
-                s.user_id = principal.map(|(_, user)| user.to_owned());
-                s.active = result == Onboarding::Active;
-            });
-        }
-        Ok(result)
+        let profile = self.host()?.enrollment();
+        let phase = if startup { profile.recover()? } else { profile.poll_onboarding()? };
+        let signed = self.signed(settings)?.context("signed workspace is missing")?;
+        Ok(ProfileRefresh::Enrolled { phase, signed: Box::new(signed) })
+    }
+
+    // Only the running task can publish a refresh. A blocking read that finishes
+    // after cancellation must never restore active status or advertise a peer.
+    fn publish_profile(&self, refresh: ProfileRefresh) -> Result<Option<(Onboarding, Box<SignedState>)>> {
+        let (phase, signed) = match refresh {
+            ProfileRefresh::Terminal(state) => {
+                self.stopped(state, false);
+                return Ok(None);
+            }
+            ProfileRefresh::Enrolled { phase, signed } => (phase, signed),
+        };
+        let device = self.host()?.profile().device.id();
+        let principal = signed.shared_principal(&device);
+        self.status.send_modify(|s| {
+            s.workspace_id = signed.controls.bootstrap.as_ref().map(|pin| pin.workspace_row.clone());
+            s.person_id = principal.map(|(person, _)| person.0.hex());
+            s.user_id = principal.map(|(_, user)| user.to_owned());
+            s.active = phase == Onboarding::Active;
+        });
+        Ok(Some((phase, signed)))
     }
 
     /// Register the member ingress withdrawal that must finish before shutdown or removal.
@@ -341,10 +365,10 @@ impl Control {
         }
         let job = self.clone();
         let settings = session.settings.clone();
-        let phase = tokio::task::spawn_blocking(move || job.refresh(&settings)).await??;
-        if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
+        let refresh = tokio::task::spawn_blocking(move || job.load_profile(&settings, true)).await??;
+        let Some((phase, _)) = self.publish_profile(refresh)? else {
             return Ok(());
-        }
+        };
         if session.settings.paused || !self.status().rollout_enabled {
             self.stopped(SyncState::Off, phase == Onboarding::Active);
             return Ok(());
@@ -355,14 +379,17 @@ impl Control {
         }
         self.status.send_modify(|s| {
             s.state = SyncState::Starting;
-            s.active = false;
+            // An already installed profile can commit locally while the endpoint opens.
+            s.active = phase == Onboarding::Active;
         });
         let (stop, stopped) = watch::channel(false);
         let job = self.clone();
         let settings = session.settings.clone();
         let net = session.net.clone();
-        session.run = Some(Run { stop, task: tokio::spawn(async move { job.run(settings, net, stopped).await }) });
-        // The transport's own recovery and the first bind attempt finish before enabling writes.
+        let stop_on_exit = stop.clone();
+        session.run =
+            Some(Run { stop, task: tokio::spawn(async move { job.run(settings, net, stop_on_exit, stopped).await }) });
+        // Sync controls still wait for the first bind attempt before returning their status.
         let mut status = self.subscribe();
         let _ = status.wait_for(|status| status.state != SyncState::Starting).await;
         Ok(())
@@ -370,13 +397,13 @@ impl Control {
 
     async fn stop(&self, session: &mut Session) -> Result<()> {
         if let Some(run) = session.run.take() {
+            run.stop.send_replace(true);
             let status = self.status();
             let state = match status.state {
                 SyncState::Removed | SyncState::UpgradeRequired => status.state,
                 _ => SyncState::Off,
             };
             self.stopped(state, status.active);
-            run.stop.send_replace(true);
             run.task.await?;
         }
         Ok(())
@@ -390,15 +417,28 @@ impl Control {
         self.stop(&mut session).await
     }
 
-    async fn run(self: Arc<Self>, mut settings: Settings, net: Net, mut stopped: watch::Receiver<bool>) {
+    async fn run(
+        self: Arc<Self>,
+        mut settings: Settings,
+        net: Net,
+        stop_on_exit: watch::Sender<bool>,
+        mut stopped: watch::Receiver<bool>,
+    ) {
         let Ok(host) = self.host() else { return };
+        let (seal_progress, sealed) = watch::channel(SealProgress::Pending);
+        let sealer = tokio::spawn(self.clone().run_sealer(host.clone(), stopped.clone(), seal_progress));
         let mut failures = 0;
         let mut listening = false;
         let mut retries = PeerRetries::default();
         let mut sweep = PeerSweep::default();
         while !*stopped.borrow() {
             if !listening {
-                match host.start_local_admission(net.clone()).await {
+                let result = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => break,
+                    result = host.start_local_admission(net.clone()) => result,
+                };
+                match result {
                     Ok(address) => {
                         listening = true;
                         self.status.send_modify(|s| {
@@ -417,19 +457,40 @@ impl Control {
                     }
                 }
             }
-            match self.round(&mut settings, &mut sweep, &mut stopped, &mut retries).await {
+            let began = Instant::now();
+            let result = tokio::select! {
+                biased;
+                _ = stopped.changed() => break,
+                result = self.round(&mut settings, &mut sweep, &mut retries) => result,
+            };
+            match result {
                 Ok(None) => break,
                 Ok(Some(round)) => {
                     failures = 0;
+                    let sealed = *sealed.borrow();
                     self.status.send_modify(|s| {
                         let next = round.progress.state(s.state, s.active);
-                        s.state = if next == SyncState::UpToDate && round.peer_offline {
+                        s.state = if s.active && sealed == SealProgress::Retry {
+                            SyncState::OfflineRetrying
+                        } else if s.active && sealed == SealProgress::Pending {
+                            SyncState::CatchingUp
+                        } else if next == SyncState::UpToDate && round.peer_offline {
                             SyncState::OfflineRetrying
                         } else {
                             next
                         };
+                        tracing::debug!(
+                            elapsed = ?began.elapsed(),
+                            state = ?s.state,
+                            active = s.active,
+                            peer_changed = round.progress.changed,
+                            peer_pending = round.progress.more,
+                            seal_pending = sealed == SealProgress::Pending,
+                            peer_offline = round.peer_offline,
+                            "sync sweep progress"
+                        );
                     });
-                    if wait(&mut stopped, if round.progress.more { Duration::from_millis(25) } else { IDLE }).await {
+                    if wait(&mut stopped, if round.progress.more { CATCH_UP } else { IDLE }).await {
                         break;
                     }
                 }
@@ -437,7 +498,14 @@ impl Control {
                     tracing::debug!(%error, "sync round will retry");
                     // Retry healthy peers as well, even if another peer stays offline.
                     sweep = PeerSweep::default();
-                    if matches!(self.terminal(&settings), Ok(Some(_))) {
+                    let job = self.clone();
+                    let snapshot = settings.clone();
+                    let terminal = tokio::select! {
+                        biased;
+                        _ = stopped.changed() => break,
+                        result = tokio::task::spawn_blocking(move || job.terminal(&snapshot)) => result,
+                    };
+                    if matches!(terminal, Ok(Ok(Some(_)))) {
                         break;
                     }
                     self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
@@ -448,14 +516,68 @@ impl Control {
                 }
             }
         }
-        let terminal = if self.status().state == SyncState::Removed {
-            Some(SyncState::Removed)
-        } else {
-            self.terminal(&settings).ok().flatten()
+        stop_on_exit.send_replace(true);
+        if let Err(error) = sealer.await {
+            tracing::warn!(%error, "sync sealer stopped unexpectedly");
+        }
+        let (state, active) = match self.status().state {
+            terminal @ (SyncState::Removed | SyncState::UpgradeRequired) => (terminal, false),
+            _ => {
+                let job = self.clone();
+                let check = tokio::task::spawn_blocking(move || job.terminal(&settings));
+                match tokio::time::timeout(STOP_STATUS_GRACE, check).await {
+                    Ok(Ok(Ok(Some(terminal)))) => (terminal, false),
+                    Ok(Ok(Ok(None))) => (SyncState::Off, self.status().active),
+                    _ => {
+                        tracing::debug!("signed membership could not be rechecked before stopping sync");
+                        (SyncState::Off, false)
+                    }
+                }
+            }
         };
-        self.stopped(terminal.unwrap_or(SyncState::Off), terminal.is_none() && self.status().active);
+        self.stopped(state, active);
         if let Err(error) = host.stop().await {
             tracing::warn!(%error, "could not close the sync endpoint cleanly");
+        }
+    }
+
+    // Seal independently of network reads and yield after each captured transaction.
+    async fn run_sealer(
+        self: Arc<Self>,
+        host: Arc<SyncHost>,
+        mut stopped: watch::Receiver<bool>,
+        progress: watch::Sender<SealProgress>,
+    ) {
+        let mut failures = 0u32;
+        while !*stopped.borrow() {
+            let status = self.status();
+            let delay = if status.active && status.address.is_some() {
+                let result = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => break,
+                    result = seal_round(&host) => result,
+                };
+                match result {
+                    Ok(sealed) => {
+                        failures = 0;
+                        let (state, delay) =
+                            if sealed.more { (SealProgress::Pending, CATCH_UP) } else { (SealProgress::Idle, IDLE) };
+                        progress.send_replace(state);
+                        delay
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "sync sealing will retry");
+                        progress.send_replace(SealProgress::Retry);
+                        failures = failures.saturating_add(1);
+                        backoff(failures)
+                    }
+                }
+            } else {
+                IDLE
+            };
+            if wait(&mut stopped, delay).await {
+                break;
+            }
         }
     }
 
@@ -463,50 +585,36 @@ impl Control {
         self: &Arc<Self>,
         settings: &mut Settings,
         sweep: &mut PeerSweep,
-        stopped: &mut watch::Receiver<bool>,
         retries: &mut PeerRetries,
     ) -> Result<Option<PullRound>> {
-        let _work = tokio::select! {
-            lock = self.work.lock() => lock,
-            _ = stopped.changed() => return Ok(None),
-        };
+        let _work = self.work.lock().await;
         let job = self.clone();
         let snapshot = settings.clone();
-        let (phase, peers, sealed) = tokio::task::spawn_blocking(move || {
-            let phase = job.refresh(&snapshot)?;
-            if matches!(job.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
-                return Ok::<_, anyhow::Error>((phase, Vec::new(), Ok(RoundProgress::default())));
-            }
-            let host = job.host()?;
-            let state = job.signed(&snapshot)?.context("signed workspace is missing")?;
-            let peers = state
-                .devices
-                .iter()
-                .filter(|(id, _)| **id != host.profile().device.id() && state.live_device(id).is_some())
-                .map(|(_, device)| EndpointId::from_bytes(&device.card.endpoint))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let sealed = if phase == Onboarding::Active {
-                crate::scheduler::start(&job.app);
-                seal_round(host)
-            } else {
-                Ok(RoundProgress::default())
+        let (refresh, stored) = tokio::task::spawn_blocking(move || {
+            let refresh = job.load_profile(&snapshot, false)?;
+            let stored = match &refresh {
+                ProfileRefresh::Terminal(_) => None,
+                ProfileRefresh::Enrolled { .. } => read_meta::<Settings>(&job.app.store, SETTINGS)?,
             };
-            Ok((phase, peers, sealed))
+            Ok::<_, anyhow::Error>((refresh, stored))
         })
         .await??;
-        if matches!(self.status().state, SyncState::Removed | SyncState::UpgradeRequired) {
-            return Ok(None);
-        }
+        let Some((phase, state)) = self.publish_profile(refresh)? else { return Ok(None) };
         // Addresses are hints only. The paged transport verifies the remote signed device.
-        if let Some(current) = read_meta::<Settings>(&self.app.store, SETTINGS)? {
+        if let Some(current) = stored {
             settings.peers = current.peers;
         }
         let host = self.host()?;
-        let (mut round, seal_error) = match sealed {
-            Ok(progress) => (progress, None),
-            Err(error) => (RoundProgress::default(), Some(error)),
-        };
-        round.more |= phase != Onboarding::Active;
+        let peers = state
+            .devices
+            .iter()
+            .filter(|(id, _)| **id != host.profile().device.id() && state.live_device(id).is_some())
+            .map(|(_, device)| EndpointId::from_bytes(&device.card.endpoint))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if phase == Onboarding::Active {
+            crate::scheduler::start(&self.app);
+        }
+        let mut round = RoundProgress { more: phase != Onboarding::Active, changed: false };
         let mut error = None;
         let mut reachable = Vec::with_capacity(peers.len());
         let multiple_peers = peers.len() > 1;
@@ -530,10 +638,7 @@ impl Control {
                 reachable.push(peer);
                 continue;
             }
-            let result = tokio::select! {
-                result = host.pull_with_imported_files(addr.clone()) => result,
-                _ = stopped.changed() => return Ok(None),
-            };
+            let result = host.pull_with_imported_files(addr.clone()).await;
             match result {
                 Ok(progress) => {
                     retries.0.remove(&peer);
@@ -548,13 +653,12 @@ impl Control {
                     error = Some(failed);
                 }
             }
-            if let Some(terminal) = self.terminal(settings)? {
+            let job = self.clone();
+            let snapshot = settings.clone();
+            if let Some(terminal) = tokio::task::spawn_blocking(move || job.terminal(&snapshot)).await?? {
                 self.stopped(terminal, false);
                 return Ok(None);
             }
-        }
-        if let Some(error) = seal_error {
-            return Err(error);
         }
         // A paused or unreachable peer cannot keep the healthy peers' next sweep from starting.
         round.more |= sweep.pending(&reachable);
@@ -588,11 +692,13 @@ impl Control {
     }
 }
 
-fn seal_round(host: &SyncHost) -> Result<RoundProgress> {
+async fn seal_round(host: &Arc<SyncHost>) -> Result<RoundProgress> {
     for sealed in 0..BUDGET {
-        if host.seal_next()?.is_none() {
+        let host = host.clone();
+        if tokio::task::spawn_blocking(move || host.seal_next()).await??.is_none() {
             return Ok(RoundProgress { more: false, changed: sealed != 0 });
         }
+        tokio::task::yield_now().await;
     }
     Ok(RoundProgress { more: true, changed: true })
 }
@@ -624,7 +730,8 @@ async fn wait(stopped: &mut watch::Receiver<bool>, duration: Duration) -> bool {
 async fn guard(State(control): State<Arc<Control>>, request: Request, next: Next) -> Response {
     let _gate = control.requests.read().await;
     let path = request.uri().path();
-    if control.status().active
+    let status = control.status();
+    if status.active
         || (matches!(*request.method(), Method::GET | Method::HEAD)
             && ((path == "/"
                 || (!path.starts_with("/api") && !path.starts_with("/.") && !path.starts_with("/realtime")))
@@ -632,7 +739,11 @@ async fn guard(State(control): State<Arc<Control>>, request: Request, next: Next
     {
         return next.run(request).await;
     }
-    crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "sync_profile_unavailable"}))
+    let mut body = json!({"error": "sync_profile_unavailable"});
+    if crate::authorized(&control.app, request.headers()) {
+        body["state"] = json!(status.state);
+    }
+    crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, body)
 }
 
 async fn control_request(
@@ -647,6 +758,12 @@ async fn control_request(
     let Ok(action) = serde_json::from_slice::<enrollment::Action>(&body) else {
         return removal::request(control, &body).await;
     };
+    if let enrollment::Action::RepairImport { workspace_id, archive_path } = action {
+        let repair = tokio::spawn(async move { control.repair_import(workspace_id, archive_path).await });
+        return repair
+            .await
+            .unwrap_or_else(|_| crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"unavailable"})));
+    }
     // Let an admitted operation finish even if its window closes before the reply.
     let request = control.clone();
     let result = tokio::spawn(async move { request.execute(action).await }).await;
@@ -655,7 +772,13 @@ async fn control_request(
             result["status"] = json!(control.status());
             crate::json_answer(StatusCode::OK, result)
         }
-        Ok(Err((status, code))) => crate::json_answer(status, json!({"error": code})),
+        Ok(Err((status, code))) => {
+            let body = match enrollment::rejection_message(code) {
+                Some(message) => json!({"error": code, "message": message}),
+                None => json!({"error": code}),
+            };
+            crate::json_answer(status, body)
+        }
         Err(_) => crate::json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "unavailable"})),
     }
 }
@@ -682,9 +805,13 @@ mod tests {
     }
 
     async fn enrolled() -> Arc<Control> {
+        enrolled_with(|_, _| Ok(())).await.0
+    }
+
+    async fn enrolled_with<T>(fixture: impl FnOnce(&krnl_store::Write, &str) -> Result<T>) -> (Arc<Control>, T) {
         let (_, store, identity) = profile();
         write_meta(&store, SETTINGS, &Settings { opted_in: true, ..Settings::default() }).unwrap();
-        let workspace = store
+        let (workspace, made) = store
             .write(|w| {
                 let user = w.insert(Table::Users, fields(json!({"name":"Owner"})))?;
                 sign_in::bind(w, &identity.token_identifier, &user, sign_in::Via::Ensure)?;
@@ -693,7 +820,8 @@ mod tests {
                     Table::Members,
                     fields(json!({"workspaceId":workspace,"userId":user,"name":"Owner","role":"owner","kind":"human"})),
                 )?;
-                Ok(workspace)
+                let made = fixture(w, &workspace)?;
+                Ok((workspace, made))
             })
             .unwrap();
         let app = build_app(store, identity, None, |_, _| Ok(DeviceRoot::from_bytes([12; 32]))).unwrap();
@@ -703,7 +831,7 @@ mod tests {
             .await
             .unwrap();
         await_state(&control, SyncState::UpToDate).await;
-        control
+        (control, made)
     }
 
     async fn await_state(control: &Control, wanted: SyncState) {
@@ -713,6 +841,36 @@ mod tests {
         })
         .await
         .expect("sync did not reach the expected state");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_refuses_second_workspace_without_writing_enrollment_state() {
+        let control = enrolled().await;
+        let persisted = || {
+            control
+                .app
+                .store
+                .read(|r| {
+                    let mut query =
+                        r.conn().prepare("select key, value from meta where key like 'sync-shell/%' order by key")?;
+                    let metadata: Vec<(String, String)> = query
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<std::result::Result<_, _>>()?;
+                    Ok((metadata, r.baseline_progress_v2()?))
+                })
+                .unwrap()
+        };
+        let before = persisted();
+        let refused = control
+            .execute(enrollment::Action::Create {
+                workspace_id: krnl_core::new_id(Table::Workspaces),
+                device_name: "Another workspace".into(),
+            })
+            .await;
+        assert_eq!(refused.unwrap_err(), (StatusCode::CONFLICT, "workspace_already_enrolled"));
+        assert!(persisted() == before, "the second create changed the saved enrollment");
+        assert_eq!(control.status().state, SyncState::UpToDate);
+        control.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -768,6 +926,61 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_pause_and_shutdown_cancel_round_preparation() {
+        for pause in [true, false] {
+            let control = enrolled().await;
+            let host = control.host().unwrap().clone();
+            let (entered, preparing) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || {
+                host.enrollment().with_active_policy(|_| {
+                    entered.send(()).unwrap();
+                    let _ = blocked.blocking_recv();
+                    Ok(())
+                })
+            });
+            preparing.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // The poll took its work gate and is now waiting for the profile.
+                while control.work.try_lock().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let stopping = control.clone();
+            let mut action = tokio::spawn(async move {
+                if pause {
+                    stopping
+                        .execute(enrollment::Action::Pause { paused: true })
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| anyhow::anyhow!("{error:?}"))
+                } else {
+                    stopping.shutdown().await
+                }
+            });
+            let result = tokio::time::timeout(Duration::from_secs(5), &mut action).await;
+            drop(release);
+            hold.await.unwrap().unwrap();
+            match result {
+                Ok(result) => result.unwrap().unwrap(),
+                Err(_) => {
+                    action.await.unwrap().unwrap();
+                    panic!("pause or shutdown waited for a cancelled sync poll to finish preparing");
+                }
+            }
+            assert!(control.session.lock().await.run.is_none());
+            assert!(control.status().address.is_none());
+            assert_eq!(control.status().state, SyncState::Off);
+            assert_eq!(control.status().paused, pause);
+            assert_eq!(control.status().active, pause);
+            control.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sync_shutdown_joins_the_loop_and_closes_the_endpoint() {
         let control = enrolled().await;
         assert!(control.status().address.is_some());
@@ -775,6 +988,158 @@ mod tests {
         assert!(control.session.lock().await.run.is_none());
         assert!(control.status().address.is_none());
         assert_eq!(control.status().state, SyncState::Off);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_local_issue_and_upload_start_complete_while_the_endpoint_is_resuming() {
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+
+        let (control, project) = enrolled_with(|w, workspace| {
+            w.insert(
+                Table::Projects,
+                fields(json!({
+                    "workspaceId":workspace,"name":"Local writes","key":"LOC","status":"active","nextIssueNumber":1
+                })),
+            )
+        })
+        .await;
+        let workspace = control.status().workspace_id.unwrap();
+        let router = crate::router(control.app.clone()).layer(middleware::from_fn_with_state(control.clone(), guard));
+        let request = |uri, body: serde_json::Value| {
+            router.clone().oneshot(
+                Request::post(uri)
+                    .header("host", "127.0.0.1:0")
+                    .header("authorization", format!("Bearer {}", control.app.token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let rpc = |path, args| request("/api/rpc", json!({"calls":[{"kind":"mutation","path":path,"args":args}]}));
+        let rpc_value = |answer: Response| async {
+            assert_eq!(answer.status(), StatusCode::OK);
+            let body = to_bytes(answer.into_body(), 64000).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["results"][0]["status"], "success", "{reply}");
+            reply["results"][0]["value"].clone()
+        };
+        let doc =
+            rpc_value(rpc("docs:create", json!({"workspaceId":workspace,"title":"Local uploads"})).await.unwrap())
+                .await;
+
+        control.execute(enrollment::Action::Pause { paused: true }).await.unwrap();
+        let endpoint = control.host().unwrap().hold_endpoint().await;
+        let resuming = control.clone();
+        let resumed = tokio::spawn(async move { resuming.execute(enrollment::Action::Pause { paused: false }).await });
+        await_state(&control, SyncState::Starting).await;
+
+        let writes = tokio::time::timeout(Duration::from_secs(3), async {
+            let issue = rpc(
+                "issues:create",
+                json!({"projectId":project,"title":"While resuming","status":"todo","priority":2}),
+            )
+            .await
+            .unwrap();
+            let upload = request(
+                "/api/attachments/start",
+                json!({
+                    "docId":doc,"name":"local.txt","contentType":"text/plain","size":1,"sha256":"0".repeat(64)
+                }),
+            )
+            .await
+            .unwrap();
+            (issue, upload.status())
+        })
+        .await;
+        drop(endpoint);
+        resumed.await.unwrap().unwrap();
+        control.shutdown().await.unwrap();
+
+        let (issue, upload) = writes.expect("local requests must finish while endpoint startup is held open");
+        let issue = rpc_value(issue).await;
+        let issue_id = issue["id"].as_str().unwrap();
+        assert_eq!(upload, StatusCode::OK);
+        let outbox = control.app.store.read(|r| r.sync_outbox_v2(0, 128)).unwrap();
+        assert!(outbox.values().flatten().any(|change| change.mutation.row.id() == issue_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_seals_local_backlog_while_the_pull_schedule_is_blocked() {
+        let control = enrolled().await;
+        let workspace = control.status().workspace_id.unwrap();
+        let store = &control.app.store;
+        let host = control.host().unwrap();
+        let sync = krnl_sync::store::SyncDb::open(
+            &profile_dir(store.path()).join("sync.db"),
+            &host.profile().device.sync_database_key(),
+        )
+        .unwrap();
+        let receipts = || {
+            store
+                .read(|read| {
+                    Ok(read
+                        .conn()
+                        .query_row("select count(*) from sync_receipts_v2", [], |row| row.get::<_, usize>(0))?)
+                })
+                .unwrap()
+        };
+
+        // Hold the same gate an in-flight peer round holds across its network awaits.
+        let gate = control.work.lock().await;
+        let initial = receipts();
+        let start = sync.v2_outbound_cursor().unwrap();
+        let edits = 2 * BUDGET + 1;
+        for revision in 0..edits {
+            store
+                .write(|write| {
+                    write.patch(
+                        Table::Workspaces,
+                        &workspace,
+                        fields(json!({"name": format!("Revision {revision}")})),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let captured = store.read(|read| read.sync_outbox_v2(start.try_into()?, 128)).unwrap();
+        let revisions = captured
+            .iter()
+            .filter(|(_, rows)| {
+                rows.iter().any(|row| {
+                    row.mutation.row.id() == workspace
+                        && row
+                            .after
+                            .as_ref()
+                            .and_then(|doc| doc.get("name"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| name.starts_with("Revision "))
+                })
+            })
+            .map(|(&position, _)| u64::try_from(position).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(revisions.len(), edits);
+        let end = *revisions.last().unwrap();
+        let waiting_since = Instant::now();
+        let drained = tokio::time::timeout(Duration::from_secs(60), async {
+            while sync.v2_outbound_cursor().unwrap() < end {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let drain_after_capture = waiting_since.elapsed();
+        let cursor = sync.v2_outbound_cursor().unwrap();
+        let signed = receipts() - initial;
+        drop(gate);
+        control.shutdown().await.unwrap();
+        if drained.is_err() {
+            let next = host.seal_next();
+            panic!(
+                "sealing moved from {start} to {cursor} of {end} with {signed} receipts while pulls were blocked; next: {next:?}"
+            );
+        }
+        assert!(receipts() > initial, "the sealed backlog must include signed data");
+        eprintln!("sealed {edits} queued edits through {cursor}; post-capture drain {drain_after_capture:?}");
     }
 
     #[test]

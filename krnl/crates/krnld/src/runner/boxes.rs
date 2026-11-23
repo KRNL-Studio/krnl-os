@@ -46,7 +46,8 @@ pub(super) async fn quietly(file: &str, args: &[String], timeout: Duration) -> Q
     let mut stdout = child.stdout.take().expect("stdout was piped");
     let read = async {
         let mut out = String::new();
-        let mut bytes = [0; 65_536];
+        // On the heap: inside this future, every caller's future would carry the 64 KB again.
+        let mut bytes = vec![0u8; 65_536];
         loop {
             match stdout.read(&mut bytes).await {
                 Ok(0) | Err(_) => break,
@@ -97,6 +98,50 @@ fn systemd(name: &str) -> String {
     found.clone().unwrap_or_else(|| format!("/usr/bin/{name}"))
 }
 
+/// Says that a scope's command is to be handed on as written. From systemd 254 `systemd-run --scope`
+/// can put its arguments through systemd's own `$NAME` expansion, and newer ones do so unless told not
+/// to: `$$` became `$`, and a `$NAME` in a prompt became the runner's own environment value.
+const LITERAL_ARGS: &str = "--expand-environment=no";
+/// Whether this systemd-run takes [`LITERAL_ARGS`]. One that does not is older than the expansion.
+static TAKES_LITERAL_ARGS: OnceLock<bool> = OnceLock::new();
+
+/// Whether `systemd-run --user --scope` runs a command here, with or without [`LITERAL_ARGS`].
+fn scope_probe(literal: bool) -> bool {
+    let mut args = vec!["--user", "--scope", "--quiet", "--collect"];
+    if literal {
+        args.push(LITERAL_ARGS);
+    }
+    args.extend(["--", "true"]);
+    let child = std::process::Command::new(systemd("systemd-run"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match child {
+        Err(_) => false,
+        Ok(mut child) => {
+            let until = Instant::now() + Duration::from_secs(15);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.code() == Some(0),
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    Ok(None) if Instant::now() >= until => {
+                        // SAFETY: try_wait says this unreaped child is still running.
+                        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+                        break child.wait().is_ok_and(|s| s.code() == Some(0));
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+    }
+}
+
 // TS: atlas-runner.mjs scopesWork
 pub fn scopes_work() -> bool {
     static SCOPES: OnceLock<bool> = OnceLock::new();
@@ -106,34 +151,9 @@ pub fn scopes_work() -> bool {
             && system_command("systemd-run").is_some()
             && system_command("systemctl").is_some()
             && {
-                let child = std::process::Command::new(systemd("systemd-run"))
-                    .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                match child {
-                    Err(_) => false,
-                    Ok(mut child) => {
-                        let until = Instant::now() + Duration::from_secs(15);
-                        loop {
-                            match child.try_wait() {
-                                Ok(Some(status)) => break status.code() == Some(0),
-                                Err(_) => {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                    break false;
-                                }
-                                Ok(None) if Instant::now() >= until => {
-                                    // SAFETY: try_wait says this unreaped child is still running.
-                                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-                                    break child.wait().is_ok_and(|s| s.code() == Some(0));
-                                }
-                                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                            }
-                        }
-                    }
-                }
+                let literal = scope_probe(true);
+                let _ = TAKES_LITERAL_ARGS.set(literal);
+                literal || scope_probe(false)
             };
         tracing::debug!(
             "{}",
@@ -182,15 +202,11 @@ pub(super) struct RunBox {
 pub(super) fn box_for(run: &Run, p: &Plan, scopes: bool) -> RunBox {
     if scopes {
         let unit = format!("atlas-run-{}.scope", scratch_name(&run.id));
-        let mut args = vec![
-            "--user".into(),
-            "--scope".into(),
-            "--quiet".into(),
-            "--collect".into(),
-            format!("--unit={unit}"),
-            "--".into(),
-            p.file.clone(),
-        ];
+        let mut args = vec!["--user".into(), "--scope".into(), "--quiet".into(), "--collect".into()];
+        if TAKES_LITERAL_ARGS.get().copied().unwrap_or(false) {
+            args.push(LITERAL_ARGS.into());
+        }
+        args.extend([format!("--unit={unit}"), "--".into(), p.file.clone()]);
         args.extend(p.args.clone());
         return RunBox {
             file: systemd("systemd-run"),
@@ -464,6 +480,17 @@ mod tests {
         assert_eq!(system_command_in(&relative, "systemd-run"), None);
         let both = std::env::join_paths(["bin".into(), t.0.join("bin")]).unwrap();
         assert_eq!(system_command_in(&both, "systemd-run"), Some(t.0.join("bin/systemd-run").display().to_string()));
+    }
+
+    /// What a quiet command reads into is on the heap. Inside the future it was 64 KB that the future
+    /// of every caller carried again, and the end of a scoped run overflowed a 2 MB stack.
+    #[test]
+    fn a_quiet_commands_future_does_not_carry_its_read_buffer() {
+        let quiet = quietly("/bin/true", &[], Duration::from_secs(1));
+        let status = scope_status("atlas-run-none.scope");
+        let cleanup = cleanup_gone(Some("atlas-run-none.scope"), None);
+        let sizes = [std::mem::size_of_val(&quiet), std::mem::size_of_val(&status), std::mem::size_of_val(&cleanup)];
+        assert!(sizes.iter().all(|size| *size < 8192), "{sizes:?}");
     }
 
     #[tokio::test]

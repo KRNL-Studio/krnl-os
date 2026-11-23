@@ -32,13 +32,30 @@ cp "$target/debug/krnl-import" "$scratch/bin/krnl-import"
 python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
   "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
 
-python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
+python3 krnl/tools/sync-two-cores.py --build-head "$(git rev-parse HEAD)" --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
   --import-tool "$scratch/bin/krnl-import" --import-fixture "$import_fixture" \
+  --legacy-import-tool "$scratch/bin/krnl-import-ce718ac1" \
   --scratch "$scratch" --out "$logs/latest.json" --findings "$logs/findings.txt" --timeout 90
 ```
 
-For the archive case, copy the hosted export fixture `workspace.jsonl.gz` and its matching `fixture.json` to `$import_fixture`. Preserve the original archive bytes. Use the same fixture on both platforms.
+For editors and imports, stage `workspace.jsonl.gz` and `fixture.json` from the hosted export, and `first.jsonl.gz`, `second.jsonl.gz`, `legacy.jsonl.gz`, `first.json` and `second.json` from the hosted fixtures used by `tools/impsync2-acceptance.py`. Copy the platform's independently built historical importer at `ce718ac1` to `$scratch/bin/krnl-import-ce718ac1`. Preserve the archive bytes. Supply `--older-core` with a v2-only production binary to exercise refusal before installation of a v3 welcome.
+
+Generate the editor-only archive on this checkout's isolated hosted verify instance. The generator
+uses the ordinary editor mutation, then the read-only production exporter while the hosted typing
+batch is still pending. It verifies that the body word and link occur only in the retained editor
+records and writes the original archive's SHA-256. Supply the two resulting files alongside the other
+import fixtures.
+
+```sh
+node .claude/skills/verify/atlas-verify.mjs up
+(cd hub && node --import tsx ../krnl/tools/sync-acceptance/editor-archive.mts "$import_fixture")
+node .claude/skills/verify/atlas-verify.mjs down
+```
+
+The two release races run with `--case exactly-one-start`. The release fixture accepts only the
+synthetic provider destination and exposes credential presence counts. The check for a relayed
+authority refusal retains the native framing trace in the case logs.
 
 Add `--case offline-convergence` to run that case alone. Supply a full side-by-side comparison from the same head with `--parity-json "$logs/side-by-side.json"`. Run the unchanged side-by-side gate with the checked-in `krnl/tools/side-by-side/gate/known.json`.
 
@@ -60,9 +77,10 @@ cp krnl/target/debug/krnl-import "$scratch/bin/krnl-import"
 python3 krnl/tools/sync-acceptance/prove-h4-seam.py "$scratch/bin/krnl-serve" \
   "$scratch/bin/krnl-serve-seam" "$scratch/h4-binary-proof"
 
-python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
+python3 krnl/tools/sync-two-cores.py --build-head "$(git rev-parse HEAD)" --core "$scratch/bin/krnl-serve" \
   --seam-core "$scratch/bin/krnl-serve-seam" --profile-probe "$scratch/profile-probe" \
   --import-tool "$scratch/bin/krnl-import" --import-fixture "$import_fixture" \
+  --legacy-import-tool "$scratch/bin/krnl-import-ce718ac1" \
   --scratch "$scratch" --out "$scratch/latest.json" --timeout 90
 (cd krnl && cargo +1.93.1 test -p krnl-sync --lib --locked \
   profile::v2_tests::v2_profile_two_profiles_smoke -- --exact --nocapture)
@@ -72,35 +90,69 @@ The probe links the bundled SQLCipher and OpenSSL archives from that build. The 
 
 ## G5 and G6
 
-G5 needs two real, independently built cores, one on the Mac and one on the ROG. Use fresh fixture profiles and the native lifecycle controls in [Sync controls](../../docs/sync-controls.md). Launch each host with ordinary networking and the framing log enabled. Set `relay_only=0` for the ordinary run and `relay_only=1` for the forced-relay run. Retain each host's stderr under the shared run label. Use separate profile and log folders for the two runs.
+G5 needs two independently built production cores from a clean checkout of the same commit. A manifest-v2 core refuses a manifest-v3 welcome before installing rows. Use matching builds on both physical hosts. The Mac drives the loopback control API on each machine through a private fixture helper. The only traffic over SSH is the control exchange, small fixture commands and evidence collection. The product itself uses its native sync sockets for data. These commands target the Mac and the assigned ROG lane.
 
 ```sh
-# In the fixture shell on each host, keep these values private and reuse them at restart.
-umask 077
-fixture_dir="$scratch/g5-${run_label:?set direct or forced-relay}"
-mkdir -p "$fixture_dir"
-key_hex=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
-device_root_hex=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+handoff=/Users/rohitgoyal/Coding/atlas/handoff
+scratch="$handoff/tmp/m-g5"
+logs="$handoff/logs/m-g5"
+head=$(git rev-parse HEAD)
+tree=$(git rev-parse 'HEAD^{tree}')
+test -z "$(git status --porcelain)" || exit 1
+mkdir -p "$scratch/bin/$head" "$logs"
+g5_space=$(df -h /System/Volumes/Data | tail -1)
+printf '%s\n' "$g5_space"
+if ! printf '%s\n' "$g5_space" | awk '{n=$4; if (n ~ /Ti?$/) exit 0; if (n ~ /Gi?$/) {sub(/Gi?$/, "", n); exit !(n+0>=8)}; exit 1}'; then
+  printf '%s\n' 'Stopping build: less than 8 GiB free on the Mac.' >&2
+  exit 75
+fi
+(cd krnl && TMPDIR="$scratch" "$handoff/tools/mac-build" cargo build -p krnl-api --bin krnl-serve --locked)
+mac_target=$(cd krnl && "$handoff/tools/mac-build" --target-dir)
+cp "$mac_target/debug/krnl-serve" "$scratch/bin/$head/krnl-serve"
 
-# Omit --sync-loopback. Set relay_only before launching.
-KRNL_SYNC_ROLLOUT=1 KRNL_SYNC_RELAY_ONLY="${relay_only:?set 0 or 1}" \
-  RUST_LOG=krnl_sync::net::framing=debug "$scratch/bin/krnl-serve" \
-  --db "$fixture_dir/krnl.db" --key-hex "$key_hex" --device-root-hex "$device_root_hex" \
-  > "$fixture_dir/launch.json" 2> "$fixture_dir/framing.log"
+rog_root=/mnt/rog-data/Media/krnl-build/m-g5
+ROG_LANE=b TMPDIR="$scratch" "$handoff/tools/rog-build" sh "
+  set -eu
+  mkdir -p '$rog_root/bin/$head' '$rog_root/tmp'
+  export TMPDIR='$rog_root/tmp'
+  test \"\$(git rev-parse 'HEAD^')\" = '$head'
+  test \"\$(git rev-parse 'HEAD^{tree}')\" = '$tree'
+  cargo build -p krnl-api --bin krnl-serve --locked
+  cp \"\$CARGO_TARGET_DIR/debug/krnl-serve\" '$rog_root/bin/$head/krnl-serve'
+"
 ```
 
-Opt in and restart both processes using their original fixture keys. Pair the two physical hosts, exchange their current address hints with the `peer` control, and create distinct markers on both devices. Verify each marker arrived on the other host, then restart one peer and repeat. Record the tested commit and host alongside matched accepted heads and empty outboxes. Keep only the framing log for path evidence. The app's launch file is private.
-
-Run the release check with the collected logs. A valid direct trace has a positive `committed` count on a direct pull. The forced-relay trace needs a positive count on a relay pull and zero direct pulls with commits. Supply a flag once per file if retaining separate host logs.
+The lane uses a temporary commit to ship the source. The parent and tree checks pin the requested commit and source contents before Cargo starts. The copy at the end of the same lane call preserves the binary when the next worker takes the slot.
 
 ```sh
-python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \
-  --profile-probe "$scratch/profile-probe" --scratch "$scratch" \
-  --out "$scratch/path-evidence.json" --case release-evidence \
-  --direct-path-log "$scratch/physical-direct.log" --relay-path-log "$scratch/physical-forced-relay.log"
+python3 krnl/tools/sync-acceptance/g5.py \
+  --mac-core "$scratch/bin/$head/krnl-serve" --rog-core "$rog_root/bin/$head/krnl-serve" \
+  --head "$head" --scratch "$scratch" --logs "$logs" \
+  --lan 192.168.1.140 192.168.1.86 fdb6:22cd:6c5b:40f4:18ea:2995:a1a2:8875 fdb6:22cd:6c5b:40f4:6bda:8acb:6931:c8bf \
+  --tailscale 100.80.52.85 100.104.83.65
 ```
 
-For the local leg of G6, run the production gate with the optional soak. Each cycle stops transport, commits while apart, restarts B while still paused, then heals and checks both checkpoints. Run it on a dedicated test host and retain the JSON and stderr logs. Cross-network soak evidence must additionally record real network interruptions through the direct and relay paths.
+The command runs separate fresh profiles for paired and invited identities in both creator directions. It uses normal networking and then launches both cores with `KRNL_SYNC_RELAY_ONLY=1`. The run records opt-in, the join-to-ready time, ordinary edits, comments and database rows, partition writes, restarts, attachment integrity and timing, and the 500-edit burst. One burst and one 20 MiB file originate from the creator in each case. The reverse creator cases cover the other source. To isolate a case, use `--mode direct|relay`, `--source mac|rog`, and `--admission pair|invite` with one value per flag. To continue an interrupted rehearsal, supply `--skip-case` once per previously completed case and keep both runs' logs. Add `--workload attachments` or `--workload restart` to recheck just that workload after native enrollment.
+
+Use the current local addresses when they change. The native product chooses its direct path through discovery. On this head, the `peer` control accepts hints only on loopback test profiles and returns HTTP 409 on ordinary networking. The driver records that response and lets discovery continue. An ordinary pull can select either direct or relay. Read the selected path events alongside the committing pull logs. LAN and Tailscale timings are separately attributable only if the selected addresses establish that path. Positive IPv4 or IPv6 fixture reachability establishes an available network for diagnosis.
+
+```sh
+python3 krnl/tools/sync-acceptance/g5-link.py 192.168.1.140 192.168.1.86
+python3 krnl/tools/sync-acceptance/g5-link.py \
+  fdb6:22cd:6c5b:40f4:18ea:2995:a1a2:8875 fdb6:22cd:6c5b:40f4:6bda:8acb:6931:c8bf
+python3 krnl/tools/sync-acceptance/g5-link.py 100.80.52.85 100.104.83.65
+```
+
+Each case retains redirection logs, its result, and a file of owned PIDs and exit codes. The ROG helper stops its owned core and removes the generated profile after recording evidence. The Mac helper stops its core and leaves the generated profile in the assigned scratch folder. The first ROG starts can exceed 45 seconds. Keep the 150-second startup and enrollment-control deadline separate from the join-to-ready deadline. At the end, verify the leftover-process checks on both machines.
+
+```sh
+pgrep -fl '[m]-g5'
+ssh -o BatchMode=yes rog-workstation "pgrep -af '[m]-g5'"
+```
+
+The driver uses the release log checker for its combined path result. A valid direct trace needs a completed direct pull with positive committed items. A valid forced-relay trace needs a completed relay pull with positive committed items and zero direct commits, including bounded checkpoints. Keep the per-host logs and case JSON with the build provenance. To replay the verifier separately, pass `--direct-path-log` and `--relay-path-log` to `sync-two-cores.py --case release-evidence` once per host log.
+
+For the local leg of G6, set `scratch` back to the H4 fixture folder with its core and profile probe. Run the production gate with the optional soak. Each cycle stops transport, commits while apart, restarts B while still paused, then heals and checks both checkpoints. Run it on a dedicated test host and retain the JSON and stderr logs. Cross-network soak evidence must additionally record real network interruptions through the direct and relay paths.
 
 ```sh
 python3 krnl/tools/sync-two-cores.py --core "$scratch/bin/krnl-serve" \

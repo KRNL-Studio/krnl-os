@@ -79,16 +79,23 @@ pub(super) fn validate_common_baseline(
             Change::Set { field: Field::Column(field), .. } if field == column)
         })
     };
+    let manifest = read.baseline_manifest_v2()?;
+    let archive_people = manifest.as_ref().is_some_and(BaselineManifestV2::archive_people_format);
     let mut saw_member = false;
     for row in &page.rows {
+        ensure!(
+            row.origin != BaselineOriginV2::ImportedPerson
+                || manifest.as_ref().and_then(|manifest| manifest.archive_for_person(&row.row)).is_some(),
+            "common row has no signed secondary archive"
+        );
         let common = match row.row.table() {
             Table::Workspaces => row.row == pin.workspace_row,
             Table::Users => {
-                import_people::is_historical(pin, row)
+                import_people::is_display_row(pin, row, archive_people)
                     || state.controls.bindings.values().any(|bound| bound == row.row.id())
             }
-            Table::Members if import_people::is_historical(pin, row) => {
-                import_people::validate_member(read, pin, page, row)?;
+            Table::Members if import_people::is_display_row(pin, row, archive_people) => {
+                import_people::validate_member(read, pin, page, row, archive_people)?;
                 true
             }
             Table::Members => {
@@ -127,7 +134,7 @@ pub(super) fn validate_common_baseline(
 // Projects and data use encrypted scope seeds. The original owner's Members ID must travel
 // with the common descriptor: existing issue authors and assignees already reference it.
 fn check_native_owner_projection(read: &Read<'_>, state: &State, pin: &WelcomeV2, row: &BaselineRowV2) -> Result<()> {
-    ensure!(pin.origin.is_none() && row.origin == BaselineOriginV2::Legacy, "owner projection must be native");
+    ensure!(row.origin == BaselineOriginV2::Legacy, "owner projection must be native");
     let owner = state
         .members
         .values()
@@ -374,9 +381,7 @@ impl<'a> WelcomeOnboarding<'a> {
 
     fn complete_enrollment(&self, mut journal: Journal) -> Result<Onboarding> {
         if let Some(verified) = journal.enrollment.take() {
-            for signed in &verified {
-                self.db.add_entry(signed)?;
-            }
+            self.db.keep_v2_controls(&verified)?;
         } else {
             // Earlier v2 journals persisted the verified pin before the entries and may
             // already have the complete graph. An incomplete graph still needs admission.
@@ -427,8 +432,14 @@ impl<'a> WelcomeOnboarding<'a> {
                     let Some(local) = common_baseline_row(tx, signed.row.clone(), signed.origin)? else {
                         continue;
                     };
+                    let mut verified = signed.origin == BaselineOriginV2::Imported;
+                    if signed.origin == BaselineOriginV2::ImportedPerson {
+                        let manifest = tx.baseline_manifest_v2()?.context("baseline is missing")?;
+                        verified = krnl_store::import_provenance::row_origin(tx, &signed.row)?.as_ref()
+                            == manifest.archive_for_person(&signed.row);
+                    }
                     ensure!(
-                        signed.origin == BaselineOriginV2::Imported && local == *signed,
+                        verified && local == *signed,
                         "baseline import row differs from the verified local snapshot"
                     );
                     tx.conn().execute(

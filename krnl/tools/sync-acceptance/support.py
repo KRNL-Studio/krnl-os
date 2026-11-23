@@ -253,6 +253,14 @@ class Run:
         self.args = args
         self.root = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=args.scratch))
         self.checks = []
+        self.authority_refusals = []
+
+    def authority_refused(self, operation, error):
+        if (error.get("code") != "unavailable"
+                or error.get("message") != "The shared workspace authority is unavailable"):
+            return False
+        self.authority_refusals.append(operation)
+        return True
 
     @contextmanager
     def scratch(self):
@@ -296,9 +304,15 @@ class Run:
     def seam(self, *, integrations=False):
         if not self.args.seam_core:
             raise Blocked("H2 test-identities seam requires --seam-core")
+        launcher = self.root / "h4-seam-core"
+        launcher.write_text(
+            '#!/bin/sh\nRUST_LOG=error,krnl_api::sync_control=debug,krnl_sync::net::framing=debug '
+            f'exec {shlex.quote(str(self.args.seam_core))} "$@"\n', encoding="utf-8",
+        )
+        launcher.chmod(0o700)
         transport = HOST["Loopback"]()
         launch_args = (lambda _: ("--h4-memory-github",)) if integrations else None
-        with H1["Harness"](self.args.seam_core, timeout=self.args.timeout, keep=True,
+        with H1["Harness"](launcher, timeout=self.args.timeout, keep=True,
                            transport=transport, sync_profile=True, launch_args=launch_args) as harness:
             harness.profile_state = ProfileState(self.args.profile_probe, {}) if self.args.profile_probe else None
             yield harness
@@ -314,17 +328,31 @@ class Run:
         self.checks.append(result)
         if source and state == "fail" and self.args.findings:
             with self.args.findings.open("a", encoding="utf-8") as output:
-                output.write(f"{self.name}/{name} | {detail} | suspect {source} | logs {', '.join(result['logs'])}\n")
+                build = getattr(self.args, "build_head", None)
+                prefix = f"{build[:8]} | " if build else ""
+                output.write(f"{prefix}{self.name}/{name} | {detail} | suspect {source} | logs {', '.join(result['logs'])}\n")
 
     def check(self, name, operation, *, mode="production controls", source=None):
+        first = len(self.authority_refusals)
+        result, detail = "pass", None
         try:
             detail = operation()
         except Blocked as error:
-            self.record(name, "blocked", str(error), mode=mode)
+            result, detail = "blocked", str(error)
         except Exception as error:
-            self.record(name, "fail", self.describe(error), mode=mode, source=source)
-        else:
-            self.record(name, "pass", detail, mode=mode)
+            result, detail = "fail", self.describe(error)
+            data = getattr(error, "data", {})
+            if isinstance(data, dict):
+                self.authority_refused(name, data)
+        refused = list(dict.fromkeys(self.authority_refusals[first:]))
+        if refused:
+            operations = ", ".join(refused)
+            note = f"Known m-h2c fault. Forwarded authority refused {operations} with unavailable while expected online."
+            detail = f"{note} {detail}" if detail else note
+            if result == "pass":
+                result = "fail"
+            source = "krnl-sync/src/net/framing.rs"
+        self.record(name, result, detail, mode=mode, source=source)
 
     @staticmethod
     def describe(error):

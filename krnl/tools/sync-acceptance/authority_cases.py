@@ -175,8 +175,13 @@ def human_queue_race(run):
             call = {"kind": "mutation", "path": path, "args": args}
             if op:
                 call["opId"] = op
-            (reply,) = core.request("POST", "/api/rpc", {"calls": [call]})["results"]
-            return reply
+            def send(left):
+                (reply,) = core.request("POST", "/api/rpc", {"calls": [call]}, timeout=left)["results"]
+                if core is b and op and run.authority_refused(path, reply.get("errorData", {})):
+                    return None
+                return reply
+
+            return eventually(f"authority reply to {path}", send, harness.timeout)
 
         def claim(op):
             return queue_call("workQueue:claim", {"issueId": issue_id, "revision": 1}, op)
@@ -253,15 +258,26 @@ def native_runner_host_move(run):
             "memberId": agent, "hostId": hosts[second],
             "authority": {"requestId": uuid4().hex, "expectedHostId": hosts[first]},
         }
+        def replica_authority(path, args, op_id=None):
+            def send_to_authority(left):
+                try:
+                    return (b.rpc("mutation", path, args, op_id=op_id, timeout=left),)
+                except H1["RpcError"] as error:
+                    if run.authority_refused(path, error.data):
+                        return None
+                    raise
+
+            return eventually(f"authority reply to {path}", send_to_authority, harness.timeout)[0]
+
         try:
-            b.rpc("mutation", "agents:updateAgent", change)
+            replica_authority("agents:updateAgent", change)
         except H1["RpcError"] as error:
             require(error.data.get("code") == "conflict", f"held host move returned {error.data!r}")
         else:
             require(False, "a signed host move succeeded with an unreleased reservation")
-        b.rpc("mutation", "runs:release", {"runId": held}, op_id=uuid4().hex)
-        first_move = b.rpc("mutation", "agents:updateAgent", change)
-        require(b.rpc("mutation", "agents:updateAgent", change) == first_move,
+        replica_authority("runs:release", {"runId": held}, op_id=uuid4().hex)
+        first_move = replica_authority("agents:updateAgent", change)
+        require(replica_authority("agents:updateAgent", change) == first_move,
                 "the same signed host move changed its receipt")
         following = a.rpc("action", "runs:start", {"agentId": agent, "prompt": "Run on the successor host"})
         require(offered(second, following) and not offered(first, following),
@@ -288,8 +304,19 @@ def replica_owned_runner(run):
         device = "h4-replica-runner"
         agent = f"codex@{device}"
         key = b.rpc("mutation", "keys:create", {"workspaceId": workspace, "label": device})["key"]
+
+        def replica_runner(action, args):
+            def send(left):
+                code, body = runner_call(b, left, key, agent, action, args)
+                error = body.get("error", {})
+                if run.authority_refused(action, error):
+                    return None
+                return code, body
+
+            return eventually(f"authority reply to {action}", send, harness.timeout)
+
         poll = {"device": device, "agents": [agent], "authorize": True, "sealed": True, "levels": True}
-        code, body = runner_call(b, harness.timeout, key, agent, "runner_poll", poll)
+        code, body = replica_runner("runner_poll", poll)
         refusal = body.get("error", {})
         error = refusal.get("code")
         masked_refusal = code == 503 and error == "unavailable" and refusal.get("message") == "Authority refused the agent call"
@@ -305,7 +332,7 @@ def replica_owned_runner(run):
         runner = next((row["agentId"] for row in runners if row.get("device") == device and row["runner"]), None)
         require(runner is not None, "the paired runner checked in without registering on the authority")
         run_id = a.rpc("action", "runs:start", {"agentId": runner, "prompt": "Replica-owned runner"})
-        code, body = runner_call(b, harness.timeout, key, agent, "run_claim", {
+        code, body = replica_runner("run_claim", {
             "id": run_id, "device": device, "nonce": uuid4().hex, "hold": True, "levels": True,
             "authorityEpoch": 1, "generation": 0,
         })

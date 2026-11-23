@@ -4,10 +4,12 @@ from contextlib import contextmanager
 import hashlib
 import http.client
 import json
+import runpy
 import subprocess
 from urllib.parse import urlsplit
 
 from clock_fixture import local_formula_clocks
+from editor_archive_case import editor_archive_move_in
 from faults import heal, partition
 from files_fixture import offline_attachment, secrets_in_history
 from hosted import MODE as HOSTED_MODE
@@ -196,6 +198,28 @@ def editors_and_imports(run):
               source="krnl-api/src/sync_host/authority_transport.rs")
     run.check("hosted archive as native sync source and same-export refusal", lambda: imported_source(run),
               source="krnl/crates/krnl-api/src/sync_control/enrollment/import_source.rs")
+    run.check("hosted editor-body archive move-in on the native receiving core", lambda: editor_archive_move_in(run),
+              source="krnl-api/src/functions/doc_move_in.rs")
+    archives = runpy.run_path(str(TOOLS / "impsync2-acceptance.py"))
+
+    def legacy_repair():
+        if not run.args.legacy_import_tool:
+            raise Blocked("supply the original legacy archive and pre-provenance --legacy-import-tool")
+        return archives["legacy"](run)
+
+    def select_archive(name):
+        if not run.args.import_fixture:
+            raise Blocked("supply --import-tool and --import-fixture with both hosted archives")
+        return archives["two_archives"](run, name)
+
+    run.check("repair a legacy import against its original archive", legacy_repair,
+              source="krnl-api/src/sync_control/import_repair.rs")
+    for name in ("first", "second"):
+        run.check(f"select the {name} archive of two sharing one person", lambda: select_archive(name),
+                  source="krnl-api/src/sync_control/enrollment/import_source.rs")
+    if run.args.older_core:
+        run.check("older core refuses a v3 welcome before installing rows", lambda: archives["older_device"](run),
+                  source="krnl-sync/src/profile/welcome_v2.rs")
 
 
 def files_and_secrets(run):
