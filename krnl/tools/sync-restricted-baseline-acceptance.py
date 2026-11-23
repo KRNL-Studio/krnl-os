@@ -98,6 +98,12 @@ def prove(run, admitted):
             require(secret_body not in json.dumps(chat(b)), "the unentitled device could read the private thread")
             people = b.rpc("query", "members:list", {"workspaceId": workspace})
             require(private_form not in json.dumps(people), "a form actor disclosed a restricted form name")
+            require(all(isinstance(item["member"].get("name"), str) for item in people),
+                    "a private form actor broke the directory display name contract")
+            source_people = a.rpc("query", "members:list", {"workspaceId": workspace})
+            actor, = (item["member"] for item in source_people if private_form in item["member"]["name"])
+            replica_actor, = (item["member"] for item in people if item["member"]["_id"] == actor["_id"])
+            require(replica_actor["name"] == "Form submission", "the private form actor needs a neutral display name")
 
         probe = harness.profile_state
         for core, expected in ((a, 1), (b, int(admitted))):
