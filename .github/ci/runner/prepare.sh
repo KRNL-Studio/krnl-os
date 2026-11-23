@@ -46,7 +46,7 @@ NETWORK
 xorriso -as mkisofs -quiet -volid CIDATA -joliet -rock -graft-points -output "$seed" \
   "user-data=$config" "meta-data=$meta" "network-config=$network" "job-start.sh=$PWD/job-start.sh" "listen.sh=$PWD/listen.sh" \
   "runner.service=$PWD/runner.service" "95-krnl-ci-port.rules=$PWD/95-krnl-ci-port.rules" \
-  "actions-runner-linux-x64-2.332.0.tar.gz=$vol/staging/actions-runner-linux-x64-2.332.0.tar.gz" \
+  "actions-runner-linux-x64-2.338.2.tar.gz=$vol/staging/actions-runner-linux-x64-2.338.2.tar.gz" \
   "node-v22.22.1-linux-x64.tar.xz=$vol/staging/node-v22.22.1-linux-x64.tar.xz"
 
 runner_pid=

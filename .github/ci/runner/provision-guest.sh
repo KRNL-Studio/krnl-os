@@ -32,8 +32,8 @@ install -d -o ci -g ci /opt/actions-runner /opt/hostedtoolcache
 install -d /usr/local/lib/krnl-ci /run/krnl-ci-seed
 mount -o ro LABEL=CIDATA /run/krnl-ci-seed
 trap 'umount /run/krnl-ci-seed' EXIT
-runner=/run/krnl-ci-seed/actions-runner-linux-x64-2.332.0.tar.gz
-printf '%s  %s\n' f2094522a6b9afeab07ffb586d1eb3f190b6457074282796c497ce7dce9e0f2a "$runner" | sha256sum -c --strict
+runner=/run/krnl-ci-seed/actions-runner-linux-x64-2.338.2.tar.gz
+printf '%s  %s\n' baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40 "$runner" | sha256sum -c --strict
 runuser -u ci -- tar -xzf "$runner" -C /opt/actions-runner
 runuser -u ci -- /opt/actions-runner/bin/Runner.Listener --version
 node_tar=/run/krnl-ci-seed/node-v22.22.1-linux-x64.tar.xz

@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import shlex
@@ -23,6 +24,8 @@ RELEASES = ("2204", "2404", "2604")
 REPO = "https://github.com/KRNL-Studio/krnl-os"
 RESERVE = 60 * 1024**3
 CAP = 24_899_584_000
+RUNNER_VERSION = "2.338.2"
+RUNNER_SHA256 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 NETWORK = "version: 2\nethernets:\n  ci:\n    match:\n      macaddress: '52:54:00:72:01:01'\n    dhcp4: true\n"
 BOOTSTRAP = """#!/bin/sh
 set -eu
@@ -123,7 +126,7 @@ def shutdown(process, path):
 
 
 @contextlib.contextmanager
-def guest(release, *, listening=False):
+def guest(release, *, listening=False, maintenance=False):
     require_volume()
     p = paths(release)
     if not p["ready"].is_file() or not p["base"].is_file():
@@ -136,7 +139,9 @@ def guest(release, *, listening=False):
         prune(p)
         process = None
         try:
-            run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", p["base"], p["disk"])
+            disk = p["base"] if maintenance else p["disk"]
+            if not maintenance:
+                run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", p["base"], disk)
             network = "user,model=virtio-net-pci,mac=52:54:00:72:01:01"
             if not listening:
                 network += f",hostfwd=tcp:127.0.0.1:{31000 + int(release)}-:22"
@@ -146,7 +151,7 @@ def guest(release, *, listening=False):
                 "-nodefaults", "-monitor", "none", "-no-reboot",
                 "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
                 "-qmp", f"unix:{p['qmp']},server=on,wait=off", "-nic", network,
-                "-drive", f"file={p['disk']},if=virtio,format=qcow2,cache=writeback",
+                "-drive", f"file={disk},if=virtio,format=qcow2,cache=writeback",
             ]
             if listening:
                 seed(p, release)
@@ -231,6 +236,28 @@ def connect_guest(process, release, path):
     raise RuntimeError(f"Ubuntu {release} SSH did not start")
 
 
+def check_runner(command):
+    version = run(*command, "/opt/actions-runner/bin/Runner.Listener --version",
+                  stdout=subprocess.PIPE, text=True).stdout.strip()
+    if version != RUNNER_VERSION:
+        raise RuntimeError(f"guest runner is {version}; expected {RUNNER_VERSION}")
+    return version
+
+
+def refresh(release):
+    archive = VOLUME / f"staging/actions-runner-linux-x64-{RUNNER_VERSION}.tar.gz"
+    with archive.open("rb") as data:
+        digest = hashlib.file_digest(data, "sha256").hexdigest()
+        if digest != RUNNER_SHA256:
+            raise RuntimeError("runner archive checksum differs")
+        data.seek(0)
+        with guest(release, maintenance=True) as (process, p):
+            command = connect_guest(process, release, p["known"])
+            run(*command, "tar -xzf - -C /opt/actions-runner", stdin=data)
+            version = check_runner(command)
+    print(f"krnl-{release}: verified Runner.Listener {version}")
+
+
 def register():
     if subprocess.run(("systemctl", "--user", "is-active", "--quiet", "krnl-ci.target")).returncode == 0:
         raise RuntimeError("stop the runners before registering")
@@ -244,6 +271,7 @@ def register():
             continue
         with guest(release) as (process, p):
             command = connect_guest(process, release, p["known"])
+            check_runner(command)
             options = shlex.join(("--unattended", "--disableupdate", "--url", REPO,
                                  "--name", f"krnl-{release}-rog", "--labels", f"krnl-{release}",
                                  "--work", "_work", "--replace"))
@@ -260,7 +288,7 @@ def register():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "start", "stop", "register", "prune", "serve", "wait-volume"))
+    parser.add_argument("command", choices=("status", "start", "stop", "register", "prune", "serve", "wait-volume", "refresh"))
     parser.add_argument("release", nargs="?", choices=RELEASES)
     args = parser.parse_args()
     os.umask(0o077)
@@ -277,6 +305,10 @@ def main():
                 return
             time.sleep(0.25)
         raise RuntimeError("CI quota mount did not start")
+    elif args.command == "refresh":
+        if not args.release:
+            parser.error("refresh requires an Ubuntu label")
+        refresh(args.release)
     elif args.command == "register":
         register()
     elif args.command == "start":
