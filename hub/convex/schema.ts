@@ -859,6 +859,22 @@ export default defineSchema({
     .index('by_installationId', ['installationId'])
     .index('by_workspaceId', ['workspaceId']),
 
+  // A manager's local GitHub connection status. It holds no provider credentials.
+  githubConnectionAttempts: defineTable({
+    projectId: v.id('projects'),
+    memberId: v.id('members'),
+    exchange: v.optional(v.string()),
+    outcome: v.optional(v.union(v.literal('started'), v.literal('interrupted'), v.literal('connected'))),
+    installation: v.optional(v.object({
+      id: v.string(),
+      interrupted: v.boolean(),
+      startedAt: v.number(),
+    })),
+    changedAt: v.number(),
+  })
+    .index('by_projectId_and_memberId', ['projectId', 'memberId'])
+    .index('by_memberId', ['memberId']),
+
   // A repository connected to a project. One repository can be connected to several projects.
   githubRepos: defineTable({
     workspaceId: v.id('workspaces'),

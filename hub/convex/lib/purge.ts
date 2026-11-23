@@ -277,6 +277,13 @@ export const cascade: Record<TableNames, Entry> = {
 
   // GitHub. The installation belongs to the workspace; a repository and its links to a project.
   githubInstallations: { export: workspaceRows(), parents: [inWorkspace('by_workspaceId')] },
+  githubConnectionAttempts: {
+    export: leftOut('private GitHub setup progress without credentials'),
+    parents: [
+      under('projects', 'by_projectId_and_memberId', 'projectId'),
+      under('members', 'by_memberId', 'memberId'),
+    ],
+  },
   githubRepos: { export: workspaceRows(), parents: [under('projects', 'by_projectId', 'projectId')] },
   workingRules: {
     export: workspaceRows(),

@@ -1417,6 +1417,7 @@ fn the_map_is_in_todays_order() {
         "siteConnections",
         "pins",
         "githubInstallations",
+        "githubConnectionAttempts",
         "githubRepos",
         "workingRules",
         "releaseFeeds",

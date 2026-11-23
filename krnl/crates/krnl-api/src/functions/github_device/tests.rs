@@ -59,6 +59,7 @@ pub(crate) fn install_mock_github_authorization(app: &mut App, user: &str) {
             owner: Owner { device: app.store.device().to_owned(), user: user.to_owned() },
             client_id: client_id.to_owned(),
             account: Account { id: 1, login: "test-account".into() },
+            refreshing: false,
             pair: Some(Pair {
                 access: "mock-access".into(),
                 access_until: now() + 3600,
@@ -216,7 +217,7 @@ fn pending_slowdown_transient_retry_and_expiry_obey_the_deadline() {
         let reply = match attempts.fetch_add(1, Ordering::SeqCst) {
             0 => json!({ "error": "authorization_pending" }),
             1 => json!({ "error": "slow_down", "interval": 13 }),
-            2 => return Err(Failure::Timeout),
+            2 => return Ok(Upstream::new(429, "")),
             _ => panic!("polled past the deadline"),
         };
         Ok(Upstream::of_json(200, &reply))
@@ -241,6 +242,35 @@ fn pending_slowdown_transient_retry_and_expiry_obey_the_deadline() {
     assert_eq!(f.poll(&id)["code"], "github_device_expired");
     assert!(routes.seen()[0].text().contains("scope=offline_access"));
     assert!(routes.seen().iter().all(|req| !req.text().contains("client_secret")));
+}
+
+#[test]
+fn lost_device_challenge_reply_survives_restart_without_credentials() {
+    let mut f = Fixture::new();
+    let routes = f.app().outbound.route(Routes::new().on(CODE, |_| Err(Failure::Timeout)));
+    let failed = f.cmd(Command::Start).unwrap();
+    assert_eq!(failed["code"], "github_connection_interrupted");
+    assert_eq!(routes.keys(), [CODE]);
+    assert!(f.device().record().unwrap().is_none());
+    f.open();
+    assert_eq!(f.cmd(Command::Status).unwrap(), json!({"state":"reconnect","interrupted":true}));
+}
+
+#[test]
+fn lost_device_grant_reply_stops_polling_and_survives_restart() {
+    let mut f = Fixture::new();
+    let routes = f.app().outbound.route(Routes::new().json(CODE, code()).on(TOKEN, |_| Err(Failure::Timeout)));
+    let id = f.flow_id();
+    f.due();
+    let failed = f.poll(&id);
+    assert_eq!(failed["code"], "github_connection_interrupted");
+    assert_eq!(f.poll(&id), failed);
+    assert_eq!(routes.keys(), [CODE, TOKEN]);
+    assert!(f.device().record().unwrap().is_none());
+    f.open();
+    assert_eq!(f.cmd(Command::Status).unwrap(), json!({"state":"reconnect","interrupted":true}));
+    f.connect();
+    assert_eq!(f.cmd(Command::Status).unwrap()["state"], "connected");
 }
 
 #[test]
@@ -415,7 +445,9 @@ fn ambiguous_revoked_expired_and_wrong_owner_refresh_require_reauthorization() {
         assert_eq!(error_code(use_token().unwrap_err()), "github_reconnect");
         assert_eq!(routes.keys().iter().filter(|key| *key == TOKEN).count(), 1);
         f.open();
-        assert_eq!(f.cmd(Command::Status).unwrap()["state"], "reconnect");
+        let status = f.cmd(Command::Status).unwrap();
+        assert_eq!(status["state"], "reconnect");
+        assert_eq!(status.get("interrupted"), (!wrong_owner).then_some(&Value::Bool(true)));
     }
 
     f.connect();

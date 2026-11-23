@@ -659,8 +659,8 @@ fn an_installation_token_is_asked_for_with_the_app_token_and_a_user_token_with_t
     let (_, claims) = read_jwt(asked.header_value("authorization").unwrap().strip_prefix("Bearer ").unwrap());
     let iat = serde_json::from_str::<Value>(&claims).unwrap()["iat"].as_f64().unwrap();
     assert!(before <= iat && iat <= after, "{iat}");
-    // `Bearer ${r.token}`, with no token in the answer.
-    assert_eq!(installation_token(&out, &c, 78.0), Ok("Bearer undefined".into()));
+    // An unreadable mint reply cannot supply a credential.
+    assert_eq!(installation_token(&out, &c, 78.0), Err(GhError::Interrupted));
     // A key that cannot sign asks GitHub nothing.
     assert!(matches!(installation_token(&out, &config("not a key"), 77.0), Err(GhError::Thrown(_))));
     assert_eq!(routes.seen().len(), 2);
@@ -678,7 +678,7 @@ fn an_installation_token_is_asked_for_with_the_app_token_and_a_user_token_with_t
     };
     assert_eq!(user_token(&out, &c, "spent"), refused(200));
     assert_eq!(user_token(&out, &c, "refused"), refused(401));
-    assert_eq!(user_token(&out, &c, "garbled"), refused(200));
+    assert_eq!(user_token(&out, &c, "garbled"), Err(GhError::Interrupted));
 }
 
 // TS: lib/github.ts:148 and :180, fetch's `redirect: 'follow'`. GitHub answers 301 for a repository

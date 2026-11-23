@@ -13,7 +13,7 @@ use crate::functions::agent_dispatch::tests::{agent_tool, AgentRoute};
 use crate::functions::agent_dispatch::Reply;
 use crate::functions::github::tests::{AS, G, INSTALLATION};
 use crate::functions::now_ms;
-use crate::outbound::{Response, Routes};
+use crate::outbound::{Failure, Response, Routes};
 
 /// A 2048-bit RSA key made for github_lib's tests alone.
 const KEY: &str = include_str!("../github_lib/test-app-pkcs8.pem");
@@ -83,6 +83,29 @@ impl G {
             other => panic!("{action}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn a_lost_installation_token_reply_records_reconnect_without_removing_the_installation() {
+    let g = G::new("github-mint-interrupted");
+    g.installed();
+    set_up(&g);
+    let mint = format!("POST {API}/app/installations/{INSTALLATION}/access_tokens");
+    let app = Arc::downgrade(&g.w.app);
+    let (project, owner) = (g.project.clone(), g.s.owner.clone());
+    let routes = g.w.app.outbound.route(Routes::new().on(&mint, move |_| {
+        let app = app.upgrade().unwrap();
+        let pending = app.store.read(|r| super::super::github_connection::read(r, &project, &owner)).unwrap();
+        assert!(!pending.installation.unwrap().interrupted);
+        Err(Failure::Timeout)
+    }));
+    let project = json!({"projectId":g.project});
+    let error = g.w.ui_as(&g.w.app.identity, "github:availableRepos", project.clone()).unwrap_err();
+    assert!(message(error).contains("connection was interrupted"));
+    assert_eq!(routes.keys(), [mint]);
+    let status = g.w.ui("github:forProject", project);
+    assert_eq!((&status["installed"], &status["connectionInterrupted"]), (&json!(true), &json!(true)));
+    assert_eq!(status["installations"][0]["installationId"], INSTALLATION);
 }
 
 // TS: hub/convex/github.test.ts:530-594

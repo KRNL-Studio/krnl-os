@@ -14,7 +14,7 @@ use super::agent_api::names::project_for;
 use super::agent_caller::{agent_member, Caller};
 use super::args::{args, id_arg};
 use super::github::{import_batch, managed_repo, save_proposals, save_repo, Imported, MergedPull, RepoToSave};
-use super::github_lib::{finished_keys, gh, hosted_config, installation_token, GitHubConfig, Init};
+use super::github_lib::{finished_keys, gh, hosted_config, installation_token, GhError, GitHubConfig, Init};
 use super::github_management::managed;
 use super::github_store::{connected_repo, installations, project_repos, repo_name};
 use super::js::{date_parse, js_number, js_number_text, js_slice, js_trim, truthy};
@@ -47,6 +47,51 @@ fn fail(code: &'static str, message: impl Into<String>) -> AppError {
 
 fn config(ctx: &ActionCtx) -> AppResult<GitHubConfig> {
     hosted_config(ctx.app).ok_or_else(|| fail("bad_request", NOT_SET_UP))
+}
+
+fn token_for_project(
+    ctx: &ActionCtx,
+    project: &str,
+    config: &GitHubConfig,
+    installation: f64,
+    by: Option<&Caller>,
+) -> AppResult<String> {
+    use super::github_connection::{self, InstallationAttempt};
+
+    enum Phase {
+        Started,
+        Interrupted,
+        Finished,
+    }
+    let exchange = super::database_relations::random_uuid();
+    let record = |phase| {
+        ctx.mutation(|ctx, w| {
+            let member = agent_member(ctx, w, by)?;
+            let (row, me) = managed(ctx, w, project, member.as_ref())?;
+            let owner = crate::access::decider_for(ctx, w, &me, crate::access::Decision::Decide)?;
+            let id = str_of(&owner, "_id");
+            let mut status = github_connection::read(w, project, id)?;
+            if matches!(phase, Phase::Started) {
+                status.installation =
+                    Some(InstallationAttempt { id: exchange.clone(), started_at: now_ms(), interrupted: false });
+            } else if let Some(mint) = status.installation.as_mut().filter(|mint| mint.id == exchange) {
+                if matches!(phase, Phase::Interrupted) {
+                    mint.interrupted = true;
+                } else {
+                    status.installation = None;
+                }
+            } else {
+                return Ok(());
+            }
+            status.save(w, project, id)?;
+            w.announce(Table::Projects, &row)?;
+            Ok(())
+        })
+    };
+    record(Phase::Started)?;
+    let token = installation_token(&ctx.app.outbound, config, installation);
+    record(if matches!(token, Err(GhError::Interrupted)) { Phase::Interrupted } else { Phase::Finished })?;
+    Ok(token?)
 }
 
 /// A field of GitHub's answer as TypeScript reads it: absent from anything that is not an object.
@@ -129,7 +174,7 @@ fn available_for(ctx: &ActionCtx, project_id: &str, by: Option<&Caller>) -> AppR
     let out_of = &ctx.app.outbound;
     let mut out = Vec::new();
     for (installation_id, account) in &m.installations {
-        let token = installation_token(out_of, &c, *installation_id)?;
+        let token = token_for_project(ctx, project_id, &c, *installation_id, by)?;
         for page in 1..=5 {
             let r =
                 gh(out_of, &format!("/installation/repositories?per_page=100&page={page}"), &token, Init::default())?;
@@ -218,7 +263,7 @@ fn link_repo_for(
         return Err(fail("forbidden", "That GitHub account is not connected to this workspace"));
     }
     let out = &ctx.app.outbound;
-    let token = installation_token(out, &c, installation_id)?;
+    let token = token_for_project(ctx, project_id, &c, installation_id, by)?;
     let repo = gh(out, &format!("/repositories/{}", js_number_text(repo_id)), &token, Init::default())?;
     // saveRepo's validator: each is what it must be, or the step is refused.
     let found = RepoToSave {
@@ -336,16 +381,17 @@ pub(crate) fn import_with_authority(
 // TS: github.ts:728-773 (importIssuesFor), with importTarget (:700-707)
 fn import_issues_for(ctx: &ActionCtx, id: &str, by: Option<&Caller>) -> AppResult<Value> {
     let c = config(ctx)?;
-    let (installation_id, full_name) = ctx.query(|ctx, r| {
+    let (installation_id, full_name, project) = ctx.query(|ctx, r| {
         let me = agent_member(ctx, r, by)?;
         let (repo, _) = managed_repo(ctx, r, id, me.as_ref())?;
         Ok((
             repo.get("installationId").and_then(Value::as_f64).unwrap_or(f64::NAN),
             str_of(&repo, "fullName").to_owned(),
+            str_of(&repo, "projectId").to_owned(),
         ))
     })?;
     let out = &ctx.app.outbound;
-    let token = installation_token(out, &c, installation_id)?;
+    let token = token_for_project(ctx, &project, &c, installation_id, by)?;
     import_open_issues(
         &full_name,
         |path| Ok(gh(out, path, &token, Init::default())?),
