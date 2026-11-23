@@ -15,8 +15,8 @@ use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::timeout};
 
 pub(super) const ALPN: &[u8] = b"krnl/blob/2";
-/// One maximum window carries 5.625 MiB on the wire.
-pub const ATTACHMENT_WINDOW_PARTS: usize = 24;
+/// One maximum window carries 3.75 MiB on the wire.
+pub const ATTACHMENT_WINDOW_PARTS: usize = 16;
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(150);
 // Keep headroom for controls on the public relay connection while sustaining
 // at least 70% of its measured 45.6 KiB/s bulk ceiling.
@@ -244,10 +244,10 @@ fn selected_relay(conn: &Connection) -> bool {
     conn.paths().iter().any(|path| path.is_selected() && path.is_relay())
 }
 
-/// The relay uses short windows. A larger direct window can overlap its
+/// The relay uses short windows. A full direct window can overlap its
 /// halves without increasing the outstanding payload or the ACK count.
 fn split_point(count: usize) -> usize {
-    if count >= 16 {
+    if count == ATTACHMENT_WINDOW_PARTS {
         count / 2
     } else {
         count
