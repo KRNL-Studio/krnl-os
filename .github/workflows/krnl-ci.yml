@@ -123,21 +123,20 @@ jobs:
           - krnl-sync
           - krnld
           - api-sync
-          - api-lib
+          - api-lib-1
+          - api-lib-2
+          - api-lib-3
+          - api-lib-4
           - api-targets
           - api-test-identities-sync
-          - api-test-identities-lib
-        include:
-          - part: krnl-sync
-            backup-fixture: true
-          - part: api-lib
-            backup-fixture: true
-          - part: api-test-identities-lib
-            backup-fixture: true
+          - api-test-identities-lib-1
+          - api-test-identities-lib-2
+          - api-test-identities-lib-3
+          - api-test-identities-lib-4
     services:
       # The hosted backup tests exercise the Hub service against real Postgres and fake R2.
       postgres:
-        image: ${{ matrix.backup-fixture && 'postgres:17-alpine' || '' }}
+        image: ${{ (matrix.part == 'krnl-sync' || startsWith(matrix.part, 'api-lib-') || startsWith(matrix.part, 'api-test-identities-lib-')) && 'postgres:17-alpine' || '' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports: ['54329:5432']
@@ -151,13 +150,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
-        if: matrix.backup-fixture
+        if: job.services.postgres.id
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - name: Install the Hub backup fixture's packages
-        if: matrix.backup-fixture
+        if: job.services.postgres.id
         working-directory: hub
         run: npm ci
       - name: Read the Rust version
@@ -178,11 +177,30 @@ jobs:
         env:
           PART: ${{ matrix.part }}
         run: |
+          api_lib_shard() {
+            local shard=$1
+            shift
+            local listed
+            local -a names
+            listed=$(cargo test -p krnl-api --lib --locked "$@" -- --list --skip sync) || return
+            # Spread tests from each module across the four jobs, including newer tests.
+            mapfile -t names < <(awk -v shard="$shard" '/: test$/ {
+              if ((n++ % 4) + 1 == shard) {
+                sub(/: test$/, "")
+                print
+              }
+            }' <<< "$listed")
+            if (( ${#names[@]} == 0 )); then
+              echo "No API library tests discovered for shard $shard" >&2
+              return 1
+            fi
+            cargo test -p krnl-api --lib --locked "$@" -- --exact "${names[@]}"
+          }
           case "$PART" in
             krnl-identity) cargo test -p krnl-identity --features testkit --locked --no-fail-fast ;;
             krnl-*|krnld) cargo test -p "$PART" --locked --no-fail-fast ;;
             api-sync) cargo test -p krnl-api --lib --locked -- sync ;;
-            api-lib) cargo test -p krnl-api --lib --locked -- --skip sync ;;
+            api-lib-[1-4]) api_lib_shard "${PART##*-}" ;;
             api-targets)
               result=0
               cargo test -p krnl-api --bins --test '*' --locked --no-fail-fast || result=$?
@@ -190,7 +208,7 @@ jobs:
               exit "$result"
               ;;
             api-test-identities-sync) cargo test -p krnl-api --features test-identities --lib --locked -- sync ;;
-            api-test-identities-lib) cargo test -p krnl-api --features test-identities --lib --locked -- --skip sync ;;
+            api-test-identities-lib-[1-4]) api_lib_shard "${PART##*-}" --features test-identities ;;
             *) exit 2 ;;
           esac
 
