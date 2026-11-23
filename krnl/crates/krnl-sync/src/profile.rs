@@ -44,7 +44,7 @@ mod imported_source;
 pub mod welcome_v2;
 pub use capture::CaptureSnapshot;
 pub use v2::{
-    BlobPublicationFence, MemberAccessChange, ProfilePolicy, PullProgress, RemovalTarget, V2Profile, VerifiedBlobWindow,
+    BlobPolicyFence, MemberAccessChange, ProfilePolicy, PullProgress, RemovalTarget, V2Profile, VerifiedBlobWindow,
 };
 
 pub struct Profile {
@@ -1121,7 +1121,7 @@ impl Profile {
 
 mod v2 {
     mod blob_windows;
-    pub use blob_windows::{BlobPublicationFence, VerifiedBlobWindow};
+    pub use blob_windows::{BlobPolicyFence, VerifiedBlobWindow};
     pub(super) mod removal;
     pub use removal::{MemberAccessChange, RemovalTarget};
 
@@ -1222,7 +1222,14 @@ mod v2 {
         }
 
         /// Durably commit the receiver's complete window before the cumulative ACK.
-        fn stage_blob_window(&self, store: &Store, _state: &State, windows: &[VerifiedBlobWindow<'_>]) -> Result<()> {
+        fn stage_blob_window(
+            &self,
+            store: &Store,
+            _state: &State,
+            windows: &[VerifiedBlobWindow<'_>],
+            fence: &BlobPolicyFence<'_>,
+        ) -> Result<()> {
+            let _guard = fence.guard()?;
             for window in windows {
                 for (index, bytes) in window.parts.iter().enumerate() {
                     let offset = window.offset + (index * BLOB_PART_BYTES) as u64;

@@ -118,6 +118,7 @@ impl SyncHost {
             app: Arc::downgrade(app),
             profile: Arc::downgrade(&profile),
             pending: Mutex::new(Publication::default()),
+            attachment_hashes: Mutex::default(),
         });
         let sync = Arc::new(V2Profile::new(profile.clone(), policy.clone()));
         let host = Arc::new(Self {
@@ -819,6 +820,7 @@ struct Policy {
     app: Weak<App>,
     profile: Weak<Profile>,
     pending: Mutex<Publication>,
+    attachment_hashes: Mutex<std::collections::VecDeque<(String, crate::storage::SyncBlobHash)>>,
 }
 
 #[derive(Default)]
@@ -866,8 +868,9 @@ impl ProfilePolicy for Policy {
         store: &Store,
         state: &State,
         windows: &[krnl_sync::profile::VerifiedBlobWindow<'_>],
+        fence: &krnl_sync::profile::BlobPolicyFence<'_>,
     ) -> Result<()> {
-        self.stage_attachment_window(store, state, windows)
+        self.stage_attachment_window(store, state, windows, fence)
     }
 
     fn stage_blob_part(

@@ -11,12 +11,12 @@ pub struct VerifiedBlobWindow<'a> {
 
 /// Holds a signed state generation until a staged file's metadata transaction
 /// closes. The app acquires it inside the app writer, after private copy and hash.
-pub struct BlobPublicationFence<'a> {
+pub struct BlobPolicyFence<'a> {
     db: &'a SyncDb,
     generation: u64,
 }
 
-impl BlobPublicationFence<'_> {
+impl BlobPolicyFence<'_> {
     pub fn guard(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
         self.db.capture_guard(self.generation)
     }
@@ -123,13 +123,15 @@ impl V2Profile {
         generation: u64,
         targets: &[Target],
     ) -> Result<Vec<Vec<u8>>> {
-        let _gate = self.profile.busy.lock().unwrap();
-        let (state, log) = self.graph()?;
-        let peer = live_peer(&state, remote)?;
         let groups = spans(targets)?;
         let signed =
             groups.iter().map(|span| self.load_blob(span.scope, *span.manifest)).collect::<Result<Vec<_>>>()?;
-        let grants = self.window_claims(&groups, &signed, &state, &log, generation, (peer, Direction::Send))?;
+        let grants = {
+            let _gate = self.profile.busy.lock().unwrap();
+            let (state, log) = self.graph()?;
+            let peer = live_peer(&state, remote)?;
+            self.window_claims(&groups, &signed, &state, &log, generation, (peer, Direction::Send))?
+        };
         self.profile.store.read(|read| {
             let mut result = Vec::with_capacity(targets.len());
             for (group, verified) in groups.iter().zip(grants) {
@@ -152,14 +154,17 @@ impl V2Profile {
         targets: &[Target],
         parts: &[Vec<u8>],
     ) -> Result<()> {
-        let _gate = self.profile.busy.lock().unwrap();
         ensure!(targets.len() == parts.len(), "attachment window has missing parts");
-        let (state, log) = self.graph()?;
-        let peer = live_peer(&state, remote)?;
         let groups = spans(targets)?;
         let signed =
             groups.iter().map(|span| self.load_blob(span.scope, *span.manifest)).collect::<Result<Vec<_>>>()?;
-        let grants = self.window_claims(&groups, &signed, &state, &log, generation, (peer, Direction::Receive))?;
+        let (state, grants) = {
+            let _gate = self.profile.busy.lock().unwrap();
+            let (state, log) = self.graph()?;
+            let peer = live_peer(&state, remote)?;
+            let grants = self.window_claims(&groups, &signed, &state, &log, generation, (peer, Direction::Receive))?;
+            (state, grants)
+        };
         let verified = groups
             .iter()
             .zip(grants)
@@ -173,9 +178,12 @@ impl V2Profile {
                 Ok(VerifiedBlobWindow { blob, offset: group.offset, parts })
             })
             .collect::<Result<Vec<_>>>()?;
-        // The existing profile gate stabilizes the verified graph during this bounded
-        // staging write. The app rechecks each claim under the same app writer.
-        self.policy.stage_blob_window(&self.profile.store, &state, &verified)
+        self.policy.stage_blob_window(
+            &self.profile.store,
+            &state,
+            &verified,
+            &BlobPolicyFence { db: self.db(), generation },
+        )
     }
 
     /// Authorize staged publication using a current signed snapshot, then release
@@ -186,7 +194,7 @@ impl V2Profile {
         peer: DeviceId,
         scope: &Scope,
         hash: Hash32,
-        run: impl FnOnce(&State, &VerifiedBlob<'_>, &BlobPublicationFence<'_>) -> Result<T>,
+        run: impl FnOnce(&State, &VerifiedBlob<'_>, &BlobPolicyFence<'_>) -> Result<T>,
     ) -> Result<T> {
         let signed = self.load_blob(scope, hash)?;
         let db = self.db();
@@ -200,6 +208,6 @@ impl V2Profile {
             self.check_blob_claim(&state, verified.manifest())?;
             (state, verified, generation)
         };
-        run(&state, &verified, &BlobPublicationFence { db, generation })
+        run(&state, &verified, &BlobPolicyFence { db, generation })
     }
 }
