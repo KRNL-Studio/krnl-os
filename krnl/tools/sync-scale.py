@@ -88,8 +88,9 @@ class ScaleCore(Core):
         self.profile.mkdir(exist_ok=True)
         command = [self._binary, "--db", self.db, "--key-hex", self._key, "--device-root-hex", self.device_root,
                    "--port", "0", "--name", f"Scale {self.name}", "--email", f"{self.name}@example.test"]
+        # A local seeder can submit a year's mutations inside one rate-limit window.
         env = {"PATH": os.defpath, "HOME": str(self.profile), "TMPDIR": str(self.profile),
-               "KRNL_SYNC_ROLLOUT": "1", "ATLAS_RPC_LIMIT": "20000", "RUST_LOG": "warn"}
+               "KRNL_SYNC_ROLLOUT": "1", "ATLAS_RPC_LIMIT": "1000000", "RUST_LOG": "warn"}
         if self.fsync_probe:
             library_variable = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
             env[library_variable] = str(self.fsync_probe)
@@ -177,6 +178,17 @@ def opt_in(core):
     core.restart()
 
 
+def enroll_source(core, workspace, record):
+    opt_in(core)
+    started = time.monotonic()
+    record("enrollment_begin")
+    control(core, "create", workspaceId=workspace, deviceName="Source")
+    control(core, "acknowledge_words")
+    if not wait_until(core._timeout, .25, lambda: status(core) == "up_to_date"):
+        raise RuntimeError("source did not reach up_to_date after enrollment")
+    record("enrollment_end", status=status(core), seconds=time.monotonic() - started)
+
+
 def seed(core, size, enabled, record, check_size, on_enrolled):
     core.sign_in(name="Scale Owner")
     workspace = core.rpc("mutation", "workspaces:create", {"name": "Scale Workspace"})
@@ -187,13 +199,7 @@ def seed(core, size, enabled, record, check_size, on_enrolled):
         "properties": [{"id": "title", "name": "Name", "type": "title"}],
     }) for project in projects[:3]]
     if enabled:
-        opt_in(core)
-        record("enrollment_begin")
-        control(core, "create", workspaceId=workspace, deviceName="Source")
-        control(core, "acknowledge_words")
-        if not wait_until(core._timeout, .25, lambda: status(core) == "up_to_date"):
-            raise RuntimeError("source did not reach up_to_date after enrollment")
-        record("enrollment_end", status=status(core))
+        enroll_source(core, workspace, record)
         on_enrolled()
     started = time.monotonic()
     issues, pages = [], []
@@ -244,7 +250,7 @@ def seed(core, size, enabled, record, check_size, on_enrolled):
         if (i + 1) % 25 == 0:
             record("seed_files_progress", count=i + 1, seconds=time.monotonic() - started)
     record("seed_complete", seconds=time.monotonic() - started)
-    return issues, pages
+    return workspace, issues, pages
 
 
 def file_size(path):
@@ -315,16 +321,48 @@ def idle_sample(core):
     if sys.platform.startswith("linux") and core.fsync_probe:
         sent, received = struct.unpack("=QQ", core.network_counters.read_bytes())
         counters.update(network_send_bytes=sent, network_receive_bytes=received)
-    if sys.platform == "darwin":
-        try:
-            sample = subprocess.run(["nettop", "-L", "1", "-n", "-P", "-x", "-J", "bytes_in,bytes_out",
-                                     "-p", str(pid)], capture_output=True, text=True, timeout=5, check=True)
-            header, row = list(csv.reader(sample.stdout.splitlines()))
-            values = dict(zip(header, row))
-            counters.update(network_receive_bytes=int(values["bytes_in"]), network_send_bytes=int(values["bytes_out"]))
-        except (ValueError, KeyError, OSError, subprocess.SubprocessError):
-            pass
     return counters
+
+
+def start_nettop(cores, seconds, path):
+    if sys.platform != "darwin" or seconds < 1:
+        return None
+    # Process totals can fall when a socket closes. Observe deltas each second.
+    command = ["nettop", "-L", str(int(seconds) + 1), "-s", "1", "-n", "-P", "-x", "-d",
+               "-J", "bytes_in,bytes_out"]
+    for core in cores:
+        command.extend(["-p", str(core._process.pid)])
+    try:
+        with path.open("wb") as output:
+            return subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+
+def nettop_deltas(cores, path):
+    names = {str(core._process.pid): core.name for core in cores}
+    totals = {name: {"samples": 0, "network_send_bytes": 0, "network_receive_bytes": 0} for name in names.values()}
+    frame = 0
+    with path.open() as source:
+        for row in csv.reader(source):
+            if row and row[0] == "":
+                frame += 1
+                continue
+            if frame < 2 or len(row) < 3:
+                continue
+            name = names.get(row[0].rsplit(".", 1)[-1])
+            if name is None:
+                continue
+            try:
+                received, sent = map(int, row[1:3])
+            except ValueError:
+                continue
+            if received < 0 or sent < 0:
+                continue
+            totals[name]["samples"] += 1
+            totals[name]["network_send_bytes"] += sent
+            totals[name]["network_receive_bytes"] += received
+    return totals
 
 
 def wait_until(timeout, interval, action):
@@ -363,13 +401,19 @@ def run(args, record):
     a, b = (ScaleCore(name, args) for name in ("source", "peer"))
     probe = ProfileState(args.probe, {})
     record("fixture", requested=vars(size), sync=not args.off, core=args.core.name,
-           history_override=args.history_entries, history_helper=bool(args.history_helper))
+           history_override=args.history_entries, history_helper=bool(args.history_helper),
+           enroll_after_seed=args.enroll_after_seed)
     def check_size():
         if args.cap_bytes:
+            # Leave room for the next RPC batch or file and its WAL before rechecking.
+            reserve = min(64 * 1024 * 1024, args.cap_bytes // 20)
             for core in (a, b):
                 size = sum(path.stat().st_size for path in core.directory.rglob("*") if path.is_file())
-                if size > args.cap_bytes:
-                    raise RuntimeError(f"{core.name} grew to {size} bytes (cap {args.cap_bytes})")
+                if size + reserve > args.cap_bytes:
+                    raise RuntimeError(
+                        f"{core.name} reached {size} bytes, leaving less than {reserve} bytes "
+                        f"for the next write under the {args.cap_bytes}-byte cap"
+                    )
 
     def prepair():
         if not args.pair_before_seed:
@@ -386,7 +430,13 @@ def run(args, record):
         cleanup.callback(b.stop)
         cleanup.callback(a.stop)
         a.start()
-        issues, pages = seed(a, size, not args.off, record, check_size, prepair)
+        workspace, issues, pages = seed(a, size, not args.off and not args.enroll_after_seed, record, check_size, prepair)
+        if args.enroll_after_seed:
+            record("standalone_clean_start", seconds=a.restart(), source_usage=usage(a._process.pid))
+            record("standalone_kill_restart", seconds=a.restart(killed=True), source_usage=usage(a._process.pid))
+            record("standalone_size", disk=disk(a), app=app_counts(probe, a))
+            enroll_source(a, workspace, record)
+            check_size()
         if not args.off and args.history_helper:
             a.stop()
             subprocess.run([args.history_helper, a.db, a.sync_db.parent, str(args.history_entries or size.controls)],
@@ -420,10 +470,13 @@ def run(args, record):
                 raise
             record("pair_accepted", seconds=time.monotonic() - started)
         rows_at = None
+        files_at = None
+        waiting_for_contents = False
+        sample_pages = [pages[index] for index in sorted({0, len(pages) // 2, len(pages) - 1})]
         app = source_app
 
         def fresh_copy():
-            nonlocal seen, seen_counts, rows_at
+            nonlocal seen, seen_counts, rows_at, files_at, waiting_for_contents
             check_size()
             state = status(b)
             if state != seen:
@@ -438,21 +491,32 @@ def run(args, record):
             if rows_at is None and all(counts[key] >= app[key] for key in ("issues", "comments", "docs", "rows")):
                 rows_at = time.monotonic() - started
                 record("first_copy_rows", seconds=rows_at, counts=counts)
-            return (rows_at is not None and counts["stored_files"] >= app["stored_files"]
-                    and counts["stored_bytes"] >= app["stored_bytes"] and state == "up_to_date")
+            if (files_at is None and counts["stored_files"] >= app["stored_files"]
+                    and counts["stored_bytes"] >= app["stored_bytes"]):
+                files_at = time.monotonic() - started
+                record("first_copy_files", seconds=files_at, files=counts["stored_files"], bytes=counts["stored_bytes"])
+            if rows_at is None or files_at is None or state != "up_to_date":
+                return False
+            try:
+                contents = b.batch("action", "knowledge:exportPage", [{"docId": page} for page in sample_pages])
+            except SeedRpcError as error:
+                if error.code != "conflict" or "Document is being initialized" not in str(error):
+                    raise
+                contents = []
+            ready = len(contents) == len(sample_pages) and all("Scale edit 2." in page["markdown"] for page in contents)
+            if not ready and not waiting_for_contents:
+                waiting_for_contents = True
+                record("waiting_for_page_contents", seconds=time.monotonic() - started)
+            return ready
 
         if not wait_until(args.copy_timeout, 2, fresh_copy):
             record("first_copy_timeout", seconds=time.monotonic() - started, counts=app_counts(probe, b),
                    expected=app, status=seen, disk=disk(b), sync=sync_counts(probe, b))
             return
         received = app_counts(probe, b)
-        sample_pages = sorted({0, len(pages) // 2, len(pages) - 1})
-        contents = b.batch("action", "knowledge:exportPage", [{"docId": pages[index]} for index in sample_pages])
-        if any("Scale edit 2." not in page["markdown"] for page in contents):
-            raise RuntimeError("peer does not serve the latest seeded page edits")
         record("first_copy_rows_and_files", seconds=time.monotonic() - started, counts=received,
                revision_history_complete=received["revisions"] >= app["revisions"],
-               expected_revisions=app["revisions"], sampled_page_contents=len(contents))
+               expected_revisions=app["revisions"], sampled_page_contents=len(sample_pages))
         if not wait_until(args.copy_timeout, 1, lambda: status(a) == status(b) == "up_to_date"):
             record("settlement_timeout", source=status(a), peer=status(b))
             return
@@ -477,13 +541,25 @@ def run(args, record):
             return
         for core in (a, b):
             record("settled_size", core=core.name, disk=disk(core), app=app_counts(probe, core), sync=sync_counts(probe, core))
-        baseline = {core.name: idle_sample(core) for core in (a, b)}
+        cores = (a, b)
+        baseline = {core.name: idle_sample(core) for core in cores}
         idle = time.monotonic()
-        time.sleep(args.idle_seconds)
-        idle_end = {core.name: idle_sample(core) for core in (a, b)}
-        elapsed = time.monotonic() - idle
-        record("idle", seconds=elapsed, start=baseline, end=idle_end)
-        time.sleep(max(0, args.hour_seconds - elapsed))
+        nettop_path = args.logs / "idle-network.csv"
+        observer = start_nettop(cores, args.idle_seconds, nettop_path)
+        try:
+            time.sleep(args.idle_seconds)
+            idle_end = {core.name: idle_sample(core) for core in cores}
+            elapsed = time.monotonic() - idle
+        finally:
+            if observer is not None:
+                try:
+                    observer.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    observer.kill()
+                    observer.wait()
+        network = nettop_deltas(cores, nettop_path) if observer is not None else None
+        record("idle", seconds=elapsed, start=baseline, end=idle_end, nettop_deltas=network)
+        time.sleep(max(0, args.hour_seconds - (time.monotonic() - idle)))
         record("hour", usage={core.name: usage(core._process.pid) for core in (a, b)})
 
 def main():
@@ -499,9 +575,13 @@ def main():
     parser.add_argument("--history-entries", type=int, help="override the signed-log target for an independent startup test")
     parser.add_argument("--off", action="store_true")
     parser.add_argument("--start-only", action="store_true")
+    parser.add_argument("--enroll-after-seed", action="store_true",
+                        help="measure an existing standalone workspace's first native baseline and subsequent startup")
     parser.add_argument("--pair-before-seed", action="store_true",
                         help="time bulk sync to an enrolled peer instead of measuring fresh enrollment")
     args = parser.parse_args()
+    if args.enroll_after_seed and (args.off or args.pair_before_seed):
+        parser.error("--enroll-after-seed requires an enabled fixture and cannot pre-pair")
     if args.pair_before_seed and (args.off or args.start_only):
         parser.error("--pair-before-seed requires an enabled two-core run")
     if args.history_entries is not None and (not args.history_helper or args.off):
