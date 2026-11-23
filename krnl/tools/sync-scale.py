@@ -321,16 +321,48 @@ def idle_sample(core):
     if sys.platform.startswith("linux") and core.fsync_probe:
         sent, received = struct.unpack("=QQ", core.network_counters.read_bytes())
         counters.update(network_send_bytes=sent, network_receive_bytes=received)
-    if sys.platform == "darwin":
-        try:
-            sample = subprocess.run(["nettop", "-L", "1", "-n", "-P", "-x", "-J", "bytes_in,bytes_out",
-                                     "-p", str(pid)], capture_output=True, text=True, timeout=5, check=True)
-            header, row = list(csv.reader(sample.stdout.splitlines()))
-            values = dict(zip(header, row))
-            counters.update(network_receive_bytes=int(values["bytes_in"]), network_send_bytes=int(values["bytes_out"]))
-        except (ValueError, KeyError, OSError, subprocess.SubprocessError):
-            pass
     return counters
+
+
+def start_nettop(cores, seconds, path):
+    if sys.platform != "darwin" or seconds < 1:
+        return None
+    # Process totals can fall when a socket closes. Observe deltas each second.
+    command = ["nettop", "-L", str(int(seconds) + 1), "-s", "1", "-n", "-P", "-x", "-d",
+               "-J", "bytes_in,bytes_out"]
+    for core in cores:
+        command.extend(["-p", str(core._process.pid)])
+    try:
+        with path.open("wb") as output:
+            return subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+
+def nettop_deltas(cores, path):
+    names = {str(core._process.pid): core.name for core in cores}
+    totals = {name: {"samples": 0, "network_send_bytes": 0, "network_receive_bytes": 0} for name in names.values()}
+    frame = 0
+    with path.open() as source:
+        for row in csv.reader(source):
+            if row and row[0] == "":
+                frame += 1
+                continue
+            if frame < 2 or len(row) < 3:
+                continue
+            name = names.get(row[0].rsplit(".", 1)[-1])
+            if name is None:
+                continue
+            try:
+                received, sent = map(int, row[1:3])
+            except ValueError:
+                continue
+            if received < 0 or sent < 0:
+                continue
+            totals[name]["samples"] += 1
+            totals[name]["network_send_bytes"] += sent
+            totals[name]["network_receive_bytes"] += received
+    return totals
 
 
 def wait_until(timeout, interval, action):
@@ -373,10 +405,15 @@ def run(args, record):
            enroll_after_seed=args.enroll_after_seed)
     def check_size():
         if args.cap_bytes:
+            # Leave room for the next RPC batch or file and its WAL before rechecking.
+            reserve = min(64 * 1024 * 1024, args.cap_bytes // 20)
             for core in (a, b):
                 size = sum(path.stat().st_size for path in core.directory.rglob("*") if path.is_file())
-                if size > args.cap_bytes:
-                    raise RuntimeError(f"{core.name} grew to {size} bytes (cap {args.cap_bytes})")
+                if size + reserve > args.cap_bytes:
+                    raise RuntimeError(
+                        f"{core.name} reached {size} bytes, leaving less than {reserve} bytes "
+                        f"for the next write under the {args.cap_bytes}-byte cap"
+                    )
 
     def prepair():
         if not args.pair_before_seed:
@@ -504,13 +541,25 @@ def run(args, record):
             return
         for core in (a, b):
             record("settled_size", core=core.name, disk=disk(core), app=app_counts(probe, core), sync=sync_counts(probe, core))
-        baseline = {core.name: idle_sample(core) for core in (a, b)}
+        cores = (a, b)
+        baseline = {core.name: idle_sample(core) for core in cores}
         idle = time.monotonic()
-        time.sleep(args.idle_seconds)
-        idle_end = {core.name: idle_sample(core) for core in (a, b)}
-        elapsed = time.monotonic() - idle
-        record("idle", seconds=elapsed, start=baseline, end=idle_end)
-        time.sleep(max(0, args.hour_seconds - elapsed))
+        nettop_path = args.logs / "idle-network.csv"
+        observer = start_nettop(cores, args.idle_seconds, nettop_path)
+        try:
+            time.sleep(args.idle_seconds)
+            idle_end = {core.name: idle_sample(core) for core in cores}
+            elapsed = time.monotonic() - idle
+        finally:
+            if observer is not None:
+                try:
+                    observer.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    observer.kill()
+                    observer.wait()
+        network = nettop_deltas(cores, nettop_path) if observer is not None else None
+        record("idle", seconds=elapsed, start=baseline, end=idle_end, nettop_deltas=network)
+        time.sleep(max(0, args.hour_seconds - (time.monotonic() - idle)))
         record("hour", usage={core.name: usage(core._process.pid) for core in (a, b)})
 
 def main():
