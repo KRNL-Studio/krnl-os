@@ -59,6 +59,15 @@ pub(super) enum Role {
 }
 
 impl Role {
+    pub(super) fn signed(self) -> krnl_identity::Role {
+        match self {
+            Self::Owner => krnl_identity::Role::Owner,
+            Self::Admin => krnl_identity::Role::Admin,
+            Self::Member => krnl_identity::Role::Member,
+            Self::Guest => krnl_identity::Role::Guest,
+        }
+    }
+
     pub(super) fn name(self) -> &'static str {
         match self {
             Role::Owner => "owner",
@@ -521,13 +530,7 @@ pub(crate) fn validate_role_batch<T>(
 ) -> AppResult<(Value, Vec<T>)> {
     let mut changes = Vec::new();
     let reply = role_batch(ctx, w, a, |me, target, to| {
-        let role = match to {
-            Role::Owner => krnl_identity::Role::Owner,
-            Role::Admin => krnl_identity::Role::Admin,
-            Role::Member => krnl_identity::Role::Member,
-            Role::Guest => krnl_identity::Role::Guest,
-        };
-        let planned = select(target, role)?;
+        let planned = select(target, to.signed())?;
         apply_role_for(ctx, w, me, target, to)?;
         changes.push(planned);
         Ok(())
@@ -638,7 +641,7 @@ pub(crate) fn set_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Rol
     apply_role_for(ctx, w, me, target, to)
 }
 
-fn apply_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Role) -> AppResult<()> {
+pub(super) fn apply_role_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc, to: Role) -> AppResult<()> {
     let decider = decider_over(ctx, w, me, target, "Only an owner or admin can change roles")?;
     if (to == Role::Owner || role(target) == "owner") && role(&decider) != "owner" {
         return Err(forbidden("Only an owner can make or unmake owners"));
@@ -666,7 +669,7 @@ pub(crate) fn set_access_for(
     apply_access_for(ctx, w, me, target, project_id, perms)
 }
 
-fn apply_access_for(
+pub(super) fn apply_access_for(
     ctx: &Ctx,
     w: &Write,
     me: &Doc,

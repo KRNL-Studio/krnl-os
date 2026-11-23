@@ -18,6 +18,8 @@ use super::{
 use crate::rpc::Ctx;
 use crate::App;
 
+pub(crate) mod agent;
+
 const PENDING: &str = "sync:pending-policy-receipt/1";
 const RESOURCE: &[u8] = b"workspace-policy/1";
 
@@ -101,6 +103,68 @@ struct Pending {
     pin: AuthorityPin,
     operation: Hash32,
     effect: Effect,
+}
+
+/// Accepted targets let a replay recheck owner-only authority without treating
+/// an already-skipped owner in the requested list as a successful change.
+#[derive(Serialize, Deserialize)]
+pub(super) struct PermissionReply {
+    result: Value,
+    targets: Vec<UserId>,
+    owner_required: bool,
+}
+
+impl PermissionReply {
+    pub(super) fn new(result: Value, targets: Vec<UserId>, owner_required: bool) -> Self {
+        Self { result, targets, owner_required }
+    }
+
+    pub(super) fn authorized(self, state: &State, role: Role) -> Result<Value> {
+        ensure!(
+            role == Role::Owner
+                || (!self.owner_required
+                    && !self
+                        .targets
+                        .iter()
+                        .any(|user| state.member(user).is_some_and(|member| member.role == Role::Owner))),
+            AppError::forbidden()
+        );
+        Ok(self.result)
+    }
+}
+
+fn policy_command(
+    pin: AuthorityPin,
+    person: UserId,
+    op: Option<&str>,
+    path: &str,
+    canonical: &Value,
+) -> Result<(Hash32, Command<'static>)> {
+    let claimant = person.0 .0;
+    let operation = if let Some(op) = op {
+        Hash32::of(&serde_json::to_vec(&(RESOURCE, pin.workspace, claimant, op))?)
+    } else {
+        Hash32(rand::random())
+    };
+    let command = Command {
+        request: operation.0[..16].try_into().expect("policy request ID"),
+        claimant,
+        intent: Hash32::of(&serde_json::to_vec(&(RESOURCE, path, canonical))?).0,
+        resource: RESOURCE,
+        action: Action::Control,
+    };
+    Ok((operation, command))
+}
+
+fn save_plan(app: &App, command: &Command<'_>, pending: Pending, reply: Value) -> Result<Value> {
+    app.store.write(|w| {
+        let receipt = w.execute_authority(pending.pin, command, |w, _| {
+            w.conn()
+                .execute("insert into meta (key,value) values (?1,?2)", (PENDING, serde_json::to_string(&pending)?))?;
+            Ok(reply)
+        })?;
+        Ok(receipt.reply.result)
+    })
 }
 
 fn refused(error: anyhow::Error) -> AppError {
@@ -241,22 +305,10 @@ impl SyncHost {
                 ensure!(pin.device == local.0 .0 && pin.epoch == epoch, authority_unavailable());
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?.card.device;
                 let caller = app.store.read(|r| authorize(r, state, device, workspace, intent, &args))?;
-                let claimant = caller.person.0 .0;
-                let operation = if let Some(op) = op {
-                    Hash32::of(&serde_json::to_vec(&(RESOURCE, pin.workspace, claimant, op))?)
-                } else {
-                    Hash32(rand::random())
-                };
-                let command = Command {
-                    request: operation.0[..16].try_into().expect("policy request ID"),
-                    claimant,
-                    intent: Hash32::of(&serde_json::to_vec(&(RESOURCE, intent.path(), &args))?).0,
-                    resource: RESOURCE,
-                    action: Action::Control,
-                };
+                let (operation, command) = policy_command(pin, caller.person, op, intent.path(), &args)?;
                 let answer = |reply| {
                     if matches!(intent, PolicyIntent::RoleMany) {
-                        serde_json::from_value::<bulk_roles::SavedReply>(reply)?.authorized(state, caller.role)
+                        serde_json::from_value::<PermissionReply>(reply)?.authorized(state, caller.role)
                     } else {
                         Ok(reply)
                     }
@@ -268,16 +320,7 @@ impl SyncHost {
                     legacy_receipt(app, state, &caller, intent.path(), op)?;
                 }
                 let (effect, reply) = self.plan_policy_change(app, state, &caller, intent, args, operation)?;
-                app.store.write(|w| {
-                    let receipt = w.execute_authority(pin, &command, |w, _| {
-                        w.conn().execute(
-                            "insert into meta (key,value) values (?1,?2)",
-                            (PENDING, serde_json::to_string(&Pending { pin, operation, effect })?),
-                        )?;
-                        Ok(reply)
-                    })?;
-                    answer(receipt.reply.result)
-                })
+                answer(save_plan(app, &command, Pending { pin, operation, effect }, reply)?)
             })
             .map_err(refused)
     }

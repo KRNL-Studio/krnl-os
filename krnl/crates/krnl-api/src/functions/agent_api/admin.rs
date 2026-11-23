@@ -17,7 +17,9 @@ use crate::functions::colors::pick_color;
 use crate::functions::database_shared::ordered_keys;
 use crate::functions::js::{js_slice, js_trim, truthy};
 use crate::functions::knowledge::agent::knowledge_enum;
-use crate::functions::members::{remove_member_for, set_access_for, set_role_for, Role};
+use crate::functions::members::{
+    apply_access_for, apply_role_for, remove_member_for, set_access_for, set_role_for, Role,
+};
 use crate::functions::project_keys::{insert_project, NewProject, KEY_MAX};
 use crate::functions::projects::{update_project_for, ProjectPatch};
 use crate::functions::rooms::{create_code_for, list_codes_for, normalise_room_code, revoke_code_for, CreateCodeArgs};
@@ -240,14 +242,55 @@ pub(super) fn invite_revoke(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verifi
 
 // TS: hub/convex/agentApi.ts:2400 (member_role)
 pub(super) fn member_role(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let (_, reply) = role_change(ctx, w, me, a, false)?;
+    Ok(plain(reply))
+}
+
+pub(crate) enum SignedMemberChange {
+    Role { target: Doc, role: krnl_identity::Role },
+    Access { target: Doc, project: Option<String>, before: Perms, after: Perms },
+}
+
+pub(crate) fn trial_member_policy(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    action: &str,
+    args: &Value,
+) -> AppResult<(SignedMemberChange, Value)> {
+    let args = super::args_of(args);
+    match action {
+        "member_role" => role_change(ctx, w, me, &args, true),
+        "member_access" => access_change(ctx, w, me, &args, true),
+        _ => unreachable!("registered member policy action"),
+    }
+}
+
+fn role_change(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, signed_trial: bool) -> AppResult<(SignedMemberChange, Value)> {
     let target = other_member(w, me, a)?;
     let role = role_arg(a, &ROLES)?.ok_or_else(|| bad(format!("role is required: one of {}", ROLES.join(", "))))?;
-    set_role_for(ctx, w, me, &target, role)?;
-    Ok(plain(json!({ "member": target["name"], "role": role.name() })))
+    if signed_trial {
+        apply_role_for(ctx, w, me, &target, role)?;
+    } else {
+        set_role_for(ctx, w, me, &target, role)?;
+    }
+    let reply = json!({ "member": target["name"], "role": role.name() });
+    Ok((SignedMemberChange::Role { target, role: role.signed() }, reply))
 }
 
 // TS: hub/convex/agentApi.ts:2409 (member_access)
 pub(super) fn member_access(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let (_, reply) = access_change(ctx, w, me, a, false)?;
+    Ok(plain(reply))
+}
+
+fn access_change(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &Args,
+    signed_trial: bool,
+) -> AppResult<(SignedMemberChange, Value)> {
     let target = other_member(w, me, a)?;
     let project = project_for(ctx, w, me, optional_ref(a, "project", TEXT_MAX)?)?;
     let Some(asked) = a.get("perms") else {
@@ -259,8 +302,13 @@ pub(super) fn member_access(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verifi
             .map(|g| Perms::of(&g["perms"]))
             .transpose()
     };
-    let perms = if asked.is_null() { None } else { Some(perms_arg(a, "perms", grant_of()?.unwrap_or(Perms::NONE))?) };
-    set_access_for(ctx, w, me, &target, project_id, perms)?;
+    let before = if signed_trial || !asked.is_null() { grant_of()?.unwrap_or(Perms::NONE) } else { Perms::NONE };
+    let perms = if asked.is_null() { None } else { Some(perms_arg(a, "perms", before)?) };
+    if signed_trial {
+        apply_access_for(ctx, w, me, &target, project_id, perms)?;
+    } else {
+        set_access_for(ctx, w, me, &target, project_id, perms)?;
+    }
     let effective = granted_perms(w, &target, project_id)?;
     let grant = grant_of()?;
     let wider: Vec<&str> = if let (Some(_), Some(grant)) = (&project, grant) {
@@ -269,13 +317,19 @@ pub(super) fn member_access(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verifi
         Vec::new()
     };
     let mut out = json!({ "member": target["name"], "grant": grant, "perms": effective });
-    if let Some(project) = project {
+    if let Some(project) = &project {
         out["project"] = project["name"].clone();
     }
     if !wider.is_empty() {
         out["note"] = json!(format!("Their workspace-wide access is wider for {}, so that counts here too. Change it with member_access and no project.", wider.join(", ")));
     }
-    Ok(plain(out))
+    let change = SignedMemberChange::Access {
+        target,
+        project: project_id.map(str::to_owned),
+        before,
+        after: grant.unwrap_or(Perms::NONE),
+    };
+    Ok((change, out))
 }
 
 // TS: hub/convex/agentApi.ts:2432 (member_remove)

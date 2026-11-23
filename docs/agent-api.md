@@ -837,6 +837,7 @@ Change someone's role: owner, admin, member or guest. Only an owner makes or unm
 | --- | --- | --- | --- |
 | `member` | string | yes | A name or member id. |
 | `role` | `owner` or `admin` or `member` or `guest` | yes |  |
+| `operationId` | string | no | A stable operation ID for retrying the same signed membership change. |
 
 ## member_access
 
@@ -847,6 +848,7 @@ Set what someone can do in a project, or across the workspace with no project. L
 | `member` | string | yes | A name or member id. |
 | `project` | string | no |  |
 | `perms` | object or null | yes | Levels for chat, issues, docs, boards and agents: each none, view, comment or edit. |
+| `operationId` | string | no | A stable operation ID for retrying the same signed membership change. |
 
 ## member_remove
 

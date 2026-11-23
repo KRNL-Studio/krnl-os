@@ -180,18 +180,7 @@ fn draft_access(
         let (_, user_row) = human_target(w, workspace, &args)?;
         let user = signed_user(state, &user_row)?;
         let after = find_grant(w, member_id, project)?.map(|row| Perms::of(&row["perms"])).transpose()?;
-        let perms = after.unwrap_or(Perms::NONE);
-        ensure!(
-            before.unwrap_or(Perms::NONE).agents == perms.agents,
-            AppError::app("unavailable", "Shared agent access has no signed scope")
-        );
-        let levels = levels(perms)?;
-        let mut grants = role_grants(state, user);
-        if let Some(project) = project {
-            grants.projects.insert(project.to_owned(), levels);
-        } else {
-            grants.workspace = Some(levels);
-        }
+        let grants = changed_grants(state, user, project, before.unwrap_or(Perms::NONE), after.unwrap_or(Perms::NONE))?;
         Ok((user, None, grants))
     })
 }
@@ -242,6 +231,16 @@ pub(super) fn plan(
     } else {
         draft_access(state, ctx, workspace, actor, args)?
     };
+    finish_plan(state, ctx, user, role, grants)
+}
+
+fn finish_plan(
+    state: &State,
+    ctx: &Ctx,
+    user: UserId,
+    role: Option<Role>,
+    grants: MemberGrants,
+) -> Result<MemberPolicy> {
     let member = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?;
     let after = role.unwrap_or(member.role);
     check_authority_role(state, user, member.role, after)?;
@@ -297,4 +296,64 @@ pub(super) fn project(w: &Write, state: &State, workspace: &str, member: &str, u
         }
     }
     Ok(true)
+}
+
+pub(super) fn plan_agent_policy(
+    state: &State,
+    ctx: &Ctx,
+    actor: &str,
+    agent: &Doc,
+    action: &str,
+    args: &Value,
+) -> Result<(MemberPolicy, super::policy_commands::PermissionReply)> {
+    use crate::functions::agent_api::{self, SignedMemberChange};
+
+    let (change, result) =
+        trial_member_change(ctx, actor, |w| Ok(agent_api::trial_member_policy(ctx, w, agent, action, args)?))?;
+    let principal = |target: &Doc| {
+        let row = target["userId"]
+            .as_str()
+            .ok_or_else(|| AppError::app("unavailable", "This member has no signed principal"))?;
+        signed_user(state, row)
+    };
+    let (user, role, grants, targets, owner_required) = match change {
+        SignedMemberChange::Role { target, role } => {
+            let user = principal(&target)?;
+            let before = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?.role;
+            (
+                user,
+                (before != role).then_some(role),
+                role_grants(state, user),
+                vec![user],
+                before == Role::Owner || role == Role::Owner,
+            )
+        }
+        SignedMemberChange::Access { target, project, before, after } => {
+            let user = principal(&target)?;
+            let grants = changed_grants(state, user, project.as_deref(), before, after)?;
+            (user, None, grants, Vec::new(), false)
+        }
+    };
+    Ok((
+        finish_plan(state, ctx, user, role, grants)?,
+        super::policy_commands::PermissionReply::new(result, targets, owner_required),
+    ))
+}
+
+fn changed_grants(
+    state: &State,
+    user: UserId,
+    project: Option<&str>,
+    before: Perms,
+    after: Perms,
+) -> Result<MemberGrants> {
+    ensure!(before.agents == after.agents, AppError::app("unavailable", "Shared agent access has no signed scope"));
+    let levels = levels(after)?;
+    let mut grants = role_grants(state, user);
+    if let Some(project) = project {
+        grants.projects.insert(project.to_owned(), levels);
+    } else {
+        grants.workspace = Some(levels);
+    }
+    Ok(grants)
 }
