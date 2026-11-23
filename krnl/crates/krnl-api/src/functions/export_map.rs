@@ -46,6 +46,8 @@ pub(crate) static MAP: &[Entry] = &[
     Entry { table: "releaseFeeds", rule: Rule::Open { workspace: true, personal: false, never: &[] } },
     Entry { table: "releaseFeedQueue", rule: Rule::Skip("changes on their way to what changed?, which GitHub and what changed? both keep") },
     Entry { table: "releaseSends", rule: Rule::Skip("tries on their way to what changed?, each gone within two minutes") },
+    Entry { table: "githubReleaseReceipts", rule: Rule::Skip("internal GitHub release delivery receipts") },
+    Entry { table: "releaseCommandAttempts", rule: Rule::Skip("private provider command attempts and replies") },
     Entry { table: "githubLinks", rule: Rule::Open { workspace: true, personal: false, never: &[] } },
     Entry { table: "githubStrays", rule: Rule::Skip("a pull request GitHub sent from a repository no project is connected to; GitHub has it") },
     Entry { table: "githubProposals", rule: Rule::Skip("suggestions from GitHub waiting for a person to accept or dismiss; GitHub has the pull requests") },
