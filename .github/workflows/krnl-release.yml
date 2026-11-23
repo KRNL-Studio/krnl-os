@@ -73,7 +73,7 @@ jobs:
   releases-token:
     name: releases token
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - name: Check the token may publish in the releases repository
         env:
@@ -89,7 +89,7 @@ jobs:
   ui:
     if: ${{ !github.event.deleted }}
     name: build (UI)
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -118,7 +118,7 @@ jobs:
     needs: ui
     # Ubuntu 22.04, so the packages need no newer system libraries than 22.04 has, and run there and
     # on everything since.
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: [self-hosted, linux, x64, krnl-2204]
     # The packages' artifact by ID, for the jobs that open, sign and publish them: they take exactly
     # what this job uploaded, and fail if it is gone, never another artifact uploaded under its name.
     outputs:
@@ -424,11 +424,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { package: deb, os: blacksmith-2vcpu-ubuntu-2204 }
-          - { package: deb, os: blacksmith-2vcpu-ubuntu-2404 }
-          - { package: deb, os: blacksmith-2vcpu-ubuntu-2604 }
-          - { package: appimage, os: blacksmith-2vcpu-ubuntu-2404 }
-    runs-on: ${{ matrix.os }}
+          - { package: deb, os: blacksmith-2vcpu-ubuntu-2204, runner: krnl-2204 }
+          - { package: deb, os: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
+          - { package: deb, os: blacksmith-2vcpu-ubuntu-2604, runner: krnl-2604 }
+          - { package: appimage, os: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
+    runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
     steps:
       - uses: actions/checkout@v4
         with:
@@ -603,7 +603,7 @@ jobs:
   update-linux:
     name: update (appimage, blacksmith-2vcpu-ubuntu-2404)
     needs: linux
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -672,7 +672,7 @@ jobs:
     name: sign
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
     needs: [linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, update-mac]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     # The signatures' artifact by ID, for publish.
     outputs:
       signatures: ${{ steps.signatures.outputs.artifact-id }}
@@ -743,7 +743,7 @@ jobs:
     name: publish
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
     needs: [releases-token, linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, update-mac, sign]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     # Both publish jobs write the public repository's main branch. Let one finish before the other
     # switches its channel. GitHub keeps one waiting job, so finish the pair before pushing more tags.
     concurrency:
@@ -825,7 +825,7 @@ jobs:
     name: update from the release (appimage, blacksmith-2vcpu-ubuntu-2404)
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
     needs: publish
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - uses: actions/checkout@v4
         with:

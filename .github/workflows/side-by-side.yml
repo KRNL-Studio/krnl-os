@@ -53,17 +53,8 @@ jobs:
   side-by-side:
     name: side-by-side (G1)
     # Four cores: the core's build, and then today's backend (Vite and its server) beside krnl-serve.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     timeout-minutes: 45
-    services:
-      # The test Postgres the verify skill expects (hub/AGENTS.md), as Hub CI's tests have it.
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ['54329:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
     env:
       ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
     steps:
@@ -72,6 +63,9 @@ jobs:
           persist-credentials: false
           # Two commits, so the gate can read the list of known differences as it was before.
           fetch-depth: 2
+      - name: Start the guest's PostgreSQL 17
+        working-directory: .
+        run: bash .github/ci/postgres.sh start
       - name: Read the Rust version
         id: rust
         working-directory: krnl
@@ -214,3 +208,7 @@ jobs:
           path: ${{ runner.temp }}/side-by-side-report/
           if-no-files-found: warn
           retention-days: 14
+      - name: Stop PostgreSQL
+        if: always()
+        working-directory: .
+        run: bash .github/ci/postgres.sh stop

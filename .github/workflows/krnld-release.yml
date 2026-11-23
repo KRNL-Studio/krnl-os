@@ -58,7 +58,7 @@ jobs:
   releases-token:
     name: releases token
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - name: Check the token may publish in the releases repository
         env:
@@ -78,10 +78,10 @@ jobs:
       matrix:
         include:
           # Ubuntu 22.04, so krnld needs no newer C library than 22.04 has, and runs there and on
-          # everything since. Each on a machine of its own kind, so the build is native and can run.
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-4vcpu-ubuntu-2204 }
-          - { target: aarch64-unknown-linux-gnu, os: blacksmith-4vcpu-ubuntu-2204-arm }
-    runs-on: ${{ matrix.os }}
+          # everything since. Cross-build arm64 against Jammy's sysroot and check it with QEMU.
+          - { target: x86_64-unknown-linux-gnu, runner: krnl-2204 }
+          - { target: aarch64-unknown-linux-gnu, runner: krnl-2204 }
+    runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
     env:
       TARGET: ${{ matrix.target }}
     defaults: &build_defaults
@@ -113,13 +113,21 @@ jobs:
           workspaces: krnl
           key: ${{ env.TARGET }}
       - name: Build krnld
-        run: cargo build --release --locked -p krnld --target "$TARGET"
+        run: |
+          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          fi
+          cargo build --release --locked -p krnld --target "$TARGET"
       - name: Pack it
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           built="target/$TARGET/release"
-          says=$("$built/krnld" version)
+          exe=("$built/krnld")
+          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
+            exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+          fi
+          says=$("${exe[@]}" version)
           [ "$says" = "krnld $VERSION" ] || { echo "the build says \"$says\", not krnld $VERSION"; exit 1; }
           mkdir -p "$RUNNER_TEMP/out"
           archive="$RUNNER_TEMP/out/krnld-$VERSION-$TARGET.tar.gz"
@@ -172,7 +180,7 @@ jobs:
     name: sign
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [build, build-mac-arm64, build-mac-intel, check, check-mac-arm64, check-mac-intel]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -216,9 +224,8 @@ jobs:
   # Each archive on a clean runner of its kind, with nothing of the build. Its krnld is read out of
   # it as krnld's update reads it (krnld-archive.mjs: one POSIX tar member, krnld, with nothing in
   # it a tar reader could read differently), the system's tar must find the same, and that krnld
-  # runs and says its version. Linux on each Ubuntu since
-  # 22.04 that Blacksmith has, as GitHub's own Linux runners are refused while the organisation's
-  # billing is stuck (6 Nov 2026).
+  # runs and says its version. Check the supported Ubuntu releases, including the arm64 archives
+  # under QEMU with the target Ubuntu release's arm64 libc.
   check:
     name: run (${{ matrix.target }}, ${{ matrix.os }})
     needs: &release_builds [build, build-mac-arm64, build-mac-intel]
@@ -229,12 +236,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204 }
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404 }
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2604 }
-          - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204-arm }
-          - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404-arm }
-    runs-on: ${{ matrix.os }}
+          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204, runner: krnl-2204 }
+          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
+          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2604, runner: krnl-2604 }
+          - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204-arm, runner: krnl-2204 }
+          - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404-arm, runner: krnl-2404 }
+    runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
     env:
       TARGET: ${{ matrix.target }}
     steps: &check_steps
@@ -270,7 +277,11 @@ jobs:
             want=${TARGET%%-*}; [ "$want" = aarch64 ] && want=arm64
             [ "$(lipo -archs unpacked/krnld)" = "$want" ] || { echo "krnld holds $(lipo -archs unpacked/krnld), not $want"; exit 1; }
           fi
-          says=$(unpacked/krnld version)
+          exe=(unpacked/krnld)
+          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
+            exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+          fi
+          says=$("${exe[@]}" version)
           [ "$says" = "krnld $version" ] || { echo "krnld says \"$says\", not krnld $version"; exit 1; }
           echo "$says"
 
@@ -299,7 +310,7 @@ jobs:
   release-files:
     if: ${{ !github.event.deleted }}
     name: release files (test)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -323,7 +334,7 @@ jobs:
     name: publish
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [releases-token, build, build-mac-arm64, build-mac-intel, sign, check, check-mac-arm64, check-mac-intel, release-files]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     # Shares the group in krnl-release.yml because both jobs write the same branch.
     concurrency:
       group: krnl-os-releases-publish

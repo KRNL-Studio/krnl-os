@@ -61,7 +61,7 @@ jobs:
   core-checks:
     name: core checks (fmt, clippy)
     if: github.event.action != 'labeled'
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
         working-directory: krnl
@@ -104,7 +104,7 @@ jobs:
   core-tests:
     name: core tests
     if: github.event.action != 'labeled'
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
         working-directory: krnl
@@ -140,7 +140,7 @@ jobs:
     name: core (fmt, clippy, test)
     if: ${{ always() && github.event.action != 'labeled' }}
     needs: [core-checks, core-tests]
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     steps:
       - name: Require all core checks and tests
         env:
@@ -154,7 +154,7 @@ jobs:
   desktop:
     name: desktop shell (clippy)
     if: github.event.action != 'labeled'
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
         working-directory: krnl
@@ -205,7 +205,8 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
       (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-15
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: krnl
@@ -239,7 +240,8 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
       (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
-    runs-on: blacksmith-2vcpu-windows-2025
+    runs-on: windows-2025
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: krnl
