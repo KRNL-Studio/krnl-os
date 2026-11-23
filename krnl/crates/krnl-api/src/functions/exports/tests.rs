@@ -977,11 +977,7 @@ fn export_map_covers_every_table_and_exact_scope_and_reachability() {
     let hosted_order: Vec<_> = next_entry.captures_iter(source).map(|m| m.get(1).unwrap().as_str()).collect();
     let export_order: Vec<_> = export_map::MAP.iter().map(|e| e.table).collect();
     assert_eq!(export_order, hosted_order);
-    let purge_order: Vec<_> = export_order
-        .into_iter()
-        .filter(|table| !matches!(*table, "githubReleaseReceipts" | "releaseCommandAttempts"))
-        .collect();
-    assert_eq!(purge_order, super::super::purge::ORDER);
+    assert_eq!(export_order, super::super::purge::ORDER);
     let quoted = regex::Regex::new(r"'([^']*)'").unwrap();
     for e in export_map::MAP {
         let needle = format!("  {}: {{", e.table);
