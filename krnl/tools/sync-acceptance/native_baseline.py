@@ -6,7 +6,7 @@ import json
 from urllib.parse import urlsplit
 
 from app_cases import editor_insert
-from support import H1, attach_pair, eventually, provision, require
+from support import Failure, H1, attach_pair, eventually, provision, require
 
 
 CHECK = "sync turns on for a workspace that already holds every kind of content, and the second device gets all of it"
@@ -156,15 +156,19 @@ def native_populated_workspace(run):
 
         owner, _, _, person, _ = provision(harness, before_create=before_create)
         attach_pair(harness, source, receiver, owner, person)
-        rpc = lambda kind, path, **args: read(receiver, kind, path, **args)
         missing = []
 
-        def received(_left):
-            missing[:] = missing_content(rpc, lambda storage: download(receiver, storage), baseline)
+        def preserved(_left):
+            missing[:] = [
+                f"{core.name}: {item}"
+                for core in (source, receiver)
+                for item in missing_content(lambda kind, path, **args: read(core, kind, path, **args),
+                                            lambda storage: download(core, storage), baseline)
+            ]
             return not missing
 
         try:
-            eventually("paired device to read the populated workspace", received, harness.timeout)
+            eventually("both devices to read the populated workspace after enrollment", preserved, harness.timeout)
         except Failure as error:
             raise Failure(f"{error}. Missing pre-enrollment content: {missing}") from error
         return "source and paired receiver read every recorded content item and the exact 32 KiB attachment"
