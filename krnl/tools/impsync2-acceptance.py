@@ -211,14 +211,16 @@ def two_archives(run, selected):
 
 def older_device(run):
     first, second = load(run, "first"), load(run, "second")
-    with run.native() as harness:
+    launcher = run.root / "older-core"
+    launcher.write_text(f'#!/bin/sh\nKRNL_SYNC_ROLLOUT=1 exec {shlex.quote(str(run.args.older_core))} "$@"\n')
+    launcher.chmod(0o700)
+
+    def start_old_receiver(core):
+        if core.name == "b":
+            core._binary = launcher
+
+    with run.native(prepare=start_old_receiver) as harness:
         a, b = harness.a, harness.b
-        harness.stop(b)
-        launcher = run.root / "older-core"
-        launcher.write_text(f'#!/bin/sh\nKRNL_SYNC_ROLLOUT=1 exec {shlex.quote(str(run.args.older_core))} "$@"\n')
-        launcher.chmod(0o700)
-        b._binary = launcher
-        harness.restart(b)
         import_archives(harness, a, run.args.import_tool, *(
             (run.args.import_fixture / f"{name}.jsonl.gz", fixture) for name, fixture in (("first", first), ("second", second))
         ))

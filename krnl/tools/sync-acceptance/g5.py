@@ -16,7 +16,7 @@ import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
-from native_baseline import FILE_BYTES, FILE_MARKER, READBACK_INTERVAL, missing_content, populate
+from native_baseline import READBACK_INTERVAL, missing_content, populate
 from release import ANSI, PULL_PATH, committed_paths, supplied_path_logs
 from support import Failure
 
@@ -376,8 +376,8 @@ class Scenario:
         def prepare_baseline():
             self.baseline = populate(
                 a.rpc, self.workspace, self.project, checkin,
-                lambda doc: a.request("upload", doc=doc, size=FILE_BYTES, marker=FILE_MARKER,
-                                      timeout=self.args.blob_timeout),
+                lambda doc, size, marker: a.request("upload", doc=doc, size=size, marker=marker,
+                                                    timeout=self.args.blob_timeout),
                 timeout=timeout,
             )
             missing = missing_content(a.rpc, lambda storage: a.request("download", storage=storage), self.baseline)
@@ -460,8 +460,9 @@ class Scenario:
                          interval=READBACK_INTERVAL)
                 except CheckError as error:
                     raise CheckError(f"{error}. Missing pre-enrollment content: {missing}") from error
-                return {"content_checks": len(self.baseline["probes"]) + 1,
-                        "attachment_sha256": self.baseline["attachment"]["sha256"]}
+                attachments = self.baseline["attachments"]
+                return {"content_checks": len(self.baseline["probes"]) + len(attachments),
+                        "attachments": attachments}
 
             self.check("populated workspace replica", replica)
             return

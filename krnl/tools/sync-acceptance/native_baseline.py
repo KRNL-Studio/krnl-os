@@ -10,10 +10,9 @@ from support import Failure, H1, attach_pair, eventually, provision, require
 
 
 CHECK = "sync turns on for a workspace that already holds every kind of content, and the second device gets all of it"
-FILE_MARKER = "pre-existing-attachment"
-FILE_BYTES = 32 * 1024
+ATTACHMENTS = ((32 * 1024, "pre-existing-small-file"), (960 * 1024 + 17, "pre-existing-multichunk-file"))
 PAGE = {"numItems": 20, "cursor": None}
-# Each complete readback makes 12 RPCs per core. Keep it within the app request budget.
+# Each complete readback makes 13 RPCs per core. Keep it within the app request budget.
 READBACK_INTERVAL = 1.0
 
 
@@ -55,7 +54,7 @@ def populate(rpc, workspace, project, checkin, upload, *, timeout):
     require(host, "the fixture host was not visible before enrollment")
     agent = rpc("mutation", "agents:createAgent", workspaceId=workspace, name=names["agent"], hostId=host,
                 instructions="Ordinary saved agent instructions")
-    attachment = upload(doc)
+    attachments = [dict(upload(doc, size, marker), marker=marker) for size, marker in ATTACHMENTS]
     probes = [
         ("workspace, project and folder", "workspaces:get", {"workspaceId": workspace},
          (workspace, project, folder, names["folder"])),
@@ -69,9 +68,10 @@ def populate(rpc, workspace, project, checkin, upload, *, timeout):
         ("chat message", "messages:list", {"channelId": channel, "paginationOpts": PAGE},
          (message, names["chat message"])),
         ("standing agent", "members:list", {"workspaceId": workspace}, (agent, names["agent"])),
-        ("attachment claim", "filesAccess:list", {"docId": doc}, (attachment["file"], FILE_MARKER)),
+        ("attachment claims", "filesAccess:list", {"docId": doc},
+         tuple(marker for receipt in attachments for marker in (receipt["file"], receipt["marker"]))),
     ]
-    return {"probes": probes, "attachment": attachment}
+    return {"probes": probes, "attachments": attachments}
 
 
 def missing_content(rpc, download, baseline):
@@ -81,17 +81,16 @@ def missing_content(rpc, download, baseline):
         data = json.dumps(rpc(kind, path, **arguments))
         if not all(marker in data for marker in markers):
             missing.append(name)
-    receipt = baseline["attachment"]
-    expected = {"ready": True, "size": receipt["size"], "sha256": receipt["sha256"]}
-    if download(receipt["file"]) != expected:
-        missing.append("exact attachment bytes")
+    for receipt in baseline["attachments"]:
+        expected = {"ready": True, "size": receipt["size"], "sha256": receipt["sha256"]}
+        if download(receipt["file"]) != expected:
+            missing.append(f"exact attachment bytes ({receipt['size']})")
     return missing
 
 
 def native_populated_workspace(run):
     with run.native() as harness:
         source, receiver = harness.a, harness.b
-        payload = hashlib.shake_256(FILE_MARKER.encode()).digest(FILE_BYTES)
 
         def request(core, method, path, body=None, *, key=None, extra=None, waiting_for_bytes=False):
             connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=harness.timeout)
@@ -112,10 +111,11 @@ def native_populated_workspace(run):
                                 key=key, extra={"Content-Type": "application/json"}))
             require("error" not in answer, "the fixture agent could not check in before enrollment")
 
-        def upload(doc):
+        def upload(doc, size, marker):
+            payload = hashlib.shake_256(marker.encode()).digest(size)
             digest = hashlib.sha256(payload).hexdigest()
             start = source.request("POST", "/api/attachments/start", {
-                "docId": doc, "name": FILE_MARKER + ".bin", "contentType": "application/octet-stream",
+                "docId": doc, "name": marker + ".bin", "contentType": "application/octet-stream",
                 "size": len(payload), "sha256": digest,
             })
             route = f"/api/attachments/{start['uploadId']}"
@@ -175,4 +175,4 @@ def native_populated_workspace(run):
                        interval=READBACK_INTERVAL)
         except Failure as error:
             raise Failure(f"{error}. Missing pre-enrollment content: {missing}") from error
-        return "source and paired receiver read every recorded content item and the exact 32 KiB attachment"
+        return "source and paired receiver read every recorded content item and both exact attachments"
