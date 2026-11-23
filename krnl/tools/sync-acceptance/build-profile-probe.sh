@@ -2,12 +2,17 @@
 # Link the read-only test probe to the same vendored SQLCipher as this target.
 set -eu
 
-if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: build-profile-probe.sh CARGO_TARGET_DIR OUTPUT' >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    printf '%s\n' 'usage: build-profile-probe.sh CARGO_TARGET_DIR OUTPUT [debug|release]' >&2
     exit 2
 fi
 
-build="$1/debug/build"
+profile=${3:-debug}
+case "$profile" in
+    debug|release) ;;
+    *) printf '%s\n' 'select the debug or release Cargo build directory' >&2; exit 2 ;;
+esac
+build="$1/$profile/build"
 output="$2"
 set -- "$build"/libsqlite3-sys-*/out/libsqlcipher.a
 if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
