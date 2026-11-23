@@ -54,7 +54,9 @@ jobs:
     name: side-by-side (G1)
     # Keep the Ubuntu 24.04 environment for both backends and the comparison.
     runs-on: [self-hosted, linux, x64, krnl-2404]
-    timeout-minutes: 45
+    # The setup hook waits for one of two slots. Allow an hour there and another
+    # hour for the cold build, the comparison and cleanup.
+    timeout-minutes: 120
     env:
       ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
     steps:
@@ -102,10 +104,10 @@ jobs:
         env:
           KRNL_SERVE: krnl/target/debug/krnl-serve
         run: node --test krnl/tools/side-by-side/tests/*.test.mjs
-      # The verify skill's start ends with a picture of the app's first page, in headless Chromium.
+      # The verify skill launches the headless shell for its first-page screenshot.
       - name: Install Chromium for the verify skill
         working-directory: hub
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps --only-shell chromium
       # The report is written to a folder this run makes, never into the checkout: a pull request can
       # commit a file there as a symlink, and writing to it or uploading it would reach whatever it
       # points to (a file of the runner's, or /proc/self/environ with the job's runtime token).
