@@ -20,17 +20,10 @@ from upgrade_matrix_core import (
     require, running, save, storage_delta, stop_requested,
 )
 from upgrade_matrix_fixture import Fixture, export_value, file_read
+from upgrade_matrix_enrollment import enrollment_delta, interrupted_enrollment, queued_run_after_enrollment, shared_writes
+from upgrade_matrix_projection import DEVICE_READS, DEVICE_TABLES, pair_projection, portable_export
 
 HEADS = ("7ec79d52", "9fe1220f", "56ac42f9", "28809af0", "f33254b1", "e024da7b", "e02c62f8")
-# Activity, document revisions, runner state, keys and personal settings have separate
-# device-local retention rules. Check them on upgrade, and the shared rows on pairing.
-SHARED = {"workspaces", "projects", "members", "folders", "issues", "issueActivity", "issueDescriptions", "docs",
-          "docsContent", "databases", "databaseRows", "databaseForms", "boards", "boardComments",
-          "channels", "messages", "docMedia"}
-SHARED_READS = {"issue detail", "issue children", "issue activity", "document detail", "nested document", "restored page",
-                "database row", "board editor", "board comments", "chat channel", "chat thread",
-                "kept child of deleted parent", "deleted page"}
-
 
 def artifact(path, expected=None):
     binary = path.resolve(strict=True)
@@ -88,22 +81,13 @@ def added_member_status(before, after):
                for id_, row in old_rows.items())
 
 
-def pair_projection(path, value):
-    if path != "docs:get" or not value:
-        return value
-    # Native revision checkpoints and maintenance time are made independently on
-    # each device. The visible document, blocks, structure and permission flags match.
-    local_checkpoint = {"revision", "revisionMaintenanceAt", "metadataVersion", "contentVersion"}
-    return {**value, "doc": {key: item for key, item in value["doc"].items() if key not in local_checkpoint}}
-
-
 def wait(label, seconds, operation):
     deadline = time.monotonic() + seconds
     while True:
         try:
             result = operation()
         except ApiError as error:
-            if not any(code in str(error) for code in ("503", "not_found", "sync_profile_unavailable")):
+            if not any(code in str(error) for code in ("429", "503", "not_found", "sync_profile_unavailable")):
                 raise
             result = None
         if result:
@@ -383,30 +367,53 @@ class Case:
                 core.control("opt_in")
                 core.stop()
                 core.start()
+            self.probe.quiet(profile)
+            original_data = self.enrollment_rows(profile)
+            original_user = a.rpc("query", "users:me")["_id"]
             a.control("create", workspaceId=ws, deviceName="Upgraded")
+            changed, added_grants = enrollment_delta(original_data, self.enrollment_rows(profile), captured=True)
+            require(a.rpc("query", "users:me")["_id"] == original_user, "enrollment replaced the source user")
+            if changed:
+                self.finding("source enrollment modified existing app data", canonical(changed))
+            self.record(f"{prefix}source enrollment preservation", "fail" if changed else "pass",
+                        changes=changed, signed_projection_grants_added=added_grants)
             wait("upgraded source's signed endpoint", timeout, lambda: a.status()["address"])
             joined(a, b, "pair")
             wait("paired endpoint", timeout, lambda: b.status()["address"])
             for receiver, sender in ((a, b), (b, a)):
                 receiver.control("peer", address=sender.status()["address"])
             deadline = time.monotonic() + timeout
-            direct = {k: v for k, v in fixture.reads.items() if k in before["direct"] and k in SHARED_READS}
+            direct = {k: v for k, v in fixture.reads.items() if k in before["direct"] and k not in DEVICE_READS}
             latest = {}
+            latest_raw = {}
+            pending = set(direct)
+            next_poll = 0.0
 
             def observe():
+                nonlocal next_poll
+                now = time.monotonic()
+                if now < next_poll:
+                    return None
+                next_poll = now + 0.9
                 if b.status().get("personId") != a.status().get("personId"):
                     return None
-                actual = {}
-                for name, (path, params) in direct.items():
-                    actual[name] = pair_projection(path, export_value(b.rpc("query", path, **params)))
-                latest.update(actual)
-                issue = actual.get("issue detail", {})
-                target = before["direct"].get("issue detail")
-                if not (issue and target and issue["issue"]["title"] == target["issue"]["title"]):
-                    return None
-                return actual if all(
-                    actual[name] == pair_projection(path, before["direct"][name])
-                    for name, (path, _) in direct.items()) else None
+                selected = [(name, spec) for name, spec in direct.items() if name in pending]
+                for offset in range(0, len(selected), 16):
+                    page = selected[offset:offset + 16]
+                    replies = b.batch([{"kind": "query", "path": path, "args": params} for _, (path, params) in page])
+                    for (name, (path, _)), reply in zip(page, replies):
+                        try:
+                            raw = export_value(b.answer(path, reply))
+                        except ApiError as error:
+                            if any(code in str(error) for code in ("not_found", "unavailable")):
+                                continue
+                            raise
+                        latest_raw[name] = raw
+                        normalized = pair_projection(path, raw)
+                        latest[name] = normalized
+                        if normalized == pair_projection(path, before["direct"][name]):
+                            pending.discard(name)
+                return latest if not pending else None
 
             try:
                 peer_direct = wait("historical application reads on the paired device", timeout, observe)
@@ -414,19 +421,38 @@ class Case:
                 if not latest.get("issue detail"):
                     raise
                 peer_direct = latest
-            tables = {key: value for key, value in before["rows"].items() if key in SHARED}
-            snapshot_input = {**before, "rows": tables, "direct": {}}
-            expected_export = {**snapshot_input, "attachments": {}, "files": {}}
+            tables = portable_export(before["rows"])
+            snapshot_input = {**before, "direct": {}}
+            expected_export = {**snapshot_input, "rows": tables, "attachments": {}, "files": {}}
+            peer = fixture.snapshot(b, snapshot_input)
             while True:
-                peer = fixture.snapshot(b, snapshot_input)
-                differences_ = differences(expected_export, peer)
+                projected = {**peer, "rows": portable_export(peer["rows"])}
+                differences_ = differences(expected_export, projected)
                 if not differences_ or time.monotonic() >= deadline:
                     break
-                time.sleep(0.3)
-            peer["direct"] = peer_direct
+                retry = {key: rows for key, rows in before["rows"].items() if f"rows/{key}" in differences_}
+                if not retry:
+                    break
+                time.sleep(0.7)
+                refreshed = fixture.snapshot(b, {**snapshot_input, "rows": retry})
+                peer["rows"].update(refreshed["rows"])
+                peer["attachments"].update(refreshed["attachments"])
+                peer["files"].update(refreshed["files"])
+            raw_export = differences({**snapshot_input, "attachments": {}, "files": {}}, peer)
+            for name in before["direct"].keys() & DEVICE_READS.keys():
+                path, params = fixture.reads[name]
+                try:
+                    latest_raw[name] = export_value(b.rpc("query", path, **params))
+                except ApiError as error:
+                    peer["read_errors"][name] = {"detail": str(error), "missing": error.missing}
+            peer["direct"] = latest_raw
             save(self.root / f"{prefix}paired-export.json", export_evidence(peer))
-            direct_differences = sorted(name for name, result in peer_direct.items()
-                                        if result != pair_projection(direct[name][0], before["direct"][name]))
+            raw_direct = differences({**snapshot_input, "rows": {}, "attachments": {}, "files": {},
+                                      "direct": before["direct"]}, peer)
+            direct_differences = sorted(
+                name for name, (path, _) in direct.items()
+                if name not in peer_direct or peer_direct[name] != pair_projection(path, before["direct"][name])
+            )
             files = {file_id: {"bytes": item["bytes"], "sha256": item["sha256"]}
                      for file_id, item in fixture.files.items()}
 
@@ -448,7 +474,40 @@ class Case:
             self.record(check, "fail" if differences_ or direct_differences or file_error else "pass",
                         pinned_shared_tables=sorted(tables), direct_reads=sorted(peer_direct),
                         differences=differences_, differing_reads=direct_differences, file_error=file_error,
+                        raw_export_differences=raw_export, device_tables=DEVICE_TABLES, device_reads=DEVICE_READS,
+                        raw_direct_differences=raw_direct, file_checksums=len(files) if file_error is None else 0,
                         caught_up=states)
+            if self.rev == "fresh" and not prefix:
+                self.check("pre-enrollment run executes once", lambda: queued_run_after_enrollment(a, b, fixture))
+            if not prefix:
+                for writer, reader, direction in ((a, b, "source"), (b, a, "replica")):
+                    self.check(f"{direction} writes reach the other device", lambda: {
+                        "categories": shared_writes(writer, reader, ws, fixture.ids["project"], direction, timeout, wait),
+                    })
+
+    def check(self, name, operation):
+        try:
+            self.record(name, "pass", **operation())
+        except (Failure, OSError, ValueError, KeyError, IndexError, StopIteration) as error:
+            self.finding(name, str(error))
+            self.record(name, "fail", error=str(error))
+
+    def enrollment_rows(self, profile):
+        app_auxiliary = {"fileChunks", "fileUploads", "fileUploadChunks", "fileUploadNonces", "docRevisionFiles",
+                         "databaseFormPublications", "productCredentials"}
+        return {name: table for name, table in self.probe.snapshot(profile).items()
+                if name != "deviceSignIns" and (
+                    {"id", "created", "doc"}.issubset(table["columns"]) or name in app_auxiliary)}
+
+    def enrollment_interruptions(self):
+        delays = (0, 5, 15, 40, 90, 120, 150, 200, 350, 700)
+        trials = [interrupted_enrollment(self, delay) for delay in delays]
+        failures = [trial for trial in trials if trial["status"] != "pass"]
+        if failures:
+            self.finding("interrupted source enrollment", canonical(failures))
+        phases = {tuple(trial["at_kill"].values()) for trial in trials}
+        self.record("interrupted source enrollment", "fail" if failures else "pass",
+                    passed=len(trials) - len(failures), observed_phases=len(phases), trials=trials)
 
     def reduced_sync(self, old):
         fixture = Fixture(f"Supported sync subset {self.rev}")
@@ -462,9 +521,13 @@ class Case:
 
     def run(self, old, provenance):
         self.ordinary(old, provenance)
-        for check, action in (("second start", self.repeated), ("old core refusal", lambda: self.downgrade(old)),
-                              ("interrupted upgrades", self.interrupts), ("post-upgrade writes", self.writes),
-                              ("sync", self.sync)):
+        actions = [("second start", self.repeated)]
+        if self.rev != "fresh":
+            actions.extend((("old core refusal", lambda: self.downgrade(old)), ("interrupted upgrades", self.interrupts)))
+        else:
+            actions.append(("interrupted source enrollment", self.enrollment_interruptions))
+        actions.extend((("post-upgrade writes", self.writes), ("sync", self.sync)))
+        for check, action in actions:
             try:
                 action()
             except (Failure, OSError, ValueError, KeyError, IndexError, StopIteration) as error:
@@ -486,7 +549,7 @@ def main():
     parser.add_argument("--scratch", required=True, type=Path, help="parent for new private profiles and exports")
     parser.add_argument("--out", required=True, type=Path, help="new evidence directory")
     parser.add_argument("--findings", required=True, type=Path)
-    parser.add_argument("--case", action="append", choices=HEADS)
+    parser.add_argument("--case", action="append", choices=(*HEADS, "fresh"))
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--sync-timeout", type=float, default=90)
     parser.add_argument("--delay-ms", type=int, action="append", default=None)
@@ -509,7 +572,7 @@ def main():
     for rev in args.case or HEADS:
         case = Case(args, rev, candidate, provenance, run_dir)
         try:
-            binary, old = artifact(args.old_bins / rev / "krnl-serve", rev)
+            binary, old = (candidate, provenance) if rev == "fresh" else artifact(args.old_bins / rev / "krnl-serve", rev)
             case.run(binary, old)
         except (Failure, OSError, ValueError, KeyError, IndexError, StopIteration) as error:
             case.finding("case", str(error))
