@@ -5,6 +5,13 @@ order, the same refusals and the same results. This file lists the few places wh
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
 
+## 23 Nov 2026 · Agent name merges carry a signed alias
+
+The native internal merge job uses an authority receipt and one control for
+the aliases and retirements. Replay redirects open assignments and linked
+names to the surviving agent when the affected rows are present. Device-local
+agent and key definitions keep their existing scope.
+
 ## 23 Nov 2026 · Shared account deletion runs on the signed authority
 
 The requesting profile checks native confirmation and recent OS proof. The

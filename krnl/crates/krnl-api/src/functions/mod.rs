@@ -168,9 +168,10 @@ mod link_preview;
 mod live_sessions;
 mod members;
 pub(crate) use members::{
-    project_retired_run, project_signed_agent_retirement, project_signed_device_revocation, project_signed_removal,
-    redact_removed_account, validate_leave, validate_member_access, validate_member_remove, validate_member_role,
-    validate_removal_batch, validate_role_batch, DELETED_USER,
+    prepare_signed_agent_merge, project_retired_run, project_signed_agent_alias, project_signed_agent_retirement,
+    project_signed_device_revocation, project_signed_removal, redact_removed_account, validate_leave,
+    validate_member_access, validate_member_remove, validate_member_role, validate_removal_batch, validate_role_batch,
+    DELETED_USER,
 };
 #[cfg(test)]
 mod messages_tests;
@@ -301,6 +302,7 @@ const MODULES: &[Functions] = &[
 
 const MODULE_JOBS: &[Jobs] = &[
     account_deletion::JOBS,
+    members::JOBS,
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,

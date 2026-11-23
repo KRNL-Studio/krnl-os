@@ -20,6 +20,7 @@ use crate::App;
 
 pub(crate) mod account;
 pub(crate) mod agent;
+pub(crate) mod agent_merge;
 
 const PENDING: &str = "sync:pending-policy-receipt/1";
 const RESOURCE: &[u8] = b"workspace-policy/1";
@@ -95,6 +96,7 @@ enum Effect {
     Member(member_access::MemberPolicy),
     FolderGrant(MemberChange),
     BulkRoles(MemberChange),
+    AgentMerge(MemberChange),
     FolderReduction(Vec<SavedPolicy>),
     Leave(UserId),
     AccountEnd { user: UserId, admission: Hash32, scheduled: Hash32 },
@@ -344,7 +346,7 @@ impl SyncHost {
             Effect::Member(plan) => self.sync.author_member_access(|state| {
                 Ok((!state.controls.access_operations.contains(&operation)).then(|| plan.signed(operation)))
             })?,
-            Effect::FolderGrant(change) | Effect::BulkRoles(change) => {
+            Effect::FolderGrant(change) | Effect::BulkRoles(change) | Effect::AgentMerge(change) => {
                 self.sync.retain_controls(&change.entries)?;
                 for scope in &change.keys {
                     self.sync.publish_keys(scope)?;

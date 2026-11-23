@@ -34,6 +34,7 @@ mod membership_projection;
 mod removal;
 pub(crate) use policy_commands::account::{due as run_shared_account_due, AccountRequest, JOB as SHARED_ACCOUNT_JOB};
 pub(crate) use policy_commands::agent::{change_agent_member_policy, shared_agent_policy};
+pub(crate) use policy_commands::agent_merge::{merge as run_agent_merge, JOB as AGENT_MERGE_JOB};
 pub(crate) use removal::agent::remove_agent_member;
 
 const DIRTY_PAGE: u32 = 128;
@@ -682,6 +683,9 @@ fn project_memberships(
             }
         }
         for (agent, hash) in &state.controls.retired_agents {
+            if let Some((into, _)) = state.controls.agent_aliases.get(agent) {
+                crate::functions::project_signed_agent_alias(w, workspace, agent, into)?;
+            }
             let at = *removal_times.get(hash).context("signed agent retirement time is missing")?;
             crate::functions::project_signed_agent_retirement(w, workspace, agent, at)?;
         }
@@ -886,6 +890,7 @@ impl Policy {
         let mut pending = self.pending.lock().unwrap();
         pending.writes.merge(writes);
         let mut settlement_workspace = None;
+        let mut agent_aliases = None;
         if let Some(manifest) = app.store.read(|r| Ok(doc_content::active_sync_manifest(r)?))? {
             let state = signed_state(&profile, &manifest.workspace)?;
             if state.waiting.is_empty() && state.shared_controls().is_some() {
@@ -916,7 +921,10 @@ impl Policy {
                     let (_, writes) =
                         app.store.write_tracked(|w| project_policy(w, &state, profile.device.id(), &removal_times))?;
                     pending.writes.merge(writes);
-                    pending.heads = state.heads;
+                    pending.heads = state.heads.clone();
+                }
+                if !state.controls.agent_aliases.is_empty() {
+                    agent_aliases = Some((workspace.to_owned(), state));
                 }
             }
         }
@@ -929,7 +937,7 @@ impl Policy {
                 if let Some(workspace) = &settlement_workspace {
                     number_settlement::enqueue(w, workspace.id(), &dirty)?;
                 }
-                refresh(w, &dirty, &profile, &app)
+                refresh(w, &dirty, &profile, &app, agent_aliases.as_ref())
             })?;
             pending.writes.merge(writes);
         }
@@ -956,7 +964,81 @@ fn project_policy(
     folder_access::project_folders(w, state, workspace)
 }
 
-fn refresh(w: &Write, dirty: &[(i64, TypedRowId)], profile: &Profile, app: &App) -> Result<()> {
+fn project_dirty_agent_aliases(
+    w: &Write,
+    state: &State,
+    workspace: &str,
+    dirty: &[(i64, TypedRowId)],
+    profile: &Profile,
+) -> Result<()> {
+    let aliases = &state.controls.agent_aliases;
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let actor_entries: BTreeSet<_> = dirty
+        .iter()
+        .filter(|(_, row)| row.table() == Table::Members)
+        .filter_map(|(_, row)| aliases.get(row.id()).map(|(_, hash)| *hash))
+        .collect();
+    let mut at = BTreeMap::new();
+    if !actor_entries.is_empty() {
+        for entry in profile.entries()? {
+            let hash = entry.hash();
+            if actor_entries.contains(&hash) {
+                at.insert(hash, entry.open()?.at_ms);
+            }
+        }
+    }
+    w.project_locally(|w| {
+        for (_, row) in dirty {
+            match row.table() {
+                Table::Issues => {
+                    let Some(issue) = w.get(Table::Issues, row.id())? else { continue };
+                    let target = issue.get("assigneeId").and_then(Value::as_str).and_then(|id| aliases.get(id));
+                    if let Some((target, _)) =
+                        target.filter(|_| !matches!(crate::functions::str_of(&issue, "status"), "done" | "canceled"))
+                    {
+                        w.patch(
+                            Table::Issues,
+                            row.id(),
+                            crate::functions::fields(json!({"assigneeId":target,"claim":null})),
+                        )?;
+                    }
+                }
+                Table::Members => {
+                    if let Some((target, hash)) = aliases.get(row.id()) {
+                        crate::functions::project_signed_agent_alias(w, workspace, row.id(), target)?;
+                        let at = *at.get(hash).context("signed alias retirement time is missing")?;
+                        crate::functions::project_signed_agent_retirement(w, workspace, row.id(), at)?;
+                    } else if let Some(member) = w.get(Table::Members, row.id())? {
+                        let target = member
+                            .get("agent")
+                            .and_then(|agent| agent["hostId"].as_str())
+                            .and_then(|id| aliases.get(id));
+                        if let Some((target, _)) = target {
+                            let mut agent = member["agent"].clone();
+                            agent["hostId"] = json!(target);
+                            w.patch(Table::Members, row.id(), crate::functions::fields(json!({"agent":agent})))?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+}
+
+fn refresh(
+    w: &Write,
+    dirty: &[(i64, TypedRowId)],
+    profile: &Profile,
+    app: &App,
+    agent_aliases: Option<&(String, State)>,
+) -> Result<()> {
+    if let Some((workspace, state)) = agent_aliases {
+        project_dirty_agent_aliases(w, state, workspace, dirty, profile)?;
+    }
     if dirty.iter().any(|(_, row)| row.table() == Table::Folders) {
         if let Some(manifest) = doc_content::active_sync_manifest(w)? {
             let state = signed_state(profile, &manifest.workspace)?;

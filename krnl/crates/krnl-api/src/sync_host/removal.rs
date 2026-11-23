@@ -96,7 +96,7 @@ impl SyncHost {
             .map_err(crate::rpc::app_error)
     }
 
-    fn removal_owner<'a>(&self, ctx: &Ctx, state: &'a State) -> Result<&'a str> {
+    pub(super) fn removal_owner<'a>(&self, ctx: &Ctx, state: &'a State) -> Result<&'a str> {
         let local = self.profile.device.id();
         let refused = || AppError::app("unavailable", "Changing shared access requires a signed control");
         let (pin, workspace) = authority(state).map_err(|_| refused())?;
