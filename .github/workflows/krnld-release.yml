@@ -147,23 +147,28 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # The two checks keep their names when the Mac builds are skipped on a PR. Blacksmith's Macs
-  # are Apple silicon, so the Intel binary is cross-compiled here and checked under Rosetta.
+  # The two checks keep their names when the Mac builds are skipped on a PR. Each builds and runs
+  # on its target architecture.
   build-mac-arm64:
-    if: &include_mac >-
-      ${{ !github.event.deleted &&
-      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac smoke')) }}
     name: build (aarch64-apple-darwin)
-    runs-on: blacksmith-6vcpu-macos-15
+    if: &include_mac >-
+      ${{ !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke'))
+      ) }}
+    runs-on: macos-15
+    timeout-minutes: 90
     env:
       TARGET: aarch64-apple-darwin
     defaults: *build_defaults
     steps: *build_steps
 
   build-mac-intel:
-    if: *include_mac
     name: build (x86_64-apple-darwin)
-    runs-on: blacksmith-6vcpu-macos-15
+    if: *include_mac
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     env:
       TARGET: x86_64-apple-darwin
     defaults: *build_defaults
@@ -289,9 +294,13 @@ jobs:
     name: run (aarch64-apple-darwin, blacksmith-6vcpu-macos-15)
     needs: *release_builds
     if: &check_mac >-
-      ${{ !cancelled() && !github.event.deleted &&
-      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac smoke')) }}
-    runs-on: blacksmith-6vcpu-macos-15
+      ${{ !cancelled() && !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke'))
+      ) }}
+    runs-on: macos-15
+    timeout-minutes: 20
     env:
       TARGET: aarch64-apple-darwin
     steps: *check_steps
@@ -300,7 +309,8 @@ jobs:
     name: run (x86_64-apple-darwin, blacksmith-6vcpu-macos-15)
     needs: *release_builds
     if: *check_mac
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-15-intel
+    timeout-minutes: 20
     env:
       TARGET: x86_64-apple-darwin
     steps: *check_steps

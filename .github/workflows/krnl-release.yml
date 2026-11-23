@@ -209,14 +209,18 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Blacksmith's Mac, as GitHub's own runners are refused while the organisation's billing is stuck
-  # (6 Nov 2026). Its Macs are all Apple silicon: the Intel half of the app is cross-compiled, as it
-  # already was on GitHub's Apple silicon Mac.
+  # Apple silicon builds both halves of the app. A tag or an explicit rehearsal opt-in runs them.
   mac:
     name: build (mac)
     needs: ui
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac smoke')
-    runs-on: blacksmith-6vcpu-macos-15
+    if: &app_mac >-
+      ${{ !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')) ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke'))
+      ) }}
+    runs-on: macos-15
+    timeout-minutes: 120
     # By ID, as on Linux.
     outputs:
       packages: ${{ steps.packages.outputs.artifact-id }}
@@ -296,7 +300,9 @@ jobs:
   apple:
     name: sign and notarise (mac)
     needs: mac
-    runs-on: blacksmith-6vcpu-macos-15
+    if: *app_mac
+    runs-on: macos-15
+    timeout-minutes: 60
     # The packages every later job takes, by ID: this job's when it signed, else the build's.
     outputs:
       packages: ${{ steps.signed.outputs.artifact-id || needs.mac.outputs.packages }}
@@ -486,13 +492,13 @@ jobs:
           path: shots/
           if-no-files-found: warn
 
-  # The .dmg on a clean Mac, once for each half of the app: Apple silicon natively, then Intel. Blacksmith
-  # has no Intel Mac, so the Intel half runs under Rosetta on its Apple silicon Mac: the same Intel
-  # code a real Intel Mac runs, translated, which checks the half is there, is built for Intel and opens.
+  # Open the .dmg on each architecture using its native hosted runner.
   open-mac:
     name: open (dmg, arm64)
     needs: apple
-    runs-on: blacksmith-6vcpu-macos-15
+    if: *app_mac
+    runs-on: macos-15
+    timeout-minutes: 45
     env:
       ARCH: arm64
     steps: &open_mac_steps
@@ -592,7 +598,9 @@ jobs:
   open-mac-intel:
     name: open (dmg, x86_64)
     needs: apple
-    runs-on: blacksmith-6vcpu-macos-15
+    if: *app_mac
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     env:
       ARCH: x86_64
     steps: *open_mac_steps
@@ -632,7 +640,9 @@ jobs:
   update-mac:
     name: update (app, blacksmith-6vcpu-macos-15)
     needs: mac
-    runs-on: blacksmith-6vcpu-macos-15
+    if: *app_mac
+    runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -859,7 +869,8 @@ jobs:
     name: update from the release (app, blacksmith-6vcpu-macos-15)
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
     needs: publish
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
