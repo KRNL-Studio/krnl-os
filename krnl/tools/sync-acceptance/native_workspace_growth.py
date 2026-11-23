@@ -5,7 +5,6 @@ import json
 from app_cases import paired_workspace
 from native_baseline import READBACK_INTERVAL
 from support import Failure, H1, api_barrier, eventually, require
-from transport_cases import restricted_folder
 
 
 def native_workspace_growth(run):
@@ -36,10 +35,32 @@ def native_workspace_growth(run):
             # A project refusal should still expose failures in the other ordinary controls.
             project = project if project is not None else existing_project
             folder_name = f"New restricted folder from {suffix}"
-            owner = source.rpc("query", "users:me")["_id"]
-            folder = attempt(source, "restricted folder", lambda: restricted_folder(
-                source, owner, workspace, project, folder_name))
-            expect(source, target, "restricted folder", folder, folder_name, "workspaces:get", workspace_query)
+            folder = attempt(source, "folder creation", lambda: source.rpc(
+                "mutation", "folders:create", {"projectId": project, "name": folder_name}))
+            if folder is not None:
+                # A replica sends the signed access change to the authority, which needs the folder row first.
+                def folder_visible(_left):
+                    return folder in json.dumps(target.rpc("query", "workspaces:get", workspace_query))
+
+                try:
+                    eventually("both devices to know the new folder before the access change", folder_visible,
+                               harness.timeout, interval=READBACK_INTERVAL)
+                except Failure as error:
+                    failures.append(f"{source.name} restricted folder: {error}")
+                else:
+                    owner = source.rpc("query", "users:me")["_id"]
+                    members = source.rpc("query", "members:list", workspace_query)
+                    member = next(row["member"]["_id"] for row in members if row["member"].get("userId") == owner)
+
+                    def restrict():
+                        source.rpc("mutation", "folders:setAccess", {"folderId": folder, "members": [member]})
+                        return folder
+
+                    restricted = attempt(source, "restricted folder", restrict)
+                    if restricted is not None:
+                        audience = f'"restrictedTo": {json.dumps([member])}'
+                        probes.append((target, "folders:audience", {"folderId": folder}, (folder_name, audience),
+                                       f"{source.name} → {target.name} restricted folder"))
 
             shared = {"workspaceId": workspace, "projectId": project}
             page_name = f"New page from {suffix}"
