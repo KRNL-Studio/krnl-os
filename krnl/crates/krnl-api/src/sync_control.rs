@@ -24,7 +24,10 @@ use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::{sync_host::SyncHost, App, Identity};
+use crate::{
+    sync_host::{AttachmentStatus, SyncHost},
+    App, Identity,
+};
 
 mod enrollment;
 mod import_repair;
@@ -157,9 +160,23 @@ pub struct Status {
     pub workspace_id: Option<String>,
     person_id: Option<String>,
     user_id: Option<String>,
+    pub attachments: AttachmentStatus,
+    #[serde(skip)]
+    terminal_attachment_cleanup: bool,
     /// Activation gates local writes and attachment to the public ingress.
     #[serde(skip)]
     pub active: bool,
+}
+
+impl Status {
+    fn refresh_attachments(&mut self, snapshot: Option<AttachmentStatus>) {
+        if let Some(snapshot) = snapshot {
+            self.attachments = snapshot;
+        }
+        if self.state == SyncState::UpToDate && self.attachments.pending_files > 0 {
+            self.state = SyncState::CatchingUp;
+        }
+    }
 }
 
 struct Session {
@@ -235,6 +252,8 @@ impl Control {
             workspace_id: None,
             person_id: None,
             user_id: None,
+            attachments: AttachmentStatus::default(),
+            terminal_attachment_cleanup: false,
             active: !settings.left && settings.workspace.is_none(),
         });
         let control = Arc::new(Self {
@@ -328,6 +347,7 @@ impl Control {
             s.person_id = principal.map(|(person, _)| person.0.hex());
             s.user_id = principal.map(|(_, user)| user.to_owned());
             s.active = phase == Onboarding::Active;
+            s.terminal_attachment_cleanup = false;
         });
         Ok(Some((phase, signed)))
     }
@@ -344,12 +364,26 @@ impl Control {
     }
 
     fn stopped(&self, state: SyncState, active: bool) {
+        let terminal = matches!(state, SyncState::Removed | SyncState::UpgradeRequired);
+        let mut reap = false;
         self.status.send_modify(|s| {
             s.state = state;
             s.address = None;
             s.active = active;
+            if terminal {
+                s.attachments = AttachmentStatus::default();
+                reap = !s.terminal_attachment_cleanup;
+                s.terminal_attachment_cleanup = true;
+            }
         });
         self.withdraw();
+        if let Some(host) = self.host.as_ref().filter(|_| reap).cloned() {
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = host.reap_revoked_attachment_staging() {
+                    tracing::warn!(%error, "could not reap attachment staging for terminal sync profile");
+                }
+            });
+        }
     }
 
     async fn start(self: &Arc<Self>, session: &mut Session) -> Result<()> {
@@ -369,6 +403,8 @@ impl Control {
         let Some((phase, _)) = self.publish_profile(refresh)? else {
             return Ok(());
         };
+        let attachments = read_attachment_status(self.host()?).await;
+        self.status.send_modify(|s| s.refresh_attachments(attachments));
         if session.settings.paused || !self.status().rollout_enabled {
             self.stopped(SyncState::Off, phase == Onboarding::Active);
             return Ok(());
@@ -405,6 +441,13 @@ impl Control {
             };
             self.stopped(state, status.active);
             run.task.await?;
+        }
+        if session.settings.paused && self.status().state == SyncState::Off {
+            if let Some(host) = self.host.as_ref() {
+                if let Ok(attachments) = tokio::time::timeout(STOP_STATUS_GRACE, read_attachment_status(host)).await {
+                    self.status.send_modify(|s| s.refresh_attachments(attachments));
+                }
+            }
         }
         Ok(())
     }
@@ -458,10 +501,14 @@ impl Control {
                 }
             }
             let began = Instant::now();
-            let result = tokio::select! {
+            let (result, attachments) = tokio::select! {
                 biased;
                 _ = stopped.changed() => break,
-                result = self.round(&mut settings, &mut sweep, &mut retries) => result,
+                result = async {
+                    let result = self.round(&mut settings, &mut sweep, &mut retries).await;
+                    let attachments = if matches!(&result, Ok(None)) { None } else { read_attachment_status(host).await };
+                    (result, attachments)
+                } => result,
             };
             match result {
                 Ok(None) => break,
@@ -469,6 +516,11 @@ impl Control {
                     failures = 0;
                     let sealed = *sealed.borrow();
                     self.status.send_modify(|s| {
+                        // A terminal transition or stop can withdraw the endpoint while
+                        // this poll is taking its blocking attachment snapshot.
+                        if s.address.is_none() {
+                            return;
+                        }
                         let next = round.progress.state(s.state, s.active);
                         s.state = if s.active && sealed == SealProgress::Retry {
                             SyncState::OfflineRetrying
@@ -479,6 +531,7 @@ impl Control {
                         } else {
                             next
                         };
+                        s.refresh_attachments(attachments);
                         tracing::debug!(
                             elapsed = ?began.elapsed(),
                             state = ?s.state,
@@ -508,7 +561,12 @@ impl Control {
                     if matches!(terminal, Ok(Ok(Some(_)))) {
                         break;
                     }
-                    self.status.send_modify(|s| s.state = SyncState::OfflineRetrying);
+                    self.status.send_modify(|s| {
+                        if s.address.is_some() {
+                            s.state = SyncState::OfflineRetrying;
+                            s.refresh_attachments(attachments);
+                        }
+                    });
                     failures = failures.saturating_add(1);
                     if wait(&mut stopped, retry_delay(failures, rand::random())).await {
                         break;
@@ -692,6 +750,21 @@ impl Control {
     }
 }
 
+async fn read_attachment_status(host: &Arc<SyncHost>) -> Option<AttachmentStatus> {
+    let host = host.clone();
+    match tokio::task::spawn_blocking(move || host.attachment_status()).await {
+        Ok(Ok(snapshot)) => Some(snapshot),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "could not read attachment progress");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "attachment progress worker stopped unexpectedly");
+            None
+        }
+    }
+}
+
 async fn seal_round(host: &Arc<SyncHost>) -> Result<RoundProgress> {
     for sealed in 0..BUDGET {
         let host = host.clone();
@@ -844,6 +917,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_attachment_status_waits_for_publication_and_preserves_offline_state() {
+        let control = enrolled().await;
+        let mut status = control.status();
+        let empty = json!({"pendingFiles":0,"pendingBytes":0,"blockedReason":null});
+        assert_eq!(json!(&status)["attachments"], empty);
+
+        // Every byte is staged, but verification and publication still need disk space.
+        let pending = AttachmentStatus { pending_files: 1, pending_bytes: 0, blocked_reason: Some("disk_full") };
+        status.refresh_attachments(Some(pending));
+        assert_eq!(status.state, SyncState::CatchingUp);
+        let disk_full = json!({"pendingFiles":1,"pendingBytes":0,"blockedReason":"disk_full"});
+        assert_eq!(json!(&status)["attachments"], disk_full);
+        for state in [SyncState::Off, SyncState::OfflineRetrying, SyncState::Removed, SyncState::UpgradeRequired] {
+            status.state = state;
+            status.refresh_attachments(None);
+            assert_eq!(status.state, state);
+            assert_eq!(json!(&status)["attachments"], disk_full);
+        }
+
+        status.state = SyncState::UpToDate;
+        status.refresh_attachments(Some(AttachmentStatus::default()));
+        assert_eq!(status.state, SyncState::UpToDate);
+        assert_eq!(json!(&status)["attachments"], empty);
+        control.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sync_refuses_second_workspace_without_writing_enrollment_state() {
         let control = enrolled().await;
         let persisted = || {
@@ -917,9 +1017,12 @@ mod tests {
             await_state(&control, terminal).await;
             control.shutdown().await.unwrap();
             assert!(withdrawn.load(std::sync::atomic::Ordering::Acquire));
-            assert_eq!(control.status().state, terminal);
-            assert!(control.status().address.is_none());
-            assert!(!control.status().active);
+            let status = control.status();
+            assert_eq!(status.state, terminal);
+            assert!(status.address.is_none());
+            assert!(!status.active);
+            assert_eq!(status.attachments, AttachmentStatus::default());
+            assert!(status.terminal_attachment_cleanup);
             let port = control.app.port.get();
             assert!(port.is_none());
         }
