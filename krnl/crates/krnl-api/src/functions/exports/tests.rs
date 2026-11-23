@@ -475,10 +475,18 @@ fn carries_no_secret_and_reports_every_removed_field_and_skipped_table() {
     }
     let plan = f.w.ok(&f.w.owner, "exports:plan", json!({"workspaceId":f.w.ws}));
     assert_eq!(plan["removed"][0], json!({"table":"apiKeys","fields":["tokenHash","hint"]}));
+    let skipped = plan["skipped"].as_array().unwrap();
+    assert!(skipped.windows(2).any(|receipts| {
+        receipts
+            == [
+                json!({"table":"githubReleaseReceipts","why":"internal GitHub release delivery receipts"}),
+                json!({"table":"releaseCommandAttempts","why":"private provider command attempts and replies"}),
+            ]
+    }));
     for e in export_map::MAP {
         if matches!(e.rule, Rule::Skip(_)) {
             assert!(workspace.get(e.table).is_none());
-            assert!(plan["skipped"].as_array().unwrap().iter().any(|s| s["table"] == e.table));
+            assert!(skipped.iter().any(|s| s["table"] == e.table));
         }
     }
 }
