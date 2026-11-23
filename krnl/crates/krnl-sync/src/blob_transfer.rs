@@ -1,6 +1,6 @@
 //! Scope-checked attachment manifests and bounded chunk reads for S7's blob handler.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{ensure, Context, Result};
 use krnl_core::sync_types::{Feature, ImportOrigin, Scope, TypedRowId};
@@ -196,6 +196,21 @@ impl SignedBlobManifest {
         sending: DeviceId,
         receiving: DeviceId,
     ) -> Result<VerifiedBlob<'a>> {
+        self.verify_readers_at(state, log, sending, receiving, || {
+            replay_at(&state.workspace, log, &self.body.frontier)?
+                .map(Arc::new)
+                .context("attachment policy frontier is missing")
+        })
+    }
+
+    pub(crate) fn verify_readers_at<'a>(
+        &'a self,
+        state: &State,
+        log: &BTreeMap<Hash32, Entry>,
+        sending: DeviceId,
+        receiving: DeviceId,
+        past: impl FnOnce() -> Result<Arc<State>>,
+    ) -> Result<VerifiedBlob<'a>> {
         let body = &self.body;
         body.validate(self.import_origin.as_ref())?;
         ensure!(body.workspace == state.workspace, "attachment belongs to a different workspace");
@@ -205,8 +220,7 @@ impl SignedBlobManifest {
             .context("signed workspace policy is unavailable")?;
         ensure!(pin.workspace_row == body.scope.workspace.id(), "attachment names a different workspace row");
         body.signer.0.verify(Domain::Batch, &signed_bytes(body, self.import_origin.as_ref())?, &self.signature)?;
-        let past =
-            replay_at(&state.workspace, log, &body.frontier)?.context("attachment policy frontier is missing")?;
+        let past = past()?;
         imported::verify(self, pin, &past)?;
         let address = v2_address(&body.scope);
         ensure!(
