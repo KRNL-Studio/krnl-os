@@ -177,6 +177,17 @@ def opt_in(core):
     core.restart()
 
 
+def enroll_source(core, workspace, record):
+    opt_in(core)
+    started = time.monotonic()
+    record("enrollment_begin")
+    control(core, "create", workspaceId=workspace, deviceName="Source")
+    control(core, "acknowledge_words")
+    if not wait_until(core._timeout, .25, lambda: status(core) == "up_to_date"):
+        raise RuntimeError("source did not reach up_to_date after enrollment")
+    record("enrollment_end", status=status(core), seconds=time.monotonic() - started)
+
+
 def seed(core, size, enabled, record, check_size, on_enrolled):
     core.sign_in(name="Scale Owner")
     workspace = core.rpc("mutation", "workspaces:create", {"name": "Scale Workspace"})
@@ -187,13 +198,7 @@ def seed(core, size, enabled, record, check_size, on_enrolled):
         "properties": [{"id": "title", "name": "Name", "type": "title"}],
     }) for project in projects[:3]]
     if enabled:
-        opt_in(core)
-        record("enrollment_begin")
-        control(core, "create", workspaceId=workspace, deviceName="Source")
-        control(core, "acknowledge_words")
-        if not wait_until(core._timeout, .25, lambda: status(core) == "up_to_date"):
-            raise RuntimeError("source did not reach up_to_date after enrollment")
-        record("enrollment_end", status=status(core))
+        enroll_source(core, workspace, record)
         on_enrolled()
     started = time.monotonic()
     issues, pages = [], []
@@ -244,7 +249,7 @@ def seed(core, size, enabled, record, check_size, on_enrolled):
         if (i + 1) % 25 == 0:
             record("seed_files_progress", count=i + 1, seconds=time.monotonic() - started)
     record("seed_complete", seconds=time.monotonic() - started)
-    return issues, pages
+    return workspace, issues, pages
 
 
 def file_size(path):
@@ -363,7 +368,8 @@ def run(args, record):
     a, b = (ScaleCore(name, args) for name in ("source", "peer"))
     probe = ProfileState(args.probe, {})
     record("fixture", requested=vars(size), sync=not args.off, core=args.core.name,
-           history_override=args.history_entries, history_helper=bool(args.history_helper))
+           history_override=args.history_entries, history_helper=bool(args.history_helper),
+           enroll_after_seed=args.enroll_after_seed)
     def check_size():
         if args.cap_bytes:
             for core in (a, b):
@@ -386,7 +392,13 @@ def run(args, record):
         cleanup.callback(b.stop)
         cleanup.callback(a.stop)
         a.start()
-        issues, pages = seed(a, size, not args.off, record, check_size, prepair)
+        workspace, issues, pages = seed(a, size, not args.off and not args.enroll_after_seed, record, check_size, prepair)
+        if args.enroll_after_seed:
+            record("standalone_clean_start", seconds=a.restart(), source_usage=usage(a._process.pid))
+            record("standalone_kill_restart", seconds=a.restart(killed=True), source_usage=usage(a._process.pid))
+            record("standalone_size", disk=disk(a), app=app_counts(probe, a))
+            enroll_source(a, workspace, record)
+            check_size()
         if not args.off and args.history_helper:
             a.stop()
             subprocess.run([args.history_helper, a.db, a.sync_db.parent, str(args.history_entries or size.controls)],
@@ -513,9 +525,13 @@ def main():
     parser.add_argument("--history-entries", type=int, help="override the signed-log target for an independent startup test")
     parser.add_argument("--off", action="store_true")
     parser.add_argument("--start-only", action="store_true")
+    parser.add_argument("--enroll-after-seed", action="store_true",
+                        help="measure an existing standalone workspace's first native baseline and subsequent startup")
     parser.add_argument("--pair-before-seed", action="store_true",
                         help="time bulk sync to an enrolled peer instead of measuring fresh enrollment")
     args = parser.parse_args()
+    if args.enroll_after_seed and (args.off or args.pair_before_seed):
+        parser.error("--enroll-after-seed requires an enabled fixture and cannot pre-pair")
     if args.pair_before_seed and (args.off or args.start_only):
         parser.error("--pair-before-seed requires an enabled two-core run")
     if args.history_entries is not None and (not args.history_helper or args.off):
