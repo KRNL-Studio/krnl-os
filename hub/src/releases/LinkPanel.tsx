@@ -8,7 +8,7 @@ import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
-import { productLabel, type LinkedProduct } from './model';
+import { productLabel, unlinkUnconfirmed, type LinkedProduct } from './model';
 
 /** Asks before Unlink, here and in the Enable releases dialog: revoking the product's token cannot be taken back. */
 export function UnlinkQuestion({ product, open, onOpenChange, onConfirm }: { product: LinkedProduct; open: boolean; onOpenChange: (open: boolean) => void; onConfirm: () => unknown }) {
@@ -63,7 +63,7 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
       const result = await unlink({ projectId, productId: current.productId });
       done(result.notice);
     } catch (e) {
-      setError(said(e, 'Could not unlink this product.'));
+      setError(said(e, unlinkUnconfirmed));
     } finally {
       setBusy(false);
     }

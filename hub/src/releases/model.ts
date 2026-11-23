@@ -177,3 +177,5 @@ export function dayLabel(value: number, now = Date.now()) {
   if (diff < 7) return new Intl.DateTimeFormat('en-GB', { weekday: 'long' }).format(value);
   return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }).format(value);
 }
+
+export const unlinkUnconfirmed = 'Could not confirm whether the product was unlinked. Check the linked products before trying again.';
