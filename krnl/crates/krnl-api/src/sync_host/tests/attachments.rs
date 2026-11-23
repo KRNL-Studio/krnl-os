@@ -438,6 +438,7 @@ async fn windowed_attachment_restarts_from_its_durable_canonical_prefix() {
     drop(stream);
     f.stop().await;
     assert!(dialler.is_closed());
+    f.bh.policy.attachment_hashes.lock().unwrap().clear();
     // A sender cannot provide the original saved prefix any more. Resuming
     // from that prefix still yields the exact, whole signed bytes.
     let mut broken = bytes[..1024 * 1024].to_vec();

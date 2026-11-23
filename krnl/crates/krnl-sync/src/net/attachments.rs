@@ -70,27 +70,29 @@ impl AttachmentSession {
         self.channel.reset_budget();
         let channel = &mut self.channel;
         signed_window(&transport.db, generation, async {
+            let started = std::time::Instant::now();
             channel.write(Packet::Open { request: request.clone(), staged: None }).await?;
             let count = request.targets.len() as u16;
             let mut received = Vec::with_capacity(request.targets.len());
             for (index, target) in request.targets.iter().enumerate() {
-                let Packet::Data { route, item } = channel.read().await? else {
+                let Packet::Attachment { route, hash, bytes } = channel.read().await? else {
                     bail!("attachment window ended before all requested parts");
                 };
                 let Target::BlobPart { manifest, offset, .. } = target else { unreachable!("validated window") };
-                if route as usize != index || item.against(target).is_err() {
+                if route as usize != index
+                    || !(1..=BLOB_PART_BYTES).contains(&bytes.len())
+                    || part_hash(*manifest, *offset, &bytes) != hash
+                {
                     return Err(BadBlobPart { manifest: *manifest }.into());
                 }
-                let PageItem::Chunk(chunk) = item else { return Err(BadBlobPart { manifest: *manifest }.into()) };
-                if part_hash(*manifest, *offset, &chunk.bytes) != chunk.hash {
-                    return Err(BadBlobPart { manifest: *manifest }.into());
-                }
-                received.push(chunk.bytes);
+                received.push(bytes);
             }
             ensure!(
                 matches!(channel.read().await?, Packet::End(Continuation { more: false, next_route: 0, committed }) if committed == count),
                 "attachment window has an invalid end"
             );
+            let rx_ms = started.elapsed().as_millis();
+            let stage_started = std::time::Instant::now();
             transport
                 .blocking(None, move |transport| {
                     ensure!(!endpoint.is_closed(), "attachment endpoint closed");
@@ -100,6 +102,8 @@ impl AttachmentSession {
                 .await?;
             ensure_epoch(&transport.db, generation)?;
             channel.write(Packet::Ack(count - 1)).await?;
+            tracing::debug!(parts = count, rx_ms, stage_ms = stage_started.elapsed().as_millis(),
+                "attachment window received and staged");
             Ok(count)
         })
         .await
@@ -183,6 +187,7 @@ impl Handler {
             let wanted = request.targets.clone();
             let held = slot.clone();
             signed_window(&transport.db, generation, async {
+                let preparing = std::time::Instant::now();
                 let ranges = transport
                     .blocking(None, move |transport| {
                         let _held = held;
@@ -190,12 +195,12 @@ impl Handler {
                         transport.host.read_blob_window(remote, generation, &wanted)
                     })
                     .await?;
+                let prepare_ms = preparing.elapsed().as_millis();
                 ensure!(ranges.len() == request.targets.len(), "incomplete attachment source window");
                 let count = ranges.len() as u16;
                 for (index, (target, bytes)) in request.targets.into_iter().zip(ranges).enumerate() {
                     ensure_epoch(&transport.db, generation)?;
-                    let item = blob_item(&target, bytes)?;
-                    channel.write(Packet::Data { route: index as u16, item }).await?;
+                    channel.write(frame(&target, index as u16, bytes)?).await?;
                 }
                 channel.write(Packet::End(Continuation { more: false, next_route: 0, committed: count })).await?;
                 channel.read_ack(count - 1).await?;
@@ -204,12 +209,18 @@ impl Handler {
                 } else {
                     "direct"
                 };
-                tracing::debug!(path, parts = count, "durable attachment window acknowledged");
+                tracing::debug!(path, parts = count, prepare_ms, "durable attachment window acknowledged");
                 Ok(())
             })
             .await?;
         }
     }
+}
+
+fn frame(target: &Target, route: u16, bytes: Vec<u8>) -> Result<Packet> {
+    let Target::BlobPart { manifest, offset, .. } = target else { bail!("attachment window requires a range") };
+    ensure!((1..=BLOB_PART_BYTES).contains(&bytes.len()), "invalid attachment range length");
+    Ok(Packet::Attachment { route, hash: part_hash(*manifest, *offset, &bytes), bytes })
 }
 
 pub(super) fn blob_item(target: &Target, bytes: Vec<u8>) -> Result<PageItem> {
@@ -323,14 +334,14 @@ mod tests {
                     matches!(first, Target::BlobPart { offset: start, .. } if *start == (offset * BLOB_PART_BYTES) as u64),
                     "a resumed request did not start after the durable prefix"
                 );
-                wire.write(Packet::Data { route: 0, item: blob_item(first, vec![0; BLOB_PART_BYTES])? }).await?;
+                wire.write(frame(first, 0, vec![0; BLOB_PART_BYTES])?).await?;
                 if initial && index == 1 {
                     // Send a real prefix of the window before closing the stream.
                     wire.send.finish()?;
                     let _ = wire.send.stopped().await;
                     bail!("intentional mid-window disconnect");
                 }
-                wire.write(Packet::Data { route: 1, item: blob_item(second, vec![0; BLOB_PART_BYTES])? }).await?;
+                wire.write(frame(second, 1, vec![0; BLOB_PART_BYTES])?).await?;
                 wire.write(Packet::End(Continuation { committed: 2, more: false, next_route: 0 })).await?;
                 wire.read_ack(1).await?;
             }

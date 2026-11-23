@@ -230,7 +230,15 @@ impl SyncHost {
         };
         ensure!(!dialler.is_closed(), "attachment endpoint closed");
         let started = std::time::Instant::now();
-        let candidate = storage::prepare_sync_blob(store, &spec)?;
+        let checkpoint = self
+            .policy
+            .attachment_hashes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id == &spec.storage_id)
+            .map(|(_, checkpoint)| checkpoint.clone());
+        let candidate = storage::prepare_sync_blob_from_hash(store, &spec, checkpoint.as_ref())?;
         let (_, writes) =
             self.sync.with_blob_publication(peer, &parts.scope, parts.manifest, |state, blob, fence| {
                 let mut policy_guard = None;
@@ -244,6 +252,7 @@ impl SyncHost {
                 result
             })?;
         tracing::debug!(bytes = spec.size, elapsed_ms = started.elapsed().as_millis(), "verified attachment published");
+        self.policy.attachment_hashes.lock().unwrap().retain(|(id, _)| id != &spec.storage_id);
         set_disk_blocked(&self.profile, false);
         scheduler::announce(&app, &writes);
         Ok(true)
@@ -398,23 +407,48 @@ impl Policy {
         store: &Store,
         state: &State,
         windows: &[krnl_sync::profile::VerifiedBlobWindow<'_>],
+        fence: &krnl_sync::profile::BlobPolicyFence<'_>,
     ) -> Result<()> {
         let profile = self.profile.upgrade().context("profile has closed")?;
+        let mut hashes = self.attachment_hashes.lock().unwrap();
+        let mut policy_guard = None;
         let result = store.write(|w| {
+            policy_guard = Some(fence.guard()?);
             let mut copy_budget = storage::SYNC_BLOB_COPY_BYTES;
+            let mut updates = Vec::with_capacity(windows.len());
             for window in windows {
                 let spec = attachment_spec(w, state, &window.blob)?;
                 storage::begin_sync_blob(w, &spec)?;
-                storage::stage_sync_blob_window(w, &spec, window.offset, window.parts, &mut copy_budget)?;
+                let previous = hashes.iter().find(|(id, _)| id == &spec.storage_id).map(|(_, hash)| hash);
+                let checkpoint =
+                    storage::stage_sync_blob_window(w, &spec, window.offset, window.parts, &mut copy_budget, previous)?;
+                updates.push((spec.storage_id, checkpoint));
             }
-            Ok(())
+            Ok(updates)
         });
-        if result.as_ref().err().is_some_and(storage::sync_blob_disk_full) {
-            set_disk_blocked(&profile, true);
-        } else if result.is_ok() {
-            set_disk_blocked(&profile, false);
+        drop(policy_guard);
+        match result {
+            Ok(updates) => {
+                // A checkpoint can advance only after the app transaction commits.
+                for (id, checkpoint) in updates {
+                    hashes.retain(|(known, _)| *known != id);
+                    if let Some(checkpoint) = checkpoint {
+                        if hashes.len() == 64 {
+                            hashes.pop_front();
+                        }
+                        hashes.push_back((id, checkpoint));
+                    }
+                }
+                set_disk_blocked(&profile, false);
+                Ok(())
+            }
+            Err(error) => {
+                if storage::sync_blob_disk_full(&error) {
+                    set_disk_blocked(&profile, true);
+                }
+                Err(error)
+            }
         }
-        result
     }
 
     fn store_attachment(

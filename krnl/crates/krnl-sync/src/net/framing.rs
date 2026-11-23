@@ -272,12 +272,50 @@ pub trait V2Admission: Send + Sync + 'static {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Packet {
-    Open { request: PageRequest, staged: Option<Resume> },
-    Data { route: u16, item: PageItem },
+    Open {
+        request: PageRequest,
+        staged: Option<Resume>,
+    },
+    Data {
+        route: u16,
+        item: PageItem,
+    },
     Ack(u16),
     End(Continuation),
     Admission(Vec<u8>),
     Done,
+    Attachment {
+        route: u16,
+        hash: Hash32,
+        #[serde(with = "attachment_bytes")]
+        bytes: Vec<u8>,
+    },
+}
+
+mod attachment_bytes {
+    use serde::{de::Visitor, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+
+        impl Visitor<'_> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("attachment bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                Ok(bytes.to_vec())
+            }
+        }
+
+        deserializer.deserialize_byte_buf(Bytes)
+    }
 }
 
 pub(super) struct Channel {
@@ -301,7 +339,7 @@ impl Channel {
     }
 
     fn charge_item(&mut self, packet: &Packet) -> Result<()> {
-        if matches!(packet, Packet::Data { .. } | Packet::Admission(_)) {
+        if matches!(packet, Packet::Data { .. } | Packet::Admission(_) | Packet::Attachment { .. }) {
             ensure!(self.items > 0, "v2 round item limit exceeded");
             self.items -= 1;
         }
@@ -1143,6 +1181,8 @@ mod tests {
 
         let net = Net::loopback();
         let db = Arc::new(SyncDb::open(Path::new(":memory:"), &[8; 32]).unwrap());
+        let control = b"control sent during attachment transfer";
+        db.keep_v2_history(&V2HistoryRoute::Control, Hash32::of(control), control, None).unwrap();
         let device = krnl_identity::DeviceKeys::from_root(krnl_identity::DeviceRoot::generate());
         let node = V2Node::start(&device, db.clone(), net.clone(), Arc::new(Host), Arc::new(ProbeAdmission(db)))
             .await
@@ -1168,9 +1208,9 @@ mod tests {
                 .await
                 .expect("the next attachment frame waited on an ACK")
                 .unwrap();
-            let Packet::Data { route, item: PageItem::Chunk(chunk) } = data else { panic!("expected attachment data") };
+            let Packet::Attachment { route, bytes, .. } = data else { panic!("expected attachment data") };
             assert_eq!(route, index);
-            assert_eq!(chunk.bytes, vec![index as u8; BLOB_PART_BYTES]);
+            assert_eq!(bytes, vec![index as u8; BLOB_PART_BYTES]);
         }
         assert!(matches!(wire.read().await.unwrap(), Packet::End(Continuation { committed: 2, .. })));
 
@@ -1184,10 +1224,13 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(matches!(
-            timeout(std::time::Duration::from_secs(2), rows.read()).await.unwrap().unwrap(),
-            Packet::End(Continuation { committed: 0, .. })
-        ));
+        let response = timeout(std::time::Duration::from_secs(2), rows.read()).await.unwrap().unwrap();
+        let Packet::Data { route: 0, item: PageItem::Chunk(chunk) } = response else {
+            panic!("the row stream did not send its control");
+        };
+        assert_eq!(chunk.bytes, control);
+        rows.write(Packet::Ack(0)).await.unwrap();
+        assert!(matches!(rows.read().await.unwrap(), Packet::End(Continuation { committed: 1, .. })));
         rows.write(Packet::Done).await.unwrap();
         rows.send.finish().unwrap();
         assert!(matches!(row.closed().await,
