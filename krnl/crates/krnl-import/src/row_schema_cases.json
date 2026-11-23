@@ -1131,6 +1131,17 @@
     "roundtrip": "yh70q8nb3d49f0sj34ex9ppm1fvzp1ve"
   },
   {
+    "name": "id-githubConnectionAttempts",
+    "validator": {
+      "type": "id",
+      "tableName": "githubConnectionAttempts"
+    },
+    "encoded": "m98gq8nb3d49f0sj34ex9ppm1fvzqdyq",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "m98gq8nb3d49f0sj34ex9ppm1fvzqdyq"
+  },
+  {
     "name": "id-githubDeliveries",
     "validator": {
       "type": "id",
@@ -1173,6 +1184,17 @@
     "decoded": true,
     "accepted": true,
     "roundtrip": "t180q8nb3d49f0sj34ex9ppm1fvzqs06"
+  },
+  {
+    "name": "id-githubReleaseReceipts",
+    "validator": {
+      "type": "id",
+      "tableName": "githubReleaseReceipts"
+    },
+    "encoded": "k180q8nb3d49f0sj34ex9ppm1fvzqb0j",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "k180q8nb3d49f0sj34ex9ppm1fvzqb0j"
   },
   {
     "name": "id-githubRepos",
@@ -1503,6 +1525,17 @@
     "decoded": true,
     "accepted": true,
     "roundtrip": "5hx80gq8nb3d49f0sj34ex9ppm1fvzpre7"
+  },
+  {
+    "name": "id-releaseCommandAttempts",
+    "validator": {
+      "type": "id",
+      "tableName": "releaseCommandAttempts"
+    },
+    "encoded": "jx80q8nb3d49f0sj34ex9ppm1fvzqar0",
+    "decoded": true,
+    "accepted": true,
+    "roundtrip": "jx80q8nb3d49f0sj34ex9ppm1fvzqar0"
   },
   {
     "name": "id-releaseFeedQueue",

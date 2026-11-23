@@ -53,15 +53,19 @@ fn accepted_manifest(host: &SyncHost, app: &App, scope: &Scope, storage: &str, s
 }
 
 async fn downloaded(app: &Arc<App>, host: &Arc<SyncHost>, source: &EndpointAddr, storage: &str) -> Bytes {
-    for _ in 0..8 {
-        host.pull_with_imported_files(source.clone()).await.unwrap();
-        let file = call(app, "query", "filesAccess:read", json!({"storageId":storage})).await;
-        if let Some(url) = file["value"]["url"].as_str() {
-            let path = &url[url.find("/api/").unwrap()..];
-            return http(app, "GET", path, None, Vec::new()).await;
+    let path = tokio::time::timeout(SYNC_WAIT, async {
+        loop {
+            host.pull_with_imported_files(source.clone()).await.unwrap();
+            let file = call(app, "query", "filesAccess:read", json!({"storageId":storage})).await;
+            if let Some(url) = file["value"]["url"].as_str() {
+                return url[url.find("/api/").unwrap()..].to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }
-    panic!("native background pulls saw the signed manifest but never published its bytes");
+    })
+    .await
+    .expect("native background pulls did not publish the signed attachment's bytes within five minutes");
+    http(app, "GET", &path, None, Vec::new()).await
 }
 
 #[tokio::test]

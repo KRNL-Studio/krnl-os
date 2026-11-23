@@ -5,11 +5,11 @@
     "@convex-dev/rate-limiter": "0.4.0"
   },
   "sources": {
-    "hub/convex/lib/purge.ts": "2921d821c3adc15b2b4b6a18185bfd8d115bbf2b11dd8d7e70292b9417d4ffa9",
-    "hub/convex/schema.ts": "ea453581fcddcf26899ee09b62eeecee7c35cd4b7e005b8854f641ebebcc581e",
+    "hub/convex/lib/purge.ts": "678718b083a35e4b23f9f7f7777742357c979220282a30492c41b904cfa09d66",
+    "hub/convex/schema.ts": "a8441e345c7fdc4f2e70641d53c41f0f9d10a8d8fcc52e0be79c93fc1c8fded9",
     "hub/package-lock.json": "f624e0eff06f4a5e8659e702f1b8cbeeba288979d31d16af561b06374ae2187c",
     "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
-    "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
+    "hub/server/engine/registry.ts": "c772e5f095454a8109f855ca02dd6550406a0776b606d5d5a828e7a49b4914ad",
     "hub/server/engine/validate.ts": "c06fbd3105af7076d48051509879bb889df26d7a91b9b5360974d0cbb7c6405b",
     "hub/shared/databases.ts": "cf7046bed3909c73435f2af9f87419fe402d675804ef917afceded4992a9c2f2",
     "hub/shared/issueView.ts": "40fd7b06cf46fa70aba077761651deea3e2cc3d9ac74292b2b6f0503219f8d4d",
@@ -55,10 +55,12 @@
     "docs": 10005,
     "errorDigests": 10201,
     "folders": 10100,
+    "githubConnectionAttempts": 10402,
     "githubDeliveries": 10183,
     "githubInstallations": 10180,
     "githubLinks": 10182,
     "githubProposals": 10320,
+    "githubReleaseReceipts": 10264,
     "githubRepos": 10181,
     "githubStrays": 10310,
     "grants": 10006,
@@ -89,6 +91,7 @@
     "prosemirrorSync/snapshots": 30011,
     "rateLimiter/pendingUpdates": 30002,
     "rateLimiter/rateLimits": 30001,
+    "releaseCommandAttempts": 10263,
     "releaseFeedQueue": 10261,
     "releaseFeeds": 10260,
     "releaseSends": 10262,
@@ -4393,6 +4396,13 @@
               "value": {
                 "type": "object",
                 "value": {
+                  "operation": {
+                    "fieldType": {
+                      "type": "id",
+                      "tableName": "releaseCommandAttempts"
+                    },
+                    "optional": true
+                  },
                   "id": {
                     "fieldType": {
                       "type": "string"

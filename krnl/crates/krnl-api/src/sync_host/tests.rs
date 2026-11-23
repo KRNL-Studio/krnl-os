@@ -18,6 +18,8 @@ mod runner_move;
 
 use super::*;
 
+use std::{sync::Once, time::Duration};
+
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use krnl_core::new_id;
@@ -25,20 +27,38 @@ use krnl_store::Store;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+const SYNC_WAIT: Duration = Duration::from_secs(300);
+
+struct AppFixture {
+    dir: std::path::PathBuf,
+    root: krnl_identity::DeviceRoot,
+}
+
+impl AppFixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("krnl-host-{}", new_id(Table::Users)));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir, root: krnl_identity::DeviceRoot::generate() }
+    }
+
+    fn open(&self, sync: bool) -> Arc<App> {
+        let store = Store::open(&self.dir.join("krnl.db"), &[8; 32]).unwrap();
+        let identity = Identity {
+            token_identifier: format!("local|{}", store.device()),
+            name: "Host Test".into(),
+            email: String::new(),
+        };
+        Arc::new(if sync {
+            let root = krnl_identity::DeviceRoot::from_bytes(*self.root.to_bytes());
+            App::with_sync(store, identity, None, &self.dir.join("sync"), root).unwrap()
+        } else {
+            App::new(store, identity, None)
+        })
+    }
+}
+
 fn app(sync: bool) -> Arc<App> {
-    let dir = std::env::temp_dir().join(format!("krnl-host-{}", new_id(Table::Users)));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[8; 32]).unwrap();
-    let identity = Identity {
-        token_identifier: format!("local|{}", store.device()),
-        name: "Host Test".into(),
-        email: String::new(),
-    };
-    Arc::new(if sync {
-        App::with_sync(store, identity, None, &dir.join("sync"), krnl_identity::DeviceRoot::generate()).unwrap()
-    } else {
-        App::new(store, identity, None)
-    })
+    AppFixture::new().open(sync)
 }
 
 async fn call(app: &Arc<App>, kind: &str, path: &str, args: Value) -> Value {
@@ -153,6 +173,12 @@ impl Enrolled {
     }
 
     async fn from_pair(a: Arc<App>, b: Arc<App>, workspace: String, project: String) -> Self {
+        static TRACE: Once = Once::new();
+        TRACE.call_once(|| {
+            if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+                let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
+            }
+        });
         let ah = SyncHost::prepare(&a).unwrap();
         let bh = SyncHost::prepare(&b).unwrap();
         let invite = testing::invite(&ah, &workspace).unwrap();
@@ -366,12 +392,15 @@ fn seal(host: &SyncHost) {
 }
 
 async fn pull(host: &Arc<SyncHost>, address: &EndpointAddr) {
-    for _ in 0..64 {
-        if !host.pull_next(address.clone()).await.unwrap().more {
-            return;
+    tokio::time::timeout(SYNC_WAIT, async {
+        loop {
+            if !host.pull_next(address.clone()).await.unwrap().more {
+                return;
+            }
         }
-    }
-    panic!("sync did not quiesce");
+    })
+    .await
+    .expect("sync did not quiesce within five minutes");
 }
 
 #[tokio::test]

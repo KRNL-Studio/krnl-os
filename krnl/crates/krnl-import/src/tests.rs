@@ -2728,7 +2728,7 @@ fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift
             assert_eq!(u64::from(t.number()), number, "{}", t.name());
         }
     }
-    assert_eq!(snapshot["numbers"].as_object().unwrap().len(), 85);
+    assert_eq!(snapshot["numbers"].as_object().unwrap().len(), 88);
     let tables = snapshot["tables"].as_object().unwrap();
     assert_eq!(tables.len(), 47);
     let mut carried = Map::new();
