@@ -241,8 +241,7 @@ async function shot(page, width, name, requiredStatus, section = 'Device sync', 
   if (!(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 2))) {
     throw new Error(`${width}px ${name} overflows the page`);
   }
-  const dialog = page.getByRole('alertdialog');
-  if (await dialog.count()) {
+  for (const dialog of await page.getByRole('dialog').or(page.getByRole('alertdialog')).all()) {
     const bounds = await dialog.evaluate((node) => {
       const { left, right, top, bottom } = node.getBoundingClientRect();
       const css = getComputedStyle(node);
