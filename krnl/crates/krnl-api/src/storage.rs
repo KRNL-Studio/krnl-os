@@ -1690,14 +1690,24 @@ pub(crate) fn prepare_sync_blob_from_hash(
     spec: &SyncBlobSpec,
     checkpoint: Option<&SyncBlobHash>,
 ) -> Result<VerifiedSyncBlobPublication> {
-    let mut publication = store.write(|w| {
+    let chunks = sync_blob_chunks(spec.size);
+    let packed = store.read(|r| {
         anyhow::ensure!(
-            blob_progress(w, spec)? == Some(SyncBlobProgress::Pending(spec.size)),
+            blob_progress(r, spec)? == Some(SyncBlobProgress::Pending(spec.size)),
             "attachment staging is incomplete"
         );
-        reserve_sync_blob_publication(w, &spec.storage_id)
+        Ok(sync_blob_publication(r, &spec.storage_id)?.filter(|publication| publication.copied == chunks))
     })?;
-    let chunks = sync_blob_chunks(spec.size);
+    let mut publication = match packed {
+        Some(publication) => publication,
+        None => store.write(|w| {
+            anyhow::ensure!(
+                blob_progress(w, spec)? == Some(SyncBlobProgress::Pending(spec.size)),
+                "attachment staging is incomplete"
+            );
+            reserve_sync_blob_publication(w, &spec.storage_id)
+        })?,
+    };
     while publication.copied < chunks {
         publication = copy_sync_blob_publication_page(store, spec)?;
     }
@@ -2024,6 +2034,51 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_fully_packed_sync_attachment_verifies_while_the_app_writer_is_busy() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let test = app("packed-sync-blob");
+        let store = &test.app.store;
+        let parts = [b"fixture".to_vec()];
+        let spec = blob_spec(&parts[0]);
+        let checkpoint = store
+            .write(|w| {
+                begin_sync_blob(w, &spec)?;
+                let mut budget = SYNC_BLOB_COPY_BYTES;
+                stage_sync_blob_window(w, &spec, 0, &parts, &mut budget, None)
+            })
+            .unwrap()
+            .unwrap();
+
+        thread::scope(|scope| {
+            let (locked, lock_seen) = mpsc::channel();
+            let (release, unlock) = mpsc::channel();
+            let (prepared, verified) = mpsc::channel();
+            scope.spawn(move || {
+                store
+                    .write(|_| {
+                        locked.send(())?;
+                        unlock.recv()?;
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            lock_seen.recv().unwrap();
+            let (spec_ref, checkpoint_ref) = (&spec, &checkpoint);
+            scope.spawn(move || {
+                let result = prepare_sync_blob_from_hash(store, spec_ref, Some(checkpoint_ref));
+                let _ = prepared.send(result);
+            });
+
+            let result = verified.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            let ready = result.expect("verification waited for the app writer").unwrap();
+            assert_eq!(ready.0, checkpoint.path);
+        });
+        assert!(store.read(|r| get_metadata(r, &spec.storage_id)).unwrap().is_none());
     }
 
     #[test]
