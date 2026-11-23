@@ -266,13 +266,18 @@ test('a release command keeps its operation ID after a dropped response and clie
     setItem: (key: string, value: string) => { saved.set(key, value); },
   });
   const ids: string[] = [];
+  const manualSourceIds: string[] = [];
   vi.mocked(fetch).mockImplementation(async (_, init) => {
     const { calls } = JSON.parse(String(init?.body));
     ids.push(calls[0].args.operationId);
+    manualSourceIds.push(calls[0].args.args.sources[0].id);
     if (ids.length === 1) throw new TypeError('reply lost');
     return Response.json({ results: [{ status: 'success', value: { ok: true, data: { id: 'entry' } } }] });
   });
-  const args = { projectId, command: 'entry.create', args: { title: 'Saved once' } };
+  const args = {
+    projectId, command: 'entry.create',
+    args: { title: 'Saved once', sources: [{ type: 'manual', label: 'Recorded in KRNL OS' }] },
+  };
   try {
     await expect(client.action(api.whatChanged.command, args)).rejects.toThrow();
     const restarted = new ConvexReactClient('', { realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
@@ -281,6 +286,7 @@ test('a release command keeps its operation ID after a dropped response and clie
     expect(ids[0]).toHaveLength(64);
     expect(ids[1]).toBe(ids[0]);
     expect(ids[2]).not.toBe(ids[0]);
+    expect(manualSourceIds).toEqual(ids);
   } finally {
     vi.unstubAllGlobals();
   }

@@ -169,7 +169,7 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
     event.preventDefault();
     if (!title.trim()) return;
     try {
-      await run('entry.create', { title: title.trim(), kind, body: '', sources: [{ type: 'manual', id: crypto.randomUUID(), label: 'Recorded in KRNL OS' }] });
+      await run('entry.create', { title: title.trim(), kind, body: '', sources: [{ type: 'manual', label: 'Recorded in KRNL OS' }] });
       setTitle('');
       toast.success('Recorded. It stays private until it’s in a release.');
     } catch (e) { toast.error((e as Error).message); }

@@ -120,9 +120,16 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
   }
   async function send() {
     if (!release) return;
-    if (when) await attempt('release.schedule', { id: release.id, revision: release.revision, destinationIds: targets, scheduledAt: new Date(when).getTime(), timezone: zone() }, 'Scheduled.');
-    else await attempt('release.publish', { id: release.id, revision: release.revision, destinationIds: targets }, 'Sending now. Receipts appear below.');
-    setTargets([]);
+    const schedule = when ? { scheduledAt: new Date(when).getTime(), timezone: zone() } : null;
+    try {
+      await run(schedule ? 'release.schedule' : 'release.publish', {
+        id: release.id, revision: release.revision, destinationIds: targets, ...schedule,
+      });
+      setTargets([]);
+      toast.success(schedule ? 'Scheduled.' : 'Sending now. Receipts appear below.');
+    } catch (error) {
+      toast.error((error as Error).message);
+    }
   }
   async function loadHistory() {
     if (!release) return;

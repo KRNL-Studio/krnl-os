@@ -215,7 +215,20 @@ export class ConvexReactClient {
     // response is lost. Deriving the ID also makes concurrent tabs agree.
     const generation = localStorage.getItem(key) ?? '0';
     const operationId = await releaseOperationHash(`${key}.${generation}`);
-    const [reply] = await this.post([{ kind: 'action', name, args: { ...args, operationId } }], false);
+    const outgoing: Record<string, unknown> = { ...args, operationId };
+    if (name === 'whatChanged:command' && args.command === 'entry.create') {
+      const entry = args.args as { sources?: unknown[] } | undefined;
+      if (Array.isArray(entry?.sources)) {
+        // Fill in the manual source after hashing the input, so the provider also sees the same source on a retry.
+        const sources = entry.sources.map((source) => (
+          source && typeof source === 'object' && 'type' in source && source.type === 'manual' && !('id' in source)
+            ? { ...source, id: operationId }
+            : source
+        ));
+        outgoing.args = { ...entry, sources };
+      }
+    }
+    const [reply] = await this.post([{ kind: 'action', name, args: outgoing }], false);
     if (reply.status === 'success' && (localStorage.getItem(key) ?? '0') === generation) {
       localStorage.setItem(key, String(Number(generation) + 1));
     }
