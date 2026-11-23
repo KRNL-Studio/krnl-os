@@ -11,7 +11,7 @@ packages=(build-essential ca-certificates curl dbus dbus-user-session file git g
   gnome-keyring imagemagick unzip xauth xvfb xdg-utils)
 case "$VERSION_CODENAME" in
   jammy) packages+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static libfuse2) ;;
-  noble) packages+=(libc6-arm64-cross qemu-user-static libfuse2t64) ;;
+  noble) packages+=(libc6-arm64-cross libgcc-s1-arm64-cross qemu-user-static libfuse2t64) ;;
   resolute) packages+=(libfuse2t64) ;;
   *) exit 2 ;;
 esac
