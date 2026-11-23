@@ -131,9 +131,11 @@ jobs:
         run: |
           # Run both configurations even when one fails. A second Cargo invocation keeps
           # test-identities out of the production-feature tests and reuses common dependencies.
+          # The guest's /tmp is RAM-backed. Keep fixtures on its quota disk and release them
+          # between invocations, while both test builds continue to share the Cargo target.
           result=0
-          cargo test --workspace --exclude krnl-desktop --features krnl-identity/testkit --locked --no-fail-fast || result=$?
-          cargo test -p krnl-api --lib --features test-identities --locked || result=$?
+          python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --features krnl-identity/testkit --locked --no-fail-fast || result=$?
+          python3 ../.github/ci/test-with-temp.py cargo test -p krnl-api --lib --features test-identities --locked || result=$?
           exit "$result"
 
   core:
