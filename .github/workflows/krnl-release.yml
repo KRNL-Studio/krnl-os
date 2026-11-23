@@ -403,6 +403,27 @@ jobs:
           # The update package from the same signed app, one gzip member as the bundler makes it, with
           # no AppleDouble files.
           (cd "$RUNNER_TEMP/stage" && COPYFILE_DISABLE=1 tar -czf "$GITHUB_WORKSPACE/signed/macos/$name.tar.gz" "$name")
+          # Repackage the same candidate with a separate Launch Services and AppKit identity.
+          # This companion is an internal artifact, outside the installation and update channel.
+          mkdir -p "$RUNNER_TEMP/walk" signed/walk
+          walk="$RUNNER_TEMP/walk/KRNL OS Walk.app"
+          ditto "$app" "$walk"
+          plist="$walk/Contents/Info.plist"
+          plutil -replace CFBundleIdentifier -string studio.krnl.os.walk "$plist"
+          plutil -replace CFBundleName -string "KRNL OS Walk" "$plist"
+          plutil -replace CFBundleDisplayName -string "KRNL OS Walk" "$plist"
+          for key in CFBundleURLTypes CFBundleDocumentTypes NSUserActivityTypes UTExportedTypeDeclarations UTImportedTypeDeclarations; do
+            if plutil -extract "$key" xml1 -o /dev/null "$plist" 2>/dev/null; then
+              plutil -remove "$key" "$plist"
+            fi
+          done
+          codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$walk"
+          codesign --verify --deep --strict --verbose=2 "$walk"
+          ditto -c -k --keepParent "$walk" "$RUNNER_TEMP/walk.zip"
+          notarise "$RUNNER_TEMP/walk.zip"
+          xcrun stapler staple "$walk"
+          xcrun stapler validate "$walk"
+          ditto -c -k --keepParent "$walk" signed/walk/krnl-os-walk-universal.zip
           rm -f "$RUNNER_TEMP/notary.p8"
           find signed -type f
       - name: Remove the keychain
@@ -418,6 +439,14 @@ jobs:
           path: |
             signed/dmg/*.dmg
             signed/macos/*.app.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.has.outputs.id
+        with:
+          name: mac-walk-signed
+          path: signed/walk/krnl-os-walk-universal.zip
           if-no-files-found: error
           retention-days: 30
 

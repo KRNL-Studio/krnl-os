@@ -52,7 +52,7 @@ pub(crate) fn remove_agent_member(app: &App, call: &Dispatch<'_>) -> AppResult<V
                 Ok(planned) => planned,
                 Err(receipt) => return Ok(receipt),
             };
-            stage_batch(app, &owner, Some(&op), AGENT_PATH, selected, &result)?;
+            stage_batch(app, state, &owner, Some(&op), AGENT_PATH, selected, &result)?;
             Ok(result)
         })
         .map_err(crate::rpc::app_error)?;

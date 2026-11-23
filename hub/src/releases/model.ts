@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
+import { ConvexError } from 'convex/values';
 import { useSearchParams } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -56,6 +57,12 @@ export function changelogAddress(projectName: string) {
 export const validAddress = (value: string) => /^[a-z0-9][a-z0-9-]{1,70}$/.test(value);
 
 export class CommandError extends Error {}
+
+export function uncertainReleaseCommand(error: unknown) {
+  return error instanceof ConvexError
+    && typeof error.data === 'object' && error.data !== null
+    && 'code' in error.data && error.data.code === 'outcome_unknown';
+}
 
 /** A product this project links, as `whatChanged.status` lists it. */
 export type LinkedProduct = { productId: string; origin: string; name: string | null; slug: string | null };
@@ -126,6 +133,7 @@ export function useWhatChanged(projectId: Id<'projects'>, base: string) {
       await reload();
       return data;
     } catch (e) {
+      if (uncertainReleaseCommand(e)) throw new CommandError('The linked product may have acted. Check its saved state before trying again.');
       throw e instanceof CommandError ? e : new CommandError('The request did not finish. Check the saved state before trying again.');
     } finally { setBusy(false); }
   }, [call, reload]);

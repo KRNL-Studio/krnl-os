@@ -24,7 +24,9 @@ use crate::scope::v2_export_operation;
 use crate::store::SyncDb;
 
 mod import_people;
+pub(super) mod native_people;
 pub(super) use import_people::has_pinned_member;
+pub(crate) use import_people::validate_historical_member;
 
 /// The shared welcome carries the workspace descriptor, bound public user profiles and native owner projection.
 pub fn common_baseline_row(
@@ -81,6 +83,7 @@ pub(super) fn validate_common_baseline(
     };
     let manifest = read.baseline_manifest_v2()?;
     let archive_people = manifest.as_ref().is_some_and(BaselineManifestV2::archive_people_format);
+    let native = manifest.as_ref().filter(|manifest| manifest.native_people_format());
     let mut saw_member = false;
     for row in &page.rows {
         ensure!(
@@ -93,9 +96,15 @@ pub(super) fn validate_common_baseline(
             Table::Users => {
                 import_people::is_display_row(pin, row, archive_people)
                     || state.controls.bindings.values().any(|bound| bound == row.row.id())
+                    || (row.origin == BaselineOriginV2::Legacy
+                        && native.is_some_and(|manifest| native_people::carries_user(manifest, &row.row)))
             }
             Table::Members if import_people::is_display_row(pin, row, archive_people) => {
                 import_people::validate_member(read, pin, page, row, archive_people)?;
+                true
+            }
+            Table::Members if native.is_some() && native_people::is_extra_member(state, row) => {
+                native_people::validate_member(native.expect("native display manifest"), pin, row)?;
                 true
             }
             Table::Members => {
@@ -122,7 +131,9 @@ pub(super) fn validate_common_baseline(
                 let on_page =
                     page.rows.iter().any(|candidate| candidate.row == id && portable(candidate, "_creationTime"));
                 ensure!(
-                    on_page || matches!(read.sync_row_state_v2(&id)?, SyncRowStateV2::Live(_)),
+                    on_page
+                        || matches!(read.sync_row_state_v2(&id)?, SyncRowStateV2::Live(_))
+                        || native.is_some_and(|manifest| native_people::carries_user(manifest, &id)),
                     "baseline workspace creator has no admitted live user row"
                 );
             }
@@ -134,13 +145,28 @@ pub(super) fn validate_common_baseline(
 // Projects and data use encrypted scope seeds. The original owner's Members ID must travel
 // with the common descriptor: existing issue authors and assignees already reference it.
 fn check_native_owner_projection(read: &Read<'_>, state: &State, pin: &WelcomeV2, row: &BaselineRowV2) -> Result<()> {
-    ensure!(row.origin == BaselineOriginV2::Legacy, "owner projection must be native");
-    let owner = state
-        .members
-        .values()
-        .find(|member| member.admitted_by == state.workspace.0)
-        .context("common baseline has no signed genesis owner")?;
-    let user = state.controls.bindings.get(&owner.card.user).context("genesis owner has no signed binding")?;
+    let user = check_native_owner_fields(state, &pin.workspace_row, row)?;
+    let local = read.first(
+        Table::Members,
+        &[("workspaceId", serde_json::json!(pin.workspace_row.id())), ("userId", serde_json::json!(user))],
+    )?;
+    ensure!(local.is_none_or(|doc| doc["_id"] == row.row.id()), "common baseline repeats the native owner projection");
+    Ok(())
+}
+
+/// Check the native founder projection carried by the signed common baseline.
+pub(crate) fn check_native_owner_fields<'a>(
+    state: &'a State,
+    workspace: &TypedRowId,
+    row: &BaselineRowV2,
+) -> Result<&'a str> {
+    ensure!(
+        state.controls.bootstrap.is_some()
+            && row.origin == BaselineOriginV2::Legacy
+            && row.row.table() == Table::Members,
+        "owner projection must be native"
+    );
+    let user = native_people::genesis_user_row(state).context("genesis owner has no signed binding")?;
     let field = |name: &str| {
         row.operations.iter().find_map(|op| match &op.change {
             Change::Set { field: Field::Column(field), value } if field == name => value.as_str(),
@@ -148,19 +174,15 @@ fn check_native_owner_projection(read: &Read<'_>, state: &State, pin: &WelcomeV2
         })
     };
     ensure!(
-        field("workspaceId") == Some(pin.workspace_row.id())
-            && field("userId") == Some(user.as_str())
+        field("workspaceId") == Some(workspace.id())
+            && field("userId") == Some(user)
             && field("kind") == Some("human")
             && field("role") == Some("owner")
             && field("name").is_some(),
         "common owner projection differs from the signed workspace or owner"
     );
-    let local = read.first(
-        Table::Members,
-        &[("workspaceId", serde_json::json!(pin.workspace_row.id())), ("userId", serde_json::json!(user))],
-    )?;
-    ensure!(local.is_none_or(|doc| doc["_id"] == row.row.id()), "common baseline repeats the native owner projection");
-    Ok(())
+    ensure!(row.operations.iter().all(|op| common_field(Table::Members, op)), "owner projection has a private field");
+    Ok(user)
 }
 
 const JOURNAL: &str = "onboarding/2";
@@ -448,7 +470,11 @@ impl<'a> WelcomeOnboarding<'a> {
                     )?;
                 }
             }
-            tx.install_baseline_page_v2(journal.pin.baseline.0, page, sha256)
+            let progress = tx.install_baseline_page_v2(journal.pin.baseline.0, page, sha256)?;
+            if progress.complete() {
+                native_people::complete(tx, &journal.pin)?;
+            }
+            Ok(progress)
         })
     }
 
@@ -531,7 +557,11 @@ impl<'a> WelcomeOnboarding<'a> {
             if !ready {
                 return Ok(Onboarding::CatchingUp);
             }
+            let activating = w.sync_capture_device_v2()?.is_none();
             w.activate_baseline_v2(pin.baseline.0, self.device.id().0 .0)?;
+            if activating {
+                native_people::label_private_actors(w, &pin.workspace_row)?;
+            }
             sign_in::bind(w, &self.token, pin.user_row.id(), Via::Sync)?;
             Ok(Onboarding::Active)
         })

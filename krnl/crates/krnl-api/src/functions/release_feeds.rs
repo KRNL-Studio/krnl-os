@@ -55,6 +55,7 @@ const RETRIES: [f64; 5] = [60_000.0, 5.0 * 60_000.0, 30.0 * 60_000.0, 2.0 * 60.0
 const RETRY_WORDS: [&str; 5] = ["in a minute", "in 5 minutes", "in 30 minutes", "in 2 hours", "in 8 hours"];
 /// What what changed? says when it may answer next time. Anything else it says is its answer. TS: releaseFeeds.ts:39
 const AGAIN: [&str; 3] = ["service_unreachable", "internal", "rate_limited"];
+const UNKNOWN_SEND: &str = "The send outcome is unknown. Reconcile it before retrying.";
 /// what changed? reads at most 256 KB in one request. TS: releaseFeeds.ts:42
 const BODY_MAX: usize = 200 * 1024;
 /// Stopped changes the sweep looks at for a feed that is gone, at a time (not in TS: `forget_orphans`).
@@ -517,7 +518,26 @@ fn forward_in(w: &Write, workspace: Option<&str>, d: &Value) -> AppResult<()> {
         branch = rows.first().and_then(|r| r.get("defaultBranch")).cloned();
     }
     if let Some(capture) = capture_of(d, branch.as_ref()) {
-        queue_feeds(w, workspace, installation, &repo_id, if push { "pushes" } else { "pulls" }, capture)?;
+        let source = if push {
+            let head = d.get("after").cloned().unwrap_or_else(|| {
+                let commits: Vec<&Value> = d
+                    .get("commits")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.get("sha"))
+                    .collect();
+                json!([
+                    commits,
+                    d.get("dropped").and_then(Value::as_u64).unwrap_or_default(),
+                    d.get("capped").and_then(Value::as_bool).unwrap_or_default()
+                ])
+            });
+            json!(["push", d.get("branch"), head])
+        } else {
+            json!(["pull", d.get("number")])
+        };
+        queue_feeds(w, workspace, installation, &repo_id, if push { "pushes" } else { "pulls" }, &source, capture)?;
     }
     Ok(())
 }
@@ -530,6 +550,7 @@ fn queue_feeds(
     installation: Option<&Value>,
     repo_id: &Value,
     want: &str,
+    source: &Value,
     capture: Value,
 ) -> AppResult<()> {
     let feeds = Index::get(Table::ReleaseFeeds, "by_repoId")?.eq("repoId", repo_id.clone());
@@ -562,6 +583,15 @@ fn queue_feeds(
                 "{QUEUE_MAX} changes are already waiting for what changed?, so this one was not sent. Import it from GitHub in what changed?."
             );
             note(w, feed_id, now, false, &message)?;
+            continue;
+        }
+        let product = str_of(&feed, "productId");
+        let project = w.get(Table::Projects, str_of(&feed, "projectId"))?;
+        let link = project
+            .as_ref()
+            .and_then(|p| links_of(p).iter().find(|l| l.get("productId").and_then(Value::as_str) == Some(product)));
+        let identity = json!(["capture", repo_id, link.and_then(|l| l.get("origin")), product, source]);
+        if !super::github_ingest::remember_release(w, workspace.is_some(), str_of(&feed, "workspaceId"), &identity)? {
             continue;
         }
         let data = stored(fields(json!({
@@ -606,12 +636,10 @@ enum Begun {
     },
 }
 
-// TS: releaseFeeds.ts:290-321 begin: one queued change and where it goes, read again with the product's link and
-// sealed credential each time it is sent. It gives the try LEASE to answer; after that the sweep sends it again.
-// The try is kept as on its way until it is answered, so the project is not deleted while it may still arrive.
+// TS: releaseFeeds.ts begin: record the send before calling the provider. An unresolved send cannot begin again.
 fn begin(w: &Write, queue_id: &str) -> AppResult<Begun> {
     let Some(row) = w.get(Table::ReleaseFeedQueue, queue_id)? else { return Ok(Begun::Nothing) };
-    if row.get("state").and_then(Value::as_str) != Some("waiting") {
+    if row.get("state").and_then(Value::as_str) != Some("waiting") || row.get("sendId").is_some_and(Value::is_string) {
         return Ok(Begun::Nothing);
     }
     if row.get("mergeHoldUntil").and_then(Value::as_f64).is_some_and(|until| until > now_ms()) {
@@ -636,9 +664,7 @@ fn begin(w: &Write, queue_id: &str) -> AppResult<Begun> {
     let pin = release_authority(w, workspace)?;
     let mut credential = text(&link, "credential").to_owned();
     let (send_id, shared) = if let Some(pin) = pin {
-        if row.get("sendId").and_then(Value::as_str).is_some()
-            || w.get(Table::Workspaces, workspace)?.is_none_or(|ws| truthy(ws.get("deletion")))
-        {
+        if w.get(Table::Workspaces, workspace)?.is_none_or(|ws| truthy(ws.get("deletion"))) {
             return Ok(Begun::Nothing);
         }
         let resource = release_resource(project_id);
@@ -717,7 +743,7 @@ fn mark_sending(w: &Write, row: &Doc, project_id: &str, fence: Option<Fence>) ->
 enum Said {
     Ok(Option<Value>),
     No { again: bool, message: String },
-    Unknown { again: bool, message: String },
+    Unknown,
 }
 
 // TS: releaseFeeds.ts:325-334 opened: the product's token, or why it cannot be read: the encryption key is missing
@@ -759,10 +785,7 @@ fn call(app: &App, t: &Link, token: &str, command: &str, mut args: Map<String, V
             };
             Ok(Said::No { again, message })
         }
-        Err(AppError::App { code, message } | AppError::AppWithData { code, message, .. }) => {
-            Ok(Said::Unknown { again: AGAIN.contains(&code), message })
-        }
-        Err(_) => Ok(Said::Unknown { again: false, message: "what changed? could not be reached.".into() }),
+        Err(_) => Ok(Said::Unknown),
     }
 }
 
@@ -797,13 +820,14 @@ fn forward(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     };
     let (ok, message, again, uncertain) = match said {
         Said::Ok(data) => (true, delivered(data.as_ref()), false, false),
-        Said::No { again, message } => (false, message, again, again),
-        Said::Unknown { again, message } => (false, message, again, true),
+        Said::No { again, message } => (false, message, again, shared.is_some() && again),
+        Said::Unknown => (false, UNKNOWN_SEND.to_owned(), false, true),
     };
     let answer =
         Answer { queue_id: &a.queue_id, send_id: &send_id, used: &used, at: now_ms(), ok, message: &message, again };
     ctx.write(|w| match shared {
         Some(fence) => settle_authoritative(ctx.app, w, &link.project_id, *fence, &answer, uncertain),
+        None if uncertain => stop_unresolved_answer(w, &answer),
         None => answered(ctx.app, w, &answer),
     })?;
     Ok(Value::Null)
@@ -858,23 +882,11 @@ fn settle_authoritative(
     let action = if uncertain { Action::Report(fence) } else { Action::FinishConfirmed(fence) };
     release_authority_step(w, pin, &resource, answer.send_id, action, |w, _| {
         if uncertain {
-            if let Some(row) = w.get(Table::ReleaseFeedQueue, answer.queue_id)? {
-                update_queue(w, answer.queue_id, fields(json!({"state":"stopped"})))?;
-                note(
-                    w,
-                    str_of(&row, "feedId"),
-                    answer.at,
-                    false,
-                    "The send outcome is unknown. Reconcile it before retrying.",
-                )?;
-            }
+            stop_unresolved_answer(w, answer)?;
         } else {
             answered(app, w, answer)?;
             if w.get(Table::ReleaseSends, answer.send_id)?.is_some() {
                 w.delete(Table::ReleaseSends, answer.send_id)?;
-            }
-            if w.get(Table::ReleaseFeedQueue, answer.queue_id)?.is_some() {
-                update_queue(w, answer.queue_id, fields(json!({"sendId":null})))?;
             }
         }
         Ok(Value::Null)
@@ -882,11 +894,25 @@ fn settle_authoritative(
     Ok(())
 }
 
-// TS: releaseFeeds.ts:404-461 answered: what what changed? said about one change: sent, tried again later, or
-// stopped.
+fn stop_unresolved_answer(w: &Write, answer: &Answer<'_>) -> AppResult<()> {
+    if let Some(row) = w.get(Table::ReleaseFeedQueue, answer.queue_id)?.filter(|row| {
+        row.get("state").and_then(Value::as_str) == Some("waiting")
+            && row.get("sendId").and_then(Value::as_str) == Some(answer.send_id)
+    }) {
+        stop_unresolved(w, &row, answer.at)?;
+    }
+    Ok(())
+}
+
+// TS: releaseFeeds.ts stopUncertain
+fn stop_unresolved(w: &Write, row: &Doc, at: f64) -> AppResult<()> {
+    update_queue(w, str_of(row, "_id"), fields(json!({"state":"stopped"})))?;
+    note(w, str_of(row, "feedId"), at, false, UNKNOWN_SEND)
+}
+
+// TS: releaseFeeds.ts answered: a confirmed reply either settles the change or releases it for retry.
 fn answered(app: &App, w: &Write, a: &Answer) -> AppResult<()> {
-    // An answer, either way, means what changed? is done with it. A try that timed out or could not connect may still
-    // be going there, so it stays on its way until SENDING_MS has passed.
+    // Keep legacy holds for retryable refusals until SENDING_MS has passed.
     if (a.ok || !a.again) && w.get(Table::ReleaseSends, a.send_id)?.is_some() {
         w.delete(Table::ReleaseSends, a.send_id)?;
     }
@@ -900,10 +926,11 @@ fn answered(app: &App, w: &Write, a: &Answer) -> AppResult<()> {
     if row.get("state").and_then(Value::as_str) != Some("waiting") {
         return Ok(());
     }
-    // A try a newer one followed is done with once it answers: the newer one's answer decides.
+    // A legacy overlapping try can answer after a newer one. The newer try's answer decides.
     if truthy(row.get("sendId")) && row.get("sendId").and_then(Value::as_str) != Some(a.send_id) {
         return Ok(());
     }
+    update_queue(w, a.queue_id, fields(json!({"sendId":null})))?;
     let mut message = a.message.to_owned();
     let relinks = given(row.get("relinks")).and_then(Value::as_f64).unwrap_or(0.0);
     let tries = row.get("tries").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1028,7 +1055,7 @@ pub(crate) fn retry_feed_for(ctx: &Ctx, w: &Write, a: &FeedArgs, as_member: Opti
     let rows = queued(w, str_of(&feed, "_id"), "stopped")?;
     let mut changed = 0;
     for row in &rows {
-        if shared && row.get("sendId").and_then(Value::as_str).is_some() {
+        if row.get("sendId").is_some_and(Value::is_string) {
             continue;
         }
         changed += 1;
@@ -1044,9 +1071,7 @@ pub(crate) fn retry_feed_for(ctx: &Ctx, w: &Write, a: &FeedArgs, as_member: Opti
     Ok(changed)
 }
 
-// TS: releaseFeeds.ts:520-542 sweep: sends again the changes whose try was lost (its job failed with the server
-// that ran it, so nothing else will) and forgets the finished tries. Each goes out once more; what changed? keeps
-// one entry per change, so a try that was only slow lands once.
+// TS: releaseFeeds.ts sweep: reschedule abandoned jobs only if they had yet to record a send.
 fn sweep(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     no_args(a)?;
     let now = now_ms();
@@ -1055,15 +1080,20 @@ fn sweep(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     let shared = w.sync_capture_device_v2()?.is_some();
     let lost = if shared {
         take_kept(w, &lost, SWEPT, |row| {
-            Ok(row.get("sendId").and_then(Value::as_str).is_none()
-                && release_authority(w, str_of(row, "workspaceId")).is_ok()
+            Ok(release_authority(w, str_of(row, "workspaceId")).is_ok()
                 && w.get(Table::ReleaseFeeds, str_of(row, "feedId"))?.as_ref().is_none_or(|f| !paused_feed(f)))
         })?
         .0
     } else {
         first(w, &lost, SWEPT)?
     };
+    let mut scheduled = 0;
     for row in &lost {
+        if row.get("sendId").is_some_and(Value::is_string) {
+            stop_unresolved(w, row, now)?;
+            continue;
+        }
+        scheduled += 1;
         let id = str_of(row, "_id");
         update_queue(w, id, fields(json!({ "due": js_number(now + LEASE) })))?;
         crate::scheduler::run_after(w, 0.0, "releaseFeeds:forward", json!({ "queueId": id }))?;
@@ -1075,7 +1105,7 @@ fn sweep(_: &App, w: &Write, a: Value) -> AppResult<Value> {
         }
         forget_orphans(w)?;
     }
-    Ok(json!(lost.len()))
+    Ok(json!(scheduled))
 }
 
 /// Not in TS. There a feed takes its changes with it (lib/releaseFeeds.ts dropFeed), in the same write. Here the

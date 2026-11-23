@@ -14,10 +14,26 @@ impl std::fmt::Display for DevmodeKeysError {
 }
 impl std::error::Error for DevmodeKeysError {}
 #[derive(Clone)]
-pub(in crate::functions) struct DevmodeKeys {
+pub(crate) struct DevmodeKeys {
     pub signing: (String, SecretKey),
     pub jwks: Value,
 }
+#[cfg(unix)]
+pub(crate) fn device_keys(root: &[u8; 32]) -> DevmodeKeys {
+    use sha2::{Digest, Sha256};
+    let secret = (0..)
+        .find_map(|attempt| SecretKey::from_slice(&krnl_keys::devmode_signing_seed(root, attempt)).ok())
+        .expect("the device root derives a P-256 key");
+    let point = secret.public_key().to_encoded_point(false);
+    let kid = URL_SAFE_NO_PAD.encode(Sha256::digest(point.as_bytes()));
+    let x = URL_SAFE_NO_PAD.encode(point.x().expect("uncompressed public key"));
+    let y = URL_SAFE_NO_PAD.encode(point.y().expect("uncompressed public key"));
+    DevmodeKeys {
+        jwks: json!({"keys":[{"kty":"EC","crv":"P-256","x":x,"y":y,"kid":kid,"alg":"ES256","use":"sig"}]}),
+        signing: (kid, secret),
+    }
+}
+
 // TS: hub/convex/lib/devmodePass.ts:27 (devmodeKeys), given ATLAS_DEVMODE_KEYS as `raw`.
 pub(in crate::functions) fn devmode_keys(raw: Option<&str>) -> Result<Option<DevmodeKeys>, DevmodeKeysError> {
     let Some(raw) = raw.filter(|s| !js_trim(s).is_empty()) else { return Ok(None) };

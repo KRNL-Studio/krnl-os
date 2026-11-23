@@ -37,6 +37,7 @@ const RETRIES = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 8 * 60 * 60_0
 const RETRY_WORDS = ['in a minute', 'in 5 minutes', 'in 30 minutes', 'in 2 hours', 'in 8 hours'];
 /** What what changed? says when it may answer next time. Anything else it says is its answer. */
 const AGAIN = new Set(['service_unreachable', 'internal', 'rate_limited']);
+const UNKNOWN_SEND = 'The send outcome is unknown. Reconcile it before retrying.';
 /** what changed? reads at most 256 KB in one request. A pull request fits well inside this (a title of 500 characters
  *  and a body of 20,000); a push's commit messages share what its other fields leave. */
 const BODY_MAX = 200 * 1024;
@@ -219,6 +220,16 @@ function cut(text: string, max: number) {
   return t;
 }
 
+/** The queue and its semantic receipt are written by the same webhook mutation. */
+export async function rememberGithubRelease(ctx: MutationCtx, workspaceId: Id<'workspaces'>, identity: unknown) {
+  const key = await sha256(JSON.stringify(identity));
+  const prior = await ctx.db.query('githubReleaseReceipts').withIndex('by_workspaceId_and_key',
+    (q) => q.eq('workspaceId', workspaceId).eq('key', key)).first();
+  if (prior) return false;
+  await ctx.db.insert('githubReleaseReceipts', { workspaceId, key });
+  return true;
+}
+
 /** Called from the App's webhook (github.ingest) for every pull request and push: queues the change for each product
  *  that asked for this kind of change from this repository. */
 export async function forwardToReleases(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' | 'push' }>) {
@@ -240,11 +251,14 @@ export async function forwardToReleases(ctx: MutationCtx, d: Extract<Digest, { k
       installationId: d.installationId,
       repoId: d.repo.id,
       want: d.kind === 'pull' ? 'pulls' : 'pushes',
+      source: d.kind === 'pull'
+        ? ['pull', d.number]
+        : ['push', d.branch, d.after ?? [d.commits.map((commit) => commit.sha), d.dropped ?? 0, d.capped ?? false]],
       capture,
     });
 }
 
-type Batch = { installationId: number; repoId: number; want: 'pulls' | 'pushes'; capture: Capture };
+type Batch = { installationId: number; repoId: number; want: 'pulls' | 'pushes'; source: unknown; capture: Capture };
 
 /** Queues `capture` for each feed of the repository that wants it: at most FEEDS_PER_REPO, which `set` keeps to. */
 async function queueFeeds(ctx: MutationCtx, a: Batch) {
@@ -272,6 +286,9 @@ async function queueFeeds(ctx: MutationCtx, a: Batch) {
       });
       continue;
     }
+    const project = await ctx.db.get('projects', feed.projectId);
+    const origin = project && linksOf(project).find((link) => link.productId === feed.productId)?.origin;
+    if (!(await rememberGithubRelease(ctx, feed.workspaceId, ['capture', a.repoId, origin, feed.productId, a.source]))) continue;
     const queueId = await ctx.db.insert('releaseFeedQueue', {
       workspaceId: feed.workspaceId,
       projectId: feed.projectId,
@@ -288,16 +305,14 @@ async function queueFeeds(ctx: MutationCtx, a: Batch) {
 type Link = { projectId: Id<'projects'>; productId: string; origin: string; credential: string };
 
 /**
- * One queued change and where it goes, read again with the product's link and sealed credential each time it is
- * sent: null once it is sent or stopped, `gone` when its feed or link went first. It gives the try LEASE to answer;
- * after that the sweep sends it again. The try is kept as on its way until it is answered, so the project is not
- * deleted while it may still arrive.
+ * Record the send before contacting the product. A worker that finds an unresolved send cannot take it again.
+ * A try stays on its way until answered so the project is not deleted while it may still arrive.
  */
 export const begin = internalMutation({
   args: { queueId: v.id('releaseFeedQueue') },
   handler: async (ctx, { queueId }) => {
     const row = await ctx.db.get('releaseFeedQueue', queueId);
-    if (!row || row.state !== 'waiting') return null;
+    if (!row || row.state !== 'waiting' || row.sendId) return null;
     const feed = await ctx.db.get('releaseFeeds', row.feedId);
     // A project being deleted sends nothing more: its changes are forgotten with it (KOB-35).
     const project = feed && (await liveProject(ctx, feed.projectId));
@@ -320,7 +335,7 @@ export const begin = internalMutation({
   },
 });
 
-type Said = { ok: true; data: unknown } | { ok: false; again: boolean; message: string };
+type Said = { ok: true; data: unknown } | { ok: false; again: boolean; message: string; uncertain?: true };
 
 /** The product's token, or why it cannot be read: the encryption key is missing or was changed, or the credential is
  *  sealed for another project. */
@@ -352,13 +367,8 @@ async function call(t: Link, token: string, command: string, args: Record<string
       again: AGAIN.has(result.error?.code ?? ''),
       message: result.error?.message ?? 'what changed? refused it.',
     };
-  } catch (e) {
-    const said = e instanceof ConvexError ? (e.data as { code?: string; message?: string }) : undefined;
-    return {
-      ok: false,
-      again: AGAIN.has(said?.code ?? ''),
-      message: said?.message ?? 'what changed? could not be reached.',
-    };
+  } catch {
+    return { ok: false, again: false, message: UNKNOWN_SEND, uncertain: true };
   }
 }
 
@@ -386,7 +396,7 @@ export const forward = internalAction({
       at: Date.now(),
       ...(said.ok
         ? { ok: true, message: delivered(said.data), again: false }
-        : { ok: false, message: said.message, again: said.again }),
+        : { ok: false, message: said.message, again: said.again, uncertain: said.uncertain }),
     });
     return null;
   },
@@ -411,11 +421,16 @@ export const answered = internalMutation({
     ok: v.boolean(),
     message: v.string(),
     again: v.boolean(),
+    uncertain: v.optional(v.boolean()),
   },
   returns: v.null(),
   handler: async (ctx, a) => {
-    // An answer, either way, means what changed? is done with it. A try that timed out or could not connect may still
-    // be going there, so it stays on its way until SENDING_MS has passed.
+    if (a.uncertain) {
+      const row = await ctx.db.get('releaseFeedQueue', a.queueId);
+      if (row?.state === 'waiting' && row.sendId === a.sendId) await stopUncertain(ctx, row, a.at);
+      return null;
+    }
+    // Keep legacy holds for retryable refusals until SENDING_MS has passed.
     if ((a.ok || !a.again) && (await ctx.db.get('releaseSends', a.sendId)))
       await ctx.db.delete('releaseSends', a.sendId);
     const row = await ctx.db.get('releaseFeedQueue', a.queueId);
@@ -427,8 +442,9 @@ export const answered = internalMutation({
       return null;
     }
     if (row.state !== 'waiting') return null;
-    // A try a newer one followed is done with once it answers: the newer one's answer decides.
+    // A legacy overlapping try can answer after a newer one. The newer try's answer decides.
     if (row.sendId && row.sendId !== a.sendId) return null;
+    await ctx.db.patch('releaseFeedQueue', row._id, { sendId: undefined });
     let message = a.message;
     const relinks = row.relinks ?? 0;
     const changing = a.again ? undefined : await linkChanging(ctx, row.feedId, a.used);
@@ -504,7 +520,10 @@ export async function retryFeedFor(ctx: MutationCtx, a: FeedArgs, as?: Doc<'memb
     .unique();
   if (!feed || feed.projectId !== a.projectId) fail('not_found', 'That repository sends nothing to this product');
   const rows = await queued(ctx, feed._id, 'stopped');
+  let retried = 0;
   for (const row of rows) {
+    if (row.sendId) continue;
+    retried++;
     await ctx.db.patch('releaseFeedQueue', row._id, {
       state: 'waiting',
       tries: 0,
@@ -514,11 +533,15 @@ export async function retryFeedFor(ctx: MutationCtx, a: FeedArgs, as?: Doc<'memb
     });
     await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
   }
-  return rows.length;
+  return retried;
 }
 
-/** Sends again the changes whose try was lost: its job failed with the server that ran it, so nothing else will. Each
- *  goes out once more; what changed? keeps one entry per change, so a try that was only slow lands once. */
+async function stopUncertain(ctx: MutationCtx, row: Doc<'releaseFeedQueue'>, at: number) {
+  await ctx.db.patch('releaseFeedQueue', row._id, { state: 'stopped' });
+  await note(ctx, row.feedId, { at, ok: false, message: UNKNOWN_SEND });
+}
+
+/** Reschedule abandoned jobs that had yet to record a send. Keep unresolved sends stopped. */
 export const sweep = internalMutation({
   args: {},
   returns: v.number(),
@@ -528,7 +551,13 @@ export const sweep = internalMutation({
       .query('releaseFeedQueue')
       .withIndex('by_state_and_due', (q) => q.eq('state', 'waiting').lt('due', now))
       .take(SWEPT);
+    let scheduled = 0;
     for (const row of lost) {
+      if (row.sendId) {
+        await stopUncertain(ctx, row, now);
+        continue;
+      }
+      scheduled++;
       await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE });
       await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
     }
@@ -537,7 +566,7 @@ export const sweep = internalMutation({
       .withIndex('by_until', (q) => q.lt('until', now))
       .take(SENDS_SWEPT))
       await ctx.db.delete('releaseSends', send._id);
-    return lost.length;
+    return scheduled;
   },
 });
 

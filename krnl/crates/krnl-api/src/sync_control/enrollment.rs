@@ -24,6 +24,9 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 mod import_source;
+mod source_refusal;
+
+use source_refusal::SourceRefusal;
 
 const SOURCE: &str = "sync-shell/source/2";
 const BASELINE: &str = "sync-shell/baseline/2";
@@ -169,7 +172,7 @@ pub(super) fn rejection_message(code: &str) -> Option<&'static str> {
     match code {
         WORKSPACE_ALREADY_ENROLLED => Some(WORKSPACE_ALREADY_ENROLLED_MESSAGE),
         PROFILE_LEFT => Some("This profile has permanently left device sync. Use a separate profile to turn on sync."),
-        _ => None,
+        _ => source_refusal::message(code),
     }
 }
 
@@ -190,6 +193,9 @@ impl ProfileControl {
             return Ok(json!({}));
         }
         let mut session = self.session.lock().await;
+        if session.settings.backup_restoring {
+            return Err(CONFLICT);
+        }
         if matches!(action, Action::OptIn) {
             if !self.status().rollout_enabled {
                 return Err((StatusCode::FORBIDDEN, "rollout_disabled"));
@@ -283,6 +289,7 @@ impl ProfileControl {
                 Ok(json!({}))
             }
             action => {
+                let creating_source = matches!(&action, Action::Create { .. });
                 if !self.status().rollout_enabled {
                     return Err((StatusCode::FORBIDDEN, "rollout_disabled"));
                 }
@@ -309,6 +316,8 @@ impl ProfileControl {
                         (StatusCode::CONFLICT, "import_provenance_required")
                     } else if error.is::<WorkspaceAlreadyEnrolled>() {
                         (StatusCode::CONFLICT, WORKSPACE_ALREADY_ENROLLED)
+                    } else if let Some(refusal) = error.downcast_ref::<SourceRefusal>() {
+                        refusal.response()
                     } else if let Some(error) = error.downcast_ref::<AdmissionError>() {
                         let status = match error {
                             AdmissionError::Invalid => StatusCode::BAD_REQUEST,
@@ -317,6 +326,9 @@ impl ProfileControl {
                             _ => StatusCode::CONFLICT,
                         };
                         (status, error.code())
+                    } else if creating_source {
+                        tracing::warn!("sync source enrollment could not commit: {error:#}");
+                        source_refusal::UNAVAILABLE.response()
                     } else {
                         CONFLICT
                     }
@@ -640,36 +652,46 @@ impl ProfileControl {
         let (owner, person, title, head, baseline) = profile.store.read(|r| {
             use krnl_store::sign_in::needs_shared_reselection;
             let origin = import_source::verified_origin(r, &workspace, &self.app.identity.token_identifier)?;
-            ensure!(
-                !needs_shared_reselection(r, &self.app.identity.token_identifier)?,
-                "select the source sign-in before sharing"
-            );
-            let user = ctx.user(r)?.context("sign in before sharing")?;
-            let member = crate::access::require_member(&ctx, r, workspace.id())?;
-            ensure!(
-                member.get("role").and_then(Value::as_str) == Some("owner"),
-                "only the workspace owner can enable sync"
-            );
-            let workspace_row = r.get(Table::Workspaces, workspace.id())?.context("workspace is missing")?;
+            ensure!(!needs_shared_reselection(r, &self.app.identity.token_identifier)?, source_refusal::SIGN_IN);
+            let user = ctx.user(r)?.ok_or(source_refusal::SIGN_IN)?;
+            let workspace_row = r.get(Table::Workspaces, workspace.id())?.ok_or(source_refusal::MISSING)?;
+            let member = crate::access::member_of(&ctx, r, workspace.id())?.ok_or(source_refusal::OWNER)?;
+            ensure!(member.get("role").and_then(Value::as_str) == Some("owner"), source_refusal::OWNER);
             let mut places = vec![Place::Workspace];
             let mut rows = Vec::new();
             let mut people = Vec::new();
+            let mut native_users = Vec::new();
+            let mut native_display_members = false;
+            let private_form_actors =
+                if origin.is_none() { import_source::private_form_actors(r, &workspace)? } else { Default::default() };
             for row in r.baseline_workspace_rows_v2(&workspace)? {
                 let table = row.table();
                 let Some(doc) = r.baseline_source_document_v2(&row)? else {
                     ensure!(table != Table::Users, "a live member refers to a deleted sign-in");
                     continue;
                 };
-                ensure!(
-                    origin.is_some() || allowed_baseline_row(table, &doc, &user),
-                    "workspace contains data that needs scoped baseline transfer"
-                );
+                // Channel audiences derived from a restricted folder have a signed place.
+                // A legacy audience attached to the channel itself has no such place.
+                if table == Table::Channels && doc.get("restrictedTo").is_some_and(|members| !members.is_null()) {
+                    return Err(source_refusal::CHANNEL_AUDIENCE.into());
+                }
                 if table == Table::Projects {
                     places.push(Place::Project(row.clone()));
                 } else if table == Table::Folders && doc.get("restrictedTo").is_some_and(|members| !members.is_null()) {
                     places.push(Place::RestrictedFolder(row.clone()));
                 }
-                if let Some(common) = import_source::common(r, row, origin.as_ref(), &mut people)? {
+                if origin.is_none() {
+                    if table == Table::Members && doc["_id"] != member["_id"] {
+                        if !import_source::portable_native_member(&doc) {
+                            continue;
+                        }
+                        native_display_members = true;
+                    } else if table == Table::Users {
+                        native_users.push(row.clone());
+                    }
+                }
+                if let Some(mut common) = import_source::common(r, row, origin.as_ref(), &mut people)? {
+                    import_source::hide_private_form_actor_name(&mut common, &private_form_actors);
                     rows.push(common);
                 }
             }
@@ -679,7 +701,11 @@ impl ProfileControl {
                 .map(|(index, rows)| BaselinePageV2::new(index as u32, rows.to_vec()))
                 .collect::<Vec<_>>();
             let hashes = pages.iter().map(|page| page.digest(sha)).collect::<Result<Vec<_>>>()?;
-            let manifest = import_source::manifest(r, workspace.clone(), origin, hashes, people)?;
+            let manifest = if origin.is_none() && (native_display_members || native_users.len() > 1) {
+                BaselineManifestV2::with_native_people(workspace.clone(), hashes, native_users)?
+            } else {
+                import_source::manifest(r, workspace.clone(), origin, hashes, people)?
+            };
             let scopes = places
                 .into_iter()
                 .flat_map(|place| {
@@ -697,7 +723,7 @@ impl ProfileControl {
                 })
                 .collect();
             let baseline = Baseline { manifest, pages, scopes };
-            ensure!(serde_json::to_vec(&baseline)?.len() < ARTIFACT_LIMIT / 2, "baseline exceeds local handoff limit");
+            ensure!(serde_json::to_vec(&baseline)?.len() < ARTIFACT_LIMIT / 2, source_refusal::HANDOFF_SIZE);
             Ok((
                 user["_id"].as_str().context("user has no ID")?.to_owned(),
                 user.get("name").and_then(Value::as_str).unwrap_or("Owner").to_owned(),
@@ -708,10 +734,10 @@ impl ProfileControl {
         })?;
         let _requests = self.requests.blocking_write();
         profile.store.read(|r| {
-            ensure!(r.baseline_legacy_head_v2()? == head, "legacy source changed after the baseline snapshot");
+            ensure!(r.baseline_legacy_head_v2()? == head, source_refusal::CHANGED);
             ensure!(
                 ctx.user(r)?.is_some_and(|user| user["_id"].as_str() == Some(owner.as_str())),
-                "source sign-in changed after the baseline snapshot"
+                source_refusal::CHANGED
             );
             Ok(())
         })?;
@@ -880,29 +906,6 @@ impl ProfileControl {
             Ok(())
         })?;
         Ok(())
-    }
-}
-
-fn allowed_baseline_row(table: Table, doc: &krnl_store::Doc, owner: &krnl_store::Doc) -> bool {
-    match table {
-        Table::Workspaces
-        | Table::Databases
-        | Table::DatabaseRows
-        | Table::DatabaseChanges
-        | Table::DatabaseComments
-        | Table::DatabaseViews
-        | Table::Folders
-        | Table::Docs
-        | Table::DocUpdates
-        | Table::Issues
-        | Table::IssueActivity
-        | Table::IssueDescriptions
-        | Table::IssueMoves => true,
-        Table::Projects => !doc.contains_key("whatChanged") && !doc.contains_key("whatsTrue"),
-        Table::Channels => !doc.contains_key("restrictedTo"),
-        Table::Members => doc["userId"] == owner["_id"] && doc["role"] == "owner",
-        Table::Users => doc["_id"] == owner["_id"],
-        _ => false,
     }
 }
 

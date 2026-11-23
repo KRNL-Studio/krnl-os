@@ -349,7 +349,7 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 /// Logs `failure` and writes it to stderr, then tells the person in a dialog and ends the app with
 /// exit code 1 once they have answered it, or, with no one to answer (`shows_dialog`), ends it at once.
 /// Returns either way: the event loop runs on to show the dialog, or to exit.
-pub fn fail(handle: &AppHandle, failure: Failure) {
+pub fn fail(handle: &AppHandle, failure: Failure, walk_data: Option<&Path>) {
     FAILED.store(true, Ordering::SeqCst);
     // A window opened before the failure would be left on a core that has stopped.
     for window in handle.webview_windows().into_values() {
@@ -358,7 +358,11 @@ pub fn fail(handle: &AppHandle, failure: Failure) {
     // Writes to stderr are let fail (a closed pipe, say): what matters is that the app goes on to say so
     // in the dialog and exit.
     let entry = log_entry(&failure, &handle.package_info().version.to_string());
-    let log = handle.path().app_log_dir().ok().and_then(|folder| match write_log(&folder, &entry) {
+    let folder = match walk_data {
+        Some(data) => Some(data.to_path_buf()),
+        None => handle.path().app_log_dir().ok(),
+    };
+    let log = folder.and_then(|folder| match write_log(&folder, &entry) {
         Ok(file) => Some(file),
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "could not write the start-up log in {}: {e}", folder.display());

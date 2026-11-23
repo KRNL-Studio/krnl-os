@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { useParams } from 'react-router';
+import { Link, useParams } from 'react-router';
 import { Check, Copy, ExternalLink, Pencil, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -24,6 +24,8 @@ import { useRunAvailability } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
 import { policy, policyText } from './install';
+import { APP_ORIGIN } from '../../shared/securityHeaders';
+import { memberRequest, nativeDevmodeToken, type MemberPublication } from './member';
 import { devmodeShortcut, openWithDevmode } from './open';
 import { confirmAction } from '@/lib/confirm';
 
@@ -44,6 +46,17 @@ export function DevmodePage() {
   const w = useWorkspace();
   const data = useQuery(api.devmode.sites, { projectId: project._id });
   const signing = useQuery(api.devmode.signing, {});
+  const [publication, setPublication] = useState<MemberPublication | null>(null);
+  const member = publication?.workspace === w.workspace._id ? publication : null;
+  useEffect(() => {
+    const token = nativeDevmodeToken();
+    if (!token) return;
+    const abort = new AbortController();
+    void memberRequest<MemberPublication>(token, undefined, abort.signal)
+      .then((value) => { if (!abort.signal.aborted) setPublication(value); })
+      .catch(() => {});
+    return () => abort.abort();
+  }, []);
   const [editing, setEditing] = useState<Site | 'new' | null>(null);
   const canManage = !!data?.canManage;
   return (
@@ -61,7 +74,12 @@ export function DevmodePage() {
           and it becomes an issue here, with the element, screenshots and what led up to it. Only people who can add
           issues in this project can connect.
         </p>
-        {signing === false && (
+        {member && (
+          <Button size="sm" variant="outline" render={<Link to="/connect/devmode?member=1" />}>
+            Enter connection code
+          </Button>
+        )}
+        {signing === false && !member?.signing && (
           <p role="status" className="rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">
             Signing is not configured on this server. Pins still work, but the Test panel cannot sign anyone in
             until the server has its dev mode keys.
@@ -88,12 +106,13 @@ export function DevmodePage() {
                 projectId={project._id}
                 site={site}
                 canManage={canManage}
+                member={member?.origin}
                 onEdit={() => setEditing(site)}
               />
             ),
           )
         )}
-        {data !== undefined && data.sites.length > 0 && <PolicyCard />}
+        {data !== undefined && data.sites.length > 0 && <PolicyCard member={member?.origin} />}
       </div>
     </>
   );
@@ -124,20 +143,22 @@ function CopyBlock({ text, label }: { text: string; label: string }) {
 }
 
 /** What an app that sets a Content-Security-Policy has to allow for dev mode. */
-function PolicyCard() {
-  const os = window.location.origin;
+function PolicyCard({ member }: { member?: string }) {
+  const os = member ? APP_ORIGIN : window.location.origin;
   return (
     <Card variant="padded" render={<section />} aria-label="Content-Security-Policy">
       <h2 className="font-display text-lg font-semibold">If the app sets a Content-Security-Policy</h2>
       <p className="mt-1 text-sm text-muted-foreground">
-        Add these to the matching directives. The snippet is a file from {new URL(os).host}, so every page needs
-        script-src; the rest are used only while dev mode is open.
+        {member
+          ? 'Allow the local loader and the pinned overlay script. The frame uses the home device address.'
+          : <>Add these to the matching directives. The snippet is a file from {new URL(os).host}, so every page needs
+            script-src; the rest are used only while dev mode is open.</>}
       </p>
       <div className="mt-3">
-        <CopyBlock text={policyText(os)} label="the directives" />
+        <CopyBlock text={policyText(os, member)} label="the directives" />
       </div>
       <ul className="mt-3 space-y-1 text-sm text-muted-foreground">
-        {policy(os).map((p) => (
+        {policy(os, member).map((p) => (
           <li key={p.directive}>
             <code className="font-mono text-xs">{p.directive}</code>: {p.why}.
           </li>
@@ -151,18 +172,22 @@ function SiteCard({
   projectId,
   site,
   canManage,
+  member,
   onEdit,
 }: {
   projectId: Id<'projects'>;
   site: Site;
   canManage: boolean;
+  member?: string;
   onEdit: () => void;
 }) {
   const archive = useMutation(api.devmode.archiveSite);
   const folders = useFolders(projectId);
   const people = useMentionables();
   const assignee = people.find((p) => p.id === site.assigneeId);
-  const snippet = `<script src="${window.location.origin}/devmode.js" data-site="${site._id}" async></script>`;
+  const snippet = member
+    ? `<script src="/devmode-loader.js" data-site="${site._id}" data-member-origin="${member}" defer></script>`
+    : `<script src="${window.location.origin}/devmode.js" data-site="${site._id}" async></script>`;
   const shortcut = devmodeShortcut(isMac).join('+');
   const remove = async () => {
     const yes = await confirmAction({
@@ -221,6 +246,11 @@ function SiteCard({
       </p>
       <div className="mt-4">
         <p className="mb-1 text-sm font-medium">Add this to the app's pages</p>
+        {member && (
+          <p className="mb-2 text-sm text-muted-foreground">
+            Copy dist/devmode-loader.js from the pinned @krnl/devmode package to the app's public folder.
+          </p>
+        )}
         <CopyBlock text={snippet} label="the snippet" />
         <p className="mt-2 text-xs text-muted-foreground">
           It does nothing until someone opens dev mode with #krnl in the address or {shortcut}. If the app sets a

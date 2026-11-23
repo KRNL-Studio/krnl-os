@@ -385,6 +385,7 @@ fn merges_releases_and_refs_follow_issues_after_a_project_move() {
             repo: app.clone(),
             action: "published",
             id: 1.0,
+            previous: [None, None],
             tag: "v1".into(),
             name: "v1".into(),
             notes: "".into(),

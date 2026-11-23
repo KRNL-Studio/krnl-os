@@ -19,7 +19,7 @@ import { EnableDialog } from './EnableDialog';
 import { GitHubFeeds } from './GitHubFeeds';
 import { LinkPanel } from './LinkPanel';
 import { AuthorMark, DestinationLogo } from './logos';
-import { KIND_LABEL, KIND_TONE, KINDS, PRODUCT_PARAM, ago, authorOf, dayLabel, productLabel, shortDate, useSeen, useWhatChanged, webHref, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
+import { KIND_LABEL, KIND_TONE, KINDS, PRODUCT_PARAM, ago, authorOf, dayLabel, productLabel, shortDate, uncertainReleaseCommand, useSeen, useWhatChanged, webHref, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
 
 type Tab = 'log' | 'releases' | 'deliveries';
 const TABS: { key: Tab; label: string; Icon: typeof Inbox }[] = [
@@ -295,12 +295,19 @@ function DoneIssues({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<
     if (!target) return;
     setWorking(rows.map((r) => r.issue._id));
     let ok = 0;
+    let uncertain = false;
     for (const row of rows) {
-      try { const result = (await captureIssue({ projectId, issueId: row.issue._id, productId: target.productId })) as { ok: boolean }; if (result.ok) ok++; } catch { /* reported below */ }
+      try {
+        const result = (await captureIssue({ projectId, issueId: row.issue._id, productId: target.productId })) as { ok: boolean };
+        if (result.ok) ok++;
+      } catch (error) {
+        uncertain ||= uncertainReleaseCommand(error);
+      }
     }
     setWorking([]);
     await wc.reload();
     if (ok === rows.length) toast.success(rows.length === 1 ? `${rows[0].key} is in ${log}, privately.` : `${ok} issues are in ${log}, privately.`);
+    else if (uncertain) toast.error(`Some captures may have reached ${log}. Check it before trying again.`);
     else toast.error(`${rows.length - ok} could not be captured. Check ${log} before trying again.`);
   }
   return (

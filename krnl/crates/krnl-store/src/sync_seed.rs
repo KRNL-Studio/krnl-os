@@ -18,6 +18,7 @@ use crate::{Read, Write, SYNC_CAPTURE_MIGRATION};
 
 mod archive_people;
 mod deleted_source;
+mod native_people;
 pub use archive_people::ArchivePersonPin;
 
 pub(crate) const MIGRATION: Migration = Migration {
@@ -48,11 +49,13 @@ pub struct BaselineManifestV2 {
     pub pages: Vec<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     people: Vec<ArchivePersonPin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    native_users: Vec<TypedRowId>,
 }
 
 impl BaselineManifestV2 {
     pub fn new(workspace: TypedRowId, import: Option<ImportOrigin>, pages: Vec<[u8; 32]>) -> Self {
-        Self { format: FORMAT, workspace, import, pages, people: Vec::new() }
+        Self { format: FORMAT, workspace, import, pages, people: Vec::new(), native_users: Vec::new() }
     }
 
     pub fn digest(&self, sha256: BaselineSha256) -> Result<[u8; 32]> {
@@ -61,7 +64,10 @@ impl BaselineManifestV2 {
     }
 
     fn validate(&self) -> Result<()> {
-        self.validate_archive_people()?;
+        if !self.native_people_format() {
+            self.validate_archive_people()?;
+        }
+        self.validate_native_people()?;
         ensure!(self.workspace.table() == Table::Workspaces, "invalid baseline workspace");
         ensure!(!self.pages.is_empty() && u32::try_from(self.pages.len()).is_ok(), "invalid baseline page count");
         Ok(())
@@ -108,7 +114,7 @@ impl BaselinePageV2 {
 
 fn manifest_format<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
     let format = u16::deserialize(deserializer)?;
-    if matches!(format, FORMAT | archive_people::ARCHIVE_PEOPLE_FORMAT) {
+    if matches!(format, FORMAT | archive_people::ARCHIVE_PEOPLE_FORMAT | native_people::NATIVE_PEOPLE_FORMAT) {
         Ok(format)
     } else {
         Err(serde::de::Error::custom(format!("unsupported baseline manifest format {format}")))
@@ -166,6 +172,13 @@ struct InstalledBaseline {
     manifest: BaselineManifestV2,
     source_head: Option<i64>,
     last_row: Option<TypedRowId>,
+}
+
+/// Durable state needed to preserve an execution fence after backup recovery.
+#[derive(Serialize, Deserialize)]
+pub struct BackupFence {
+    pub resource: Vec<u8>,
+    pub reservation: crate::sync_authority_store::Reservation,
 }
 
 impl Read<'_> {
@@ -358,6 +371,77 @@ impl Read<'_> {
                 && &baseline.manifest.workspace == workspace
                 && baseline.manifest.import.as_ref() == origin
         }))
+    }
+
+    /// The last committed local capture in this app-store snapshot. A sync cursor must cover
+    /// this exact transaction before the snapshot can be staged as a checkpoint.
+    pub fn backup_outbox_head_v2(&self) -> Result<u64> {
+        ensure!(self.sync_capture_device_v2()?.is_some(), "backup requires active v2 capture");
+        Ok(self.conn().query_row("select coalesce(max(seq), 0) from sync_outbox_v2", [], |row| row.get(0))?)
+    }
+
+    /// Reconstruct the original pages from their retained baseline operations. This also reads
+    /// profiles installed before backup existed. The original signed page digests are mandatory.
+    pub fn backup_baseline_v2(&self, sha256: BaselineSha256) -> Result<(BaselineManifestV2, Vec<BaselinePageV2>)> {
+        let state = self.installed_baseline_v2()?.context("backup baseline is missing")?;
+        ensure!(state.progress.complete(), "backup baseline is incomplete");
+        ensure!(
+            state.manifest.digest(sha256)? == state.progress.manifest_id,
+            "backup baseline manifest digest mismatch"
+        );
+        let mut statement = self.conn().prepare_cached(
+            "select j.op_id from sync_journal_v2 j
+             join sync_retained_ops_v2 r on r.op_id = j.op_id and r.source = 'baseline'
+             where j.transaction_id = ?1 order by j.seq",
+        )?;
+        let mut pages = Vec::new();
+        for (index, digest) in state.manifest.pages.iter().enumerate() {
+            let mut rows = Vec::<BaselineRowV2>::new();
+            let mut query = statement.query([&digest[..16]])?;
+            while let Some(record) = query.next()? {
+                let bytes: Vec<u8> = record.get(0)?;
+                let (origin, row, operation) = Operation::from_id(&bytes)?;
+                let origin = match origin {
+                    RowOrigin::LegacyBaseline { manifest } if manifest == state.progress.manifest_id => {
+                        BaselineOriginV2::Legacy
+                    }
+                    RowOrigin::Imported(origin) if Some(&origin) == state.manifest.import.as_ref() => {
+                        BaselineOriginV2::Imported
+                    }
+                    _ => anyhow::bail!("backup baseline operation has a different origin"),
+                };
+                if let Some(last) = rows.last_mut().filter(|last| last.row == row) {
+                    ensure!(last.origin == origin, "backup baseline row has multiple origins");
+                    last.operations.push(operation);
+                } else {
+                    rows.push(BaselineRowV2 { row, origin, operations: vec![operation] });
+                }
+            }
+            let page = BaselinePageV2::new(u32::try_from(index)?, rows);
+            ensure!(page.digest(sha256)? == *digest, "backup cannot reproduce the pinned baseline page {index}");
+            pages.push(page);
+        }
+        Ok((state.manifest, pages))
+    }
+
+    /// Retain resource fencing, with no cached command replies, queue entries, or credentials.
+    pub fn backup_authority_fences(&self, workspace: [u8; 32]) -> Result<Vec<BackupFence>> {
+        use crate::sync_authority_store::MIGRATION;
+        if !self.has_v2_migration(&MIGRATION)? {
+            return Ok(vec![]);
+        }
+        let mut statement = self.conn().prepare_cached(
+            "select resource from sync_authority_resources_v2 where workspace = ?1 order by resource",
+        )?;
+        let mut query = statement.query([workspace])?;
+        let mut fences = Vec::new();
+        while let Some(row) = query.next()? {
+            let resource: Vec<u8> = row.get(0)?;
+            let reservation =
+                self.authority_reservation(workspace, &resource)?.context("backup authority fence disappeared")?;
+            fences.push(BackupFence { resource, reservation });
+        }
+        Ok(fences)
     }
 
     fn installed_baseline_v2(&self) -> Result<Option<InstalledBaseline>> {

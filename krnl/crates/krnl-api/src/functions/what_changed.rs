@@ -137,18 +137,27 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 mod agent;
+mod attempts;
 mod lib;
 mod links;
 
 pub(crate) use agent::{agent_call, product_named};
 pub(crate) use lib::{remote, unseal};
-pub(crate) use links::{js_string, must_manage};
+pub(crate) use links::{js_string, must_manage, LinkOperation};
 
-pub(crate) fn edit_project_link(ctx: &crate::rpc::ActionCtx, args: Value, unlink: bool) -> AppResult<Value> {
+pub(crate) fn edit_project_link(
+    ctx: &crate::rpc::ActionCtx,
+    args: Value,
+    unlink: bool,
+    operation: &LinkOperation<'_>,
+) -> AppResult<Value> {
+    if let Some(reply) = ctx.query(|_, read| operation.replay(read))? {
+        return Ok(reply);
+    }
     if unlink {
-        links::unlink(ctx, args)
+        links::unlink_with_operation(ctx, args, Some(operation))
     } else {
-        links::link(ctx, args)
+        links::link_with_operation(ctx, args, Some(operation))
     }
 }
 #[cfg(test)]

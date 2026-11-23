@@ -50,6 +50,8 @@ export type Config = {
   site: string;
   /** KRNL OS's origin: where the frame is, and the only address the overlay sends a message to. */
   base: string;
+  /** Use the member device hand-off instead of hosted approval. */
+  member?: true;
   build?: string;
   /** Where the app mounts @krnl/devmode. Default /krnl-devmode. */
   mount?: string;
@@ -60,12 +62,13 @@ export type Config = {
 /** Whether what the page left is a config the overlay may start with: the page is untrusted data too. */
 export function isConfig(c: unknown): c is Config {
   if (!c || typeof c !== 'object') return false;
-  const { site, base, build, mount } = c as Record<string, unknown>;
+  const { site, base, member, build, mount } = c as Record<string, unknown>;
   if (typeof site !== 'string' || !/^[a-z0-9]{16,40}$/.test(site)) return false;
   if (typeof base !== 'string') return false;
   try {
     const url = new URL(base);
     if (!/^https?:$/.test(url.protocol) || url.origin !== base) return false;
+    if (member !== undefined && (member !== true || url.protocol !== 'https:')) return false;
   } catch {
     return false;
   }

@@ -29,7 +29,7 @@ use crate::{scheduler, sync_authority, App, Identity};
 
 pub(crate) mod admission;
 mod member_access;
-mod membership_projection;
+pub(crate) mod membership_projection;
 mod removal;
 pub(crate) use removal::agent::remove_agent_member;
 
@@ -101,6 +101,7 @@ pub struct SyncHost {
     #[cfg(not(any(test, feature = "test-identities")))]
     attachment_manifests: Arc<tokio::sync::Semaphore>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
+    hosted_backup_allowed: bool,
 }
 
 impl SyncHost {
@@ -112,6 +113,10 @@ impl SyncHost {
     /// Install the application policy on the profile built with `App::with_sync`.
     /// Prepare before enrollment or recovery. Preparing alone binds no network socket.
     pub fn prepare(app: &Arc<App>) -> Result<Arc<Self>> {
+        Self::prepare_with_hosted_backup(app, true)
+    }
+
+    pub(crate) fn prepare_with_hosted_backup(app: &Arc<App>, hosted_backup_allowed: bool) -> Result<Arc<Self>> {
         let mut slot = app.sync.0.lock().unwrap();
         ensure!(slot.upgrade().is_none(), "this App already has a sync profile");
         let StoreOwner::Shared(profile) = &app.store.0 else { anyhow::bail!("sync is disabled for this App") };
@@ -136,9 +141,11 @@ impl SyncHost {
             #[cfg(not(any(test, feature = "test-identities")))]
             attachment_manifests: Arc::new(tokio::sync::Semaphore::new(1)),
             command_peers: Default::default(),
+            hosted_backup_allowed,
         });
         *slot = Arc::downgrade(&host);
         drop(slot);
+        backup_authority::install(&host);
         membership_projection::recover_terminal(&host)?;
         Ok(host)
     }
@@ -265,8 +272,7 @@ impl SyncHost {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let local = self.profile.device.id().0 .0;
         let committed = self
-            .sync
-            .with_active_policy(|state| {
+            .with_native_authority(|state| {
                 let (pin, workspace) = authority(state)?;
                 let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
                 let (principal, user) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
@@ -456,6 +462,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                         | RELEASE_PATH
                         | RELEASE_DEVICE_PATH
                         | knowledge_moves::MOVE_PATH
+                        | places::PATH
                         | release_feeds::SET_PATH
                 )
             ) | (
@@ -554,6 +561,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             RELEASE_PATH | RELEASE_DEVICE_PATH => {
                 Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
             }
+            places::PATH => Some(authority_transport::Command::CreateProject { args: args.clone() }),
             runner_move::PATH => Some(authority_transport::Command::RunnerHostMove { args: args.clone() }),
             path => match policy_commands::PolicyIntent::of(path) {
                 Some(intent) => Some(authority_transport::Command::Policy { intent, op: op.clone(), args }),
@@ -562,7 +570,13 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             },
         }
         .expect("registered signed call");
-        let request = op.as_deref().map_or_else(rand::random, |op| {
+        let legacy_host_move = match &command {
+            authority_transport::Command::RunnerHostMove { args } => {
+                args["authority"]["requestId"].as_str().map(|id| format!("runner-host-move/1/{id}"))
+            }
+            _ => None,
+        };
+        let request = op.as_deref().or(legacy_host_move.as_deref()).map_or_else(rand::random, |op| {
             krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
         });
         results[index] = host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
@@ -1146,6 +1160,7 @@ pub(crate) mod testing;
 mod tests;
 
 mod authority_transport;
+mod backup_authority;
 mod blobs;
 pub use blobs::AttachmentStatus;
 mod folder_access;
@@ -1156,6 +1171,7 @@ pub(crate) use github_webhook::ingest_verified_github;
 mod knowledge_import;
 mod knowledge_moves;
 mod number_settlement;
+mod places;
 mod policy_commands;
 mod release_feeds;
 mod release_links;

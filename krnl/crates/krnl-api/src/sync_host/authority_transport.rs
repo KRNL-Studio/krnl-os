@@ -47,6 +47,7 @@ pub(super) enum Command {
     GithubLink { args: Value },
     ReleaseProject { operation: super::release_feeds::Operation, args: Value },
     ReleaseLink { args: Value, unlink: bool },
+    CreateProject { args: Value },
     Policy { intent: super::policy_commands::PolicyIntent, op: Option<String>, args: Value },
 }
 
@@ -143,7 +144,7 @@ impl SyncHost {
                     .unwrap_or_else(|error| error.to_result());
             }
             Command::Agent { call } => self.agent_on_authority(peer, request.epoch, call),
-            Command::RunnerHostMove { args } => self.move_runner_on_authority(peer, request.epoch, args),
+            Command::RunnerHostMove { args } => self.move_runner_on_authority(peer, request.id, request.epoch, args),
             Command::Release { args, all } => self.release_on_authority(peer, request.id, request.epoch, args, all),
             Command::Move { args, plan } => self.move_on_authority(peer, request.id, request.epoch, args, plan),
             Command::Queue { args, intent } => self.queue_on_authority(peer, request.id, request.epoch, intent, args),
@@ -152,7 +153,10 @@ impl SyncHost {
             Command::ReleaseProject { operation, args } => {
                 self.release_project_on_authority(peer, request.id, request.epoch, operation, args)
             }
-            Command::ReleaseLink { args, unlink } => self.release_link_on_authority(peer, request.epoch, args, unlink),
+            Command::ReleaseLink { args, unlink } => {
+                self.release_link_on_authority(peer, request.id, request.epoch, args, unlink)
+            }
+            Command::CreateProject { args } => self.create_project_on_authority(peer, request.id, request.epoch, args),
             Command::Policy { intent, op, args } => self.signed_policy_change(peer, request.epoch, intent, op, args),
         };
         match result {

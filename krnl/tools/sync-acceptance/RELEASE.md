@@ -90,7 +90,7 @@ The probe links the bundled SQLCipher and OpenSSL archives from that build. The 
 
 ## G5 and G6
 
-G5 needs two independently built production cores from a clean checkout of the same commit. A manifest-v2 core refuses a manifest-v3 welcome before installing rows. Use matching builds on both physical hosts. The Mac drives the loopback control API on each machine through a private fixture helper. The only traffic over SSH is the control exchange, small fixture commands and evidence collection. The product itself uses its native sync sockets for data. These commands target the Mac and the assigned ROG lane.
+G5 needs two independently built default-feature release cores from a clean checkout of the same commit. A manifest-v2 core refuses a manifest-v3 welcome before installing rows. Use matching builds on both physical hosts. The Mac drives the loopback control API on each machine through a private fixture helper. The only traffic over SSH is the control exchange, small fixture commands and evidence collection. The product itself uses its native sync sockets for data. These commands target the Mac and the assigned ROG lane.
 
 ```sh
 handoff=/Users/rohitgoyal/Coding/atlas/handoff
@@ -98,27 +98,34 @@ scratch="$handoff/tmp/m-g5"
 logs="$handoff/logs/m-g5"
 head=$(git rev-parse HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
+g5_profile=${G5_BUILD_PROFILE:-release}
+case "$g5_profile" in
+  release) g5_cargo_dir=release; g5_release_flag=--release ;;
+  dev) g5_cargo_dir=debug; g5_release_flag= ;;
+  *) printf '%s\n' 'Use release or dev for G5_BUILD_PROFILE.' >&2; exit 2 ;;
+esac
 test -z "$(git status --porcelain)" || exit 1
-mkdir -p "$scratch/bin/$head" "$logs"
+mkdir -p "$scratch/bin/$head/$g5_profile" "$logs"
 g5_space=$(df -h /System/Volumes/Data | tail -1)
 printf '%s\n' "$g5_space"
 if ! printf '%s\n' "$g5_space" | awk '{n=$4; if (n ~ /Ti?$/) exit 0; if (n ~ /Gi?$/) {sub(/Gi?$/, "", n); exit !(n+0>=8)}; exit 1}'; then
   printf '%s\n' 'Stopping build: less than 8 GiB free on the Mac.' >&2
   exit 75
 fi
-(cd krnl && TMPDIR="$scratch" "$handoff/tools/mac-build" cargo build -p krnl-api --bin krnl-serve --locked)
+(cd krnl && TMPDIR="$scratch" "$handoff/tools/mac-build" cargo build -p krnl-api --bin krnl-serve --locked $g5_release_flag)
 mac_target=$(cd krnl && "$handoff/tools/mac-build" --target-dir)
-cp "$mac_target/debug/krnl-serve" "$scratch/bin/$head/krnl-serve"
+cp "$mac_target/$g5_cargo_dir/krnl-serve" "$scratch/bin/$head/$g5_profile/krnl-serve"
 
-rog_root=/mnt/rog-data/Media/krnl-build/m-g5
+rog_cache=$(ssh -o BatchMode=yes rog-workstation 'printf "%s/.cache/m-g5\n" "$HOME"')
 ROG_LANE=b TMPDIR="$scratch" "$handoff/tools/rog-build" sh "
   set -eu
-  mkdir -p '$rog_root/bin/$head' '$rog_root/tmp'
-  export TMPDIR='$rog_root/tmp'
+  umask 077
+  mkdir -p '$rog_cache/bin/$head/$g5_profile' '$rog_cache/tmp'
+  export TMPDIR='$rog_cache/tmp'
   test \"\$(git rev-parse 'HEAD^')\" = '$head'
   test \"\$(git rev-parse 'HEAD^{tree}')\" = '$tree'
-  cargo build -p krnl-api --bin krnl-serve --locked
-  cp \"\$CARGO_TARGET_DIR/debug/krnl-serve\" '$rog_root/bin/$head/krnl-serve'
+  cargo build -p krnl-api --bin krnl-serve --locked $g5_release_flag
+  cp \"\$CARGO_TARGET_DIR/$g5_cargo_dir/krnl-serve\" '$rog_cache/bin/$head/$g5_profile/krnl-serve'
 "
 ```
 
@@ -126,13 +133,36 @@ The lane uses a temporary commit to ship the source. The parent and tree checks 
 
 ```sh
 python3 krnl/tools/sync-acceptance/g5.py \
-  --mac-core "$scratch/bin/$head/krnl-serve" --rog-core "$rog_root/bin/$head/krnl-serve" \
-  --head "$head" --scratch "$scratch" --logs "$logs" \
+  --mac-core "$scratch/bin/$head/$g5_profile/krnl-serve" --rog-core "$rog_cache/bin/$head/$g5_profile/krnl-serve" \
+  --head "$head" --build-profile "$g5_profile" --scratch "$scratch" --logs "$logs" --startup-timeout 240 \
+  --timeout 90 --blob-timeout 120 --large-blob-timeout 150 --late-seed-timeout 180 \
   --lan 192.168.1.140 192.168.1.86 fdb6:22cd:6c5b:40f4:18ea:2995:a1a2:8875 fdb6:22cd:6c5b:40f4:6bda:8acb:6931:c8bf \
   --tailscale 100.80.52.85 100.104.83.65
 ```
 
 The command runs separate fresh profiles for paired and invited identities in both creator directions. It uses normal networking and then launches both cores with `KRNL_SYNC_RELAY_ONLY=1`. The run records opt-in, the join-to-ready time, ordinary edits, comments and database rows, partition writes, restarts, attachment integrity and timing, and the 500-edit burst. One burst and one 20 MiB file originate from the creator in each case. The reverse creator cases cover the other source. To isolate a case, use `--mode direct|relay`, `--source mac|rog`, and `--admission pair|invite` with one value per flag. To continue an interrupted rehearsal, supply `--skip-case` once per previously completed case and keep both runs' logs. Add `--workload attachments` or `--workload restart` to recheck just that workload after native enrollment.
+
+For the dev-profile comparison, repeat the build block with `G5_BUILD_PROFILE=dev` at the same
+commit. Use fresh profiles on the same NVMe filesystem and archive each run's JSON and binary hashes.
+
+For an admission timing recheck, use `--workload onboarding --admission invite` with both modes and
+both source sides. The driver starts separate native reads of the bound user, project and seeded
+issue immediately after the accept RPC returns. Each result records elapsed time from both the
+request and reply, independently of the 90-second up-to-date barrier. The first positive receiver
+pull comes from its framing trace, normalized with the recorded clock-offset sample. The same
+timers are recorded on pairing runs. The attachment-only rerun uses `--workload attachments
+--blob-timeout 120 --large-blob-timeout 150`. Upload and post-finish receive each get their own
+window. A start refusal copies the response body, request ID and the same-host sync status into its own
+fixture receipt. A receiver deadline after a completed upload has a separate result.
+
+A native attachment backlog recheck uses `--admission pair --workload attachments
+--workload attachment-backlog --backlog-timeout 1800`. It queues 300 files from 100 KiB to 5 MiB
+while the peer is paused. After resuming, the receiving host checks every digest and reads a database
+row edited while files are still pending. The file manifest and result survive profile cleanup.
+
+A follow-up workload can use `--late-seed-timeout 180` to give a slow signed seed another window.
+The original seed deadline remains a separate assertion. The burst still measures 90 seconds
+from the source's last commit. Add `--burst-both-ways` to measure both sources within one pair.
 
 Use the current local addresses when they change. The native product chooses its direct path through discovery. On this head, the `peer` control accepts hints only on loopback test profiles and returns HTTP 409 on ordinary networking. The driver records that response and lets discovery continue. An ordinary pull can select either direct or relay. Read the selected path events alongside the committing pull logs. LAN and Tailscale timings are separately attributable only if the selected addresses establish that path. Positive IPv4 or IPv6 fixture reachability establishes an available network for diagnosis.
 
@@ -143,7 +173,12 @@ python3 krnl/tools/sync-acceptance/g5-link.py \
 python3 krnl/tools/sync-acceptance/g5-link.py 100.80.52.85 100.104.83.65
 ```
 
-Each case retains redirection logs, its result, and a file of owned PIDs and exit codes. The ROG helper stops its owned core and removes the generated profile after recording evidence. The Mac helper stops its core and leaves the generated profile in the assigned scratch folder. The first ROG starts can exceed 45 seconds. Keep the 150-second startup and enrollment-control deadline separate from the join-to-ready deadline. At the end, verify the leftover-process checks on both machines.
+The workstation keeps each profile, SQLCipher database, launch scratch and staged executable under
+`~/.cache/m-g5` on NVMe. Only the rotated stderr traces, failure receipts and PID records go to
+`/mnt/rog-data/Media/krnl-build/m-g5`. Each run records both filesystems from the workstation.
+Earlier timings from NTFS profiles are retained as storage-dependent observations.
+
+Each case retains redirection logs, its result, and a file of owned PIDs and exit codes. The ROG helper stops its owned core and removes the generated profile after recording evidence. The Mac helper stops its core and leaves the generated profile in the assigned scratch folder. The first ROG starts can exceed 45 seconds. Keep the 240-second cold startup and enrollment-control deadline separate from the join-to-ready deadline. At the end, verify the leftover-process checks on both machines.
 
 ```sh
 pgrep -fl '[m]-g5'

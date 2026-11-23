@@ -4,6 +4,43 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 23 Nov 2026 · GitHub release receipts outlast delivery IDs
+
+GitHub release actions retain their repository, release ID and action as a
+durable changelog receipt. Edits distinguish the normalized revision and
+reported previous values, so an intentional edit back can still be accepted.
+External GitHub captures keep their repository and change identity with the
+linked product. Receipt and changelog or queue write share a transaction. The
+signed authority transfers its receipts with its ledger. Delivery IDs still
+expire on their existing schedule.
+
+## 23 Nov 2026 · Durable manual release commands
+
+A manually dispatched provider mutation records the caller and operation ID with
+the exact submitted intent before sending. A provider reply is stored for replay.
+A lost or unreadable reply stops that operation with `outcome_unknown`. A
+confirmed refusal can be followed by a new operation. KRNL OS carries a pending
+operation ID across browser or desktop-window restarts. Native standalone keeps
+attempts in its encrypted profile, and the signed authority keeps its attempts in
+the transfer ledger. Hosted attempts live with their workspace. Release reads
+continue to run directly.
+
+## 23 Nov 2026 · Forwarded runner host moves keep a receipt
+
+A signed host move binds the forwarded operation ID to the signed person and
+the exact arguments. The authority commits the receipt with the host change
+and checks the named agent's current access before replay. Older callers can
+still use their host-change request ID. The standalone host move remains the
+same.
+
+## 23 Nov 2026 · Signed release-link receipts
+
+An enrolled link or unlink returns the original receipt when its signed caller
+resends the same operation ID. The authority checks current access and commits
+the receipt with the product change and lease release. The same signed person
+can replay through an enrolled replica. The standalone and hosted action
+contracts still take the same arguments.
+
 ## 23 Nov 2026: the desktop metadata editor reads its signed base
 
 The desktop uses the native metadata query to choose the write contract.
@@ -132,6 +169,22 @@ On the next authorised import of a legacy duplicate source, the authority keeps 
 oldest page as canonical, breaking creation-time ties by row ID. It frees the lookup key
 on the other pages and keeps their content, IDs, history and original audience. The
 standalone and hosted source import contract continues to apply outside shared workspaces.
+
+## 22 Nov 2026: member Dev mode uses the home device's ingress
+
+The T3 member tunnel plan adds an approval hand-off to an attached native profile. The remote
+iframe holds a polling proof. The local app's launch credential permits reviewing and answering
+the short code. Only a poll with the proof can create and collect the connection after access is
+rechecked. This transport is opt-in and has no hosted counterpart.
+
+The public call cap is 64 KiB. Member passes keep the hosted claims and budgets, use the configured
+HTTPS publication origin as issuer, and are signed under a separate purpose derived from the
+device root. JWKS publishes only the public P-256 coordinates. The ordinary app listener still
+uses its existing Dev mode routes and pass configuration.
+
+Member screenshots use a separate one-minute ticket, spent with its connection bearer. The upload
+controller checks the site, member, workspace and current Issues access again before storing bytes.
+It accepts up to 8 MiB. Generic upload and download routes remain on the private listener.
 
 ## 21 Nov 2026: restore normalizes managed destinations before mapping
 

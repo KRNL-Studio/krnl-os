@@ -35,7 +35,7 @@ const V2_CORE_PENDING_BYTES: usize = 128 * 1024 * 1024;
 const V2_PENDING_EVIDENCE_BYTES: usize = 32 * 1024 * 1024;
 const V2_PENDING_OVERHEAD: usize = 512;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct V2Stream {
     pub scope: V2Scope,
@@ -119,7 +119,7 @@ impl V2Chunk {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct V2Head {
     pub sequence: u64,
     pub hash: Option<Hash32>,
@@ -384,6 +384,14 @@ impl SyncDb {
             .optional()?)
     }
 
+    pub(crate) fn kv_has(&self, key: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .lock()
+            .unwrap()
+            .query_row("select exists(select 1 from kv where k = ?1)", [key], |row| row.get(0))?)
+    }
+
     /// Write a setting, replacing the value already kept for its name.
     pub fn kv_set(&self, k: &str, v: &[u8]) -> Result<()> {
         if capture_setting(k) {
@@ -632,6 +640,25 @@ impl SyncDb {
 }
 
 impl SyncDb {
+    /// Durable heads, including retired prefixes. Hold the profile gate between this read and
+    /// walking the corresponding append-only branch links.
+    pub(crate) fn backup_stream_heads(&self) -> Result<Vec<(V2Stream, V2Head)>> {
+        let db = self.db.lock().unwrap();
+        let mut statement =
+            db.prepare_cached("select route, seq, hash from v2_streams where seq != 0 order by route")?;
+        let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let route: Vec<u8> = row.get(0)?;
+            let V2HistoryRoute::Batch(stream) = serde_json::from_slice(&route)? else {
+                anyhow::bail!("backup stream has a non-batch route");
+            };
+            result.push((stream, v2_head(row, 1)?));
+        }
+        result.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Ok(result)
+    }
+
     /// Keep signed controls and their transport history together.
     pub(crate) fn keep_v2_controls(&self, entries: &[SignedEntry]) -> Result<()> {
         let mut db = self.db.lock().unwrap();

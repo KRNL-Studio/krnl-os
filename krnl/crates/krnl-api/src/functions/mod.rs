@@ -63,8 +63,8 @@ mod database_values;
 mod databases;
 pub(crate) mod delete_forever;
 mod deletions;
-mod devmode;
-mod devmode_http;
+pub(crate) mod devmode;
+pub(crate) mod devmode_http;
 pub(crate) mod doc_content;
 mod doc_mentions;
 pub(crate) mod doc_move_in;
@@ -106,6 +106,7 @@ pub(crate) mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
+pub(crate) use projects::create_reserved_project;
 mod purge;
 pub(crate) mod release_feeds;
 mod run_limits;
@@ -367,7 +368,7 @@ pub fn mutation_jobs() -> impl Iterator<Item = &'static str> {
     MODULE_JOBS.iter().flat_map(|m| m.iter()).filter(|(_, j)| matches!(j, Job::Mutation(_))).map(|(p, _)| *p)
 }
 
-fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
+pub(crate) fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
     MODULES.iter().flat_map(|m| m.iter())
 }
 

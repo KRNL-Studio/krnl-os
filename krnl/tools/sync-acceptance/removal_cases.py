@@ -5,7 +5,7 @@ import runpy
 import subprocess
 
 from support import (
-    Failure, H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
+    ControlError, Failure, H1, TOOLS, active_user, attach_invite, attach_pair, connect, control, eventually, issue, issue_row,
     provision, require, status, wait_issue,
 )
 
@@ -187,7 +187,17 @@ def long_cut(run, *, checkpoints=False):
         rights = next(row["perms"] for row in member["grants"] if row["projectId"] == project)
         c = harness.add_core("reader")
         attach_pair(harness, a, c, owner, person)
-        connect(b, c, harness.timeout)
+
+        def reader_admitted(left):
+            try:
+                connect(b, c, left)
+            except ControlError as error:
+                if (error.status, error.code) == (409, "profile_conflict"):
+                    return False
+                raise
+            return True
+
+        eventually("author to admit the reader's signed endpoint", reader_admitted, harness.timeout)
         connect(c, b, harness.timeout)
         anchor = issue(a, project, "Long cut receives an initial project write")
         for core in (b, c):
@@ -209,10 +219,12 @@ def long_cut(run, *, checkpoints=False):
             if checkpoints and (end - 1) % 64 == 0:
                 wait_issue(a, row, f"Long cut fixture {end - 1:03}", harness.timeout)
         final = f"Long cut fixture {count:03}"
-        require(issue_row(b, row)["title"] == final, "B's successful edits did not leave the final title locally")
         try:
+            local_title = (issue_row(b, row) or {}).get("title")
+            require(local_title == final,
+                    f"B returned success for all {count} edits, then read {local_title!r} instead of {final!r}")
             wait_issue(a, row, final, harness.timeout)
-        except Failure as timeout:
+        except Failure as failure:
             evidence = {}
             for core in (a, b):
                 state = harness.profile_state.sample(core, harness.timeout)
@@ -223,7 +235,7 @@ def long_cut(run, *, checkpoints=False):
                     "sealed_through": state["sealed_through"],
                 }
             (run.root / "long-cut-preflight.json").write_text(json.dumps(evidence, indent=2) + "\n")
-            raise Failure(f"{timeout}; pre-cut app and signed outbox evidence {evidence}") from timeout
+            raise Failure(f"{failure}; pre-cut app and signed outbox evidence {evidence}") from failure
         head = entitled_issue_head(harness, a, project, device, harness.timeout)
         require(head is not None and head[0] > 512, "owner did not accept a stream spanning the old single-page limit")
         require(issue_row(c, row)["title"] == initial, "reader obtained the long cut suffix before resuming")

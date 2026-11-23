@@ -1,7 +1,29 @@
 //! What the app reads from and tells macOS itself, apart from signing in (native_auth).
 
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
 use objc2::rc::autoreleasepool;
-use objc2_foundation::{ns_string, NSFullUserName, NSUserDefaults};
+use objc2_foundation::{ns_string, NSBundle, NSFullUserName, NSHomeDirectoryForUser, NSUserDefaults, NSUserName};
+
+/// Read the signed bundle metadata before starting AppKit. Standalone debug binaries have no ID.
+pub fn bundle() -> (Option<String>, bool) {
+    autoreleasepool(|_| {
+        let bundle = NSBundle::mainBundle();
+        let id = bundle.bundleIdentifier().map(|id| id.to_string());
+        let has_associations =
+            [ns_string!("CFBundleURLTypes"), ns_string!("CFBundleDocumentTypes"), ns_string!("NSUserActivityTypes")]
+                .into_iter()
+                .any(|key| bundle.objectForInfoDictionaryKey(key).is_some());
+        (id, has_associations)
+    })
+}
+
+/// Use the Mac account's home, without accepting a path from the launch environment.
+pub fn account_home() -> Result<PathBuf> {
+    autoreleasepool(|_| NSHomeDirectoryForUser(Some(&NSUserName())).map(|path| PathBuf::from(path.to_string())))
+        .context("the Mac account has no home directory")
+}
 
 /// Turns off AppKit's window restoration for this app, before the app object starts. KRNL OS reopens
 /// nothing from a saved state, and with restoration on, a launch after a crash or a forced quit asks

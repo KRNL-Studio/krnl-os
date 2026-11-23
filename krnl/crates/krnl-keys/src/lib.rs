@@ -34,6 +34,9 @@ use anyhow::{anyhow, ensure, Context, Result};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+mod backup;
+pub use backup::BackupEntry;
+
 #[cfg(target_os = "linux")]
 mod systemd_creds;
 
@@ -47,11 +50,63 @@ pub enum KeySource {
     Hex(String),
 }
 
+/// An explicitly named, disposable desktop profile. Its name is safe as both a directory
+/// component and a keychain account suffix.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WalkProfile(String);
+
+impl WalkProfile {
+    pub fn parse(name: &str) -> Result<Self> {
+        ensure!(
+            name.strip_prefix("walk-").is_some_and(|suffix| {
+                (1..=32).contains(&suffix.len())
+                    && suffix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            }),
+            "a walk profile name must match walk-[a-z0-9-]{{1,32}}"
+        );
+        Ok(Self(name.to_owned()))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    pub fn key_source(&self) -> KeySource {
+        KeySource::Keychain { profile: self.0.clone() }
+    }
+
+    /// Delete only the database key for this walk profile. A missing entry counts as removed.
+    pub fn remove_database_key(&self) -> Result<()> {
+        self.remove_key(Secret::DatabaseKey)
+    }
+
+    /// Delete only the sync device root for this walk profile.
+    pub fn remove_device_root(&self) -> Result<()> {
+        self.remove_key(Secret::DeviceRoot)
+    }
+
+    fn remove_key(&self, secret: Secret) -> Result<()> {
+        self.remove_key_with(secret, |account| OsKeychain::for_account(account)?.remove())
+    }
+
+    fn remove_key_with(&self, secret: Secret, remove: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        remove(&secret.account(self.name()))
+    }
+}
+
 /// The key of the database at `database`, made and kept when the database is new
 /// (`database_is_new`). On Linux with no Secret Service, a new database's key is kept beside it as a
 /// systemd credential, and a key kept there is the one used. Call it while holding the database's
 /// lock, so two launches never both make a key.
 pub fn database_key_for(source: &KeySource, database: &Path) -> Result<[u8; 32]> {
+    database_key_for_with(source, database, OsKeychain::for_account)
+}
+
+fn database_key_for_with<S: Store>(
+    source: &KeySource,
+    database: &Path,
+    open_keychain: impl FnOnce(&str) -> Result<S>,
+) -> Result<[u8; 32]> {
     // SQLite opens the file a link points at, and keeps its logs beside that file: so do the checks
     // and the credential.
     let database = real_path(database)?;
@@ -59,7 +114,7 @@ pub fn database_key_for(source: &KeySource, database: &Path) -> Result<[u8; 32]>
     match source {
         KeySource::Hex(hex) => decode(hex),
         KeySource::Keychain { profile } => {
-            let keychain = OsKeychain::new(Secret::DatabaseKey, profile)?;
+            let keychain = open_keychain(&Secret::DatabaseKey.account(profile))?;
             #[cfg(target_os = "linux")]
             let credential = systemd_creds::Credential::beside(&database, profile)?;
             #[cfg(target_os = "linux")]
@@ -97,10 +152,19 @@ pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
 /// Call it while holding a lock no other launch under this profile can take, so two launches never
 /// both make a root: the keychain would keep whichever was written last.
 pub fn device_root(source: &KeySource, folder: &Path, may_create: bool) -> Result<[u8; 32]> {
+    device_root_with(source, folder, may_create, OsKeychain::for_account)
+}
+
+fn device_root_with<S: Store>(
+    source: &KeySource,
+    folder: &Path,
+    may_create: bool,
+    open_keychain: impl FnOnce(&str) -> Result<S>,
+) -> Result<[u8; 32]> {
     match source {
         KeySource::Hex(hex) => Secret::DeviceRoot.decode(hex),
         KeySource::Keychain { profile } => {
-            let keychain = OsKeychain::new(Secret::DeviceRoot, profile)?;
+            let keychain = open_keychain(&Secret::DeviceRoot.account(profile))?;
             #[cfg(target_os = "linux")]
             let (credential, marker) = systemd_creds::device_root(folder, profile);
             #[cfg(target_os = "linux")]
@@ -189,6 +253,28 @@ trait Record {
     fn note_keychain(&self, fingerprint: &[u8; 32]) -> Result<()>;
     /// What to call it in a message.
     fn name(&self) -> String;
+}
+
+/// Derive a Dev mode signing candidate from the random, device-local root.
+pub fn devmode_signing_seed(root: &[u8; 32], attempt: u32) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"krnl-os device devmode ES256 v1\0");
+    hash.update(attempt.to_be_bytes());
+    hash.update(root);
+    hash.finalize().into()
+}
+
+#[test]
+fn devmode_seed_is_device_local_and_separated_from_the_root() {
+    let mut first = [0; 32];
+    let mut second = [0; 32];
+    rand::rngs::OsRng.fill_bytes(&mut first);
+    rand::rngs::OsRng.fill_bytes(&mut second);
+    let seed = devmode_signing_seed(&first, 0);
+    assert_eq!(devmode_signing_seed(&first, 0), seed);
+    assert_ne!(devmode_signing_seed(&second, 0), seed);
+    assert_ne!(devmode_signing_seed(&first, 1), seed);
+    assert_ne!(first, seed);
 }
 
 /// Names a root without revealing it: the root is 32 random bytes, so its hash gives nothing back.
@@ -393,7 +479,18 @@ struct OsKeychain(keyring::Entry);
 
 impl OsKeychain {
     fn new(what: Secret, profile: &str) -> Result<Self> {
-        Ok(Self(keyring::Entry::new(SERVICE, &what.account(profile)).context("opening the OS keychain")?))
+        Self::for_account(&what.account(profile))
+    }
+
+    fn for_account(account: &str) -> Result<Self> {
+        Ok(Self(keyring::Entry::new(SERVICE, account).context("opening the OS keychain")?))
+    }
+
+    fn remove(&self) -> Result<()> {
+        match self.0.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error).context("removing a walk profile key"),
+        }
     }
 }
 
@@ -476,6 +573,22 @@ fn github_keychain_error(error: keyring::Error) -> GitHubKeychainError {
     } else {
         GitHubKeychainError::Refused
     }
+}
+
+#[test]
+fn walk_keys_only_address_the_named_profile() {
+    for name in ["default", "walk-", "walk-../default", "walk-UPPER", "walk-💡", "walk-x/y", "walk-x "] {
+        assert!(WalkProfile::parse(name).is_err());
+    }
+    assert!(WalkProfile::parse(&format!("walk-{}", "a".repeat(32))).is_ok());
+    assert!(WalkProfile::parse(&format!("walk-{}", "a".repeat(33))).is_err());
+    let walk = WalkProfile::parse("walk-test-17").unwrap();
+    let KeySource::Keychain { profile } = walk.key_source() else { panic!("expected a keychain account") };
+    assert_eq!(Secret::DatabaseKey.account(&profile), "database-key:walk-test-17");
+    let db = Path::new("/isolated/walk-test-17/krnl.db");
+    let entry = GitHubEntry::new(&profile, db);
+    assert_ne!(entry.account, GitHubEntry::new("default", db).account);
+    assert_ne!(entry.account, GitHubEntry::new("walk-other", db).account);
 }
 
 #[cfg(test)]
@@ -593,6 +706,43 @@ mod tests {
 
     const A: [u8; 32] = [1; 32];
     const B: [u8; 32] = [2; 32];
+
+    #[test]
+    fn walk_lookup_and_removal_only_open_the_named_keychain_account() {
+        let profile = WalkProfile::parse("walk-key-test").unwrap();
+        let database = std::env::temp_dir().join(format!("krnl-walk-key-test-{}.db", std::process::id()));
+        let check = |account: &str| assert_eq!(account, "database-key:walk-key-test");
+        let key = database_key_for_with(&profile.key_source(), &database, |account| {
+            check(account);
+            Ok(Fake::new(Some(A), Reach::Up))
+        })
+        .unwrap();
+        assert_eq!(key, A);
+        profile
+            .remove_key_with(Secret::DatabaseKey, |account| {
+                check(account);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn walk_sync_opens_and_removes_only_its_device_root_account() {
+        let walk = WalkProfile::parse("walk-root").unwrap();
+        let check = |account: &str| assert_eq!(account, "device-root-hex:77616c6b2d726f6f74");
+        let root = device_root_with(&walk.key_source(), Path::new("/unused"), true, |account| {
+            check(account);
+            Ok(Fake::new(Some(A), Reach::Up))
+        })
+        .unwrap();
+        assert_eq!(root, A);
+        walk.remove_key_with(Secret::DeviceRoot, |account| {
+            check(account);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     fn run(keychain: &Fake, fallback: &Fake, may_create: bool) -> Result<[u8; 32]> {
         key_from(keychain, Some(fallback), may_create)

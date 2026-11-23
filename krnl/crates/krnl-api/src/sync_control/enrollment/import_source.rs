@@ -1,6 +1,6 @@
 use anyhow::{ensure, Result};
 use krnl_core::{
-    sync_types::{ImportOrigin, TypedRowId},
+    sync_types::{Change, Field, ImportOrigin, TypedRowId},
     Table,
 };
 use krnl_identity::log::ImportPin;
@@ -12,6 +12,45 @@ use krnl_store::{
     Read,
 };
 use krnl_sync::profile::welcome_v2::common_baseline_row;
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+pub(super) fn portable_native_member(doc: &krnl_store::Doc) -> bool {
+    matches!(doc.get("kind").and_then(Value::as_str), Some("human" | "agent"))
+        && matches!(doc.get("role").and_then(Value::as_str), Some("owner" | "admin" | "member" | "guest"))
+        && doc.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
+}
+
+/// A historical form actor can have the form title in its directory name.
+/// Keep its typed ID available to scoped forms without disclosing that title.
+pub(super) fn private_form_actors(read: &Read<'_>, workspace: &TypedRowId) -> Result<BTreeSet<String>> {
+    let mut statement = read.conn().prepare(
+        "with recursive private_folders(id) as (
+            select id from folders where doc ->> '$.workspaceId' = ?1 and doc ->> '$.restrictedTo' is not null
+            union
+            select f.id from folders f join private_folders p on f.doc ->> '$.parentId' = p.id
+            where f.doc ->> '$.workspaceId' = ?1
+         )
+         select distinct actor.id from databaseForms form
+         join databases d on d.id = form.doc ->> '$.databaseId'
+         join private_folders p on d.doc ->> '$.folderId' = p.id
+         join members actor on actor.id = form.doc ->> '$.actorId'
+         where form.doc ->> '$.workspaceId' = ?1 and actor.doc ->> '$.workspaceId' = ?1
+           and actor.doc ->> '$.kind' = 'agent' and actor.doc ->> '$.userId' is null",
+    )?;
+    let actors = statement
+        .query_map([workspace.id()], |row| row.get(0))?
+        .collect::<krnl_store::rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(actors)
+}
+
+pub(super) fn hide_private_form_actor_name(row: &mut BaselineRowV2, actors: &BTreeSet<String>) {
+    if row.row.table() == Table::Members && actors.contains(row.row.id()) {
+        row.operations.retain(|operation| {
+            !matches!(&operation.change, Change::Set { field: Field::Column(field), .. } if field == "name")
+        });
+    }
+}
 
 pub(super) fn verified_origin(read: &Read<'_>, workspace: &TypedRowId, token: &str) -> Result<Option<ImportOrigin>> {
     let origin = workspace_origin(read, workspace.id())?;

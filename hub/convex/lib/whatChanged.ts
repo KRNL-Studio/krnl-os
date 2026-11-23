@@ -149,7 +149,7 @@ export function unseal(value: string, projectId: string) {
   cipher.setAuthTag(tag);
   return Buffer.concat([cipher.update(body), cipher.final()]).toString('utf8');
 }
-export async function remote(origin: string, token: string, body: unknown) {
+export async function remote(origin: string, token: string, body: unknown, recordingAttempt = false) {
   const url = `${serviceOrigin(origin)}/api/integration/krnl`;
   let response: Response;
   try {
@@ -169,6 +169,7 @@ export async function remote(origin: string, token: string, body: unknown) {
     data?: Record<string, unknown> & { products?: Array<{ id: string }> };
     error?: { code: string; message: string };
   } | null;
-  if (!result || typeof result.ok !== 'boolean') return fail('service_unreachable', LINK_MESSAGES.notWhatChanged);
+  if (!result || typeof result.ok !== 'boolean' || (recordingAttempt && !result.ok && response.status >= 500))
+    return fail('service_unreachable', LINK_MESSAGES.notWhatChanged);
   return result;
 }

@@ -122,7 +122,11 @@ test('completed issue capture reads saved private source and rejects unfinished,
     description: 'Private diagnostic notes',
     status: 'done',
   });
-  const captured = await editor.action(api.whatChanged.captureIssue, { projectId, issueId: issue.id });
+  const capture = { projectId, issueId: issue.id, operationId: 'issue-capture-receipt-123' };
+  const captured = await editor.action(api.whatChanged.captureIssue, capture);
+  const sentBeforeReplay = sent.length;
+  expect(await editor.action(api.whatChanged.captureIssue, capture)).toEqual(captured);
+  expect(sent).toHaveLength(sentBeforeReplay);
   expect(captured.ok).toBe(true);
   expect(sent.at(-1)).toMatchObject({
     command: 'entry.create',
@@ -323,4 +327,61 @@ test('a linked product that stops answering says so instead of a server error', 
     owner.action(api.whatChanged.command, { projectId, command: 'workspace.get', args: {} }),
   );
   expect(said.code).toBe('service_unreachable');
+});
+
+test('manual command attempts stop on a lost reply and replay a recorded answer', async () => {
+  vi.stubEnv('WHAT_CHANGED_ORIGINS', 'https://changes.example.com');
+  vi.stubEnv('WHAT_CHANGED_ENCRYPTION_KEY', Buffer.alloc(32, 8).toString('base64'));
+  const t = setup();
+  const owner = await signIn(t, 'Manual release Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Manual release workspace' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Manual release project' });
+  const productId = 'release-product';
+  let attempts = 0;
+  let reply = 'lost';
+  vi.stubGlobal('fetch', async (_url: unknown, init: RequestInit) => {
+    const request = JSON.parse(init.body as string) as { command: string };
+    if (request.command === 'workspace.get') {
+      return Response.json({ ok: true, data: { products: [{ id: productId }] } });
+    }
+    attempts++;
+    if (reply === 'lost') throw new TypeError('provider accepted the entry and closed the connection');
+    if (reply === 'refused') return Response.json({ ok: false, error: { code: 'rate_limited', message: 'Try again' } });
+    if (reply === 'server-error') return Response.json({ ok: false, error: { code: 'internal', message: 'Failed' } }, { status: 500 });
+    return Response.json({ ok: true, data: { id: 'first-answer' } });
+  });
+  await owner.action(api.whatChanged.link, { projectId, productId, origin: 'https://changes.example.com', token: 'manual-fixture' });
+  const call = { projectId, productId, command: 'entry.create', args: { title: 'Captured' }, operationId: 'manual-lost-reply-1234' };
+  let firstError: unknown;
+  try {
+    await owner.action(api.whatChanged.command, call);
+  } catch (error) {
+    firstError = error;
+  }
+  reply = 'accepted';
+  await owner.action(api.whatChanged.command, call).catch(() => {});
+  expect(attempts).toBe(1);
+  expect(firstError).toBeInstanceOf(ConvexError);
+  expect((firstError as ConvexError<{ code: string }>).data.code).toBe('outcome_unknown');
+  await expect(owner.action(api.whatChanged.command, { ...call, args: { title: 'Different' } })).rejects.toThrow('different change');
+
+  const done = { ...call, operationId: 'manual-confirmed-1234' };
+  const first = await owner.action(api.whatChanged.command, done);
+  expect(first).toEqual({ ok: true, data: { id: 'first-answer' } });
+  expect(await owner.action(api.whatChanged.command, done)).toEqual(first);
+  expect(attempts).toBe(2);
+
+  reply = 'refused';
+  const refused = { ...call, operationId: 'manual-refused-1234' };
+  expect(await owner.action(api.whatChanged.command, refused)).toMatchObject({ ok: false });
+  reply = 'accepted';
+  expect(await owner.action(api.whatChanged.command, { ...refused, operationId: 'manual-retried-1234' })).toMatchObject({ ok: true });
+  expect(attempts).toBe(4);
+
+  reply = 'server-error';
+  const ambiguous = { ...call, operationId: 'manual-server-error-1234' };
+  await expect(owner.action(api.whatChanged.command, ambiguous)).rejects.toThrow('may have acted');
+  reply = 'accepted';
+  await expect(owner.action(api.whatChanged.command, ambiguous)).rejects.toThrow('may have acted');
+  expect(attempts).toBe(5);
 });

@@ -3513,6 +3513,7 @@ dependencies = [
  "krnl-import",
  "krnl-keys",
  "krnl-store",
+ "krnl-sync",
  "objc2",
  "objc2-foundation",
  "objc2-local-authentication",
