@@ -62,8 +62,8 @@ env:
 # Third-party actions are pinned to a commit, since main's run writes the build cache every pull request
 # reads. Move a pin on deliberately.
 jobs:
-  core:
-    name: core (fmt, clippy, test)
+  core-checks:
+    name: core checks (fmt, clippy)
     if: github.event.action != 'labeled' && github.event_name != 'schedule'
     runs-on: blacksmith-2vcpu-ubuntu-2604
     defaults:
@@ -93,6 +93,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
+          shared-key: core-checks
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -101,12 +102,105 @@ jobs:
       # whole workspace is not there. The workspace build above cannot see that.
       - name: The runner alone, as its release builds it
         run: cargo check -p krnld --locked
-      - name: Test
-        run: cargo test --workspace --exclude krnl-desktop --locked
-      - name: The side-by-side build, which serves several people
+      - name: Check the side-by-side build
+        run: cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
+
+  core-tests:
+    name: core test (${{ matrix.part }})
+    if: github.event.action != 'labeled' && github.event_name != 'schedule'
+    runs-on: blacksmith-2vcpu-ubuntu-2604
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - krnl-core
+          - krnl-docs
+          - krnl-identity
+          - krnl-import
+          - krnl-keys
+          - krnl-mcp
+          - krnl-store
+          - krnl-sync
+          - krnld
+          - api-lib-1
+          - api-lib-2
+          - api-lib-3
+          - api-lib-4
+          - api-targets
+          - api-test-identities-lib-1
+          - api-test-identities-lib-2
+          - api-test-identities-lib-3
+          - api-test-identities-lib-4
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+          shared-key: core-tests-${{ matrix.part }}
+      - name: Test partition
+        env:
+          PART: ${{ matrix.part }}
         run: |
-          cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
-          cargo test -p krnl-api --features test-identities --lib --locked
+          api_lib_shard() {
+            local shard=$1
+            shift
+            local listed
+            local -a names
+            listed=$(cargo test -p krnl-api --lib --locked "$@" -- --list) || return
+            # Spread tests from each module across the four jobs, including newer tests.
+            mapfile -t names < <(awk -v shard="$shard" '/: test$/ {
+              if ((n++ % 4) + 1 == shard) {
+                sub(/: test$/, "")
+                print
+              }
+            }' <<< "$listed")
+            if (( ${#names[@]} == 0 )); then
+              echo "No API library tests discovered for shard $shard" >&2
+              return 1
+            fi
+            cargo test -p krnl-api --lib --locked "$@" -- --exact "${names[@]}"
+          }
+          case "$PART" in
+            krnl-identity) cargo test -p krnl-identity --features testkit --locked --no-fail-fast ;;
+            krnl-*|krnld) cargo test -p "$PART" --locked --no-fail-fast ;;
+            api-lib-[1-4]) api_lib_shard "${PART##*-}" ;;
+            api-targets)
+              result=0
+              cargo test -p krnl-api --bins --test '*' --locked --no-fail-fast || result=$?
+              cargo test -p krnl-api --doc --locked || result=$?
+              exit "$result"
+              ;;
+            api-test-identities-lib-[1-4]) api_lib_shard "${PART##*-}" --features test-identities ;;
+            *) exit 2 ;;
+          esac
+
+  core:
+    name: core (fmt, clippy, test)
+    if: ${{ always() && github.event.action != 'labeled' && github.event_name != 'schedule' }}
+    needs: [core-checks, core-tests]
+    runs-on: blacksmith-2vcpu-ubuntu-2604
+    steps:
+      - name: Require all core checks and test partitions
+        env:
+          CHECKS: ${{ needs.core-checks.result }}
+          TESTS: ${{ needs.core-tests.result }}
+        run: |
+          [[ "$CHECKS" == success && "$TESTS" == success ]]
 
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job: the core job above
   # does not wait for those packages.
