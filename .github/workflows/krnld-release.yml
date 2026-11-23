@@ -30,7 +30,6 @@ on:
       - 'krnl/tools/release-signature.mjs'
       - 'krnl/tools/release-files-test.sh'
       - 'krnl/tools/release-publish.sh'
-      - 'krnl/tools/release-backup-pin.sh'
   # Actions, krnld release, Run workflow: the archives of any branch.
   workflow_dispatch:
 
@@ -104,10 +103,6 @@ jobs:
         run: |
           version=$(node tools/check-release-version.mjs "$TAG")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Set the optional hosted backup receipt pin
-        env:
-          BACKUP_RECEIPT_PIN: ${{ vars.KRNL_BACKUP_RECEIPT_PUBLIC_KEY }}
-        run: bash tools/release-backup-pin.sh
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
