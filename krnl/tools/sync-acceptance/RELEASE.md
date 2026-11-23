@@ -170,7 +170,8 @@ row edited while files are still pending. The file manifest and result survive p
 
 A follow-up workload can use `--late-seed-timeout 180` to give a slow signed seed another window.
 The original seed deadline remains a separate assertion. The burst still measures 90 seconds
-from the source's last commit. Add `--burst-both-ways` to measure both sources within one pair.
+from the source's last commit. The driver submits the final edit after all concurrent batch replies
+and reads it locally before checking the receiver. Add `--burst-both-ways` to measure both sources within one pair.
 
 For the row-only signed-head check, replace `--include-pre-existing` with
 `--mode relay --source rog --admission pair --workload restart --workload burst --signed-profile-evidence`.

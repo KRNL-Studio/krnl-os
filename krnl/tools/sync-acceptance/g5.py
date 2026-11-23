@@ -673,12 +673,14 @@ class Scenario:
         self.evidence_rows["burst"] = (row, "G5 edit 500")
         poll("burst baseline on receiver", self.args.timeout, lambda: title(receiver, row) == "G5 burst baseline")
         begin = time.monotonic()
-        for start in range(1, 501, 16):
+        for start in range(1, 500, 16):
             sender.batch([
                 {"kind": "mutation", "path": "issues:update",
                  "args": {"issueId": row, "title": f"G5 edit {i:03}"}}
-                for i in range(start, min(start + 16, 501))
+                for i in range(start, min(start + 16, 500))
             ])
+        # The RPC batch returns results in request order while its writes run concurrently.
+        sender.rpc("mutation", "issues:update", issueId=row, title="G5 edit 500")
         submit = time.monotonic()
         direction = f"{sender.side}-to-{receiver.side}"
         last_source_title = title(sender, row)

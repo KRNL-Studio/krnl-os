@@ -1956,8 +1956,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("krnl-blob-{}", krnl_core::new_id(Table::Storage)));
         std::fs::create_dir_all(&tmp).unwrap();
         let path = tmp.join("krnl.db");
-        let bytes: Vec<u8> =
-            (0..(SYNC_BLOB_COPY_CHUNKS as usize * ATTACHMENT_CHUNK_BYTES + 256)).map(|at| (at % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..20 * 1024 * 1024).map(|at| (at % 251) as u8).collect();
         let spec = blob_spec(&bytes);
         let store = krnl_store::Store::open(&path, &[9; 32]).unwrap();
         store
@@ -1987,6 +1986,7 @@ mod tests {
             .unwrap();
         let partial = copy_sync_blob_publication_page(&store, &spec).unwrap();
         assert_eq!(partial.copied, SYNC_BLOB_COPY_CHUNKS);
+        assert!(partial.copied < sync_blob_chunks(spec.size));
         assert!(store.read(|r| get_metadata(r, &spec.storage_id)).unwrap().is_none());
         drop(store);
 
