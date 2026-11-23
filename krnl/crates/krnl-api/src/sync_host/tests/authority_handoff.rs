@@ -255,6 +255,36 @@ async fn sync_agent_membership_uses_its_owners_authority_and_replays() {
     let key = credential["value"]["key"].as_str().unwrap();
     let agent = "policy@decider";
     assert_eq!(agent_tool(&f.a, key, agent, "checkin", json!({})).await.0, 200);
+    let alias = "policy@decider-alias";
+    let alias_key = call(&f.a, "mutation", "keys:create", json!({"workspaceId":f.workspace,"label":"Alias"})).await;
+    let (status, answer) =
+        agent_tool(&f.a, alias_key["value"]["key"].as_str().unwrap(), alias, "checkin", json!({})).await;
+    assert_eq!(status, 200, "{answer}");
+    let alias =
+        f.a.store
+            .read(|r| r.first(Table::Members, &[("workspaceId", json!(f.workspace)), ("name", json!(alias))]))
+            .unwrap()
+            .unwrap();
+    let alias_to = if alias["role"] == "guest" { "member" } else { "guest" };
+    let id = &alias["_id"];
+    let refused = agent_tool(
+        &f.a,
+        key,
+        agent,
+        "member_role",
+        json!({"member":id, "role":alias_to, "operationId":"policy-agent-unsigned-01"}),
+    )
+    .await
+    .1;
+    assert_eq!(refused["error"]["code"], "unavailable", "{refused}");
+    let bulk = policy_call(
+        &f.a,
+        "members:setRoleMany",
+        "policy-bulk-unsigned-01",
+        json!({"workspaceId":f.workspace,"memberIds":[id],"role":alias_to}),
+    )
+    .await;
+    assert_eq!(bulk["value"], json!({"done":0,"skipped":[{"id":id,"reason":"This member has no signed principal"}]}));
 
     let role = json!({"member":b["_id"],"role":"guest","operationId":"policy-agent-role-0001"});
     let first = agent_tool(&f.a, key, agent, "member_role", role.clone()).await;
