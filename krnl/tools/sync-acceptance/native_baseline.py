@@ -13,6 +13,8 @@ CHECK = "sync turns on for a workspace that already holds every kind of content,
 FILE_MARKER = "pre-existing-attachment"
 FILE_BYTES = 32 * 1024
 PAGE = {"numItems": 20, "cursor": None}
+# Each complete readback makes 12 RPCs per core. Keep it within the app request budget.
+READBACK_INTERVAL = 1.0
 
 
 def populate(rpc, workspace, project, checkin, upload):
@@ -168,7 +170,8 @@ def native_populated_workspace(run):
             return not missing
 
         try:
-            eventually("both devices to read the populated workspace after enrollment", preserved, harness.timeout)
+            eventually("both devices to read the populated workspace after enrollment", preserved, harness.timeout,
+                       interval=READBACK_INTERVAL)
         except Failure as error:
             raise Failure(f"{error}. Missing pre-enrollment content: {missing}") from error
         return "source and paired receiver read every recorded content item and the exact 32 KiB attachment"

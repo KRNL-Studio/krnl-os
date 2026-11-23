@@ -66,7 +66,7 @@ def refused(core, action, status, code, **args):
         raise Failure(f"{core.name} POST /api/sync {action} accepted a request that should return {code}")
 
 
-def eventually(description, sample, timeout, retry=()):
+def eventually(description, sample, timeout, retry=(), *, interval=0.1):
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
@@ -78,7 +78,7 @@ def eventually(description, sample, timeout, retry=()):
                 return value
         except retry:
             pass
-        time.sleep(min(0.1, remaining))
+        time.sleep(min(interval, remaining))
 
 
 def status(core, timeout=None):

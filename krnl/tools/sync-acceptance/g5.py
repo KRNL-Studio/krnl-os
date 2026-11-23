@@ -16,7 +16,7 @@ import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
-from native_baseline import FILE_BYTES, FILE_MARKER, missing_content, populate
+from native_baseline import FILE_BYTES, FILE_MARKER, READBACK_INTERVAL, missing_content, populate
 from release import ANSI, PULL_PATH, committed_paths, supplied_path_logs
 from support import Failure
 
@@ -154,13 +154,13 @@ class Client:
         return copied
 
 
-def poll(label, timeout, sample):
+def poll(label, timeout, sample, *, interval=0.25):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = sample()
         if result:
             return result
-        time.sleep(0.25)
+        time.sleep(interval)
     raise CheckError(f"{label} did not complete within {timeout:g}s")
 
 
@@ -455,7 +455,8 @@ class Scenario:
                     return not missing
 
                 try:
-                    poll("both devices to read the populated workspace after enrollment", timeout, read_all)
+                    poll("both devices to read the populated workspace after enrollment", timeout, read_all,
+                         interval=READBACK_INTERVAL)
                 except CheckError as error:
                     raise CheckError(f"{error}. Missing pre-enrollment content: {missing}") from error
                 return {"content_checks": len(self.baseline["probes"]) + 1,
