@@ -1,7 +1,7 @@
 //! The attachment routes (hub/server/files.ts:281-355) through the app's router, as files.test.ts
 //! drives handleAttachment.
 use crate::functions::world::World;
-use crate::{App, Identity};
+use crate::{storage::ATTACHMENT_MAX_BYTES, App, Identity};
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Request};
 use base64::Engine;
@@ -246,11 +246,16 @@ async fn body_whole_file_checksum_content_type_and_zero_byte_rules() {
         send(&w.app, "POST", "/api/attachments/start", Some(&w.app.token), None, &vec![b' '; 16385]).await.error(),
         (413, "Request body too large".into())
     );
-    for size in [json!(-1), json!(1.5), json!(100 * 1024 * 1024 + 1), Value::Null, json!("71")] {
+    for size in [json!(-1), json!(1.5), Value::Null, json!("71")] {
         let mut a = start_body(&d, b"a");
         a["size"] = size;
-        assert_eq!(start_request(&w.app, &a).await.error(), (400, "Invalid upload request (100 MB maximum)".into()));
+        assert_eq!(start_request(&w.app, &a).await.error(), (400, "Invalid upload request".into()));
     }
+    let mut at_limit = start_body(&d, b"a");
+    at_limit["size"] = json!(ATTACHMENT_MAX_BYTES + 1);
+    assert_eq!(start_request(&w.app, &at_limit).await.error(), (400, "Files must be 100 MiB or smaller.".into()));
+    at_limit["size"] = json!(ATTACHMENT_MAX_BYTES);
+    assert_eq!(start_request(&w.app, &at_limit).await.status, 200);
     let mut a = start_body(&d, b"a");
     a["sha256"] = json!("bad");
     assert_eq!(start_request(&w.app, &a).await.error(), (400, "A SHA-256 digest is required".into()));

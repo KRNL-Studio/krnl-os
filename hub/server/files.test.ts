@@ -419,7 +419,17 @@ test('body and whole-file limits, checksum and content-type validation reject un
   expect((await chunk(wrong, 0, Buffer.from('wrong'))).status).toBe(200);
   expect((await finish(wrong)).status).toBe(422);
   const fileRows = await sql.unsafe(`select count(*)::int as count from ${schema}.files`); expect(fileRows[0].count).toBe(0);
-  const huge = await request('/api/attachments/start', 'owner', { method: 'POST', body: JSON.stringify({ docId, name: 'big', contentType: 'application/pdf', size: ATTACHMENT_MAX_BYTES + 1, sha256: '0'.repeat(64) }) }); expect(huge.status).toBe(400);
+  const startWithSize = (size: number) => request('/api/attachments/start', 'owner', {
+    method: 'POST',
+    body: JSON.stringify({ docId, name: 'big', contentType: 'application/pdf', size, sha256: '0'.repeat(64) }),
+  });
+  const huge = await startWithSize(ATTACHMENT_MAX_BYTES + 1);
+  expect(huge.status).toBe(400);
+  expect(await huge.json()).toEqual({ error: 'Files must be 100 MiB or smaller.' });
+  expect((await startWithSize(ATTACHMENT_MAX_BYTES)).status).toBe(200);
+  const invalidSize = await startWithSize(-1);
+  expect(invalidSize.status).toBe(400);
+  expect(await invalidSize.json()).toEqual({ error: 'Invalid upload request' });
   const type = await request('/api/attachments/start', 'owner', { method: 'POST', body: JSON.stringify({ docId, name: 'bad', contentType: 'text/html\r\nx-header: bad', size: 0, sha256: hex('') }) }); expect(type.status).toBe(400);
 });
 

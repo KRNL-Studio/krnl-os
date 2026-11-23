@@ -158,7 +158,7 @@ const FILE_TYPES = { ...IMAGE_TYPES, '.pdf': 'application/pdf', '.txt': 'text/pl
 /** Upload a local file to a row's page, the one place a row's files live, then add it to the row's files property. */
 async function rowFile({ path: file, ...rest }, agent) {
   if (typeof file !== 'string' || !file) throw new Error('path is required');
-  const bytes = readLocal(file, 100 * 1024 * 1024, 'Files are limited to 100 MB');
+  const bytes = readLocal(file, 100 * 1024 * 1024, 'Files must be 100 MiB or smaller.');
   if (!bytes.length) throw new Error('Choose a file with content');
   const { pageId } = await api('db_row_files', { database: rest.database, row: rest.row, property: rest.property }, agent);
   const { uploadAttachment } = await import('./atlas-knowledge.mjs');

@@ -61,7 +61,7 @@ export async function uploadDocumentAttachment(
   options: { signal?: AbortSignal; onProgress?: (value: number) => void } = {},
 ): Promise<DocumentAttachment> {
   if (!file.size) throw new Error('Choose a file with content.');
-  if (file.size > 100 * 1024 * 1024) throw new Error('Files must be 100 MB or smaller.');
+  if (file.size > 100 * 1024 * 1024) throw new Error('Files must be 100 MiB or smaller.');
   options.onProgress?.(0);
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
   if (options.signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');

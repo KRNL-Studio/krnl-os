@@ -317,7 +317,7 @@
   },
   {
    "name": "db_row_file",
-   "description": "Attach a local file (100 MB at most) to a row, at the end of one of its files properties. Needs edit access to docs.",
+   "description": "Attach a local file (100 MiB at most) to a row, at the end of one of its files properties. Needs edit access to docs.",
    "action": "db_row_file",
    "aliases": [
     "atlas_db_row_file"
