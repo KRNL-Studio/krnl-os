@@ -420,10 +420,13 @@ def run(args, record):
                 raise
             record("pair_accepted", seconds=time.monotonic() - started)
         rows_at = None
+        files_at = None
+        waiting_for_contents = False
+        sample_pages = [pages[index] for index in sorted({0, len(pages) // 2, len(pages) - 1})]
         app = source_app
 
         def fresh_copy():
-            nonlocal seen, seen_counts, rows_at
+            nonlocal seen, seen_counts, rows_at, files_at, waiting_for_contents
             check_size()
             state = status(b)
             if state != seen:
@@ -438,21 +441,32 @@ def run(args, record):
             if rows_at is None and all(counts[key] >= app[key] for key in ("issues", "comments", "docs", "rows")):
                 rows_at = time.monotonic() - started
                 record("first_copy_rows", seconds=rows_at, counts=counts)
-            return (rows_at is not None and counts["stored_files"] >= app["stored_files"]
-                    and counts["stored_bytes"] >= app["stored_bytes"] and state == "up_to_date")
+            if (files_at is None and counts["stored_files"] >= app["stored_files"]
+                    and counts["stored_bytes"] >= app["stored_bytes"]):
+                files_at = time.monotonic() - started
+                record("first_copy_files", seconds=files_at, files=counts["stored_files"], bytes=counts["stored_bytes"])
+            if rows_at is None or files_at is None or state != "up_to_date":
+                return False
+            try:
+                contents = b.batch("action", "knowledge:exportPage", [{"docId": page} for page in sample_pages])
+            except SeedRpcError as error:
+                if error.code != "conflict" or "Document is being initialized" not in str(error):
+                    raise
+                contents = []
+            ready = len(contents) == len(sample_pages) and all("Scale edit 2." in page["markdown"] for page in contents)
+            if not ready and not waiting_for_contents:
+                waiting_for_contents = True
+                record("waiting_for_page_contents", seconds=time.monotonic() - started)
+            return ready
 
         if not wait_until(args.copy_timeout, 2, fresh_copy):
             record("first_copy_timeout", seconds=time.monotonic() - started, counts=app_counts(probe, b),
                    expected=app, status=seen, disk=disk(b), sync=sync_counts(probe, b))
             return
         received = app_counts(probe, b)
-        sample_pages = sorted({0, len(pages) // 2, len(pages) - 1})
-        contents = b.batch("action", "knowledge:exportPage", [{"docId": pages[index]} for index in sample_pages])
-        if any("Scale edit 2." not in page["markdown"] for page in contents):
-            raise RuntimeError("peer does not serve the latest seeded page edits")
         record("first_copy_rows_and_files", seconds=time.monotonic() - started, counts=received,
                revision_history_complete=received["revisions"] >= app["revisions"],
-               expected_revisions=app["revisions"], sampled_page_contents=len(contents))
+               expected_revisions=app["revisions"], sampled_page_contents=len(sample_pages))
         if not wait_until(args.copy_timeout, 1, lambda: status(a) == status(b) == "up_to_date"):
             record("settlement_timeout", source=status(a), peer=status(b))
             return
