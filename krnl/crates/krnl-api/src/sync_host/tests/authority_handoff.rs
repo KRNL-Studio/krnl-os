@@ -244,3 +244,63 @@ async fn sync_bulk_roles_apply_from_one_control_and_replay_the_first_result() {
     assert_eq!(entries, f.ah.profile().entries().unwrap());
     f.stop().await;
 }
+
+#[tokio::test]
+async fn sync_agent_membership_uses_its_owners_authority_and_replays() {
+    let f = Enrolled::new().await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let b = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let credential = call(&f.a, "mutation", "keys:create", json!({"workspaceId":f.workspace,"label":"Decider"})).await;
+    let key = credential["value"]["key"].as_str().unwrap();
+    let agent = "policy@decider";
+    assert_eq!(agent_tool(&f.a, key, agent, "checkin", json!({})).await.0, 200);
+
+    let role = json!({"member":b["_id"],"role":"guest","operationId":"policy-agent-role-0001"});
+    let first = agent_tool(&f.a, key, agent, "member_role", role.clone()).await;
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(first.1["result"]["role"], "guest");
+    let entries = f.ah.profile().entries().unwrap().len();
+    let mut different = role.clone();
+    different["role"] = json!("admin");
+    let refusal = agent_tool(&f.a, key, agent, "member_role", different).await;
+    assert_eq!(refusal.0, 400, "{}", refusal.1);
+    assert_eq!(agent_tool(&f.a, key, agent, "member_role", role).await, first);
+    assert_eq!(f.ah.profile().entries().unwrap().len(), entries);
+
+    let access =
+        json!({"member":b["_id"],"project":f.project,"perms":{"docs":"view"},"operationId":"policy-agent-access-0001"});
+    let first = agent_tool(&f.a, key, agent, "member_access", access.clone()).await;
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(first.1["result"]["grant"]["docs"], "view");
+    let entries = f.ah.profile().entries().unwrap().len();
+    assert_eq!(agent_tool(&f.a, key, agent, "member_access", access).await, first);
+    assert_eq!(f.ah.profile().entries().unwrap().len(), entries);
+    pull(&f.bh, &f.a_address).await;
+    f.b.store
+        .read(|r| {
+            let member = peer_member(r, &f.workspace, user)?;
+            assert_eq!(member["role"], "guest");
+            assert_eq!(crate::access::granted_perms(r, &member, Some(&f.project))?.docs, crate::access::Level::View);
+            Ok(())
+        })
+        .unwrap();
+    call(&f.a, "mutation", ROLE_PATH, json!({"memberId":b["_id"],"role":"admin"})).await;
+    pull(&f.bh, &f.a_address).await;
+    let replica =
+        call(&f.b, "mutation", "keys:create", json!({"workspaceId":f.workspace,"label":"Replica Decider"})).await;
+    let key = replica["value"]["key"].as_str().unwrap();
+    let agent = "policy@replica";
+    assert_eq!(agent_tool(&f.b, key, agent, "checkin", json!({})).await.0, 200);
+    let (_, refused) = agent_tool(
+        &f.b,
+        key,
+        agent,
+        "member_access",
+        json!({"member": "Host Test", "perms": {"docs":"view"}, "operationId":"policy-agent-replica-01"}),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], "unavailable", "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("authority device"));
+    f.stop().await;
+}

@@ -32,6 +32,7 @@ mod bulk_roles;
 mod member_access;
 mod membership_projection;
 mod removal;
+pub(crate) use policy_commands::agent::{change_agent_member_policy, shared_agent_policy};
 pub(crate) use removal::agent::remove_agent_member;
 
 const DIRTY_PAGE: u32 = 128;

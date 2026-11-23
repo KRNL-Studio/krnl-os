@@ -1,40 +1,16 @@
 //! Build one signed role record and its complete set of scope cuts.
 use anyhow::{ensure, Context, Result};
-use krnl_identity::{Hash32, MemberRoleChange, PolicyUpdate, ScopeCut, ScopePolicy, UserId};
+use krnl_identity::{Hash32, MemberRoleChange, PolicyUpdate, ScopeCut, ScopePolicy};
 use krnl_sync::keys::v2_key_reader;
 use krnl_sync::store::{SyncDb, V2Stream};
 
-use super::*;
+use super::{policy_commands::PermissionReply, *};
 
 pub(super) const PATH: &str = "members:setRoleMany";
 
 struct BulkRole {
     role: Role,
     change: MemberRoleChange,
-}
-
-/// Accepted targets let a replay recheck owner-only authority without treating
-/// an already-skipped owner in the requested list as a successful change.
-#[derive(Serialize, Deserialize)]
-pub(super) struct SavedReply {
-    result: Value,
-    targets: Vec<UserId>,
-    owner_required: bool,
-}
-
-impl SavedReply {
-    pub(super) fn authorized(self, state: &State, role: Role) -> Result<Value> {
-        ensure!(
-            role == Role::Owner
-                || (!self.owner_required
-                    && !self
-                        .targets
-                        .iter()
-                        .any(|user| state.member(user).is_some_and(|member| member.role == Role::Owner))),
-            AppError::forbidden()
-        );
-        Ok(self.result)
-    }
 }
 
 impl SyncHost {
@@ -46,7 +22,7 @@ impl SyncHost {
         actor: &str,
         args: Value,
         operation: Hash32,
-    ) -> Result<(MemberChange, SavedReply)> {
+    ) -> Result<(MemberChange, PermissionReply)> {
         ensure!(args["workspaceId"] == workspace, AppError::forbidden());
         let (reply, changes) = trial_member_change(ctx, actor, |w| {
             Ok(crate::functions::validate_role_batch(ctx, w, args, |target, role| {
@@ -63,13 +39,11 @@ impl SyncHost {
             })?)
         })?;
 
-        let reply = SavedReply {
-            result: reply,
-            targets: changes.iter().map(|change| change.change.user).collect(),
-            owner_required: changes
-                .iter()
-                .any(|change| change.role == Role::Owner || change.change.before == Role::Owner),
-        };
+        let reply = PermissionReply::new(
+            reply,
+            changes.iter().map(|change| change.change.user).collect(),
+            changes.iter().any(|change| change.role == Role::Owner || change.change.before == Role::Owner),
+        );
         let Some(role) = changes.first().map(|change| change.role) else {
             return Ok((MemberChange::default(), reply));
         };

@@ -307,11 +307,13 @@ const tools = [
   T('member_role', 'Change someone\'s role: owner, admin, member or guest. Only an owner makes or unmakes owners, an agent never gets admin, and the last owner stays. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run. Never about yourself or your device\'s owner.', {
     member: { type: 'string', description: 'A name or member id.' },
     role: { type: 'string', enum: ['owner', 'admin', 'member', 'guest'] },
+    operationId: { type: 'string', description: 'A stable operation ID for retrying the same signed membership change.' },
   }, ['member', 'role']),
   T('member_access', 'Set what someone can do in a project, or across the workspace with no project. Levels you leave out keep what their grant gives now; perms null removes the grant. Owners and admins can do everything anyway. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run. Never about yourself or your device\'s owner.', {
     member: { type: 'string', description: 'A name or member id.' },
     project: { type: 'string' },
     perms: { ...{ type: 'object', description: 'Levels for chat, issues, docs, boards and agents: each none, view, comment or edit.', properties: { chat: { type: 'string', enum: ['none','view','comment','edit'] }, issues: { type: 'string', enum: ['none','view','comment','edit'] }, docs: { type: 'string', enum: ['none','view','comment','edit'] }, boards: { type: 'string', enum: ['none','view','comment','edit'] }, agents: { type: 'string', enum: ['none','view','comment','edit'] } } }, type: ['object', 'null'] },
+    operationId: { type: 'string', description: 'A stable operation ID for retrying the same signed membership change.' },
   }, ['member', 'perms']),
   T('member_remove', 'Remove someone from the workspace. Their device keys, the agents on them and their waiting runs go too; what they wrote stays under their name. Type their name as confirm. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run. Never about yourself or your device\'s owner.', {
     member: { type: 'string', description: 'A name or member id.' },

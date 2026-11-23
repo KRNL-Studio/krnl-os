@@ -46,7 +46,7 @@ use krnl_core::{AppError, AppResult};
 use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Map, Value};
 
-pub(crate) use admin::authorize_removal_target;
+pub(crate) use admin::{authorize_removal_target, trial_member_policy, SignedMemberChange};
 pub use args::Args;
 pub(crate) use caller::caller_for;
 pub(crate) use caller::read_agent_member;
