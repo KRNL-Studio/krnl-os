@@ -18,6 +18,9 @@ pub(super) const ALPN: &[u8] = b"krnl/blob/2";
 /// One maximum window carries 3.75 MiB on the wire.
 pub const ATTACHMENT_WINDOW_PARTS: usize = 16;
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(150);
+// Keep headroom for controls on the public relay connection while sustaining
+// at least 70% of its measured 45.6 KiB/s bulk ceiling.
+const PUBLIC_RELAY_BYTES_PER_SECOND: usize = 38 * 1024;
 const RELAY_REQUEST_GAP: Duration = Duration::from_millis(400);
 const POLICY_POLL: Duration = Duration::from_millis(20);
 
@@ -25,6 +28,7 @@ const POLICY_POLL: Duration = Duration::from_millis(20);
 pub struct AttachmentDialler {
     pub(super) endpoint: Endpoint,
     pub(super) transport: Arc<Transport>,
+    pub(super) public_relay: bool,
 }
 
 impl AttachmentDialler {
@@ -52,15 +56,15 @@ impl AttachmentSession {
     /// Keep a shorter durable interval on a slow relay without changing the
     /// protocol's absolute window bound or the direct stream capacity.
     pub fn window_parts(&self) -> usize {
-        if self.uses_relay() {
+        if self.paces_relay() {
             1
         } else {
             ATTACHMENT_WINDOW_PARTS
         }
     }
 
-    fn uses_relay(&self) -> bool {
-        self.conn.paths().iter().any(|path| path.is_selected() && path.is_relay())
+    fn paces_relay(&self) -> bool {
+        self.dialler.public_relay && selected_relay(&self.conn)
     }
 
     /// A broken window leaves previously committed offsets unchanged. A later stream
@@ -72,7 +76,7 @@ impl AttachmentSession {
         let generation = transport.db.capture_generation();
         let endpoint = self.dialler.endpoint.clone();
         let remote = self.conn.remote_id();
-        let relay = self.uses_relay();
+        let relay = self.paces_relay();
         self.channel.reset_budget();
         let channel = &mut self.channel;
         signed_window(&transport.db, generation, async {
@@ -138,6 +142,7 @@ impl Drop for AttachmentSession {
 pub(super) struct Handler {
     pub(super) transport: Arc<Transport>,
     pub(super) slots: Arc<Semaphore>,
+    pub(super) public_relay: bool,
 }
 
 impl std::fmt::Debug for Handler {
@@ -208,28 +213,35 @@ impl Handler {
                 let preparing = std::time::Instant::now();
                 let first_bytes = load(first.to_vec()).await?;
                 let prepare_ms = preparing.elapsed().as_millis();
-                let first_frames = send_parts(&mut channel, &transport.db, generation, first, 0, first_bytes);
+                let rate = (self.public_relay && selected_relay(conn)).then_some(PUBLIC_RELAY_BYTES_PER_SECOND);
+                let first_frames = send_parts(&mut channel, &transport.db, generation, first, 0, first_bytes, rate);
                 if remaining.is_empty() {
                     first_frames.await?;
                 } else {
                     // Prefetch at most the unused half of the same window.
                     let (_, second_bytes) = tokio::try_join!(first_frames, load(remaining.to_vec()))?;
-                    send_parts(&mut channel, &transport.db, generation, remaining, split, second_bytes).await?;
+                    send_parts(&mut channel, &transport.db, generation, remaining, split, second_bytes, rate).await?;
                 }
                 let count = request.targets.len() as u16;
                 channel.write(Packet::End(Continuation { more: false, next_route: 0, committed: count })).await?;
                 channel.read_ack(count - 1).await?;
-                let path = if conn.paths().iter().any(|path| path.is_selected() && path.is_relay()) {
-                    "relay"
-                } else {
-                    "direct"
-                };
-                tracing::debug!(path, parts = count, prepare_ms, "durable attachment window acknowledged");
+                let path = if selected_relay(conn) { "relay" } else { "direct" };
+                tracing::debug!(
+                    path,
+                    parts = count,
+                    prepare_ms,
+                    paced = rate.is_some(),
+                    "durable attachment window acknowledged"
+                );
                 Ok(())
             })
             .await?;
         }
     }
+}
+
+fn selected_relay(conn: &Connection) -> bool {
+    conn.paths().iter().any(|path| path.is_selected() && path.is_relay())
 }
 
 /// The relay uses short windows. A full direct window can overlap its
@@ -284,11 +296,12 @@ async fn send_parts(
     targets: &[Target],
     start: usize,
     bytes: Vec<Vec<u8>>,
+    rate: Option<usize>,
 ) -> Result<()> {
     ensure!(targets.len() == bytes.len(), "incomplete attachment source window");
     for (index, (target, bytes)) in targets.iter().zip(bytes).enumerate() {
         ensure_epoch(db, generation)?;
-        channel.write(frame(target, (start + index) as u16, bytes)?).await?;
+        channel.write_paced(frame(target, (start + index) as u16, bytes)?, rate).await?;
     }
     Ok(())
 }
@@ -434,6 +447,7 @@ mod tests {
         let endpoint = endpoint_builder(&net).unwrap().bind().await.unwrap();
         let dialler = AttachmentDialler {
             endpoint: endpoint.clone(),
+            public_relay: false,
             transport: Arc::new(Transport {
                 db: Arc::new(SyncDb::open(Path::new(":memory:"), &[3; 32]).unwrap()),
                 host: recorder.clone(),
@@ -541,6 +555,7 @@ mod tests {
         let endpoint = endpoint_builder(&net).unwrap().bind().await.unwrap();
         let dialler = AttachmentDialler {
             endpoint: endpoint.clone(),
+            public_relay: false,
             transport: Arc::new(Transport {
                 db: Arc::new(SyncDb::open(Path::new(":memory:"), &[3; 32]).unwrap()),
                 host: recorder.clone(),

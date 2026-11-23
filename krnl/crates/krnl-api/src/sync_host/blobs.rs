@@ -101,6 +101,23 @@ impl AttachmentParts {
 }
 
 impl SyncHost {
+    #[cfg(not(any(test, feature = "test-identities")))]
+    pub(super) fn queue_attachment_manifests(&self) -> bool {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return false };
+        let Ok(permit) = self.attachment_manifests.clone().try_acquire_owned() else { return true };
+        let host = self.app.upgrade().and_then(|app| app.sync.0.lock().unwrap().upgrade());
+        let Some(host) = host else { return true };
+        runtime.spawn_blocking(move || {
+            let _permit = permit;
+            // One page per job lets the normal poll schedule continue checking
+            // source rows, and bounds work started while this core is running.
+            if let Err(error) = host.publish_local_attachments() {
+                tracing::warn!("attachment manifests remain pending: {error:#}");
+            }
+        });
+        true
+    }
+
     // The app store records each local claim in the committed outbox. A separate cursor makes
     // publication recoverable across the app and protocol databases.
     pub(super) fn publish_local_attachments(&self) -> Result<bool> {

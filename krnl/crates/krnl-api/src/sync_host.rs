@@ -105,6 +105,8 @@ pub struct SyncHost {
     account_requests: tokio::sync::Mutex<()>,
     sealing: Mutex<()>,
     attachment_transfer: Arc<tokio::sync::Semaphore>,
+    #[cfg(not(any(test, feature = "test-identities")))]
+    attachment_manifests: Arc<tokio::sync::Semaphore>,
     command_peers: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
     hosted_backup_allowed: bool,
 }
@@ -147,6 +149,8 @@ impl SyncHost {
             account_requests: Default::default(),
             sealing: Default::default(),
             attachment_transfer: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(not(any(test, feature = "test-identities")))]
+            attachment_manifests: Arc::new(tokio::sync::Semaphore::new(1)),
             command_peers: Default::default(),
             hosted_backup_allowed,
         });
@@ -231,6 +235,10 @@ impl SyncHost {
             }
         };
         let sealed = self.sync.seal_outbox()?;
+        #[cfg(not(any(test, feature = "test-identities")))]
+        if self.queue_attachment_manifests() {
+            return Ok(sealed.or(settled.then_some(0)));
+        }
         let attachments = match self.publish_local_attachments() {
             Ok(remaining) => remaining,
             Err(error) => {
