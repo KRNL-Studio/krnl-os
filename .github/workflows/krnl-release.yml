@@ -25,8 +25,8 @@ name: Desktop release
 on:
   push:
     tags: ['app-v*']
-  # A pull request that changes how the app is packaged or opened. Not every pull request: the Mac
-  # build costs ten Linux minutes a minute, and the debug app is already checked by Desktop smoke.
+  # A pull request that changes how the app is packaged or opened. Label it "mac smoke" before
+  # a release-path push to include the Mac packages, or run the rehearsal manually.
   pull_request:
     paths:
       - '.github/workflows/krnl-release.yml'
@@ -215,6 +215,7 @@ jobs:
   mac:
     name: build (mac)
     needs: ui
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac smoke')
     runs-on: blacksmith-6vcpu-macos-15
     # By ID, as on Linux.
     outputs:
@@ -489,14 +490,12 @@ jobs:
   # has no Intel Mac, so the Intel half runs under Rosetta on its Apple silicon Mac: the same Intel
   # code a real Intel Mac runs, translated, which checks the half is there, is built for Intel and opens.
   open-mac:
-    name: open (dmg, ${{ matrix.arch }})
+    name: open (dmg, arm64)
     needs: apple
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64, x86_64]
     runs-on: blacksmith-6vcpu-macos-15
-    steps:
+    env:
+      ARCH: arm64
+    steps: &open_mac_steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -521,7 +520,6 @@ jobs:
       - name: Install the .dmg into Applications
         id: install
         env:
-          ARCH: ${{ matrix.arch }}
           RELEASE: ${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') }}
         run: |
           # The artifact keeps the folders below what its paths share: bundle/dmg/ and bundle/macos/.
@@ -582,14 +580,22 @@ jobs:
       - name: Open the app
         env:
           BIN: ${{ steps.install.outputs.bin }}
-          SHOT: shots/dmg-${{ matrix.arch }}.png
+          SHOT: shots/dmg-${{ env.ARCH }}.png
         run: mkdir -p shots && node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: shot-dmg-${{ matrix.arch }}
+          name: shot-dmg-${{ env.ARCH }}
           path: shots/
           if-no-files-found: warn
+
+  open-mac-intel:
+    name: open (dmg, x86_64)
+    needs: apple
+    runs-on: blacksmith-6vcpu-macos-15
+    env:
+      ARCH: x86_64
+    steps: *open_mac_steps
 
   # An installed app updates itself from a release signed with its pinned key, and refuses the same
   # release signed with any other key (krnl/tools/update-test.sh): an AppImage on a clean Linux
@@ -665,7 +671,7 @@ jobs:
   sign:
     name: sign
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
-    needs: [linux, mac, apple, open-linux, open-mac, update-linux, update-mac]
+    needs: [linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, update-mac]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # The signatures' artifact by ID, for publish.
     outputs:
@@ -736,7 +742,7 @@ jobs:
   publish:
     name: publish
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
-    needs: [releases-token, linux, mac, apple, open-linux, open-mac, update-linux, update-mac, sign]
+    needs: [releases-token, linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, update-mac, sign]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # Both publish jobs write the public repository's main branch. Let one finish before the other
     # switches its channel. GitHub keeps one waiting job, so finish the pair before pushing more tags.

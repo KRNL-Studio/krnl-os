@@ -40,11 +40,7 @@ on:
       - 'hub/server/engine/validate.ts'
       - 'hub/shared/databases.ts'
       - 'hub/shared/issueView.ts'
-  # Mac and Windows build main once a night (02:00 IST) and on demand: Actions, Core CI, Run
-  # workflow. Running them on every push to every pull request used up the organisation's GitHub
-  # minutes in two days (5-6 Nov 2026).
-  schedule:
-    - cron: '30 20 * * *'
+  # On demand in Actions → Core CI → Run workflow.
   workflow_dispatch:
 
 permissions:
@@ -64,7 +60,7 @@ env:
 jobs:
   core-checks:
     name: core checks (fmt, clippy)
-    if: github.event.action != 'labeled' && github.event_name != 'schedule'
+    if: github.event.action != 'labeled'
     runs-on: blacksmith-2vcpu-ubuntu-2604
     defaults:
       run:
@@ -107,7 +103,7 @@ jobs:
 
   core-tests:
     name: core test (${{ matrix.part }})
-    if: github.event.action != 'labeled' && github.event_name != 'schedule'
+    if: github.event.action != 'labeled'
     runs-on: blacksmith-2vcpu-ubuntu-2604
     strategy:
       fail-fast: false
@@ -191,7 +187,7 @@ jobs:
 
   core:
     name: core (fmt, clippy, test)
-    if: ${{ always() && github.event.action != 'labeled' && github.event_name != 'schedule' }}
+    if: ${{ always() && github.event.action != 'labeled' }}
     needs: [core-checks, core-tests]
     runs-on: blacksmith-2vcpu-ubuntu-2604
     steps:
@@ -206,7 +202,7 @@ jobs:
   # does not wait for those packages.
   desktop:
     name: desktop shell (clippy)
-    if: github.event.action != 'labeled' && github.event_name != 'schedule'
+    if: github.event.action != 'labeled'
     runs-on: blacksmith-2vcpu-ubuntu-2604
     defaults:
       run:
@@ -250,18 +246,15 @@ jobs:
           fi
           grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
 
-  mac-tests:
-    name: mac test (${{ matrix.part }})
-    # Every night on main, on demand, and on a pull request labelled "mac windows".
+  # Build and test on one Mac so the workspace and test binaries share one warm target.
+  mac:
+    name: mac (build, test)
+    # On demand and on a pull request labelled "mac windows".
     if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
       (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
     runs-on: blacksmith-6vcpu-macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [api-lib-1, api-lib-2, api-lib-3, api-lib-4, workspace, desktop-and-api-targets]
     defaults:
       run:
         working-directory: krnl
@@ -279,70 +272,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
-          shared-key: mac-${{ startsWith(matrix.part, 'api-lib-') && 'api-lib' || matrix.part }}
-          # The API shards compile the same target. One of them saves their shared cache.
-          save-if: ${{ !startsWith(matrix.part, 'api-lib-') || matrix.part == 'api-lib-1' }}
       - name: Stand in for the built UI
-        if: matrix.part == 'desktop-and-api-targets'
         run: mkdir -p ../hub/dist-desktop
       - name: Build, the desktop app included
-        if: matrix.part == 'desktop-and-api-targets'
         run: cargo build --workspace --locked
-      - name: Test partition
-        env:
-          PART: ${{ matrix.part }}
-        run: |
-          case "$PART" in
-            api-lib-[1-4])
-              shard=${PART##*-}
-              listed=$(cargo test -p krnl-api --lib --locked -- --list)
-              names=()
-              # The system Bash on macOS has no mapfile. Interleave module neighbours as on Linux.
-              while IFS= read -r name; do
-                names+=("$name")
-              done < <(awk -v shard="$shard" '/: test$/ {
-                if ((n++ % 4) + 1 == shard) {
-                  sub(/: test$/, "")
-                  print
-                }
-              }' <<< "$listed")
-              if (( ${#names[@]} == 0 )); then
-                echo "No API library tests discovered for shard $shard" >&2
-                exit 1
-              fi
-              cargo test -p krnl-api --lib --locked -- --exact "${names[@]}"
-              ;;
-            workspace)
-              cargo test --workspace --exclude krnl-desktop --exclude krnl-api --locked --no-fail-fast
-              ;;
-            desktop-and-api-targets)
-              result=0
-              cargo test -p krnl-api --bins --test '*' --locked --no-fail-fast || result=$?
-              cargo test -p krnl-api --doc --locked || result=$?
-              exit "$result"
-              ;;
-            *) exit 2 ;;
-          esac
-
-  mac:
-    name: mac (build, test)
-    # A skipped matrix means the event did not request the Mac check.
-    if: ${{ always() && needs.mac-tests.result != 'skipped' }}
-    needs: mac-tests
-    runs-on: blacksmith-2vcpu-ubuntu-2604
-    steps:
-      - name: Require all Mac partitions
-        env:
-          TESTS: ${{ needs.mac-tests.result }}
-        run: test "$TESTS" = success
+      - name: Test
+        run: cargo test --workspace --exclude krnl-desktop --locked
 
   # We build no Windows-only features, but the workspace keeps compiling here so Windows pull
   # requests can land.
   windows:
     name: windows (check)
-    # Every night on main, on demand, and on a pull request labelled "mac windows".
+    # On demand and on a pull request labelled "mac windows".
     if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
       (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
     runs-on: blacksmith-2vcpu-windows-2025
