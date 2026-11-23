@@ -112,9 +112,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [store, sync, other-crates, api-sync, api-lib, api-targets, api-test-identities-sync, api-test-identities-lib]
+        part:
+          - krnl-core
+          - krnl-docs
+          - krnl-identity
+          - krnl-import
+          - krnl-keys
+          - krnl-mcp
+          - krnl-store
+          - krnl-sync
+          - krnld
+          - api-sync
+          - api-lib
+          - api-targets
+          - api-test-identities-sync
+          - api-test-identities-lib
         include:
-          - part: sync
+          - part: krnl-sync
             backup-fixture: true
           - part: api-lib
             backup-fixture: true
@@ -165,9 +179,8 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           case "$PART" in
-            store) cargo test -p krnl-store --locked --no-fail-fast ;;
-            sync) cargo test -p krnl-sync --locked --no-fail-fast ;;
-            other-crates) cargo test --workspace --exclude krnl-desktop --exclude krnl-api --exclude krnl-store --exclude krnl-sync --features krnl-identity/testkit --locked --no-fail-fast ;;
+            krnl-identity) cargo test -p krnl-identity --features testkit --locked --no-fail-fast ;;
+            krnl-*|krnld) cargo test -p "$PART" --locked --no-fail-fast ;;
             api-sync) cargo test -p krnl-api --lib --locked -- sync ;;
             api-lib) cargo test -p krnl-api --lib --locked -- --skip sync ;;
             api-targets)
