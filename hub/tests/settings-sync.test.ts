@@ -106,6 +106,90 @@ test.each([
   expect(host.querySelector('[role="status"] p')?.textContent).toBe(message);
 });
 
+const relayField = 'Preferred relay on this device';
+const relayHelp = 'Uses the default relays.';
+const relayRestart = 'Restart KRNL OS to use this relay.';
+const relayUrl = 'https://relay.example.com';
+
+test('an unset relay shows the default before enrollment and can be saved', async () => {
+  const fake = useFake(fakeSync());
+  await show();
+  await press('Relay settings');
+  expect(field(relayField).value).toBe('');
+  expect(text()).toContain(relayHelp);
+  expect(button('Save relay')?.disabled).toBe(true);
+  expect(text()).not.toContain(relayRestart);
+  await type(relayField, ` ${relayUrl} `);
+  await press('Save relay');
+  expect(fake.calls.at(-1)).toEqual({ action: 'set_relay', relayUrl });
+  expect(field(relayField).value).toBe(relayUrl);
+  expect(text()).toContain(relayRestart);
+  expect(text()).not.toContain('Through relay');
+});
+
+test('clearing a previously active relay saves null, while the last pull still shows its path', async () => {
+  const fake = useFake(fakeSync({ ...live, relayUrl, syncPath: { kind: 'relay', host: 'relay.example.com' } }));
+  await show();
+  await press('Relay settings');
+  await type(relayField, ' ');
+  await press('Save relay');
+  expect(fake.calls.at(-1)).toEqual({ action: 'set_relay', relayUrl: null });
+  expect(field(relayField).value).toBe('');
+  expect(text()).toContain(relayHelp);
+  expect(text()).toContain(relayRestart);
+  expect(text()).toContain('Through relay relay.example.com');
+});
+
+test.each(['http://relay.example.com', 'https://sample@relay.example.com', 'https://relay.example.com/path'])(
+  'keeps %s available for editing after the core refuses it', async (invalidUrl) => {
+    const fake = useFake(fakeSync({ ...live, relayUrl }));
+    await show();
+    await press('Relay settings');
+    await type(relayField, invalidUrl);
+    await press('Save relay');
+    expect(fake.calls.at(-1)).toEqual({ action: 'set_relay', relayUrl: invalidUrl });
+    expect(fake.status.relayUrl).toBe(relayUrl);
+    expect(alerts()).toEqual([SYNC_ERRORS.invalid_relay_url]);
+    expect(field(relayField).value).toBe(invalidUrl);
+    expect(field(relayField).getAttribute('aria-invalid')).toBe('true');
+    await type(relayField, 'https://alternate.example.com');
+    expect(alerts()).toEqual([]);
+  },
+);
+
+test('updates the path on each status poll, including clearing it without a completed pull', async () => {
+  vi.useFakeTimers();
+  const fake = useFake(fakeSync({ ...live, syncPath: { kind: 'direct' } }));
+  await show();
+  expect([...host.querySelectorAll('[role="status"] p')].map((p) => p.textContent)).toContain('Direct');
+  fake.status.syncPath = { kind: 'relay', host: 'relay.example.com' };
+  await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(text()).toContain('Through relay relay.example.com');
+  fake.status.syncPath = null;
+  await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(text()).not.toContain('Through relay');
+  expect([...host.querySelectorAll('[role="status"] p')].map((p) => p.textContent)).not.toContain('Direct');
+});
+
+test('a paused profile can still show the path used during its last completed pull', async () => {
+  useFake(fakeSync({ ...live, state: 'off', paused: true, syncPath: { kind: 'relay', host: 'relay.example.com' } }));
+  await show();
+  expect(text()).toContain('Paused');
+  expect(text()).toContain('Through relay relay.example.com');
+});
+
+test('preserves a relay draft while the live status is polled', async () => {
+  vi.useFakeTimers();
+  const fake = useFake(fakeSync({ ...live, relayUrl }));
+  await show();
+  await press('Relay settings');
+  await type(relayField, 'https://another.example.com');
+  fake.status.syncPath = { kind: 'relay', host: 'relay.example.com' };
+  await act(() => vi.advanceTimersByTimeAsync(2500));
+  expect(field(relayField).value).toBe('https://another.example.com');
+  expect(text()).toContain('Through relay relay.example.com');
+});
+
 test.each([
   ['catching_up', false, 'Catching up', 3, 2 * 1024 ** 2, null, '3 files still to arrive. 2 MB left to receive.'],
   ['catching_up', false, 'Catching up', 1, 0, null, '1 file still to arrive. Checking and saving files.'],

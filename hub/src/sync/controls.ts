@@ -26,6 +26,7 @@ export const SYNC_ERRORS = {
   profile_conflict: 'This profile cannot complete that step. Check that you are on the right device. If you pasted text, check that it is from the current exchange.',
   workspace_already_enrolled: 'This profile is already enrolled for another workspace. Use a separate profile to sync this workspace.',
   profile_left: 'This profile has permanently left device sync. Use a separate profile to turn on sync.',
+  invalid_relay_url: 'Enter an HTTPS relay address without a path or credentials.',
   ...SOURCE_ENROLLMENT_MESSAGES,
   unavailable: 'Device sync could not finish that step. Try again in a moment.',
   invalid_join_request: 'This join request could not be verified. Ask the person to copy their full join request and paste it here again.',
@@ -53,6 +54,8 @@ export type SyncAttachments = {
   blockedReason: 'disk_full' | null;
 };
 
+type SyncPath = { kind: 'direct' } | { kind: 'relay'; host: string };
+
 export type SyncStatus = {
   state: keyof typeof SYNC_STATES;
   optedIn: boolean;
@@ -61,6 +64,9 @@ export type SyncStatus = {
   restartRequired: boolean;
   recoveryWordsPending: boolean;
   attachments?: SyncAttachments;
+  relayUrl?: string | null;
+  relayRestartRequired?: boolean;
+  syncPath?: SyncPath | null;
   address: unknown;
   workspaceId?: string | null;
   personId?: string | null;
@@ -81,6 +87,7 @@ export type SyncRequest =
   | { action: 'pair_accept'; approval: string }
   | { action: 'recover'; recovery: string; recoveryWords: string; deviceName: string }
   | { action: 'pause'; paused: boolean }
+  | { action: 'set_relay'; relayUrl: string | null }
   | { action: 'peer'; address: unknown }
   | { action: 'revoke_device'; deviceId: string };
 
@@ -110,7 +117,16 @@ function validStatus(status: unknown): status is SyncStatus {
   return Object.prototype.hasOwnProperty.call(SYNC_STATES, status.state) &&
     ['optedIn', 'rolloutEnabled', 'paused', 'restartRequired', 'recoveryWordsPending'].every((key) =>
       typeof (status as Record<string, unknown>)[key] === 'boolean',
-    ) && (!('attachments' in status) || validAttachments(status.attachments));
+    ) && (!('attachments' in status) || validAttachments(status.attachments)) &&
+    (!('relayUrl' in status) || status.relayUrl === null || typeof status.relayUrl === 'string') &&
+    (!('relayRestartRequired' in status) || typeof status.relayRestartRequired === 'boolean') &&
+    (!('syncPath' in status) || status.syncPath === null || validSyncPath(status.syncPath));
+}
+
+function validSyncPath(value: unknown): value is SyncPath {
+  return !!value && typeof value === 'object' && 'kind' in value &&
+    (value.kind === 'direct' || (value.kind === 'relay' && 'host' in value &&
+      typeof value.host === 'string' && !!value.host.trim()));
 }
 
 function validAttachments(value: unknown): value is SyncAttachments {

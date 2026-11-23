@@ -12,6 +12,7 @@ import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
 import { isDirectSyncAddress, syncArtifact, syncControl, SyncControlError, syncError, syncStatusText, SYNC_ERRORS, type GetSyncToken, type SyncReply, type SyncRequest, type SyncStatus } from './controls';
 import { type Step, type StepName } from './flows';
 import { DirectDeviceConnection } from './DirectDeviceConnection';
+import { RelaySettings } from './RelaySettings';
 import { SyncFlow } from './SyncFlow';
 
 type Workspace = { id: string; owner: boolean; admin: boolean };
@@ -167,6 +168,9 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
   const showPending = status.recoveryWordsPending && !wrongWorkspace && !status.restartRequired && status.state !== 'removed';
   const showDirectConnection = !step && !wrongWorkspace && !status.restartRequired && !stopped &&
     !status.paused && !!status.workspaceId && isDirectSyncAddress(status.address);
+  const showRelay = !wrongWorkspace && !stopped && status.relayUrl !== undefined;
+  const syncPath = showRelay ? status.syncPath : null;
+  const invalidRelay = showRelay && !step && error === SYNC_ERRORS.invalid_relay_url;
 
   const change = (next: Step | null) => {
     setError('');
@@ -234,6 +238,12 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
                 )}
               </>
             )}
+            {syncPath && (
+              <p className="wrap-break-word text-muted-foreground">
+                {syncPath.kind === 'direct' ? 'Direct' : `Through relay ${syncPath.host}`}
+              </p>
+            )}
+            {showRelay && status.relayRestartRequired && <p>Restart KRNL OS to use this relay.</p>}
           </div>
           {read?.error && <p role="alert" className="text-destructive">{read.error}</p>}
           {enrollmentNote && <p>{enrollmentNote}</p>}
@@ -289,7 +299,11 @@ function SyncPanel({ getToken, workspace, back }: { getToken: GetSyncToken; work
             </div>
           )}
           {showDirectConnection && <DirectDeviceConnection address={JSON.stringify(status.address)} busy={saved.busy} run={run} />}
-          {error && error !== enrollmentNote && <p role="alert" className="text-destructive">{error}</p>}
+          {showRelay && !step && (
+            <RelaySettings relayUrl={status.relayUrl ?? null} busy={saved.busy} invalid={invalidRelay}
+              clearError={() => setError('')} run={run} />
+          )}
+          {error && error !== enrollmentNote && !invalidRelay && <p role="alert" className="text-destructive">{error}</p>}
         </Card>
       </SettingsSection>
       <ConfirmDialog

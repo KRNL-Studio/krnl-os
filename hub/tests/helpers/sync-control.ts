@@ -67,6 +67,7 @@ export const HTTP_ERRORS = {
   invalid_request: 400,
   rollout_disabled: 403,
   profile_conflict: 409,
+  invalid_relay_url: 400,
   unavailable: 503,
   ...ADMISSION_ERRORS,
   ...IMPORT_REPAIR_ERRORS,
@@ -83,9 +84,11 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
     state: 'off', optedIn: false, rolloutEnabled: true, paused: false, restartRequired: false,
     recoveryWordsPending: false, address: null,
     attachments: { pendingFiles: 0, pendingBytes: 0, blockedReason: null },
+    relayUrl: null, relayRestartRequired: false, syncPath: null,
     ...overrides,
   };
   const calls: SyncRequest[] = [];
+  const launchRelay = status.relayUrl;
   let failure: { code: ErrorCode; action?: SyncRequest['action']; detail?: RefusalDetail } | undefined;
   let approvalShown = false;
   const ok = (fields: Omit<SyncReply, 'status'> = {}): Answer => ({ status: 200, body: { status: { ...status }, ...fields } });
@@ -119,6 +122,16 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
       }
       if (body.action === 'status') return ok();
       if (!status.rolloutEnabled) return refuse('rollout_disabled');
+      if (body.action === 'set_relay') {
+        if (body.relayUrl !== null) {
+          const url = URL.parse(body.relayUrl);
+          if (!url || url.protocol !== 'https:' || !url.hostname || url.pathname !== '/' ||
+              url.username || url.password || url.search || url.hash) return refuse('invalid_relay_url');
+        }
+        status.relayUrl = body.relayUrl;
+        status.relayRestartRequired = status.relayUrl !== launchRelay;
+        return ok();
+      }
       if (body.action === 'repair_import') {
         if (status.workspaceId) return refuse('profile_conflict');
         if (body.workspaceId !== workspaceId) return refuse('import_archive_wrong_workspace');
