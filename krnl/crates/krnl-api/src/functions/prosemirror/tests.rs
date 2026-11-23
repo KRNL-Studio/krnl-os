@@ -361,7 +361,8 @@ fn native_drafts_survive_a_core_restart_and_are_scoped_to_user_page_and_session(
         .flatten()
         .all(|e| { e.mutation.operations.iter().all(|op| !serde_json::to_string(op).unwrap().contains("unsaved")) }));
     drop(w.app);
-    w.app = Arc::new(crate::App::new(krnl_store::Store::open(&path, &[6; 32]).unwrap(), w.owner.clone(), None));
+    w.app =
+        Arc::new(crate::App::new(krnl_store::Store::open_for_test(&path, &[6; 32]).unwrap(), w.owner.clone(), None));
     let reopened = w.ok(&w.owner, "prosemirror:nativeDrafts", json!({"id":id,"session":b}));
     assert_eq!(reopened["draft"], raw);
     assert_eq!(w.ok(&w.owner, "prosemirror:nativeDrafts", json!({"id":id}))["sessions"], json!([b]));

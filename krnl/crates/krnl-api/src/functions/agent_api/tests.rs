@@ -42,7 +42,7 @@ impl World {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("krnl-agent-{}-{name}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
+        let store = Store::open_for_test(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
         World { app: Arc::new(App::new(store, me, None)) }
     }

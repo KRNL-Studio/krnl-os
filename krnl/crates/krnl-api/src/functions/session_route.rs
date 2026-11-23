@@ -119,7 +119,7 @@ pub(crate) mod tests {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let dir = std::env::temp_dir().join(format!("krnl-{name}-{}-{nanos}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
-            Db(Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap())
+            Db(Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap())
         }
 
         pub(crate) fn put(&self, table: Table, v: Value) -> String {

@@ -344,7 +344,7 @@ fn a_week_long_200_kib_diary_stays_under_48_mib_and_protects_legacy_restore_sour
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let owner = person("rohit");
-    let store = krnl_store::Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+    let store = krnl_store::Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
     let mut w = World {
         app: Arc::new(App::new(store, owner.clone(), None)),
         owner,

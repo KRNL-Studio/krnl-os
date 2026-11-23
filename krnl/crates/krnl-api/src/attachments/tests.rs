@@ -100,7 +100,7 @@ async fn finish(app: &Arc<App>, s: &Value) -> Got {
 fn reopen(mut w: World, identity: Identity) -> World {
     let path = w.app.store.path().to_owned();
     drop(w.app);
-    w.app = Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), identity, None));
+    w.app = Arc::new(App::new(Store::open_for_test(&path, &[6; 32]).unwrap(), identity, None));
     w
 }
 fn count(app: &Arc<App>, table: &str) -> u64 {

@@ -1555,7 +1555,7 @@ fn timed_out_authority_send_survives_restart_without_retry() {
     let project = f.project.clone();
     drop(f);
 
-    let restarted = crate::App::new(Store::open(&path, &[6; 32]).unwrap(), identity, None);
+    let restarted = crate::App::new(Store::open_for_test(&path, &[6; 32]).unwrap(), identity, None);
     let sealing = STANDARD.encode([8u8; 32]);
     restarted.outbound.set_env(&[("WHAT_CHANGED_ORIGINS", ORIGIN), ("WHAT_CHANGED_ENCRYPTION_KEY", &sealing)]);
     let restarted_routes =
