@@ -141,7 +141,7 @@ class Case:
         save(self.root / f"{label}.json", export_evidence(value))
         return value
 
-    def ordinary(self, old, provenance):
+    def historical(self, old, provenance):
         self.result["old"] = provenance
         original = Profile(self.root / "historical")
         self.original = original
@@ -164,6 +164,9 @@ class Case:
         # This is the exact database file opened by the old core. Branches for restart,
         # interrupted upgrade, and downgrade are made only while their cores are stopped.
         self.pristine = original.clone(self.root / "pristine")
+
+    def upgrade(self):
+        original = self.original
         with running(self.candidate, original, self.logs / "candidate.stderr.log", self.args.timeout) as core:
             check_health(core, self.result["candidate"])
             startup = core.start_seconds
@@ -346,7 +349,8 @@ class Case:
                     writes=new.coverage, successful_reads=len(after["direct"]))
 
     def run(self, old, provenance):
-        self.ordinary(old, provenance)
+        self.historical(old, provenance)
+        self.upgrade()
         actions = (
             ("old core refusal", lambda: self.downgrade(old)),
             ("second start", self.repeated),
