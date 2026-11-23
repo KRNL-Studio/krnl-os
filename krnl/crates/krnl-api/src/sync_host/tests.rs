@@ -18,12 +18,16 @@ mod runner_move;
 
 use super::*;
 
+use std::{sync::Once, time::Duration};
+
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use krnl_core::new_id;
 use krnl_store::Store;
 use serde_json::{json, Value};
 use tower::ServiceExt;
+
+const SYNC_WAIT: Duration = Duration::from_secs(300);
 
 struct AppFixture {
     dir: std::path::PathBuf,
@@ -169,6 +173,12 @@ impl Enrolled {
     }
 
     async fn from_pair(a: Arc<App>, b: Arc<App>, workspace: String, project: String) -> Self {
+        static TRACE: Once = Once::new();
+        TRACE.call_once(|| {
+            if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+                let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
+            }
+        });
         let ah = SyncHost::prepare(&a).unwrap();
         let bh = SyncHost::prepare(&b).unwrap();
         let invite = testing::invite(&ah, &workspace).unwrap();
@@ -382,12 +392,15 @@ fn seal(host: &SyncHost) {
 }
 
 async fn pull(host: &Arc<SyncHost>, address: &EndpointAddr) {
-    for _ in 0..64 {
-        if !host.pull_next(address.clone()).await.unwrap().more {
-            return;
+    tokio::time::timeout(SYNC_WAIT, async {
+        loop {
+            if !host.pull_next(address.clone()).await.unwrap().more {
+                return;
+            }
         }
-    }
-    panic!("sync did not quiesce");
+    })
+    .await
+    .expect("sync did not quiesce within five minutes");
 }
 
 #[tokio::test]

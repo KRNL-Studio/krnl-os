@@ -1070,7 +1070,7 @@ impl ProtocolHandler for Handler {
                     );
                     conn.close(ADMISSION_BUSY.into(), b"admission busy");
                 } else {
-                    tracing::debug!("v2 round with {} ended: {error:#}", conn.remote_id().fmt_short());
+                    tracing::debug!(peer = %conn.remote_id().fmt_short(), "v2 serve slot refused: {error:#}");
                     conn.close(NOT_TAKEN.into(), b"done");
                 }
                 return Ok(());
@@ -1080,10 +1080,13 @@ impl ProtocolHandler for Handler {
         let code = match result {
             Ok(Ok(())) => TAKEN,
             Ok(Err(error)) => {
-                tracing::debug!("v2 round with {} ended: {error:#}", conn.remote_id().fmt_short());
+                tracing::debug!(peer = %conn.remote_id().fmt_short(), "v2 serving error: {error:#}");
                 NOT_TAKEN
             }
-            Err(_) => NOT_TAKEN,
+            Err(_) => {
+                tracing::debug!(peer = %conn.remote_id().fmt_short(), "v2 serve deadline elapsed");
+                NOT_TAKEN
+            }
         };
         conn.close(code.into(), b"done");
         Ok(())
