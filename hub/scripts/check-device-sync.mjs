@@ -1073,13 +1073,19 @@ async function checkRealRelaySettings(browser, source, receiver, workspaceId) {
   let phase = 'read native relay settings before opting in';
   try {
     const saved = await read(source);
-    if (saved.relayUrl === undefined) return;
-    expect(saved).toMatchObject({ optedIn: false, relayUrl: null, relayRestartRequired: false, syncPath: null });
     page = await tab(browser, source, 390);
     const route = source.url + ownerSettings(workspaceId);
     const field = 'Preferred relay on this device';
     const restart = page.getByText('Restart KRNL OS to use this relay.', { exact: true });
     await page.goto(route);
+    await status(page, 'Off');
+    if (saved.relayUrl === undefined) {
+      await expect(button(page, 'Relay settings')).toHaveCount(0);
+      await expect(box(page, field)).toHaveCount(0);
+      console.log('PASS: the core omitted relay status and Settings hid the relay controls');
+      return;
+    }
+    expect(saved).toMatchObject({ optedIn: false, relayUrl: null, relayRestartRequired: false, syncPath: null });
     await press(page, 'Relay settings');
     await expect(box(page, field)).toHaveValue('');
 
@@ -1130,6 +1136,27 @@ async function checkRealRelaySettings(browser, source, receiver, workspaceId) {
   }
 }
 
+async function checkMemberRemovalCopy(browser, source, workspaceId) {
+  for (const width of [1280, 390]) {
+    const page = await tab(browser, source, width);
+    try {
+      await page.goto(source.url + ownerSettings(workspaceId) + '/members');
+      await press(page, `Edit access for ${memberName}`);
+      await press(page, 'Remove from workspace');
+      const confirmation = page.getByRole('alertdialog', { name: `Remove ${memberName} from Studio workspace?` });
+      const explanation = confirmation.getByText(/They’ll need a new invitation to rejoin\./);
+      await expect(explanation).toBeVisible();
+      await expect(explanation).toBeInViewport();
+      await page.screenshot({ path: path.join(values.out, `${width}-real-remove-member-copy.png`), animations: 'disabled' });
+      console.log(`PASS: ${width}px removal confirmation explains that rejoining needs a new invitation`);
+    } catch (error) {
+      await failure(`verify ${width}px signed member removal wording`, error, [['A', source]]);
+    } finally {
+      await page.close();
+    }
+  }
+}
+
 async function real(browser, aCore, bCore, workspaceId, projectId) {
   await checkRolloutOff(browser);
   await checkRealRelaySettings(browser, aCore, bCore, workspaceId);
@@ -1138,6 +1165,7 @@ async function real(browser, aCore, bCore, workspaceId, projectId) {
   try {
     const admitted = await distinctMember(a, b, aCore, bCore, workspaceId, projectId);
     if (admitted) {
+      await checkMemberRemovalCopy(browser, aCore, workspaceId);
       await samePersonPairing(browser, a, aCore, workspaceId, projectId, { page: b, core: bCore });
     }
     await leaveIfEnrolled(b, bCore, 'B');

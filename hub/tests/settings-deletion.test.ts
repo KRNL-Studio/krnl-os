@@ -122,6 +122,15 @@ const alert = () => dialog()?.querySelector('p[role="alert"]')?.textContent ?? n
 const input = () => dialog()!.querySelector('input')!;
 const label = () => dialog()!.querySelector('label')!.textContent;
 
+test.each([
+  ['desktop', 'Deleting KRNL removes its messages, issues, pages, boards, files and runs. Export the workspace first to keep a copy. Your hosted account and hosted workspaces are separate.'],
+  ['hosted', 'Everything in KRNL goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.'],
+] as const)('describes workspace deletion for %s Settings', async (surface, description) => {
+  if (surface === 'desktop') ui.reauthenticate = vi.fn();
+  await act(() => root.render(createElement(DeleteWorkspace)));
+  expect(host.querySelector('p')?.textContent).toBe(description);
+});
+
 async function show(component: () => unknown, open: string) {
   await act(() => root.render(createElement(component as never)));
   await press(open);

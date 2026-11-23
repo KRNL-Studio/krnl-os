@@ -111,6 +111,14 @@ const relayHelp = 'Uses the default relays.';
 const relayRestart = 'Restart KRNL OS to use this relay.';
 const relayUrl = 'https://relay.example.com';
 
+test('status without relay fields keeps the relay controls hidden', async () => {
+  useFake(fakeSync({ ...live, relayUrl: undefined, relayRestartRequired: undefined, syncPath: undefined }));
+  await show();
+  expect(text()).toContain('Up to date');
+  expect(button('Relay settings')).toBeUndefined();
+  expect(text()).not.toContain(relayField);
+});
+
 test('an unset relay shows the default before enrollment and can be saved', async () => {
   const fake = useFake(fakeSync());
   await show();

@@ -343,7 +343,7 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
         open={!!removing?.open}
         onOpenChange={(open) => !open && setRemoving((r) => r && { ...r, open: false })}
         title={`Remove ${names.length === 1 ? names[0] : plural(names.length, 'member')} from ${w.workspace.name}?`}
-        description={`${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''} lose access to ${w.workspace.name} and everything in it. Devices people connected are disconnected, and their agents leave too. What they wrote stays under their names. A person comes back only with a new room code.`}
+        description={`${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''} lose access to ${w.workspace.name} and everything in it. Devices people connected are disconnected, and their agents leave too. What they wrote stays under their names. Each person needs a new invitation to rejoin.`}
         confirmLabel="Remove"
         destructive
         onConfirm={() =>
@@ -551,7 +551,7 @@ function RemoveMember({ row, onRemoved }: { row: Row; onRemoved: () => void }) {
         description={
           kind === 'agent'
             ? `${name} loses access to ${w.workspace.name}. What it wrote stays under its name.`
-            : `${name} loses access to ${w.workspace.name} and everything in it. Devices they connected to it are disconnected, and their agents leave too. What they wrote stays under their name. They can come back only with a new room code.`
+            : `${name} loses access to ${w.workspace.name} and everything in it. Devices they connected to it are disconnected, and their agents leave too. What they wrote stays under their name. They’ll need a new invitation to rejoin.`
         }
         confirmLabel="Remove"
         destructive

@@ -93,7 +93,9 @@ export function DeleteWorkspace() {
   return (
     <Section
       title="Delete workspace"
-      desc={`Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.${native ? ' This deletes it from this computer only. Your hosted account and workspaces are not touched.' : ''}`}
+      desc={native
+        ? `Deleting ${name} removes its messages, issues, pages, boards, files and runs. Export the workspace first to keep a copy. Your hosted account and hosted workspaces are separate.`
+        : `Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.`}
     >
       <Button variant="destructive" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         Delete workspace
