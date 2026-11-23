@@ -18,8 +18,9 @@ use crate::{functions::doc_content::active_sync_manifest, storage};
 const PUBLISH: &str = "sync:imported-attachment-publish/1";
 // Retain the cursor key from the archive-only implementation.
 const FETCH: &str = "sync:imported-attachment-fetch/1";
-// Sixteen encrypted parts fit comfortably inside one framed round's byte and item limits.
-const FETCH_PARTS: usize = 16;
+// 32 parts carry at most 7.5 MiB. Leave the remaining half MiB of the 8 MiB
+// framed round for the request, frame headers, acknowledgments and close.
+const FETCH_PARTS: usize = 32;
 
 struct AttachmentPage {
     parts: Vec<AttachmentParts>,
