@@ -19,6 +19,11 @@ jobs:
         working-directory: hub
     steps:
       - uses: actions/checkout@v4
+      - name: Enforce the CI runner cost policy
+        working-directory: .
+        run: |
+          python3 -B -m unittest discover -s .github/ci -p test_runner_cost.py
+          python3 -B .github/ci/check-runner-cost.py
       # Git for Windows refuses to check out a repository holding a name Windows reserves (CON, PRN,
       # AUX, NUL, COM1 to COM9, LPT1 to LPT9, with any extension), a character it forbids, or a name
       # ending in a dot or space. One such file kept the repository from cloning there (KOB-194).
