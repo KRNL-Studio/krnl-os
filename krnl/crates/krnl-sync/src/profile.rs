@@ -1441,6 +1441,7 @@ mod v2 {
                         matches!(row.table(), Table::Workspaces | Table::Users)
                     })?;
                 }
+                super::welcome_v2::native_people::complete(tx, &pin)?;
                 self.stage_scoped_baseline(tx, &state, &pin)?;
                 ensure!(
                     matches!(tx.sync_row_state_v2(&pin.user_row)?, SyncRowStateV2::Live(_))
