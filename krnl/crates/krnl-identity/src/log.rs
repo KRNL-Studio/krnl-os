@@ -90,6 +90,7 @@ const RECEIPT_PREFIX: &[u8] = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xffKRNL rec
 /// A permission change publishes all of its scope changes in one signed record.
 const ACCESS_FORMAT: u16 = 4;
 const BULK_ROLE_FORMAT: u16 = 5;
+const ACCOUNT_ERASURE_FORMAT: u16 = 6;
 const MAX_BULK_ROLES: usize = 100;
 
 /// The most entries one entry may follow. An entry follows the heads its author held, which are
@@ -340,6 +341,11 @@ pub enum Control {
         policies: Vec<PolicyUpdate>,
         operation: Hash32,
     },
+    /// Commit to redacting retained attribution once this admission ends.
+    EraseAccount {
+        user: UserId,
+        admission: Hash32,
+    },
     Backup(Box<backup::Change>),
 }
 
@@ -357,6 +363,7 @@ impl Control {
 
     fn format(&self) -> u16 {
         match self {
+            Self::EraseAccount { .. } => ACCOUNT_ERASURE_FORMAT,
             Self::SetMemberAccess { .. } | Self::RetireAgent { .. } => ACCESS_FORMAT,
             Self::SetMemberRoles { .. } => BULK_ROLE_FORMAT,
             Self::Backup(_) => BACKUP_FORMAT,
@@ -402,7 +409,10 @@ impl TryFrom<ControlRecord> for WitnessedControlRecord {
             Control::ResolveStream(value) => WitnessedControl::ResolveStream(value),
             Control::Backup(value) => WitnessedControl::Backup(value),
             Control::PinBaselineBatch(value) => WitnessedControl::PinBaselineBatch(value),
-            Control::SetMemberAccess { .. } | Control::SetMemberRoles { .. } | Control::RetireAgent { .. } => {
+            Control::SetMemberAccess { .. }
+            | Control::SetMemberRoles { .. }
+            | Control::EraseAccount { .. }
+            | Control::RetireAgent { .. } => {
                 anyhow::bail!("hosted backup does not support combined member changes")
             }
         };
@@ -435,6 +445,7 @@ pub struct Controls {
     pub member_grants: BTreeMap<UserId, (Hash32, MemberGrants)>,
     pub access_operations: BTreeSet<Hash32>,
     pub retired_agents: BTreeMap<String, Hash32>,
+    pub account_erasures: BTreeSet<(UserId, Hash32)>,
     grant_admissions: BTreeMap<PolicyAddress, BTreeMap<UserId, Hash32>>,
     edit_admissions: BTreeMap<(PolicyAddress, u64), BTreeMap<UserId, Hash32>>,
     pub cuts: BTreeMap<CutStream, ScopeCut>,
@@ -487,6 +498,10 @@ impl Controls {
                     self.validate_member_grants(member.user, &member.grants)?;
                 }
                 self.validate_policy_set(policies)?;
+            }
+            Control::EraseAccount { user, admission } => {
+                ensure!(self.bindings.contains_key(user), "unbound account erasure principal");
+                ensure!(!self.account_erasures.contains(&(*user, *admission)), "account erasure already sealed");
             }
             Control::RetireAgent { member } => {
                 check_app_id(member, 10009)?;
@@ -637,6 +652,9 @@ impl Controls {
                     self.member_grants.insert(member.user, (admissions[&member.user], member.grants.clone()));
                 }
                 self.apply_policy_set(policies, &admissions);
+            }
+            Control::EraseAccount { user, admission } => {
+                self.account_erasures.insert((*user, *admission));
             }
             Control::RetireAgent { member } => {
                 self.retired_agents.insert(member.clone(), hash);
@@ -1015,7 +1033,9 @@ impl SignedEntry {
         let recognized_backup = wire.format == BACKUP_FORMAT
             && (wire.body == BACKUP_UPGRADE_BODY
                 || matches!(postcard::take_from_bytes::<WitnessedControlRecord>(&wire.body), Ok((_, []))));
-        if matches!(wire.format, CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT) || recognized_backup {
+        if matches!(wire.format, CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT | ACCOUNT_ERASURE_FORMAT)
+            || recognized_backup
+        {
             ensure!(postcard::to_stdvec(&wire)? == self.bytes, "noncanonical control envelope");
         }
         Ok(wire)
@@ -1030,7 +1050,7 @@ impl SignedEntry {
             return Err(anyhow!("an entry naming a parent twice"));
         }
         let (body, control) = match wire.format {
-            CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT => {
+            CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT | ACCOUNT_ERASURE_FORMAT => {
                 let control: ControlRecord = postcard::from_bytes(&wire.body)?;
                 ensure!(control.change.format() == wire.format, "control is in the wrong format");
                 ensure!(postcard::to_stdvec(&control)? == wire.body, "noncanonical control body");
@@ -2476,6 +2496,12 @@ fn control_admissions(
                 admissions.extend(policy_admissions(state, controls, policy, cuts)?);
             }
         }
+        Control::EraseAccount { user, admission } => {
+            ensure!(
+                state.member(user).is_some_and(|member| member.admitted_by == *admission),
+                "account erasure does not follow the target's live admission"
+            );
+        }
         Control::AdvanceAuthority(next) => {
             ensure!(state.live_device(&next.device).is_some(), "successor is not enrolled at the handoff");
         }
@@ -2694,7 +2720,10 @@ fn checked_witnessed(
                 }
                 Control::ResolveStream(cut) => check_control_cut_device(state, graph, &hash, cut)?,
                 Control::PinBaselineBatch(_) => {}
-                Control::SetMemberAccess { .. } | Control::SetMemberRoles { .. } | Control::RetireAgent { .. } => {
+                Control::SetMemberAccess { .. }
+                | Control::SetMemberRoles { .. }
+                | Control::EraseAccount { .. }
+                | Control::RetireAgent { .. } => {
                     anyhow::bail!("hosted backup does not support combined member changes")
                 }
                 Control::Backup(_) => unreachable!("handled above"),

@@ -148,7 +148,10 @@ impl Enrolled {
     }
 
     async fn from_source(a: Arc<App>, workspace: String, project: String) -> Self {
-        let b = app(true);
+        Self::from_pair(a, app(true), workspace, project).await
+    }
+
+    async fn from_pair(a: Arc<App>, b: Arc<App>, workspace: String, project: String) -> Self {
         let ah = SyncHost::prepare(&a).unwrap();
         let bh = SyncHost::prepare(&b).unwrap();
         let invite = testing::invite(&ah, &workspace).unwrap();

@@ -1082,7 +1082,11 @@ pub(crate) const DELETED_USER: &str = "Deleted user";
 // TS: hub/convex/members.ts:452-455
 pub(crate) fn end_for_deleted_account(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
     end_membership(w, m, MembershipEnd::Standalone(ctx))?;
-    w.patch(Table::Members, id(m), fields(json!({ "name": DELETED_USER, "userId": null })))?;
+    redact_removed_account(w, id(m))
+}
+
+pub(crate) fn redact_removed_account(w: &Write, member: &str) -> AppResult<()> {
+    w.patch(Table::Members, member, fields(json!({ "name": DELETED_USER, "userId": null })))?;
     Ok(())
 }
 

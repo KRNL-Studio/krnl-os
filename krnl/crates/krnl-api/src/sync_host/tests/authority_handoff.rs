@@ -304,3 +304,95 @@ async fn sync_agent_membership_uses_its_owners_authority_and_replays() {
     assert!(refused["error"]["message"].as_str().unwrap().contains("authority device"));
     f.stop().await;
 }
+
+#[tokio::test]
+async fn sync_account_deletion_waits_for_the_authority_and_erases_the_same_member_on_both_cores() {
+    use crate::functions::account_deletion::tests::{authenticate_app, OsSuccess};
+
+    let (a, workspace, project) = source(true).await;
+    let mut b = app(true);
+    let local = Arc::get_mut(&mut b).unwrap();
+    local.port.set(12345).unwrap();
+    local.install_native_verifier(OsSuccess);
+    let f = Enrolled::from_pair(a, b, workspace, project).await;
+    f.stop().await;
+    let address = f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    f.bh.start_local_admission(Net::loopback()).await.unwrap();
+    pull(&f.bh, &address).await;
+
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let member_id = member["_id"].as_str().unwrap();
+    let confirm = include_str!("../../../../../../hub/src/pages/localProfileConfirm.txt").trim();
+    let args = json!({"confirm":confirm});
+    let schedule = "accountDeletion:schedule";
+    let op = "shared-account-schedule-0001";
+    let denied = policy_call(&f.b, schedule, op, args.clone()).await;
+    assert_eq!(denied["errorData"]["code"], "reauth", "{denied}");
+    authenticate_app(&f.b).await;
+    let first = policy_call(&f.b, schedule, op, args.clone()).await;
+    assert_eq!(first["status"], "success", "{first}");
+    assert_eq!(policy_call(&f.b, schedule, op, args.clone()).await, first);
+    let name = crate::sync_host::SHARED_ACCOUNT_JOB;
+    let jobs = [("name", json!(name))];
+    assert_eq!(f.a.store.read(|r| r.count(Table::ScheduledFunctions, &jobs)).unwrap(), 1);
+    assert_eq!(f.b.store.read(|r| r.count(Table::ScheduledFunctions, &jobs)).unwrap(), 0);
+    let cancel = policy_call(&f.b, "accountDeletion:cancel", "shared-account-cancel-0001", json!({})).await;
+    assert_eq!(cancel["status"], "success", "{cancel}");
+    authenticate_app(&f.b).await;
+    assert_eq!(policy_call(&f.b, schedule, op, args.clone()).await, first);
+    assert!(f
+        .b
+        .store
+        .read(|r| Ok(r.get(Table::Users, user)?.unwrap().get("deletion").is_none_or(Value::is_null)))
+        .unwrap());
+    assert_eq!(f.a.store.read(|r| r.count(Table::ScheduledFunctions, &jobs)).unwrap(), 1);
+    let again = policy_call(&f.b, schedule, "shared-account-schedule-0002", args).await;
+    assert_eq!(again["status"], "success", "{again}");
+
+    // Advance only the isolated fixture's scheduled dates for the two schedulers.
+    let past = crate::functions::now_ms() - 100_000.0;
+    f.a.store
+        .write(|w| {
+            const BOOK: &str = "sync:account-deletion/1";
+            let raw: String = w.conn().query_row("select value from meta where key=?1", [BOOK], |r| r.get(0))?;
+            let mut book: Value = serde_json::from_str(&raw)?;
+            book[0]["at"] = json!(past);
+            w.conn().execute("update meta set value=?1 where key=?2", (book.to_string(), BOOK))?;
+            let job = book[0]["job"].as_str().unwrap();
+            w.patch(Table::ScheduledFunctions, job, crate::functions::fields(json!({"scheduledTime":past})))?;
+            Ok(())
+        })
+        .unwrap();
+    f.b.store
+        .write(|w| {
+            let row = w.get(Table::Users, user)?.unwrap();
+            let mut deletion = row["deletion"].clone();
+            deletion["at"] = json!(past);
+            w.patch(Table::Users, user, crate::functions::fields(json!({"deletion":deletion})))?;
+            Ok(())
+        })
+        .unwrap();
+    let authority = f.a.clone();
+    tokio::task::spawn_blocking(move || {
+        let pass = crate::scheduler::run_due(&authority, crate::functions::now_ms()).unwrap();
+        assert_eq!(pass.actions.len(), 1);
+        for action in pass.actions {
+            action.join().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    pull(&f.bh, &address).await;
+    for core in [&f.a, &f.b] {
+        let retired = core.store.read(|r| r.get(Table::Members, member_id)).unwrap().unwrap();
+        assert_eq!(retired["removed"], true);
+        assert_eq!(retired["name"], "Deleted user");
+        assert!(retired.get("userId").is_none_or(Value::is_null));
+    }
+    let before = f.ah.profile().entries().unwrap().len();
+    assert!(crate::scheduler::run_due(&f.a, crate::functions::now_ms()).unwrap().actions.is_empty());
+    assert_eq!(f.ah.profile().entries().unwrap().len(), before);
+    f.stop().await;
+}

@@ -16,6 +16,7 @@ use super::scan::take_visible;
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{current_members, deletion_day, require_user, take};
 use crate::rpc::{Ctx, Reply};
+use crate::sync_host::{AccountRequest, SHARED_ACCOUNT_JOB};
 use crate::{native_auth, scheduler, App};
 
 pub const FUNCTIONS: Functions = &[
@@ -23,10 +24,13 @@ pub const FUNCTIONS: Functions = &[
     ("accountDeletion:schedule", Run::Mutation(schedule)),
     ("accountDeletion:cancel", Run::Mutation(cancel)),
 ];
-pub const JOBS: Jobs = &[("accountDeletion:due", Job::Mutation(due))];
+pub const JOBS: Jobs = &[
+    ("accountDeletion:due", Job::Mutation(due)),
+    (SHARED_ACCOUNT_JOB, Job::Action(crate::sync_host::run_shared_account_due)),
+];
 
 // TS: hub/shared/deletion.ts:8 and hub/convex/accountDeletion.ts:26.
-const ACCOUNT_GRACE_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
+pub(crate) const ACCOUNT_GRACE_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
 const BATCH: usize = 20;
 // Native only: what a profile with no email types instead (krnl/DECISIONS.md, 20 Nov 2026). The
 // settings screen reads the same file, so the words it shows are the words checked here.
@@ -134,15 +138,7 @@ fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             format!("Your account is being deleted already, on {}", deletion_day(at)),
         ));
     }
-    let email = str_of(&user, "email");
-    if email.is_empty() {
-        // Native profiles have no hosted email by default. This confirmation grants no OS proof.
-        if js_trim(&confirm) != LOCAL_CONFIRM {
-            return Err(AppError::app("bad_request", format!("Type {LOCAL_CONFIRM} exactly as it is shown")));
-        }
-    } else if js_trim(&confirm).to_lowercase() != email.to_lowercase() {
-        return Err(AppError::app("bad_request", "Type your email address exactly as it is shown"));
-    }
+    validate_confirmation(&user, &confirm)?;
     native_auth::require_recent(ctx, w)?;
     let user_id = str_of(&user, "_id");
     let viewer = Viewer { user_id: user_id.to_owned(), memberships: HashMap::new() };
@@ -167,6 +163,77 @@ fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         fields(json!({ "deletion": { "at": js_number(at), "requestedAt": js_number(now), "job": job } })),
     )?;
     Ok(json!({ "at": js_number(at) }))
+}
+
+fn validate_confirmation(user: &Doc, confirm: &str) -> AppResult<()> {
+    let email = str_of(user, "email");
+    if email.is_empty() {
+        // Native profiles have no hosted email by default. This confirmation grants no OS proof.
+        if js_trim(confirm) != LOCAL_CONFIRM {
+            return Err(AppError::app("bad_request", format!("Type {LOCAL_CONFIRM} exactly as it is shown")));
+        }
+    } else if js_trim(confirm).to_lowercase() != email.to_lowercase() {
+        return Err(AppError::app("bad_request", "Type your email address exactly as it is shown"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_signed_request(
+    ctx: &Ctx,
+    w: &Write,
+    intent: AccountRequest,
+    op: &str,
+    args: Value,
+) -> AppResult<()> {
+    match intent {
+        AccountRequest::Schedule => {
+            let user = require_user(ctx, w)?;
+            if user.get("deletion").and_then(|deletion| deletion["operationId"].as_str()) == Some(op) {
+                let ScheduleArgs { confirm } = super::args::args(args)?;
+                validate_confirmation(&user, &confirm)?;
+            } else {
+                schedule(ctx, w, args)?;
+            }
+        }
+        AccountRequest::Cancel => {
+            cancel(ctx, w, args)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_signed_status(w: &Write, user: &str, op: &str, current: &Value) -> AppResult<()> {
+    let Some(account) = w.get(Table::Users, user)? else { return Ok(()) };
+    let before = account.get("deletion").unwrap_or(&Value::Null);
+    if current.is_null() {
+        if !before.is_null() {
+            scheduler::cancel(w, before["job"].as_str().unwrap_or_default())?;
+            w.patch(Table::Users, user, fields(json!({"deletion":null})))?;
+        }
+        return Ok(());
+    }
+    let at = current["at"]
+        .as_f64()
+        .ok_or_else(|| AppError::app("unavailable", "The authority did not supply the account deletion deadline"))?;
+    if !before.is_null() && before["authoritySchedule"] == current["operation"] {
+        return Ok(());
+    }
+    if !before.is_null() {
+        scheduler::cancel(w, before["job"].as_str().unwrap_or_default())?;
+    }
+    let job = scheduler::run_at(w, at, "accountDeletion:due", json!({"userId":user}))?;
+    w.patch(
+        Table::Users,
+        user,
+        fields(json!({"deletion":{
+            "at": at,
+            "requestedAt": at - ACCOUNT_GRACE_MS,
+            "job": job,
+            "operationId": op,
+            "authoritySchedule": current["operation"],
+        }})),
+    )?;
+    Ok(())
 }
 
 // TS: hub/convex/accountDeletion.ts:115-126. Cancellation needs no fresh OS proof.
@@ -205,6 +272,13 @@ fn due(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let goes: HashSet<_> =
         alone.iter().map(|a| a.get().get("workspaceId").and_then(Value::as_str).unwrap_or_default()).collect();
     let ctx = Ctx::new(app, &app.identity);
+    let awaiting_authority = !user["deletion"]["authoritySchedule"].is_null()
+        && super::doc_content::active_sync_manifest(w)?
+            .is_some_and(|manifest| mine.iter().any(|m| str_of(m, "workspaceId") == manifest.workspace.id()));
+    if awaiting_authority {
+        scheduler::run_after(w, 60_000.0, "accountDeletion:due", json!({"userId":user_id}))?;
+        return Ok(Value::Null);
+    }
     for m in mine.iter().take(BATCH) {
         settle(&ctx, w, m, goes.contains(str_of(m, "workspaceId")), &user_id)?;
     }
@@ -233,4 +307,4 @@ fn settle(ctx: &Ctx, w: &Write, m: &Doc, alone: bool, user_id: &str) -> AppResul
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
