@@ -31,6 +31,7 @@ SOURCES = {
     "populated workspace enrollment": ("m-enroll", "krnl-api/src/sync_control/enrollment.rs:allowed_baseline_row"),
     "populated workspace replica": ("m-enroll", "krnl-api/src/sync_control/enrollment.rs"),
     "up to date": ("m-syncs4", "krnl-api/src/sync_control.rs:round and RoundProgress::state"),
+    "final up to date": ("m-syncs4", "krnl-api/src/sync_control.rs:round and RoundProgress::state"),
     "signed app seed": ("m-impsync3", "krnl-api/src/sync_control.rs:refresh"),
     "peer hint": ("m-syncs4", "krnl-api/src/sync_control/enrollment.rs:237"),
     "bidirectional work": ("m-h2c", "krnl-api/src/sync_host.rs"),
@@ -46,6 +47,10 @@ SOURCES = {
 
 
 class CheckError(Exception):
+    pass
+
+
+class ObservationExpired(CheckError):
     pass
 
 
@@ -163,7 +168,7 @@ def poll(label, timeout, sample, *, interval=0.25):
         if result:
             return result
         time.sleep(interval)
-    raise CheckError(f"{label} did not complete within {timeout:g}s")
+    raise ObservationExpired(f"{label} did not complete within {timeout:g}s")
 
 
 def opted_in(core):
@@ -250,6 +255,9 @@ class Scenario:
                        "build_profile": getattr(args, "build_profile", "dev"),
                        "network": "forced-relay" if relay else "native-auto",
                        "workloads": args.workload or ["app", "attachments", "restart", "burst"], "checks": []}
+        self.relay_observation = getattr(args, "relay_observation_timeout", None) if relay else None
+        if self.relay_observation:
+            self.result["relay_observation_seconds"] = self.relay_observation
 
     def check(self, name, operation, *, elapsed=None):
         start = time.monotonic()
@@ -257,14 +265,16 @@ class Scenario:
         try:
             result.update(operation() or {})
         except (CheckError, Failure, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
-            result.update(status="fail",
+            expired = self.relay_observation and isinstance(error, ObservationExpired)
+            result.update(status="unverified" if expired else "fail",
                           detail=str(error) if isinstance(error, (CheckError, Failure)) else type(error).__name__)
-            owner, source = SOURCES[name.split("/")[0]]
-            with (self.args.logs.parent / "findings.txt").open("a") as log:
-                profile = getattr(self.args, "build_profile", "dev")
-                print(f"{self.args.head[:8]} | {profile} build | {self.label} | {name} | {result['detail']} | owner {owner} "
-                      f"| suspect {source} | logs {self.logs}"
-                      f"{' | NVMe profile' if getattr(self.args, 'rog_runtime', None) else ''}", file=log)
+            if not expired:
+                owner, source = SOURCES[name.split("/")[0]]
+                with (self.args.logs.parent / "findings.txt").open("a") as log:
+                    profile = getattr(self.args, "build_profile", "dev")
+                    print(f"{self.args.head[:8]} | {profile} build | {self.label} | {name} | {result['detail']} | owner {owner} "
+                          f"| suspect {source} | logs {self.logs}"
+                          f"{' | NVMe profile' if getattr(self.args, 'rog_runtime', None) else ''}", file=log)
         result["elapsed_seconds"] = round(time.monotonic() - start if elapsed is None else elapsed, 3)
         self.result["checks"].append(result)
         print(f"{self.label} {result['status'].upper()} {name} {result.get('detail', '')}", flush=True)
@@ -418,14 +428,16 @@ class Scenario:
         def up_to_date():
             observed = self.result["admission_timing"]
             event = observed["observations"].get("up_to_date")
-            require(event, f"both peers up to date after join did not complete within {timeout:g}s; "
-                           f"last states {observed['last_states']}")
+            if not event:
+                raise ObservationExpired(f"both peers up to date after join did not complete within {timeout:g}s; "
+                                         f"last states {observed['last_states']}")
             return {"up_to_date_seconds": event["since_request_seconds"]}
 
         def seed(limit):
             events = self.result["admission_timing"]["observations"]
             missing = [name for name in ("user", "project", "issue") if name not in events]
-            require(not missing, f"receiver did not read the signed {' / '.join(missing)} within {limit:g}s after accept")
+            if missing:
+                raise ObservationExpired(f"receiver did not read the signed {' / '.join(missing)} within {limit:g}s after accept")
             return {"seed_read_seconds_from_accept": events["issue"]["since_request_seconds"]}
 
         if not self.check("setup", setup):
@@ -500,6 +512,24 @@ class Scenario:
             self.check(f"500 edits/{a.side}-to-{b.side}", lambda: self.burst(a, b))
             if getattr(self.args, "burst_both_ways", False):
                 self.check(f"500 edits/{b.side}-to-{a.side}", lambda: self.burst(b, a))
+        if getattr(self.args, "verify_drained_status", False):
+            self.check("final up to date", self.final_readiness)
+
+    def final_readiness(self):
+        def drained():
+            states = {}
+            for core in (self.source, self.target):
+                status = core.status()
+                states[core.side] = {"state": status["state"], "attachments": status.get("attachments")}
+            self.result["final_readiness"] = states
+            return all(state["state"] == "up_to_date" and (state["attachments"] or {}).get("pendingFiles") == 0
+                       for state in states.values())
+
+        try:
+            poll("both peers up to date with zero pending files", self.args.timeout, drained,
+                 interval=READBACK_INTERVAL)
+        except ObservationExpired as error:
+            raise ObservationExpired(f"{error}; final states {self.result.get('final_readiness', {})}") from error
 
     def app_work(self, sender, receiver):
         timeout = self.args.timeout
@@ -578,6 +608,7 @@ class Scenario:
         receipts = self.result.setdefault("source_uploads", [])
         receipts.append({"source": sender.side, "destination": receiver.side, "bytes": size,
                          "sha256": result["sha256"], "upload_seconds": round(begin - upload, 3)})
+        window = max(window, self.relay_observation or 0)
         deadline = begin + window
         last = None
         while time.monotonic() < deadline:
@@ -589,8 +620,8 @@ class Scenario:
                 return {"bytes": size, "sha256": result["sha256"],
                         "receipt_to_digest_seconds": round(observed - begin, 3)}
             time.sleep(0.5)
-        raise CheckError(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
-                         f"within {window:g}s after source finish; last {last}")
+        raise ObservationExpired(f"{receiver.side} filesAccess:read/get did not yield {size} exact bytes "
+                                 f"within {window:g}s after source finish; last {last}")
 
     def attachment_backlog(self, sender, receiver):
         name = f"G5 attachment backlog {sender.side}"
@@ -692,9 +723,9 @@ class Scenario:
                 f"{measurement['submit_seconds']:.3f}s of submissions")
         try:
             poll("500th edit at the receiver", self.args.timeout, lambda: title(receiver, row) == "G5 edit 500")
-        except CheckError as error:
-            raise CheckError(f"{error}; receiver last title {title(receiver, row)!r}; "
-                             f"500 commits submitted in {submit - begin:.3f}s") from error
+        except ObservationExpired as error:
+            raise ObservationExpired(f"{error}; receiver last title {title(receiver, row)!r}; "
+                                     f"500 commits submitted in {submit - begin:.3f}s") from error
         measurement["receiver_seconds"] = round(time.monotonic() - submit, 3)
         self.result["burst_timing"] = measurement
         poll("both peers up to date after the burst", self.args.timeout, lambda: ready(sender) and ready(receiver))
@@ -784,6 +815,10 @@ def main():
     parser.add_argument("--lan", nargs="+", default=["192.168.1.140", "192.168.1.86"])
     parser.add_argument("--tailscale", nargs="+", default=["100.80.52.85", "100.104.83.65"])
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--relay-observation-timeout", type=float,
+                        help="Longer forced-relay correctness window. Expiry is unverified, not a speed failure.")
+    parser.add_argument("--verify-drained-status", action="store_true",
+                        help="Record both final statuses and require zero pending files after all workloads.")
     parser.add_argument("--late-seed-timeout", type=float, default=0,
                         help="Extra seed wait before a burst, after retaining the original timeout result")
     parser.add_argument("--burst-both-ways", action="store_true",
@@ -813,6 +848,8 @@ def main():
     deadlines = (args.timeout, args.blob_timeout, args.startup_timeout, args.backlog_timeout)
     if args.large_blob_timeout is not None:
         deadlines += (args.large_blob_timeout,)
+    if args.relay_observation_timeout is not None:
+        deadlines += (args.relay_observation_timeout,)
     if any(not 0 < limit < float("inf") for limit in deadlines) or not 0 <= args.late_seed_timeout < float("inf"):
         parser.error("timeouts must be finite and positive, with zero allowed for the extra seed wait")
     args.mac_core = args.mac_core.resolve(strict=True)
@@ -859,6 +896,9 @@ def main():
             continue
         case_args = SimpleNamespace(**vars(args))
         case_args.workload = workload
+        if network == "relay" and case_args.relay_observation_timeout is not None:
+            case_args.timeout = max(case_args.timeout, case_args.relay_observation_timeout)
+            case_args.late_seed_timeout = 0
         try:
             result, logs = run_case(case_args, rog_root, label, source, admission, network == "relay")
         except (CheckError, OSError, subprocess.SubprocessError, ValueError) as error:

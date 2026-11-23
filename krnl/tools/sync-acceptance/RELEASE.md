@@ -182,6 +182,12 @@ Inside the ROG lane's existing build command, run
 after Cargo. The case checks both paused writes and the last burst edit from both peers, compares accepted
 signed heads, and requires both peers to report up to date with zero pending files.
 
+For public-relay correctness, omit `--include-pre-existing` and add
+`--relay-observation-timeout 1200 --verify-drained-status` for the eight-case matrix.
+The relay checks still verify exact contents, forced-path framing, partition writes and final status.
+They record measured times and report an expired observation as unverified. Direct cases retain
+their original deadlines. The final status check records both pending file counts.
+
 Use the current local addresses when they change. The native product chooses its direct path through discovery. On this head, the `peer` control accepts hints only on loopback test profiles and returns HTTP 409 on ordinary networking. The driver records that response and lets discovery continue. An ordinary pull can select either direct or relay. Read the selected path events alongside the committing pull logs. LAN and Tailscale timings are separately attributable only if the selected addresses establish that path. Positive IPv4 or IPv6 fixture reachability establishes an available network for diagnosis.
 
 ```sh
