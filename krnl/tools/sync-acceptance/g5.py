@@ -37,6 +37,7 @@ SOURCES = {
     "pause and restart": ("m-syncs4", "krnl-api/src/sync_control.rs:round"),
     "small attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "20 MiB attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
+    "100 MiB attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "attachment backlog": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "500 edits": ("m-syncs4", "krnl-sync/src/profile.rs:seal_outbox"),
     "framing": ("m-syncs4", "krnl-sync/src/net/framing.rs:selected_path"),
@@ -468,7 +469,9 @@ class Scenario:
             return
         if not self.check("signed app seed", lambda: seed(timeout), elapsed=seed_elapsed):
             extra = getattr(self.args, "late_seed_timeout", 0)
-            if not extra or not set(workloads).intersection(("burst", "attachments", "large", "attachment-backlog")):
+            if not extra or not set(workloads).intersection(
+                ("burst", "attachments", "large", "max-attachment", "attachment-backlog")
+            ):
                 return
             self.result["admission_timing"]["late_seed_extra_seconds"] = extra
             self.admission_samples(timeout + extra)
@@ -485,6 +488,8 @@ class Scenario:
                 self.check(f"small attachment/{direction}", lambda: self.attachment(sender, receiver, 32 * 1024))
         if "attachments" in workloads or "large" in workloads:
             self.check(f"20 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 20 * 1024 * 1024))
+        if "max-attachment" in workloads:
+            self.check(f"100 MiB attachment/{a.side}-to-{b.side}", lambda: self.attachment(a, b, 100 * 1024 * 1024))
         if "attachment-backlog" in workloads:
             self.check(f"attachment backlog/{a.side}-to-{b.side}", lambda: self.attachment_backlog(a, b))
         if "restart" in workloads:
@@ -747,15 +752,15 @@ def main():
     parser.add_argument("--burst-both-ways", action="store_true",
                         help="Run a separate 500-edit burst from each device of the same pair")
     parser.add_argument("--blob-timeout", type=float, default=60)
-    parser.add_argument("--large-blob-timeout", type=float, help="Use a separate upload and receive window for 20 MiB")
+    parser.add_argument("--large-blob-timeout", type=float, help="Use a separate upload and receive window for large files")
     parser.add_argument("--backlog-timeout", type=float, default=1800, help="Receive window for the 300-file backlog")
     parser.add_argument("--startup-timeout", type=float, default=150)
     parser.add_argument("--mode", action="append", choices=("direct", "relay"))
     parser.add_argument("--source", action="append", choices=("mac", "rog"))
     parser.add_argument("--admission", action="append", choices=("pair", "invite"))
     parser.add_argument("--workload", action="append",
-                        choices=("onboarding", "app", "attachments", "large", "attachment-backlog", "restart", "burst",
-                                 "pre-existing"),
+                        choices=("onboarding", "app", "attachments", "large", "max-attachment", "attachment-backlog",
+                                 "restart", "burst", "pre-existing"),
                         help="Recheck only the selected workload after full native enrollment. Repeatable.")
     parser.add_argument("--include-pre-existing", action="store_true",
                         help="Append the direct Mac pair for a workspace populated before opt-in")
