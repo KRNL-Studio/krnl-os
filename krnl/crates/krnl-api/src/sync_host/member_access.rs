@@ -311,8 +311,9 @@ pub(super) fn plan_agent_policy(
     let (change, result) =
         trial_member_change(ctx, actor, |w| Ok(agent_api::trial_member_policy(ctx, w, agent, action, args)?))?;
     let principal = |target: &Doc| {
-        let row = target["userId"]
-            .as_str()
+        let row = target
+            .get("userId")
+            .and_then(Value::as_str)
             .ok_or_else(|| AppError::app("unavailable", "This member has no signed principal"))?;
         signed_user(state, row)
     };

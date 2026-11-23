@@ -26,8 +26,9 @@ impl SyncHost {
         ensure!(args["workspaceId"] == workspace, AppError::forbidden());
         let (reply, changes) = trial_member_change(ctx, actor, |w| {
             Ok(crate::functions::validate_role_batch(ctx, w, args, |target, role| {
-                let row = target["userId"]
-                    .as_str()
+                let row = target
+                    .get("userId")
+                    .and_then(Value::as_str)
                     .ok_or_else(|| AppError::app("unavailable", "This member has no signed principal"))?;
                 let user = signed_user(state, row)?;
                 let before = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?.role;
