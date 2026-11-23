@@ -317,12 +317,15 @@ class Case:
         for delay in self.args.delay_ms:
             attempt(f"kill-at-{delay}ms", delay=delay)
         new_migrations = self.result["new_migrations"]
-        for round_ in range(4):
+        for round_ in range(10):
             for ordinal in range(1, len(new_migrations) + 1):
                 if any(len(item.get("durable_new_migrations", [])) == ordinal
                        for item in self.result["interruptions"]):
                     continue
-                attempt(f"kill-after-commit-{ordinal}-{round_ + 1}", after_commits=ordinal,
+                # A fast migration can complete the next WAL transaction before the
+                # signal lands. Try the adjacent trigger after the ordinary retries.
+                trigger = ordinal - 1 if ordinal > 1 and round_ >= 4 and round_ % 2 == 0 else ordinal
+                attempt(f"kill-after-commit-{ordinal}-{round_ + 1}", after_commits=trigger,
                         pause_between_commits=round_ >= 2)
         passes = sum(item["status"] == "pass" for item in self.result["interruptions"])
         failed = sum(item["status"] == "fail" for item in self.result["interruptions"])
