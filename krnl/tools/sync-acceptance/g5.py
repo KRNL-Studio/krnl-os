@@ -443,15 +443,19 @@ class Scenario:
                 missing = []
 
                 def read_all():
-                    missing[:] = missing_content(
-                        lambda kind, path, **arguments: read(b, kind, path, **arguments),
-                        lambda storage: b.request("download", storage=storage),
-                        self.baseline,
-                    )
+                    missing[:] = [
+                        f"{core.side}: {item}"
+                        for core in (a, b)
+                        for item in missing_content(
+                            lambda kind, path, **arguments: read(core, kind, path, **arguments),
+                            lambda storage: core.request("download", storage=storage),
+                            self.baseline,
+                        )
+                    ]
                     return not missing
 
                 try:
-                    poll("paired device to read the populated workspace", timeout, read_all)
+                    poll("both devices to read the populated workspace after enrollment", timeout, read_all)
                 except CheckError as error:
                     raise CheckError(f"{error}. Missing pre-enrollment content: {missing}") from error
                 return {"content_checks": len(self.baseline["probes"]) + 1,
