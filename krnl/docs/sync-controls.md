@@ -217,11 +217,20 @@ Status contains `state`, `optedIn`, `rolloutEnabled`, `paused`,
 sync is running). The pending flag survives relaunch. Status never contains the
 words. Read them explicitly before acknowledgement. Status can also include the signed `workspaceId`, `personId` and app `userId`.
 
+The `attachments` object always includes `pendingFiles`, `pendingBytes` and
+`blockedReason`. Counts are nonnegative integers. Bytes already saved on this
+device are excluded from `pendingBytes`. A file remains pending while the core
+verifies or publishes it, even after all of its bytes arrive. `blockedReason`
+is `null` or `"disk_full"`. Freeing disk space lets receipt resume. Counts
+remain visible during offline retry and pause. A removed profile or one
+awaiting a protocol upgrade reports zero pending files and bytes, with no
+blocker.
+
 | State | Meaning |
 | --- | --- |
 | `off` | Sync is inactive. Includes opted-in profiles waiting for enrollment and paused profiles. |
 | `starting` | Starting the enrolled profile and finishing recovery. |
-| `catching_up` | Receiving signed history or finishing sign-in activation. |
+| `catching_up` | Receiving signed history, finishing sign-in activation or finishing pending attachments. |
 | `up_to_date` | Active and caught up through the last completed round. |
 | `offline_retrying` | A peer or local sync step is unavailable. The host retries with bounded backoff. |
 | `removed` | The signed graph removed this device, or the profile was left. Sync is stopped. |
