@@ -172,6 +172,15 @@ A follow-up workload can use `--late-seed-timeout 180` to give a slow signed see
 The original seed deadline remains a separate assertion. The burst still measures 90 seconds
 from the source's last commit. Add `--burst-both-ways` to measure both sources within one pair.
 
+For the row-only signed-head check, replace `--include-pre-existing` with
+`--mode relay --source rog --admission pair --workload restart --workload burst --signed-profile-evidence`.
+Build the read-only probe beside `krnl-serve` on each host. On the Mac, run the space check before invoking
+`krnl/tools/sync-acceptance/build-profile-probe.sh "$mac_target" "$scratch/bin/$head/$g5_profile/profile-probe" "$g5_cargo_dir"`.
+Inside the ROG lane's existing build command, run
+`tools/sync-acceptance/build-profile-probe.sh "$CARGO_TARGET_DIR" "$rog_cache/bin/$head/$g5_profile/profile-probe" "$g5_cargo_dir"`
+after Cargo. The case checks both paused writes and the last burst edit from both peers, compares accepted
+signed heads, and requires both peers to report up to date with zero pending files.
+
 Use the current local addresses when they change. The native product chooses its direct path through discovery. On this head, the `peer` control accepts hints only on loopback test profiles and returns HTTP 409 on ordinary networking. The driver records that response and lets discovery continue. An ordinary pull can select either direct or relay. Read the selected path events alongside the committing pull logs. LAN and Tailscale timings are separately attributable only if the selected addresses establish that path. Positive IPv4 or IPv6 fixture reachability establishes an available network for diagnosis.
 
 ```sh
@@ -182,8 +191,9 @@ python3 krnl/tools/sync-acceptance/g5-link.py 100.80.52.85 100.104.83.65
 ```
 
 The workstation keeps each profile, SQLCipher database, launch scratch and staged executable under
-`~/.cache/m-g5` on NVMe. Only the rotated stderr traces, failure receipts and PID records go to
-`/mnt/rog-data/Media/krnl-build/m-g5`. Each run records both filesystems from the workstation.
+`~/.cache/m-g5` on NVMe. Rotated stderr traces, failure receipts and PID records go to
+`/mnt/rog-data/Media/krnl-build/m-g5`. Keep a SHA-256-verified Linux release copy at
+`/mnt/rog-data/Media/krnl-build/m-g5/bin/$head/release/krnl-serve` for the soak. Each run records both filesystems from the workstation.
 Earlier timings from NTFS profiles are retained as storage-dependent observations.
 
 Each case retains redirection logs, its result, and a file of owned PIDs and exit codes. The ROG helper stops its owned core and removes the generated profile after recording evidence. The Mac helper stops its core and leaves the generated profile in the assigned scratch folder. The first ROG starts can exceed 45 seconds. Keep the 240-second cold startup and enrollment-control deadline separate from the join-to-ready deadline. At the end, verify the leftover-process checks on both machines.

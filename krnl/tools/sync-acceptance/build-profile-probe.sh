@@ -8,7 +8,10 @@ if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
 fi
 
 profile="${3:-debug}"
-case "$profile" in debug|release) ;; *) exit 2 ;; esac
+case "$profile" in
+    debug|release) ;;
+    *) printf '%s\n' 'select the debug or release Cargo build directory' >&2; exit 2 ;;
+esac
 build="$1/$profile/build"
 output="$2"
 set -- "$build"/libsqlite3-sys-*/out/libsqlcipher.a
