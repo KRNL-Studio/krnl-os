@@ -1841,3 +1841,13 @@ manifests and keys. This needs a signed, resumable transaction that binds
 the entire move and enforces visibility at every crash boundary. Settings
 can use the specific refusal to guide people to create a folder with the
 desired audience and copy the items they need.
+
+## 23 Nov 2026: hosted release link operation receipts
+
+The browser reuses its operation ID after a lost enable or unlink response.
+A completed enable commits its receipt with the new sealed link. An
+uncertain provider enable fences the operation and uses the provider's
+enable ID to settle it before allowing another explicit attempt. Unlink
+commits its receipt and any required sealed revocation reconciliation with
+the link removal. Reconciliation targets the old credential and preserves
+the first reply. Native hosted provisioning stays disabled under D4.

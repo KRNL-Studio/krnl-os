@@ -585,9 +585,25 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             }
             _ => None,
         };
-        let request = op.as_deref().or(legacy_host_move.as_deref()).map_or_else(rand::random, |op| {
-            krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
-        });
+        let release_operation = match &command {
+            authority_transport::Command::ReleaseLink { args, unlink: true } => match args.get("operationId") {
+                None => None,
+                Some(Value::String(id))
+                    if policy_commands::valid_op_id(id) && op.as_ref().is_none_or(|old| old == id) =>
+                {
+                    Some(id.as_str())
+                }
+                _ => {
+                    results[index] = AppError::BadArgs("Invalid release operation ID".into()).to_result();
+                    continue;
+                }
+            },
+            _ => None,
+        };
+        let request =
+            op.as_deref().or(release_operation).or(legacy_host_move.as_deref()).map_or_else(rand::random, |op| {
+                krnl_identity::Hash32::of(op.as_bytes()).0[..16].try_into().expect("16-byte request ID")
+            });
         results[index] = host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
     }
     json!({"results": results, "receipts": true})

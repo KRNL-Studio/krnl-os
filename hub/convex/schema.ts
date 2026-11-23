@@ -161,6 +161,7 @@ export const whatChangedLink = v.object({
  *  names the enable there, so its token can be revoked without KRNL OS ever having seen it. `subject` is the WorkOS
  *  user who pressed Enable, in whose name it is ended, and `tries` counts the later tries to end it. */
 export const whatChangedOpen = v.object({
+  operation: v.optional(v.id('releaseCommandAttempts')),
   id: v.string(),
   origin: v.string(),
   workspaceId: v.string(),

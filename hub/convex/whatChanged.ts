@@ -207,6 +207,80 @@ async function leased<T>(
   }
 }
 
+type Unlinked = { revoked: boolean; notice: string | null };
+type LinkReply = Enabled | Unlinked;
+type Reconciliation = { subject: string; projectId: Id<'projects'>; link: Link; tries: number };
+type LinkAttempt =
+  | { state: 'ready' | 'started'; enableId: string }
+  | { state: 'linked'; result: Enabled; replacement: Reconciliation }
+  | { state: 'done'; result: LinkReply; reconciliation?: Reconciliation }
+  | { state: 'ended'; enableId: string };
+
+const enabledValue = v.object({
+  productId: v.string(), slug: v.string(), publicUrl: v.string(), notice: v.union(v.string(), v.null()),
+});
+const unlinkedValue = v.object({ revoked: v.boolean(), notice: v.union(v.string(), v.null()) });
+const linkReplyValue = v.union(enabledValue, unlinkedValue);
+const reconciliationValue = v.object({
+  subject: v.string(), projectId: v.id('projects'), link: whatChangedLink, tries: v.number(),
+});
+
+export const beginLinkAttempt = internalMutation({
+  args: {
+    projectId: v.id('projects'), operationId: v.string(), intent: v.string(), enableId: v.string(),
+    caller: v.optional(v.object(callerV)),
+  },
+  handler: async (ctx, args): Promise<{ id: Id<'releaseCommandAttempts'>; attempt: LinkAttempt }> => {
+    const r = await rights(ctx, args.projectId, await agentMember(ctx, args.caller));
+    await mustManage(ctx, r, MANAGE);
+    const memberId = r.decider!._id;
+    const prior = await ctx.db.query('releaseCommandAttempts').withIndex('by_memberId_and_operationId',
+      (q) => q.eq('memberId', memberId).eq('operationId', args.operationId)).unique();
+    if (prior) {
+      if (prior.intent !== args.intent) fail('bad_request', 'This operation id was already used for a different change.');
+      return { id: prior._id, attempt: prior.reply as LinkAttempt };
+    }
+    const attempt: LinkAttempt = { state: 'ready', enableId: args.enableId };
+    const id = await ctx.db.insert('releaseCommandAttempts', {
+      workspaceId: r.project.workspaceId, memberId, operationId: args.operationId, intent: args.intent, reply: attempt,
+    });
+    return { id, attempt };
+  },
+});
+
+export const linkAttemptState = internalQuery({
+  args: { id: v.id('releaseCommandAttempts') },
+  handler: async (ctx, { id }): Promise<LinkAttempt> => {
+    const row = await ctx.db.get('releaseCommandAttempts', id);
+    if (!row) fail('not_found', 'No saved release operation');
+    return row.reply as LinkAttempt;
+  },
+});
+
+async function saveLinkAnswer(
+  ctx: MutationCtx,
+  id: Id<'releaseCommandAttempts'>,
+  result: LinkReply,
+  reconciliation?: Reconciliation,
+): Promise<LinkReply> {
+  const row = await ctx.db.get('releaseCommandAttempts', id);
+  if (!row) fail('not_found', 'No saved release operation');
+  const attempt = row.reply as LinkAttempt;
+  if (attempt.state === 'done') return attempt.result;
+  await ctx.db.patch('releaseCommandAttempts', id, { reply: {
+    state: 'done', result, ...(reconciliation ? { reconciliation } : {}),
+  } });
+  if (reconciliation)
+    await ctx.scheduler.runAfter(SETTLE_AGAIN[0], internal.whatChanged.reconcileUnlink, { id });
+  return result;
+}
+
+export const finishLinkAttempt = internalMutation({
+  args: { id: v.id('releaseCommandAttempts'), result: linkReplyValue, reconciliation: v.optional(reconciliationValue) },
+  handler: async (ctx, { id, result, reconciliation }): Promise<LinkReply> =>
+    await saveLinkAnswer(ctx, id, result, reconciliation),
+});
+
 /** Puts one link in (in place of the one for the same product, so the switcher keeps its order), takes one out, or
  *  both, for the change holding `lease`. A change whose lease ran out and was taken by another saves nothing.
  *  `changedThere` says whether what changed? has already made or revoked a token for this save. Then the person's
@@ -221,10 +295,16 @@ export const save = internalMutation({
     drop: v.optional(v.string()),
     /** The enable whose token `put` holds: settled in the same write (KOB-119). */
     settles: v.optional(v.string()),
+    completion: v.optional(v.object({
+      id: v.id('releaseCommandAttempts'),
+      result: linkReplyValue,
+      replacement: v.optional(reconciliationValue),
+      reconciliation: v.optional(reconciliationValue),
+    })),
     caller: v.optional(v.object(callerV)),
   },
   returns: v.null(),
-  handler: async (ctx, { projectId, lease, changedThere, put, drop, settles, caller: c }) => {
+  handler: async (ctx, { projectId, lease, changedThere, put, drop, settles, completion, caller: c }) => {
     const r = changedThere ? null : await rights(ctx, projectId, await agentMember(ctx, c));
     if (r) await mustManage(ctx, r, MANAGE);
     // A project being deleted takes no link, so a token made for it is revoked: enable does that when this fails.
@@ -237,6 +317,15 @@ export const save = internalMutation({
     if (saved) links = links.some((l) => l.productId === saved.productId) ? links.map((l) => (l.productId === saved.productId ? saved : l)) : [...links, saved];
     if (links.length > MAX_PRODUCTS) fail('bad_request', TOO_MANY);
     const open = openOf(project).filter((o) => o.id !== settles);
+    if (completion) {
+      const { id, result, replacement, reconciliation } = completion;
+      if (replacement) {
+        await ctx.db.patch('releaseCommandAttempts', id, { reply: { state: 'linked', result, replacement } });
+        await ctx.scheduler.runAfter(SETTLE_AGAIN[0], internal.whatChanged.reconcileUnlink, { id });
+      } else {
+        await saveLinkAnswer(ctx, id, result, reconciliation);
+      }
+    }
     await ctx.db.patch('projects', projectId, { whatChanged: links.length ? links : undefined, ...(settles ? { whatChangedOpen: open.length ? open : undefined } : {}) });
     if (drop && !links.some((l) => l.productId === drop)) await dropProductFeeds(ctx, projectId, drop);
     return null;
@@ -275,7 +364,13 @@ export const opened = internalMutation({
   handler: async (ctx, { projectId, lease, open }) => {
     const project = await ctx.db.get('projects', projectId);
     const held = project?.whatChangedLease;
-    if (!project || !held || held.id !== lease) fail('conflict', BUSY);
+    if (!project || !held || held.id !== lease || held.until <= Date.now()) fail('conflict', BUSY);
+    if (open.operation) {
+      const row = await ctx.db.get('releaseCommandAttempts', open.operation);
+      const attempt = row?.reply as LinkAttempt | undefined;
+      if (attempt?.state !== 'ready' || attempt.enableId !== open.id) fail('conflict', BUSY);
+      await ctx.db.patch('releaseCommandAttempts', open.operation, { reply: { ...attempt, state: 'started' } });
+    }
     await ctx.db.patch('projects', projectId, { whatChangedOpen: [...openOf(project), open] });
     await ctx.scheduler.runAfter(Math.max(0, held.until - Date.now()) + 5_000, internal.whatChanged.settle, { projectId, id: open.id });
     return null;
@@ -283,11 +378,21 @@ export const opened = internalMutation({
 });
 /** An enable has settled: nothing of it is live in what changed? that no link holds. */
 export const settled = internalMutation({
-  args: { projectId: v.id('projects'), id: v.string() },
+  args: { projectId: v.id('projects'), id: v.string(), nothingMade: v.optional(v.boolean()) },
   returns: v.null(),
-  handler: async (ctx, { projectId, id }) => {
+  handler: async (ctx, { projectId, id, nothingMade }) => {
     const project = await ctx.db.get('projects', projectId);
-    if (!project || !openOf(project).some((o) => o.id === id)) return null;
+    const ended = project && openOf(project).find((item) => item.id === id);
+    if (!project || !ended) return null;
+    if (ended.operation) {
+      const row = await ctx.db.get('releaseCommandAttempts', ended.operation);
+      const attempt = row?.reply as LinkAttempt | undefined;
+      if (attempt?.state === 'started') {
+        await ctx.db.patch('releaseCommandAttempts', ended.operation, {
+          reply: { ...attempt, state: nothingMade ? 'ready' : 'ended' },
+        });
+      }
+    }
     const open = openOf(project).filter((o) => o.id !== id);
     await ctx.db.patch('projects', projectId, { whatChangedOpen: open.length ? open : undefined });
     return null;
@@ -580,122 +685,216 @@ export const enable = action({
     name: v.optional(v.string()),
     /** The person's zone, from their browser. A product made here starts in it. */
     timezone: v.optional(v.string()),
+    operationId: v.optional(v.string()),
   },
-  returns: v.object({ productId: v.string(), slug: v.string(), publicUrl: v.string(), notice: v.union(v.string(), v.null()) }),
+  returns: enabledValue,
   handler: async (ctx, args): Promise<Enabled> => await enableFor(ctx, args),
 });
 
-type EnableArgs = { projectId: Id<'projects'>; workspaceId: string; productId?: string; slug?: string; name?: string; timezone?: string };
+type EnableArgs = { projectId: Id<'projects'>; workspaceId: string; productId?: string; slug?: string; name?: string; timezone?: string; operationId?: string };
+
+async function beginProvisioningAttempt(
+  ctx: ActionCtx, projectId: Id<'projects'>, operationId: string | undefined, intent: unknown, by?: Caller,
+) {
+  const operation = await commandOperation(operationId, intent);
+  return await ctx.runMutation(internal.whatChanged.beginLinkAttempt, {
+    projectId, ...operation, enableId: crypto.randomUUID(), ...passing(by),
+  });
+}
+
+function asEnabled(result: LinkReply): Enabled {
+  if ('productId' in result) return result;
+  fail('bad_request', 'The saved operation is an unlink.');
+}
+
+async function resumeEnable(
+  ctx: ActionCtx, id: Id<'releaseCommandAttempts'>, attempt: LinkAttempt, session?: Session,
+): Promise<Enabled | undefined> {
+  switch (attempt.state) {
+    case 'ready': return undefined;
+    case 'done': return asEnabled(attempt.result);
+    case 'ended': return fail('enable_ended', 'The interrupted enable was ended. Press Enable to start again.');
+    case 'started': return fail('outcome_unknown', 'The provider may have enabled releases. Wait for the interrupted enable to settle.');
+    case 'linked': {
+      const request = attempt.replacement;
+      const s = session ?? await reconciliationSession(request);
+      const outcome = await revokeLinkToken(s, request.link, request.projectId);
+      const result = { ...attempt.result, notice: outcome === 'revoked' ? null : PROVISION_MESSAGES.replacedNotRevoked };
+      return asEnabled(await ctx.runMutation(internal.whatChanged.finishLinkAttempt, {
+        id, result, ...(outcome === 'unknown' ? { reconciliation: request } : {}),
+      }));
+    }
+  }
+}
 
 /** Enable releases for the signed-in person, or with `by` for an agent as its device's owner (KOB-142). */
 async function enableFor(ctx: ActionCtx, args: EnableArgs, by?: Caller): Promise<Enabled> {
-  // Rights first, in this request, before anything is read from WorkOS or sent to what changed?.
   const r = await managing(ctx, args.projectId, by);
   const { projectId, workspaceId } = args;
   if (!workspaceId.trim() || workspaceId.length > 200 || (args.productId !== undefined && (!args.productId.trim() || args.productId.length > 200)))
     fail('bad_request', 'Choose a what changed? workspace and product');
   if (args.slug !== undefined && !SLUG.test(args.slug))
     fail('bad_request', 'An address is 2 to 71 lowercase letters, numbers and hyphens, and starts with a letter or number');
-  const name = fit(r.project.name.replace(/\s+/g, ' ').trim(), 200);
-  if (!name) fail('bad_request', 'Name the project first');
   const productName = args.name === undefined ? undefined : fit(args.name.replace(/\s+/g, ' ').trim(), 200);
   if (productName === '') fail('bad_request', 'Name the product');
   const timezone = knownZone(args.timezone);
-  // A token that cannot be stored must not be made: check the encryption key before anything is sent.
+  const attempt = await beginProvisioningAttempt(ctx, projectId, args.operationId,
+    ['enable', projectId, workspaceId, args.productId, args.slug, productName, timezone], by);
+  const prior = await resumeEnable(ctx, attempt.id, attempt.attempt);
+  if (prior) return prior;
+
+  const name = fit(r.project.name.replace(/\s+/g, ' ').trim(), 200);
+  if (!name) fail('bad_request', 'Name the project first');
+  // A token that cannot be stored must not be made.
   seal('check', projectId);
-  return await leased(ctx, { projectId, adds: true, productId: args.productId }, async (links, lease) => {
+  return await leased(ctx, { projectId, adds: true, productId: args.productId }, async (links, lease): Promise<Enabled> => {
+    const claimed = await ctx.runQuery(internal.whatChanged.linkAttemptState, { id: attempt.id });
+    if (claimed.state !== 'ready') return (await resumeEnable(ctx, attempt.id, claimed))!;
     const s = await openSession(ctx, projectId, by);
     await ctx.runQuery(internal.whatChanged.proceed, { projectId, lease, ...passing(by) });
     const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/releases`, s.p.issuer).href;
-    // Recorded first, so a token made for it is ended even if what changed?'s answer never comes (KOB-119). An agent's
-    // enable is recorded in its device owner's name, as it was asked (openSession).
-    const open: Open = { id: crypto.randomUUID(), origin: s.p.origin, workspaceId, subject: s.who.sub, at: Date.now(), tries: 0 };
+    const open: Open = {
+      id: claimed.enableId, operation: attempt.id, origin: s.p.origin, workspaceId, subject: s.who.sub, at: Date.now(), tries: 0,
+    };
     await ctx.runMutation(internal.whatChanged.opened, { projectId, lease, open });
-    const markSettled = () => ctx.runMutation(internal.whatChanged.settled, { projectId, id: open.id }).catch((e) => console.error('[whatChanged] settle', e));
+    const markSettled = (nothingMade = false) =>
+      ctx.runMutation(internal.whatChanged.settled, { projectId, id: open.id, nothingMade })
+        .catch((e) => console.error('[whatChanged] settle', e));
     let made: ReturnType<typeof parseEnabled>;
     try {
-      made = parseEnabled(
-        await provisionCall(s.p, s.who, 'product.enable', {
-          workspaceId,
-          krnlProject: { id: projectId, name, url },
-          ...(args.productId ? { productId: args.productId } : {}),
-          ...(args.slug ? { slug: args.slug } : {}),
-          ...(productName && !args.productId ? { name: productName } : {}),
-          ...(timezone ? { timezone } : {}),
-          enableId: open.id,
-        }),
-      );
+      made = parseEnabled(await provisionCall(s.p, s.who, 'product.enable', {
+        workspaceId,
+        krnlProject: { id: projectId, name, url },
+        ...(args.productId ? { productId: args.productId } : {}),
+        ...(args.slug ? { slug: args.slug } : {}),
+        ...(productName && !args.productId ? { name: productName } : {}),
+        ...(timezone ? { timezone } : {}),
+        enableId: open.id,
+      }));
     } catch (e) {
-      // A refusal it answered clearly made no token. A lost, cut off or unreadable answer may have come after it did.
       const nothingMade = e instanceof ProvisionError && e.kind === 'refused' && e.status < 500;
-      if (nothingMade || (await endEnable(s, open)) === 'ended') await markSettled();
+      if (nothingMade || (await endEnable(s, open)) === 'ended') await markSettled(nothingMade);
       throw e instanceof ProvisionError ? describe(e, 'product.enable') : e;
     }
-    // Saved only now that what changed? has answered with a token, and as a manual link is saved: sealed.
+
+    const old = links.find((link) => link.productId === made.productId);
+    const replacedByProvider = !old || (old.tokenId !== undefined && old.origin === s.p.origin && old.workspaceId === workspaceId);
+    const replacement: Reconciliation | undefined =
+      old && !replacedByProvider && old.origin === s.p.origin
+        ? { subject: s.who.sub, projectId, link: old, tries: 0 } : undefined;
+    const result: Enabled = {
+      productId: made.productId, slug: made.slug, publicUrl: s.p.origin + '/' + made.slug,
+      notice: replacedByProvider ? null : PROVISION_MESSAGES.replacedNotRevoked,
+    };
     try {
-      // A new product is called what it was asked to be; for one that was there, what changed? may say.
       const called = made.name ?? (args.productId ? undefined : (productName ?? name));
       await ctx.runMutation(internal.whatChanged.save, {
-        projectId,
-        lease,
-        changedThere: true,
-        settles: open.id,
+        projectId, lease, changedThere: true, settles: open.id,
+        completion: { id: attempt.id, result, ...(replacement ? { replacement } : {}) },
         put: {
-          origin: s.p.origin,
-          productId: made.productId,
-          credential: seal(made.token, projectId),
-          tokenId: made.tokenId,
-          workspaceId,
-          slug: made.slug,
-          ...(called ? { name: called } : {}),
+          origin: s.p.origin, productId: made.productId, credential: seal(made.token, projectId),
+          tokenId: made.tokenId, workspaceId, slug: made.slug, ...(called ? { name: called } : {}),
         },
       });
     } catch (e) {
-      // The link could not be kept, so the token it would have held must not stay live with no one holding it.
-      if ((await endEnable(s, open, made.token)) === 'ended') await markSettled();
+      // A commit with a lost acknowledgement may already hold this token.
+      const saved = await ctx.runQuery(internal.whatChanged.linkAttemptState, { id: attempt.id }).catch(() => null);
+      if (saved?.state === 'done' || saved?.state === 'linked') return (await resumeEnable(ctx, attempt.id, saved, s))!;
+      if (saved?.state === 'started' && (await endEnable(s, open, made.token)) === 'ended') await markSettled();
       throw e;
     }
-    // Enabling a product the project already links is settled by what changed?, which revokes the token it made for
-    // that product before. A token made by hand, or on another what changed? or workspace, it leaves alone, so the one
-    // replaced goes here. The project's other products keep their links and tokens.
-    const before = links.find((l) => l.productId === made.productId);
-    const settled = !before || (before.tokenId !== undefined && before.origin === s.p.origin && before.workspaceId === workspaceId);
-    const replaced = settled || (await revokeLinkToken(s, before, projectId)) === 'revoked';
-    return {
-      productId: made.productId,
-      slug: made.slug,
-      publicUrl: `${s.p.origin}/${made.slug}`,
-      notice: replaced ? null : PROVISION_MESSAGES.replacedNotRevoked,
-    };
+    return replacement ? (await resumeEnable(ctx, attempt.id, { state: 'linked', result, replacement }, s))! : result;
   }, by);
 }
 
 /** Unlinks one product, revoking only its token. The project's other products keep theirs. */
 export const unlink = action({
-  args: { projectId: v.id('projects'), productId: v.optional(v.string()) },
-  returns: v.object({ revoked: v.boolean(), notice: v.union(v.string(), v.null()) }),
+  args: { projectId: v.id('projects'), productId: v.optional(v.string()), operationId: v.optional(v.string()) },
+  returns: unlinkedValue,
   handler: async (ctx, args): Promise<{ revoked: boolean; notice: string | null }> => await unlinkFor(ctx, args),
 });
 
+function asUnlinked(result: LinkReply): Unlinked {
+  if ('revoked' in result) return result;
+  fail('bad_request', 'The saved operation is an enable.');
+}
+
 /** Unlink for the signed-in person, or with `by` for an agent as its device's owner (KOB-142). */
-async function unlinkFor(ctx: ActionCtx, args: { projectId: Id<'projects'>; productId?: string }, by?: Caller): Promise<{ revoked: boolean; notice: string | null }> {
-  const r = await managing(ctx, args.projectId, by);
-  if (!linksOf(r.project).length) return { revoked: false, notice: null };
-  return await leased(ctx, { projectId: args.projectId, adds: false }, async (links, lease) => {
-    if (!links.length) return { revoked: false, notice: null };
+async function unlinkFor(
+  ctx: ActionCtx, args: { projectId: Id<'projects'>; productId?: string; operationId?: string }, by?: Caller,
+): Promise<Unlinked> {
+  const { projectId } = args;
+  const attempt = await beginProvisioningAttempt(ctx, projectId, args.operationId, ['unlink', projectId, args.productId], by);
+  if (attempt.attempt.state === 'done') return asUnlinked(attempt.attempt.result);
+  const nothing = async () => asUnlinked(await ctx.runMutation(internal.whatChanged.finishLinkAttempt, {
+    id: attempt.id, result: { revoked: false, notice: null },
+  }));
+  return await leased(ctx, { projectId, adds: false }, async (links, lease): Promise<Unlinked> => {
+    const claimed = await ctx.runQuery(internal.whatChanged.linkAttemptState, { id: attempt.id });
+    if (claimed.state === 'done') return asUnlinked(claimed.result);
+    if (!links.length) return await nothing();
     const link = linkFor(links, args.productId);
-    // The token is revoked first, so nothing is left live that nothing refers to. If that cannot be done the link
-    // still goes, because leaving a link the person asked to remove is worse, and they are told what to do.
-    const s = await tryOpen(ctx, args.projectId, by);
-    await ctx.runQuery(internal.whatChanged.proceed, { projectId: args.projectId, lease, ...passing(by) });
-    const outcome = await revokeLinkToken(s, link, args.projectId);
-    // Once the token may be revoked, the link goes whatever the person's rights are now, so it never holds a dead
-    // token. Only when nothing was revoked are their rights checked again in the write.
-    await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, changedThere: outcome !== 'kept', drop: link.productId, ...passing(by) });
+    const s = await tryOpen(ctx, projectId, by);
+    await ctx.runQuery(internal.whatChanged.proceed, { projectId, lease, ...passing(by) });
+    const outcome = await revokeLinkToken(s, link, projectId);
     const revoked = outcome === 'revoked';
-    return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
+    const result: Unlinked = { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
+    const reconciliation = s && outcome === 'unknown'
+      ? { subject: s.who.sub, projectId, link, tries: 0 } : undefined;
+    await ctx.runMutation(internal.whatChanged.save, {
+      projectId, lease, changedThere: outcome !== 'kept', drop: link.productId, ...passing(by),
+      completion: { id: attempt.id, result, ...(reconciliation ? { reconciliation } : {}) },
+    });
+    return result;
   }, by);
 }
+
+async function reconciliationSession(request: Reconciliation): Promise<Session | null> {
+  const p = provisioning();
+  if (!p || p.origin !== request.link.origin) return null;
+  try {
+    return { p, who: await verifiedPerson(request.subject) };
+  } catch {
+    return null;
+  }
+}
+
+export const reconciledUnlink = internalMutation({
+  args: { id: v.id('releaseCommandAttempts'), tries: v.number(), retry: v.boolean() },
+  handler: async (ctx, { id, tries, retry }) => {
+    const row = await ctx.db.get('releaseCommandAttempts', id);
+    const attempt = row?.reply as LinkAttempt | undefined;
+    if (attempt?.state !== 'done' || attempt.reconciliation?.tries !== tries) return;
+    const { reconciliation, ...reply } = attempt;
+    if (retry) {
+      await ctx.db.patch('releaseCommandAttempts', id, { reply: {
+        ...reply, reconciliation: { ...reconciliation, tries: tries + 1 },
+      } });
+      await ctx.scheduler.runAfter(SETTLE_AGAIN[Math.min(tries + 1, SETTLE_AGAIN.length - 1)],
+        internal.whatChanged.reconcileUnlink, { id });
+    } else {
+      await ctx.db.patch('releaseCommandAttempts', id, { reply });
+    }
+  },
+});
+
+export const reconcileUnlink = internalAction({
+  args: { id: v.id('releaseCommandAttempts') },
+  handler: async (ctx, { id }): Promise<null> => {
+    const attempt = await ctx.runQuery(internal.whatChanged.linkAttemptState, { id });
+    if (attempt.state === 'linked') {
+      await resumeEnable(ctx, id, attempt);
+      return null;
+    }
+    if (attempt.state !== 'done' || !attempt.reconciliation) return null;
+    const request = attempt.reconciliation;
+    const s = await reconciliationSession(request);
+    const result = s ? await revokeLinkToken(s, request.link, request.projectId) : 'unknown';
+    await ctx.runMutation(internal.whatChanged.reconciledUnlink, { id, tries: request.tries, retry: result === 'unknown' });
+    return null;
+  },
+});
+
 type ProviderReply = Awaited<ReturnType<typeof remote>>;
 type CommandOperation = { operationId: string; intent: string };
 const UNKNOWN_OUTCOME = 'The linked product may have acted. Check its saved state before trying again.';
