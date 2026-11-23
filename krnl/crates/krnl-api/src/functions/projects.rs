@@ -1,7 +1,7 @@
 //! Projects (hub/convex/projects.ts): making one and changing its name, key, colour, description and
 //! status. Keys are kept one per project by `project_keys`.
 
-use krnl_core::{AppError, AppResult, Table};
+use krnl_core::{sync_types::TypedRowId, AppError, AppResult, Table};
 use krnl_store::{Doc, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg, optional};
 use super::colors::pick_color;
 use super::js::{js_slice, js_trim, truthy};
-use super::project_keys::{assert_key_free, insert_project, retire_key, workspace_projects, NewProject, KEY_MAX};
+use super::project_keys::{
+    assert_key_free, insert_project_with_id, retire_key, workspace_projects, NewProject, KEY_MAX,
+};
 use super::{str_of, Functions, Run};
 use crate::access::{is_admin, perms_for, require_member, Level};
 use crate::rpc::Ctx;
@@ -27,6 +29,14 @@ struct CreateArgs {
 }
 
 fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    create_for(ctx, w, a, None)
+}
+
+pub(crate) fn create_reserved_project(ctx: &Ctx, w: &Write, a: Value, project: &TypedRowId) -> AppResult<Value> {
+    create_for(ctx, w, a, Some(project))
+}
+
+fn create_for(ctx: &Ctx, w: &Write, a: Value, reserved: Option<&TypedRowId>) -> AppResult<Value> {
     let CreateArgs { workspace_id, name, color } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
     let me = require_member(ctx, w, &workspace_id)?;
@@ -38,7 +48,7 @@ fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(AppError::app("bad_request", "Give the project a name"));
     }
     let color = color.unwrap_or_else(|| pick_color(clean).to_owned());
-    let project = insert_project(w, &workspace_id, clean, &color, NewProject::default())?;
+    let project = insert_project_with_id(w, &workspace_id, clean, &color, NewProject::default(), reserved)?;
     Ok(project["_id"].clone())
 }
 

@@ -107,6 +107,7 @@ pub(crate) mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
+pub(crate) use projects::create_reserved_project;
 mod purge;
 pub(crate) mod release_feeds;
 mod run_limits;

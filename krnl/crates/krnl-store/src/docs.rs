@@ -913,6 +913,16 @@ impl<'c> Write<'c> {
         )
     }
 
+    /// Insert the fresh project ID reserved by the authority that prepared its scopes.
+    pub fn insert_new_project(&self, row: &TypedRowId, fields: Doc) -> Result<()> {
+        ensure!(row.table() == Table::Projects, "a new project needs a Projects ID");
+        ensure!(
+            !self.local_projection.get() && self.sync_capture_device_v2()?.is_some(),
+            "a reserved project requires native sync capture"
+        );
+        self.insert_moved_as(Table::Projects, row.id(), self.created(), fields, None)
+    }
+
     /// A row that moves into its table from elsewhere on this device, with the id and creation time it
     /// had there: a row krnl-import kept aside in `importedRows` before the core had its table. It is
     /// written and logged as `insert` writes a new row, so sync sends it on like any other. Refused when

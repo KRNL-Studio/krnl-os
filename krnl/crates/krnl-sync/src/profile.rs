@@ -1154,6 +1154,7 @@ mod v2 {
     #[cfg(feature = "test-identities")]
     mod h4_inspection;
     mod import_attachments;
+    mod place;
     pub(super) mod removal;
 
     pub use removal::{MemberAccessChange, RemovalTarget};
@@ -1361,6 +1362,7 @@ mod v2 {
                 let profile = weak.upgrade().context("v2 profile was closed")?;
                 let snapshot = profile.current_capture().context("signed capture policy is not ready")?;
                 policy_check.check_capture_projection(tx, snapshot.projection())?;
+                let snapshot = place::capture_for(&profile, tx)?.unwrap_or(snapshot);
                 let plan = plan_outbox_with_rotation(
                     tx,
                     snapshot.state(),
@@ -2065,6 +2067,7 @@ mod v2 {
             let _gate = self.profile.busy.lock().unwrap();
             self.db().observe_external_changes()?;
             self.recover_source()?;
+            self.finish_new_place()?;
             let progress = match self.workspace() {
                 Ok(_) => {
                     let (state, _) = self.graph()?;
@@ -2165,6 +2168,7 @@ mod v2 {
         /// Callbacks may use the app store and must not re-enter this profile.
         pub fn with_active_policy<T>(&self, run: impl FnOnce(&State) -> Result<T>) -> Result<T> {
             let _gate = self.profile.busy.lock().unwrap();
+            self.finish_new_place()?;
             let (state, _) = self.graph()?;
             ensure!(self.is_active(&state)? && state.waiting.is_empty(), "v2 policy is not ready for shared writes");
             self.reconcile()?;
@@ -2505,6 +2509,10 @@ mod v2 {
         /// add a second wrap for the same eligible recipient in an epoch.
         pub fn publish_keys(&self, scope: &Scope) -> Result<()> {
             let _gate = self.profile.busy.lock().unwrap();
+            self.publish_keys_locked(scope)
+        }
+
+        fn publish_keys_locked(&self, scope: &Scope) -> Result<()> {
             let (state, log) = self.graph()?;
             ensure!(
                 self.is_active(&state)? || self.backup_rotation_allowed(&state, scope)?,
@@ -2709,6 +2717,7 @@ mod v2 {
         /// uses the old cursor or observes all retained envelopes for the already advanced cursor.
         pub fn seal_outbox(&self) -> Result<Option<usize>> {
             let _gate = self.profile.busy.lock().unwrap();
+            self.finish_new_place()?;
             self.seal_outbox_through(None)
         }
 

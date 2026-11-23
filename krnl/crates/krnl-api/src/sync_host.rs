@@ -466,6 +466,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
                         | RELEASE_PATH
                         | RELEASE_DEVICE_PATH
                         | knowledge_moves::MOVE_PATH
+                        | places::PATH
                         | release_feeds::SET_PATH
                 )
             ) | (
@@ -572,6 +573,7 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
             RELEASE_PATH | RELEASE_DEVICE_PATH => {
                 Some(authority_transport::Command::Release { args: args.clone(), all: path == RELEASE_DEVICE_PATH })
             }
+            places::PATH => Some(authority_transport::Command::CreateProject { args: args.clone() }),
             runner_move::PATH => Some(authority_transport::Command::RunnerHostMove { args: args.clone() }),
             path => match policy_commands::PolicyIntent::of(path) {
                 Some(intent) => Some(authority_transport::Command::Policy { intent, op: op.clone(), args }),
@@ -1243,6 +1245,7 @@ pub(crate) use github_webhook::ingest_verified_github;
 mod knowledge_import;
 mod knowledge_moves;
 mod number_settlement;
+mod places;
 mod policy_commands;
 mod release_feeds;
 mod release_links;
