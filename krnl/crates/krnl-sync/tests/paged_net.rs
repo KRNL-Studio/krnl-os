@@ -1,6 +1,7 @@
 mod common;
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -141,10 +142,14 @@ fn db(device: &Device) -> Arc<SyncDb> {
 
 impl Pair {
     fn new() -> Self {
+        Self::with_db(db)
+    }
+
+    fn with_db(open: impl Fn(&Device) -> Arc<SyncDb>) -> Self {
         let a = Device::new("paged-a");
         let b = Device::new("paged-b");
-        let a_store = db(&a);
-        let b_store = db(&b);
+        let a_store = open(&a);
+        let b_store = open(&b);
         let a_host = Arc::new(Host::new(&b, a_store.clone()));
         let b_host = Arc::new(Host::new(&a, b_store.clone()));
         Self { a, b, a_store, b_store, a_host, b_host, a_admission: Arc::default() }
@@ -237,7 +242,11 @@ async fn a_single_frame_replays_after_a_lost_ack_without_encrypted_staging() {
 
 #[tokio::test]
 async fn entries_only_progress_resumes_over_the_round_byte_and_item_caps() {
-    let pair = Pair::new();
+    // Count frames at the wire cap without timing hundreds of fixture disk commits.
+    // The separate lost-ACK and reopen tests still use encrypted files.
+    let pair = Pair::with_db(|device| {
+        Arc::new(SyncDb::open(Path::new(":memory:"), &device.device.sync_database_key()).unwrap())
+    });
     let (a, b) = pair.nodes().await;
     let large = vec![7; V2_ROUND_BYTES + V2_FRAME_BYTES];
     let first = keep_control(&pair.a_store, &large);
