@@ -240,7 +240,8 @@ impl SyncHost {
                 Ok(())
             })?;
         }
-        self.finish_removal_batch(app)
+        self.finish_removal_batch(app)?;
+        self.finish_policy_change(app)
     }
 
     /// Execute one typed authority RPC from the endpoint authenticated by the peer transport.
@@ -564,29 +565,6 @@ pub(crate) async fn dispatch_rpc(app: Arc<App>, caller: Identity, body: Value) -
         results[index] = host.forward_command(caller, command, request).await.unwrap_or_else(|error| error.to_result());
     }
     json!({"results": results, "receipts": true})
-}
-
-fn save_member_change(app: &App, change: MemberChange, owner: &str, path: &str, op: Option<&str>) -> Result<()> {
-    app.store.write(|w| {
-        if let Some(op) = op {
-            if member_receipt(w, owner, op, path)? {
-                return Ok(());
-            }
-            let at = now_ms() as f64;
-            w.conn().execute(
-                "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, 'null', '{}', ?4)",
-                (owner, op, path, at),
-            )?;
-            w.conn().execute("delete from receipts where at < ?1", [at - 86_400_000.0])?;
-        }
-        if !change.entries.is_empty() {
-            w.conn().execute(
-                "insert into meta (key, value) values (?1, ?2)",
-                (PENDING_CHANGE, serde_json::to_string(&change)?),
-            )?;
-        }
-        Ok(())
-    })
 }
 
 fn member_receipt(read: &Read, owner: &str, op: &str, expected: &str) -> Result<bool> {

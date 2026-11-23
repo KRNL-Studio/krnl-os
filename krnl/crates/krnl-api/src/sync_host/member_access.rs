@@ -1,5 +1,5 @@
 //! Translate explicit app grants and workspace roles into effective signed scope policies.
-use super::*;
+use super::{policy_commands::SavedPolicy, *};
 use krnl_identity::{GrantLevels, Hash32, MemberGrants, ScopePolicy, UserId};
 use krnl_sync::profile::MemberAccessChange;
 
@@ -210,55 +210,49 @@ fn draft_role(
     Ok((user, (before != role).then_some(role), grants))
 }
 
-impl SyncHost {
-    pub(super) fn change_member_access(
-        &self,
-        app: &App,
-        peer: EndpointId,
-        epoch: u64,
-        path: &str,
-        op: Option<&str>,
-        args: Value,
-    ) -> AppResult<Value> {
-        let mut owner = None;
-        self.sync
-            .author_member_access(|state| {
-                let Some(caller) = self.authorize_policy_caller(app, state, peer, epoch, path, op)? else {
-                    return Ok(None);
-                };
-                let operation = op.map(|op| {
-                    Hash32::of(format!("krnl/member-access/3/{}/{path}/{op}", caller.receipt_owner).as_bytes())
-                });
-                owner = Some(caller.receipt_owner);
-                if operation.is_some_and(|id| state.controls.access_operations.contains(&id)) {
-                    return Ok(None);
-                }
-                let ctx = Ctx::new(app, &app.identity).with_signed_user(caller.row);
-                let (user, role, grants) = if path == ROLE_PATH {
-                    draft_role(state, &ctx, caller.workspace, caller.row, args)?
-                } else {
-                    draft_access(state, &ctx, caller.workspace, caller.row, args)?
-                };
-                let member = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?;
-                let after = role.unwrap_or(member.role);
-                let authority = state.controls.authority.ok_or_else(authority_unavailable)?;
-                let retains_authority_role =
-                    if member.role == Role::Owner { after == Role::Owner } else { after.can_admin() };
-                ensure!(
-                    retains_authority_role
-                        || state.devices.get(&authority.device).is_none_or(|device| device.card.user != user),
-                    AppError::app("unavailable", "Hand off authority before lowering its role")
-                );
-                let policies = app.store.read(|r| effective_policies(r, state, user, after, &grants))?;
-                Ok(Some(MemberAccessChange { user, role, grants, policies, operation }))
-            })
-            .map_err(crate::rpc::app_error)?;
-        self.policy.publish(Scopes::default())?;
-        if let Some(owner) = owner {
-            save_member_change(app, MemberChange::default(), &owner, path, op)?;
+#[derive(Serialize, Deserialize)]
+pub(super) struct MemberPolicy {
+    user: UserId,
+    role: Option<Role>,
+    grants: MemberGrants,
+    policies: Vec<SavedPolicy>,
+}
+
+impl MemberPolicy {
+    pub(super) fn signed(self, operation: Hash32) -> MemberAccessChange {
+        MemberAccessChange {
+            user: self.user,
+            role: self.role,
+            grants: self.grants,
+            policies: self.policies.into_iter().map(Into::into).collect(),
+            operation: Some(operation),
         }
-        Ok(Value::Null)
     }
+}
+
+pub(super) fn plan(
+    state: &State,
+    ctx: &Ctx,
+    workspace: &str,
+    actor: &str,
+    path: &str,
+    args: Value,
+) -> Result<MemberPolicy> {
+    let (user, role, grants) = if path == ROLE_PATH {
+        draft_role(state, ctx, workspace, actor, args)?
+    } else {
+        draft_access(state, ctx, workspace, actor, args)?
+    };
+    let member = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?;
+    let after = role.unwrap_or(member.role);
+    let authority = state.controls.authority.ok_or_else(authority_unavailable)?;
+    let retains_authority_role = if member.role == Role::Owner { after == Role::Owner } else { after.can_admin() };
+    ensure!(
+        retains_authority_role || state.devices.get(&authority.device).is_none_or(|device| device.card.user != user),
+        AppError::app("unavailable", "Hand off authority before lowering its role")
+    );
+    let policies = ctx.app.store.read(|r| effective_policies(r, state, user, after, &grants))?;
+    Ok(MemberPolicy { user, role, grants, policies: policies.into_iter().map(Into::into).collect() })
 }
 
 fn find_grant(r: &Read, member: &str, project: Option<&str>) -> AppResult<Option<Doc>> {

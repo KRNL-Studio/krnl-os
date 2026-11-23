@@ -86,3 +86,87 @@ async fn runner_handoff_transfers_the_retired_generation_and_allows_one_start() 
     assert_eq!(result["result"]["mayStart"], false);
     f.stop().await;
 }
+
+async fn policy_call(app: &Arc<App>, path: &str, op: &str, args: Value) -> Value {
+    dispatch_rpc(
+        app.clone(),
+        app.identity.clone(),
+        json!({"calls":[{"kind":"mutation","path":path,"opId":op,"args":args}]}),
+    )
+    .await["results"][0]
+        .clone()
+}
+
+#[tokio::test]
+async fn policy_receipt_rejects_changed_intent() {
+    let f = Enrolled::new().await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, who["value"]["_id"].as_str().unwrap())?)).unwrap();
+    let op = "policy-changed-intent-01";
+    let first = policy_call(&f.a, ROLE_PATH, op, json!({"memberId":member["_id"],"role":"admin"})).await;
+    assert_eq!(first["status"], "success", "{first}");
+    let entries = f.ah.profile().entries().unwrap();
+    let changed = policy_call(&f.a, ROLE_PATH, op, json!({"memberId":member["_id"],"role":"guest"})).await;
+    assert_eq!(changed["errorData"]["code"], "bad_request", "{changed}");
+    assert_eq!(f.ah.profile().entries().unwrap(), entries);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn policy_receipt_survives_cleanup_and_authority_handoff() {
+    let f = Enrolled::new().await;
+    f.stop().await;
+    let address = f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    let peer = f.bh.start_local_admission(Net::loopback()).await.unwrap();
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, who["value"]["_id"].as_str().unwrap())?)).unwrap();
+    let grant = |issues| {
+        json!({"memberId":member["_id"],"perms":{
+            "issues":issues,"docs":"none","chat":"none","boards":"none","agents":"none"
+        }})
+    };
+    let op = "policy-expired-receipt-01";
+    let first = policy_call(&f.a, ACCESS_PATH, op, grant("view")).await;
+    assert_eq!(first["status"], "success", "{first}");
+    f.a.store
+        .write(|w| {
+            w.conn().execute("update receipts set at=0 where op_id=?1", [op])?;
+            Ok(())
+        })
+        .unwrap();
+    let later = policy_call(&f.a, ACCESS_PATH, "policy-newer-receipt-01", grant("edit")).await;
+    assert_eq!(later["status"], "success", "{later}");
+    call(&f.a, "mutation", ROLE_PATH, json!({"memberId":member["_id"],"role":"admin"})).await;
+    pull(&f.bh, &address).await;
+    let ticket = f.ah.handoff_authority(peer.id, 1).unwrap();
+    pull(&f.bh, &address).await;
+    assert_eq!(f.bh.accept_authority_handoff(&ticket).unwrap(), 2);
+    pull(&f.ah, &peer).await;
+    let count = f.bh.profile().entries().unwrap().len();
+    assert_eq!(policy_call(&f.a, ACCESS_PATH, op, grant("view")).await, first);
+    assert_eq!(f.bh.profile().entries().unwrap().len(), count);
+    let access = f.b.store.read(|r| Ok(crate::access::granted_perms(r, &member, None)?.issues)).unwrap();
+    assert_eq!(access, crate::access::Level::Edit);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn staged_policy_receipt_finishes_before_the_restarted_endpoint_serves() {
+    let f = Enrolled::new().await;
+    let who = call(&f.b, "query", "users:me", json!({})).await;
+    let user = who["value"]["_id"].as_str().unwrap();
+    let member = || f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap();
+    let before = member();
+    let op = "policy-staged-before-exit";
+    let args = json!({"memberId":before["_id"],"role":"admin"});
+    let peer = EndpointId::from_bytes(&f.ah.profile().endpoint_id()).unwrap();
+    f.ah.stage_policy_change(&f.a, peer, 1, policy_commands::PolicyIntent::Role, Some(op), args.clone()).unwrap();
+    assert_eq!(member()["role"], before["role"]);
+    f.stop().await;
+    f.ah.start_local_admission(Net::loopback()).await.unwrap();
+    assert_eq!(member()["role"], "admin");
+    let count = f.ah.profile().entries().unwrap().len();
+    assert_eq!(policy_call(&f.a, ROLE_PATH, op, args).await["status"], "success");
+    assert_eq!(f.ah.profile().entries().unwrap().len(), count);
+    f.stop().await;
+}

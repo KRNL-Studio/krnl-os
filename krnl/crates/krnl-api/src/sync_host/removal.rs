@@ -51,54 +51,6 @@ impl SyncHost {
         Ok(Value::Null)
     }
 
-    pub(super) fn leave_on_authority(
-        &self,
-        app: &App,
-        peer: EndpointId,
-        epoch: u64,
-        op: Option<&str>,
-        args: Value,
-    ) -> AppResult<Value> {
-        let mut receipt_owner = None;
-        self.sync
-            .author_removals(|state| {
-                let (pin, workspace) = authority(state)?;
-                let local = self.profile.device.id();
-                ensure!(pin.device == local.0 .0 && pin.epoch == epoch, authority_unavailable());
-                let device = state.device_by_endpoint(peer.as_bytes()).ok_or(AppError::Unauthenticated)?;
-                let (user, row) = state.shared_principal(&device.card.device).ok_or(AppError::Unauthenticated)?;
-                let role = state.member(&user).ok_or(AppError::Unauthenticated)?.role;
-                let owner = format!("signed-leave:{}", hex::encode(device.card.device.0 .0));
-                let replay = app.store.read(|r| {
-                    let member = peer_member(r, workspace, row)?;
-                    ensure!(member["role"] == json!(role_name(role)), AppError::Unauthenticated);
-                    if op.map_or(Ok(false), |op| member_receipt(r, &owner, op, LEAVE_PATH))? {
-                        return Ok(true);
-                    }
-                    let ctx = Ctx::new(app, &app.identity).with_signed_user(row);
-                    let member = crate::functions::validate_leave(&ctx, r, args)?;
-                    ensure!(member["workspaceId"] == workspace, AppError::forbidden());
-                    ensure!(
-                        device.card.device != local
-                            && state.devices.get(&local).is_none_or(|device| device.card.user != user),
-                        AppError::app("unavailable", "Hand off authority before leaving this workspace")
-                    );
-                    Ok(false)
-                })?;
-                if replay {
-                    return Ok(Vec::new());
-                }
-                receipt_owner = Some(owner);
-                Ok(vec![RemovalTarget::Member(user)])
-            })
-            .map_err(crate::rpc::app_error)?;
-        self.policy.publish(Scopes::default())?;
-        if let Some(owner) = receipt_owner {
-            save_member_change(app, MemberChange::default(), &owner, LEAVE_PATH, op)?;
-        }
-        Ok(Value::Null)
-    }
-
     pub(crate) fn revoke_shared_device(&self, identity: &Identity, device: DeviceId) -> AppResult<Hash32> {
         let app = self.app.upgrade().ok_or_else(authority_unavailable)?;
         let _membership = self.membership.lock().unwrap();

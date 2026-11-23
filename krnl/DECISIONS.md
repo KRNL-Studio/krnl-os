@@ -4,6 +4,16 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+
+## 23 Nov 2026 · Signed policy publication keeps its reply
+
+A policy command records its exact canonical arguments, path, operation ID,
+verified workspace and signed person in the authority ledger. The reply and
+the validated publication plan share a transaction. Restart and handoff finish
+the outstanding plan before accepting another command. A replay checks the
+current caller and returns the saved reply across devices and authority epochs.
+Identifiable older receipts without argument evidence are refused on replay.
+
 ## 23 Nov 2026 · GitHub release receipts outlast delivery IDs
 
 GitHub release actions retain their repository, release ID and action as a

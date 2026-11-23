@@ -55,6 +55,16 @@ fn folder_feature(feature: ControlFeature) -> Feature {
     }
 }
 
+pub(super) fn authorize_scope(state: &State, device: DeviceId, args: &Value) -> Result<()> {
+    let id = args["folderId"].as_str().ok_or_else(|| AppError::BadArgs("Missing folder ID".into()))?;
+    let folder = TypedRowId::new(Table::Folders, id.to_owned())?;
+    let address = address(folder.id());
+    if let Some(policy) = state.controls.policies.get(&address) {
+        ensure!(state.scope_right(&device, &address, policy.epoch) == Some(ScopeRight::Edit), AppError::forbidden());
+    }
+    Ok(())
+}
+
 pub(super) fn folder_policies(
     state: &State,
     ctx: &Ctx,
@@ -68,9 +78,7 @@ pub(super) fn folder_policies(
     let workspace = TypedRowId::new(Table::Workspaces, workspace.to_owned())?;
     let address = address(folder.id());
     let metadata = state.controls.policies.get(&address);
-    if let Some(policy) = metadata {
-        ensure!(state.scope_right(&device, &address, policy.epoch) == Some(ScopeRight::Edit), AppError::forbidden());
-    }
+    authorize_scope(state, device, &args)?;
     trial_member_change(ctx, actor, |w| {
         crate::functions::validate_shared_folder_access(ctx, w, args.clone())?;
         let row = w.get(Table::Folders, folder.id())?.ok_or_else(|| AppError::not_found("Folder"))?;
@@ -173,13 +181,8 @@ impl SyncHost {
     pub(super) fn draft_folder_access(
         &self,
         state: &State,
-        ctx: &Ctx,
-        workspace: &str,
-        actor: &str,
-        device: DeviceId,
-        args: Value,
+        changes: Vec<(Scope, ScopePolicy)>,
     ) -> Result<MemberChange> {
-        let changes = folder_policies(state, ctx, workspace, actor, device, args)?;
         ensure!(
             changes.iter().all(|(_, policy)| {
                 state.controls.policies[&policy.address]
