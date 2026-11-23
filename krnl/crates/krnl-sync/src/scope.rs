@@ -394,6 +394,7 @@ fn v2_local_column(table: Table, field: &str) -> bool {
             field,
             "whatChangedLease"
                 | "whatChangedOpen"
+                | "whatsTrue"
                 | "whatsTrueLease"
                 | "moving"
                 | "movingIn"
