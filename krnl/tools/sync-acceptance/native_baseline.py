@@ -1,11 +1,12 @@
 """Build and independently read a populated native workspace before sync is enabled."""
 
 import hashlib
+import http.client
 import json
 from urllib.parse import urlsplit
 
 from app_cases import editor_insert
-from support import HOST, H1, attach_pair, eventually, provision, require
+from support import H1, attach_pair, eventually, provision, require
 
 
 CHECK = "sync turns on for a workspace that already holds every kind of content, and the second device gets all of it"
@@ -89,10 +90,18 @@ def native_populated_workspace(run):
         source, receiver = harness.a, harness.b
         payload = hashlib.shake_256(FILE_MARKER.encode()).digest(FILE_BYTES)
 
-        def request(core, method, path, body=None, *, key=None, extra=None):
-            return HOST["raw_request"](core, method, path, timeout=harness.timeout, data=body, headers={
-                "Authorization": f"Bearer {key or core._token}", **(extra or {}),
-            })
+        def request(core, method, path, body=None, *, key=None, extra=None, waiting_for_bytes=False):
+            connection = http.client.HTTPConnection("127.0.0.1", core.port, timeout=harness.timeout)
+            try:
+                headers = {"Authorization": f"Bearer {key or core._token}", **(extra or {})}
+                connection.request(method, path, body, headers)
+                with connection.getresponse() as response:
+                    if waiting_for_bytes and response.status == 404:
+                        return None
+                    require(response.status == 200, f"{core.name} fixture {method} returned HTTP {response.status}")
+                    return response.read()
+            finally:
+                connection.close()
 
         def checkin(key, name):
             answer = json.loads(request(source, "POST", "/api/agent",
@@ -122,7 +131,9 @@ def native_populated_workspace(run):
             require(not url.netloc or (url.hostname == "127.0.0.1" and url.port == core.port),
                     "baseline attachment read redirected outside the fixture")
             path = url.path + ("?" + url.query if url.query else "")
-            contents = request(core, "GET", path)
+            contents = request(core, "GET", path, waiting_for_bytes=True)
+            if contents is None:
+                return {"ready": False}
             return {"ready": True, "size": len(contents), "sha256": hashlib.sha256(contents).hexdigest()}
 
         def read(core, kind, path, **arguments):
