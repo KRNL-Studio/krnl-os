@@ -2,7 +2,7 @@
 
 import unittest
 
-from upgrade_matrix_core import FORM, RELATION, compare_sql, storage_delta
+from upgrade_matrix_core import DIGEST, FORM, RELATION, compare_sql, storage_delta
 
 
 def table(columns, records, **fields):
@@ -42,6 +42,23 @@ class StorageProofTests(unittest.TestCase):
         self.assertFalse(storage_delta(original, derived, [RELATION])[0])
         derived["databaseRelationEdges"] = table("id doc", [])
         self.assertEqual(set(storage_delta(original, derived, [RELATION])[0]), {"ops", "databaseRelationEdges"})
+
+    def test_interrupted_startup_can_resume_on_the_next_digest_day(self):
+        issue = ["issue", "keep"]
+        digest = ["digest", "today"]
+        with_digest = {
+            "ops": table("id field", [issue, digest], classes={"10020/title": [issue], "10340/day": [digest]}),
+            "staleDigests": table("id created doc", [["digest", "time", "current day"]]),
+        }
+        without_digest = {
+            "ops": table("id field", [issue], classes={"10020/title": [issue]}),
+            "staleDigests": table("id created doc", []),
+        }
+        for before, after in ((with_digest, without_digest), (without_digest, with_digest)):
+            self.assertFalse(storage_delta(before, after, [DIGEST], independent_boot=True)[0])
+            self.assertTrue(storage_delta(before, after, [], independent_boot=True)[0])
+        without_digest["ops"] = table("id field", [])
+        self.assertEqual(set(storage_delta(with_digest, without_digest, [DIGEST], independent_boot=True)[0]), {"ops"})
 
 
 if __name__ == "__main__":

@@ -361,16 +361,25 @@ def storage_delta(before, after, migrations, *, independent_boot=False):
             old.pop("databaseForms")
             skip_old.update({"10131/token", "10131/tokenHash"})
             justified[FORM] = "Form rows matched and publication credentials moved intact to local storage."
-    if DIGEST in migrations and len(new.get("staleDigests", {}).get("records", [])) <= 1:
-        scope = {key for key in new["ops"].get("classes", {}) if key.startswith("10340/")}
-        if independent_boot and len(old["staleDigests"]["records"]) == len(new["staleDigests"]["records"]):
-            old.pop("staleDigests")
-            skip_old.update(scope)
-            skip_new.update(scope)
-        elif not independent_boot and "staleDigests" not in old:
-            skip_new.update(scope)
-            if scope:
+    if DIGEST in migrations and "staleDigests" in new and len(new["staleDigests"]["records"]) <= 1:
+        new_schedule = new["staleDigests"]
+        new_scope = {key for key in new["ops"].get("classes", {}) if key.startswith("10340/")}
+        old_schedule = old.get("staleDigests")
+        if not independent_boot and old_schedule is None:
+            skip_new.update(new_scope)
+            if new_scope:
                 justified[DIGEST] = "Candidate initialized a digest schedule in the newly created table."
+        elif (
+            independent_boot
+            and old_schedule
+            and old_schedule["columns"] == new_schedule["columns"]
+            and len(old_schedule["records"]) <= 1
+        ):
+            # An independent cold boot may run before today's scheduled hour. The
+            # predecessor had no digest table, so either boot may hold its first row.
+            old.pop("staleDigests")
+            skip_old.update(key for key in old["ops"].get("classes", {}) if key.startswith("10340/"))
+            skip_new.update(new_scope)
     if independent_boot and SEALING in migrations:
         table = "productSealingKey"
         if len(old[table]["records"]) == len(new[table]["records"]) == 1:
