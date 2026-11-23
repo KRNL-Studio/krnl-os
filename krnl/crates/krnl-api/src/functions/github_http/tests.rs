@@ -17,7 +17,7 @@ use crate::functions::agent_api::tests::message;
 use crate::functions::github::tests::{pr, ENV, G, INSTALLATION, PR};
 use crate::functions::github_lib::read_state;
 use crate::functions::now_ms;
-use crate::outbound::{Response, Routes};
+use crate::outbound::{Failure, Response, Routes};
 use crate::storage::encode_component;
 use crate::App;
 
@@ -200,6 +200,33 @@ fn connecting_only_an_admin_and_only_an_installation_github_says_is_theirs() {
     let other_url = g.w.ui("github:connectUrl", json!({ "projectId": other_project }));
     let taken = setup_at(&g.w.app, INSTALLATION, &state_of(other_url.as_str().unwrap()));
     assert_eq!(taken.location, Some(format!("/w/{}/p/{other_project}/changelog?github=taken", other.ws)));
+}
+
+#[test]
+fn a_lost_setup_code_reply_is_recorded_and_same_callback_never_exchanges_again() {
+    let g = G::new("github-setup-interrupted");
+    g.w.app.outbound.set_env(&ENV);
+    let (url, cookie) = start_setup(&g, &g.project);
+    let state = state_of(&url);
+    let provider = "POST https://github.com/login/oauth/access_token";
+    let routes = g.w.app.outbound.route(Routes::new().on(provider, |_| Err(Failure::Timeout)));
+    let outcome = |name| format!("/w/{}/p/{}/changelog?github={name}", g.s.ws, g.project);
+    for _ in 0..2 {
+        let reply = setup_in_browser(&g.w.app, INSTALLATION, &state, &cookie);
+        assert_eq!(reply.location, Some(outcome("interrupted")));
+    }
+    assert_eq!(routes.keys(), [provider]);
+    let view = || g.w.ui("github:forProject", json!({ "projectId": g.project }));
+    assert_eq!(view()["connectionInterrupted"], true);
+    assert_eq!(view()["installations"], json!([]));
+    let (fresh, fresh_cookie) = start_setup(&g, &g.project);
+    let good = github(&g, json!([{ "id": INSTALLATION }]));
+    assert_eq!(
+        setup_in_browser(&g.w.app, INSTALLATION, &state_of(&fresh), &fresh_cookie).location,
+        Some(outcome("connected"))
+    );
+    assert_eq!(good.keys().len(), 2);
+    assert!(view().get("connectionInterrupted").is_none());
 }
 
 // TS: hub/convex/github.test.ts:279-287

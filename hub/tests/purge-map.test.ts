@@ -164,6 +164,7 @@ describe('what each root takes with it', () => {
       'databases',
       'docs',
       'folders',
+      'githubConnectionAttempts',
       'githubLinks',
       'githubProposals',
       'githubRepos',

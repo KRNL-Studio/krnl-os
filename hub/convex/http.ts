@@ -5,7 +5,7 @@ import { internal } from './_generated/api';
 import { sha256 } from './keys';
 import type { SessionRef } from './lib/sessionRoute';
 import { page as formPage } from './databaseFormHttp';
-import { digest, gh, githubConfig, userToken, readState, verifySignature, GITHUB_SESSION_COOKIE, GITHUB_SETUP_COOKIE, readGithubSession, verifySetupCookie } from './lib/github';
+import { digest, gh, githubConfig, GitHubExchangeInterrupted, userToken, readState, verifySignature, GITHUB_SESSION_COOKIE, GITHUB_SETUP_COOKIE, readGithubSession, verifySetupCookie } from './lib/github';
 import { githubSessionActive, readCookie } from '../server/session';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
@@ -239,7 +239,12 @@ http.route({
     const installationId = Number(url.searchParams.get('installation_id'));
     const code = url.searchParams.get('code');
     if (!Number.isSafeInteger(installationId) || installationId <= 0 || !code) return back('failed');
+    const scope = {
+      workspaceId: state.w, memberId: state.m, projectId: state.p, exchange: state.nonce + '/' + installationId,
+    };
     try {
+      const phase = await ctx.runMutation(internal.github.beginSetupExchange, scope);
+      if (phase !== 'started') return back(phase);
       const token = await userToken(c, code);
       type Installation = { id: number; account?: { login?: string; type?: string } | null };
       let found: Installation | undefined;
@@ -248,17 +253,28 @@ http.route({
         found = r.installations.find((i) => i.id === installationId);
         if (r.installations.length < 100) break;
       }
-      if (!found) return back('not-yours');
-      if (!(await githubSessionActive(session))) return home();
+      if (!found) {
+        await ctx.runMutation(internal.github.finishSetupExchange, { ...scope, interrupted: false });
+        return back('not-yours');
+      }
+      if (!(await githubSessionActive(session))) {
+        await ctx.runMutation(internal.github.finishSetupExchange, { ...scope, interrupted: true });
+        return home();
+      }
       await ctx.runMutation(internal.github.saveInstallation, {
         workspaceId: state.w,
         memberId: state.m,
         installationId,
         account: found.account?.login ?? String(installationId),
         accountType: found.account?.type ?? 'User',
+        setup: { projectId: scope.projectId, exchange: scope.exchange },
       });
       return back('connected');
     } catch (e) {
+      const interrupted = e instanceof GitHubExchangeInterrupted
+        || (e instanceof ConvexError && (e.data as { code?: string }).code === 'github_connection_interrupted');
+      await ctx.runMutation(internal.github.finishSetupExchange, { ...scope, interrupted }).catch(() => {});
+      if (interrupted) return back('interrupted');
       console.error(e);
       return back(e instanceof ConvexError && (e.data as { code?: string }).code === 'conflict' ? 'taken' : 'failed');
     }

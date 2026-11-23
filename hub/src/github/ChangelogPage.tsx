@@ -32,7 +32,7 @@ export function ChangelogPage() {
   const entries = usePaginatedQuery(api.github.changelog, { projectId: project._id }, { initialNumItems: 20 });
   const [params, setParams] = useSearchParams();
   // Back from GitHub's install page, or sent here from project settings: open on the repositories.
-  const [manage, setManage] = useState(() => ['connected', 'manage'].includes(params.get('github') ?? ''));
+  const [manage, setManage] = useState(() => ['connected', 'manage', 'interrupted'].includes(params.get('github') ?? ''));
   const base = `/w/${w.workspace._id}/p/${project._id}`;
 
   // Say how connecting went, once, and tidy the address.

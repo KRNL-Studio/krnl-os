@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::github::project_args;
+use super::github_connection::INTERRUPTED;
 use super::github_management::managed;
 use super::str_of;
 use crate::outbound::Outbound;
@@ -64,6 +65,7 @@ enum Problem {
     Expired,
     Failed,
     WrongAccount,
+    Interrupted,
 }
 
 impl Problem {
@@ -73,6 +75,7 @@ impl Problem {
             Self::Denied => ("github_device_denied", "You declined the GitHub sign-in request."),
             Self::Expired => ("github_device_expired", "The GitHub code expired. Start a new sign-in."),
             Self::Failed => ("github_device_failed", "GitHub sign-in could not finish. Start a new sign-in."),
+            Self::Interrupted => ("github_connection_interrupted", INTERRUPTED),
             Self::WrongAccount => (
                 "github_wrong_account",
                 "GitHub approved a different account. Use the connected account, or disconnect it first.",
@@ -159,6 +162,8 @@ struct Record {
     // Set to None in the same entry before spending a refresh token. A crash, ambiguous
     // exchange or failure to save its replacement leaves a durable reconnect state.
     pair: Option<Pair>,
+    #[serde(default)]
+    refreshing: bool,
 }
 
 struct Code {
@@ -262,12 +267,42 @@ impl Device {
         self.keychain.save(&encoded).map_err(keychain_error)
     }
 
-    fn idle(&self, owner: &Owner) -> AppResult<Value> {
+    fn flow_marker(&self, owner: &Owner) -> String {
+        format!("github-device-flow/1:{}:{}", owner.user, self.client_id)
+    }
+
+    fn set_flow_marker(&self, ctx: &ActionCtx, owner: &Owner, active: bool) -> AppResult<()> {
+        let key = self.flow_marker(owner);
+        ctx.mutation(|ctx, w| {
+            owner.check(ctx, w)?;
+            if active {
+                w.conn().execute("insert or ignore into meta (key,value) values (?1,'unfinished')", [&key])
+            } else {
+                w.conn().execute("delete from meta where key = ?1", [&key])
+            }
+            .map_err(anyhow::Error::from)?;
+            Ok(())
+        })
+    }
+
+    fn idle(&self, ctx: &ActionCtx, owner: &Owner) -> AppResult<Value> {
+        let active: bool = ctx.query(|ctx, r| {
+            owner.check(ctx, r)?;
+            Ok(r.conn()
+                .query_row("select exists(select 1 from meta where key = ?1)", [self.flow_marker(owner)], |row| {
+                    row.get(0)
+                })
+                .map_err(anyhow::Error::from)?)
+        })?;
         match self.record() {
             Ok(Some(record)) if record.owner == *owner && record.client_id == self.client_id => {
+                if active || record.refreshing {
+                    return Ok(json!({ "state": "reconnect", "login": record.account.login, "interrupted": true }));
+                }
                 let connected = record.pair.is_some_and(|pair| pair.refresh_until > now());
                 Ok(json!({ "state": if connected { "connected" } else { "reconnect" }, "login": record.account.login }))
             }
+            Ok(_) if active => Ok(json!({ "state": "reconnect", "interrupted": true })),
             Ok(Some(_)) | Err(AppError::App { code: "github_reconnect", .. }) => Ok(json!({ "state": "reconnect" })),
             Ok(None) => Ok(json!({ "state": "disconnected" })),
             Err(e) => Err(e),
@@ -296,6 +331,7 @@ impl Device {
             {
                 return Ok(existing.view());
             }
+            self.set_flow_marker(ctx, &owner.owner, true)?;
             *slot = Some(Flow { id: id.clone(), target: owner, step: Step::Starting });
         }
 
@@ -307,6 +343,7 @@ impl Device {
         ) {
             Ok(reply) => Code::from_reply(reply).map_or(Step::Failed(Problem::Failed), Step::Waiting),
             Err(OAuthError::Disabled) => Step::Failed(Problem::Disabled),
+            Err(OAuthError::Interrupted) => Step::Failed(Problem::Interrupted),
             Err(_) => Step::Failed(Problem::Failed),
         };
         self.finish(ctx, &project, &id, step)
@@ -327,6 +364,11 @@ impl Device {
             flow.step = step;
             flow.expire();
         }
+        // Only an exchange with an uncertain reply leaves the durable marker.
+        // A known challenge awaiting the person's approval stays in memory.
+        if !matches!(flow.step, Step::Failed(Problem::Interrupted)) {
+            self.set_flow_marker(ctx, &flow.target.owner, false)?;
+        }
         Ok(flow.view())
     }
 
@@ -339,8 +381,13 @@ impl Device {
             flow.expire();
             match &mut flow.step {
                 Step::Waiting(code) if !code.polling && Instant::now() >= code.next_poll => {
+                    self.set_flow_marker(ctx, &owner.owner, true)?;
                     code.polling = true;
                     (code.device.clone(), code.user.clone(), code.deadline, code.interval)
+                }
+                Step::Failed(Problem::Expired) => {
+                    self.set_flow_marker(ctx, &owner.owner, false)?;
+                    return Ok(flow.view());
                 }
                 _ => return Ok(flow.view()),
             }
@@ -378,7 +425,13 @@ impl Device {
                         return Err(Problem::Expired.error());
                     }
                     let account = read_account(&ctx.app.outbound, &pair.access, timeout)?;
-                    Ok(Record { owner: owner.owner, client_id: self.client_id.clone(), account, pair: Some(pair) })
+                    Ok(Record {
+                        owner: owner.owner,
+                        client_id: self.client_id.clone(),
+                        account,
+                        pair: Some(pair),
+                        refreshing: false,
+                    })
                 });
                 verified.map_or(Step::Failed(Problem::Failed), |record| Step::Confirm(record, deadline))
             }
@@ -395,6 +448,7 @@ impl Device {
             Err(OAuthError::Expired) => Step::Failed(Problem::Expired),
             Err(OAuthError::Disabled) => Step::Failed(Problem::Disabled),
             Err(OAuthError::Failed) => Step::Failed(Problem::Failed),
+            Err(OAuthError::Interrupted) => Step::Failed(Problem::Interrupted),
         };
         self.finish(ctx, &owner.project, id, step)
     }
@@ -409,6 +463,9 @@ impl Device {
         match cmd {
             Command::Status => {
                 if let Some(flow) = Self::flow_for(&mut slot, &owner)? {
+                    if matches!(flow.step, Step::Failed(Problem::Expired)) {
+                        self.set_flow_marker(ctx, &owner.owner, false)?;
+                    }
                     return Ok(flow.view());
                 }
             }
@@ -418,11 +475,13 @@ impl Device {
                     return Err(AppError::forbidden());
                 }
                 self.keychain.remove().map_err(keychain_error)?;
+                self.set_flow_marker(ctx, &owner.owner, false)?;
                 *slot = None;
                 return Ok(json!({ "state": "disconnected" }));
             }
             Command::Cancel { id } => {
                 if slot.as_ref().is_some_and(|f| f.id == id && f.target == owner) {
+                    self.set_flow_marker(ctx, &owner.owner, false)?;
                     *slot = None;
                 }
             }
@@ -453,6 +512,7 @@ impl Device {
                             && previous.client_id == self.client_id
                             && previous.account.id != record.account.id =>
                     {
+                        self.set_flow_marker(ctx, &owner.owner, false)?;
                         flow.step = Step::Failed(Problem::WrongAccount);
                         return Ok(flow.view());
                     }
@@ -461,13 +521,14 @@ impl Device {
                     Err(e) => return Err(e),
                 }
                 self.save(record)?;
+                self.set_flow_marker(ctx, &owner.owner, false)?;
                 let connected = json!({ "state": "connected", "login": record.account.login });
                 *slot = None;
                 return Ok(connected);
             }
             Command::Start | Command::Poll { .. } => unreachable!(),
         }
-        self.idle(&owner.owner)
+        self.idle(ctx, &owner.owner)
     }
 
     fn open(&self, url: &'static str) -> AppResult<()> {
@@ -494,18 +555,28 @@ impl Device {
             return Err(reconnect());
         }
         if pair.access_until <= at.saturating_add(REFRESH_MARGIN) {
+            record.refreshing = true;
             self.save(&record)?;
-            pair = oauth(
+            let swapped = oauth(
                 &ctx.app.outbound,
                 ENDPOINT,
                 &[("client_id", &self.client_id), ("grant_type", "refresh_token"), ("refresh_token", &pair.refresh)],
                 TIMEOUT,
-            )
-            .map_err(|_| reconnect())?
-            .pair()
-            .map_err(|_| reconnect())?;
+            );
+            let reply = match swapped {
+                Ok(reply) => reply,
+                Err(OAuthError::Interrupted) => return Err(reconnect()),
+                Err(_) => {
+                    record.refreshing = false;
+                    self.save(&record)?;
+                    return Err(reconnect());
+                }
+            };
+            pair = reply.pair().map_err(|_| reconnect())?;
             let account = read_account(&ctx.app.outbound, &pair.access, TIMEOUT).map_err(|_| reconnect())?;
+            record.refreshing = false;
             if account.id != record.account.id || target(ctx, project)?.owner != owner {
+                self.save(&record)?;
                 return Err(reconnect());
             }
             record.account = account;

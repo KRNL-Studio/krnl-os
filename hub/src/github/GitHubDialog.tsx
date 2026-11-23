@@ -113,7 +113,7 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
       {data.canManage && nativeToken && <DeviceSignIn key={accountChanged} token={nativeToken} projectId={projectId} />}
       {data.canManage && !nativeToken && (
         <>
-          {data.installations.length > 0 && <AddRepo projectId={projectId} />}
+          {data.installations.length > 0 && !data.connectionInterrupted && <AddRepo projectId={projectId} />}
           <section aria-label="GitHub accounts" className="space-y-2">
             <h3 className="text-sm font-medium">GitHub accounts</h3>
             {data.installations.length > 0 && (
@@ -143,13 +143,18 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
               commit links and the changelog. Choose <span className="font-medium">Only select repositories</span> and
               pick the ones this project uses.
             </p>
+            {data.connectionInterrupted && (
+              <p role="alert" className="text-sm text-destructive">The GitHub connection was interrupted. Reconnect to try again.</p>
+            )}
             <Button variant="outline" size="sm" onClick={() => void connect()} disabled={connecting}>
               <Plus />{' '}
               {connecting
                 ? 'Opening GitHub…'
-                : data.installations.length
-                  ? 'Connect another account'
-                  : 'Connect GitHub'}
+                : data.connectionInterrupted
+                  ? 'Reconnect GitHub'
+                  : data.installations.length
+                    ? 'Connect another account'
+                    : 'Connect GitHub'}
             </Button>
           </section>
         </>
@@ -297,12 +302,14 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
       )}
       {state?.state === 'reconnect' && (
         <p role="status" className="text-sm">
-          Reconnect your GitHub account on this device.
+          {state.interrupted
+            ? 'The GitHub connection was interrupted. Reconnect to try again.'
+            : 'Reconnect your GitHub account on this device.'}
         </p>
       )}
       {state && ['disconnected', 'cancelled', 'failed', 'reconnect'].includes(state.state) && (
         <Button size="sm" disabled={busy} onClick={() => void run({ operation: 'start' })}>
-          {state.state === 'reconnect' ? 'Reconnect GitHub' : 'Sign in to GitHub'}
+          {state.state === 'reconnect' || (state.state === 'failed' && state.code === 'github_connection_interrupted') ? 'Reconnect GitHub' : 'Sign in to GitHub'}
         </Button>
       )}
       {(state?.state === 'connected' || state?.state === 'reconnect') && (

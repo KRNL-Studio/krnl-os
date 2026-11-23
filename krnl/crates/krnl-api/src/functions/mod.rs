@@ -83,6 +83,7 @@ pub(crate) use folders::validate_shared_folder_access;
 mod form_turnstile;
 pub(crate) mod github;
 pub(crate) mod github_actions;
+mod github_connection;
 pub(crate) mod github_device;
 pub(crate) mod github_http;
 pub(crate) mod github_ingest;

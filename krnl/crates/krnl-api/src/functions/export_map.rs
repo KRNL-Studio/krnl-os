@@ -41,6 +41,7 @@ pub(crate) static MAP: &[Entry] = &[
     Entry { table: "siteConnections", rule: Rule::Skip("secrets only: hashed tokens of browsers that may pin on a site") },
     Entry { table: "pins", rule: Rule::Open { workspace: true, personal: false, never: &[] } },
     Entry { table: "githubInstallations", rule: Rule::Open { workspace: true, personal: false, never: &[] } },
+    Entry { table: "githubConnectionAttempts", rule: Rule::Skip("private GitHub setup progress without credentials") },
     Entry { table: "githubRepos", rule: Rule::Open { workspace: true, personal: false, never: &[] } },
     Entry { table: "workingRules", rule: Rule::Open { workspace: true, personal: false, never: &[] } },
     Entry { table: "releaseFeeds", rule: Rule::Open { workspace: true, personal: false, never: &[] } },

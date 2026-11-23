@@ -207,6 +207,7 @@ pub(crate) static ORDER: &[&str] = &[
     "siteConnections",
     "pins",
     "githubInstallations",
+    "githubConnectionAttempts",
     "githubRepos",
     "workingRules",
     "releaseFeeds",

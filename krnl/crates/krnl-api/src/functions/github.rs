@@ -165,8 +165,13 @@ pub(crate) fn for_project_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: 
         .filter(|x| !truthy(x.get("dismissed")))
         .map(|x| Value::Object(pick(x, &["_id", "installationId", "repoId", "repo", "number", "url", "key"])))
         .collect();
+    let interrupted = if can_manage && as_member.is_none() {
+        super::github_connection::read(r, project_id, str_of(&p.me, "_id"))?.interrupted()
+    } else {
+        false
+    };
     Ok(p.project.map(|project| {
-        json!({
+        let mut reply = json!({
             "configured": configured,
             "canManage": can_manage,
             "repos": repos,
@@ -174,7 +179,11 @@ pub(crate) fn for_project_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: 
             "installed": installed,
             "noRepository": or(&project, "noRepository", false),
             "strays": strays,
-        })
+        });
+        if interrupted {
+            reply["connectionInterrupted"] = Value::Bool(true);
+        }
+        reply
     }))
 }
 

@@ -182,6 +182,13 @@ export class GitHubError extends Error {
   }
 }
 
+export const GITHUB_INTERRUPTED = 'The GitHub connection was interrupted. Reconnect to try again.';
+
+/** GitHub may have issued a credential that KRNL OS did not receive. */
+export class GitHubExchangeInterrupted extends Error {
+  constructor() { super(GITHUB_INTERRUPTED); }
+}
+
 /** One call to GitHub's REST API. */
 export async function gh<T>(path: string, auth: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const res = await fetch(path.startsWith('https://') ? path : `${GITHUB_API}${path}`, {
@@ -208,23 +215,37 @@ export async function gh<T>(path: string, auth: string, init: { method?: string;
 
 /** A ten-minute token to act as one installation. Asked for each time, never kept. */
 export async function installationToken(c: GitHubConfig, installationId: number) {
-  const r = await gh<{ token: string }>(`/app/installations/${installationId}/access_tokens`, `Bearer ${appJwt(c)}`, {
-    method: 'POST',
-  });
-  return `Bearer ${r.token}`;
+  const auth = `Bearer ${appJwt(c)}`;
+  try {
+    const r = await gh<{ token: string }>(`/app/installations/${installationId}/access_tokens`, auth, { method: 'POST' });
+    if (!r || typeof r.token !== 'string' || !r.token) throw new GitHubExchangeInterrupted();
+    return `Bearer ${r.token}`;
+  } catch (e) {
+    if (e instanceof GitHubError && e.status < 500) throw e;
+    throw new GitHubExchangeInterrupted();
+  }
 }
 
 /** Trades the code GitHub gives back after installing for a token that speaks as that person. */
 export async function userToken(c: GitHubConfig, code: string) {
-  const res = await fetch('https://github.com/login/oauth/access_token', {
-    method: 'POST',
-    headers: { 'accept': 'application/json', 'content-type': 'application/json', 'user-agent': 'KRNL-OS' },
-    body: JSON.stringify({ client_id: c.clientId, client_secret: c.clientSecret, code }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  const r = (await res.json().catch(() => ({}))) as { access_token?: string };
-  if (!res.ok || !r.access_token) throw new GitHubError(res.status, 'GitHub did not accept the sign-in code');
-  return `Bearer ${r.access_token}`;
+  let res: Response;
+  try {
+    res = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: { 'accept': 'application/json', 'content-type': 'application/json', 'user-agent': 'KRNL-OS' },
+      body: JSON.stringify({ client_id: c.clientId, client_secret: c.clientSecret, code }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    throw new GitHubExchangeInterrupted();
+  }
+  if (res.status >= 500) throw new GitHubExchangeInterrupted();
+  const refusal = () => new GitHubError(res.status, 'GitHub did not accept the sign-in code');
+  if (!res.ok) throw refusal();
+  const result = await res.json().catch(() => null) as { access_token?: unknown; error?: unknown } | null;
+  if (result && typeof result.error === 'string') throw refusal();
+  if (!result || typeof result.access_token !== 'string' || !result.access_token) throw new GitHubExchangeInterrupted();
+  return `Bearer ${result.access_token}`;
 }
 
 export type GitHubRepo = {

@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use super::agent_api::args::string_to_number;
 use super::github::{project_args, save_installation, Installed};
 use super::github_actions::NOT_SET_UP;
+use super::github_connection::{self, SetupPhase};
 use super::github_lib::{
     digest, gh, hosted_config, read_state, setup_cookie_value, sign_state, user_token, verify_setup_cookie,
     verify_signature, GitHubConfig, Init, State as Sent,
@@ -200,14 +201,69 @@ fn setup_answer(app: &App, query: &str, cookie: &str) -> Response {
     let code = param("code").filter(|c| !c.is_empty());
     let safe = installation_id.fract() == 0.0 && installation_id.abs() <= 9_007_199_254_740_991.0;
     let Some(code) = code.filter(|_| safe && installation_id > 0.0) else { return back("failed") };
-    match connect(app, &c, &state, &session, installation_id, &code) {
-        Ok("signed-out") => redirect("/"),
-        Ok(outcome) => back(outcome),
+    let exchange = format!("{}/{}", state.nonce.as_deref().unwrap_or_default(), js_number_text(installation_id));
+    let begin = app.store.write(|w| {
+        if setup_session(app, w, &state)?.as_deref() != Some(session.as_str()) {
+            return Ok(Some("signed-out"));
+        }
+        let member = w.get(Table::Members, &state.m)?.ok_or_else(AppError::forbidden)?;
+        let project = crate::access::live_project(w, &state.p)?.ok_or_else(AppError::forbidden)?;
+        if !crate::access::is_admin(&member) || str_of(&project, "workspaceId") != state.w {
+            return Err(AppError::forbidden().into());
+        }
+        let mut status = github_connection::read(w, &state.p, &state.m)?;
+        if status.exchange.as_deref() == Some(exchange.as_str()) {
+            return Ok(Some(if status.phase == Some(SetupPhase::Connected) { "connected" } else { "interrupted" }));
+        }
+        status.exchange = Some(exchange.clone());
+        status.phase = Some(SetupPhase::Started);
+        status.changed_at = now_ms();
+        status.save(w, &state.p, &state.m)?;
+        Ok(None)
+    });
+    match begin {
+        Ok(Some("signed-out")) => return redirect("/"),
+        Ok(Some(outcome)) => return back(outcome),
+        Ok(None) => {}
+        Err(e) => return server_error(e),
+    }
+    let outcome = match connect(app, &c, &state, &session, installation_id, &code, &exchange) {
+        Ok("connected") => return back("connected"),
+        Ok(outcome) => outcome,
+        Err(AppError::App { code: "github_connection_interrupted", .. }) => "interrupted",
         Err(e) => {
             tracing::error!("GitHub setup: {e}");
-            let taken = matches!(e, AppError::App { code: "conflict", .. });
-            back(if taken { "taken" } else { "failed" })
+            if matches!(e, AppError::App { code: "conflict", .. }) {
+                "taken"
+            } else {
+                "failed"
+            }
         }
+    };
+    let finish = app.store.write_tracked(|w| {
+        let mut status = github_connection::read(w, &state.p, &state.m)?;
+        if status.matches(&exchange) {
+            status.phase = matches!(outcome, "interrupted" | "signed-out").then_some(SetupPhase::Interrupted);
+            if status.phase.is_none() {
+                status.exchange = None;
+            }
+            status.save(w, &state.p, &state.m)?;
+            if let Some(project) = w.get(Table::Projects, &state.p)? {
+                w.announce(Table::Projects, &project)?;
+            }
+        }
+        Ok(())
+    });
+    match finish {
+        Ok(((), writes)) => {
+            crate::scheduler::announce(app, &writes);
+            if outcome == "signed-out" {
+                redirect("/")
+            } else {
+                back(outcome)
+            }
+        }
+        Err(e) => server_error(e),
     }
 }
 
@@ -220,6 +276,7 @@ fn connect(
     session: &str,
     installation_id: f64,
     code: &str,
+    exchange: &str,
 ) -> AppResult<&'static str> {
     // Reading a field of what GitHub answered throws a TypeError where that is not an object, and a value of the
     // wrong type fails saveInstallation's validator. Neither is a ConvexError, so the page says it failed.
@@ -268,7 +325,14 @@ fn connect(
             if setup_session(app, w, state)?.as_deref() != Some(session) {
                 return Ok(false);
             }
+            let mut status = github_connection::read(w, &state.p, &state.m)?;
+            if !status.matches(exchange) {
+                return Err(AppError::app("github_connection_interrupted", github_connection::INTERRUPTED).into());
+            }
             save_installation(w, &installed)?;
+            status.phase = Some(SetupPhase::Connected);
+            status.installation = None;
+            status.save(w, &state.p, &state.m)?;
             Ok(true)
         })
         .map_err(crate::rpc::app_error)?;

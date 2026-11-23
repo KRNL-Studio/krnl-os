@@ -23,7 +23,6 @@ use sha2::Sha256;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 
-use super::database_shared::js_string;
 use super::js::{date_parse, js_len, js_number, js_number_text, js_slice, truthy};
 use super::now_ms;
 use super::project_keys::KEY_MAX;
@@ -479,25 +478,34 @@ pub fn app_jwt(c: &GitHubConfig, now: f64) -> Result<String, GhError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GhError {
     /// `GitHubError` (lib/github.ts:137-144): GitHub answered, and not with success.
-    GitHub { status: u16, message: String },
+    GitHub {
+        status: u16,
+        message: String,
+    },
     /// Any other Error: fetch rejected (no answer, the timeout), an answer that is not JSON, a key
     /// that cannot sign. The text is for the log.
     Thrown(String),
+    Interrupted,
 }
 
 impl std::fmt::Display for GhError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GhError::GitHub { message, .. } | GhError::Thrown(message) => f.write_str(message),
+            GhError::Interrupted => f.write_str(super::github_connection::INTERRUPTED),
         }
     }
 }
 
-/// Neither is a ConvexError, so a caller that lets one through fails as an uncaught Error does today:
-/// "Server Error" to the page.
+/// Exchange interruptions are actionable. Other errors keep the existing server-error response.
 impl From<GhError> for AppError {
     fn from(e: GhError) -> AppError {
-        AppError::Internal(anyhow::anyhow!(e.to_string()))
+        match e {
+            GhError::Interrupted => {
+                AppError::app("github_connection_interrupted", super::github_connection::INTERRUPTED)
+            }
+            _ => AppError::Internal(anyhow::anyhow!(e.to_string())),
+        }
     }
 }
 
@@ -592,12 +600,13 @@ pub fn gh(out: &Outbound, path: &str, auth: &str, init: Init) -> Result<Value, G
 pub fn installation_token(out: &Outbound, c: &GitHubConfig, installation_id: f64) -> Result<String, GhError> {
     let path = format!("/app/installations/{}/access_tokens", js_number_text(installation_id));
     let auth = format!("Bearer {}", app_jwt(c, now_ms())?);
-    let r = gh(out, &path, &auth, Init { method: Some("POST"), body: None })?;
-    if r.is_null() {
-        return Err(GhError::Thrown("Cannot read properties of null (reading 'token')".into()));
-    }
-    // `Bearer ${r.token}`
-    Ok(format!("Bearer {}", js_string(r.get("token"))))
+    let r = match gh(out, &path, &auth, Init { method: Some("POST"), body: None }) {
+        Err(e @ GhError::GitHub { status: 400..=499, .. }) => return Err(e),
+        Err(_) => return Err(GhError::Interrupted),
+        Ok(reply) => reply,
+    };
+    let token = r.get("token").and_then(Value::as_str).filter(|token| !token.is_empty()).ok_or(GhError::Interrupted)?;
+    Ok(format!("Bearer {token}"))
 }
 
 /// Trades the code GitHub gives back after installing for a token that speaks as that person.
@@ -609,21 +618,21 @@ pub fn user_token(out: &Outbound, c: &GitHubConfig, code: &str) -> Result<String
         .header("content-type", "application/json")
         .header("user-agent", "KRNL-OS")
         .body(body.to_string());
-    let res = fetch(out, request).map_err(|e| GhError::Thrown(e.to_string()))?;
+    let res = fetch(out, request).map_err(|_| GhError::Interrupted)?;
+    if res.status >= 500 {
+        return Err(GhError::Interrupted);
+    }
     let refused = || GhError::GitHub { status: res.status, message: "GitHub did not accept the sign-in code".into() };
-    // `await res.json().catch(() => ({}))`, then `!res.ok || !r.access_token`.
-    let r = res.json().unwrap_or_else(|| json!({}));
     if !res.ok() {
         return Err(refused());
     }
-    if r.is_null() {
-        return Err(GhError::Thrown("Cannot read properties of null (reading 'access_token')".into()));
-    }
-    let token = r.get("access_token");
-    if !truthy(token) {
+    let r = res.json().ok_or(GhError::Interrupted)?;
+    if r.get("error").and_then(Value::as_str).is_some() {
         return Err(refused());
     }
-    Ok(format!("Bearer {}", js_string(token)))
+    let token =
+        r.get("access_token").and_then(Value::as_str).filter(|token| !token.is_empty()).ok_or(GhError::Interrupted)?;
+    Ok(format!("Bearer {token}"))
 }
 
 /* Webhook payloads are large. `digest` keeps only what KRNL OS uses, so what handles a delivery

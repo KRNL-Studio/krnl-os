@@ -7,12 +7,12 @@ export type GitHubDeviceCommand =
 
 export type GitHubDeviceState =
   | { state: 'disabled' | 'disconnected' | 'cancelled' }
-  | { state: 'reconnect'; login?: string }
+  | { state: 'reconnect'; login?: string; interrupted?: boolean }
   | { state: 'connected'; login: string }
   | { state: 'starting'; flowId: string }
   | { state: 'waiting'; flowId: string; userCode: string; verificationUri: string }
   | { state: 'confirm'; flowId: string; login: string }
-  | { state: 'failed'; flowId: string; message: string };
+  | { state: 'failed'; flowId: string; code?: string; message: string };
 
 export function nativeGitHubToken() {
   if (typeof window === 'undefined') return undefined;
@@ -25,6 +25,7 @@ export async function githubDevice(
   command: GitHubDeviceCommand,
   signal?: AbortSignal,
 ): Promise<GitHubDeviceState> {
+  const timeout = AbortSignal.timeout(25_000);
   const response = await fetch('/api/native/github', {
     method: 'POST',
     headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -33,7 +34,7 @@ export async function githubDevice(
     credentials: 'omit',
     mode: 'same-origin',
     redirect: 'error',
-    signal,
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   const body: unknown = await response.json().catch(() => null);
   if (response.status === 404 && body && typeof body === 'object' && 'error' in body && body.error === 'not_found') {
