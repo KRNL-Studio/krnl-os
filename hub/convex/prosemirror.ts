@@ -182,7 +182,8 @@ export async function recordDocument(
           status: 'draft' as const,
           reviewedAt: undefined,
           reviewedBy: undefined,
-          supersededBy: undefined,
+          // The first snapshot records a baseline. A successor may already have been saved.
+          ...(kind === 'created' ? {} : { supersededBy: undefined }),
         }),
   });
   if (kind !== 'status') {

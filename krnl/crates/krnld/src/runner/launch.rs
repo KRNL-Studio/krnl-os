@@ -956,7 +956,19 @@ async fn finish(owner: &LaunchState, entry: &Arc<Entry>) {
 
 #[cfg(test)]
 mod tests {
-    use super::push_output;
+    use super::{end, push_output, Arc, Claim, Entry, Hub, LaunchState, PathBuf, StdinFile};
+
+    #[test]
+    fn the_end_of_run_future_stays_below_sixteen_kibibytes() {
+        // Measure the future type without constructing a run or starting its timers.
+        type End<F> = fn(Arc<LaunchState>, Arc<Hub>, Arc<Entry>, Claim, PathBuf, StdinFile) -> F;
+        fn future_size<F>(_: End<F>) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let size = future_size(end);
+        assert!(size < 16 * 1024, "end-of-run future is {size} bytes");
+        println!("end-of-run future is {size} bytes");
+    }
 
     #[test]
     fn a_terminals_line_ends_are_put_back_before_the_ring_is_cut_even_across_reads() {

@@ -32,7 +32,10 @@ impl FakeHub {
             while let Ok((mut conn, _)) = listener.accept().await {
                 let (seen, answer) = (seen.clone(), answer.clone());
                 tokio::spawn(async move {
-                    let Some((head, body)) = read_request(&mut conn).await else { return };
+                    let request = read_request(&mut conn);
+                    let size = std::mem::size_of_val(&request);
+                    assert!(size < 4096, "reading a test hub request takes a {size}-byte future");
+                    let Some((head, body)) = request.await else { return };
                     if head.starts_with("GET /api/config HTTP/1.1\r\n") {
                         let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
                         return;
@@ -76,7 +79,7 @@ impl FakeHub {
 
 async fn read_request(conn: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
     let mut got = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut buf = vec![0u8; 4096];
     let end = loop {
         if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;

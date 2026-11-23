@@ -3,6 +3,8 @@
 //! viewers, on this machine through a Unix socket and from other machines through SSH.
 //! It replaces `hub/public/agent/atlas-runner.mjs`.
 
+#![deny(clippy::large_futures)]
+
 pub mod agents;
 pub mod client;
 pub mod daemon;
