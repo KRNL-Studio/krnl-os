@@ -378,6 +378,7 @@ class Scenario:
                 a.rpc, self.workspace, self.project, checkin,
                 lambda doc: a.request("upload", doc=doc, size=FILE_BYTES, marker=FILE_MARKER,
                                       timeout=self.args.blob_timeout),
+                timeout=timeout,
             )
             missing = missing_content(a.rpc, lambda storage: a.request("download", storage=storage), self.baseline)
             require(not missing, f"source could not read its populated workspace before enrollment: {missing}")

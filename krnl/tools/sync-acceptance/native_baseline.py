@@ -17,7 +17,7 @@ PAGE = {"numItems": 20, "cursor": None}
 READBACK_INTERVAL = 1.0
 
 
-def populate(rpc, workspace, project, checkin, upload):
+def populate(rpc, workspace, project, checkin, upload, *, timeout):
     names = {kind: f"Pre-existing {kind} marker" for kind in (
         "folder", "issue", "comment", "page", "editor body", "database", "database row",
         "board", "board card", "chat channel", "chat message", "agent",
@@ -27,8 +27,9 @@ def populate(rpc, workspace, project, checkin, upload):
     rpc("mutation", "issues:comment", issueId=issue, body=names["comment"])
     doc = rpc("mutation", "docs:create", workspaceId=workspace, projectId=project, folderId=folder,
               title=names["page"])
-    version = rpc("query", "prosemirror:latestVersion", id=doc)
-    change = rpc("mutation", "prosemirror:submitSteps", id=doc, version=version or 1,
+    version = eventually("ordinary editor initialization",
+                         lambda _left: rpc("query", "prosemirror:latestVersion", id=doc), timeout)
+    change = rpc("mutation", "prosemirror:submitSteps", id=doc, version=version,
                  clientId="pre-existing-fixture",
                  steps=[editor_insert("baseline-fixture-block", names["editor body"])])
     require(change["status"] == "synced", "the ordinary editor did not accept the pre-enrollment text")
@@ -151,7 +152,7 @@ def native_populated_workspace(run):
         def before_create(core, _owner, workspace, project):
             nonlocal baseline
             rpc = lambda kind, path, **args: read(core, kind, path, **args)
-            baseline = populate(rpc, workspace, project, checkin, upload)
+            baseline = populate(rpc, workspace, project, checkin, upload, timeout=harness.timeout)
             missing = missing_content(rpc, lambda storage: download(core, storage), baseline)
             require(not missing, f"source could not read its populated workspace before enrollment: {missing}")
             (run.root / "pre-existing-workspace.json").write_text(json.dumps(baseline, indent=2) + "\n")
