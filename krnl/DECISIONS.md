@@ -1831,3 +1831,13 @@ nonzero. A passing transport smoke or single-device comparison cannot clear an
 unverified hosted scenario. D9's device-local queues remain part of the local
 projection assertions. The release procedure and external evidence requirements
 are in `krnl/tools/sync-acceptance/RELEASE.md`.
+
+## 23 Nov 2026: existing folder audience transitions
+
+Shared profiles refuse an existing folder's public-to-restricted or
+restricted-to-public transition. A document move alone cannot move the
+folder's subtree, row origins, cross-scope references and attachment
+manifests and keys. This needs a signed, resumable transaction that binds
+the entire move and enforces visibility at every crash boundary. Settings
+can use the specific refusal to guide people to create a folder with the
+desired audience and copy the items they need.
