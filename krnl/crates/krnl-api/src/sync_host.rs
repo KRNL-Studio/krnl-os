@@ -1110,6 +1110,7 @@ mod tests;
 
 mod authority_transport;
 mod blobs;
+pub use blobs::AttachmentStatus;
 mod folder_access;
 mod github_import;
 mod github_link;
