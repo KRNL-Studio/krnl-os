@@ -68,6 +68,7 @@ class Fixture:
         self.name = name
         self.ids, self.files, self.coverage = {}, {}, {}
         self.reads = {}
+        self.runner = None
 
     def exercise(self, category, operation, *, external=False):
         try:
@@ -280,6 +281,7 @@ class Fixture:
             key = m("keys:create", workspaceId=ws, label="Upgrade isolated runner")["key"]
             device = "upgrade-fixture"
             agent = f"codex@{device}"
+            self.runner = (key, agent, device)
             core.agent(key, agent, "runner_poll", device=device, agents=[agent], authorize=True, hold=True, levels=True)
             available = q("runLimits:availability", workspaceId=ws, refreshAt=0)
             agent_id = next(item["agentId"] for item in available if item.get("device") == device and item["runner"])

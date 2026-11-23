@@ -5,6 +5,8 @@ from tempfile import mkdtemp
 import unittest
 
 from upgrade_matrix_core import DIGEST, FORM, RELATION, compare_sql, discard_profile, export_evidence, storage_delta
+from upgrade_matrix_enrollment import enrollment_delta
+from upgrade_matrix_projection import portable_export
 
 
 def table(columns, records, **fields):
@@ -95,6 +97,25 @@ class StorageProofTests(unittest.TestCase):
                 sync.rmdir()
             profile.rmdir()
             root.rmdir()
+
+    def test_enrollment_allows_new_signed_grants_with_every_historical_grant_intact(self):
+        before = {"grants": table("id doc", [["old", "keep"]])}
+        after = {"grants": table("id doc", [["old", "keep"], ["new", "projection"]])}
+        self.assertEqual(enrollment_delta(before, after, captured=True), ({}, 1))
+        self.assertIn("grants", enrollment_delta(before, after, captured=False)[0])
+        after["grants"]["records"].pop(0)
+        self.assertIn("grants", enrollment_delta(before, after, captured=True)[0])
+
+    def test_pair_projection_preserves_derived_edge_endpoints_and_portable_rows(self):
+        source = {"docLinks": [{"_id": "old", "_creationTime": 1, "fromId": "a", "toId": "b"}],
+                  "issues": [{"_id": "i", "title": "Keep this title"}],
+                  "runs": [{"_id": "r", "status": "queued", "deviceKeyId": "source-only"}]}
+        replica = {"docLinks": [{"_id": "derived", "_creationTime": 22, "fromId": "a", "toId": "b"}],
+                   "issues": [{"_id": "i", "title": "Keep this title"}],
+                   "runs": [{"_id": "r", "status": "queued"}]}
+        self.assertEqual(portable_export(source), portable_export(replica))
+        replica["docLinks"][0]["toId"] = "incorrect"
+        self.assertNotEqual(portable_export(source), portable_export(replica))
 
 
 if __name__ == "__main__":
