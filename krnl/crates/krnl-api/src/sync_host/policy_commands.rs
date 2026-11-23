@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    authority, authority_unavailable, folder_access, member_access, member_receipt, peer_member, removal, role_name,
-    MemberChange, SyncHost, ACCESS_PATH, ROLE_PATH,
+    authority, authority_unavailable, bulk_roles, folder_access, member_access, member_receipt, peer_member, removal,
+    role_name, MemberChange, SyncHost, ACCESS_PATH, ROLE_PATH,
 };
 use crate::rpc::Ctx;
 use crate::App;
@@ -25,6 +25,7 @@ const RESOURCE: &[u8] = b"workspace-policy/1";
 #[serde(rename_all = "snake_case")]
 pub(super) enum PolicyIntent {
     Role,
+    RoleMany,
     ProjectAccess,
     FolderAccess,
     Leave,
@@ -34,6 +35,7 @@ impl PolicyIntent {
     pub(super) fn of(path: &str) -> Option<Self> {
         match path {
             ROLE_PATH => Some(Self::Role),
+            bulk_roles::PATH => Some(Self::RoleMany),
             ACCESS_PATH => Some(Self::ProjectAccess),
             folder_access::PATH => Some(Self::FolderAccess),
             removal::LEAVE_PATH => Some(Self::Leave),
@@ -44,6 +46,7 @@ impl PolicyIntent {
     fn path(self) -> &'static str {
         match self {
             Self::Role => ROLE_PATH,
+            Self::RoleMany => bulk_roles::PATH,
             Self::ProjectAccess => ACCESS_PATH,
             Self::FolderAccess => folder_access::PATH,
             Self::Leave => removal::LEAVE_PATH,
@@ -60,6 +63,7 @@ struct Caller<'a> {
     row: &'a str,
     device: DeviceId,
     person: UserId,
+    role: Role,
 }
 
 /// Policy grants are keyed by binary person IDs. Store them as ordered pairs
@@ -87,6 +91,7 @@ impl From<SavedPolicy> for ScopePolicy {
 enum Effect {
     Member(member_access::MemberPolicy),
     FolderGrant(MemberChange),
+    BulkRoles(MemberChange),
     FolderReduction(Vec<SavedPolicy>),
     Leave(UserId),
 }
@@ -130,7 +135,7 @@ fn authorize<'a>(
     if matches!(intent, PolicyIntent::FolderAccess) {
         folder_access::authorize_scope(state, device, args)?;
     }
-    Ok(Caller { workspace, row, device, person })
+    Ok(Caller { workspace, row, device, person, role })
 }
 
 fn legacy_receipt(app: &App, state: &State, caller: &Caller<'_>, path: &str, op: &str) -> Result<()> {
@@ -168,9 +173,15 @@ impl SyncHost {
         caller: &Caller<'_>,
         intent: PolicyIntent,
         args: Value,
-    ) -> Result<Effect> {
+        operation: Hash32,
+    ) -> Result<(Effect, Value)> {
         let ctx = Ctx::new(app, &app.identity).with_signed_user(caller.row);
-        match intent {
+        if matches!(intent, PolicyIntent::RoleMany) {
+            let (change, reply) = self.draft_bulk_roles(state, &ctx, caller.workspace, caller.row, args, operation)?;
+            return Ok((Effect::BulkRoles(change), serde_json::to_value(reply)?));
+        }
+        let effect = match intent {
+            PolicyIntent::RoleMany => unreachable!("handled above"),
             PolicyIntent::Role | PolicyIntent::ProjectAccess => {
                 Ok(Effect::Member(member_access::plan(state, &ctx, caller.workspace, caller.row, intent.path(), args)?))
             }
@@ -206,7 +217,8 @@ impl SyncHost {
                     Ok(Effect::Leave(caller.person))
                 })
             }
-        }
+        }?;
+        Ok((effect, Value::Null))
     }
 
     pub(super) fn stage_policy_change(
@@ -242,22 +254,29 @@ impl SyncHost {
                     resource: RESOURCE,
                     action: Action::Control,
                 };
+                let answer = |reply| {
+                    if matches!(intent, PolicyIntent::RoleMany) {
+                        serde_json::from_value::<bulk_roles::SavedReply>(reply)?.authorized(state, caller.role)
+                    } else {
+                        Ok(reply)
+                    }
+                };
                 if let Some(saved) = app.store.read(|r| r.authority_receipt(pin.workspace, &command))? {
-                    return Ok(saved.reply.result);
+                    return answer(saved.reply.result);
                 }
                 if let Some(op) = op {
                     legacy_receipt(app, state, &caller, intent.path(), op)?;
                 }
-                let effect = self.plan_policy_change(app, state, &caller, intent, args)?;
+                let (effect, reply) = self.plan_policy_change(app, state, &caller, intent, args, operation)?;
                 app.store.write(|w| {
                     let receipt = w.execute_authority(pin, &command, |w, _| {
                         w.conn().execute(
                             "insert into meta (key,value) values (?1,?2)",
                             (PENDING, serde_json::to_string(&Pending { pin, operation, effect })?),
                         )?;
-                        Ok(Value::Null)
+                        Ok(reply)
                     })?;
-                    Ok(receipt.reply.result)
+                    answer(receipt.reply.result)
                 })
             })
             .map_err(refused)
@@ -280,7 +299,7 @@ impl SyncHost {
             Effect::Member(plan) => self.sync.author_member_access(|state| {
                 Ok((!state.controls.access_operations.contains(&operation)).then(|| plan.signed(operation)))
             })?,
-            Effect::FolderGrant(change) => {
+            Effect::FolderGrant(change) | Effect::BulkRoles(change) => {
                 self.sync.retain_controls(&change.entries)?;
                 for scope in &change.keys {
                     self.sync.publish_keys(scope)?;

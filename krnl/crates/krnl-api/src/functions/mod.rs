@@ -170,6 +170,7 @@ mod members;
 pub(crate) use members::{
     project_retired_run, project_signed_agent_retirement, project_signed_device_revocation, project_signed_removal,
     validate_leave, validate_member_access, validate_member_remove, validate_member_role, validate_removal_batch,
+    validate_role_batch,
 };
 #[cfg(test)]
 mod messages_tests;

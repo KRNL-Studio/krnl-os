@@ -168,7 +168,7 @@ impl App {
         root: krnl_identity::DeviceRoot,
     ) -> anyhow::Result<Self> {
         let profile = krnl_sync::profile::Profile::open(dir, root, store)?;
-        Ok(Self::with_store(sync_host::AppStore::profile(Arc::new(profile)), identity, ui))
+        Ok(Self::with_store(sync_host::AppStore::profile(Arc::new(profile), dir.to_owned()), identity, ui))
     }
 
     fn with_store(store: sync_host::AppStore, identity: Identity, ui: Option<PathBuf>) -> Self {

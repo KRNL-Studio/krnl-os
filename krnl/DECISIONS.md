@@ -5,6 +5,14 @@ order, the same refusals and the same results. This file lists the few places wh
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
 
+## 23 Nov 2026 · Shared bulk roles use one signed control
+
+One authority control carries the accepted role changes, scope epochs and stream
+cuts for the batch. A device either accepts the whole control or retains its
+previous roles. The authority keeps the first result, including skips. A member
+without a signed person can be skipped. Older devices must update before using
+a profile that has accepted the new control format.
+
 ## 23 Nov 2026 · Signed policy publication keeps its reply
 
 A policy command records its exact canonical arguments, path, operation ID,

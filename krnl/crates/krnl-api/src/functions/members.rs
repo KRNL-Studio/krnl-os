@@ -510,6 +510,37 @@ fn current_target(w: &Read, member_id: &str, workspace_id: &str) -> AppResult<Op
 /// refused is skipped, saying why, and the rest still change.
 // TS: hub/convex/members.ts:216
 pub fn set_role_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    role_batch(ctx, w, a, |me, target, to| set_role_for(ctx, w, me, target, to))
+}
+
+pub(crate) fn validate_role_batch<T>(
+    ctx: &Ctx,
+    w: &Write,
+    a: Value,
+    mut select: impl FnMut(&Doc, krnl_identity::Role) -> AppResult<T>,
+) -> AppResult<(Value, Vec<T>)> {
+    let mut changes = Vec::new();
+    let reply = role_batch(ctx, w, a, |me, target, to| {
+        let role = match to {
+            Role::Owner => krnl_identity::Role::Owner,
+            Role::Admin => krnl_identity::Role::Admin,
+            Role::Member => krnl_identity::Role::Member,
+            Role::Guest => krnl_identity::Role::Guest,
+        };
+        let planned = select(target, role)?;
+        apply_role_for(ctx, w, me, target, to)?;
+        changes.push(planned);
+        Ok(())
+    })?;
+    Ok((reply, changes))
+}
+
+fn role_batch(
+    ctx: &Ctx,
+    w: &Write,
+    a: Value,
+    mut change: impl FnMut(&Doc, &Doc, Role) -> AppResult<()>,
+) -> AppResult<Value> {
     let SetRoleManyArgs { workspace_id, member_ids, role: to } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
     for m in &member_ids {
@@ -527,7 +558,7 @@ pub fn set_role_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         if role(&target) == to.name() {
             return Ok(Some(format!("already {}", to.name())));
         }
-        set_role_for(ctx, w, &me, &target, to)?;
+        change(&me, &target, to)?;
         Ok(None)
     })
 }

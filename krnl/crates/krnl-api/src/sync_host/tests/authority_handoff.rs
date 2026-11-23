@@ -170,3 +170,77 @@ async fn staged_policy_receipt_finishes_before_the_restarted_endpoint_serves() {
     assert_eq!(f.ah.profile().entries().unwrap().len(), count);
     f.stop().await;
 }
+
+#[tokio::test]
+async fn sync_bulk_roles_apply_from_one_control_and_replay_the_first_result() {
+    let f = Enrolled::new().await;
+    let c = app(true);
+    let ch = SyncHost::prepare(&c).unwrap();
+    let state = f.ah.profile().state().unwrap();
+    let at = now_ms();
+    let invite =
+        krnl_sync::invite::InviteLink::new(state.workspace, &state.name, f.ah.profile().endpoint_id(), at + 120_000);
+    let following = state.follow_all(&f.ah.profile().device, at);
+    let entry = SignedEntry::sign(
+        Some(state.workspace),
+        following.parents,
+        at,
+        &krnl_identity::Body::Invite {
+            key: invite.key().public(),
+            role: Role::Member,
+            expires_ms: invite.expires_ms,
+            license: None,
+        },
+        &f.ah.profile().device,
+    );
+    let invite_entries: Vec<_> = following.merges.into_iter().chain([entry]).collect();
+    f.ah.sync.retain_controls(&invite_entries).unwrap();
+    let join = testing::join(&ch, &invite).unwrap();
+    let scope = Scope {
+        workspace: TypedRowId::new(Table::Workspaces, f.workspace.clone()).unwrap(),
+        place: Place::Project(TypedRowId::new(Table::Projects, f.project.clone()).unwrap()),
+        feature: Feature::Issues,
+        epoch: 1,
+    };
+    f.ah.admit_person(join.workspace, &join, &[scope], None, |_, _, _| Ok("fixture".into())).unwrap();
+    pull(&f.bh, &f.a_address).await;
+    let state = f.ah.profile().state().unwrap();
+    let member_id = |device| {
+        let (_, user) = state.shared_principal(&device).unwrap();
+        f.a.store.read(|r| Ok(peer_member(r, &f.workspace, user)?)).unwrap()["_id"].as_str().unwrap().to_owned()
+    };
+    let (b, c) = (member_id(f.bh.profile().device.id()), member_id(ch.profile().device.id()));
+    let args = json!({"workspaceId":f.workspace,"memberIds":[b,c,b],"role":"guest"});
+    let path = "members:setRoleMany";
+    let op = "policy-bulk-role-replay-01";
+    let prior: BTreeSet<_> = f.ah.profile().entries().unwrap().iter().map(SignedEntry::hash).collect();
+    let first = policy_call(&f.a, path, op, args.clone()).await;
+    assert_eq!(first["value"], json!({"done":2,"skipped":[]}), "{first}");
+    let entries = f.ah.profile().entries().unwrap();
+    let batches: Vec<_> = entries
+        .iter()
+        .filter(|entry| !prior.contains(&entry.hash()))
+        .filter_map(|entry| entry.open().unwrap().control)
+        .collect();
+    assert_eq!(batches.len(), 1);
+    let Control::SetMemberRoles { members, policies, .. } = &batches[0].change else {
+        panic!("bulk roles need one combined control");
+    };
+    assert_eq!(members.len(), 2);
+    assert!(policies.iter().any(|update| update.cuts.len() >= 2));
+    pull(&f.bh, &f.a_address).await;
+    for core in [&f.a, &f.b] {
+        core.store
+            .read(|r| {
+                for id in [&b, &c] {
+                    assert_eq!(r.get(Table::Members, id)?.unwrap()["role"], "guest");
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let replay = policy_call(&f.a, path, op, args).await;
+    assert_eq!(first, replay);
+    assert_eq!(entries, f.ah.profile().entries().unwrap());
+    f.stop().await;
+}

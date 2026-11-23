@@ -114,7 +114,7 @@ pub(super) fn inherited_folder_right(
     }
 }
 
-fn effective_policies(
+pub(super) fn effective_policies(
     r: &Read,
     state: &State,
     user: UserId,
@@ -186,7 +186,7 @@ fn draft_access(
             AppError::app("unavailable", "Shared agent access has no signed scope")
         );
         let levels = levels(perms)?;
-        let mut grants = app_grants(state, user).cloned().unwrap_or_else(|| original_grants(state, user));
+        let mut grants = role_grants(state, user);
         if let Some(project) = project {
             grants.projects.insert(project.to_owned(), levels);
         } else {
@@ -206,8 +206,7 @@ fn draft_role(
     let (user, role) = check_role_change(ctx, workspace, actor, args)?;
     let user = signed_user(state, &user)?;
     let before = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?.role;
-    let grants = app_grants(state, user).cloned().unwrap_or_else(|| original_grants(state, user));
-    Ok((user, (before != role).then_some(role), grants))
+    Ok((user, (before != role).then_some(role), role_grants(state, user)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -245,14 +244,23 @@ pub(super) fn plan(
     };
     let member = state.member(&user).ok_or_else(|| AppError::not_found("Member"))?;
     let after = role.unwrap_or(member.role);
-    let authority = state.controls.authority.ok_or_else(authority_unavailable)?;
-    let retains_authority_role = if member.role == Role::Owner { after == Role::Owner } else { after.can_admin() };
-    ensure!(
-        retains_authority_role || state.devices.get(&authority.device).is_none_or(|device| device.card.user != user),
-        AppError::app("unavailable", "Hand off authority before lowering its role")
-    );
+    check_authority_role(state, user, member.role, after)?;
     let policies = ctx.app.store.read(|r| effective_policies(r, state, user, after, &grants))?;
     Ok(MemberPolicy { user, role, grants, policies: policies.into_iter().map(Into::into).collect() })
+}
+
+pub(super) fn role_grants(state: &State, user: UserId) -> MemberGrants {
+    app_grants(state, user).cloned().unwrap_or_else(|| original_grants(state, user))
+}
+
+pub(super) fn check_authority_role(state: &State, user: UserId, before: Role, after: Role) -> AppResult<()> {
+    let authority = state.controls.authority.ok_or_else(authority_unavailable)?;
+    let retaining = if before == Role::Owner { after == Role::Owner } else { after.can_admin() };
+    if retaining || state.devices.get(&authority.device).is_none_or(|device| device.card.user != user) {
+        Ok(())
+    } else {
+        Err(AppError::app("unavailable", "Hand off authority before lowering its role"))
+    }
 }
 
 fn find_grant(r: &Read, member: &str, project: Option<&str>) -> AppResult<Option<Doc>> {

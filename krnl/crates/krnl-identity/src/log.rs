@@ -85,6 +85,8 @@ pub const FORMAT: u16 = 1;
 pub const CONTROL_FORMAT: u16 = 2;
 /// A permission change publishes all of its scope changes in one signed record.
 const ACCESS_FORMAT: u16 = 4;
+const BULK_ROLE_FORMAT: u16 = 5;
+const MAX_BULK_ROLES: usize = 100;
 
 /// The most entries one entry may follow. An entry follows the heads its author held, which are
 /// few even in a large team. Someone who signs more entries at once than this leaves more heads,
@@ -298,6 +300,13 @@ pub struct PolicyUpdate {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct MemberRoleChange {
+    pub user: UserId,
+    pub before: Role,
+    pub grants: MemberGrants,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Control {
     Bootstrap(Bootstrap),
     BindPrincipal {
@@ -321,23 +330,31 @@ pub enum Control {
     RetireAgent {
         member: String,
     },
+    SetMemberRoles {
+        members: Vec<MemberRoleChange>,
+        role: Role,
+        policies: Vec<PolicyUpdate>,
+        operation: Hash32,
+    },
 }
 
 impl Control {
     pub fn policies(&self) -> impl Iterator<Item = &ScopePolicy> {
         let (one, many) = match self {
             Self::SetPolicy { policy, .. } => (Some(policy), &[][..]),
-            Self::SetMemberAccess { policies, .. } => (None, policies.as_slice()),
+            Self::SetMemberAccess { policies, .. } | Self::SetMemberRoles { policies, .. } => {
+                (None, policies.as_slice())
+            }
             _ => (None, &[][..]),
         };
         one.into_iter().chain(many.iter().map(|update| &update.policy))
     }
 
     fn format(&self) -> u16 {
-        if matches!(self, Self::SetMemberAccess { .. } | Self::RetireAgent { .. }) {
-            ACCESS_FORMAT
-        } else {
-            CONTROL_FORMAT
+        match self {
+            Self::SetMemberRoles { .. } => BULK_ROLE_FORMAT,
+            Self::SetMemberAccess { .. } | Self::RetireAgent { .. } => ACCESS_FORMAT,
+            _ => CONTROL_FORMAT,
         }
     }
 }
@@ -395,18 +412,21 @@ impl Controls {
                 self.validate_policy(policy, cuts)?;
             }
             Control::SetMemberAccess { user, grants, policies, operation, .. } => {
-                ensure!(self.bindings.contains_key(user), "unbound app grant principal");
                 if let Some(operation) = operation {
                     ensure!(!self.access_operations.contains(operation), "access operation already applied");
                 }
-                for project in grants.projects.keys() {
-                    check_app_id(project, 10012)?;
+                self.validate_member_grants(*user, grants)?;
+                self.validate_policy_set(policies)?;
+            }
+            Control::SetMemberRoles { members, role, policies, operation } => {
+                ensure!((1..=MAX_BULK_ROLES).contains(&members.len()), "invalid role batch length");
+                ensure!(!self.access_operations.contains(operation), "access operation already applied");
+                let mut seen = BTreeSet::new();
+                for member in members {
+                    ensure!(seen.insert(member.user) && member.before != *role, "invalid member role change");
+                    self.validate_member_grants(member.user, &member.grants)?;
                 }
-                let mut addresses = BTreeSet::new();
-                for PolicyUpdate { policy, cuts } in policies {
-                    ensure!(addresses.insert(&policy.address), "duplicate scope policy");
-                    self.validate_policy(policy, cuts)?;
-                }
+                self.validate_policy_set(policies)?;
             }
             Control::RetireAgent { member } => {
                 check_app_id(member, 10009)?;
@@ -426,6 +446,23 @@ impl Controls {
                     "invalid baseline batch pin"
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn validate_member_grants(&self, user: UserId, grants: &MemberGrants) -> Result<()> {
+        ensure!(self.bindings.contains_key(&user), "unbound app grant principal");
+        for project in grants.projects.keys() {
+            check_app_id(project, 10012)?;
+        }
+        Ok(())
+    }
+
+    fn validate_policy_set(&self, policies: &[PolicyUpdate]) -> Result<()> {
+        let mut addresses = BTreeSet::new();
+        for PolicyUpdate { policy, cuts } in policies {
+            ensure!(addresses.insert(&policy.address), "duplicate scope policy");
+            self.validate_policy(policy, cuts)?;
         }
         Ok(())
     }
@@ -531,10 +568,14 @@ impl Controls {
             Control::SetMemberAccess { user, grants, policies, operation, .. } => {
                 self.access_operations.extend(*operation);
                 self.member_grants.insert(*user, (admissions[user], grants.clone()));
-                for PolicyUpdate { policy, cuts } in policies {
-                    let scope_admissions = policy.grants.keys().map(|user| (*user, admissions[user])).collect();
-                    self.apply_policy(policy, cuts, scope_admissions);
+                self.apply_policy_set(policies, &admissions);
+            }
+            Control::SetMemberRoles { members, policies, operation, .. } => {
+                self.access_operations.insert(*operation);
+                for member in members {
+                    self.member_grants.insert(member.user, (admissions[&member.user], member.grants.clone()));
                 }
+                self.apply_policy_set(policies, &admissions);
             }
             Control::RetireAgent { member } => {
                 self.retired_agents.insert(member.clone(), hash);
@@ -546,6 +587,13 @@ impl Controls {
             Control::ResolveStream(cut) => {
                 self.cuts.insert(cut.stream.clone(), cut.clone());
             }
+        }
+    }
+
+    fn apply_policy_set(&mut self, policies: &[PolicyUpdate], admissions: &BTreeMap<UserId, Hash32>) {
+        for PolicyUpdate { policy, cuts } in policies {
+            let scope_admissions = policy.grants.keys().map(|user| (*user, admissions[user])).collect();
+            self.apply_policy(policy, cuts, scope_admissions);
         }
     }
 
@@ -830,7 +878,7 @@ impl SignedEntry {
     fn verified(&self) -> Result<Wire> {
         let wire: Wire = postcard::from_bytes(&self.bytes)?;
         wire.signer.key().verify(Domain::LogEntry, &self.bytes, &self.sig)?;
-        if matches!(wire.format, CONTROL_FORMAT | ACCESS_FORMAT) {
+        if matches!(wire.format, CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT) {
             ensure!(postcard::to_stdvec(&wire)? == self.bytes, "noncanonical control envelope");
         }
         Ok(wire)
@@ -845,13 +893,20 @@ impl SignedEntry {
             return Err(anyhow!("an entry naming a parent twice"));
         }
         let (body, control) = match wire.format {
-            CONTROL_FORMAT | ACCESS_FORMAT => {
+            CONTROL_FORMAT | ACCESS_FORMAT | BULK_ROLE_FORMAT => {
                 let control: ControlRecord = postcard::from_bytes(&wire.body)?;
                 ensure!(control.change.format() == wire.format, "control is in the wrong format");
                 ensure!(postcard::to_stdvec(&control)? == wire.body, "noncanonical control body");
                 let body = match &control.change {
                     Control::SetMemberAccess { user, role: Some(role), .. } => {
                         Body::SetRole { user: *user, role: *role }
+                    }
+                    // Mark this as a membership change for callers that only need to
+                    // distinguish role changes from merges. Replay uses the whole control.
+                    Control::SetMemberRoles { members, role, .. } => {
+                        let first = members.first().context("empty signed role batch")?;
+                        ensure!(members.len() <= MAX_BULK_ROLES, "signed role batch exceeds member limit");
+                        Body::SetRole { user: first.user, role: *role }
                     }
                     _ => Body::Merge,
                 };
@@ -1241,7 +1296,7 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
 fn is_access_role(entry: &Entry) -> bool {
     matches!(
         entry.control.as_ref().map(|control| &control.change),
-        Some(Control::SetMemberAccess { role: Some(_), .. })
+        Some(Control::SetMemberAccess { role: Some(_), .. } | Control::SetMemberRoles { .. })
     )
 }
 
@@ -1276,16 +1331,16 @@ fn settle_membership(graph: &mut Graph<'_>) -> (Run, BTreeMap<Hash32, String>) {
                 continue;
             }
             stood.insert(*r);
-            let target = graph.target(r).expect("a candidate");
-            for e in graph.concurrent_by(&target, r) {
-                // Spared: an entry by someone of strictly higher standing, and the other half of a
-                // pair, which takes effect too. Anything else by the person or device losing rights
-                // is void, at equal standing too: who comes first among equals rests on times an
-                // author chooses, so it decides nothing.
-                let spared = graph.higher(&e, r) || graph.partners.get(r).is_some_and(|p| p.contains(&e));
-                if !spared && graph.voids(&target, &e) {
-                    let why = format!("void: concurrent with {} taking its author's rights away", r.short());
-                    voided.entry(e).or_insert(why);
+            for target in graph.targets(r) {
+                for e in graph.concurrent_by(&target, r) {
+                    // Spared: an entry by someone of strictly higher standing, and the other half
+                    // of a pair, which takes effect too. Anything else by the person or device
+                    // losing rights is void, at equal standing too.
+                    let spared = graph.higher(&e, r) || graph.partners.get(r).is_some_and(|p| p.contains(&e));
+                    if !spared && graph.voids(&target, &e) {
+                        let why = format!("void: concurrent with {} taking its author's rights away", r.short());
+                        voided.entry(e).or_insert(why);
+                    }
                 }
             }
         }
@@ -1445,7 +1500,7 @@ impl<'a> Graph<'a> {
     /// Ranks the entries that may take rights away, from how each author stood in the log as they
     /// had seen it, and finds the pairs among them.
     fn rank(&mut self) {
-        let candidates: Vec<Hash32> = self.order.iter().filter(|h| self.target(h).is_some()).copied().collect();
+        let candidates: Vec<Hash32> = self.order.iter().filter(|h| self.targets(h).next().is_some()).copied().collect();
         for h in &candidates {
             let (standing, takes) = self.standing_of(h);
             self.standing.insert(*h, standing);
@@ -1496,9 +1551,15 @@ impl<'a> Graph<'a> {
             Some(m) => Standing { user, role: m.role, since: Some(m.since()) },
             None => Standing { user: None, role: Role::Guest, since: None },
         };
-        let takes = match &self.opened[h].body {
-            Body::SetRole { user, role } => run.state.member(user).is_some_and(|m| *role > m.role),
-            _ => true,
+        let entry = &self.opened[h];
+        let takes = match entry.control.as_ref().map(|record| &record.change) {
+            Some(Control::SetMemberRoles { members, role, .. }) => members.iter().any(|change| {
+                *role > change.before && run.state.member(&change.user).is_some_and(|m| m.role == change.before)
+            }),
+            _ => match entry.body {
+                Body::SetRole { user, role } => run.state.member(&user).is_some_and(|m| role > m.role),
+                _ => true,
+            },
         };
         (standing, takes)
     }
@@ -1564,7 +1625,6 @@ impl<'a> Graph<'a> {
     /// each other. Both take effect, so neither the times they claim nor which is checked first
     /// picks one. A device's removal and what it cuts off are no pair (see `cuts_off`).
     fn pair(&self, a: &Hash32, b: &Hash32) -> bool {
-        let (Some(ta), Some(tb)) = (self.target(a), self.target(b)) else { return false };
         !self.cuts_off(a, b)
             && !self.cuts_off(b, a)
             && self.takes.contains(a)
@@ -1572,10 +1632,8 @@ impl<'a> Graph<'a> {
             && self.concurrent(a, b)
             && !self.higher(a, b)
             && !self.higher(b, a)
-            && self.by(&ta, b)
-            && self.voids(&ta, b)
-            && self.by(&tb, a)
-            && self.voids(&tb, a)
+            && self.targets(a).any(|target| self.by(&target, b) && self.voids(&target, b))
+            && self.targets(b).any(|target| self.by(&target, a) && self.voids(&target, a))
     }
 
     fn sound(&self, h: &Hash32) -> Result<()> {
@@ -1587,13 +1645,22 @@ impl<'a> Graph<'a> {
     }
 
     /// Whose rights entry `r` may take away, if it is a removal or a role change.
-    fn target(&self, r: &Hash32) -> Option<Target> {
-        match &self.opened[r].body {
-            Body::Remove { user, .. } => Some(Target::Removed(*user)),
-            Body::SetRole { user, .. } => Some(Target::Lowered(*user)),
-            Body::RemoveDevice { device, .. } => Some(Target::Device(*device)),
-            _ => None,
-        }
+    fn targets(&self, r: &Hash32) -> impl Iterator<Item = Target> + '_ {
+        let entry = &self.opened[r];
+        let (one, members, role) = match entry.control.as_ref().map(|record| &record.change) {
+            Some(Control::SetMemberRoles { members, role, .. }) => (None, members.as_slice(), *role),
+            _ => {
+                let target = match entry.body {
+                    Body::Remove { user, .. } => Some(Target::Removed(user)),
+                    Body::SetRole { user, .. } => Some(Target::Lowered(user)),
+                    Body::RemoveDevice { device, .. } => Some(Target::Device(device)),
+                    _ => None,
+                };
+                (target, &[][..], Role::Guest)
+            }
+        };
+        one.into_iter()
+            .chain(members.iter().filter(move |change| change.before < role).map(|change| Target::Lowered(change.user)))
     }
 
     /// Whether the person or device `target` names signed entry `e`.
@@ -1660,7 +1727,7 @@ impl<'a> Graph<'a> {
 
 /// What one entry took away: a person's record as it was before, and the devices it removed.
 struct Taken {
-    member: Option<(UserId, Member)>,
+    members: Vec<(UserId, Member)>,
     devices: Vec<DeviceId>,
 }
 
@@ -1691,7 +1758,7 @@ impl Run {
         let mut state = self.state.clone();
         for p in &undid {
             let taken = &self.before[p];
-            if let Some((user, m)) = &taken.member {
+            for (user, m) in &taken.members {
                 state.members.insert(*user, m.clone());
             }
             for d in &taken.devices {
@@ -1831,36 +1898,59 @@ impl Run {
                 if !admin {
                     return Err(anyhow!("a role change by someone who was not an owner or admin where they wrote it"));
                 }
-                let before = state.member(target).ok_or_else(|| anyhow!("a role change for someone not in"))?.clone();
-                let from = before.role;
-                if (*to == Role::Owner || from == Role::Owner) && !owner {
-                    return Err(anyhow!("only an owner makes or unmakes owners"));
+                let mut previous = Vec::new();
+                let mut seen = BTreeSet::new();
+                let changes = match entry.control.as_ref().map(|record| &record.change) {
+                    Some(Control::SetMemberRoles { members, .. }) => members.as_slice(),
+                    _ => &[],
+                };
+                let mut remember = |target, expected: Option<Role>| {
+                    let before = state.member(&target).context("a role change for someone not in")?;
+                    ensure!(seen.insert(target), "a role change names the same person twice");
+                    ensure!(expected.is_none_or(|role| before.role == role), "a role change has a stale base");
+                    ensure!(
+                        (*to != Role::Owner && before.role != Role::Owner) || owner,
+                        "only an owner makes or unmakes owners"
+                    );
+                    ensure!(before.role != *to, "a role change to the role they have");
+                    previous.push((target, before.clone()));
+                    Ok(())
+                };
+                if changes.is_empty() {
+                    remember(*target, None)?;
+                } else {
+                    for change in changes {
+                        remember(change.user, Some(change.before))?;
+                    }
                 }
-                if from == *to {
-                    return Err(anyhow!("a role change to the role they have"));
-                }
-                if from == Role::Owner && state.owners().count() == 1 {
+                if *to != Role::Owner
+                    && previous.iter().any(|(_, member)| member.role == Role::Owner)
+                    && state.owners().all(|member| seen.contains(&member.card.user))
+                {
                     if !undid.is_empty() {
                         // A pair that together would leave no owner: neither half takes effect.
                         self.fell.extend(undid.iter().copied().chain([*hash]));
                     }
                     return Err(anyhow!("the last owner cannot stop being one"));
                 }
-                let member = state.members.get_mut(target).expect("checked above");
-                member.role = *to;
-                member.owner_since = match (from, *to) {
-                    (Role::Owner, Role::Owner) => member.owner_since,
-                    (_, Role::Owner) => Some(*hash),
-                    _ => None,
-                };
-                member.admin_since = match (from.can_admin(), to.can_admin()) {
-                    (true, true) => member.admin_since,
-                    (false, true) => Some(*hash),
-                    (_, false) => None,
-                };
-                if to > &from {
+                let mut lowered = Vec::new();
+                for (target, before) in previous {
+                    let member = state.members.get_mut(&target).expect("checked above");
+                    let from = before.role;
+                    member.role = *to;
+                    member.owner_since = (*to == Role::Owner).then_some(*hash);
+                    member.admin_since = match (from.can_admin(), to.can_admin()) {
+                        (true, true) => member.admin_since,
+                        (false, true) => Some(*hash),
+                        (_, false) => None,
+                    };
+                    if *to > from {
+                        lowered.push((target, before));
+                    }
+                }
+                if !lowered.is_empty() {
                     self.took.insert(*hash);
-                    self.before.insert(*hash, Taken { member: Some((*target, before)), devices: vec![] });
+                    self.before.insert(*hash, Taken { members: lowered, devices: vec![] });
                 }
             }
             // TS: hub/convex/members.ts:285 (removeMemberFor), :296 (leave)
@@ -1893,7 +1983,7 @@ impl Run {
                 state.removals.entry(*target).or_default().push(*hash);
                 keep_cuts(state, cuts, *hash);
                 self.took.insert(*hash);
-                self.before.insert(*hash, Taken { member: Some((*target, removed)), devices: gone });
+                self.before.insert(*hash, Taken { members: vec![(*target, removed)], devices: gone });
             }
             // Two of a person's devices that remove each other at once are a pair (see
             // `Graph::pair`), so both go: neither can be told from a thief, and the person still
@@ -1916,7 +2006,7 @@ impl Run {
                 gone.removed_by = Some(*hash);
                 keep_cuts(state, cuts, *hash);
                 self.took.insert(*hash);
-                self.before.insert(*hash, Taken { member: None, devices: vec![*device] });
+                self.before.insert(*hash, Taken { members: vec![], devices: vec![*device] });
             }
             Body::Unknown { must_update } => {
                 state.unknown.push(*hash);
@@ -2057,6 +2147,16 @@ fn control_admissions(
         Control::SetMemberAccess { user, policies, .. } => {
             let member = state.member(user).context("app grant does not follow a live admission")?;
             admissions.insert(*user, member.admitted_by);
+            for PolicyUpdate { policy, cuts } in policies {
+                admissions.extend(policy_admissions(state, controls, policy, cuts)?);
+            }
+        }
+        Control::SetMemberRoles { members, policies, .. } => {
+            for change in members {
+                let member = state.member(&change.user).context("role batch does not follow a live admission")?;
+                ensure!(member.role == change.before, "role batch does not follow the signed previous role");
+                admissions.insert(change.user, member.admitted_by);
+            }
             for PolicyUpdate { policy, cuts } in policies {
                 admissions.extend(policy_admissions(state, controls, policy, cuts)?);
             }
@@ -3509,6 +3609,64 @@ mod control_tests {
         assert_eq!(state.member(&editor.keys.id()).unwrap().role, Role::Guest);
         assert_eq!(state.scope_right(&editor.device.id(), &first.address, 2), Some(ScopeRight::View));
         assert_eq!(state.controls.cuts.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_cut_does_not_apply_any_role_in_a_signed_batch() {
+        let owner = person("Owner");
+        let left = person("Left");
+        let right = person("Right");
+        let mut log = Log::new(&owner);
+        let genesis = log.ws.0;
+        let boot = control(&mut log, &owner, genesis, bootstrap(&owner));
+        log.admit_after(vec![boot], 5_000, &owner, &left, Role::Member);
+        log.admit(&owner, &right, Role::Member);
+        let bound = control(&mut log, &owner, boot, bind(&left, USER));
+        let bound = control(&mut log, &owner, bound, bind(&right, OTHER_USER));
+        let mut first = policy(&left, ScopeRight::Edit, 1);
+        first.grants.insert(right.keys.id(), ScopeRight::Edit);
+        let original = control(&mut log, &owner, bound, Control::SetPolicy { policy: first.clone(), cuts: vec![] });
+        let mut next = first.clone();
+        next.epoch = 2;
+        for grant in next.grants.values_mut() {
+            *grant = ScopeRight::View;
+        }
+        let members = [&left, &right]
+            .map(|person| MemberRoleChange {
+                user: person.keys.id(),
+                before: Role::Member,
+                grants: MemberGrants::default(),
+            })
+            .to_vec();
+        let cut = |person: &Person| ScopeCut {
+            stream: CutStream { address: first.address.clone(), epoch: 1, device: person.device.id() },
+            sequence: 0,
+            head: Hash32([0; 32]),
+        };
+        let change = |cuts| Control::SetMemberRoles {
+            members: members.clone(),
+            role: Role::Guest,
+            policies: vec![PolicyUpdate { policy: next.clone(), cuts }],
+            operation: Hash32([1; 32]),
+        };
+        let invalid = control(&mut log, &owner, original, change(vec![cut(&left)]));
+        let state = log.state();
+        assert!(state.refused.iter().any(|(hash, why)| *hash == invalid && why.contains("signed cut")));
+        for person in [&left, &right] {
+            assert_eq!(state.member(&person.keys.id()).unwrap().role, Role::Member);
+            assert_eq!(state.scope_right(&person.device.id(), &first.address, 1), Some(ScopeRight::Edit));
+        }
+
+        let valid = control(&mut log, &owner, original, change(vec![cut(&left), cut(&right)]));
+        for _ in 0..2 {
+            let state = log.state();
+            assert_eq!(state.controls.head, Some(valid));
+            for person in [&left, &right] {
+                assert_eq!(state.member(&person.keys.id()).unwrap().role, Role::Guest);
+                assert_eq!(state.scope_right(&person.device.id(), &first.address, 2), Some(ScopeRight::View));
+            }
+            log.entries.reverse();
+        }
     }
 
     #[test]
