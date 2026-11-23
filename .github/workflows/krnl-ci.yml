@@ -250,16 +250,18 @@ jobs:
           fi
           grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
 
-  # The Mac app is built from this job's runner until it is signed. A Mac minute costs twenty Linux
-  # minutes, so it builds and tests once, without clippy. Blacksmith's M4 runner, like the Linux jobs.
-  mac:
-    name: mac (build, test)
+  mac-tests:
+    name: mac test (${{ matrix.part }})
     # Every night on main, on demand, and on a pull request labelled "mac windows".
     if: >-
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
       (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
     runs-on: blacksmith-6vcpu-macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [api-lib-1, api-lib-2, api-lib-3, api-lib-4, workspace, desktop-and-api-targets]
     defaults:
       run:
         working-directory: krnl
@@ -277,12 +279,62 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
+          shared-key: mac-${{ startsWith(matrix.part, 'api-lib-') && 'api-lib' || matrix.part }}
+          # The API shards compile the same target. One of them saves their shared cache.
+          save-if: ${{ !startsWith(matrix.part, 'api-lib-') || matrix.part == 'api-lib-1' }}
       - name: Stand in for the built UI
+        if: matrix.part == 'desktop-and-api-targets'
         run: mkdir -p ../hub/dist-desktop
       - name: Build, the desktop app included
+        if: matrix.part == 'desktop-and-api-targets'
         run: cargo build --workspace --locked
-      - name: Test
-        run: cargo test --workspace --exclude krnl-desktop --locked
+      - name: Test partition
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          case "$PART" in
+            api-lib-[1-4])
+              shard=${PART##*-}
+              listed=$(cargo test -p krnl-api --lib --locked -- --list)
+              names=()
+              # The system Bash on macOS has no mapfile. Interleave module neighbours as on Linux.
+              while IFS= read -r name; do
+                names+=("$name")
+              done < <(awk -v shard="$shard" '/: test$/ {
+                if ((n++ % 4) + 1 == shard) {
+                  sub(/: test$/, "")
+                  print
+                }
+              }' <<< "$listed")
+              if (( ${#names[@]} == 0 )); then
+                echo "No API library tests discovered for shard $shard" >&2
+                exit 1
+              fi
+              cargo test -p krnl-api --lib --locked -- --exact "${names[@]}"
+              ;;
+            workspace)
+              cargo test --workspace --exclude krnl-desktop --exclude krnl-api --locked --no-fail-fast
+              ;;
+            desktop-and-api-targets)
+              result=0
+              cargo test -p krnl-api --bins --test '*' --locked --no-fail-fast || result=$?
+              cargo test -p krnl-api --doc --locked || result=$?
+              exit "$result"
+              ;;
+            *) exit 2 ;;
+          esac
+
+  mac:
+    name: mac (build, test)
+    # A skipped matrix means the event did not request the Mac check.
+    if: ${{ always() && needs.mac-tests.result != 'skipped' }}
+    needs: mac-tests
+    runs-on: blacksmith-2vcpu-ubuntu-2604
+    steps:
+      - name: Require all Mac partitions
+        env:
+          TESTS: ${{ needs.mac-tests.result }}
+        run: test "$TESTS" = success
 
   # We build no Windows-only features, but the workspace keeps compiling here so Windows pull
   # requests can land.
