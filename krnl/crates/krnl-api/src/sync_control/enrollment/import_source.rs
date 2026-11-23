@@ -12,6 +12,13 @@ use krnl_store::{
     Read,
 };
 use krnl_sync::profile::welcome_v2::common_baseline_row;
+use serde_json::Value;
+
+pub(super) fn portable_native_member(doc: &krnl_store::Doc) -> bool {
+    matches!(doc.get("kind").and_then(Value::as_str), Some("human" | "agent"))
+        && matches!(doc.get("role").and_then(Value::as_str), Some("owner" | "admin" | "member" | "guest"))
+        && doc.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
+}
 
 pub(super) fn verified_origin(read: &Read<'_>, workspace: &TypedRowId, token: &str) -> Result<Option<ImportOrigin>> {
     let origin = workspace_origin(read, workspace.id())?;

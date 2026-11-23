@@ -1,4 +1,4 @@
-//! Advertise local imported files that predate capture, and fetch scoped files
+//! Advertise native and imported files that predate capture, and fetch scoped files
 //! needed by any replica’s already admitted attachment claims.
 
 use anyhow::{Context, Result};
@@ -151,7 +151,7 @@ impl SyncHost {
     pub(super) fn publish_imported_seed_attachments(&self) -> Result<bool> {
         let store = &self.profile.store;
         let Some((workspace, rows)) = store.read(|r| {
-            let Some(manifest) = active_sync_manifest(r)?.filter(|manifest| manifest.import.is_some()) else {
+            let Some(manifest) = active_sync_manifest(r)? else {
                 return Ok(None);
             };
             let done = r

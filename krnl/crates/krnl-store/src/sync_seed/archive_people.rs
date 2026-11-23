@@ -23,7 +23,14 @@ impl BaselineManifestV2 {
         pages: Vec<[u8; 32]>,
         people: Vec<ArchivePersonPin>,
     ) -> Result<Self> {
-        let manifest = Self { format: ARCHIVE_PEOPLE_FORMAT, workspace, import: Some(import), pages, people };
+        let manifest = Self {
+            format: ARCHIVE_PEOPLE_FORMAT,
+            workspace,
+            import: Some(import),
+            pages,
+            people,
+            native_users: vec![],
+        };
         manifest.validate()?;
         Ok(manifest)
     }
