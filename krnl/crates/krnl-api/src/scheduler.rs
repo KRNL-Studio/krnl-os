@@ -545,6 +545,9 @@ pub(crate) fn run_periodic(app: &Arc<App>) {
     if let Err(e) = app.store.write(crate::attachments::cleanup_expired_uploads) {
         tracing::error!("[jobs] upload cleanup failed: {e:#}");
     }
+    if let Err(e) = app.store.write(crate::attachments::cleanup_finished_upload_chunks) {
+        tracing::error!("[jobs] finished upload staging cleanup failed: {e:#}");
+    }
     // TS: hub/server/handler.ts:421. The file sweep is first in PERIODIC and runs before due jobs.
     let (before_due, after_due) = functions::PERIODIC.split_at(1);
     run_periodic_jobs(app, before_due);

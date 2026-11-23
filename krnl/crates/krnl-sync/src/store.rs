@@ -290,6 +290,7 @@ fn v2_payload_chunk(
 pub struct SyncDb {
     db: Mutex<rusqlite::Connection>,
     capture_generation: AtomicU64,
+    data_version: AtomicU64,
     capture_commit: RwLock<()>,
 }
 
@@ -319,11 +320,29 @@ impl SyncDb {
         )
         .context("opening the sync database")?;
         db.execute_batch(V2_STORE_SCHEMA).context("opening native v2 sync history")?;
-        Ok(SyncDb { db: Mutex::new(db), capture_generation: AtomicU64::new(0), capture_commit: RwLock::new(()) })
+        let data_version = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        Ok(SyncDb {
+            db: Mutex::new(db),
+            capture_generation: AtomicU64::new(0),
+            data_version: AtomicU64::new(data_version),
+            capture_commit: RwLock::new(()),
+        })
     }
 
     pub(crate) fn capture_generation(&self) -> u64 {
         self.capture_generation.load(Ordering::Acquire)
+    }
+
+    /// Preserve recovery's fresh view if another connection changed the file. This connection's
+    /// own control writes use the normal capture generation fence.
+    pub(crate) fn observe_external_changes(&self) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let version = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        let changed = self.data_version.load(Ordering::Relaxed) != version;
+        self.publish_capture_change(changed, || {
+            self.data_version.store(version, Ordering::Relaxed);
+            Ok(())
+        })
     }
 
     /// Only a durable control change competes with the local capture commit.
@@ -425,6 +444,18 @@ impl SyncDb {
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare("select body from entries")?;
         let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| Ok(postcard::from_bytes(&b?)?)).collect()
+    }
+
+    /// Pre-v2 rows must be checked and indexed once before they can be sent to peers.
+    pub(crate) fn unindexed_v2_controls(&self) -> Result<Vec<SignedEntry>> {
+        let route = V2HistoryRoute::Control.encoded()?;
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare_cached(
+            "select e.body from entries e where not exists
+             (select 1 from v2_history h where h.route = ?1 and h.hash = e.hash)",
+        )?;
+        let rows = stmt.query_map([route], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|b| Ok(postcard::from_bytes(&b?)?)).collect()
     }
 
