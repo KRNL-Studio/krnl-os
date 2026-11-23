@@ -55,6 +55,7 @@ class Peer:
             "HOME": str(self.profile), "TMPDIR": str(self.profile),
             "PATH": "/usr/bin:/bin", "KRNL_SYNC_ROLLOUT": "1",
             "RUST_LOG": ("warn,krnl_store::schema=info,krnl_api::sync_control=debug,krnl_sync::net::framing=debug,"
+                         "krnl_api::sync_host::blobs=debug,"
                          "iroh::_events::path::selected=debug"),
         }
         if self.relay:
