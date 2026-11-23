@@ -30,7 +30,12 @@ pub(super) fn is_extra_member(state: &State, row: &BaselineRowV2) -> bool {
 
 pub(super) fn validate_member(manifest: &BaselineManifestV2, pin: &WelcomeV2, row: &BaselineRowV2) -> Result<()> {
     ensure!(row.origin == BaselineOriginV2::Legacy, "native display member must have a native origin");
-    super::validate_historical_member(&pin.workspace_row, row, |user| Ok(manifest.carries_native_user(user)))
+    super::import_people::validate_display_member(
+        &pin.workspace_row,
+        row,
+        |user| Ok(manifest.carries_native_user(user)),
+        true,
+    )
 }
 
 pub(crate) fn complete(read: &Read<'_>, pin: &WelcomeV2) -> Result<()> {
