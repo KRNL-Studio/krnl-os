@@ -88,8 +88,9 @@ class ScaleCore(Core):
         self.profile.mkdir(exist_ok=True)
         command = [self._binary, "--db", self.db, "--key-hex", self._key, "--device-root-hex", self.device_root,
                    "--port", "0", "--name", f"Scale {self.name}", "--email", f"{self.name}@example.test"]
+        # A local seeder can submit a year's mutations inside one rate-limit window.
         env = {"PATH": os.defpath, "HOME": str(self.profile), "TMPDIR": str(self.profile),
-               "KRNL_SYNC_ROLLOUT": "1", "ATLAS_RPC_LIMIT": "20000", "RUST_LOG": "warn"}
+               "KRNL_SYNC_ROLLOUT": "1", "ATLAS_RPC_LIMIT": "1000000", "RUST_LOG": "warn"}
         if self.fsync_probe:
             library_variable = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
             env[library_variable] = str(self.fsync_probe)
