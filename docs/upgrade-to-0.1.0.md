@@ -14,4 +14,9 @@ Each desktop profile stays on one device. Device sync and backup are planned for
 2. Copy the archive to the destination device. Quit KRNL OS there, then launch the desktop app with `--import /path/to/workspace.jsonl.gz --as you@example.com`. Use your email address from the workspace.
 3. Open the imported workspace. The import creates a local workspace from the archive at the time of export.
 
-For work already on a desktop profile, **Settings → Export workspace** gives an admin a ZIP of the workspace's readable data and files. The desktop importer reads the hosted import archive format. Use the ZIP to take files and documents with you.
+## Take files and documents from a desktop profile
+
+1. As a workspace admin, choose **Settings → Export workspace**. Copy the ZIP to the destination device and extract it.
+2. In the destination workspace, open **Docs** and choose **Import document** to bring in a Markdown page. Add the attachments you need from the extracted files.
+
+This copies individual documents and files. The whole-workspace importer reads the hosted archive format described above.
