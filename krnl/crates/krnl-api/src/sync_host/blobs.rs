@@ -275,7 +275,12 @@ impl SyncHost {
                 continue;
             }
             let id = TypedRowId::new(Table::Storage, spec.storage_id.clone())?;
-            let current = store.read(|r| attachment_route(r, state, &self.profile.device.id(), workspace, &id))?;
+            let current = store.read(|r| {
+                if storage::sync_blob_discarding(r, id.id())? {
+                    return Ok(None);
+                }
+                attachment_route(r, state, &self.profile.device.id(), workspace, &id)
+            })?;
             let keep = match (&spec.route, current) {
                 (Some(old), Some(current)) => *old == current,
                 (None, Some(current)) => {
@@ -293,7 +298,7 @@ impl SyncHost {
                 (_, None) => false,
             };
             if !keep {
-                store.write(|w| storage::discard_sync_blob(w, &spec))?;
+                storage::discard_sync_blob(store, &spec)?;
             }
         }
         Ok(())
@@ -380,16 +385,11 @@ impl Policy {
         }
         // Keep the final verified part durable even if publication runs out of space.
         let started = std::time::Instant::now();
-        let published = store.write_tracked(|w| {
+        let candidate = storage::prepare_sync_blob(store, &spec)?;
+        let (progress, writes) = store.write_tracked(|w| {
             live_attachment_claim(w, &state, blob)?;
-            storage::publish_sync_blob(w, &app, &spec, storage::Limits::default())
-        });
-        if published.as_ref().err().is_some_and(|error| error.is::<SyncBlobDigestMismatch>()) {
-            // No per-part signature names the expected bytes. Discard the entire
-            // bad candidate and let another attempt start with the signed digest.
-            store.write(|w| storage::discard_sync_blob(w, &spec))?;
-        }
-        let (progress, writes) = published?;
+            storage::publish_sync_blob(w, &app, &spec, &candidate, storage::Limits::default())
+        })?;
         tracing::debug!(bytes = spec.size, elapsed_ms = started.elapsed().as_millis(), "verified attachment published");
         scheduler::announce(&app, &writes);
         Ok(progress)
