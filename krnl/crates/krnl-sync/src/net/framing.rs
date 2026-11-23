@@ -1,7 +1,7 @@
 //! V2 pull rounds and explicitly bounded join/pair exchanges. The host owns policy, admission,
 //! receipts, and application of signed records. Iroh supplies authenticated endpoint identities.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -501,16 +501,16 @@ impl Transport {
         channel: &mut Channel,
         lease: &Arc<RoundLease>,
         remote: EndpointId,
-        target: &Target,
+        targets: &[Target],
         sent: u16,
-        pending: &mut Vec<V2Cursor>,
+        pending: &mut Vec<(usize, V2Cursor)>,
     ) -> Result<()> {
         let mut expected = sent - pending.len() as u16;
-        let mut latest = None;
+        let mut latest = BTreeMap::new();
         let read = async {
-            for cursor in pending.drain(..) {
+            for (route, cursor) in pending.drain(..) {
                 channel.read_ack(expected).await?;
-                latest = Some(cursor);
+                latest.insert(route, cursor);
                 expected += 1;
             }
             Ok(())
@@ -518,9 +518,16 @@ impl Transport {
         .await;
         // Preserve the acknowledged prefix even if the peer closed before the
         // final ACK. Unacknowledged records replay from their durable receipt.
-        if let Some(cursor) = latest {
-            let target = target.clone();
-            self.blocking(Some(lease), move |t| t.ack(remote, &target, Some(cursor))).await?;
+        if !latest.is_empty() {
+            let acknowledged =
+                latest.into_iter().map(|(route, cursor)| (targets[route].clone(), cursor)).collect::<Vec<_>>();
+            self.blocking(Some(lease), move |t| {
+                for (target, cursor) in acknowledged {
+                    t.ack(remote, &target, Some(cursor))?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         read
     }
@@ -651,10 +658,10 @@ impl Transport {
         let Packet::Open { request, staged } = channel.read().await? else { bail!("expected v2 page request") };
         request.validate()?;
         let PageRequest { mut targets, start_at } = request;
-        // Complete records from one stream can share an ACK window. `next`
-        // still rechecks the recipient's current signed authority for each one.
-        let single_history =
-            matches!(targets.as_slice(), [Target::History(V2HistoryRoute::Control | V2HistoryRoute::Batch(_))]);
+        // Scope inventory may announce several authors' batch streams. Keep
+        // their cursors distinct and check signed authority for each frame.
+        let all_batches = targets.iter().all(|target| matches!(target, Target::History(V2HistoryRoute::Batch(_))));
+        let window_history = all_batches || matches!(targets.as_slice(), [Target::History(V2HistoryRoute::Control)]);
         let mut pending_acks = Vec::new();
         let mut exhausted = vec![false; targets.len()];
         let mut cursors = vec![None; targets.len()];
@@ -674,18 +681,20 @@ impl Transport {
                     // Anchor each batch page before prefetch. If fetching its
                     // next item stalls, at least this first ACK is durable.
                     let anchor = committed == 0 && matches!(target, Target::History(V2HistoryRoute::Batch(_)));
-                    let windowed = single_history
+                    let windowed = window_history
                         && !anchor
                         && matches!(&item, PageItem::Chunk(chunk) if chunk.offset == 0
                             && chunk.total == chunk.bytes.len() && chunk.total <= ACK_WINDOW_FRAME_BYTES);
                     if !windowed && !pending_acks.is_empty() {
-                        self.flush_acks(&mut channel, lease, remote, &target, committed, &mut pending_acks).await?;
+                        self.flush_acks(&mut channel, lease, remote, &targets, committed, &mut pending_acks).await?;
+                        let recheck = target.clone();
+                        self.blocking(Some(lease), move |t| t.authorize(remote, Direction::Send, &recheck)).await?;
                     }
                     let progress = progress(&mut targets[index], &item);
                     cursors[index] = progress.cursor;
                     channel.write(Packet::Data { route: index as u16, item }).await?;
                     if windowed {
-                        pending_acks.push(progress.cursor.expect("a complete frame advances its cursor"));
+                        pending_acks.push((index, progress.cursor.expect("a complete frame advances its cursor")));
                     } else {
                         ensure!(
                             matches!(channel.read().await?, Packet::Ack(n) if n == committed),
@@ -695,8 +704,7 @@ impl Transport {
                     }
                     committed += 1;
                     if pending_acks.len() == ACK_WINDOW {
-                        self.flush_acks(&mut channel, lease, remote, &targets[index], committed, &mut pending_acks)
-                            .await?;
+                        self.flush_acks(&mut channel, lease, remote, &targets, committed, &mut pending_acks).await?;
                     }
                     if progress.partial {
                         continue;
@@ -712,7 +720,7 @@ impl Transport {
             index = (index + 1) % targets.len();
         }
         if !pending_acks.is_empty() {
-            self.flush_acks(&mut channel, lease, remote, &targets[0], committed, &mut pending_acks).await?;
+            self.flush_acks(&mut channel, lease, remote, &targets, committed, &mut pending_acks).await?;
         }
         channel.write(Packet::End(Continuation { more: active != 0, next_route: index as u16, committed })).await?;
         channel.send.finish()?;
@@ -1195,15 +1203,27 @@ mod tests {
 
     #[tokio::test]
     async fn complete_controls_can_cross_the_wire_before_the_first_ack() {
-        check_ack_window(V2HistoryRoute::Control, false).await;
+        check_ack_window(&[V2HistoryRoute::Control], false).await;
     }
 
     #[tokio::test]
     async fn complete_batches_cross_the_wire_before_ack_and_replay_the_unacknowledged_tail() {
+        check_ack_window(&[V2HistoryRoute::Batch(test_stream())], true).await;
+    }
+
+    #[tokio::test]
+    async fn multiple_authors_share_an_ack_window_without_sharing_cursors() {
+        let first = test_stream();
+        let second =
+            V2Stream { scope: first.scope.clone(), author: DeviceId(krnl_identity::crypto::SignPub([10; 32])) };
+        check_ack_window(&[V2HistoryRoute::Batch(first), V2HistoryRoute::Batch(second)], true).await;
+    }
+
+    fn test_stream() -> V2Stream {
         use krnl_core::sync_types::{Feature, Place, Scope, TypedRowId};
         use krnl_core::{new_id, Table};
 
-        let route = V2HistoryRoute::Batch(V2Stream {
+        V2Stream {
             scope: Scope {
                 workspace: TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap(),
                 place: Place::Workspace,
@@ -1211,11 +1231,10 @@ mod tests {
                 epoch: 1,
             },
             author: DeviceId(krnl_identity::crypto::SignPub([9; 32])),
-        });
-        check_ack_window(route, true).await;
+        }
     }
 
-    async fn check_ack_window(route: V2HistoryRoute, lose_last_ack: bool) {
+    async fn check_ack_window(routes: &[V2HistoryRoute], lose_last_ack: bool) {
         use std::path::Path;
         use std::time::Duration;
 
@@ -1224,21 +1243,21 @@ mod tests {
         use iroh::protocol::Router;
 
         let db = Arc::new(SyncDb::open(Path::new(":memory:"), &[8; 32]).unwrap());
-        let payloads = if lose_last_ack {
-            &[b"first".as_slice(), b"second".as_slice(), b"third".as_slice()][..]
-        } else {
-            &[b"first".as_slice(), b"second".as_slice()][..]
-        };
-        let mut previous = None;
-        for (index, payload) in payloads.iter().enumerate() {
+        let batch_frames =
+            [(0, b"first".as_slice()), (routes.len() - 1, b"second".as_slice()), (0, b"third".as_slice())];
+        let controls = [(0, b"first".as_slice()), (0, b"second".as_slice())];
+        let frames = if lose_last_ack { batch_frames.as_slice() } else { controls.as_slice() };
+        let mut previous = vec![None::<V2Link>; routes.len()];
+        for &(index, payload) in frames {
+            let route = &routes[index];
             let hash = Hash32::of(payload);
             let link = matches!(route, V2HistoryRoute::Batch(_)).then_some(V2Link {
-                sequence: index as u64 + 1,
+                sequence: previous[index].map_or(1, |link| link.sequence + 1),
                 hash,
-                previous,
+                previous: previous[index].map(|link| link.hash),
             });
-            db.keep_v2_history(&route, hash, payload, link).unwrap();
-            previous = Some(hash);
+            db.keep_v2_history(route, hash, payload, link).unwrap();
+            previous[index] = link;
         }
         let transport = Arc::new(Transport {
             db: db.clone(),
@@ -1255,18 +1274,19 @@ mod tests {
         let conn = endpoint.connect(addr.clone(), SYNC_V2_ALPN).await.unwrap();
         let (send, recv) = conn.open_bi().await.unwrap();
         let mut channel = Channel::new(send, recv);
-        let request = PageRequest { targets: vec![Target::History(route.clone())], start_at: 0 };
+        let request = PageRequest { targets: routes.iter().cloned().map(Target::History).collect(), start_at: 0 };
         channel.write(Packet::Open { request: request.clone(), staged: None }).await.unwrap();
         let mut cursors = Vec::new();
-        for (index, expected) in payloads.iter().enumerate() {
+        for (index, &(expected_route, expected)) in frames.iter().enumerate() {
             let frame = timeout(Duration::from_secs(3), channel.read())
                 .await
                 .expect("the next complete history frame waited for a network ACK")
                 .unwrap();
-            let Packet::Data { route: 0, item: PageItem::Chunk(chunk) } = frame else {
+            let Packet::Data { route, item: PageItem::Chunk(chunk) } = frame else {
                 panic!("expected a complete history frame");
             };
-            assert_eq!(chunk.bytes.as_slice(), *expected);
+            assert_eq!(usize::from(route), expected_route);
+            assert_eq!(chunk.bytes.as_slice(), expected);
             cursors.push(chunk.continuation());
             if lose_last_ack && index == 0 {
                 channel.write(Packet::Ack(0)).await.unwrap();
@@ -1274,14 +1294,22 @@ mod tests {
         }
 
         let peer = DeviceId(krnl_identity::crypto::SignPub(*endpoint.id().as_bytes()));
-        let initial = if lose_last_ack { cursors[0] } else { V2Cursor::default() };
-        assert_eq!(db.v2_peer_cursor(peer, &route).unwrap(), initial);
+        let assert_cursors = |count| {
+            for (route_index, route) in routes.iter().enumerate() {
+                let expected = frames[..count]
+                    .iter()
+                    .rposition(|&(index, _)| index == route_index)
+                    .map_or(V2Cursor::default(), |position| cursors[position]);
+                assert_eq!(db.v2_peer_cursor(peer, route).unwrap(), expected);
+            }
+        };
+        assert_cursors(usize::from(lose_last_ack));
         let (conn, mut channel, committed) = if lose_last_ack {
             channel.write(Packet::Ack(1)).await.unwrap();
             channel.send.finish().unwrap();
             assert!(matches!(conn.closed().await,
                 iroh::endpoint::ConnectionError::ApplicationClosed(close) if close.error_code == NOT_TAKEN.into()));
-            assert_eq!(db.v2_peer_cursor(peer, &route).unwrap(), cursors[1]);
+            assert_cursors(2);
 
             let conn = endpoint.connect(addr, SYNC_V2_ALPN).await.unwrap();
             let (send, recv) = conn.open_bi().await.unwrap();
@@ -1290,7 +1318,7 @@ mod tests {
             let Packet::Data { route: 0, item: PageItem::Chunk(retry) } = channel.read().await.unwrap() else {
                 panic!("expected the unacknowledged history frame");
             };
-            assert_eq!(retry.bytes.as_slice(), payloads[2]);
+            assert_eq!(retry.bytes.as_slice(), frames[2].1);
             channel.write(Packet::Ack(0)).await.unwrap();
             (conn, channel, 1)
         } else {
@@ -1301,7 +1329,7 @@ mod tests {
         let Packet::End(end) = channel.read().await.unwrap() else { panic!("expected the page terminator") };
         assert_eq!(end.committed, committed);
         assert!(!end.more);
-        assert_eq!(db.v2_peer_cursor(peer, &route).unwrap(), *cursors.last().unwrap());
+        assert_cursors(frames.len());
         channel.write(Packet::Done).await.unwrap();
         channel.send.finish().unwrap();
         assert!(matches!(conn.closed().await,
