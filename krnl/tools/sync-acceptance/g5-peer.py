@@ -16,9 +16,11 @@ import select
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 
+sys.dont_write_bytecode = True
 ROG_ROOT = Path("/mnt/rog-data/Media/krnl-build/m-g5")
 
 
@@ -242,6 +244,14 @@ class Peer:
             return self.download(**args)
         if command == "admission_sample":
             return self.admission_sample(**args)
+        if command == "profile_state":
+            from profile_state import ProfileState
+
+            probe = self.core.with_name("profile-probe")
+            if not probe.is_file():
+                raise FixtureError("the fixture core has no adjacent read-only profile probe")
+            fixture = SimpleNamespace(name=self.side, db=self.db, _key=self.keys[0])
+            return ProfileState(probe, {self.side: self.keys[1]}).sample(fixture, timeout=15)
         if command == "clock":
             return time.time_ns()
         if command == "evidence":

@@ -40,6 +40,7 @@ SOURCES = {
     "100 MiB attachment": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "attachment backlog": ("m-h2d", "krnl-api/src/sync_host/blobs.rs:pull_attachment"),
     "500 edits": ("m-syncs4", "krnl-sync/src/profile.rs:seal_outbox"),
+    "signed restart and burst evidence": ("m-syncs4", "krnl-api/src/sync_control.rs:round"),
     "framing": ("m-syncs4", "krnl-sync/src/net/framing.rs:selected_path"),
 }
 
@@ -244,6 +245,7 @@ class Scenario:
         self.target = target
         self.mode = mode
         self.relay = relay
+        self.evidence_rows = {}
         self.result = {"head": args.head, "case": label, "source": source.side, "join": mode,
                        "build_profile": getattr(args, "build_profile", "dev"),
                        "network": "forced-relay" if relay else "native-auto",
@@ -535,6 +537,8 @@ class Scenario:
             require(a.status()["address"] is None, "paused source still advertised a sync endpoint")
             left = make_issue(a, self.project, "G5 paused source write")
             right = make_issue(b, self.project, "G5 paused receiver write")
+            self.evidence_rows.update(paused_source=(left, "G5 paused source write"),
+                                      paused_receiver=(right, "G5 paused receiver write"))
             require(title(b, left) is None and title(a, right) is None, "a paused peer received the partition marker")
             b.restart()
         finally:
@@ -666,6 +670,7 @@ class Scenario:
 
     def burst(self, sender, receiver):
         row = make_issue(sender, self.project, "G5 burst baseline")
+        self.evidence_rows["burst"] = (row, "G5 edit 500")
         poll("burst baseline on receiver", self.args.timeout, lambda: title(receiver, row) == "G5 burst baseline")
         begin = time.monotonic()
         for start in range(1, 501, 16):
@@ -693,6 +698,25 @@ class Scenario:
         poll("both peers up to date after the burst", self.args.timeout, lambda: ready(sender) and ready(receiver))
         return {**measurement, "after_last_commit_seconds": round(time.monotonic() - submit, 3)}
 
+    def signed_restart_evidence(self):
+        states = {}
+        expected_titles = {name: expected for name, (_, expected) in self.evidence_rows.items()}
+        self.result["signed_restart_evidence"] = states
+        for core in (self.source, self.target):
+            status = core.status()
+            reads = {name: title(core, row) for name, (row, _) in self.evidence_rows.items()}
+            states[core.side] = {"state": status["state"], "attachments": status.get("attachments"),
+                                 "reads": reads, "heads": core.request("profile_state")["heads"]}
+        source, target = (states[core.side] for core in (self.source, self.target))
+        require(set(expected_titles) == {"paused_source", "paused_receiver", "burst"},
+                "the row-only run did not reach both paused writes and the burst")
+        require(source["reads"] == target["reads"] == expected_titles, "final ordinary readbacks differed")
+        require(all(state["state"] == "up_to_date" and (state["attachments"] or {}).get("pendingFiles") == 0
+                    for state in states.values()), "row-only peers did not finish up to date with zero pending files")
+        require(source["heads"] and source["heads"] == target["heads"] and not any(h[-1] for h in source["heads"]),
+                "final accepted heads differ or contain a fork")
+        return {"identical_heads": len(source["heads"])}
+
 
 def run_case(args, run_root, label, source_side, mode, relay):
     logs = args.logs / label
@@ -719,6 +743,8 @@ def run_case(args, run_root, label, source_side, mode, relay):
             })
         scenario.result["clock_offset"] = min(samples, key=lambda sample: sample["uncertainty_ms"])
         scenario.exercise()
+        if getattr(args, "signed_profile_evidence", False):
+            scenario.check("signed restart and burst evidence", scenario.signed_restart_evidence)
         for client in (mac, rog):
             client.request("stop")
         mac_files = mac.snapshot_logs(logs)
@@ -773,11 +799,15 @@ def main():
                         help="Recheck only the selected workload after full native enrollment. Repeatable.")
     parser.add_argument("--include-pre-existing", action="store_true",
                         help="Append the direct Mac pair for a workspace populated before opt-in")
+    parser.add_argument("--signed-profile-evidence", action="store_true",
+                        help="Check final signed heads and zero pending files in a restart plus burst run")
     parser.add_argument("--skip-case", action="append", default=[],
                         choices=[f"{mode}-{source}-{admission}"
                                  for mode in ("direct", "relay") for source in ("mac", "rog")
                                  for admission in ("pair", "invite")] + ["direct-mac-populated-pair"])
     args = parser.parse_args()
+    if args.signed_profile_evidence and (set(args.workload or ()) != {"restart", "burst"} or args.include_pre_existing):
+        parser.error("--signed-profile-evidence requires exactly --workload restart --workload burst")
     deadlines = (args.timeout, args.blob_timeout, args.startup_timeout, args.backlog_timeout)
     if args.large_blob_timeout is not None:
         deadlines += (args.large_blob_timeout,)
@@ -787,6 +817,10 @@ def main():
     rog_cache = rog_cache_root()
     if rog_cache / "bin" not in args.rog_core.parents or ".." in args.rog_core.parts:
         parser.error("ROG binary must be staged under ~/.cache/m-g5/bin")
+    if args.signed_profile_evidence:
+        if not args.mac_core.with_name("profile-probe").is_file():
+            parser.error("the Mac core needs an adjacent read-only profile-probe")
+        ssh(["test", "-x", str(args.rog_core.with_name("profile-probe"))], timeout=20)
     args.scratch = args.scratch.resolve()
     args.logs = args.logs.resolve()
     stamp = time.strftime("g5-%Y%m%dT%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
@@ -805,10 +839,12 @@ def main():
     (args.logs / "rog-filesystems.txt").write_text(filesystems.stdout)
     profile_device = filesystems.stdout.splitlines()[1].split()[0]
     require(profile_device.startswith("/dev/nvme"), f"ROG profile directory is on {profile_device}")
-    with PEER.open("rb") as source:
+    helpers = (PEER, PEER.with_name("profile_state.py")) if args.signed_profile_evidence else (PEER,)
+    for helper in helpers:
         # The helper and profiles use the NVMe runtime. Redirected core traces stay on the log volume.
-        target = shlex.quote(str(args.rog_runtime / "g5-peer.py"))
-        subprocess.run([*SSH, f"umask 077; cat > {target}"], stdin=source, check=True, timeout=25)
+        target = shlex.quote(str(args.rog_runtime / helper.name))
+        with helper.open("rb") as source:
+            subprocess.run([*SSH, f"umask 077; cat > {target}"], stdin=source, check=True, timeout=25)
     rows, paths = [], {"direct": [], "relay": []}
     plans = [(network, source, admission, f"{network}-{source}-{admission}", args.workload)
              for network in args.mode or ("direct", "relay")
