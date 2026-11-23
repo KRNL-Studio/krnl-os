@@ -240,3 +240,169 @@ async fn sync_member_can_leave_but_cannot_leave_for_another_workspace() {
     assert!(f.b.store.read(|r| Ok(peer_member(r, &f.workspace, &user)?)).is_err());
     f.stop().await;
 }
+
+#[tokio::test]
+async fn sync_removal_reopens_after_interrupted_teardown_and_keeps_a_late_run_retired() {
+    use krnl_core::sync_types::{
+        BatchProvenance, Operation, Placement, RowMutation, RowOrigin, TransactionId, WriteKind,
+    };
+    use krnl_core::Hlc;
+
+    let disk = AppFixture::new();
+    let (a, workspace, project) = source(true).await;
+    let f = Enrolled::with_replica(a, disk.open(true), workspace.clone(), project).await;
+    let user = call(&f.b, "query", "users:me", json!({})).await["value"]["_id"].as_str().unwrap().to_owned();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &workspace, &user)?)).unwrap();
+    let member = member["_id"].as_str().unwrap();
+    let workspace_row = TypedRowId::new(Table::Workspaces, workspace.clone()).unwrap();
+    let scope = Scope { workspace: workspace_row.clone(), place: Place::Workspace, feature: Feature::Issues, epoch: 1 };
+    let run = TypedRowId::new(Table::Runs, new_id(Table::Runs)).unwrap();
+    let author = f.ah.profile().device.id().0 .0;
+    let creation = TransactionId([1; 16]);
+    let origin = RowOrigin::Created { device: author, transaction: creation };
+    let change = |millis, column: &str, value| Operation {
+        kind: WriteKind::User,
+        hlc: Hlc { millis, counter: 0, device: 1 },
+        change: Change::Set { field: Field::Column(column.into()), value },
+    };
+    let key =
+        f.b.store
+            .write(|w| {
+                w.apply_batch_v2(
+                    &BatchProvenance { scope: scope.clone(), author, sequence: 1, batch_hash: [1; 32] },
+                    &[RowMutation {
+                        transaction: creation,
+                        row: run.clone(),
+                        origin: origin.clone(),
+                        placement: Placement { before: None, after: Some(scope.clone()) },
+                        operations: vec![
+                            change(1, "_creationTime", json!(1)),
+                            change(1, "workspaceId", json!(workspace)),
+                            change(1, "requestedBy", json!(member)),
+                            change(1, "status", json!("queued")),
+                        ],
+                    }],
+                )?;
+                w.project_locally(|w| {
+                    w.patch(Table::Runs, run.id(), crate::functions::fields(json!({"tokenHash":"run-fixture"})))?;
+                    w.insert(
+                        Table::ApiKeys,
+                        crate::functions::fields(json!({
+                            "workspaceId":workspace,"createdBy":member,"revoked":false
+                        })),
+                    )
+                })
+            })
+            .unwrap();
+    // The sync log and app store are separate commits. Interrupt the app writer at the
+    // retirement receipt, after it has staged the run and key changes within its transaction.
+    f.b.store
+        .write(|w| {
+            w.conn().execute_batch(
+                "create temp trigger interrupt_retirement before insert on meta
+          when new.key like 'sync:projected-removal/2/%'
+          begin select raise(abort, 'interrupted before app retirement commit'); end",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    call(&f.a, "mutation", "members:remove", json!({"memberId":member})).await;
+    let error = f.bh.pull_next(f.a_address.clone()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("interrupted before app retirement commit"), "{error:#}");
+    let device = f.bh.profile().device.id();
+    let state = signed_state(f.bh.profile(), &workspace_row).unwrap();
+    let hash = state.devices[&device].removed_by.unwrap();
+    let at =
+        f.bh.profile().entries().unwrap().into_iter().find(|entry| entry.hash() == hash).unwrap().open().unwrap().at_ms;
+    f.b.store
+        .read(|r| {
+            assert_ne!(r.get(Table::Members, member)?.unwrap().get("removed"), Some(&Value::Bool(true)));
+            assert_eq!(r.get(Table::ApiKeys, &key)?.unwrap()["revoked"], false);
+            assert_eq!(r.get(Table::Runs, run.id())?.unwrap()["status"], "queued");
+            Ok(())
+        })
+        .unwrap();
+    f.stop().await;
+    drop(f);
+
+    let replica = disk.open(true);
+    let host = SyncHost::prepare(&replica).unwrap();
+    assert_eq!(host.profile().device.id(), device);
+    let check_retired = |r: &Read<'_>| {
+        assert_eq!(r.get(Table::Members, member)?.unwrap()["removed"], true);
+        assert_eq!(r.get(Table::ApiKeys, &key)?.unwrap()["revoked"], true);
+        let row = r.get(Table::Runs, run.id())?.unwrap();
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["endedAt"].as_f64(), Some(at as f64));
+        assert!(row.get("tokenHash").is_none());
+        Ok(())
+    };
+    replica.store.read(check_retired).unwrap();
+
+    // Simulate an already verified late row revision at the app apply boundary. A
+    // terminal profile has no endpoint from which to fetch a new live run.
+    replica
+        .store
+        .write(|w| {
+            w.apply_batch_v2(
+                &BatchProvenance { scope: scope.clone(), author, sequence: 2, batch_hash: [2; 32] },
+                &[RowMutation {
+                    transaction: TransactionId([2; 16]),
+                    row: run.clone(),
+                    origin,
+                    placement: Placement { before: Some(scope.clone()), after: Some(scope.clone()) },
+                    operations: vec![change(2, "status", json!("running"))],
+                }],
+            )?;
+            assert_eq!(w.get(Table::Runs, run.id())?.unwrap()["status"], "running");
+            Ok(())
+        })
+        .unwrap();
+    host.policy.publish(Scopes::default()).unwrap();
+    replica.store.read(check_retired).unwrap();
+}
+
+#[tokio::test]
+async fn sync_removal_ends_queued_runs_requested_by_the_removed_member_on_both_cores() {
+    let f = Enrolled::new().await;
+    let user = call(&f.b, "query", "users:me", json!({})).await["value"]["_id"].as_str().unwrap().to_owned();
+    let member = f.a.store.read(|r| Ok(peer_member(r, &f.workspace, &user)?)).unwrap();
+    let member = member["_id"].as_str().unwrap();
+    let seed =
+        |app: &Arc<App>| {
+            app.store
+                .write(|w| {
+                    w.project_locally(|w| {
+                        let requested = w.insert(Table::Runs, crate::functions::fields(json!({
+                "workspaceId":f.workspace,"requestedBy":member,"status":"queued","claimNonceHash":"fixture"
+            })))?;
+                        let unrelated = w.insert(
+                            Table::Runs,
+                            crate::functions::fields(json!({
+                                "workspaceId":f.workspace,"status":"queued"
+                            })),
+                        )?;
+                        Ok((requested, unrelated))
+                    })
+                })
+                .unwrap()
+        };
+    let a = seed(&f.a);
+    let b = seed(&f.b);
+    call(&f.a, "mutation", "members:remove", json!({"memberId":member})).await;
+    f.bh.pull_next(f.a_address.clone()).await.unwrap();
+    let verify = |app: &Arc<App>, (requested, unrelated): (String, String)| {
+        app.store
+            .read(|r| {
+                let requested = r.get(Table::Runs, &requested)?.unwrap();
+                assert_eq!(requested["status"], "failed");
+                assert!(requested.get("claimNonceHash").is_none());
+                assert!(requested["endedAt"].is_number());
+                assert_eq!(r.get(Table::Runs, &unrelated)?.unwrap()["status"], "queued");
+                Ok(requested["endedAt"].clone())
+            })
+            .unwrap()
+    };
+    assert_eq!(verify(&f.a, a), verify(&f.b, b));
+    f.stop().await;
+}
