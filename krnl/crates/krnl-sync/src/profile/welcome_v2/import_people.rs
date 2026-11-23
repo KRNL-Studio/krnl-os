@@ -34,6 +34,15 @@ pub(crate) fn validate_historical_member(
     row: &BaselineRowV2,
     has_user: impl FnOnce(&TypedRowId) -> Result<bool>,
 ) -> Result<()> {
+    validate_display_member(workspace, row, has_user, false)
+}
+
+pub(super) fn validate_display_member(
+    workspace: &TypedRowId,
+    row: &BaselineRowV2,
+    has_user: impl FnOnce(&TypedRowId) -> Result<bool>,
+    allow_private_actor: bool,
+) -> Result<()> {
     ensure!(
         row.operations.iter().all(|op| super::common_field(Table::Members, op)),
         "historical member contains a nonportable field"
@@ -45,8 +54,11 @@ pub(crate) fn validate_historical_member(
         })
     };
     let text = |name: &str| field(name).and_then(Value::as_str);
+    let private_actor =
+        allow_private_actor && text("kind") == Some("agent") && text("userId").is_none() && text("name").is_none();
     ensure!(
-        text("workspaceId") == Some(workspace.id()) && text("name").is_some_and(|name| !name.is_empty()),
+        text("workspaceId") == Some(workspace.id())
+            && (private_actor || text("name").is_some_and(|name| !name.is_empty())),
         "historical member has a different workspace or no name"
     );
     ensure!(matches!(text("kind"), Some("human" | "agent")), "invalid historical member kind");

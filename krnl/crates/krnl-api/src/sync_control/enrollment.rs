@@ -662,6 +662,8 @@ impl ProfileControl {
             let mut people = Vec::new();
             let mut native_users = Vec::new();
             let mut native_display_members = false;
+            let private_form_actors =
+                if origin.is_none() { import_source::private_form_actors(r, &workspace)? } else { Default::default() };
             for row in r.baseline_workspace_rows_v2(&workspace)? {
                 let table = row.table();
                 let Some(doc) = r.baseline_source_document_v2(&row)? else {
@@ -688,7 +690,10 @@ impl ProfileControl {
                         native_users.push(row.clone());
                     }
                 }
-                rows.extend(import_source::common(r, row, origin.as_ref(), &mut people)?);
+                if let Some(mut common) = import_source::common(r, row, origin.as_ref(), &mut people)? {
+                    import_source::hide_private_form_actor_name(&mut common, &private_form_actors);
+                    rows.push(common);
+                }
             }
             let pages = rows
                 .chunks(64)
