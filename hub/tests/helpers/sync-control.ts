@@ -75,8 +75,8 @@ export const HTTP_ERRORS = {
 } as const;
 
 type ErrorCode = keyof typeof HTTP_ERRORS;
-type RowRefusal = { row: { table: string; id: string }; message?: string };
-type Answer = { status: number; body: SyncReply | ({ error: ErrorCode } & Partial<RowRefusal>) };
+type RefusalDetail = { row?: { table: string; id: string }; message?: string };
+type Answer = { status: number; body: SyncReply | ({ error: ErrorCode } & RefusalDetail) };
 
 export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = false, workspaceId = WORKSPACE) {
   const status: SyncStatus = {
@@ -86,12 +86,16 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
     ...overrides,
   };
   const calls: SyncRequest[] = [];
-  let failure: { code: ErrorCode; action?: SyncRequest['action']; detail?: RowRefusal } | undefined;
+  let failure: { code: ErrorCode; action?: SyncRequest['action']; detail?: RefusalDetail } | undefined;
   let approvalShown = false;
   const ok = (fields: Omit<SyncReply, 'status'> = {}): Answer => ({ status: 200, body: { status: { ...status }, ...fields } });
-  const refuse = (error: ErrorCode, detail?: RowRefusal): Answer => ({
+  const refuse = (error: ErrorCode, detail?: RefusalDetail): Answer => ({
     status: HTTP_ERRORS[error],
-    body: error === 'import_row_unverified' ? { error, ...(detail ?? { row: { table: 'issues', id: 'legacy-issue' } }) } : { error },
+    body: {
+      error,
+      ...(error === 'import_row_unverified' ? { row: { table: 'issues', id: 'legacy-issue' } } : {}),
+      ...detail,
+    },
   });
   const complete = () => {
     Object.assign(status, { state: 'catching_up', workspaceId, personId: 'signed-person', userId: 'signed-user' });
@@ -102,7 +106,7 @@ export function fakeSync(overrides: Partial<SyncStatus> = {}, restartOnOptIn = f
     status,
     calls,
     user: { _id: 'provisional-user', name: 'Local person' },
-    failNext: (code: ErrorCode, action?: SyncRequest['action'], detail?: RowRefusal) => {
+    failNext: (code: ErrorCode, action?: SyncRequest['action'], detail?: RefusalDetail) => {
       failure = { code, action, detail };
     },
     reply(body: SyncRequest, authorization = `Bearer ${TEST_TOKEN}`): Answer {

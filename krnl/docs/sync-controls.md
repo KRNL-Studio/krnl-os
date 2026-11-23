@@ -83,6 +83,12 @@ and retains the archive digest, plan and signed manifest ID with the storage
 receipt. Import into a separate profile when a profile already uses device
 sync. The importer exits with that instruction before applying any rows.
 
+Source enrollment refusals return a plain `message` for Settings to display.
+`sync_owner_required` returns HTTP 403 and `sync_workspace_missing`
+returns HTTP 404. `sync_source_sign_in_required`, `sync_source_changed`,
+`sync_channel_scope_required` and `sync_baseline_handoff_too_large` return
+HTTP 409. `sync_enrollment_unavailable` returns HTTP 503.
+
 ### Deletions before opt-in
 
 The source keeps completed deletion records locally and sends the live baseline to the new,

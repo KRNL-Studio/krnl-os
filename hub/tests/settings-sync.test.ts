@@ -481,11 +481,12 @@ test.each(Object.keys(SOURCE_ENROLLMENT_ERRORS) as Array<keyof typeof SOURCE_ENR
   await show();
   await press('Turn on device sync');
   await type('Device name', 'My Mac');
-  fake.failNext(code, 'create');
+  const message = 'Reopen the chosen workspace and try turning on sync again.';
+  fake.failNext(code, 'create', { message });
   await submit();
   const create = { action: 'create', workspaceId: WORKSPACE, deviceName: 'My Mac' };
   expect(fake.calls.at(-1)).toEqual(create);
-  expect(alerts()).toEqual([SYNC_ERRORS[code]]);
+  expect(alerts()).toEqual([message]);
   expect(field('Device name').value).toBe('My Mac');
   expect(button('Turn on sync')?.disabled).toBe(false);
   expect(fake.status.state).toBe('off');

@@ -531,7 +531,7 @@ async function screenshots(browser, aCore, bCore, workspaceId) {
       await fill(a, 'Device name', 'First device');
       const createAlert = a.getByRole('region', { name: 'Device sync', exact: true }).getByRole('alert');
       for (const code of Object.keys(SOURCE_ENROLLMENT_ERRORS)) {
-        left.failNext(code, 'create');
+        left.failNext(code, 'create', { message: SYNC_ERRORS[code] });
         await press(a, 'Turn on sync');
         await expect(createAlert).toHaveText(SYNC_ERRORS[code]);
         await expect(button(a, 'Turn on sync')).toBeEnabled();

@@ -26,6 +26,19 @@ test.each(Object.keys(HTTP_ERRORS) as Array<keyof typeof HTTP_ERRORS>)('maps %s 
   expect(new Set(Object.values(SYNC_ERRORS)).size).toBe(Object.keys(HTTP_ERRORS).length);
 });
 
+test.each([
+  [{ action: 'create', workspaceId: WORKSPACE, deviceName: 'My Mac' }, '  '],
+  [{ action: 'status' }, 'Unexpected detail outside enrollment.'],
+] as const)('uses the enrollment fallback when the create message is unavailable for %j', async (request, message) => {
+  const fake = fakeSync();
+  fake.failNext('sync_source_changed', request.action, { message });
+  vi.stubGlobal('fetch', fakeSyncFetch(fake));
+  await expect(syncControl(token, request)).rejects.toMatchObject({
+    code: 'sync_source_changed',
+    message: SYNC_ERRORS.sync_source_changed,
+  });
+});
+
 test('never makes a request without a launch token', async () => {
   const fetch = vi.fn();
   vi.stubGlobal('fetch', fetch);
