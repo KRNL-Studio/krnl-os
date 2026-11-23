@@ -210,13 +210,18 @@ def long_cut(run, *, checkpoints=False):
         count = 520
         for start in range(1, count + 1, 16):
             end = min(start + 16, count + 1)
+            checkpoint = checkpoints and (end - 1) % 64 == 0
+            ordered_last = checkpoint or end - 1 == count
             calls = [{"kind": "mutation", "path": "issues:update", "args": {
                 "issueId": row, "title": f"Long cut fixture {step:03}",
-            }} for step in range(start, end)]
+            }} for step in range(start, end - int(ordered_last))]
             results = b.request("POST", "/api/rpc", {"calls": calls})["results"]
             require(len(results) == len(calls) and all(item["status"] == "success" for item in results),
                     f"author could not commit its long cut history at revision {start}")
-            if checkpoints and (end - 1) % 64 == 0:
+            # A checkpoint title must follow the writes that ran concurrently inside the batch.
+            if ordered_last:
+                b.rpc("mutation", "issues:update", {"issueId": row, "title": f"Long cut fixture {end - 1:03}"})
+            if checkpoint:
                 wait_issue(a, row, f"Long cut fixture {end - 1:03}", harness.timeout)
         final = f"Long cut fixture {count:03}"
         try:
