@@ -1915,6 +1915,10 @@
       "type": "boolean",
       "description": "Include archived pages as well. Default false."
      },
+     "install_key": {
+      "type": "string",
+      "description": "Only pages belonging to this template install key."
+     },
      "agent": {
       "type": "string",
       "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
@@ -1928,6 +1932,7 @@
     "pinned",
     "doc",
     "include_archived",
+    "install_key",
     "agent"
    ]
   },

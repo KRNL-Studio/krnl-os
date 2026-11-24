@@ -125,6 +125,7 @@ pub(super) fn ui_page_list(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult
         pinned: flag(a, "pinned")?,
         embedded_in: doc,
         include_archived: flag(a, "include_archived")?.unwrap_or(false),
+        install_key: str(a, "install_key", 64)?,
     };
     let mut pages = vec![];
     for p in list_pages(ctx, r, me, &filter)? {

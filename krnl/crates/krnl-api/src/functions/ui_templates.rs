@@ -266,6 +266,46 @@ fn install_pages(r: &Read, workspace: &str, install_key: &str) -> AppResult<Vec<
         .collect())
 }
 
+/// Every database owned by any template install in this workspace (live or archived), read atomically from
+/// `uiPages` via `by_workspaceId_and_installKey` with no 500-page cap: `database_id -> (installKey, templateRef)`.
+/// Used by `db_list` so even pre-stamp synced databases always report authoritative template ownership.
+pub(crate) fn template_database_owners(
+    r: &Read,
+    workspace: &str,
+) -> AppResult<std::collections::HashMap<String, (String, String)>> {
+    let range =
+        Index::get(Table::UiPages, "by_workspaceId_and_installKey")?.eq("workspaceId", workspace).gte("installKey", "");
+    let anyone = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
+    let pages = r.walk(&range, Order::Asc, None)?.visible_take(
+        &anyone,
+        &|_: &krnl_core::access::Viewer, _: &Doc| true,
+        usize::MAX,
+    );
+    let mut owners = std::collections::HashMap::new();
+    for page in pages {
+        let p = page.into_inner();
+        let Some(key) = p
+            .get("installKey")
+            .and_then(Value::as_str)
+            .or_else(|| p.get("template").and_then(|t| t.get("installKey")).and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(dbs) = p.get("template").and_then(|t| t.get("databases")).and_then(Value::as_array) else {
+            continue;
+        };
+        for d in dbs {
+            let (Some(id), Some(r)) = (d.get("id").and_then(Value::as_str), d.get("ref").and_then(Value::as_str))
+            else {
+                continue;
+            };
+            owners.entry(id.to_owned()).or_insert_with(|| (key.to_owned(), r.to_owned()));
+        }
+    }
+    Ok(owners)
+}
+
 /// A page an install made, given a fresh id (its doc moved to another audience): the install's record, on
 /// every page of it, names the new id.
 pub(crate) fn repoint_page(w: &Write, page: &Doc, old: &str, new: &str) -> AppResult<()> {

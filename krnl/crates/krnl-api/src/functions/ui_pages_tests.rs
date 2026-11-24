@@ -1800,6 +1800,31 @@ fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
         f.w.call(&f.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
             .unwrap_err();
     assert_eq!(code_and_message(e).0, "conflict");
+    // Even if a pre-stamp database lacks templateInstallKey/templateRef on its own row (e.g. after a
+    // sync rebuild), db_list still derives them atomically from uiPages via by_workspaceId_and_installKey.
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update databases set doc = json_remove(doc, '$.templateInstallKey', '$.templateRef') where id = ?1",
+                [&expenses],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let listed = f.agent("db_list", json!({ "project": "KOB" }));
+    let ex_entry = listed.as_array().unwrap().iter().find(|d| d["id"] == expenses).unwrap();
+    assert_eq!(
+        (&ex_entry["templateInstallKey"], &ex_entry["templateRef"]),
+        (&json!("burn-tracker"), &json!("db_burn_expenses"))
+    );
+    // ui_page_list with install_key hits by_workspaceId_and_installKey directly with no 500-page cap.
+    let by_key =
+        f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }));
+    assert_eq!(by_key["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(by_key["pages"][0]["template"]["installKey"], "burn-tracker");
+    let no_key = f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "other" }));
+    assert!(no_key["pages"].as_array().unwrap().is_empty());
     let standalone = f.agent("db_create", json!({ "name": "Standalone", "project": "KOB" }))["id"].clone();
     let listed = f.agent("db_list", json!({ "project": "KOB" }));
     assert!(listed

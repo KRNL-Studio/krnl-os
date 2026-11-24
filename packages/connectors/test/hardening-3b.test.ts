@@ -747,6 +747,9 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
       const overridden = await resolveInstall(clientOf(fresh), { project: 'Finance', targets: { expenses: 'db_explicit_expenses' } });
       expect(overridden.bindings.expenses).toBe('db_explicit_expenses');
       expect(overridden.bindings.metered).not.toBe(initial.expenses);
+      // Verify survivorsOf queries ui_page_list directly by `install_key` so even >500 newer pages never hide adoptedProperties.
+      const pageCalls = fresh.calls.filter((c) => c.action === 'ui_page_list');
+      expect(pageCalls.some((c) => c.args.install_key === 'burn-tracker' && c.args.include_archived === true)).toBe(true);
     } finally {
       await fresh.close();
     }

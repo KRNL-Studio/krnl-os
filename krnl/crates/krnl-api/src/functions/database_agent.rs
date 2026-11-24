@@ -684,6 +684,7 @@ pub(crate) fn database_action(
         };
         let mut failed = None;
         let rows = decide(r.walk(&range, Order::Asc, None)?, 5001);
+        let template_owners = super::ui_templates::template_database_owners(r, str_of(me, "workspaceId"))?;
         let mut out = Vec::new();
         for (i, d) in rows.iter().enumerate() {
             if i >= 5000 {
@@ -711,7 +712,7 @@ pub(crate) fn database_action(
                         "There are too many databases here to list them all at once. Give a project to list its own.",
                     ));
                 }
-                let item: Args = [
+                let mut item: Args = [
                     ("_id", "id"),
                     ("name", "name"),
                     ("rowCount", "rowCount"),
@@ -723,6 +724,10 @@ pub(crate) fn database_action(
                 .into_iter()
                 .filter_map(|(from, to)| d.get(from).map(|v| (to.into(), v.clone())))
                 .collect();
+                if let Some((key, r)) = d.get("_id").and_then(Value::as_str).and_then(|id| template_owners.get(id)) {
+                    item.entry("templateInstallKey").or_insert_with(|| json!(key));
+                    item.entry("templateRef").or_insert_with(|| json!(r));
+                }
                 out.push(json!(item));
             }
         }

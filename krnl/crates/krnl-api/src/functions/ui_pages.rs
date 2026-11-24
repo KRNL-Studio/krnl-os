@@ -930,6 +930,7 @@ pub(crate) struct PageFilter<'a> {
     pub pinned: Option<bool>,
     pub embedded_in: Option<&'a str>,
     pub include_archived: bool,
+    pub install_key: Option<&'a str>,
 }
 
 /// The pages the member may see, newest first. Each is checked where it is now while the walk goes, so the
@@ -937,9 +938,12 @@ pub(crate) struct PageFilter<'a> {
 /// walks the workspace and keeps the pages placed in that project now.
 pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppResult<Vec<Visible<Doc>>> {
     let workspace = str_of(me, "workspaceId");
-    let range = match f.embedded_in {
-        Some(doc) => Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", doc),
-        None => Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace),
+    let range = match (f.embedded_in, f.install_key) {
+        (Some(doc), _) => Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", doc),
+        (None, Some(key)) => Index::get(Table::UiPages, "by_workspaceId_and_installKey")?
+            .eq("workspaceId", workspace)
+            .eq("installKey", key),
+        (None, None) => Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace),
     };
     let ac = access(ctx, r, me);
     let mut failed = None;
@@ -949,6 +953,7 @@ pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppRe
             if str_of(p, "workspaceId") != workspace
                 || (!f.include_archived && truthy(p.get("archived")))
                 || f.pinned.is_some_and(|want| truthy(p.get("pinned")) != want)
+                || f.install_key.is_some_and(|want| p.get("installKey").and_then(Value::as_str) != Some(want))
             {
                 return Ok(false);
             }
@@ -1169,6 +1174,7 @@ fn list_rpc(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         pinned: a.pinned,
         embedded_in: a.embedded_in_doc_id.as_deref(),
         include_archived: false,
+        install_key: None,
     };
     let rows = list_pages(ctx, r, &me, &filter)?;
     let mut out = vec![];

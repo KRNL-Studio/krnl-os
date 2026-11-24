@@ -762,11 +762,15 @@ type InstallPage = {
   template?: { id?: unknown; installKey?: unknown; databases?: unknown };
 };
 
-/** Lists all visible pages in the project (including archived template installs) so recovery sees every template-owned database. */
-async function listInstallPages(client: KrnlClient, project: string | undefined, signal?: AbortSignal): Promise<InstallPage[]> {
+/** Lists visible pages in the project (including archived template installs; optionally filtered by `install_key` via index with no 500-page cap). */
+async function listInstallPages(client: KrnlClient, project: string | undefined, signal?: AbortSignal, installKey?: string): Promise<InstallPage[]> {
   let listed: unknown;
   try {
-    listed = await client.call<unknown>('ui_page_list', { ...(project ? { project } : {}), include_archived: true }, signal);
+    listed = await client.call<unknown>(
+      'ui_page_list',
+      { ...(project ? { project } : {}), include_archived: true, ...(installKey ? { install_key: installKey } : {}) },
+      signal,
+    );
   } catch (e) {
     // Only fall back to name lookup when this krnl-serve does not support ui_page_list; never swallow
     // rate-limit (429), auth, or transient failures, which would risk creating duplicate databases.
@@ -806,7 +810,9 @@ async function survivorsOf(
   project: string | undefined,
   signal?: AbortSignal,
 ): Promise<{ databases: unknown[]; templateDbIds: Set<string> }> {
-  const pages = await listInstallPages(client, project, signal);
+  // Query directly by `install_key` via krnl-serve's `by_workspaceId_and_installKey` index so even
+  // past 500 newer pages, this install's surviving databases AND `adoptedProperties` are always recovered.
+  const pages = await listInstallPages(client, project, signal, wantedKey);
   const match = (p: InstallPage): boolean => {
     if (!p || typeof p !== 'object' || (!project && p.projectId)) return false;
     const t = p.template;
