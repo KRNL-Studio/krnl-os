@@ -604,18 +604,21 @@ fn a_malformed_or_oversized_report_is_refused_and_nothing_is_kept() {
 #[test]
 fn reports_are_limited_per_caller_and_one_caller_cannot_use_up_anothers() {
     let app = app("limited");
+    // The limit counts per calendar minute, so every call uses one instant a second into this
+    // minute: reading the clock per call lets a slow run cross into the next minute and reset it.
+    let t = (now_ms() / 60_000.0).floor() * 60_000.0 + 1_000.0;
     for i in 0..CLIENT_ERRORS_PER_MINUTE as usize {
         let body = json!({ "message": format!("Boom {}", "x".repeat(i)), "route": "/" }).to_string();
-        assert_eq!(post(&app, None, &body), StatusCode::NO_CONTENT);
+        assert_eq!(answer(&app, None, &body, t).status(), StatusCode::NO_CONTENT);
     }
-    let refused = answer(&app, None, &json!({ "message": "Boom again", "route": "/" }).to_string(), now_ms());
+    let refused = answer(&app, None, &json!({ "message": "Boom again", "route": "/" }).to_string(), t);
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     let wait: u64 = refused.headers()["retry-after"].to_str().unwrap().parse().unwrap();
-    assert!(wait > 0);
+    assert_eq!(wait, 59);
     // Today's server tells callers apart by their address when signed out; here every page is on this
     // machine, so another caller is another person.
     let body = json!({ "message": "From elsewhere", "route": "/" }).to_string();
-    assert_eq!(post(&app, Some(&person("bea")), &body), StatusCode::NO_CONTENT);
+    assert_eq!(answer(&app, Some(&person("bea")), &body, t).status(), StatusCode::NO_CONTENT);
     assert_eq!(saved(&app).len(), 11);
 }
 
