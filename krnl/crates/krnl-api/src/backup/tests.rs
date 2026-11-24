@@ -1,0 +1,383 @@
+//! Backups against the mock S3 (storage_s3/tests.rs): made, checked and marked; tried again while the
+//! store is down; pruned to the newest few; restored whole; and a damaged one refused.
+
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use krnl_core::Table;
+use krnl_store::Store;
+use serde_json::json;
+
+use super::*;
+use crate::storage_s3::tests::{mock_s3, MockS3};
+
+const KEY: [u8; 32] = [4; 32];
+
+thread_local! {
+    /// The free bytes a restore on this thread sees beside the database, when set.
+    pub(crate) static FREE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Runs once on this thread, in the next backup, after its time is taken and before its copy.
+    pub(crate) static BEFORE_VACUUM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("krnl-backup-{}-{name}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Retries without the real waits.
+fn quick(retain: usize) -> BackupConfig {
+    BackupConfig { backoff: Duration::from_millis(1), ..BackupConfig::new(Duration::from_secs(3600), retain).unwrap() }
+}
+
+fn database(dir: &Path, names: &[&str]) -> PathBuf {
+    let db = dir.join("krnl.db");
+    let store = Store::open(&db, &KEY).unwrap();
+    store
+        .write(|w| {
+            for name in names {
+                w.insert(Table::Users, crate::functions::fields(json!({ "name": name })))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    db
+}
+
+fn names(db: &Path) -> Vec<String> {
+    let store = Store::open(db, &KEY).unwrap();
+    let rows: Vec<String> = store
+        .read(|r| {
+            Ok(r.conn()
+                .prepare("select json_extract(doc, '$.name') from users order by 1")?
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?)
+        })
+        .unwrap_or_default();
+    rows
+}
+
+fn client(s3: &MockS3) -> S3Client {
+    S3Client::new(s3.config("vps/ws"))
+}
+
+#[test]
+fn the_settings_keep_a_backup_job_sane() {
+    assert!(BackupConfig::new(Duration::from_secs(59), 3).is_err());
+    assert!(BackupConfig::new(Duration::from_secs(60), 0).is_err());
+    let config = BackupConfig::new(Duration::from_secs(600), 3).unwrap();
+    assert_eq!(config.window(), Duration::from_secs(2400));
+}
+
+#[test]
+fn a_backup_is_uploaded_checked_and_marked_under_the_workspace_prefix() {
+    let dir = scratch("made");
+    let db = database(&dir, &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    assert!(info.object.starts_with("vps/ws/backups/") && info.object.ends_with(".krnl-db"), "{info:?}");
+    // The bytes in the bucket are the database's encrypted copy, and the marker says what they are.
+    let stored = s3.object(&info.object).unwrap();
+    assert_eq!(stored.len() as u64, info.bytes);
+    assert_ne!(&stored[..16], b"SQLite format 3\0", "a backup left the machine unencrypted");
+    let marker: BackupInfo = serde_json::from_slice(&s3.object(&format!("{}.ok", info.object)).unwrap()).unwrap();
+    assert_eq!(marker, BackupInfo { pruned: 0, ..info.clone() });
+    assert_eq!(verified(&client).unwrap(), vec![info.object.clone()]);
+    // The staging copy is gone.
+    let left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty());
+}
+
+#[test]
+fn a_store_that_is_down_for_a_moment_is_tried_again_and_one_that_stays_down_gets_no_marker() {
+    let dir = scratch("retry");
+    let db = database(&dir, &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    s3.state.lock().unwrap().fail_next = 2;
+    let info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    assert!(s3.object(&format!("{}.ok", info.object)).is_some());
+    // Down for longer than every try: no marker, so no backup anyone will count or restore.
+    s3.state.lock().unwrap().fail_next = 1000;
+    let err = backup_to(&db, &KEY, &client, &quick(3)).unwrap_err();
+    assert!(format!("{err:#}").contains("failed 4 times"), "{err:#}");
+    s3.state.lock().unwrap().fail_next = 0;
+    assert_eq!(verified(&client).unwrap(), vec![info.object]);
+}
+
+#[test]
+fn only_the_newest_backups_are_kept() {
+    let dir = scratch("prune");
+    let db = database(&dir, &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    // An upload that never got its marker, older than everything after it: pruned with the old ones.
+    let stray = "vps/ws/backups/20000101T000000000Z-00000000.krnl-db".to_owned();
+    client.put(&stray, Bytes::from_static(b"half a backup")).unwrap();
+    let mut made = Vec::new();
+    for _ in 0..5 {
+        made.push(backup_to(&db, &KEY, &client, &quick(2)).unwrap());
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(made.iter().map(|m| m.pruned).sum::<usize>(), 3);
+    let kept = verified(&client).unwrap();
+    assert_eq!(kept, vec![made[4].object.clone(), made[3].object.clone()]);
+    let mut keys = s3.keys();
+    keys.retain(|k| k.starts_with("vps/ws/backups/"));
+    let mut want: Vec<String> = kept.iter().flat_map(|k| [k.clone(), format!("{k}.ok")]).collect();
+    want.sort();
+    assert_eq!(keys, want, "an old backup, marker or stray upload was left");
+    // Another workspace's backups in the same bucket are not this one's to prune.
+    let other = S3Client::new(s3.config("vps/other"));
+    backup_to(&db, &KEY, &other, &quick(1)).unwrap();
+    backup_to(&db, &KEY, &client, &quick(2)).unwrap();
+    assert_eq!(verified(&other).unwrap().len(), 1);
+}
+
+#[test]
+fn the_newest_backup_restores_whole_and_a_damaged_one_is_refused() {
+    let dir = scratch("restore");
+    let db = database(&dir, &["Ada", "Bob"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    // Onto a new machine.
+    let fresh = scratch("restore-new").join("data").join("krnl.db");
+    let got = restore_latest(&client, &fresh, &KEY, false).unwrap();
+    assert_eq!(got.object, info.object);
+    assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
+    // Over a database with data: only with force, and the old one is kept.
+    let busy = database(&scratch("restore-over"), &["Zed"]);
+    let refused = restore_latest(&client, &busy, &KEY, false).unwrap_err();
+    assert!(refused.to_string().contains("--force"), "{refused:#}");
+    restore_latest(&client, &busy, &KEY, true).unwrap();
+    assert_eq!(names(&busy), vec!["Ada", "Bob"]);
+    // Damaged in the bucket: refused by its hash, and the database there is as it was.
+    let target = database(&scratch("restore-damaged"), &["Kept"]);
+    {
+        let mut mock = s3.state.lock().unwrap();
+        let bytes = mock.objects.get_mut(&info.object).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+    }
+    let err = restore_latest(&client, &target, &KEY, true).unwrap_err();
+    assert!(format!("{err:#}").contains("hash"), "{err:#}");
+    assert_eq!(names(&target), vec!["Kept"]);
+    // Under another key: refused before anything is replaced.
+    s3.state.lock().unwrap().objects.clear();
+    backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    assert!(restore_latest(&client, &target, &[5; 32], true).is_err());
+    assert_eq!(names(&target), vec!["Kept"]);
+}
+
+#[test]
+fn a_hosted_core_backs_up_only_with_an_object_store_and_its_key() {
+    let w = crate::functions::world::World::new("backup-app");
+    let s3 = mock_s3();
+    assert!(w.app.install_backups(quick(2)).is_err());
+    w.app.install_blob_store(s3.config("app/ws"));
+    assert!(w.app.install_backups(quick(2)).is_err(), "backups without the database key");
+    assert!(backup_once(&w.app, &quick(2)).is_err());
+    w.app.install_maintenance([6; 32]).unwrap();
+    w.app.install_backups(quick(2)).unwrap();
+    // Made while the core has its database open and is writing to it.
+    w.put(
+        Table::Docs,
+        json!({ "workspaceId": w.ws, "title": "Backed up", "markdown": "", "createdBy": w.me,
+        "updatedBy": w.me, "updatedAt": crate::functions::now_ms(), "archived": false }),
+    );
+    let app: &Arc<crate::App> = &w.app;
+    let info = backup_once(app, &quick(2)).unwrap();
+    assert!(info.object.starts_with("app/ws/backups/"));
+    let restored = scratch("app-restore").join("krnl.db");
+    restore_latest(&S3Client::new(s3.config("app/ws")), &restored, &[6; 32], false).unwrap();
+    let store = Store::open(&restored, &[6; 32]).unwrap();
+    let titles: Vec<String> = store
+        .read(|r| {
+            Ok(r.conn()
+                .prepare("select json_extract(doc, '$.title') from docs")?
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?)
+        })
+        .unwrap();
+    assert!(titles.contains(&"Backed up".to_owned()), "{titles:?}");
+}
+
+/// Two verified backups of one database: the older with Ada alone, the newer with Bob added.
+fn two_backups(dir: &Path, s3: &MockS3) -> (PathBuf, S3Client, BackupInfo, BackupInfo) {
+    let db = database(dir, &["Ada"]);
+    let client = client(s3);
+    let older = backup_to(&db, &KEY, &client, &quick(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    {
+        let store = Store::open(&db, &KEY).unwrap();
+        store
+            .write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Bob" }))).map(|_| ()))
+            .unwrap();
+    }
+    let newer = backup_to(&db, &KEY, &client, &quick(5)).unwrap();
+    assert_eq!(verified(&client).unwrap(), vec![newer.object.clone(), older.object.clone()]);
+    (db, client, older, newer)
+}
+
+#[test]
+fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
+    let s3 = mock_s3();
+    let (_, client, older, newer) = two_backups(&scratch("fallback"), &s3);
+    // The newest is cut short in the bucket: its size there is not its marker's.
+    s3.state.lock().unwrap().objects.get_mut(&newer.object).unwrap().truncate(4096);
+    let fresh = scratch("fallback-new").join("krnl.db");
+    let got = restore_latest(&client, &fresh, &KEY, false).unwrap();
+    assert_eq!(got.object, older.object);
+    assert_eq!(names(&fresh), vec!["Ada"]);
+    // Every backup damaged: nothing is restored, and each one's reason is said.
+    let mut mock = s3.state.lock().unwrap();
+    mock.objects.get_mut(&older.object).unwrap()[1000] ^= 1;
+    drop(mock);
+    let target = database(&scratch("fallback-none"), &["Kept"]);
+    let err = restore_latest(&client, &target, &KEY, true).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains(&newer.object) && text.contains(&older.object), "{text}");
+    assert_eq!(names(&target), vec!["Kept"]);
+}
+
+#[test]
+fn a_backup_naming_an_object_the_bucket_no_longer_holds_is_passed_over() {
+    let dir = scratch("gone-object");
+    let s3 = mock_s3();
+    let db = database(&dir, &["Ada"]);
+    let client = client(&s3);
+    let older = backup_to(&db, &KEY, &client, &quick(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    // A file offloaded since, whose object is then gone from the bucket.
+    {
+        let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+        conn.execute_batch(crate::storage::REMOTE_TABLES).unwrap();
+        conn.execute("insert into blobObjects values ('k', ?1, 'vps/ws/k', 3, 'x', 0)", [&s3.bucket]).unwrap();
+    }
+    let newer = backup_to(&db, &KEY, &client, &quick(5)).unwrap();
+    let fresh = scratch("gone-object-new").join("krnl.db");
+    assert_eq!(restore_latest(&client, &fresh, &KEY, false).unwrap().object, older.object);
+    // With the object there at its size, the newest is the one restored.
+    s3.state.lock().unwrap().objects.insert("vps/ws/k".into(), vec![1, 2, 3]);
+    let again = scratch("gone-object-again").join("krnl.db");
+    assert_eq!(restore_latest(&client, &again, &KEY, false).unwrap().object, newer.object);
+}
+
+#[test]
+fn a_chosen_backup_is_restored_or_refused_and_none_larger_than_allowed_is_downloaded() {
+    let s3 = mock_s3();
+    let (_, client, older, newer) = two_backups(&scratch("chosen"), &s3);
+    // The older one, by its key, over the newer's database.
+    let fresh = scratch("chosen-new").join("krnl.db");
+    let options = RestoreOptions { backup: Some(older.object.clone()), ..RestoreOptions::default() };
+    assert_eq!(restore(&client, &fresh, &KEY, &options).unwrap().object, older.object);
+    assert_eq!(names(&fresh), vec!["Ada"]);
+    // A key that is no verified backup here is refused, and nothing is touched.
+    let target = database(&scratch("chosen-unknown"), &["Kept"]);
+    for wrong in ["vps/ws/backups/nope.krnl-db".to_owned(), format!("{}.ok", newer.object), "other/x".to_owned()] {
+        let options = RestoreOptions { force: true, backup: Some(wrong.clone()), ..RestoreOptions::default() };
+        let err = restore(&client, &target, &KEY, &options).unwrap_err();
+        assert!(format!("{err:#}").contains("not a verified backup"), "{wrong}: {err:#}");
+    }
+    // A chosen backup that fails its checks is not swapped for another.
+    s3.state.lock().unwrap().objects.get_mut(&newer.object).unwrap()[1000] ^= 1;
+    let options = RestoreOptions { force: true, backup: Some(newer.object.clone()), ..RestoreOptions::default() };
+    assert!(restore(&client, &target, &KEY, &options).is_err());
+    assert_eq!(names(&target), vec!["Kept"]);
+    // Larger than a restore takes: refused before a byte is written.
+    let small = scratch("chosen-small").join("krnl.db");
+    let options = RestoreOptions { max_bytes: older.bytes - 1, ..RestoreOptions::default() };
+    let err = restore(&client, &small, &KEY, &options).unwrap_err();
+    assert!(format!("{err:#}").contains("--max-import-bytes"), "{err:#}");
+    assert!(!small.exists() || small.metadata().unwrap().len() == 0);
+    let staged: Vec<_> = fs::read_dir(small.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(staged.is_empty(), "a refused restore left its download behind");
+}
+
+#[test]
+fn the_offloader_is_told_of_a_backup_in_progress_and_lists_again_after_one() {
+    let gc = BackupGc::default();
+    let mut listings = 0;
+    // Cached oldest = 10: delete at 5 is allowed (10 > 5), delete at 15 is withheld (10 <= 15).
+    assert!(gc.allow_delete(5, || {
+        listings += 1;
+        Ok(Some(10))
+    }));
+    // Within the TTL the listing stands without calling list() again.
+    assert!(!gc.allow_delete(15, || {
+        listings += 1;
+        Ok(Some(99))
+    }));
+    assert_eq!(listings, 1);
+    // While a backup that started at 50 is running, deletes at >= 50 are withheld without listing,
+    // and the prior cached listing was cleared immediately when the backup began.
+    gc.began(50);
+    assert!(!gc.allow_delete(50, || {
+        listings += 1;
+        Ok(None)
+    }));
+    assert_eq!(listings, 1);
+    // A listing that races with a backup ending is never cached or trusted.
+    assert!(!gc.allow_delete(5, || {
+        listings += 1;
+        gc.ended();
+        Ok(None)
+    }));
+    assert_eq!(listings, 2);
+    // After ended(), the next delete lists fresh; a failed listing withholds deletion and is not cached.
+    assert!(!gc.allow_delete(5, || {
+        listings += 1;
+        anyhow::bail!("down")
+    }));
+    assert!(gc.allow_delete(5, || {
+        listings += 1;
+        Ok(None)
+    }));
+    assert_eq!(listings, 4);
+}
+
+#[test]
+fn a_forced_restore_counts_the_database_it_replaces_in_the_room_it_needs() {
+    let dir = scratch("restore-room");
+    for d in ["source", "dest"] {
+        fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let source = database(&dir.join("source"), &["Backed up"]);
+    let info = backup_to(&source, &KEY, &client, &quick(3)).unwrap();
+    // A live database at the destination, larger than the room left over after the download alone.
+    let db = database(&dir.join("dest"), &["Live"]);
+    let live_size = db.metadata().unwrap().len();
+    assert!(live_size > 0);
+    assert_eq!(restore_need(info.bytes, live_size), restore_need(info.bytes, 0) + live_size);
+    // Room for the download but not for a copy of the database replaced: refused, nothing changed.
+    FREE_BYTES.with(|f| f.set(Some(restore_need(info.bytes, 0) + live_size / 2)));
+    let options = RestoreOptions { force: true, ..RestoreOptions::default() };
+    let err = restore(&client, &db, &KEY, &options).unwrap_err();
+    assert!(format!("{err:#}").contains("bytes free"), "{err:#}");
+    assert_eq!(names(&db), vec!["Live".to_owned()]);
+    // An empty destination needs no such room.
+    let empty = dir.join("empty").join("krnl.db");
+    restore(&client, &empty, &KEY, &RestoreOptions::default()).unwrap();
+    assert_eq!(names(&empty), vec!["Backed up".to_owned()]);
+    // With the room, the forced restore goes ahead.
+    FREE_BYTES.with(|f| f.set(Some(restore_need(info.bytes, live_size))));
+    restore(&client, &db, &KEY, &options).unwrap();
+    assert_eq!(names(&db), vec!["Backed up".to_owned()]);
+    FREE_BYTES.with(|f| f.set(None));
+}

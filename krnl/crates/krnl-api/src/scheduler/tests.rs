@@ -717,3 +717,43 @@ fn interrupted_import_predecessor_cannot_process_or_stop_the_successors_import()
     assert_eq!(read()["status"], "done");
     assert_eq!(read()["added"], 2);
 }
+
+#[test]
+fn no_job_runs_or_is_marked_once_the_writes_are_closed() {
+    let app = app("closed-writes");
+    let at = now_ms();
+    let id = schedule(&app, at - 1000.0, "schedulerTest:count", "closed-writes");
+    let action = schedule(&app, at - 1000.0, "schedulerTest:act", "closed-writes-act");
+    let old = schedule(&app, at - 1000.0, "schedulerTest:count", "closed-writes-old");
+    set(&app, &old, json!({ "state": { "kind": "success" }, "completedTime": 0 }));
+    // The scheduler's own gate (shutdown.rs `try_write_permit`) refuses, before the store would.
+    app.shutdown.close_writes();
+    due(&app, at);
+    assert_eq!(kind(&job(&app, &id)), "pending", "a mutation ran after the writes closed");
+    assert_eq!(kind(&job(&app, &action)), "pending", "an action was claimed after the writes closed");
+    assert_eq!(runs(&app, "closed-writes") + runs(&app, "closed-writes-act"), 0);
+    assert!(purge(&app, at).is_err());
+    assert!(recover(&app).is_err());
+    assert_eq!(jobs(&app), 3);
+}
+
+#[tokio::test]
+async fn the_loops_blocking_work_is_counted_until_it_ends() {
+    let app = app("blocking-work");
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let worker = app.clone();
+    let task = tokio::spawn(async move { super::blocking(&worker, move |_| rx.recv().ok()).await });
+    let started = std::time::Instant::now();
+    while app.shutdown.blocking() == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "the work was never counted");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // Aborting the task that awaits it does not stop it, so a shutdown still waits for it.
+    task.abort();
+    assert_eq!(app.shutdown.blocking(), 1);
+    tx.send(()).unwrap();
+    while app.shutdown.blocking() > 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "the work was never let go");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}

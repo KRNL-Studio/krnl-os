@@ -110,10 +110,15 @@ pub fn workspaces_mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     // Before the app has made the account (`users:ensure`), as TS answers: no workspaces, not null.
     let Some(user) = ctx.user(r)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
     let viewer = viewer_of(r, &user)?;
+    let scope = crate::access::workspace_scope(ctx);
     let walk = r.scan(Table::Members, &[("userId", json!(viewer.user_id))], Order::Asc, None)?;
     let (rows, _) = walk.visible_page(
         &viewer,
-        &|v: &Viewer, m: &Doc| str_of(m, "userId") == v.user_id && m.get("removed") != Some(&Value::Bool(true)),
+        &|v: &Viewer, m: &Doc| {
+            str_of(m, "userId") == v.user_id
+                && m.get("removed") != Some(&Value::Bool(true))
+                && scope.is_none_or(|s| str_of(m, "workspaceId") == s)
+        },
         100,
     );
     let mut out = Vec::new();

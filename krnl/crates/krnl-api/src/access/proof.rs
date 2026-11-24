@@ -40,6 +40,15 @@ pub fn viewer_of(r: &Read, user: &Doc) -> AppResult<Viewer> {
     Ok(Viewer { user_id, memberships: rows.iter().map(membership).collect() })
 }
 
+/// `viewer_of` for the caller of `ctx`, with only the workspace their sign-in is limited to, if it is.
+pub fn scoped_viewer_of(ctx: &Ctx, r: &Read, user: &Doc) -> AppResult<Viewer> {
+    let mut viewer = viewer_of(r, user)?;
+    if let Some(scope) = super::perms::workspace_scope(ctx) {
+        viewer.memberships.retain(|w, _| w == scope);
+    }
+    Ok(viewer)
+}
+
 /// The viewer one member's call is shown as: that member, in their workspace.
 pub fn viewer_for(me: &Doc) -> Viewer {
     Viewer { user_id: text(me, "userId").unwrap_or_default().to_owned(), memberships: HashMap::from([membership(me)]) }

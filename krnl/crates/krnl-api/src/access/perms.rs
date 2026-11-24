@@ -28,7 +28,35 @@ pub fn require_user(ctx: &Ctx, r: &Read) -> AppResult<Doc> {
 
 /// The signed-in user's membership in a workspace, or None. An account waiting to be deleted reaches
 /// no workspace (KOB-17). TS: lib/access.ts:80
+/// The one workspace the caller's sign-in is limited to (a static token's `workspace_id`,
+/// remote_auth.rs), if it is: they are a member of no other, whatever their account's memberships.
+pub fn workspace_scope<'a>(ctx: &Ctx<'a>) -> Option<&'a str> {
+    ctx.app.remote_auth.workspace_scope(&ctx.identity.token_identifier)
+}
+
+/// The signed-in user's row, for something that is the account's own rather than one workspace's (its
+/// History, its deletion): refused to a sign-in limited to one workspace (`workspace_scope`), which
+/// reaches nothing outside that workspace.
+pub fn require_account_user(ctx: &Ctx, r: &Read) -> AppResult<Doc> {
+    refuse_workspace_scoped(ctx)?;
+    require_user(ctx, r)
+}
+
+/// Refuse a sign-in limited to one workspace (`workspace_scope`) for what reaches the whole account.
+pub fn refuse_workspace_scoped(ctx: &Ctx) -> AppResult<()> {
+    if workspace_scope(ctx).is_some() {
+        return Err(AppError::app(
+            "forbidden",
+            "This sign-in is limited to one workspace: this needs a sign-in for the whole account",
+        ));
+    }
+    Ok(())
+}
+
 pub fn member_of(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Option<Doc>> {
+    if workspace_scope(ctx).is_some_and(|scope| scope != workspace_id) {
+        return Ok(None);
+    }
     let Some(user) = ctx.user(r)? else { return Ok(None) };
     if truthy(&user, "deletion") {
         return Ok(None);

@@ -16,7 +16,7 @@ use super::{
     copy, index, items_of, name_of, number, opt_str, own, owner, plain, session_by, take, take_count, validate,
     walk_own, V,
 };
-use crate::access::require_user;
+use crate::access::require_account_user;
 use crate::functions::args::{args, id_arg, no_args, optional};
 use crate::functions::js::{js_len, js_number, js_number_text, js_slice, js_trim};
 use crate::functions::paging::{paginated, PageOpts};
@@ -255,7 +255,7 @@ struct SearchArgs {
 /// TS: history.ts:660 search
 pub fn search(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let SearchArgs { q, source, project, kind, outcome, topic } = args(a)?;
-    let user = require_user(ctx, r)?;
+    let user = require_account_user(ctx, r)?;
     let viewer = owner(str_of(&user, "_id"));
     let facets = Facets { project, kind, outcome, topic };
     let messages = search_history(r, &viewer, &q, source.as_deref(), &facets, None)?;
@@ -327,7 +327,7 @@ const LIST: V = V::Object(&[
 pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     validate(&LIST, &a, "")?;
     let ListArgs { pagination_opts: opts, automated, project, kind, outcome, topic } = args(a)?;
-    let user = require_user(ctx, r)?;
+    let user = require_account_user(ctx, r)?;
     let viewer = owner(str_of(&user, "_id"));
     let range = match project.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => index(Table::HistorySessions, "by_userId_and_project_and_endedAt")?
@@ -432,7 +432,7 @@ fn nodes(r: &Read, viewer: &Viewer) -> AppResult<Vec<Visible<Doc>>> {
 
 /// The caller and their map rows.
 fn my_nodes(ctx: &Ctx, r: &Read) -> AppResult<Visible<Vec<Doc>>> {
-    let user = require_user(ctx, r)?;
+    let user = require_account_user(ctx, r)?;
     Ok(Visible::from_rows(nodes(r, &owner(str_of(&user, "_id")))?).flatten())
 }
 
@@ -474,7 +474,7 @@ struct MapItemsArgs {
 /// Decisions and open work of one project. TS: history.ts:691 mapItems
 pub fn map_items(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let MapItemsArgs { project } = args(a)?;
-    let user = require_user(ctx, r)?;
+    let user = require_account_user(ctx, r)?;
     let viewer = owner(str_of(&user, "_id"));
     let range = index(Table::HistoryItems, "by_userId_and_project_and_at")?
         .eq("userId", viewer.user_id.as_str())
@@ -487,7 +487,7 @@ pub fn map_items(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// TS: history.ts:702 watcher
 pub fn watcher(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     no_args(a)?;
-    let user = require_user(ctx, r)?;
+    let user = require_account_user(ctx, r)?;
     let viewer = owner(str_of(&user, "_id"));
     let mine = |v: &Viewer, u: &Doc| str_of(u, "_id") == v.user_id;
     match check(&viewer, user, &mine) {
@@ -663,7 +663,7 @@ struct MessagesArgs {
 pub fn messages(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let MessagesArgs { session_id, from, limit } = args(a)?;
     id_arg(&session_id, Table::HistorySessions, "sessionId")?;
-    let user = require_user(ctx, r)?;
+    let user = require_account_user(ctx, r)?;
     session_window(r, &owner(str_of(&user, "_id")), &session_id, from, limit.unwrap_or(60.0))
 }
 

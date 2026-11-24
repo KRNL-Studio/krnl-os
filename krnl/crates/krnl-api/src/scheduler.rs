@@ -60,13 +60,18 @@ struct MutationFailure {
 /// The app's scheduler: what wakes its loop, and how many actions it has running.
 #[derive(Default)]
 pub struct Scheduler {
-    wake: tokio::sync::Notify,
+    pub(crate) wake: tokio::sync::Notify,
     started: AtomicBool,
     running: AtomicUsize,
     unsettled: Mutex<HashMap<String, MutationFailure>>,
 }
 
 impl Scheduler {
+    /// How many actions are running now (`App::finish_shutdown` waits for them).
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+
     /// A write has committed. If it scheduled a job, the loop looks again, as the job may be due
     /// sooner than any it was waiting for.
     pub(crate) fn wrote(&self, writes: &Scopes) {
@@ -152,17 +157,59 @@ pub(crate) fn announce(app: &App, writes: &Scopes) {
     }
 }
 
-/// Start the app's loop. Only the first call starts one.
+/// Start the app's loop, and its backup job when one is installed (`App::install_backups`). Only the
+/// first call starts them. Both stop when the app shuts down.
 pub fn start(app: &Arc<App>) {
     if app.scheduler.started.swap(true, Ordering::SeqCst) {
         return;
     }
-    tokio::spawn(run(app.clone()));
+    app.shutdown.track(tokio::spawn(run(app.clone())));
+    start_backups(app);
 }
 
+/// The encrypted backup job (backup.rs): every `interval`, a verified `VACUUM INTO` copy of the database
+/// goes up to the object store's `{prefix}/backups/`, and only the newest `retain` verified ones are kept.
+/// A backup that fails is tried again on the next tick; the job never writes to the database.
+fn start_backups(app: &Arc<App>) {
+    let Some(config) = app.backups.get().cloned() else { return };
+    let app2 = app.clone();
+    let task = tokio::spawn(async move {
+        let app = app2;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(config.interval) => {}
+                _ = app.shutdown.signaled() => break,
+            }
+            if app.shutdown.is_set() {
+                break;
+            }
+            let (worker, config) = (app.clone(), config.clone());
+            match tokio::task::spawn_blocking(move || {
+                let _work = worker.shutdown.blocking_work();
+                crate::backup::backup_once(&worker, &config)
+            })
+            .await
+            {
+                Ok(Ok(made)) => tracing::info!("[backup] {made:?}"),
+                Ok(Err(e)) => tracing::error!("[backup] the backup failed; trying again next time: {e:#}"),
+                Err(e) => tracing::error!("[backup] the backup stopped: {e}"),
+            }
+        }
+        tracing::info!("[backup] the backup job stopped");
+    });
+    app.shutdown.track(task);
+}
+
+/// Run the loop's work on a blocking thread, counted while it runs (shutdown.rs `blocking_work`), so a
+/// shutdown waits for it even when the task awaiting it is aborted.
 async fn blocking<T: Send + 'static>(app: &Arc<App>, f: impl FnOnce(&Arc<App>) -> T + Send + 'static) -> Option<T> {
     let app = app.clone();
-    match tokio::task::spawn_blocking(move || f(&app)).await {
+    match tokio::task::spawn_blocking(move || {
+        let _work = app.shutdown.blocking_work();
+        f(&app)
+    })
+    .await
+    {
         Ok(v) => Some(v),
         Err(e) => {
             tracing::error!("[jobs] the scheduler's work stopped: {e}");
@@ -172,11 +219,31 @@ async fn blocking<T: Send + 'static>(app: &Arc<App>, f: impl FnOnce(&Arc<App>) -
 }
 
 async fn run(app: Arc<App>) {
-    if let Some(Err(e)) = blocking(&app, |app| recover(app)).await {
-        tracing::error!("[jobs] recovering interrupted jobs failed: {e:#}");
-    }
+    // Interrupted jobs are recovered once the workspace takes writes: a core that comes back fenced
+    // (hosted.rs) recovers them only after the fence comes down.
+    let mut recovered = false;
     let mut periodic = tokio::time::Instant::now();
     loop {
+        if app.shutdown.is_set() {
+            tracing::info!("[jobs] the scheduler stopped");
+            return;
+        }
+        // A fenced workspace takes no writes (hosted.rs): its jobs wait until the fence comes down.
+        if app.read_only() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = app.scheduler.wake.notified() => {}
+                _ = app.shutdown.signaled() => {}
+            }
+            continue;
+        }
+        if !recovered {
+            recovered = true;
+            if let Some(Err(e)) = blocking(&app, |app| recover(app)).await {
+                tracing::error!("[jobs] recovering interrupted jobs failed: {e:#}");
+            }
+            continue;
+        }
         if tokio::time::Instant::now() >= periodic {
             blocking(&app, run_periodic).await;
             periodic = tokio::time::Instant::now() + PERIODIC_EVERY;
@@ -201,6 +268,7 @@ async fn run(app: Arc<App>) {
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = app.scheduler.wake.notified() => {}
+            _ = app.shutdown.signaled() => {}
         }
     }
 }
@@ -323,16 +391,32 @@ fn run_job(app: &Arc<App>, id: &str) -> Ran {
     }
 }
 
+/// A write the scheduler makes, with leave from the shutdown (shutdown.rs `try_write_permit`), held
+/// until it commits: refused once the core has closed its writes, so none commits after the final
+/// checkpoint has begun. A job refused so stays as it was (pending, or running and so failed by the
+/// next start's `recover`).
+fn write<T>(app: &App, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let Some(_permit) = app.shutdown.try_write_permit() else {
+        return Err(anyhow!("the core is stopping: the scheduler writes nothing more"));
+    };
+    f()
+}
+
 /// A mutation and the mark that it ran, in one transaction: a job never commits twice.
 fn run_mutation(app: &App, id: &str, name: &str, f: functions::Internal, args: Value) {
-    let ran = app.store.write_tracked(|w| {
-        let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
-        if state_of(&job) != "pending" {
-            return Ok(false);
-        }
-        f(app, w, args).map_err(anyhow::Error::from)?;
-        set_state(w, id, json!({ "kind": "success" }))?;
-        Ok(true)
+    if app.shutdown.writes_closed() {
+        return;
+    }
+    let ran = write(app, || {
+        app.store.write_tracked(|w| {
+            let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
+            if state_of(&job) != "pending" {
+                return Ok(false);
+            }
+            f(app, w, args).map_err(anyhow::Error::from)?;
+            set_state(w, id, json!({ "kind": "success" }))?;
+            Ok(true)
+        })
     });
     match ran {
         Ok((_, writes)) => announce(app, &writes),
@@ -356,22 +440,24 @@ fn settle_mutation_failure(app: &App, id: &str, name: &str, error: AppError) {
 }
 
 fn write_mutation_failure(app: &App, id: &str, failure: &MutationFailure) -> anyhow::Result<()> {
-    let (_, writes) = app.store.write_tracked(|w| {
-        let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(()) };
-        if state_of(&job) != "pending" {
-            return Ok(());
-        }
-        let retries = job.get("deletionRetries").and_then(Value::as_u64).unwrap_or(0);
-        let delay = if failure.retry_deletion { DELETION_RETRY_DELAYS.get(retries as usize) } else { None };
-        if let Some(delay) = delay {
-            w.patch(
-                Table::ScheduledFunctions,
-                id,
-                fields(json!({ "scheduledTime": now_ms() + delay, "deletionRetries": retries + 1 })),
-            )?;
-            return Ok(());
-        }
-        set_state(w, id, failure.state.clone())
+    let (_, writes) = write(app, || {
+        app.store.write_tracked(|w| {
+            let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(()) };
+            if state_of(&job) != "pending" {
+                return Ok(());
+            }
+            let retries = job.get("deletionRetries").and_then(Value::as_u64).unwrap_or(0);
+            let delay = if failure.retry_deletion { DELETION_RETRY_DELAYS.get(retries as usize) } else { None };
+            if let Some(delay) = delay {
+                w.patch(
+                    Table::ScheduledFunctions,
+                    id,
+                    fields(json!({ "scheduledTime": now_ms() + delay, "deletionRetries": retries + 1 })),
+                )?;
+                return Ok(());
+            }
+            set_state(w, id, failure.state.clone())
+        })
     })?;
     announce(app, &writes);
     Ok(())
@@ -416,13 +502,15 @@ fn start_action(app: &Arc<App>, id: &str, name: &str, f: functions::Action, args
         app.scheduler.running.fetch_sub(1, Ordering::SeqCst);
         app.scheduler.wake.notify_one();
     };
-    let claimed = app.store.write(|w| {
-        let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
-        if state_of(&job) != "pending" {
-            return Ok(false);
-        }
-        set_state(w, id, json!({ "kind": "inProgress" }))?;
-        Ok(true)
+    let claimed = write(app, || {
+        app.store.write(|w| {
+            let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
+            if state_of(&job) != "pending" {
+                return Ok(false);
+            }
+            set_state(w, id, json!({ "kind": "inProgress" }))?;
+            Ok(true)
+        })
     });
     match claimed {
         Ok(true) => {}
@@ -466,9 +554,11 @@ fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
             failed(e)
         }
     };
-    let marked = app.store.write(|w| match w.get(Table::ScheduledFunctions, id)? {
-        Some(job) if state_of(&job) == was => set_state(w, id, state),
-        _ => Ok(()),
+    let marked = write(app, || {
+        app.store.write(|w| match w.get(Table::ScheduledFunctions, id)? {
+            Some(job) if state_of(&job) == was => set_state(w, id, state),
+            _ => Ok(()),
+        })
     });
     if let Err(e) = marked {
         tracing::error!("[jobs] marking {name} {}: {e:#}", if result.is_ok() { "done" } else { "failed" });
@@ -483,7 +573,8 @@ fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
 /// interrupted here. The rows are found and changed under one write, so nothing changes them
 /// between. TS: runtime.ts:1340 recoverJobs
 fn recover(app: &App) -> anyhow::Result<usize> {
-    app.store.write(|w| {
+    write(app, || {
+        app.store.write(|w| {
         let running: Vec<String> = {
             let mut stmt = w
                 .conn()
@@ -505,6 +596,7 @@ fn recover(app: &App) -> anyhow::Result<usize> {
         }
         Ok(running.len())
     })
+    })
 }
 
 // TS: hub/server/engine/runtime.ts:1721 (hasLaterImportWorker)
@@ -521,20 +613,24 @@ pub(crate) fn has_later_import_worker(w: &Write, import_id: &str, predecessor: &
 
 /// Remove finished jobs older than a week, a batch at a time. TS: runtime.ts:1384 purgeJobs
 pub(crate) fn purge(app: &App, now: f64) -> anyhow::Result<usize> {
-    app.store.write(|w| {
-        let old: Vec<String> = {
-            let mut stmt = w.conn().prepare_cached(
+    write(app, || {
+        app.store.write(|w| {
+            let old: Vec<String> = {
+                let mut stmt = w.conn().prepare_cached(
                 "select id from _scheduled_functions where doc ->> '$.state.kind' in ('success', 'failed', 'canceled')
                    and coalesce(doc ->> '$.completedTime', doc ->> '$.scheduledTime') < ?1 limit ?2",
             )?;
-            let ids = stmt
-                .query_map(krnl_store::rusqlite::params![now - JOB_RETENTION_MS, PURGE_BATCH as i64], |r| r.get(0))?;
-            ids.collect::<krnl_store::rusqlite::Result<_>>()?
-        };
-        for id in &old {
-            w.delete(Table::ScheduledFunctions, id)?;
-        }
-        Ok(old.len())
+                let ids = stmt
+                    .query_map(krnl_store::rusqlite::params![now - JOB_RETENTION_MS, PURGE_BATCH as i64], |r| {
+                        r.get(0)
+                    })?;
+                ids.collect::<krnl_store::rusqlite::Result<_>>()?
+            };
+            for id in &old {
+                w.delete(Table::ScheduledFunctions, id)?;
+            }
+            Ok(old.len())
+        })
     })
 }
 
@@ -542,7 +638,7 @@ pub(crate) fn purge(app: &App, now: f64) -> anyhow::Result<usize> {
 /// each periodic job, one failing never holding back the next. TS: hub/server/handler.ts:415
 pub(crate) fn run_periodic(app: &Arc<App>) {
     // Upload housekeeping never holds back the scheduled functions. TS: hub/server/handler.ts:419
-    if let Err(e) = app.store.write(crate::attachments::cleanup_expired_uploads) {
+    if let Err(e) = write(app, || app.store.write(crate::attachments::cleanup_expired_uploads)) {
         tracing::error!("[jobs] upload cleanup failed: {e:#}");
     }
     // TS: hub/server/handler.ts:421. The file sweep is first in PERIODIC and runs before due jobs.
@@ -572,11 +668,11 @@ pub(crate) fn run_periodic(app: &Arc<App>) {
 fn run_periodic_jobs(app: &Arc<App>, paths: &[&str]) {
     for path in paths {
         let ran = match functions::job(path) {
-            Some(Job::Mutation(f)) => app
-                .store
-                .write_tracked(|w| f(app, w, json!({})).map_err(anyhow::Error::from))
-                .map(|(_, writes)| announce(app, &writes))
-                .map_err(app_error),
+            Some(Job::Mutation(f)) => {
+                write(app, || app.store.write_tracked(|w| f(app, w, json!({})).map_err(anyhow::Error::from)))
+                    .map(|(_, writes)| announce(app, &writes))
+                    .map_err(app_error)
+            }
             Some(Job::Action(f)) => f(&ActionCtx::new(app, None), json!({})).map(|_| ()),
             None => Err(AppError::Internal(anyhow!("Could not find function for '{path}'"))),
         };

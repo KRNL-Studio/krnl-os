@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg, no_args};
 use super::js::{js_len, js_number, js_slice, truthy};
 use super::{str_of, Functions, Job, Jobs, Run};
-use crate::access::require_user;
+use crate::access::require_account_user;
 use crate::rpc::Ctx;
 use crate::App;
 
@@ -379,7 +379,7 @@ fn sync_node(w: &Write, id: &str) -> AppResult<()> {
 /// Everything of mine goes, a batch at a time, by the scheduler. TS: history.ts:744
 pub fn clear(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     no_args(a)?;
-    let user = require_user(ctx, w)?;
+    let user = require_account_user(ctx, w)?;
     crate::scheduler::run_after(w, 0.0, "history:clearBatch", json!({ "userId": user["_id"] }))?;
     Ok(Value::Null)
 }

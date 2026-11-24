@@ -2,13 +2,19 @@
 //! TypeScript backend (`/api/rpc`, `/api/realtime-token`, the Phoenix websocket), so the UI runs on
 //! it unchanged. It listens on 127.0.0.1 only, on a port picked at launch, and answers only a
 //! caller holding the token made at launch, which the desktop window is given and nothing else is.
+//!
+//! A core hosted for other machines (krnl-serve `--auth-mode token | workos`, on a VPS or KRNL Cloud)
+//! listens where it is told, verifies each caller's own bearer token instead (remote_auth.rs), answers
+//! the browser origins it is configured with, and can be fenced read-only for a move (hosted.rs).
 
 pub mod access;
 #[cfg(test)]
 mod agent_keys_tests;
 mod attachments;
+pub mod backup;
 pub mod functions;
 mod history_http;
+pub mod hosted;
 pub mod live;
 mod mcp_handoff;
 pub mod native_auth;
@@ -18,11 +24,15 @@ pub mod presence;
 #[cfg(unix)]
 pub mod public_ingress;
 pub mod realtime;
+pub mod remote_auth;
 pub mod rpc;
 mod rpc_limit;
 pub mod scheduler;
+pub mod shutdown;
 mod side_by_side;
+pub mod snapshot;
 pub mod storage;
+pub mod storage_s3;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +65,13 @@ const ONE_PERSON: &str =
 /// people) the one its `x-krnl-person` header names, by lower-case letters as today's backend takes
 /// them. None for a header this build cannot honour, so no request is answered as the wrong person.
 fn caller(app: &App, headers: &HeaderMap) -> Option<Identity> {
+    if app.remote_auth.is_remote() {
+        // A hosted caller is who remote_auth verified, and only that.
+        if headers.contains_key(PERSON) {
+            return None;
+        }
+        return remote_auth::verified_caller(headers).map(|v| v.identity);
+    }
     let Some(person) = headers.get(PERSON) else { return Some(app.identity.clone()) };
     let letters =
         person.to_str().ok().filter(|p| (1..=20).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()))?;
@@ -140,6 +157,100 @@ pub struct App {
     /// The MCP connection request a browser handed to the app's window (`mcp_handoff`), and the shell's way
     /// to show it there.
     pub(crate) mcp_handoff: mcp_handoff::Handoff,
+    /// How callers are told apart when the core is hosted (`install_remote_auth`); the launch token alone
+    /// by default.
+    pub remote_auth: remote_auth::RemoteAuth,
+    /// The browser origins a hosted core answers (`set_cors`).
+    pub(crate) cors: hosted::Cors,
+    /// Host names a hosted core answers for; any when empty (`set_allowed_hosts`).
+    pub(crate) allowed_hosts: Vec<String>,
+    /// The writer fence (hosted.rs).
+    pub(crate) fence: hosted::Fence,
+    /// The object store stored files' bytes move to, if one is configured (`install_blob_store`).
+    pub(crate) blobs: std::sync::OnceLock<Arc<storage_s3::S3Client>>,
+    pub(crate) offload_wake: tokio::sync::Notify,
+    pub(crate) offloader_started: std::sync::atomic::AtomicBool,
+    /// How long an object no stored file names stays in the bucket (`set_blob_delete_grace`), in ms.
+    pub(crate) blob_delete_grace_ms: std::sync::atomic::AtomicU64,
+    /// The encrypted backup job's settings, if it runs (`install_backups`).
+    pub(crate) backups: std::sync::OnceLock<backup::BackupConfig>,
+    /// What the offloader knows of the backups before it deletes an object (backup.rs `BackupGc`).
+    pub(crate) backup_gc: backup::BackupGc,
+    /// The origin a hosted core is reached at (`set_public_origin`), for the links it makes.
+    pub(crate) public_origin: std::sync::OnceLock<url::Url>,
+    /// The one other origin (a KRNL Cloud dashboard) that may hand a browser a session at
+    /// `/auth/session` across origins (`set_session_origin`, session.rs).
+    pub(crate) session_origin: std::sync::OnceLock<String>,
+    /// Whether a loopback peer is a reverse proxy whose `X-Forwarded-For` / `X-Real-IP` name the real
+    /// caller (krnl-serve `--trust-proxy`, hosted.rs `forwarded_client`).
+    pub(crate) trust_proxy: std::sync::atomic::AtomicBool,
+    /// The signal every long-lived part of the core stops on (shutdown.rs).
+    pub shutdown: shutdown::Shutdown,
+    /// Realtime sockets open, by caller address, for the upgrade limits (`websocket`).
+    pub(crate) sockets: SocketLimits,
+}
+
+/// The most realtime sockets a core holds open, and (on a hosted core) the most from one address.
+const MAX_SOCKETS: usize = 2048;
+const MAX_SOCKETS_PER_ADDRESS: usize = 64;
+/// How long a hosted core's socket may stay open without a good realtime pass.
+const SOCKET_AUTH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+type OpenSockets = std::sync::Mutex<std::collections::HashMap<Option<std::net::IpAddr>, usize>>;
+
+/// The realtime sockets open, by caller address, and the limits on them (tests narrow them).
+pub(crate) struct SocketLimits {
+    open: Arc<OpenSockets>,
+    pub(crate) max: std::sync::atomic::AtomicUsize,
+    pub(crate) per_address: std::sync::atomic::AtomicUsize,
+    pub(crate) auth_deadline_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Default for SocketLimits {
+    fn default() -> Self {
+        SocketLimits {
+            open: Arc::default(),
+            max: MAX_SOCKETS.into(),
+            per_address: MAX_SOCKETS_PER_ADDRESS.into(),
+            auth_deadline_ms: (SOCKET_AUTH_DEADLINE.as_millis() as u64).into(),
+        }
+    }
+}
+
+/// One socket's place under the limits, held from the upgrade until it closes.
+pub(crate) struct SocketSlot {
+    open: Arc<OpenSockets>,
+    addr: Option<std::net::IpAddr>,
+}
+
+impl SocketLimits {
+    fn take(&self, addr: Option<std::net::IpAddr>, per_address: bool) -> Option<SocketSlot> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let total: usize = open.values().sum();
+        let mine = open.get(&addr).copied().unwrap_or(0);
+        if total >= self.max.load(Relaxed) || (per_address && mine >= self.per_address.load(Relaxed)) {
+            return None;
+        }
+        *open.entry(addr).or_default() += 1;
+        Some(SocketSlot { open: self.open.clone(), addr })
+    }
+
+    fn auth_deadline(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.auth_deadline_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for SocketSlot {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = open.get_mut(&self.addr) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.addr);
+            }
+        }
+    }
 }
 
 impl App {
@@ -147,7 +258,7 @@ impl App {
         let secrets = Secrets::random();
         let mut token = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut token);
-        App {
+        let app = App {
             store,
             topics: live::Topics::new(secrets.topic),
             secrets,
@@ -170,6 +281,101 @@ impl App {
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
+            remote_auth: Default::default(),
+            cors: Default::default(),
+            allowed_hosts: Vec::new(),
+            fence: Default::default(),
+            blobs: Default::default(),
+            offload_wake: Default::default(),
+            offloader_started: Default::default(),
+            blob_delete_grace_ms: std::sync::atomic::AtomicU64::new(storage::DEFAULT_DELETE_GRACE.as_millis() as u64),
+            backups: Default::default(),
+            backup_gc: Default::default(),
+            public_origin: Default::default(),
+            session_origin: Default::default(),
+            trust_proxy: Default::default(),
+            shutdown: Default::default(),
+            sockets: Default::default(),
+        };
+        // A fence kept from before a restart is in force before anything else runs (hosted.rs).
+        app.restore_fence();
+        app
+    }
+
+    /// Make file links for `origin` (krnl-serve `--public-origin`, storage.rs `parse_public_origin`).
+    /// Install before serving this App.
+    pub fn set_public_origin(&self, origin: url::Url) {
+        self.public_origin.set(origin).ok();
+    }
+
+    /// Let the dashboard at `origin` (krnl-serve `--workos-allowed-origin`, checked by
+    /// `remote_auth::session::parse_allowed_origin`) establish browser sessions across origins.
+    pub fn set_session_origin(&self, origin: String) {
+        self.session_origin.set(origin).ok();
+    }
+
+    /// Take a loopback peer's `X-Forwarded-For` / `X-Real-IP` as the caller's address, for the per-address
+    /// limits (krnl-serve `--trust-proxy`: a TLS proxy such as Caddy on this machine).
+    pub fn set_trust_proxy(&self, on: bool) {
+        self.trust_proxy.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The public origin set with `set_public_origin`, as text.
+    pub fn public_origin_text(&self) -> Option<String> {
+        self.public_origin.get().map(|o| o.origin().ascii_serialization())
+    }
+
+    /// Keep objects nobody names in the bucket this long before deleting them (storage.rs).
+    pub fn set_blob_delete_grace(&self, grace: std::time::Duration) {
+        self.blob_delete_grace_ms.store(grace.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn blob_delete_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.blob_delete_grace_ms.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Back the database up to the object store on `config`'s schedule (backup.rs). Needs the object
+    /// store (`install_blob_store`) and the key (`install_maintenance`). Install before serving.
+    pub fn install_backups(&self, config: backup::BackupConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(self.blobs.get().is_some(), "backups need an object store (KRNL_BLOB_BACKEND=s3)");
+        anyhow::ensure!(self.maintenance_key().is_some(), "backups need the database key");
+        self.backups.set(config).ok();
+        Ok(())
+    }
+
+    /// Verify callers with `auth` (remote_auth.rs) rather than by the launch token alone. Install before
+    /// sharing or serving this App.
+    pub fn install_remote_auth(&mut self, auth: remote_auth::RemoteAuth) {
+        self.remote_auth = auth;
+    }
+
+    /// Answer browsers at `cors`'s origins. Install before sharing or serving this App.
+    pub fn set_cors(&mut self, cors: hosted::Cors) {
+        self.cors = cors;
+    }
+
+    /// In a hosted mode, answer only requests for these host names (`Host`, without a port, any case).
+    pub fn set_allowed_hosts(&mut self, hosts: Vec<String>) {
+        self.allowed_hosts =
+            hosts.into_iter().map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    }
+
+    /// Keep stored files' bytes in `config`'s bucket (storage_s3.rs) once they have been stored here.
+    /// Install before serving this App; the offloader starts with `serve_on`.
+    pub fn install_blob_store(&self, config: storage_s3::S3Config) {
+        let client = Arc::new(storage_s3::S3Client::new(config));
+        // Found again by this database only, as SQLite names it to the store's own reads.
+        let named = self.store.read(|r| Ok(r.conn().path().map(PathBuf::from))).ok().flatten();
+        storage_s3::register(&named.unwrap_or_else(|| self.store.path().to_owned()), client.clone());
+        self.blobs.set(client).ok();
+    }
+
+    /// `local` for the desktop's one person, `hosted` when callers are verified by remote_auth.
+    pub fn mode(&self) -> &'static str {
+        if self.remote_auth.is_remote() {
+            "hosted"
+        } else {
+            "local"
         }
     }
 
@@ -216,7 +422,19 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
+/// The launch token: the app's own window, as the person this app is for. A hosted core has no window, so
+/// no caller is it there.
 fn authorized(app: &App, headers: &HeaderMap) -> bool {
+    !app.remote_auth.is_remote() && launch_token(headers, app)
+}
+
+/// Any signed-in caller: the launch token on a core for one person, or a caller remote_auth verified (it
+/// stands the launch token in for them, which no request from outside may send itself).
+fn signed_in(app: &App, headers: &HeaderMap) -> bool {
+    launch_token(headers, app)
+}
+
+fn launch_token(headers: &HeaderMap, app: &App) -> bool {
     bearer(headers).is_some_and(|t| bool::from(subtle::ConstantTimeEq::ct_eq(t.as_bytes(), app.token.as_bytes())))
 }
 
@@ -246,17 +464,36 @@ async fn health(State(app): State<Arc<App>>, req: Request) -> Response {
         .map(|s| s.trim().to_owned())
         .or_else(|| option_env!("KRNL_BUILD_COMMIT").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
     let started = std::time::Instant::now();
+    let checked = app.clone();
     let check = tokio::task::spawn_blocking(move || {
-        app.store.read(|r| Ok(r.conn().query_row("select 1", [], |row| row.get::<_, i64>(0))?))
+        checked.store.read(|r| Ok(r.conn().query_row("select 1", [], |row| row.get::<_, i64>(0))?))
     });
     if !matches!(tokio::time::timeout(std::time::Duration::from_secs(3), check).await, Ok(Ok(Ok(1)))) {
         tracing::error!("[health] database check failed");
         return json_answer(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"ok":false,"database":"unreachable","commit":commit}),
+            json!({"ok":false,"ready":false,"database":"unreachable","commit":commit,"mode":app.mode(),"readOnly":app.read_only(),"version":env!("CARGO_PKG_VERSION")}),
         );
     }
-    let mut value = json!({"ok":true,"database":"ok","ms":started.elapsed().as_millis(),"commit":commit});
+    // Ready for traffic: the database answers and the core is not on its way out.
+    let ready = !app.shutdown.is_set();
+    if !ready && req.uri().path() == "/healthz" {
+        return json_answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok":true,"ready":false,"database":"ok","mode":app.mode(),"readOnly":app.read_only(),"version":env!("CARGO_PKG_VERSION")}),
+        );
+    }
+    let mut value = json!({
+        "ok": true,
+        "ready": ready,
+        "database": "ok",
+        "ms": started.elapsed().as_millis(),
+        "commit": commit,
+        "mode": app.mode(),
+        "readOnly": app.read_only(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "blobs": if app.blobs.get().is_some() { "s3" } else { "sqlite" },
+    });
     if deep {
         value["config"] = json!([]);
     }
@@ -291,7 +528,7 @@ async fn rpc(
         answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
         Some(answer)
     };
-    if !authorized(&app, &headers) {
+    if !signed_in(&app, &headers) {
         // With no sign-in at all, the agent kit's live queries may still run: they sign in with the
         // device key in their arguments (rpc.rs handle_keyed). A sign-in that is wrong is refused
         // whole, as today's backend refuses one it cannot verify. TS: hub/server/handler.ts:374-407
@@ -367,7 +604,7 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
         Person(Identity),
         Key(String),
     }
-    let who = if authorized(&app, &headers) {
+    let who = if signed_in(&app, &headers) {
         match caller(&app, &headers) {
             Some(person) => Who::Person(person),
             None => return no_such_person(),
@@ -392,7 +629,13 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     match found {
         Ok(Ok(Some(access))) => json_answer(
             StatusCode::OK,
-            realtime::pass(&app.secrets.realtime, access.user.as_deref(), &access.workspace_ids()),
+            realtime::pass(
+                &app.secrets.realtime,
+                access.user.as_deref(),
+                &access.workspace_ids(),
+                // A hosted caller's pass ends when their token or session does.
+                remote_auth::verified_caller(&headers).and_then(|v| v.expires_at),
+            ),
         ),
         Ok(Ok(None)) => json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" })),
         other => {
@@ -405,16 +648,43 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
 /// Public: where the agent kit (atlas-live.mjs) listens for changes. Here that is this core itself, at
 /// the origin the request named (local_only has checked it), with the key the desktop UI is built
 /// with (hub/vite.desktop.config.ts). TS: hub/server/handler.ts:455-456, which answers any method.
-async fn config(headers: HeaderMap) -> Response {
+async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
-    json_answer(StatusCode::OK, json!({ "realtime": { "url": format!("http://{host}"), "key": "local" } }))
+    // A hosted core is usually behind a proxy that ends TLS.
+    let https = app.remote_auth.is_remote()
+        && headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()).is_some_and(|p| p.trim() == "https");
+    let scheme = if https { "https" } else { "http" };
+    json_answer(StatusCode::OK, json!({ "realtime": { "url": format!("{scheme}://{host}"), "key": "local" } }))
 }
 
 /// The realtime socket. A pass, not the launch token, says what it may hear, so an agent kit with a
 /// pass for its key's workspace (`realtime_token`) listens here as the UI does.
-async fn websocket(State(app): State<Arc<App>>, RawQuery(query): RawQuery, ws: WebSocketUpgrade) -> Response {
+/// Upgrades are bounded: at most `MAX_SOCKETS` open, and on a hosted core `MAX_SOCKETS_PER_ADDRESS` from
+/// one address and none past `SOCKET_AUTH_DEADLINE` without a good pass. None are taken once the core is
+/// shutting down.
+async fn websocket(
+    State(app): State<Arc<App>>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    RawQuery(query): RawQuery,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if app.shutdown.is_set() {
+        return json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "stopping" }));
+    }
+    let hosted = app.remote_auth.is_remote();
+    let addr = peer.map(|p| p.0 .0.ip());
+    let Some(slot) = app.sockets.take(addr, hosted) else {
+        let mut res = json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "too_many_sockets" }));
+        res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return res;
+    };
     let vsn = realtime::Vsn::of_query(query.as_deref());
-    ws.on_upgrade(move |socket| realtime::socket(app, socket, vsn))
+    let deadline = hosted.then(|| app.sockets.auth_deadline());
+    ws.on_upgrade(move |socket| async move {
+        // The place taken above is held for the socket's life (an upgrade that fails gives it back).
+        let _slot = slot;
+        realtime::socket_until(app.clone(), socket, vsn, deadline).await
+    })
 }
 
 async fn rest_broadcast(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -435,14 +705,19 @@ pub(crate) const BASELINE_HEADERS: [(header::HeaderName, &str); 3] = [
 
 /// The headers today's site sends (hub/shared/securityHeaders.ts:92 vercelHeaderRules), with the
 /// websocket on this port allowed in `connect-src` and no Supabase.
-fn security_headers(port: u16) -> Vec<(header::HeaderName, String)> {
+fn security_headers(port: u16, hosted_host: Option<&str>) -> Vec<(header::HeaderName, String)> {
+    let connect = match hosted_host {
+        // A hosted core's websocket is at its own public host, through whatever proxy is in front.
+        Some(host) => format!("connect-src 'self' wss://{host} ws://{host}"),
+        None => format!("connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}"),
+    };
     let csp = [
         "default-src 'self'".to_string(),
         "script-src 'self'".into(),
         "style-src 'self' 'unsafe-inline'".into(),
         "img-src 'self' data: blob: https:".into(),
         "font-src 'self' data:".into(),
-        format!("connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}"),
+        connect,
         "media-src 'self' blob: data: https:".into(),
         "frame-src 'self'".into(),
         "worker-src 'self' blob:".into(),
@@ -544,14 +819,29 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-store" }),
     );
-    for (k, v) in security_headers(app.port.get().copied().unwrap_or(0)) {
+    let hosted_host = app
+        .remote_auth
+        .is_remote()
+        .then(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok()))
+        .flatten()
+        .filter(|h| h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')))
+        .map(str::to_owned);
+    for (k, v) in security_headers(app.port.get().copied().unwrap_or(0), hosted_host.as_deref()) {
         if let Ok(v) = HeaderValue::from_str(&v) {
             h.insert(k, v);
         }
     }
-    if file.extension().is_some_and(|e| e == "html") {
-        // Tells the UI's first script there is a session, so `/` opens the app, not the landing page.
-        h.insert(header::SET_COOKIE, HeaderValue::from_static("krnl_signed_in=1; Path=/; SameSite=Strict"));
+    // Tells the UI's first script there is a session, so `/` opens the app, not the landing page: on a
+    // core for one person its window always has one; a hosted core's visitor only once they have signed
+    // in (remote_auth/session.rs), so nobody signed out is sent into an app that cannot answer them.
+    let session = !app.remote_auth.is_remote() || remote_auth::session::has_session(&app, req.headers());
+    if file.extension().is_some_and(|e| e == "html") && session {
+        let hint = if app.remote_auth.is_remote() {
+            "krnl_signed_in=1; Path=/; Secure; SameSite=Lax"
+        } else {
+            "krnl_signed_in=1; Path=/; SameSite=Strict"
+        };
+        h.insert(header::SET_COOKIE, HeaderValue::from_static(hint));
     }
     res
 }
@@ -561,7 +851,15 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
 async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let port = app.port.get().copied().unwrap_or(0);
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
-    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+    if app.remote_auth.is_remote() {
+        // A hosted core is reached by its public name, and every caller carries its own sign-in, so the
+        // name is checked only against the hosts it was told to answer for, if any.
+        let name =
+            host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(n, _)| n);
+        if !app.allowed_hosts.is_empty() && !app.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+            return (StatusCode::FORBIDDEN, "Wrong host").into_response();
+        }
+    } else if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return (StatusCode::FORBIDDEN, "Wrong host").into_response();
     }
     // A build that serves one person refuses a request naming anyone, on every route and method, so
@@ -701,6 +999,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/storage/{*path}", get(storage::serve_file))
         .route("/api/attachments/{*path}", any(attachments::handle))
         .route("/api/health", axum::routing::any(health))
+        .route("/healthz", get(health))
+        .route(hosted::ADMIN_FENCE, any(hosted::admin_fence))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
@@ -716,11 +1016,33 @@ pub fn router(app: Arc<App>) -> Router {
     if app.github_desktop {
         routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
     }
-    Router::new()
+    if app.remote_auth.is_remote() {
+        use remote_auth::session;
+        routes = routes
+            // The UI's own sign-in page (`/signin`, the desktop's email code) has nothing to sign in
+            // with on a hosted core: the browser is sent to the core's sign-in.
+            .route("/signin", any(session::to_sign_in))
+            .route(session::SIGN_IN, any(session::sign_in))
+            .route(session::SESSION, any(session::session))
+            .route(session::TOKEN, post(session::token))
+            .route(session::SIGN_OUT, post(session::sign_out));
+    }
+    // Outermost last: request ids, CORS (so a preflight is answered as it is), the host check, the hosted
+    // sign-in, the writer fence, then the path normalization the routes see.
+    let inner = Router::new()
         .fallback_service(routes.with_state(app.clone()))
         .layer(middleware::from_fn_with_state(app.clone(), normalize_api_path))
-        .layer(middleware::from_fn_with_state(app, local_only))
+        .layer(middleware::from_fn_with_state(app.clone(), hosted::fence));
+    let inner = if app.remote_auth.is_remote() {
+        inner.layer(middleware::from_fn_with_state(app.clone(), remote_auth::layer))
+    } else {
+        inner
+    };
+    inner
+        .layer(middleware::from_fn_with_state(app.clone(), local_only))
+        .layer(middleware::from_fn_with_state(app.clone(), hosted::cors))
         .layer(middleware::from_fn(request_id))
+        .layer(middleware::from_fn_with_state(app, hosted::forwarded_client))
 }
 
 /// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's
@@ -735,19 +1057,43 @@ pub async fn bind(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
     Ok(tokio::net::TcpListener::bind(("127.0.0.1", port)).await?)
 }
 
+/// A listener on `addr` (krnl-serve `--listen`): `0.0.0.0:8080` for a hosted core.
+pub async fn bind_addr(addr: std::net::SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
+    Ok(tokio::net::TcpListener::bind(addr).await?)
+}
+
 /// `serve` on a listener already bound. Runs inside the core's async runtime.
 pub fn serve_on(
     app: Arc<App>,
     listener: tokio::net::TcpListener,
 ) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
+    serve_on_until(app, listener, std::future::pending())
+}
+
+/// `serve_on` until `shutdown` resolves or the app shuts down (`App::begin_shutdown`, which `shutdown`
+/// resolving also starts): then no new connection is taken, the realtime sockets, the scheduler and
+/// the offloader are told to stop, and the task ends once the requests in flight have been answered
+/// (krnl-serve bounds how long it waits, with `App::finish_shutdown`).
+pub fn serve_on_until(
+    app: Arc<App>,
+    listener: tokio::net::TcpListener,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
     let port = listener.local_addr()?.port();
     app.port.set(port).ok();
     scheduler::start(&app);
-    let router = router(app);
+    storage::start_offloader(&app);
+    let router = router(app.clone());
+    let stopping = async move {
+        tokio::select! {
+            _ = shutdown => app.begin_shutdown(),
+            _ = app.shutdown.signaled() => {}
+        }
+    };
     let task = tokio::spawn(async move {
         // Each request carries its caller's address, for the per-client limits (POST /api/pair).
         let router = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
-        if let Err(e) = axum::serve(listener, router).await {
+        if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(stopping).await {
             tracing::error!("server stopped: {e}");
         }
     });

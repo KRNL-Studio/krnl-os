@@ -1,0 +1,139 @@
+# syntax=docker/dockerfile:1.7
+#
+# krnl-serve, the core without a window, as a hosted workspace server (a VPS, Fly.io, Hetzner, KRNL Cloud),
+# with the UI it serves. Build from the repository's root, so both hub/ and krnl/ are in the context:
+#
+#   docker build -f krnl/Dockerfile.serve -t krnl-serve .
+#
+# The core speaks plain HTTP and must never be reached without TLS: bearer tokens and session cookies
+# would cross the network in clear. Publish its port on the host's loopback only, and put a TLS proxy in
+# front of it (Caddy here; a load balancer that terminates TLS does as well):
+#
+#   docker run -d --name krnl -p 127.0.0.1:8080:8080 -v krnl-data:/data \
+#     -e KRNL_DB_KEY_HEX=<64 hex digits> \
+#     -e KRNL_PUBLIC_ORIGIN=https://krnl.example.com \
+#     -e KRNL_ALLOWED_HOSTS=krnl.example.com \
+#     -e KRNL_AUTH_TOKENS='[{"token":"<32+ letters, digits or -._~+/>","id":"me","name":"Me","admin":true}]' \
+#     krnl-serve
+#
+#   # /etc/caddy/Caddyfile
+#   krnl.example.com {
+#     reverse_proxy 127.0.0.1:8080
+#   }
+#
+# Inside the container it listens on 0.0.0.0:8080 (the container's own interface; `-p 127.0.0.1:...`
+# keeps it off the host's public one). `--auth-mode local` refuses any address but loopback, so the image
+# defaults to KRNL_AUTH_MODE=token.
+#
+# Signing in: a browser opens https://krnl.example.com/auth/sign-in (the UI's own /signin sends it
+# there) and types its token from KRNL_AUTH_TOKENS; the core answers with a `__Host-krnl_session` cookie
+# (HttpOnly, Secure, SameSite=Lax, Path=/, no Domain) and the UI trades it for ten-minute access tokens
+# (crates/krnl-api/src/remote_auth/session.rs). The `__Host-` prefix needs HTTPS: KRNL_PUBLIC_ORIGIN
+# must be the https:// origin browsers use (only a plain http:// origin, for a test on this machine, gets
+# a cookie without the prefix and without Secure). A request carrying the cookie twice is refused. Scripts
+# and agents send the token itself as `Authorization: Bearer ...`; every token presented must have a
+# token's form, whatever is configured. A token may be limited to one workspace with "workspaceId" (it
+# cannot export the person's other workspaces or rename them).
+#
+# With WorkOS instead: KRNL_AUTH_MODE=workos, KRNL_WORKOS_JWKS_URL, KRNL_WORKOS_ISSUER, and
+# KRNL_WORKOS_ORG_ID (the organization whose members it serves; its admins are the core's admins) or
+# KRNL_WORKOS_SUBJECT (the one WorkOS user it serves, for a personal core); it refuses to start with
+# neither. KRNL Cloud's sign-in hands a browser over by POSTing the person's WorkOS access token to
+# /auth/session, which sets the session cookie; anyone else bootstraps the same way with a token from
+# their WorkOS AuthKit sign-in, or calls the API with it as a bearer token. A dashboard on another origin
+# that makes that POST from the browser is named with KRNL_WORKOS_ALLOWED_ORIGIN (one exact https://
+# origin, e.g. https://cloud.krnl.example; http:// only for a loopback host): /auth/session answers its
+# preflight and its credentialed POST with CORS for that origin alone, and no other origin may.
+#
+# Other settings: KRNL_CORS_ORIGINS lets other browser origins in; KRNL_ADMIN_TOKEN opens
+# /api/admin/fence; KRNL_BLOB_BACKEND=s3 with KRNL_S3_ENDPOINT, KRNL_S3_BUCKET, KRNL_S3_PREFIX (this
+# workspace's own, e.g. workspaces/<id>) and KRNL_S3_ACCESS_KEY_ID / KRNL_S3_SECRET_ACCESS_KEY keeps
+# stored files' bytes in R2 or S3 (crates/krnl-api/src/storage_s3.rs); KRNL_BACKUP_INTERVAL_SECS (60 or
+# more) and KRNL_BACKUP_RETAIN (24) back the encrypted database up to <prefix>/backups/ there, and
+# KRNL_BLOB_DELETE_GRACE_SECS (7 days) must cover interval × (retain + 1). With backups on, an object a
+# file no longer names is also kept for as long as a verified backup made before that file went is kept,
+# or one is being made. Files today's hosted backend stored (`store: "r2"` rows that name no bucket) are
+# read from KRNL_S3_BUCKET only when KRNL_S3_LEGACY_BUCKET names that same bucket, and only inside
+# KRNL_S3_PREFIX; without it they answer 503, and an export refuses to leave their bytes behind.
+#
+# Callers' addresses (per-address limits on sign-ins and realtime sockets): the core sees the peer that
+# connected. KRNL_TRUST_PROXY=1 (--trust-proxy) takes the last X-Forwarded-For entry (else X-Real-IP)
+# instead, and only from a loopback peer: a TLS proxy on the same machine and network namespace. With
+# `-p 127.0.0.1:8080:8080` the container sees Docker's bridge, not loopback, so every caller shares one
+# address; to have callers' own, run with `--network host -e KRNL_LISTEN=127.0.0.1:8080` and
+# KRNL_TRUST_PROXY=1. Never set it with the port reachable from anywhere but the proxy.
+#
+# Health: GET /healthz (and /api/health) answers {"ok":true,"ready":true,...}, 503 once it is stopping.
+# `docker stop` sends SIGTERM: the core stops taking connections, closes its realtime sockets, stops its
+# scheduler, offloader and backups, answers the requests in flight within KRNL_SHUTDOWN_GRACE_SECS, and
+# then folds its WAL in. Give `docker stop -t` more than that grace.
+#
+# A move between hosts (crates/krnl-api/src/snapshot.rs): fence the old one, export, import on the new one.
+#   curl -X POST -H "Authorization: Bearer $KRNL_ADMIN_TOKEN" -d '{"readOnly":true}' https://old/api/admin/fence
+#   docker exec <old> krnl-serve snapshot export --db /data/krnl.db --out /data/move.krnl
+#   docker run --rm -v krnl-data:/data -e KRNL_DB_KEY_HEX=... krnl-serve \
+#     krnl-serve snapshot import --in /data/move.krnl --db /data/krnl.db --rebind-owner auto:token|me
+# A restore, with the core stopped: of the newest verified backup that passes every check (a newer one
+# damaged, or naming an object the bucket no longer holds, is passed over and said), or of the one
+# --backup-key (KRNL_BACKUP_KEY) names from `krnl-serve backup list`. --max-import-bytes bounds the
+# download, and the disk must have room for twice the backup.
+#   docker run --rm -v krnl-data:/data -e KRNL_DB_KEY_HEX=... -e KRNL_BLOB_BACKEND=s3 -e KRNL_S3_... \
+#     krnl-serve krnl-serve backup restore --db /data/krnl.db --force [--backup-key <prefix>/backups/...]
+# An import or restore that replaces a database is atomic: a crash part way leaves /data/krnl.db.importing,
+# and the core will not open the database until the operator settles it (its error says how).
+
+ARG RUST_VERSION=1.93.1
+ARG NODE_VERSION=22
+
+# ----- The UI: hub/dist-desktop, the bundle the core serves on its own origin -----
+FROM node:${NODE_VERSION}-bookworm-slim AS ui
+WORKDIR /src/hub
+COPY hub/package.json hub/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY hub/ ./
+RUN npm run build:desktop
+
+# ----- The core -----
+FROM rust:${RUST_VERSION}-bookworm AS core
+ARG RUST_VERSION
+# libdbus for the keychain crate krnl-keys links (a hosted core keys its database with KRNL_DB_KEY_HEX);
+# perl and make build the vendored OpenSSL under SQLCipher.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libdbus-1-dev pkg-config perl make \
+ && rm -rf /var/lib/apt/lists/*
+# The image's toolchain is the one rust-toolchain.toml pins; this keeps rustup from fetching its extras.
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
+WORKDIR /src/krnl
+COPY krnl/ ./
+# The one file outside krnl/ the core compiles in (include_str! in
+# crates/krnl-api/src/functions/account_deletion.rs), at the same place relative to it.
+COPY hub/src/pages/localProfileConfirm.txt /src/hub/src/pages/localProfileConfirm.txt
+ARG KRNL_BUILD_COMMIT=""
+ENV KRNL_BUILD_COMMIT=${KRNL_BUILD_COMMIT}
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/krnl/target \
+    cargo build --release --locked -p krnl-api --bin krnl-serve \
+ && install -D -m 0755 target/release/krnl-serve /out/krnl-serve
+
+# ----- What runs -----
+FROM debian:bookworm-slim AS serve
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libdbus-1-3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin krnl \
+ && install -d -o krnl -g krnl -m 0700 /data
+COPY --from=core /out/krnl-serve /usr/local/bin/krnl-serve
+COPY --from=ui /src/hub/dist-desktop /srv/ui
+USER krnl
+VOLUME ["/data"]
+ENV KRNL_DB=/data/krnl.db \
+    KRNL_LISTEN=0.0.0.0:8080 \
+    KRNL_UI_DIR=/srv/ui \
+    KRNL_AUTH_MODE=token \
+    KRNL_SHUTDOWN_GRACE_SECS=20 \
+    RUST_LOG=info
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+ENTRYPOINT []
+CMD ["krnl-serve", "serve"]

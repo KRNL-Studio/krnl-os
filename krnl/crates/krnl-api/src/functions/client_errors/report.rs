@@ -77,7 +77,7 @@ fn empty(status: StatusCode) -> Response {
 /// one, with the launch token it sends every call with; a report without the token is refused and
 /// nothing is kept, so no other program on this machine can fill the table or push a row out.
 pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    if !crate::authorized(&app, &headers) {
+    if !crate::signed_in(&app, &headers) {
         return empty(StatusCode::UNAUTHORIZED);
     }
     let identity = crate::caller(&app, &headers);

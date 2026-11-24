@@ -1764,3 +1764,59 @@ fn other_pages_past_what_is_read_keep_the_file() {
     f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions where ix_revision_v = 1999", [])?)).unwrap();
     assert!(!uses());
 }
+
+#[test]
+fn a_hosted_cores_own_file_links_are_references_at_its_public_origin_and_as_relative_links() {
+    let public = Url::parse("https://ws.example.com").unwrap();
+    for url in [
+        "/api/storage/p?storageId=abc123&token=t",
+        "https://ws.example.com/api/storage/p?storageId=abc123",
+        "https://ws.example.com:443/api/storage/p?storageId=abc123",
+        "atlas://file/abc123",
+    ] {
+        assert_eq!(file_reference(url, Some(&public)).as_deref(), Some("abc123"), "{url}");
+    }
+    for url in [
+        "https://evil.example/api/storage/p?storageId=abc123",
+        "http://ws.example.com/api/storage/p?storageId=abc123",
+        "https://ws.example.com:8443/api/storage/p?storageId=abc123",
+        "https://ws.example.com/api/other?storageId=abc123",
+        "http://127.0.0.1:3000/api/storage/p?storageId=abc123",
+    ] {
+        assert_eq!(file_reference(url, Some(&public)), None, "{url}");
+    }
+    // On this machine, both loopback names on the bound port, and relative links.
+    let local = Url::parse("http://127.0.0.1:3000").unwrap();
+    for url in ["http://localhost:3000/api/storage/p?storageId=abc123", "/api/storage/p?storageId=abc123"] {
+        assert_eq!(file_reference(url, Some(&local)).as_deref(), Some("abc123"), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn a_hosted_page_that_shows_a_file_by_its_public_or_relative_link_keeps_it() {
+    let f = files("detach-hosted");
+    f.app().set_public_origin(Url::parse("https://ws.example.com").unwrap());
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let detach = || f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    let block = |url: &str| json!([{ "type": "file", "props": { "url": url } }]);
+    for url in [
+        format!("https://ws.example.com/api/storage/p?storageId={id}&token=t"),
+        format!("/api/storage/p?storageId={id}&token=t"),
+    ] {
+        f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "", "blocks": block(&url) }));
+        assert_eq!(
+            detach().unwrap_err().to_string(),
+            "The page still shows this file. Remove it from the page first.",
+            "{url}"
+        );
+        assert_eq!(f.count("fileChunks"), 1, "an in-use hosted file's bytes went: {url}");
+    }
+    // Another site's link is not this file.
+    f.w.patch(
+        Table::Docs,
+        &f.doc,
+        json!({ "blocks": block(&format!("https://evil.example/api/storage/p?storageId={id}")) }),
+    );
+    assert_eq!(detach().unwrap(), Value::Null);
+}

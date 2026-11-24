@@ -35,16 +35,18 @@ pub(super) fn unclaimed() -> String {
     )
 }
 
-fn eligible() -> String {
+/// `remote` is `storage::remote_bytes_sql` for the file's key: bytes the offloader moved to an object store
+/// are kept bytes too.
+fn eligible(remote: &str) -> String {
     format!(
         "d.local_arrival < ?1 and {}
          and (?3 is null or (
              json_type(d.doc, '$.workspaceId') = 'text' and d.doc ->> '$.workspaceId' != ?3
          ))
-         and exists (
+         and (exists (
              select 1 from fileChunks f where f.n = 0
              and f.id = coalesce(d.doc ->> '$.key', d.doc ->> '$.path')
-         )",
+         ){remote})",
         unclaimed()
     )
 }
@@ -56,7 +58,9 @@ fn shared_workspace(r: &Read) -> AppResult<Option<String>> {
 // TS: hub/server/files.ts:234 sweepFiles
 fn sweep(ctx: &ActionCtx, _: Value) -> AppResult<Value> {
     let cutoff = now_ms() - ORPHAN_AFTER_MS as f64;
-    let eligible = eligible();
+    let remote =
+        ctx.app.store.read(|r| storage::remote_bytes_sql(r, "coalesce(d.doc ->> '$.key', d.doc ->> '$.path')"))?;
+    let eligible = eligible(&remote);
     let mut released = 0;
 
     // 1. Unclaimed files with local bytes and a full day of grace since their metadata arrived.

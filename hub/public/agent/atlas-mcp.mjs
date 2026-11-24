@@ -147,7 +147,8 @@ async function boardImage({ path: file, ...rest }, agent) {
   if (!type) throw new Error('Use a .png, .jpg, .gif or .webp file');
   const bytes = readLocal(file, 4 * 1024 * 1024, 'Images are limited to 4 MB; resize or crop it first');
   const { url } = await api('board_upload_url', { id: rest.id, project: rest.project }, agent);
-  const res = await fetch(url, { method: 'POST', headers: { 'content-type': type }, body: bytes, signal: AbortSignal.timeout(60_000) });
+  const { serverUrl } = await import('./atlas-knowledge.mjs');
+  const res = await fetch(serverUrl(url, URL_), { method: 'POST', headers: { 'content-type': type }, body: bytes, signal: AbortSignal.timeout(60_000) });
   const up = await res.json().catch(() => ({}));
   if (!res.ok || !up.storageId) throw new Error(up.error || `Upload failed (HTTP ${res.status})`);
   return api('board_image', { ...rest, storageId: up.storageId }, agent);

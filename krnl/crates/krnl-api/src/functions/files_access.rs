@@ -635,13 +635,16 @@ fn file_reference(url: &str, origin: Option<&Url>) -> Option<String> {
         return Some(id.to_owned());
     }
     let origin = origin?;
+    // A relative link (`/api/storage/...`, what a hosted core with no public origin makes) is this
+    // core's own, whatever origin it is read against.
     let parsed = origin.join(url).ok()?;
-    // Both hostnames are accepted by the native loopback server on its bound port.
-    if !matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"))
-        || parsed.scheme() != origin.scheme()
-        || parsed.port_or_known_default() != origin.port_or_known_default()
-        || !parsed.path().starts_with("/api/storage/")
-    {
+    // This core's own origin (its public origin, `storage::file_origin`), and both loopback hostnames,
+    // which the native loopback server answers on its bound port.
+    let own = parsed.origin() == origin.origin();
+    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"))
+        && parsed.scheme() == origin.scheme()
+        && parsed.port_or_known_default() == origin.port_or_known_default();
+    if !(own || loopback) || !parsed.path().starts_with("/api/storage/") {
         return None;
     }
     parsed.query_pairs().find(|(key, _)| key == "storageId").and_then(|(_, id)| is_id(&id).then(|| id.into_owned()))

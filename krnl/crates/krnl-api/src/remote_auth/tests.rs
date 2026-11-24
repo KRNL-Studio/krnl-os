@@ -1,0 +1,1447 @@
+//! Hosted sign-in: static tokens, and WorkOS JWTs (RS256 and ES256) checked against a JWKS that a mock
+//! server on this machine serves, with test keys made here. Then both through the routes: the right
+//! caller for each token, the launch token refused from outside, a forged caller header ignored, the admin
+//! routes, CORS and the host check. Nothing leaves this machine.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::http::{Method, StatusCode};
+use krnl_store::Store;
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, RsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_SHA256};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use super::*;
+use crate::storage_s3::tests::spawn_on_own_thread;
+
+/// A 2048-bit RSA key made for these tests only (PKCS#8, base64).
+const RSA_PKCS8: &str = concat!(
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCiBtBt92crEjZxJl8CYwq88+bnSj8amdudijX4p8DNVB7Q3lbs",
+    "1jKoE34sjjzfehpJUCJs5NeKTy80lmiXRGwC9hmq79wtz/mTkE/DHMrJXSX9HOS46iCIRyXjrNgpB3Qh8N7PFfDeHbYbfvSiHmAD",
+    "OP3JclZq+ztPLBUzX7mTlaX6QqzID2hSIagEMClwS9yo6+9OK+OTpm/a0pZlfs0Zw01trBey3OaLbFWsa2Gavlx/f7KE+4QGEDWz",
+    "YdW5K37pIf5LGHEXs87vZ4HamAEISAyGiKhMrwcDgApcJndmCdrNHean/H3SKOAL1aPmHP8ue+KRm/SoQLKuzv6Y2h7xAgMBAAEC",
+    "ggEACtmC9oIlHey7yYrkvM+uBeYdNaqynBDmdF+vaoWtMvKpl5nz3ysevEOF5OznZZ2TCgq8K2eNiVzxD8fsnAiAZRhesqQaLdUp",
+    "5Lg6pxmT+LTsmMzpAfrnj8iX4G2QEftGSwmKmfphpTX/Hks7jWmUS1LzJ5yo7cQB/jS4/LYxwpCc2bAXpsaj3lRhpGrEI2PUXWpK",
+    "6K03JmDPdRj+JMeVteP71Ih7otr9vnz1+rH9XHQsNF8SSv3YxthqKbV6iUJoALT+9oPASFgSVdgo+6wPY7n5UqXoQ/RyzJj+PSIg",
+    "ohWEOoa2EH8xIJJOTMNhX9ptW1ofPqyvsbNpbUCDPlWMeQKBgQDjgqcw//xhsd6Ew0IGden8YOj282GK+BKEG+jM0t1gBv948zjF",
+    "n+LlFOTPkST25n+b56i9u8GqyTYgLXdQjAetWLWHtzLdl1JFxnnsWC9dSR1yjZC2PmFG6DA+T6uzTzalmFGiJY4xiQc8EGW94pIj",
+    "zMi9LpOemPKaewFBQX8/dQKBgQC2UO9gqe16togIOjokmjDjvOeBRFqHiD4IgopHtGwFiAjiiTDWvFe+O+Q4C9F7gfWBH3NmLygv",
+    "0uBiObkntf7ZOn9TDTDAcUfqpDBMoWkwsd/I7Kz9s5xP1vS/LbzmySTqej+W1hE36WEskV/3F5eA1J6bUkttoifKZ27b8k2ODQKB",
+    "gEfzK9jNPA3RaKPn9FuCsusD4ukmczS123U4NlmAXk5eKDEiClRFikYUY4BZUK1cnAK8Mps+Y7MVSy7F8jPg9RSXN2GiSE3X60bx",
+    "y+E4ylHgK5Xsu1VHSRBZodgy7gQZCxk3oKl84wk7YrRWIzb4DmuP+fQKZNkFWcQNHop6ojl5AoGAEKWTNeBOLsY75YRriqwJisHU",
+    "4Zi8K2PlRiGlPqbatiaVqRmdu/22hUgyrmtl1UEoiYG1p77mjHdUxaM/pMCZZHxS4+JwcSHmzyXuwxB56lhTdqUlpoSf4SpfbpVe",
+    "ijQTitVeuQcSy2gj103u1UDyNHE1ijkZaglEWNbY6HxXWIECgYEAy7tPbDMqNoEyql3wAr76ilfh4pDZ50rowqU0ZRGcn9VR+TF8",
+    "qphLvj4fWr6Sz8msoWeWOfjQ6RiSfB94aSrfQRtnjQeLnF0oZm22+VSFpiFYjcCUc8jJiZLXJf4CKVBCTPAhamRCwzyLkpRh9Vox",
+    "4ZjQg8wamrKagXUDkb2sauU=",
+);
+
+const ALICE: &str = "alice-token-0123456789abcdef0123456789";
+const BOB: &str = "bob-token-0123456789abcdef0123456789abcd";
+const ADMIN: &str = "admin-only-token-0123456789abcdef012345";
+
+fn tokens_json() -> String {
+    json!([
+        { "token": ALICE, "id": "alice", "name": "Alice", "email": "alice@example.com", "admin": true },
+        { "sha256": hex::encode(Sha256::digest(BOB.as_bytes())), "id": "bob", "name": "Bob" },
+    ])
+    .to_string()
+}
+
+#[tokio::test]
+async fn static_tokens_sign_in_who_they_name_and_no_one_else() {
+    let auth = RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap();
+    assert_eq!(auth.mode(), AuthMode::Token);
+    let alice = auth.verify(ALICE).await.unwrap();
+    assert_eq!(alice.identity.token_identifier, "token|alice");
+    assert_eq!((alice.identity.name.as_str(), alice.identity.email.as_str()), ("Alice", "alice@example.com"));
+    assert!(alice.is_admin);
+    // A token kept only as its hash signs in as well.
+    let bob = auth.verify(BOB).await.unwrap();
+    assert_eq!((bob.identity.token_identifier.as_str(), bob.is_admin), ("token|bob", false));
+    for wrong in ["", "alice", &ALICE[1..], &format!("{ALICE}x"), ADMIN] {
+        assert!(auth.verify(wrong).await.is_none(), "{wrong}");
+    }
+    assert!(auth.is_admin_token(ADMIN));
+    assert!(!auth.is_admin_token(ALICE));
+
+    for (bad, why) in [
+        (json!([]), "at least one"),
+        (json!([{ "token": "short", "id": "a" }]), "shorter than 32"),
+        (json!([{ "token": ALICE }]), "needs an id"),
+        (json!([{ "token": ALICE, "sha256": "00", "id": "a" }]), "exactly one"),
+        (json!([{ "token": ALICE, "id": "a" }, { "token": ALICE, "id": "b" }]), "listed twice"),
+        (json!([{ "token": ALICE, "id": "a" }, { "token": BOB, "id": "a" }]), "id is listed twice"),
+        (json!([{ "token": ALICE, "id": "a b" }]), "needs an id"),
+        (json!([{ "token": ALICE, "id": "a", "role": "x" }]), "not a JSON array"),
+    ] {
+        let err = RemoteAuth::tokens(&bad.to_string(), None).err().unwrap_or_else(|| panic!("{bad} was taken"));
+        assert!(format!("{err:#}").contains(why), "{bad}: {err:#}");
+    }
+    assert!(RemoteAuth::tokens(&tokens_json(), Some("too-short")).is_err());
+}
+
+// ----- WorkOS -----
+
+struct Keys {
+    rsa: RsaKeyPair,
+    ec: EcdsaKeyPair,
+    rotated: EcdsaKeyPair,
+}
+
+fn keys() -> Keys {
+    let rng = SystemRandom::new();
+    let rsa = RsaKeyPair::from_pkcs8(&base64::engine::general_purpose::STANDARD.decode(RSA_PKCS8).unwrap()).unwrap();
+    let ec = |rng: &SystemRandom| {
+        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), rng).unwrap()
+    };
+    Keys { rsa, ec: ec(&rng), rotated: ec(&rng) }
+}
+
+fn b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn rsa_jwk(kid: &str, key: &RsaKeyPair) -> Value {
+    let c = signature::RsaPublicKeyComponents::<Vec<u8>>::from(key.public());
+    json!({ "kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256", "n": b64(&c.n), "e": b64(&c.e) })
+}
+
+fn ec_jwk(kid: &str, key: &EcdsaKeyPair) -> Value {
+    let p = key.public_key().as_ref();
+    json!({ "kty": "EC", "crv": "P-256", "kid": kid, "x": b64(&p[1..33]), "y": b64(&p[33..65]) })
+}
+
+fn signing_input(alg: &str, kid: &str, claims: &Value) -> String {
+    let header = json!({ "alg": alg, "kid": kid, "typ": "JWT" });
+    format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()))
+}
+
+fn rs256(key: &RsaKeyPair, kid: &str, claims: &Value) -> String {
+    let input = signing_input("RS256", kid, claims);
+    let mut sig = vec![0; key.public().modulus_len()];
+    key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), input.as_bytes(), &mut sig).unwrap();
+    format!("{input}.{}", b64(&sig))
+}
+
+fn es256(key: &EcdsaKeyPair, kid: &str, claims: &Value) -> String {
+    let input = signing_input("ES256", kid, claims);
+    let sig = key.sign(&SystemRandom::new(), input.as_bytes()).unwrap();
+    format!("{input}.{}", b64(sig.as_ref()))
+}
+
+const ISSUER: &str = "https://api.workos.com/user_management/client_test";
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// The organization the test cores serve, and another one WorkOS also signs tokens for.
+const ORG_A: &str = "org_01AAAA";
+const ORG_B: &str = "org_01BBBB";
+
+fn claims(sub: &str) -> Value {
+    json!({ "iss": ISSUER, "sub": sub, "aud": ["krnl", "other"], "exp": now() + 300, "iat": now(), "org_id": ORG_A,
+            "email": format!("{sub}@example.com"), "first_name": "Ada", "last_name": "Lovelace", "role": "member" })
+}
+
+/// A JWKS endpoint whose key set a test can change, counting how often it is fetched.
+struct Jwks {
+    url: Url,
+    keys: Arc<std::sync::Mutex<Value>>,
+    fetches: Arc<AtomicUsize>,
+}
+
+fn jwks(initial: Value) -> Jwks {
+    let keys = Arc::new(std::sync::Mutex::new(initial));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let (k, f) = (keys.clone(), fetches.clone());
+    let router = axum::Router::new().route(
+        "/sso/jwks/client_test",
+        axum::routing::get(move || {
+            let (k, f) = (k.clone(), f.clone());
+            async move {
+                f.fetch_add(1, Ordering::SeqCst);
+                axum::Json(k.lock().unwrap().clone())
+            }
+        }),
+    );
+    let addr = spawn_on_own_thread(router);
+    Jwks { url: Url::parse(&format!("http://{addr}/sso/jwks/client_test")).unwrap(), keys, fetches }
+}
+
+fn workos_config(jwks: &Jwks, refresh: Duration) -> WorkosConfig {
+    let mut config = WorkosConfig::new(jwks.url.clone(), ISSUER);
+    config.audience = Some("krnl".into());
+    config.admin_roles = vec!["admin".into()];
+    config.refresh_at_most_every = refresh;
+    config.org_id = Some(ORG_A.into());
+    config
+}
+
+fn workos(jwks: &Jwks, refresh: Duration) -> RemoteAuth {
+    RemoteAuth::workos(workos_config(jwks, refresh), None).unwrap()
+}
+
+#[tokio::test]
+async fn workos_tokens_are_checked_against_the_published_keys() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa), ec_jwk("ec-1", &k.ec)] }));
+    let auth = workos(&set, REFRESH_AT_MOST_EVERY);
+
+    let rs = auth.verify(&rs256(&k.rsa, "rsa-1", &claims("user_01"))).await.unwrap();
+    assert_eq!(rs.identity.token_identifier, "workos|user_01");
+    assert_eq!((rs.identity.name.as_str(), rs.identity.email.as_str()), ("Ada Lovelace", "user_01@example.com"));
+    assert!(!rs.is_admin);
+    let mut admin = claims("user_02");
+    admin["role"] = json!("admin");
+    admin["aud"] = json!("krnl");
+    let es = auth.verify(&es256(&k.ec, "ec-1", &admin)).await.unwrap();
+    assert_eq!(es.identity.token_identifier, "workos|user_02");
+    assert!(es.is_admin);
+    // The key set was fetched once and kept.
+    assert_eq!(set.fetches.load(Ordering::SeqCst), 1);
+
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut c = claims("user_03");
+        change(&mut c);
+        c
+    };
+    let refused = [
+        ("wrong issuer", rs256(&k.rsa, "rsa-1", &with(&|c| c["iss"] = json!("https://evil.example")))),
+        ("expired", rs256(&k.rsa, "rsa-1", &with(&|c| c["exp"] = json!(now() - 120)))),
+        ("not yet", rs256(&k.rsa, "rsa-1", &with(&|c| c["nbf"] = json!(now() + 600)))),
+        ("wrong audience", rs256(&k.rsa, "rsa-1", &with(&|c| c["aud"] = json!("someone-else")))),
+        (
+            "no audience",
+            rs256(
+                &k.rsa,
+                "rsa-1",
+                &with(&|c| {
+                    c.as_object_mut().unwrap().remove("aud");
+                }),
+            ),
+        ),
+        ("no subject", rs256(&k.rsa, "rsa-1", &with(&|c| c["sub"] = json!("")))),
+        (
+            "no expiry",
+            rs256(
+                &k.rsa,
+                "rsa-1",
+                &with(&|c| {
+                    c.as_object_mut().unwrap().remove("exp");
+                }),
+            ),
+        ),
+        ("another key's signature", es256(&k.rotated, "ec-1", &claims("user_03"))),
+        ("alg that does not fit the key", es256(&k.ec, "rsa-1", &claims("user_03"))),
+        ("RS256 named for an EC key", rs256(&k.rsa, "ec-1", &claims("user_03"))),
+        ("alg none", format!("{}.", signing_input("none", "rsa-1", &claims("user_03")))),
+        ("HS256", {
+            let input = signing_input("HS256", "rsa-1", &claims("user_03"));
+            format!("{input}.{}", b64(b"mac"))
+        }),
+        ("not a JWT", "abc.def".into()),
+        ("tampered claims", {
+            let good = rs256(&k.rsa, "rsa-1", &claims("user_03"));
+            let parts: Vec<&str> = good.split('.').collect();
+            let mut forged = claims("user_admin");
+            forged["role"] = json!("admin");
+            format!("{}.{}.{}", parts[0], b64(forged.to_string().as_bytes()), parts[2])
+        }),
+    ];
+    for (why, token) in refused {
+        assert!(auth.verify(&token).await.is_none(), "{why} was taken");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_key_id_fetches_the_keys_again_but_not_more_often_than_allowed() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [ec_jwk("ec-1", &k.ec)] }));
+    let auth = workos(&set, Duration::ZERO);
+    assert!(auth.verify(&es256(&k.ec, "ec-1", &claims("user_01"))).await.is_some());
+    let rotated = es256(&k.rotated, "ec-2", &claims("user_01"));
+    assert!(auth.verify(&rotated).await.is_none());
+    assert_eq!(set.fetches.load(Ordering::SeqCst), 2);
+    // WorkOS rotates its keys: the new one is found by fetching again on its unknown id.
+    *set.keys.lock().unwrap() = json!({ "keys": [ec_jwk("ec-1", &k.ec), ec_jwk("ec-2", &k.rotated)] });
+    assert!(auth.verify(&rotated).await.is_some());
+    assert_eq!(set.fetches.load(Ordering::SeqCst), 3);
+    // Known keys are not fetched again.
+    assert!(auth.verify(&es256(&k.ec, "ec-1", &claims("user_04"))).await.is_some());
+    assert_eq!(set.fetches.load(Ordering::SeqCst), 3);
+
+    // With the usual limit, made-up key ids cannot make the core fetch over and over.
+    let limited = jwks(json!({ "keys": [ec_jwk("ec-1", &k.ec)] }));
+    let auth = workos(&limited, REFRESH_AT_MOST_EVERY);
+    for n in 0..5 {
+        assert!(auth.verify(&es256(&k.ec, &format!("made-up-{n}"), &claims("x"))).await.is_none());
+    }
+    assert!(auth.verify(&es256(&k.ec, "ec-1", &claims("x"))).await.is_some());
+    // The first load, and one fetch for an unknown id: no more however many are made up.
+    assert_eq!(limited.fetches.load(Ordering::SeqCst), 2);
+    for n in 5..10 {
+        assert!(auth.verify(&es256(&k.ec, &format!("made-up-{n}"), &claims("x"))).await.is_none());
+    }
+    assert_eq!(limited.fetches.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_jwks_url_must_be_https_unless_it_is_this_machine() {
+    let config = |url: &str| {
+        let mut c = WorkosConfig::new(Url::parse(url).unwrap(), ISSUER);
+        c.org_id = Some(ORG_A.into());
+        c
+    };
+    assert!(RemoteAuth::workos(config("http://jwks.example/keys"), None).is_err());
+    assert!(RemoteAuth::workos(config("https://api.workos.com/sso/jwks/client_1"), None).is_ok());
+    assert!(RemoteAuth::workos(config("http://127.0.0.1:9/keys"), None).is_ok());
+}
+
+// ----- Through the routes -----
+
+fn hosted_app(name: &str, auth: RemoteAuth, configure: impl FnOnce(&mut App)) -> Arc<App> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("krnl-hosted-{}-{name}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("krnl.db"), &[4u8; 32]).unwrap();
+    let owner = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
+    let mut app = App::new(store, owner, None);
+    app.install_remote_auth(auth);
+    configure(&mut app);
+    Arc::new(app)
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Value,
+}
+
+async fn ask(app: &Arc<App>, method: Method, path: &str, headers: &[(&str, &str)], body: Value) -> Answer {
+    let mut req = axum::http::Request::builder().method(method).uri(path).header("host", "krnl.example.com");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
+    let res = crate::router(app.clone())
+        .oneshot(req.header("content-type", "application/json").body(body).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    Answer { status, headers, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null) }
+}
+
+async fn rpc(app: &Arc<App>, auth: &[(&str, &str)], kind: &str, path: &str) -> Answer {
+    ask(app, Method::POST, "/api/rpc", auth, json!({ "calls": [{ "kind": kind, "path": path, "args": {} }] })).await
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+#[tokio::test]
+async fn each_hosted_caller_is_answered_as_themselves() {
+    let app = hosted_app("tokens", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    let alice = bearer(ALICE);
+    let bob = bearer(BOB);
+    let a = [("authorization", alice.as_str())];
+    let b = [("authorization", bob.as_str())];
+    assert_eq!(rpc(&app, &a, "mutation", "users:ensure").await.status, StatusCode::OK);
+    assert_eq!(rpc(&app, &b, "mutation", "users:ensure").await.status, StatusCode::OK);
+    let me = rpc(&app, &a, "query", "users:me").await;
+    assert_eq!(me.body["results"][0]["value"]["name"], "Alice", "{}", me.body);
+    assert_eq!(rpc(&app, &b, "query", "users:me").await.body["results"][0]["value"]["name"], "Bob");
+    assert_eq!(ask(&app, Method::POST, "/api/realtime-token", &a, Value::Null).await.status, StatusCode::OK);
+
+    // The launch token, a wrong token, and no token are all refused.
+    let launch = bearer(&app.token);
+    for headers in [vec![("authorization", launch.as_str())], vec![("authorization", "Bearer nope")], vec![]] {
+        let got = rpc(&app, &headers, "query", "users:me").await;
+        assert_eq!(got.status, StatusCode::UNAUTHORIZED, "{headers:?}");
+        assert_eq!(
+            ask(&app, Method::POST, "/api/realtime-token", &headers, Value::Null).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // A caller header from outside is thrown away: with no token it signs no one in, and with Bob's
+    // token the caller is Bob.
+    let forged = encode_caller(&Verified {
+        identity: Identity { token_identifier: "token|alice".into(), name: "Alice".into(), email: String::new() },
+        is_admin: true,
+        expires_at: None,
+        workspace_id: None,
+    })
+    .unwrap();
+    let forged = forged.to_str().unwrap();
+    assert_eq!(rpc(&app, &[(VERIFIED, forged)], "query", "users:me").await.status, StatusCode::UNAUTHORIZED);
+    let got = rpc(&app, &[(VERIFIED, forged), ("authorization", &bob)], "query", "users:me").await;
+    assert_eq!(got.body["results"][0]["value"]["name"], "Bob");
+    assert_eq!(
+        ask(&app, Method::GET, "/api/admin/fence", &[(VERIFIED, forged)], Value::Null).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // Naming a person is refused in a hosted core, as in the desktop's.
+    assert_eq!(
+        rpc(&app, &[("authorization", &alice), ("x-krnl-person", "bob")], "query", "users:me").await.status.as_u16(),
+        400
+    );
+
+    // Only an admin caller or the admin token reach the admin routes.
+    assert_eq!(ask(&app, Method::GET, "/api/admin/fence", &b, Value::Null).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        ask(&app, Method::GET, "/api/admin/fence", &a, Value::Null).await.body,
+        json!({ "ok": true, "readOnly": false })
+    );
+    let admin = bearer(ADMIN);
+    assert_eq!(
+        ask(&app, Method::GET, "/api/admin/fence", &[("authorization", &admin)], Value::Null).await.status,
+        StatusCode::OK
+    );
+    // The admin token alone signs no one in.
+    assert_eq!(rpc(&app, &[("authorization", &admin)], "query", "users:me").await.status, StatusCode::UNAUTHORIZED);
+    // Nothing that is the app's own window is a hosted caller.
+    let mut h = axum::http::HeaderMap::new();
+    h.insert("authorization", HeaderValue::from_str(&launch).unwrap());
+    assert!(!crate::authorized(&app, &h));
+
+    let health = ask(&app, Method::GET, "/api/health", &[], Value::Null).await;
+    assert_eq!(health.status, StatusCode::OK);
+    assert_eq!((health.body["mode"].clone(), health.body["readOnly"].clone()), (json!("hosted"), json!(false)));
+    assert_eq!(health.body["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+async fn a_workos_caller_signs_in_with_their_access_token() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let app = hosted_app("workos", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let token = bearer(&rs256(&k.rsa, "rsa-1", &claims("user_42")));
+    let auth = [("authorization", token.as_str())];
+    let ensured = rpc(&app, &auth, "mutation", "users:ensure").await;
+    assert_eq!(ensured.body["results"][0]["status"], "success", "{}", ensured.body);
+    let me = rpc(&app, &auth, "query", "users:me").await.body;
+    assert_eq!(me["results"][0]["value"]["name"], "Ada Lovelace", "{me}");
+    let expired = bearer(&rs256(&k.rsa, "rsa-1", &{
+        let mut c = claims("user_42");
+        c["exp"] = json!(now() - 3600);
+        c
+    }));
+    assert_eq!(rpc(&app, &[("authorization", &expired)], "query", "users:me").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn browsers_at_allowed_origins_are_answered_and_others_are_not() {
+    let cors =
+        crate::hosted::Cors::new(["https://app.krnl.studio".to_owned(), "http://localhost:5173/".into()]).unwrap();
+    let app = hosted_app("cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        app.set_cors(cors);
+        app.set_allowed_hosts(vec!["krnl.example.com".into()]);
+    });
+    let pre = [
+        ("origin", "https://app.krnl.studio"),
+        ("access-control-request-method", "POST"),
+        ("access-control-request-headers", "authorization, content-type"),
+    ];
+    let got = ask(&app, Method::OPTIONS, "/api/rpc", &pre, Value::Null).await;
+    assert_eq!(got.status, StatusCode::NO_CONTENT);
+    assert_eq!(got.headers["access-control-allow-origin"], "https://app.krnl.studio");
+    assert_eq!(got.headers["access-control-allow-headers"], "authorization, content-type");
+    assert_eq!(got.headers["access-control-allow-credentials"], "true");
+    assert!(got.headers["access-control-allow-methods"].to_str().unwrap().contains("POST"));
+    let alice = bearer(ALICE);
+    let got = ask(
+        &app,
+        Method::POST,
+        "/api/rpc",
+        &[("origin", "http://localhost:5173"), ("authorization", &alice)],
+        json!({ "calls": [] }),
+    )
+    .await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.headers["access-control-allow-origin"], "http://localhost:5173");
+    assert!(got.headers["access-control-expose-headers"].to_str().unwrap().contains("x-request-id"));
+    // Another origin gets no CORS headers, so its page cannot read the answer.
+    let got = ask(
+        &app,
+        Method::OPTIONS,
+        "/api/rpc",
+        &[("origin", "https://evil.example"), ("access-control-request-method", "POST")],
+        Value::Null,
+    )
+    .await;
+    assert!(!got.headers.contains_key("access-control-allow-origin"));
+    let got = ask(
+        &app,
+        Method::POST,
+        "/api/rpc",
+        &[("origin", "https://evil.example"), ("authorization", &alice)],
+        json!({ "calls": [] }),
+    )
+    .await;
+    assert!(!got.headers.contains_key("access-control-allow-origin"));
+
+    // The host check: the names it was told, any port.
+    let other = axum::http::Request::builder()
+        .uri("/api/health")
+        .header("host", "rebound.example:8080")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(crate::router(app.clone()).oneshot(other).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let ours = axum::http::Request::builder()
+        .uri("/api/health")
+        .header("host", "KRNL.example.com:443")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(crate::router(app.clone()).oneshot(ours).await.unwrap().status(), StatusCode::OK);
+
+    assert!(crate::hosted::Cors::new(["https://app.krnl.studio/path".to_owned()]).is_err());
+    assert!(crate::hosted::Cors::new(["not a url".to_owned()]).is_err());
+}
+
+#[tokio::test]
+async fn a_core_for_one_person_is_unchanged() {
+    let app = hosted_app("local", RemoteAuth::default(), |_| {});
+    assert!(!app.remote_auth.is_remote());
+    let launch = bearer(&app.token);
+    let req = |host: &str| {
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/rpc")
+            .header("host", host)
+            .header("authorization", &launch)
+            .body(Body::from(r#"{"calls":[]}"#))
+            .unwrap()
+    };
+    assert_eq!(crate::router(app.clone()).oneshot(req("127.0.0.1:0")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        crate::router(app.clone()).oneshot(req("krnl.example.com")).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let health =
+        axum::http::Request::builder().uri("/api/health").header("host", "127.0.0.1:0").body(Body::empty()).unwrap();
+    let res = crate::router(app.clone()).oneshot(health).await.unwrap();
+    let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        (body["mode"].clone(), body["readOnly"].clone(), body["blobs"].clone()),
+        (json!("local"), json!(false), json!("sqlite"))
+    );
+    // The launch token is the admin on a core for one person.
+    let fence = axum::http::Request::builder()
+        .uri("/api/admin/fence")
+        .header("host", "127.0.0.1:0")
+        .header("authorization", &launch)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(crate::router(app.clone()).oneshot(fence).await.unwrap().status(), StatusCode::OK);
+}
+
+// ----- Tenancy, algorithms, key staleness, token syntax and scope (the review's findings) -----
+
+#[tokio::test]
+async fn an_admin_token_from_another_organization_signs_no_one_in() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let auth = workos(&set, REFRESH_AT_MOST_EVERY);
+    // Org A's admin is an admin here.
+    let mut a_admin = claims("user_a");
+    a_admin["role"] = json!("admin");
+    assert!(auth.verify(&rs256(&k.rsa, "rsa-1", &a_admin)).await.unwrap().is_admin);
+    // Org B's admin, with a token WorkOS signed with the very same key, is nobody here.
+    let mut b_admin = claims("user_b");
+    b_admin["org_id"] = json!(ORG_B);
+    b_admin["role"] = json!("admin");
+    b_admin["roles"] = json!(["admin"]);
+    assert!(auth.verify(&rs256(&k.rsa, "rsa-1", &b_admin)).await.is_none());
+    // Nor is a token with no organization at all.
+    let mut none = claims("user_c");
+    none.as_object_mut().unwrap().remove("org_id");
+    assert!(auth.verify(&rs256(&k.rsa, "rsa-1", &none)).await.is_none());
+
+    // Through the routes: Org B's admin cannot fence Org A's workspace, nor call it.
+    let app = hosted_app("org-b-admin", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let b = bearer(&rs256(&k.rsa, "rsa-1", &b_admin));
+    for method in [Method::GET, Method::POST] {
+        let got = ask(&app, method, "/api/admin/fence", &[("authorization", &b)], json!({ "readOnly": true })).await;
+        assert_eq!(got.status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(!app.read_only());
+    assert_eq!(rpc(&app, &[("authorization", &b)], "query", "users:me").await.status, StatusCode::UNAUTHORIZED);
+    let a = bearer(&rs256(&k.rsa, "rsa-1", &a_admin));
+    assert_eq!(
+        ask(&app, Method::GET, "/api/admin/fence", &[("authorization", &a)], Value::Null).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_solo_core_serves_its_one_person_and_roles_mean_nothing_without_an_organization() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let mut config = workos_config(&set, REFRESH_AT_MOST_EVERY);
+    config.org_id = None;
+    config.subject = Some("user_solo".into());
+    let auth = RemoteAuth::workos(config, None).unwrap();
+    let mut solo = claims("user_solo");
+    solo.as_object_mut().unwrap().remove("org_id");
+    let me = auth.verify(&rs256(&k.rsa, "rsa-1", &solo)).await.unwrap();
+    assert!(me.is_admin, "the one person a solo core serves is its admin");
+    let mut other = claims("user_other");
+    other["role"] = json!("admin");
+    assert!(auth.verify(&rs256(&k.rsa, "rsa-1", &other)).await.is_none());
+
+    // With an organization and no subject, a role in it still needs that organization; a subject named
+    // with an organization must match too.
+    let mut both = workos_config(&set, REFRESH_AT_MOST_EVERY);
+    both.subject = Some("user_solo".into());
+    let auth = RemoteAuth::workos(both, None).unwrap();
+    assert!(auth.verify(&rs256(&k.rsa, "rsa-1", &claims("user_solo"))).await.is_some());
+    assert!(auth.verify(&rs256(&k.rsa, "rsa-1", &claims("user_other"))).await.is_none());
+
+    // No tenant at all: the core refuses to start.
+    let mut unbound = workos_config(&set, REFRESH_AT_MOST_EVERY);
+    unbound.org_id = None;
+    let err = RemoteAuth::workos(unbound.clone(), None).err().unwrap();
+    assert!(format!("{err:#}").contains("--workos-org-id"), "{err:#}");
+    unbound.subject = Some("  ".into());
+    assert!(RemoteAuth::workos(unbound, None).is_err());
+}
+
+#[tokio::test]
+async fn an_algorithm_not_taken_never_reaches_the_key_set() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [ec_jwk("ec-1", &k.ec)] }));
+    let auth = workos(&set, Duration::ZERO);
+    for alg in ["HS256", "none", "RS512", "PS256", "EdDSA"] {
+        let input = signing_input(alg, &format!("unknown-{alg}"), &claims("user_01"));
+        assert!(auth.verify(&format!("{input}.{}", b64(b"sig"))).await.is_none(), "{alg}");
+    }
+    assert_eq!(set.fetches.load(Ordering::SeqCst), 0, "a refused algorithm made the core fetch keys");
+}
+
+#[tokio::test]
+async fn keys_held_too_long_without_a_fetch_are_not_trusted() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [ec_jwk("ec-1", &k.ec)] }));
+    let mut auth = workos(&set, Duration::ZERO);
+    let token = es256(&k.ec, "ec-1", &claims("user_01"));
+    assert!(auth.verify(&token).await.is_some());
+    // WorkOS's key set stops answering, and the keys held pass the most they may be used stale.
+    *set.keys.lock().unwrap() = json!({ "not": "a key set" });
+    auth.workos.as_mut().unwrap().config.max_stale = Duration::from_millis(50);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(auth.verify(&token).await.is_none(), "a retired key stayed good past max-stale");
+    // Once the key set answers again, the key is fetched and good.
+    *set.keys.lock().unwrap() = json!({ "keys": [ec_jwk("ec-1", &k.ec)] });
+    auth.workos.as_mut().unwrap().config.max_stale = MAX_STALE;
+    assert!(auth.verify(&token).await.is_some());
+}
+
+#[tokio::test]
+async fn made_up_key_ids_do_not_hold_off_the_refresh_of_old_keys() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [ec_jwk("ec-1", &k.ec)] }));
+    let auth = workos(&set, REFRESH_AT_MOST_EVERY);
+    assert!(auth.verify(&es256(&k.ec, "ec-1", &claims("x"))).await.is_some());
+    // A made-up key id spends the unknown-key fetch.
+    assert!(auth.verify(&es256(&k.ec, "made-up", &claims("x"))).await.is_none());
+    assert_eq!(set.fetches.load(Ordering::SeqCst), 2);
+    // The keys held grow old: their refresh is on its own timer, so it still happens.
+    let Some(old) = Instant::now().checked_sub(KEYS_LIVE_FOR + Duration::from_secs(1)) else { return };
+    auth.workos.as_ref().unwrap().keys.write().unwrap().fetched = Some(old);
+    assert!(auth.verify(&es256(&k.ec, "ec-1", &claims("x"))).await.is_some());
+    assert_eq!(set.fetches.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn static_tokens_must_be_bearer_tokens() {
+    for bad in [
+        "                                        ".to_owned(),
+        format!(" {ALICE}"),
+        format!("{ALICE}\n"),
+        format!("{ALICE}\u{7}"),
+        "alice token with spaces 0123456789abcdef".into(),
+        "alice,token;0123456789abcdef0123456789abc".into(),
+        "=".repeat(40),
+    ] {
+        let spec = json!([{ "token": bad, "id": "a" }]).to_string();
+        assert!(RemoteAuth::tokens(&spec, None).is_err(), "{bad:?} was taken");
+    }
+    let good = json!([{ "token": "Abc-._~+/0123456789abcdef0123456789==", "id": "a" }]).to_string();
+    assert!(RemoteAuth::tokens(&good, None).is_ok());
+    assert!(admin_token_hash(Some("admin token with a space in it 0123456789")).is_err());
+    let bad_scope = json!([{ "token": ALICE, "id": "a", "workspace_id": "../other" }]).to_string();
+    assert!(RemoteAuth::tokens(&bad_scope, None).is_err());
+}
+
+#[tokio::test]
+async fn a_token_limited_to_one_workspace_reaches_no_other() {
+    let scoped = "scoped-token-0123456789abcdef0123456789ab";
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("krnl-hosted-{}-scope-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("krnl.db");
+    let ada = Identity { token_identifier: "token|ada".into(), name: "Ada".into(), email: String::new() };
+    // Ada makes two workspaces, signed in with her unlimited token.
+    let (first, second, user) = {
+        let app = Arc::new(App::new(Store::open(&db, &[4u8; 32]).unwrap(), ada.clone(), None));
+        let call = |path: &str, args: Value| {
+            let body = json!({ "calls": [{ "kind": "mutation", "path": path, "args": args }] });
+            let app = app.clone();
+            let ada = ada.clone();
+            async move { crate::rpc::handle_as(app, ada, body).await["results"][0]["value"].clone() }
+        };
+        call("users:ensure", json!({})).await;
+        let first = call("workspaces:create", json!({ "name": "One" })).await.as_str().unwrap().to_owned();
+        let second = call("workspaces:create", json!({ "name": "Two" })).await.as_str().unwrap().to_owned();
+        let user = app.store.read(|r| Ok(crate::rpc::Ctx::new(&app, &ada).user(r)?.unwrap())).unwrap();
+        // Her limited token signs in the same person.
+        let user = user["_id"].as_str().unwrap().to_owned();
+        app.store
+            .write(|w| krnl_store::sign_in::bind(w, "token|ada-one", &user, krnl_store::sign_in::Via::Import))
+            .unwrap();
+        (first, second, user)
+    };
+    let tokens = json!([
+        { "token": ALICE, "id": "ada" },
+        { "token": scoped, "id": "ada-one", "workspace_id": first },
+    ])
+    .to_string();
+    let auth = RemoteAuth::tokens(&tokens, None).unwrap();
+    assert_eq!(auth.workspace_scope("token|ada-one"), Some(first.as_str()));
+    assert_eq!(auth.workspace_scope("token|ada"), None);
+    let mut app = App::new(Store::open(&db, &[4u8; 32]).unwrap(), ada.clone(), None);
+    app.install_remote_auth(auth);
+    let app = Arc::new(app);
+    let all = bearer(ALICE);
+    let one = bearer(scoped);
+    let mine = |token: String| {
+        let app = app.clone();
+        async move {
+            let got = rpc(&app, &[("authorization", &token)], "query", "workspaces:mine").await;
+            let ids: Vec<String> = got.body["results"][0]["value"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}", got.body))
+                .iter()
+                .map(|w| w["_id"].as_str().unwrap().to_owned())
+                .collect();
+            ids
+        }
+    };
+    let mut both = mine(all.clone()).await;
+    both.sort();
+    let mut want = vec![first.clone(), second.clone()];
+    want.sort();
+    assert_eq!(both, want);
+    assert_eq!(mine(one.clone()).await, vec![first.clone()]);
+    let get = |token: &str, ws: &str| {
+        let body = json!({ "calls": [{ "kind": "query", "path": "workspaces:get", "args": { "workspaceId": ws } }] });
+        let (app, token) = (app.clone(), token.to_owned());
+        async move { ask(&app, Method::POST, "/api/rpc", &[("authorization", &token)], body).await.body }
+    };
+    let ok = get(&one, &first).await;
+    assert_eq!(ok["results"][0]["status"], "success", "{ok}");
+    let refused = get(&one, &second).await;
+    assert!(
+        refused["results"][0]["status"] == "error" || refused["results"][0]["value"].is_null(),
+        "a limited token reached another workspace: {refused}"
+    );
+    assert_eq!(get(&all, &second).await["results"][0]["status"], "success");
+    // Its realtime pass names only its workspace.
+    let pass = ask(&app, Method::POST, "/api/realtime-token", &[("authorization", &one)], Value::Null).await;
+    let token = pass.body["pass"]["token"].as_str().unwrap();
+    let claims = crate::realtime::verify(&app.secrets.realtime, token).unwrap();
+    assert!(claims.workspaces.contains_key(&first) && !claims.workspaces.contains_key(&second), "{user}");
+    // An account-wide export would carry the other workspace: refused for the limited token, its every
+    // page included, while the unlimited one still exports.
+    let call = |token: &str, kind: &str, path: &str, args: Value| {
+        let body = json!({ "calls": [{ "kind": kind, "path": path, "args": args }] });
+        let (app, token) = (app.clone(), token.to_owned());
+        async move { ask(&app, Method::POST, "/api/rpc", &[("authorization", &token)], body).await.body }
+    };
+    for (path, args) in [
+        ("exports:personalPlan", json!({})),
+        ("exports:personalPage", json!({ "table": "workspaces", "cursor": null })),
+        ("exports:personalPage", json!({ "table": "members", "cursor": null })),
+    ] {
+        let got = call(&one, "query", path, args.clone()).await;
+        assert_eq!(got["results"][0]["status"], "error", "{path} {args}: {got}");
+        let text = got.to_string();
+        assert!(!text.contains(&second), "a limited token's export named the other workspace: {text}");
+        let full = call(&all, "query", path, args.clone()).await;
+        assert_eq!(full["results"][0]["status"], "success", "{path} {args}: {full}");
+    }
+    // Renaming the account would change the name the other workspace's members see: refused.
+    let renamed = call(&one, "mutation", "users:rename", json!({ "name": "Mallory" })).await;
+    assert_eq!(renamed["results"][0]["status"], "error", "{renamed}");
+    let names: Vec<String> = app
+        .store
+        .read(|r| {
+            Ok(r.conn()
+                .prepare("select json_extract(doc, '$.name') from members where json_extract(doc, '$.userId') = ?1")?
+                .query_map([&user], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?)
+        })
+        .unwrap();
+    assert!(!names.is_empty() && names.iter().all(|n| n == "Ada"), "{names:?}");
+    assert_eq!(
+        call(&all, "mutation", "users:rename", json!({ "name": "Ada L" })).await["results"][0]["status"],
+        "success"
+    );
+    // History is the account's own, not one workspace's: a limited token neither reads it (so it never
+    // searches what was recorded while working in the other workspace) nor clears it, nor deletes the
+    // account; the unlimited one still does.
+    for (kind, path, args) in [
+        ("query", "history:search", json!({ "q": "launch" })),
+        ("query", "history:list", json!({ "paginationOpts": { "numItems": 5, "cursor": null } })),
+        ("query", "history:map", json!({})),
+        ("query", "history:facets", json!({})),
+        ("query", "history:projects", json!({})),
+        ("query", "historyWeb:importedCounts", json!({ "source": "claude" })),
+        ("query", "accountDeletion:preview", json!({})),
+        ("mutation", "history:clear", json!({})),
+        ("mutation", "accountDeletion:cancel", json!({})),
+    ] {
+        let got = call(&one, kind, path, args.clone()).await;
+        assert_eq!(got["results"][0]["status"], "error", "{path}: {got}");
+        assert!(got.to_string().contains("limited to one workspace"), "{path}: {got}");
+    }
+    let jobs = |app: &App| {
+        app.store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select count(*) from _scheduled_functions where doc ->> '$.name' = 'history:clearBatch'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(jobs(&app), 0, "a limited token scheduled clearing the account's History");
+    for (kind, path, args) in [
+        ("query", "history:search", json!({ "q": "launch" })),
+        ("query", "history:map", json!({})),
+        ("mutation", "history:clear", json!({})),
+    ] {
+        let got = call(&all, kind, path, args.clone()).await;
+        assert_eq!(got["results"][0]["status"], "success", "{path}: {got}");
+    }
+    assert_eq!(jobs(&app), 1);
+}
+
+#[tokio::test]
+async fn a_realtime_pass_ends_when_the_sign_in_does() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let app = hosted_app("pass-cap", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let mut short = claims("user_short");
+    let exp = now() + 90;
+    short["exp"] = json!(exp);
+    let token = bearer(&rs256(&k.rsa, "rsa-1", &short));
+    let auth = [("authorization", token.as_str())];
+    assert_eq!(rpc(&app, &auth, "mutation", "users:ensure").await.status, StatusCode::OK);
+    let got = ask(&app, Method::POST, "/api/realtime-token", &auth, Value::Null).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+    assert_eq!(got.body["pass"]["expiresAt"], json!(exp as u64 * 1000), "{}", got.body);
+    // Unbounded, a pass lasts its usual ten minutes.
+    let p = crate::realtime::pass(b"k", Some("u"), &[], None);
+    assert!(p["pass"]["expiresAt"].as_u64().unwrap() >= (now() as u64 + 590) * 1000);
+}
+
+// ----- Browser sessions (session.rs) -----
+
+/// A request with exactly these headers (no content type unless given), and its body as text.
+async fn raw(
+    app: &Arc<App>,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut req = axum::http::Request::builder().method(method).uri(path).header("host", "krnl.example.com");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let res = crate::router(app.clone()).oneshot(req.body(Body::from(body.to_owned())).unwrap()).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn set_cookies(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_owned()).collect()
+}
+
+/// `name=value` of the cookie `name` a response set.
+fn cookie_pair(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    set_cookies(headers)
+        .into_iter()
+        .find_map(|c| c.split(';').next().filter(|p| p.starts_with(&format!("{name}="))).map(str::to_owned))
+}
+
+const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+const JSON: (&str, &str) = ("content-type", "application/json");
+
+#[tokio::test]
+async fn a_browser_signs_in_with_its_token_and_holds_only_a_short_lived_one() {
+    let app = hosted_app("session", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    // The page: no script, nothing framed, nothing cached.
+    let (status, headers, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(r#"<form method="post" action="/auth/sign-in">"#) && !page.contains("<script"), "{page}");
+    let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(csp.contains("default-src 'none'") && csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+    // A wrong token, or a form sent from another site, makes no session.
+    for (headers, body, want) in [
+        (vec![FORM], "token=not-a-token-anyone-has-0123456789abc".to_owned(), StatusCode::UNAUTHORIZED),
+        (vec![FORM], format!("token={ADMIN}"), StatusCode::UNAUTHORIZED),
+        (vec![FORM, ("origin", "https://evil.example")], format!("token={ALICE}"), StatusCode::FORBIDDEN),
+        (vec![FORM, ("sec-fetch-site", "cross-site")], format!("token={ALICE}"), StatusCode::FORBIDDEN),
+    ] {
+        let (status, got, _) = raw(&app, Method::POST, "/auth/sign-in", &headers, &body).await;
+        assert_eq!(status, want, "{headers:?} {body}");
+        assert!(set_cookies(&got).is_empty(), "{headers:?}");
+    }
+
+    // The right one: a session cookie the page's scripts cannot read, and the hint they can.
+    let (status, got, _) = raw(
+        &app,
+        Method::POST,
+        "/auth/sign-in",
+        &[FORM, ("origin", "https://krnl.example.com"), ("sec-fetch-site", "same-origin")],
+        &format!("token={ALICE}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(got[header::LOCATION], "/");
+    let cookies = set_cookies(&got);
+    let session = cookies.iter().find(|c| c.starts_with("__Host-krnl_session=")).unwrap();
+    for flag in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age="] {
+        assert!(session.contains(flag), "{session}");
+    }
+    let hint = cookies.iter().find(|c| c.starts_with("krnl_signed_in=1")).unwrap();
+    assert!(!hint.contains("HttpOnly") && hint.contains("Secure"), "{hint}");
+    let jar = cookie_pair(&got, "__Host-krnl_session").unwrap();
+
+    // The cookie alone signs no one in to anything but the token route.
+    assert_eq!(rpc(&app, &[("cookie", &jar)], "query", "users:me").await.status, StatusCode::UNAUTHORIZED);
+    // Only as JSON from this core's own pages.
+    for headers in [
+        vec![("cookie", jar.as_str())],
+        vec![("cookie", jar.as_str()), FORM],
+        vec![("cookie", jar.as_str()), JSON, ("origin", "https://evil.example")],
+        vec![("cookie", jar.as_str()), JSON, ("sec-fetch-site", "same-site")],
+    ] {
+        let (status, _, _) = raw(&app, Method::POST, "/api/auth/token", &headers, "{}").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    let (status, _, body) =
+        raw(&app, Method::POST, "/api/auth/token", &[("cookie", &jar), JSON, ("sec-fetch-site", "same-origin")], "{}")
+            .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["user"]["id"], "token|alice");
+    assert_eq!(body["user"]["firstName"], "Alice");
+    let access = body["accessToken"].as_str().unwrap().to_owned();
+    assert!(access.starts_with("krnls1."));
+    let expires = body["expiresAt"].as_u64().unwrap() / 1000;
+    let now = now() as u64;
+    assert!(expires > now && expires <= now + 600, "an access token for {}s", expires - now);
+
+    // The access token signs Alice in, as her own token does; altered, it signs in no one.
+    let as_alice = bearer(&access);
+    assert_eq!(rpc(&app, &[("authorization", &as_alice)], "mutation", "users:ensure").await.status, StatusCode::OK);
+    let me = rpc(&app, &[("authorization", &as_alice)], "query", "users:me").await;
+    assert_eq!(me.body["results"][0]["value"]["name"], "Alice", "{}", me.body);
+    let (body, sig) = access.rsplit_once('.').unwrap();
+    let (rest, _) = body.rsplit_once('.').unwrap();
+    for forged in [
+        format!("{body}.{}", sig.chars().rev().collect::<String>()),
+        format!("{rest}.{}.{sig}", now + 99_999),
+        format!("{access}.x"),
+    ] {
+        assert!(app.remote_auth.verify(&forged).await.is_none(), "{forged}");
+    }
+    // An access token is not a sign-in: it cannot make a session of its own.
+    let (status, _, _) =
+        raw(&app, Method::POST, "/auth/session", &[JSON], &json!({ "token": access }).to_string()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Signing out ends the session and what it handed out, and clears the cookies.
+    let (status, got, _) = raw(&app, Method::POST, "/api/auth/signout", &[("cookie", &jar), JSON], "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(set_cookies(&got).iter().all(|c| c.contains("Max-Age=0")), "{:?}", set_cookies(&got));
+    assert!(app.remote_auth.verify(&access).await.is_none());
+    let (status, got, _) = raw(&app, Method::POST, "/api/auth/token", &[("cookie", &jar), JSON], "{}").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(set_cookies(&got).iter().any(|c| c.starts_with("__Host-krnl_session=;")));
+
+    // A token handed over as JSON (how KRNL Cloud's sign-in passes a browser on) makes a session too.
+    let (status, got, body) =
+        raw(&app, Method::POST, "/auth/session", &[JSON], &json!({ "token": BOB }).to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["user"]["id"], "token|bob");
+    assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
+    let (status, _, _) = raw(
+        &app,
+        Method::POST,
+        "/auth/session",
+        &[JSON, ("origin", "https://evil.example")],
+        &json!({ "token": BOB }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let app = hosted_app("session-exp", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let mut short = claims("user_short");
+    let exp = now() + 120;
+    short["exp"] = json!(exp);
+    let (status, got, body) = raw(
+        &app,
+        Method::POST,
+        "/auth/session",
+        &[JSON],
+        &json!({ "token": rs256(&k.rsa, "rsa-1", &short) }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["expiresAt"].as_u64().unwrap() <= exp as u64 * 1000);
+    let session = set_cookies(&got).into_iter().find(|c| c.starts_with("__Host-krnl_session=")).unwrap();
+    let age: u64 = session.split("Max-Age=").nth(1).unwrap().parse().unwrap();
+    assert!(age <= 120, "{session}");
+    // A WorkOS core's page signs no one in by itself: it says where to go.
+    let (_, _, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
+    assert!(page.contains("KRNL Cloud") && !page.contains("<form"), "{page}");
+}
+
+#[tokio::test]
+async fn a_hosted_core_tells_the_ui_there_is_a_session_only_when_there_is() {
+    let ui = std::env::temp_dir().join(format!("krnl-ui-hint-{}-{}", std::process::id(), now()));
+    std::fs::create_dir_all(&ui).unwrap();
+    std::fs::write(ui.join("index.html"), "<!doctype html><title>KRNL</title>").unwrap();
+    let hosted = hosted_app("hint", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| app.ui = Some(ui.clone()));
+    let (status, got, _) = raw(&hosted, Method::GET, "/", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cookie_pair(&got, "krnl_signed_in").is_none(), "a visitor who never signed in was sent into the app");
+    let (_, got, _) = raw(&hosted, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
+    let jar = cookie_pair(&got, "__Host-krnl_session").unwrap();
+    let (_, got, _) = raw(&hosted, Method::GET, "/", &[("cookie", &jar)], "").await;
+    assert_eq!(cookie_pair(&got, "krnl_signed_in").as_deref(), Some("krnl_signed_in=1"));
+    // A made-up session cookie is no session.
+    let fake = "__Host-krnl_session=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let (_, got, _) = raw(&hosted, Method::GET, "/", &[("cookie", fake)], "").await;
+    assert!(cookie_pair(&got, "krnl_signed_in").is_none());
+    // A core for one person always has its person.
+    let local = hosted_app("hint-local", RemoteAuth::local(None).unwrap(), |app| app.ui = Some(ui.clone()));
+    local.port.set(0).ok();
+    let req = axum::http::Request::builder().uri("/").header("host", "127.0.0.1:0").body(Body::empty()).unwrap();
+    let res = crate::router(local.clone()).oneshot(req).await.unwrap();
+    assert_eq!(cookie_pair(res.headers(), "krnl_signed_in").as_deref(), Some("krnl_signed_in=1"));
+}
+
+#[tokio::test]
+async fn healthz_says_whether_the_core_is_ready_and_stops_saying_so_when_it_stops() {
+    let app = hosted_app("healthz", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let got = ask(&app, Method::GET, "/healthz", &[], Value::Null).await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!((got.body["ok"].clone(), got.body["ready"].clone()), (json!(true), json!(true)), "{}", got.body);
+    assert_eq!(ask(&app, Method::GET, "/api/health", &[], Value::Null).await.status, StatusCode::OK);
+    // Fenced, it still answers.
+    app.set_read_only(true).unwrap();
+    let got = ask(&app, Method::GET, "/healthz", &[], Value::Null).await;
+    assert_eq!((got.status, got.body["readOnly"].clone()), (StatusCode::OK, json!(true)));
+    app.set_read_only(false).unwrap();
+    // Stopping, it is no longer ready, so a load balancer sends nothing new.
+    app.begin_shutdown();
+    let got = ask(&app, Method::GET, "/healthz", &[], Value::Null).await;
+    assert_eq!((got.status, got.body["ready"].clone()), (StatusCode::SERVICE_UNAVAILABLE, json!(false)));
+}
+
+#[test]
+fn file_links_name_the_public_origin_and_never_this_machine_for_a_hosted_core() {
+    use crate::storage::parse_public_origin;
+    for good in ["https://krnl.example.com", "https://krnl.example.com/", "http://10.0.0.5:8080"] {
+        assert!(parse_public_origin(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "krnl.example.com",
+        "ftp://krnl.example.com",
+        "https://user:pw@krnl.example.com",
+        "https://krnl.example.com/app",
+        "https://krnl.example.com/?a=1",
+        "https://krnl.example.com/#x",
+        "https://",
+    ] {
+        assert!(parse_public_origin(bad).is_err(), "{bad}");
+    }
+    let hosted = hosted_app("origin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    hosted.port.set(8080).ok();
+    assert_eq!(crate::storage::public_origin(&hosted), "", "a hosted core named 127.0.0.1 in its links");
+    hosted.set_public_origin(parse_public_origin("https://krnl.example.com").unwrap());
+    assert_eq!(crate::storage::public_origin(&hosted), "https://krnl.example.com");
+    assert_eq!(hosted.public_origin_text().as_deref(), Some("https://krnl.example.com"));
+    let local = hosted_app("origin-local", RemoteAuth::local(None).unwrap(), |_| {});
+    local.port.set(4321).ok();
+    assert_eq!(crate::storage::public_origin(&local), "http://127.0.0.1:4321");
+}
+
+// ----- Realtime sockets and shutdown, through a served core -----
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn open_socket(port: u16) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
+    let url = format!("ws://127.0.0.1:{port}/realtime/v1/websocket?apikey=x&vsn=1.0.0");
+    tokio_tungstenite::connect_async(url).await.map(|(ws, _)| ws)
+}
+
+/// The close code the server sends next, within `wait`.
+async fn closed_with(ws: &mut Ws, wait: Duration) -> Option<u16> {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await.ok()? {
+            Some(Ok(Message::Close(frame))) => return frame.map(|f| u16::from(f.code)),
+            Some(Ok(_)) => continue,
+            _ => return None,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_sockets_are_limited_must_sign_in_soon_and_close_when_the_core_stops() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let app = hosted_app("sockets", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    app.sockets.per_address.store(1, Relaxed);
+    app.sockets.auth_deadline_ms.store(300, Relaxed);
+    let listener = crate::bind(0).await.unwrap();
+    let (port, task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
+
+    // One socket from an address; a second from the same one is refused while the first is open.
+    let mut first = open_socket(port).await.unwrap();
+    let refused = open_socket(port).await.unwrap_err();
+    assert!(refused.to_string().contains("503"), "{refused}");
+    // A socket that sends no realtime pass is closed at the deadline, and its place given back.
+    assert_eq!(closed_with(&mut first, Duration::from_secs(5)).await, Some(1008));
+    drop(first);
+    // The next one, given longer, is let in once the closed one's place is back.
+    app.sockets.auth_deadline_ms.store(60_000, Relaxed);
+    let mut open = None;
+    for _ in 0..50 {
+        if let Ok(ws) = open_socket(port).await {
+            open = Some(ws);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut open = open.expect("a closed socket's place was never given back");
+
+    // Stopping: the open socket is told, the server stops, and nothing is left running.
+    app.begin_shutdown();
+    assert_eq!(closed_with(&mut open, Duration::from_secs(5)).await, Some(1001));
+    drop(open);
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("the server did not stop").unwrap();
+    let left = app.finish_shutdown(tokio::time::Instant::now() + Duration::from_secs(10)).await;
+    assert!(left.is_empty(), "{left:?}");
+    assert!(open_socket(port).await.is_err());
+}
+
+#[tokio::test]
+async fn a_presented_token_must_have_a_bearer_tokens_form_even_when_only_its_hash_is_configured() {
+    // A hash-backed entry for a token far too short to be configured as a token.
+    let short = "abc";
+    let tokens = json!([
+        { "sha256": hex::encode(Sha256::digest(short.as_bytes())), "id": "short" },
+        { "sha256": hex::encode(Sha256::digest("bad token with spaces 0123456789abcdef".as_bytes())), "id": "spaced" },
+        { "sha256": hex::encode(Sha256::digest(BOB.as_bytes())), "id": "bob" },
+    ])
+    .to_string();
+    let auth = RemoteAuth::tokens(&tokens, None).unwrap();
+    assert!(auth.verify(short).await.is_none(), "a short token signed someone in by its hash");
+    assert!(auth.verify_sign_in(short).await.is_none());
+    assert!(auth.verify("bad token with spaces 0123456789abcdef").await.is_none());
+    assert!(auth.verify("").await.is_none());
+    assert_eq!(auth.verify(BOB).await.unwrap().identity.token_identifier, "token|bob");
+    let admin = RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap();
+    assert!(admin.is_admin_token(ADMIN) && !admin.is_admin_token(&format!(" {ADMIN}")));
+}
+
+#[tokio::test]
+async fn the_session_cookie_is_host_prefixed_unless_the_core_is_plain_http_and_never_counts_twice() {
+    let https = hosted_app("cookie-https", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        app.set_public_origin(url::Url::parse("https://krnl.example.com").unwrap())
+    });
+    let (status, got, _) = raw(&https, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let session = set_cookies(&got).into_iter().find(|c| c.starts_with("__Host-krnl_session=")).unwrap();
+    for flag in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
+        assert!(session.contains(flag), "{session}");
+    }
+    assert!(!session.to_ascii_lowercase().contains("domain="), "{session}");
+    let jar = cookie_pair(&got, "__Host-krnl_session").unwrap();
+    let token = |cookie: String| {
+        let app = https.clone();
+        async move { raw(&app, Method::POST, "/api/auth/token", &[("cookie", &cookie), JSON], "{}").await.0 }
+    };
+    assert_eq!(token(jar.clone()).await, StatusCode::OK);
+    // The same cookie twice (one of them planted by a sibling host) is no session, in one header or two.
+    assert_eq!(token(format!("{jar}; {jar}")).await, StatusCode::UNAUTHORIZED);
+    let (status, _, _) =
+        raw(&https, Method::POST, "/api/auth/token", &[("cookie", &jar), ("cookie", &jar), JSON], "{}").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // An unprefixed cookie of the same value is not the session on a secure core.
+    assert_eq!(token(jar.replacen("__Host-", "", 1)).await, StatusCode::UNAUTHORIZED);
+
+    // Only a core told it is plain http (local development) uses the unprefixed name, without Secure.
+    let http = hosted_app("cookie-http", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        app.set_public_origin(url::Url::parse("http://127.0.0.1:3000").unwrap())
+    });
+    let (_, got, _) = raw(&http, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
+    let session = set_cookies(&got).into_iter().find(|c| c.starts_with("krnl_session=")).unwrap();
+    assert!(!session.contains("Secure") && session.contains("HttpOnly"), "{session}");
+    let jar = cookie_pair(&got, "krnl_session").unwrap();
+    let (status, _, _) = raw(&http, Method::POST, "/api/auth/token", &[("cookie", &jar), JSON], "{}").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_the_configured_dashboard_origin_may_hand_a_browser_a_session_across_origins() {
+    let dashboard = "https://dashboard.example.com";
+    assert_eq!(session::parse_allowed_origin("https://dashboard.example.com/").unwrap(), dashboard);
+    assert!(session::parse_allowed_origin("http://dashboard.example.com").is_err());
+    assert!(session::parse_allowed_origin("https://dashboard.example.com/path").is_err());
+    let app = hosted_app("dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        app.set_session_origin(dashboard.to_owned())
+    });
+    let body = json!({ "token": ALICE }).to_string();
+    // Its preflight is answered for it alone.
+    let preflight = [("origin", dashboard), ("access-control-request-method", "POST")];
+    let (status, got, _) = raw(&app, Method::OPTIONS, "/auth/session", &preflight, "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(got[header::ACCESS_CONTROL_ALLOW_ORIGIN], dashboard);
+    assert_eq!(got[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+    assert!(got.get_all(header::VARY).iter().any(|v| v == "Origin"));
+    let evil = [("origin", "https://evil.example"), ("access-control-request-method", "POST")];
+    let (status, got, _) = raw(&app, Method::OPTIONS, "/auth/session", &evil, "").await;
+    assert_ne!(status, StatusCode::NO_CONTENT);
+    assert!(got.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    // Its POST, cross-site as a browser says, makes a session the dashboard may read the answer to.
+    let (status, got, text) = raw(
+        &app,
+        Method::POST,
+        "/auth/session",
+        &[JSON, ("origin", dashboard), ("sec-fetch-site", "same-site")],
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(got[header::ACCESS_CONTROL_ALLOW_ORIGIN], dashboard);
+    assert_eq!(got[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+    assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
+    // Any other origin is refused, and told nothing.
+    let (status, got, _) = raw(
+        &app,
+        Method::POST,
+        "/auth/session",
+        &[JSON, ("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")],
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(got.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none() && set_cookies(&got).is_empty());
+    // With none configured, the dashboard is another site like any other.
+    let plain = hosted_app("no-dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (status, _, _) = raw(&plain, Method::POST, "/auth/session", &[JSON, ("origin", dashboard)], &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn the_uis_own_sign_in_page_sends_a_hosted_browser_to_the_cores_sign_in() {
+    let app = hosted_app("signin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    for path in ["/signin", "/signin?return=/x"] {
+        let (status, got, _) = raw(&app, Method::GET, path, &[], "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(got[header::LOCATION], "/auth/sign-in");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_that_stops_reading_gives_its_place_back_at_the_deadline() {
+    use futures_util::SinkExt as _;
+    use std::sync::atomic::Ordering::Relaxed;
+    use tokio_tungstenite::tungstenite::Message;
+    let app = hosted_app("ws-stall", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    app.sockets.auth_deadline_ms.store(500, Relaxed);
+    let listener = crate::bind(0).await.unwrap();
+    let (port, _task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
+    let ws = open_socket(port).await.unwrap();
+    // Heartbeats whose replies echo a large ref, sent without ever reading a reply: the server's sends
+    // fill the socket's buffers and stall.
+    let beat =
+        json!({ "topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": "r".repeat(256 * 1024) }).to_string();
+    let writer = tokio::spawn(async move {
+        let mut ws = ws;
+        let until = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < until {
+            match tokio::time::timeout(Duration::from_millis(200), ws.send(Message::text(beat.clone()))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        ws
+    });
+    // The server gave up on the stalled peer at its deadline, and its place is back.
+    let mut freed = false;
+    for _ in 0..200 {
+        if app.shutdown.sockets() == 0 {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "a peer that stopped reading held its socket past the deadline");
+    drop(writer.await.unwrap());
+}
+
+#[tokio::test]
+async fn the_dashboard_alone_answers_for_auth_session_whatever_the_general_cors_allows() {
+    let dashboard = "https://dashboard.example.com";
+    // The general CORS allows any origin, and the dashboard's too: neither may answer for /auth/session.
+    for allowed in [vec!["*".to_owned()], vec![dashboard.to_owned(), "https://other.example".to_owned()]] {
+        let cors = crate::hosted::Cors::new(allowed.clone()).unwrap();
+        let app = hosted_app("dashboard-cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+            app.set_cors(cors);
+            app.set_session_origin(dashboard.to_owned());
+        });
+        let preflight = [
+            ("origin", dashboard),
+            ("access-control-request-method", "POST"),
+            ("access-control-request-headers", "content-type"),
+        ];
+        let (status, got, _) = raw(&app, Method::OPTIONS, "/auth/session", &preflight, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{allowed:?}");
+        assert_eq!(got[header::ACCESS_CONTROL_ALLOW_ORIGIN], dashboard, "{allowed:?}");
+        assert_eq!(got.get_all(header::ACCESS_CONTROL_ALLOW_ORIGIN).iter().count(), 1);
+        assert_eq!(got[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+        assert_eq!(got[header::ACCESS_CONTROL_ALLOW_METHODS], "POST, OPTIONS", "the general preflight answered");
+        // Another origin the general CORS allows gets no preflight answer here.
+        let other = [("origin", "https://other.example"), ("access-control-request-method", "POST")];
+        let (status, got, _) = raw(&app, Method::OPTIONS, "/auth/session", &other, "").await;
+        assert_ne!(status, StatusCode::NO_CONTENT, "{allowed:?}");
+        assert!(got.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{allowed:?}");
+        // The POST's answer names the dashboard alone, never `*`, with credentials.
+        let body = json!({ "token": ALICE }).to_string();
+        let (status, got, text) = raw(
+            &app,
+            Method::POST,
+            "/auth/session",
+            &[JSON, ("origin", dashboard), ("sec-fetch-site", "cross-site")],
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let origins: Vec<_> = got.get_all(header::ACCESS_CONTROL_ALLOW_ORIGIN).iter().collect();
+        assert_eq!(origins, vec![dashboard], "{allowed:?}");
+        assert_eq!(got[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+        assert!(got.get(header::ACCESS_CONTROL_EXPOSE_HEADERS).is_none(), "the general CORS marked it");
+        // Every other route is still the general CORS's.
+        let (_, got, _) = raw(&app, Method::OPTIONS, "/api/rpc", &other, "").await;
+        assert!(got.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_some(), "{allowed:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_dashboard_on_another_site_gets_a_samesite_none_cookie_and_one_on_this_site_a_lax_one() {
+    let session_cookie = |public: &'static str, dashboard: Option<&'static str>| async move {
+        let app = hosted_app("samesite", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+            app.set_public_origin(url::Url::parse(public).unwrap());
+            if let Some(d) = dashboard {
+                app.set_session_origin(d.to_owned());
+            }
+        });
+        let origin = dashboard.unwrap_or(public);
+        let (status, got, text) = raw(
+            &app,
+            Method::POST,
+            "/auth/session",
+            &[JSON, ("origin", origin)],
+            &json!({ "token": ALICE }).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        set_cookies(&got).into_iter().find(|c| c.starts_with("__Host-krnl_session=")).unwrap()
+    };
+    // Another site: the cookie a cross-site fetch sets is kept only as SameSite=None; Secure.
+    let cross = session_cookie("https://ws.krnl-workspaces.example", Some("https://dashboard.krnl.example")).await;
+    assert!(cross.contains("SameSite=None") && cross.contains("Secure") && !cross.contains("SameSite=Lax"), "{cross}");
+    // A public suffix and a subdomain under it are cross-site in browsers, so they also get SameSite=None.
+    let suffix = session_cookie("https://ws.fly.dev", Some("https://fly.dev")).await;
+    assert!(
+        suffix.contains("SameSite=None") && suffix.contains("Secure") && !suffix.contains("SameSite=Lax"),
+        "{suffix}"
+    );
+    // The dashboard on the exact same host and scheme (different port): guaranteed same-site -> Lax.
+    let same = session_cookie("https://ws.krnl.example:8443", Some("https://ws.krnl.example")).await;
+    assert!(same.contains("SameSite=Lax") && !same.contains("SameSite=None"), "{same}");
+    // No dashboard at all: Lax.
+    let none = session_cookie("https://ws.krnl.example", None).await;
+    assert!(none.contains("SameSite=Lax") && !none.contains("SameSite=None"), "{none}");
+    // Another scheme is another site, and so is a dashboard with no public origin to tell it by.
+    assert!(session::cross_site_dashboard(&hosted_app(
+        "samesite-scheme",
+        RemoteAuth::tokens(&tokens_json(), None).unwrap(),
+        |app| {
+            app.set_public_origin(url::Url::parse("https://krnl.example").unwrap());
+            app.set_session_origin("http://krnl.example".into());
+        }
+    )));
+    assert!(session::cross_site_dashboard(&hosted_app(
+        "samesite-unknown",
+        RemoteAuth::tokens(&tokens_json(), None).unwrap(),
+        |app| app.set_session_origin("https://dashboard.krnl.example".into())
+    )));
+}
+
+#[test]
+fn only_plain_http_on_this_machine_drops_the_host_prefixed_cookie() {
+    for origin in ["http://127.0.0.1:3000", "http://localhost:5173", "http://[::1]:8080"] {
+        assert!(session::plain_http_loopback(&url::Url::parse(origin).unwrap()), "{origin}");
+    }
+    for origin in [
+        "http://krnl.example.com",
+        "http://192.168.1.4:3000",
+        "http://127.0.0.1.example.com",
+        "http://localhost.example.com",
+        "https://127.0.0.1:3000",
+        "https://localhost",
+    ] {
+        assert!(!session::plain_http_loopback(&url::Url::parse(origin).unwrap()), "{origin}");
+    }
+}
+
+#[tokio::test]
+async fn a_core_on_plain_http_elsewhere_still_sets_the_secure_host_prefixed_cookie() {
+    let app = hosted_app("cookie-http-remote", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        app.set_public_origin(url::Url::parse("http://krnl.example.com").unwrap())
+    });
+    let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
+    let cookies = set_cookies(&got);
+    let session = cookies.iter().find(|c| c.starts_with("__Host-krnl_session=")).expect("the __Host- cookie");
+    assert!(session.contains("Secure"), "{session}");
+    assert!(!cookies.iter().any(|c| c.starts_with("krnl_session=")), "{cookies:?}");
+}

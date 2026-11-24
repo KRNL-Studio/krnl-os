@@ -2,10 +2,17 @@
    one person and no sign-in: the Rust core it runs on (../krnl) makes a token when it starts and
    hands it only to its own windows, before any page script runs (window.__KRNL_LOCAL__). A browser
    pointed at a core started by hand gets the token in the address instead, as #krnl=<token>; it is
-   moved out of the address at once. Nothing here reaches the hosted app, whose sign-in is unchanged. */
-import type { ReactNode } from 'react';
+   moved out of the address at once.
+
+   The same bundle is the UI of a hosted core (krnl-serve --auth-mode token or workos). There the
+   browser signs in at /auth/sign-in, which leaves an HttpOnly session cookie this code never sees;
+   it trades the cookie for a ten-minute access token at /api/auth/token, kept in memory and fetched
+   again before it runs out (krnl-api remote_auth/session.rs). The hosted web app's sign-in (src/auth)
+   is unchanged. */
+import { useSyncExternalStore, type ReactNode } from 'react';
 import { ConvexError } from 'convex/values';
-import type { McpDecision, McpHandoff } from '../src/auth';
+import type { McpDecision, McpHandoff, User } from '../src/auth';
+import { markSession } from '../src/lib/session';
 
 type Local = { token: string; name?: string; email?: string };
 
@@ -213,20 +220,107 @@ const mcpHandoff = {
   },
 } satisfies McpHandoff;
 
-// One object for the page's life, as AuthKit keeps its callbacks stable: a new getAccessToken each
-// render would make the backend client authenticate again in a loop.
-const auth = {
+/* ------------------------------------------------------------ a hosted core's session */
+
+/** An access token this close to its end is fetched again first. */
+const MARGIN_MS = 60_000;
+const SAME_ORIGIN: RequestInit = { cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', redirect: 'error' };
+type Granted = { user?: User | null; accessToken?: unknown; expiresAt?: unknown } | null;
+
+let access: { token: string; expiresAt: number } | null = null;
+let fetching: Promise<string | null> | null = null;
+const listeners = new Set<() => void>();
+
+/** The session's person, and a new access token, from the session cookie. */
+async function trade(): Promise<string | null> {
+  try {
+    const response = await fetch('/api/auth/token', {
+      ...SAME_ORIGIN,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const body = (await response.json().catch(() => null)) as Granted;
+    if (response.ok && body?.user && typeof body.accessToken === 'string' && typeof body.expiresAt === 'number') {
+      access = { token: body.accessToken, expiresAt: body.expiresAt };
+      publish(body.user);
+      return access.token;
+    }
+    access = null;
+    publish(null);
+    return null;
+  } catch {
+    // Offline: what is held still answers until it runs out.
+    publish(hosted.user);
+    return access && access.expiresAt > Date.now() ? access.token : null;
+  }
+}
+
+function hostedToken(force = false): Promise<string | null> {
+  if (!force && access && access.expiresAt - MARGIN_MS > Date.now()) return Promise.resolve(access.token);
+  fetching ??= trade().finally(() => {
+    fetching = null;
+  });
+  return fetching;
+}
+
+async function hostedSignOut() {
+  try {
+    await fetch('/api/auth/signout', { ...SAME_ORIGIN, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  } catch {
+    // Offline: the cookie runs out by itself, and this page forgets the token now.
+  }
+  access = null;
+  markSession(false);
+  window.location.assign('/');
+}
+
+const base = {
+  reauthenticate,
+  mcpHandoff,
+  accept: () => {},
+};
+
+// One object per state, as AuthKit keeps its callbacks stable: a new getAccessToken each render
+// would make the backend client authenticate again in a loop.
+const localAuth = {
+  ...base,
   isLoading: false,
   user: me ? { id: 'local', firstName, lastName: rest.join(' '), email: me.email ?? '', profilePictureUrl: null } : null,
   getAccessToken: async () => me?.token ?? null,
-  reauthenticate,
-  mcpHandoff,
   signIn: () => {},
-  accept: () => {},
-  signOut: () => {},
+  signOut: async () => {},
 };
+
+const hostedBase = {
+  ...base,
+  getAccessToken: ({ forceRefreshToken = false }: { forceRefreshToken?: boolean } = {}) => hostedToken(forceRefreshToken),
+  signIn: () => window.location.assign('/auth/sign-in'),
+  signOut: hostedSignOut,
+};
+let hosted = { ...hostedBase, isLoading: true, user: null as User | null };
+
+function publish(user: User | null) {
+  if (!hosted.isLoading && hosted.user?.id === user?.id) return;
+  hosted = { ...hostedBase, isLoading: false, user };
+  for (const listener of listeners) listener();
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+// A page with no token of its own is a hosted core's: ask whether this browser has a session. A hosted
+// core has no email-code sign-in of its own (/signin), so a page opened there goes to the core's sign-in;
+// the core redirects a /signin it is asked for too (krnl-api remote_auth/session.rs to_sign_in).
+if (!me && window.location.pathname.replace(/\/+$/, '') === '/signin') window.location.replace('/auth/sign-in');
+else if (!me) void hostedToken();
 
 export const AuthProvider = ({ children }: { children: ReactNode }) => <>{children}</>;
 
 // eslint-disable-next-line react-refresh/only-export-components -- stands in for a library module
-export const useAuth = () => auth;
+export const useAuth = () => {
+  const current = useSyncExternalStore(subscribe, () => hosted);
+  return me ? localAuth : current;
+};
