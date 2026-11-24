@@ -14,10 +14,24 @@ export {
   type KeychainBackend,
 } from './runtime/keys.js';
 export { Redactor, REDACTED, createLogger, type Logger, type LogSink } from './runtime/redact.js';
-export { createEgressFetch, EgressError, hostAllowed, isBlockedAddress, pinnedFetch, guardedLookup, systemResolver, type Resolver } from './runtime/egress.js';
-export { StateStore, type StreamRun } from './runtime/state.js';
+export { createEgressFetch, EgressError, hostAllowed, isBlockedAddress, pinnedFetch, guardedLookup, directAgents, systemResolver, type Resolver } from './runtime/egress.js';
+export { StateStore, SCHEMA_VERSION, EVENT_LEASE_MS, type StreamRun, type SpooledEvent } from './runtime/state.js';
 export { KrnlClient, KrnlError } from './runtime/krnl-client.js';
-export { KrnlSinks, resolveBindings, checkRowsAck, checkPostAck, AckError, SYNC_KEY, USER_OWNED, BURN_TRACKER_TEMPLATE, type Bindings } from './runtime/sinks.js';
+export {
+  KrnlSinks,
+  resolveBindings,
+  missingTargets,
+  REQUIRED_TARGETS,
+  checkRowsAck,
+  checkPostAck,
+  ownedPropertyIds,
+  AckError,
+  SchemaError,
+  SYNC_KEY,
+  USER_OWNED,
+  BURN_TRACKER_TEMPLATE,
+  type Bindings,
+} from './runtime/sinks.js';
 export { Runner, SecretAccessError, type RunResult, type LoadedConnector, type Faults } from './runtime/context.js';
 export { Scheduler, type ScheduledStream, type SchedulerOptions } from './runtime/scheduler.js';
 export { ManualClock, systemClock, type Clock } from './runtime/clock.js';

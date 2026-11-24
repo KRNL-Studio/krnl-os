@@ -72,6 +72,11 @@ export interface CursorStore {
   get<T>(key?: string): Promise<T | undefined>;
   /** Staged in memory; committed only after every upsert and alert of this run was acknowledged. */
   set<T>(value: T, key?: string): void;
+  /**
+   * Written durably now, whether or not this run succeeds — for facts that must survive a failed
+   * run, such as "these rows may have been written" (a write-ahead note). Also staged, like `set`.
+   */
+  checkpoint<T>(value: T, key?: string): Promise<void>;
 }
 
 export interface IdempotentUpsert {

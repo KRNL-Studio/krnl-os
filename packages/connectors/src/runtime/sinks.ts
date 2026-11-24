@@ -29,8 +29,9 @@ export function checkRowsAck(r: unknown, sent: number): { added: number; updated
   if (!Array.isArray(o.ids) || o.ids.length !== sent || !o.ids.every((id) => typeof id === 'string' && id.length > 0)) {
     throw new AckError(`db_rows_add acknowledged ${Array.isArray(o.ids) ? o.ids.length : 0} of ${sent} rows`);
   }
-  const updated = o.updated === undefined ? sent - added : o.updated;
-  if (typeof updated !== 'number' || !Number.isInteger(updated) || updated !== sent - added) throw new AckError('db_rows_add acknowledged an impossible count');
+  // krnl-serve always says how many it updated; an acknowledgement without it is incomplete.
+  const updated = o.updated;
+  if (typeof updated !== 'number' || !Number.isInteger(updated) || updated < 0 || updated !== sent - added) throw new AckError('db_rows_add acknowledged an impossible count');
   return { added, updated };
 }
 
@@ -63,6 +64,32 @@ export interface SinkOptions {
   project?: string;
   channel?: string;
   logger: Logger;
+  /** Milliseconds now (for the schema cache). Defaults to Date.now. */
+  now?: () => number;
+  /** How long a target's schema is trusted before it is read again. Default 60s. */
+  schemaTtlMs?: number;
+}
+
+export class SchemaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SchemaError';
+  }
+}
+
+/** The user-owned property ids in a db_schema answer, or SchemaError if it is not a usable schema. */
+export function ownedPropertyIds(r: unknown): Set<string> {
+  const o = r && typeof r === 'object' && !Array.isArray(r) ? (r as Record<string, unknown>) : {};
+  const nested = o.schema && typeof o.schema === 'object' ? (o.schema as Record<string, unknown>).properties : undefined;
+  const props = Array.isArray(o.properties) ? o.properties : Array.isArray(nested) ? nested : null;
+  if (!props || props.length === 0) throw new SchemaError('db_schema returned no properties');
+  const ids = new Set<string>();
+  for (const p of props) {
+    const x = p as Record<string, unknown> | null;
+    if (!x || typeof x !== 'object' || typeof x.id !== 'string' || !x.id || typeof x.name !== 'string') throw new SchemaError('db_schema returned a malformed property');
+    if (OWNED.has(normalize(x.name))) ids.add(x.id);
+  }
+  return ids;
 }
 
 const isCell = (v: unknown): v is Cell =>
@@ -85,7 +112,7 @@ function matches(row: Row, filter: Record<string, unknown> | undefined): boolean
 }
 
 export class KrnlSinks {
-  private ownedIds = new Map<string, Promise<Set<string>>>();
+  private ownedIds = new Map<string, { ids: Promise<Set<string>>; at: number }>();
 
   constructor(
     private readonly client: KrnlClient,
@@ -99,24 +126,22 @@ export class KrnlSinks {
     this.ownedIds.clear();
   }
 
-  /** Property ids of the user-owned columns in a target's schema (empty if the schema is unreadable). */
+  /**
+   * Property ids of the user-owned columns in a target's schema. Fails closed: if the schema cannot
+   * be read or makes no sense, nothing is written. Cached briefly (`schemaTtlMs`), so a column added
+   * or renamed later is protected within a minute; any failed write drops the cache too.
+   */
   private protectedIds(target: string, database: string, signal?: AbortSignal): Promise<Set<string>> {
-    let p = this.ownedIds.get(target);
-    if (!p) {
-      p = this.client
-        .call<{ properties?: unknown; schema?: { properties?: unknown } }>('db_schema', { database }, signal)
-        .then((r) => {
-          const props = (Array.isArray(r?.properties) ? r.properties : Array.isArray(r?.schema?.properties) ? r.schema.properties : []) as Array<Record<string, unknown>>;
-          return new Set(props.filter((x) => typeof x?.name === 'string' && OWNED.has(normalize(x.name))).map((x) => String(x.id)));
-        })
-        .catch((e) => {
-          this.ownedIds.delete(target);
-          this.opts.logger.log('warn', 'Could not read the target schema; protecting user-owned columns by name only', { target, error: String((e as Error)?.message ?? e) });
-          return new Set<string>();
-        });
-      this.ownedIds.set(target, p);
-    }
-    return p;
+    const now = (this.opts.now ?? Date.now)();
+    const hit = this.ownedIds.get(target);
+    if (hit && now - hit.at < (this.opts.schemaTtlMs ?? 60_000)) return hit.ids;
+    const ids = this.client.call('db_schema', { database }, signal).then(ownedPropertyIds);
+    const entry = { ids, at: now };
+    this.ownedIds.set(target, entry);
+    ids.catch(() => {
+      if (this.ownedIds.get(target) === entry) this.ownedIds.delete(target);
+    });
+    return ids;
   }
 
   databaseFor(target: string): string {
@@ -127,7 +152,12 @@ export class KrnlSinks {
 
   async upsert(target: string, rows: Array<{ key: string } & Record<string, unknown>>, signal?: AbortSignal): Promise<{ created: number; updated: number }> {
     const database = this.databaseFor(target);
-    const ownedIds = await this.protectedIds(target, database, signal);
+    let ownedIds: Set<string>;
+    try {
+      ownedIds = await this.protectedIds(target, database, signal);
+    } catch (e) {
+      throw new SchemaError(`Refusing to write ${target}: its schema could not be read, so user-owned columns cannot be protected (${e instanceof Error ? e.message : 'unknown error'})`);
+    }
     const shaped = rows.map((r) => {
       if (typeof r.key !== 'string' || r.key.length === 0 || r.key.length > 500) throw new Error('Every row needs a key');
       const out: Record<string, Cell> = { [SYNC_KEY]: r.key };
@@ -147,9 +177,16 @@ export class KrnlSinks {
     let updated = 0;
     for (let i = 0; i < shaped.length; i += ROWS_PER_CALL) {
       const chunk = shaped.slice(i, i + ROWS_PER_CALL);
-      const r = await this.client.call('db_rows_add', { database, rows: chunk, key_property: SYNC_KEY }, signal);
-      // Nothing counts as written — and no cursor moves — until the acknowledgement adds up.
-      const ack = checkRowsAck(r, chunk.length);
+      let ack: { added: number; updated: number };
+      try {
+        const r = await this.client.call('db_rows_add', { database, rows: chunk, key_property: SYNC_KEY }, signal);
+        // Nothing counts as written — and no cursor moves — until the acknowledgement adds up.
+        ack = checkRowsAck(r, chunk.length);
+      } catch (e) {
+        // The schema may have changed under us (a renamed or new column): read it again next time.
+        this.ownedIds.delete(target);
+        throw e;
+      }
       created += ack.added;
       updated += ack.updated;
     }
@@ -193,25 +230,33 @@ export class KrnlSinks {
     return { created: !ack.deduped };
   }
 
-  async checkin(doing: string): Promise<void> {
-    await this.client.call('checkin', { doing: doing.slice(0, 200) });
+  async checkin(doing: string, signal?: AbortSignal): Promise<void> {
+    await this.client.call('checkin', { doing: doing.slice(0, 200) }, signal);
   }
 }
+
+/** The targets every binding must have: the databases burn-tracker@v1 makes. */
+export const REQUIRED_TARGETS = Object.freeze(Object.keys(BURN_TRACKER_TARGETS));
+
+/** The required targets missing (or not a database id) from `b`. */
+export const missingTargets = (b: Bindings): string[] => REQUIRED_TARGETS.filter((t) => typeof b[t] !== 'string' || !b[t]);
 
 /**
  * The database ids for each target: explicit ones from configuration, otherwise from installing
  * burn-tracker@v1 (idempotent: an installed template answers with the databases it already made).
+ * Throws unless every required target is bound, so an incomplete binding is never cached.
  */
 export async function resolveBindings(
   client: KrnlClient,
   opts: { targets?: Bindings; template?: string; project?: string },
+  signal?: AbortSignal,
 ): Promise<Bindings> {
   const wanted = Object.keys(BURN_TRACKER_TARGETS);
   const explicit = { ...(opts.targets ?? {}) };
-  if (wanted.every((t) => explicit[t])) return explicit;
+  if (wanted.every((t) => explicit[t])) return complete(explicit);
   const args: Record<string, unknown> = { template: opts.template ?? BURN_TRACKER_TEMPLATE };
   if (opts.project) args.project = opts.project;
-  const r = await client.call<{ databases?: unknown }>('template_install', args);
+  const r = await client.call<{ databases?: unknown }>('template_install', args, signal);
   const found: Bindings = {};
   const consider = (key: string, id: unknown) => {
     const k = key.toLowerCase().trim();
@@ -225,5 +270,11 @@ export async function resolveBindings(
   } else if (dbs && typeof dbs === 'object') {
     for (const [k, v] of Object.entries(dbs)) consider(k, typeof v === 'string' ? v : (v as Record<string, unknown>)?.id);
   }
-  return { ...found, ...explicit };
+  return complete({ ...found, ...explicit });
+}
+
+function complete(b: Bindings): Bindings {
+  const missing = missingTargets(b);
+  if (missing.length) throw new Error(`The binding has no database for: ${missing.join(', ')} (check targets or the ${BURN_TRACKER_TEMPLATE} install)`);
+  return b;
 }

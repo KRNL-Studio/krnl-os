@@ -93,7 +93,8 @@ describe('#5 egress: response caps, deadlines, cancelled bodies', () => {
       maxResponseBytes: 1024 * 1024,
       fetchImpl: (async () => new Response(new ReadableStream({ pull: (c) => c.enqueue(new Uint8Array(64 * 1024)) }))) as typeof fetch,
     });
-    await expect((await streamed('https://a.example/')).text()).rejects.toThrow();
+    // Buffered inside the attempt: the cap is hit before egress returns.
+    await expect(streamed('https://a.example/')).rejects.toThrow(BodyTooLargeError);
     const declared = createEgressFetch({
       hosts: ['a.example'],
       redactor,

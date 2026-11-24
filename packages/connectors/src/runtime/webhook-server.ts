@@ -28,11 +28,25 @@ const SERVER_OPTIONS: ServerOptions = {
   maxHeaderSize: 16 * 1024,
 };
 const MAX_CONNECTIONS = 256;
+/** Header counts past which a request is refused with 431 (webhooks; the admin API is stricter). */
+export const MAX_WEBHOOK_HEADERS = 100;
+export const MAX_ADMIN_HEADERS = 64;
 
 function limited(server: Server): Server {
   server.maxConnections = MAX_CONNECTIONS;
-  server.maxHeadersCount = 100;
+  // No silent truncation: Node's maxHeadersCount drops headers past the limit, which would hide an
+  // Origin or X-Forwarded-For from the guards below. Every header is parsed (maxHeaderSize still
+  // bounds the total) and a request with too many is refused outright.
+  server.maxHeadersCount = 0;
   return server;
+}
+
+/** True (after answering 431) when `req` carries more than `max` headers. */
+function tooManyHeaders(req: IncomingMessage, res: ServerResponse, max: number): boolean {
+  if (req.rawHeaders.length / 2 <= max) return false;
+  req.resume();
+  send(res, 431, { error: 'request_header_fields_too_large' }, { connection: 'close' });
+  return true;
 }
 const ENDPOINT = /^\/hooks\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/?$/;
 
@@ -107,6 +121,7 @@ export function createWebhookServer(opts: WebhookServerOptions): Server {
   });
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (tooManyHeaders(req, res, MAX_WEBHOOK_HEADERS)) return;
     const path = (req.url ?? '/').split('?')[0]!;
     const m = ENDPOINT.exec(path);
     if (!m) return send(res, 404, { error: 'not_found' });
@@ -175,6 +190,11 @@ const PROXY_HEADERS = /^(x-forwarded-.*|forwarded|x-real-ip|x-client-ip|cf-conne
 
 export function isLoopbackRequest(req: IncomingMessage): boolean {
   if (!LOOPBACK_ADDR.has(req.socket.remoteAddress ?? '')) return false;
+  // Judged on every header received (rawHeaders), so none can be hidden past a count limit.
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    const h = req.rawHeaders[i]!.toLowerCase();
+    if (PROXY_HEADERS.test(h) || h === 'origin') return false;
+  }
   // A tunnel or proxy on this machine also connects from loopback; what it forwards is not local.
   if (Object.keys(req.headers).some((h) => PROXY_HEADERS.test(h))) return false;
   // A browser page (any Origin) must never drive the admin API.
@@ -196,6 +216,7 @@ export function createAdminServer(opts: AdminServerOptions): Server {
   return limited(
     createServer(SERVER_OPTIONS, (req, res) => {
       void (async () => {
+        if (tooManyHeaders(req, res, MAX_ADMIN_HEADERS)) return;
         if (!isLoopbackRequest(req)) return send(res, 403, { error: 'forbidden' });
         const [path, query = ''] = (req.url ?? '/').split('?') as [string, string?];
         if (path === '/admin/status') {

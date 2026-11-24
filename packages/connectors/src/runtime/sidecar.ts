@@ -18,7 +18,7 @@ import { RESERVED_CONNECTOR_ID, WORKSPACE_KEY_REF, type SidecarConfig } from './
 import { RETRY_CAP_MS, Runner, type Faults, type LoadedConnector, type RunResult } from './context.js';
 import { durationMs } from './duration.js';
 import type { Resolver } from './egress.js';
-import { ensurePrivateFile, readPrivateFile, workspaceDir, writeFileAtomic } from './fs-secure.js';
+import { ensurePrivateFile, ensureWorkspaceDir, readPrivateFile, writeFileAtomic } from './fs-secure.js';
 import type { KeyProvider } from './keys.js';
 import { KrnlClient } from './krnl-client.js';
 import { createLogger, Redactor, type LogSink, type Logger } from './redact.js';
@@ -70,6 +70,8 @@ export class Sidecar {
   readonly endpoints = new Map<string, WebhookEndpoint>();
   readonly loadErrors = new Map<string, string>();
   private readonly shutdown = new AbortController();
+  /** Who holds this sidecar's claims on spooled webhook events. */
+  readonly workerId = `${process.pid}:${randomBytes(6).toString('hex')}`;
   private readonly locks = new Map<string, Promise<RunResult>>();
   private bindings: Bindings | null = null;
   private booting: Promise<Bindings> | null = null;
@@ -102,6 +104,7 @@ export class Sidecar {
       project: cfg.project,
       channel: cfg.alertsChannel,
       logger: this.logger,
+      now: () => this.clock.now().getTime(),
     });
     this.runner = new Runner({
       state: this.state,
@@ -189,12 +192,16 @@ export class Sidecar {
     return out;
   }
 
-  /** Binds targets to databases (once; concurrent callers share one attempt): configured ids, or burn-tracker@v1's. */
+  /**
+   * Binds targets to databases (once; concurrent callers share one attempt): configured ids, or
+   * burn-tracker@v1's. Only a complete binding (every required target) is kept; anything less fails
+   * and is tried again on the next run, with the stream's backoff. Shutdown aborts it.
+   */
   boot(): Promise<Bindings> {
     if (this.bindings) return Promise.resolve(this.bindings);
     if (!this.booting) {
       const cfg = this.opts.config;
-      this.booting = resolveBindings(this.client, { targets: cfg.targets, template: cfg.template, project: cfg.project })
+      this.booting = resolveBindings(this.client, { targets: cfg.targets, template: cfg.template, project: cfg.project }, this.shutdown.signal)
         .then((b) => {
           this.bindings = b;
           this.sinks.setBindings(b);
@@ -267,21 +274,26 @@ export class Sidecar {
         const endpoint = this.endpoints.get(ev.endpointId);
         const lc = endpoint && this.connectors.get(endpoint.connectorId);
         if (!lc) continue;
+        // An atomic claim: another worker (the daemon, `events replay`) never runs the same delivery.
+        const claimed = this.state.claimEvent(ev.rowid, this.workerId, this.clock.now());
+        if (!claimed) continue;
         let r: RunResult;
         try {
           await this.boot();
-          r = await this.withLock(`${lc.connector.id}/webhook:${ev.endpointId}`, () => this.runner.runWebhookEvent(lc, ev.endpointId, ev.payload, ev.receivedAt));
+          r = await this.withLock(`${lc.connector.id}/webhook:${ev.endpointId}`, () =>
+            this.runner.runWebhookEvent(lc, ev.endpointId, claimed.payload, claimed.receivedAt),
+          );
         } catch (e) {
           r = { connector: lc.connector.id, stream: `webhook:${ev.endpointId}`, ok: false, error: this.redactor.message(e), consecutiveFailures: 0 };
         }
         const at = this.clock.now();
         if (r.ok) {
-          this.state.markEventProcessed(ev.rowid, at);
+          if (!this.state.markEventProcessed(ev.rowid, this.workerId, at)) this.logger.log('warn', 'Lost the claim on a webhook event before finishing it', { endpoint: ev.endpointId });
           continue;
         }
-        const retryAt = new Date(at.getTime() + backoffMs(ev.attempts, EVENT_RETRY_BASE_MS, RETRY_CAP_MS, this.opts.random));
-        const { failed } = this.state.recordEventFailure(ev.rowid, r.error ?? 'failed', at, retryAt, MAX_EVENT_ATTEMPTS);
-        if (failed) this.logger.log('error', 'Webhook event failed for good; replay it with `krnl-connectors events replay`', { endpoint: ev.endpointId });
+        const retryAt = new Date(at.getTime() + backoffMs(claimed.attempts, EVENT_RETRY_BASE_MS, RETRY_CAP_MS, this.opts.random));
+        const outcome = this.state.recordEventFailure(ev.rowid, this.workerId, r.error ?? 'failed', at, retryAt, MAX_EVENT_ATTEMPTS);
+        if (outcome?.failed) this.logger.log('error', 'Webhook event failed for good; replay it with `krnl-connectors events replay`', { endpoint: ev.endpointId });
       }
     }
   }
@@ -319,7 +331,7 @@ export class Sidecar {
       : `Connectors: ${this.connectors.size} connector${this.connectors.size === 1 ? '' : 's'} healthy`;
     if (events.failed) doing += `; ${events.failed} webhook event${events.failed === 1 ? '' : 's'} failed`;
     try {
-      await this.sinks.checkin(doing);
+      await this.sinks.checkin(doing, this.shutdown.signal);
     } catch (e) {
       this.logger.log('warn', 'Checkin failed', { error: this.redactor.message(e) });
     }
@@ -372,7 +384,7 @@ export class Sidecar {
   /** The admin API's bearer token: given, or kept in `admin.token` (0600), generated once. */
   adminToken(): string {
     if (this.opts.adminToken) return this.opts.adminToken;
-    const path = join(workspaceDir(this.opts.dataDir, this.opts.config.workspaceId), 'admin.token');
+    const path = join(ensureWorkspaceDir(this.opts.dataDir, this.opts.config.workspaceId), 'admin.token');
     if (existsSync(path)) {
       ensurePrivateFile(path);
       const t = readPrivateFile(path).toString('utf8').trim();

@@ -50,6 +50,7 @@ export async function openSidecar(opts: {
   sleep?: (ms: number) => Promise<void>;
   egressResolve?: Resolver;
   adminToken?: string;
+  krnlFetch?: typeof fetch;
 }): Promise<Harness> {
   const workspaceId = opts.workspaceId ?? 'ws_test';
   const vault = await seedVault(opts.dataDir, workspaceId, {});
@@ -67,6 +68,7 @@ export async function openSidecar(opts: {
     // Fake hosts resolve to a public documentation-free address; the address check still runs.
     egressResolve: opts.egressResolve ?? (async () => [{ address: '93.184.216.34', family: 4 }]),
     adminToken: opts.adminToken,
+    krnlFetch: opts.krnlFetch,
     registry: opts.registry,
     faults: opts.faults,
     wakeJitterMs: opts.wakeJitterMs ?? 0,

@@ -17,6 +17,8 @@ export const HEALTH_AFTER_FAILURES = 3;
 export const RETRY_BASE_MS = 30_000;
 export const RETRY_CAP_MS = 3_600_000;
 const DEFAULT_CURSOR = 'default';
+/** The cursor namespace every webhook endpoint of a connector shares. */
+export const WEBHOOK_CURSORS = 'webhook';
 
 export interface LoadedConnector {
   connector: Connector<any>;
@@ -84,11 +86,15 @@ export class Runner {
     return this.execute(lc, stream, (ctx) => def.sync(ctx));
   }
 
-  /** Runs a spooled webhook event. Its `ctx.now` is when the delivery was received, not now. */
+  /**
+   * Runs a spooled webhook event. Its `ctx.now` is when the delivery was received, not now. Health
+   * is recorded per endpoint, but every endpoint of a connector shares one cursor namespace
+   * (`webhook`), so ordering state is per target row, whichever endpoint the event came through.
+   */
   async runWebhookEvent(lc: LoadedConnector, endpointId: string, event: unknown, receivedAt: Date): Promise<RunResult> {
     const handler = lc.connector.webhooks?.[endpointId];
     if (!handler) throw new Error(`Connector ${lc.connector.id} has no webhook "${endpointId}"`);
-    return this.execute(lc, `webhook:${endpointId}`, (ctx) => handler.handle(event, ctx), receivedAt);
+    return this.execute(lc, `webhook:${endpointId}`, (ctx) => handler.handle(event, ctx), receivedAt, WEBHOOK_CURSORS);
   }
 
   /** Records a failed run (with backoff), and raises a health alert after repeated failures. */
@@ -103,7 +109,13 @@ export class Runner {
     return { connector, stream, ok: false, error: err.message, consecutiveFailures: failures };
   }
 
-  private async execute(lc: LoadedConnector, stream: string, body: (ctx: SyncContext<unknown>) => Promise<void>, ctxNow?: Date): Promise<RunResult> {
+  private async execute(
+    lc: LoadedConnector,
+    stream: string,
+    body: (ctx: SyncContext<unknown>) => Promise<void>,
+    ctxNow?: Date,
+    cursorScope = stream,
+  ): Promise<RunResult> {
     const { state, sinks, redactor, clock } = this.deps;
     const c = lc.connector;
     const now = clock.now();
@@ -126,10 +138,16 @@ export class Runner {
     const cursor: CursorStore = {
       async get<T>(key = DEFAULT_CURSOR) {
         if (staged.has(key)) return structuredClone(staged.get(key)) as T;
-        return state.getCursor<T>(c.id, stream, key);
+        return state.getCursor<T>(c.id, cursorScope, key);
       },
       set<T>(value: T, key = DEFAULT_CURSOR) {
         staged.set(key, structuredClone(value));
+      },
+      async checkpoint<T>(value: T, key = DEFAULT_CURSOR) {
+        if (controller.signal.aborted) throw controller.signal.reason ?? new Error('The run was aborted');
+        const v = structuredClone(value);
+        state.putCursor(c.id, cursorScope, key, v, now);
+        staged.set(key, v);
       },
     };
 
@@ -171,7 +189,9 @@ export class Runner {
       } catch (e) {
         throw new Crash(e);
       }
-      state.commitSuccess(c.id, stream, staged, now);
+      // A run aborted (shutdown, timeout) never commits, even if its body ignored the signal.
+      if (controller.signal.aborted) throw controller.signal.reason ?? new Error('The run was aborted');
+      state.commitSuccess(c.id, stream, staged, now, cursorScope);
       log.log('info', 'Run finished');
       return { connector: c.id, stream, ok: true, consecutiveFailures: 0 };
     } catch (e) {
@@ -197,6 +217,7 @@ export class Runner {
           severity: 'warn',
         },
         now,
+        this.deps.signal,
       );
     } catch (e) {
       this.deps.logger.log('warn', 'Could not post the health alert', { connector, error: this.deps.redactor.message(e) });

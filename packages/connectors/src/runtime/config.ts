@@ -3,7 +3,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensurePrivateDir, workspaceDir, writeFileAtomic } from './fs-secure.js';
+import { ensureWorkspaceDir, workspaceDir, writeFileAtomic } from './fs-secure.js';
 
 /** The largest webhook body accepted, and the smallest cap that may be configured. */
 export const MAX_WEBHOOK_BODY = 256 * 1024;
@@ -66,13 +66,21 @@ export const configPath = (dataDir: string, workspaceId: string) => join(workspa
 
 export function loadConfig(dataDir: string, workspaceId: string): SidecarConfig {
   const path = configPath(dataDir, workspaceId);
-  if (!existsSync(path)) throw new Error(`Workspace ${workspaceId} is not linked: run \`krnl-connectors link\``);
-  const cfg = parseConfig(JSON.parse(readFileSync(path, 'utf8')));
+  if (!existsSync(path)) throw new Error('This workspace is not linked: run `krnl-connectors link`');
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (e) {
+    // Never the parser's own message: it quotes the text it choked on.
+    const code = (e as NodeJS.ErrnoException)?.code;
+    throw new Error(code ? `Failed to read the workspace config (${code})` : 'The workspace config is not valid JSON');
+  }
+  const cfg = parseConfig(raw);
   if (cfg.workspaceId !== workspaceId) throw new Error('The config belongs to another workspace');
   return cfg;
 }
 
 export function saveConfig(dataDir: string, cfg: SidecarConfig): void {
-  ensurePrivateDir(workspaceDir(dataDir, cfg.workspaceId));
+  ensureWorkspaceDir(dataDir, cfg.workspaceId);
   writeFileAtomic(configPath(dataDir, cfg.workspaceId), JSON.stringify(parseConfig(cfg), null, 2) + '\n', 0o600);
 }

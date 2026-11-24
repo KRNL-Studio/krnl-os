@@ -10,6 +10,34 @@ export class BodyTooLargeError extends Error {
   }
 }
 
+/**
+ * Cancels a body without ever waiting on it for more than `ms`: a misbehaving stream whose cancel
+ * never settles cannot hold up a redirect, a retry or an error.
+ */
+export async function discardBody(res: Response, ms = 1000): Promise<void> {
+  if (!res.body) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    res.body.cancel().catch(() => {}),
+    new Promise<void>((r) => {
+      timer = setTimeout(r, ms);
+      timer.unref?.();
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+function boundedCancel(reader: ReadableStreamDefaultReader<Uint8Array>, ms = 1000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    reader.cancel().catch(() => {}),
+    new Promise<void>((r) => {
+      timer = setTimeout(r, ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function declaredTooLarge(res: Response, max: number): boolean {
   const n = Number(res.headers.get('content-length'));
   return Number.isFinite(n) && n > max;
@@ -18,7 +46,7 @@ function declaredTooLarge(res: Response, max: number): boolean {
 /** The whole body as bytes, refusing (and cancelling) it past `max`, or once `signal` aborts. */
 export async function readBodyCapped(res: Response, max = MAX_RESPONSE_BYTES, signal?: AbortSignal): Promise<Buffer> {
   if (declaredTooLarge(res, max)) {
-    await res.body?.cancel().catch(() => {});
+    await discardBody(res);
     throw new BodyTooLargeError(max);
   }
   if (!res.body) return Buffer.alloc(0);
@@ -31,7 +59,7 @@ export async function readBodyCapped(res: Response, max = MAX_RESPONSE_BYTES, si
     const fail = () => {
       // Reject first: cancelling settles the pending read (as "done"), which must not win the race.
       reject(signal.reason ?? new Error('Aborted'));
-      reader.cancel().catch(() => {});
+      void boundedCancel(reader);
     };
     if (signal.aborted) fail();
     else signal.addEventListener('abort', fail, { once: true });
@@ -42,7 +70,7 @@ export async function readBodyCapped(res: Response, max = MAX_RESPONSE_BYTES, si
     if (done) break;
     size += value.byteLength;
     if (size > max) {
-      await reader.cancel().catch(() => {});
+      await boundedCancel(reader);
       throw new BodyTooLargeError(max);
     }
     chunks.push(value);
@@ -53,7 +81,7 @@ export async function readBodyCapped(res: Response, max = MAX_RESPONSE_BYTES, si
 /** The same response, whose body errors once more than `max` bytes have been read from it. */
 export async function capResponse(res: Response, max = MAX_RESPONSE_BYTES): Promise<Response> {
   if (declaredTooLarge(res, max)) {
-    await res.body?.cancel().catch(() => {});
+    await discardBody(res);
     throw new BodyTooLargeError(max);
   }
   if (!res.body) return res;

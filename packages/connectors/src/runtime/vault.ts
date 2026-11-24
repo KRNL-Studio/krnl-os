@@ -9,7 +9,7 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensurePrivateDir, ensurePrivateFile, readPrivateFile, withFileLock, workspaceDir, writeFileAtomic } from './fs-secure.js';
+import { ensurePrivateFile, ensureWorkspaceDir, readPrivateFile, withFileLock, writeFileAtomic } from './fs-secure.js';
 import type { KeyProvider } from './keys.js';
 import type { Redactor } from './redact.js';
 
@@ -63,12 +63,12 @@ export class Vault {
     private readonly redactor?: Redactor,
   ) {
     this.path = join(dir, 'vault.json');
-    this.lockPath = join(dir, 'vault.lock');
+    // An OS-level lock (see withFileLock); `vault.lock` from earlier versions is no longer used.
+    this.lockPath = join(dir, 'vault.lock.db');
   }
 
   static async open(opts: { dataDir: string; workspaceId: string; keyProvider: KeyProvider; redactor?: Redactor }): Promise<Vault> {
-    const dir = workspaceDir(opts.dataDir, opts.workspaceId);
-    ensurePrivateDir(dir);
+    const dir = ensureWorkspaceDir(opts.dataDir, opts.workspaceId);
     const master = await opts.keyProvider.getKey();
     let vault: Vault;
     try {

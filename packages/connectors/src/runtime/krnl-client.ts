@@ -4,7 +4,7 @@
 // Retrying is safe because everything the sidecar writes is idempotent (row keys, alert keys).
 
 import type { Redactor } from './redact.js';
-import { BodyTooLargeError, MAX_RESPONSE_BYTES, readBodyCapped } from './http-body.js';
+import { BodyTooLargeError, discardBody, MAX_RESPONSE_BYTES, readBodyCapped } from './http-body.js';
 import { backoffMs, realSleep, retryAfterMs, type Sleep } from './retry.js';
 
 export class KrnlError extends Error {
@@ -87,7 +87,7 @@ export class KrnlClient {
           redirect: 'manual',
         });
         if (res.status >= 300 && res.status < 400) {
-          await res.body?.cancel().catch(() => {});
+          await discardBody(res);
           throw new KrnlError('redirect', `${action}: krnl-serve answered with a redirect (${res.status}); check the KRNL URL`, res.status);
         }
         // Read inside the same deadline and retry: a stalled or oversized body is a failed attempt.

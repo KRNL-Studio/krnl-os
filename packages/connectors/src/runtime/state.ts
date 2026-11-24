@@ -3,13 +3,13 @@
 // only — cursors, stream health, the webhook spool and posted alert keys — and never a secret:
 // cursors and payloads are scrubbed field by field before they are written, errors are scrubbed,
 // and webhook event ids and alert keys are stored only as SHA-256 hashes. Deleting it is safe; the
-// next sync replays idempotently.
+// next sync replays idempotently. Upgrading never deletes it: older files are migrated in place.
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ensurePrivateDir, ensurePrivateFile, workspaceDir } from './fs-secure.js';
+import { ensurePrivateFile, ensureWorkspaceDir } from './fs-secure.js';
 import type { Redactor } from './redact.js';
 
 export interface StreamRun {
@@ -35,8 +35,7 @@ export interface SpooledEvent {
   payload: unknown;
 }
 
-const SCHEMA_VERSION = 2;
-const TABLES = ['cursors', 'stream_runs', 'webhook_events', 'alerts_posted'];
+export const SCHEMA_VERSION = 3;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS cursors (
   connector TEXT NOT NULL, stream TEXT NOT NULL, key TEXT NOT NULL,
@@ -55,6 +54,7 @@ CREATE TABLE IF NOT EXISTS webhook_events (
   received_at TEXT NOT NULL, processed_at TEXT, failed_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT, last_error TEXT,
   payload_json TEXT NOT NULL,
+  claimed_by TEXT, claimed_until TEXT,
   UNIQUE (endpoint_id, event_key)
 );
 CREATE INDEX IF NOT EXISTS webhook_events_due ON webhook_events (processed_at, failed_at, next_retry_at);
@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS alerts_posted (
   alert_hash TEXT PRIMARY KEY, message_id TEXT, posted_at TEXT NOT NULL
 );
 `;
+
+/** How long a claimed webhook event stays claimed: longer than any run may take. */
+export const EVENT_LEASE_MS = 15 * 60_000;
+
+/** A message id worth keeping: short, plain, and nothing the scrubber would touch. */
+function safeMessageId(id: unknown, redactor: Redactor): string | null {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(id)) return null;
+  return redactor.scrub(id) === id ? id : null;
+}
 
 const iso = (d: Date) => d.toISOString();
 const date = (s: unknown) => (typeof s === 'string' ? new Date(s) : null);
@@ -75,22 +84,89 @@ export class StateStore {
   private closed = false;
 
   constructor(opts: { dataDir: string; workspaceId: string; redactor: Redactor }) {
-    const dir = workspaceDir(opts.dataDir, opts.workspaceId);
-    ensurePrivateDir(dir);
+    const dir = ensureWorkspaceDir(opts.dataDir, opts.workspaceId);
     this.path = join(dir, 'state.db');
     this.redactor = opts.redactor;
     for (const side of ['-wal', '-shm']) if (existsSync(this.path + side)) ensurePrivateFile(this.path + side);
     ensurePrivateFile(this.path);
     this.db = new DatabaseSync(this.path);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
-    const version = Number((this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
-    if (version !== SCHEMA_VERSION) {
-      // A cache from another version is rebuilt rather than migrated: sinks are idempotent.
-      for (const t of TABLES) this.db.exec(`DROP TABLE IF EXISTS ${t}`);
-      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-    }
-    this.db.exec(SCHEMA);
+    // secure_delete: freed pages are zeroed, so nothing removed (or migrated away) lingers on disk.
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;');
+    this.migrate();
     for (const side of ['-wal', '-shm']) if (existsSync(this.path + side)) ensurePrivateFile(this.path + side);
+  }
+
+  /**
+   * Brings an older state.db up to SCHEMA_VERSION in one transaction, keeping everything in it: a
+   * webhook delivery acknowledged with 200 is never thrown away, nor a cursor or a posted alert.
+   * Round 1 files (unversioned) kept event ids and alert keys in plain text; they are hashed here.
+   * A file from a newer version is refused rather than touched.
+   */
+  private migrate(): void {
+    const db = this.db;
+    const version = () => Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+    if (version() === SCHEMA_VERSION) return void db.exec(SCHEMA);
+    let rebuilt = false;
+    this.tx(() => {
+      const v = version(); // read again under the write lock: another process may have migrated
+      if (v === SCHEMA_VERSION) return;
+      if (v > SCHEMA_VERSION) throw new Error('state.db was written by a newer version of krnl-connectors');
+      const columns = (t: string) => new Set((db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name));
+      const events = columns('webhook_events');
+      if (events.has('event_id')) {
+        // Round 1: plain-text event ids and no backoff/failure columns. Rebuild, hashing the ids.
+        db.exec('ALTER TABLE webhook_events RENAME TO webhook_events_v1');
+        db.exec(SCHEMA);
+        const put = db.prepare(
+          'INSERT OR IGNORE INTO webhook_events (endpoint_id, event_key, received_at, processed_at, attempts, last_error, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        );
+        for (const r of db.prepare('SELECT * FROM webhook_events_v1 ORDER BY rowid').all() as Record<string, unknown>[]) {
+          put.run(
+            r.endpoint_id as string,
+            sha256(String(r.event_id)),
+            r.received_at as string,
+            (r.processed_at as string | null) ?? null,
+            Number(r.attempts ?? 0),
+            r.last_error == null ? null : this.redactor.scrub(String(r.last_error)).slice(0, 2000),
+            this.redactor.scrub(String(r.payload_json)),
+          );
+        }
+        db.exec('DROP TABLE webhook_events_v1');
+        rebuilt = true;
+      } else if (events.size > 0) {
+        for (const col of ['failed_at', 'next_retry_at', 'claimed_by', 'claimed_until']) {
+          if (!events.has(col)) db.exec(`ALTER TABLE webhook_events ADD COLUMN ${col} TEXT`);
+        }
+      }
+      const alerts = columns('alerts_posted');
+      if (alerts.has('alert_key')) {
+        db.exec('ALTER TABLE alerts_posted RENAME TO alerts_posted_v1');
+        db.exec(SCHEMA);
+        const put = db.prepare('INSERT OR IGNORE INTO alerts_posted (alert_hash, message_id, posted_at) VALUES (?, ?, ?)');
+        for (const r of db.prepare('SELECT * FROM alerts_posted_v1').all() as Record<string, unknown>[]) {
+          put.run(sha256(String(r.alert_key)), safeMessageId(r.message_id, this.redactor), r.posted_at as string);
+        }
+        db.exec('DROP TABLE alerts_posted_v1');
+        rebuilt = true;
+      }
+      db.exec(SCHEMA);
+      // Message ids were once stored verbatim: keep only the ones that are plainly ids.
+      for (const r of db.prepare('SELECT alert_hash, message_id FROM alerts_posted WHERE message_id IS NOT NULL').all() as { alert_hash: string; message_id: string }[]) {
+        const safe = safeMessageId(r.message_id, this.redactor);
+        if (safe !== r.message_id) db.prepare('UPDATE alerts_posted SET message_id = ? WHERE alert_hash = ?').run(safe, r.alert_hash);
+      }
+      // Webhook ordering moved from one cursor per endpoint to one per connector (per row key).
+      db.exec(
+        "INSERT INTO cursors (connector, stream, key, value_json, updated_at) SELECT connector, 'webhook', key, MAX(value_json), MAX(updated_at) " +
+          "FROM cursors WHERE stream LIKE 'webhook:%' AND key LIKE 'last:%' GROUP BY connector, key ON CONFLICT (connector, stream, key) DO NOTHING",
+      );
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
+    if (rebuilt) {
+      // The plain-text Round 1 rows are gone from the tables; make sure they are gone from the file.
+      db.exec('VACUUM');
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    }
   }
 
   /** SQLite's `synchronous` level for this connection (2 = FULL). */
@@ -122,14 +198,24 @@ export class StateStore {
     return row ? (JSON.parse(row.value_json) as T) : undefined;
   }
 
+  /** Writes one cursor now, outside any run's commit (a connector's checkpoint). */
+  putCursor(connector: string, stream: string, key: string, value: unknown, at: Date): void {
+    this.db
+      .prepare(
+        'INSERT INTO cursors (connector, stream, key, value_json, updated_at) VALUES (?, ?, ?, ?, ?) ' +
+          'ON CONFLICT (connector, stream, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
+      )
+      .run(connector, stream, this.cursorKey(key), this.redactor.stringify(value), iso(at));
+  }
+
   /** Commits staged cursors and records the success, in one transaction. */
-  commitSuccess(connector: string, stream: string, cursors: Map<string, unknown>, at: Date): void {
+  commitSuccess(connector: string, stream: string, cursors: Map<string, unknown>, at: Date, cursorScope = stream): void {
     const put = this.db.prepare(
       'INSERT INTO cursors (connector, stream, key, value_json, updated_at) VALUES (?, ?, ?, ?, ?) ' +
         'ON CONFLICT (connector, stream, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
     );
     this.tx(() => {
-      for (const [key, value] of cursors) put.run(connector, stream, this.cursorKey(key), this.redactor.stringify(value), iso(at));
+      for (const [key, value] of cursors) put.run(connector, cursorScope, this.cursorKey(key), this.redactor.stringify(value), iso(at));
       this.db
         .prepare(
           'INSERT INTO stream_runs (connector, stream, last_success_at, last_attempt_at, consecutive_failures, next_retry_at, last_error) ' +
@@ -183,6 +269,7 @@ export class StateStore {
       changed += Number(this.db.prepare('UPDATE stream_runs SET last_success_at = ? WHERE last_success_at > ?').run(n, n).changes);
       changed += Number(this.db.prepare('UPDATE stream_runs SET next_retry_at = ? WHERE next_retry_at > ?').run(cap, cap).changes);
       changed += Number(this.db.prepare('UPDATE webhook_events SET next_retry_at = ? WHERE next_retry_at > ?').run(cap, cap).changes);
+      changed += Number(this.db.prepare('UPDATE webhook_events SET claimed_until = ? WHERE claimed_until > ?').run(cap, cap).changes);
     });
     return changed;
   }
@@ -211,15 +298,32 @@ export class StateStore {
     };
   }
 
-  /** Unprocessed, not failed, due by `now`, after `afterRowid` — one page, oldest first. */
+  /** Unprocessed, not failed, unclaimed (or its claim expired), due by `now`, after `afterRowid` — one page, oldest first. */
   dueEvents(now: Date, afterRowid = 0, limit = 100): SpooledEvent[] {
+    const n = iso(now);
     const rows = this.db
       .prepare(
         'SELECT rowid, * FROM webhook_events WHERE processed_at IS NULL AND failed_at IS NULL AND (next_retry_at IS NULL OR next_retry_at <= ?) ' +
-          'AND rowid > ? ORDER BY rowid LIMIT ?',
+          'AND (claimed_until IS NULL OR claimed_until <= ?) AND rowid > ? ORDER BY rowid LIMIT ?',
       )
-      .all(iso(now), afterRowid, limit) as Record<string, unknown>[];
+      .all(n, n, afterRowid, limit) as Record<string, unknown>[];
     return rows.map((r) => this.event(r));
+  }
+
+  /**
+   * Claims one event for `owner` until `now + leaseMs`, atomically: only if it is still unprocessed,
+   * not failed, due, and unclaimed (or its claim expired). Returns the claimed event, or null when
+   * another worker — this process or another — has it. A crashed worker's claim simply expires.
+   */
+  claimEvent(rowid: number, owner: string, now: Date, leaseMs = EVENT_LEASE_MS): SpooledEvent | null {
+    const n = iso(now);
+    const r = this.db
+      .prepare(
+        'UPDATE webhook_events SET claimed_by = ?, claimed_until = ? WHERE rowid = ? AND processed_at IS NULL AND failed_at IS NULL ' +
+          'AND (next_retry_at IS NULL OR next_retry_at <= ?) AND (claimed_until IS NULL OR claimed_until <= ?) RETURNING rowid, *',
+      )
+      .get(owner, iso(new Date(now.getTime() + leaseMs)), rowid, n, n) as Record<string, unknown> | undefined;
+    return r ? this.event(r) : null;
   }
 
   /** Every event still waiting (due or backing off), oldest first. */
@@ -244,25 +348,35 @@ export class StateStore {
     return { pending: Number(r.pending ?? 0), failed: Number(r.failed ?? 0), processed: Number(r.processed ?? 0) };
   }
 
-  markEventProcessed(rowid: number, at: Date): void {
-    this.db.prepare('UPDATE webhook_events SET processed_at = ?, next_retry_at = NULL, last_error = NULL WHERE rowid = ?').run(iso(at), rowid);
-  }
-
-  /** Counts a failed attempt. Past `maxAttempts` the event is marked failed (replayable). */
-  recordEventFailure(rowid: number, error: string, now: Date, nextRetryAt: Date, maxAttempts: number): { attempts: number; failed: boolean } {
-    this.db
+  /** Marks a claimed event processed. False (and nothing changed) when `owner` no longer holds the claim. */
+  markEventProcessed(rowid: number, owner: string, at: Date): boolean {
+    const r = this.db
       .prepare(
-        'UPDATE webhook_events SET attempts = attempts + 1, last_error = ?, next_retry_at = ?, ' +
-          'failed_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE NULL END WHERE rowid = ?',
+        'UPDATE webhook_events SET processed_at = ?, next_retry_at = NULL, last_error = NULL, claimed_by = NULL, claimed_until = NULL ' +
+          'WHERE rowid = ? AND claimed_by = ? AND processed_at IS NULL',
       )
-      .run(this.redactor.scrub(error).slice(0, 2000), iso(nextRetryAt), maxAttempts, iso(now), rowid);
-    const r = this.db.prepare('SELECT attempts, failed_at FROM webhook_events WHERE rowid = ?').get(rowid) as { attempts: number; failed_at: string | null };
-    return { attempts: Number(r.attempts), failed: r.failed_at !== null };
+      .run(iso(at), rowid, owner);
+    return Number(r.changes) === 1;
   }
 
-  /** Puts failed events back in the queue. Returns how many. */
+  /**
+   * Counts a failed attempt of a claimed event and releases the claim. Past `maxAttempts` the event
+   * is marked failed (replayable). Null (and nothing changed) when `owner` no longer holds the claim,
+   * so a slow worker can never undo what another worker finished.
+   */
+  recordEventFailure(rowid: number, owner: string, error: string, now: Date, nextRetryAt: Date, maxAttempts: number): { attempts: number; failed: boolean } | null {
+    const r = this.db
+      .prepare(
+        'UPDATE webhook_events SET attempts = attempts + 1, last_error = ?, next_retry_at = ?, claimed_by = NULL, claimed_until = NULL, ' +
+          'failed_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE NULL END WHERE rowid = ? AND claimed_by = ? AND processed_at IS NULL RETURNING attempts, failed_at',
+      )
+      .get(this.redactor.scrub(error).slice(0, 2000), iso(nextRetryAt), maxAttempts, iso(now), rowid, owner) as { attempts: number; failed_at: string | null } | undefined;
+    return r ? { attempts: Number(r.attempts), failed: r.failed_at !== null } : null;
+  }
+
+  /** Puts failed events back in the queue (due now, unclaimed). Returns how many. */
   replayFailedEvents(endpointId?: string): number {
-    const sql = 'UPDATE webhook_events SET failed_at = NULL, attempts = 0, next_retry_at = NULL WHERE failed_at IS NOT NULL';
+    const sql = 'UPDATE webhook_events SET failed_at = NULL, attempts = 0, next_retry_at = NULL, claimed_by = NULL, claimed_until = NULL WHERE failed_at IS NOT NULL';
     const r = endpointId ? this.db.prepare(sql + ' AND endpoint_id = ?').run(endpointId) : this.db.prepare(sql).run();
     return Number(r.changes);
   }
@@ -280,8 +394,15 @@ export class StateStore {
     return this.db.prepare('SELECT 1 FROM alerts_posted WHERE alert_hash = ?').get(sha256(key)) !== undefined;
   }
 
+  /** Records a posted alert by its key's hash; the message id only if it is plainly an id (never anything secret-bearing). */
   recordAlert(key: string, messageId: string | null, at: Date): void {
-    this.db.prepare('INSERT OR IGNORE INTO alerts_posted (alert_hash, message_id, posted_at) VALUES (?, ?, ?)').run(sha256(key), messageId, iso(at));
+    this.db.prepare('INSERT OR IGNORE INTO alerts_posted (alert_hash, message_id, posted_at) VALUES (?, ?, ?)').run(sha256(key), safeMessageId(messageId, this.redactor), iso(at));
+  }
+
+  /** The stored message id of a posted alert (tests and diagnostics). */
+  alertMessageId(key: string): string | null | undefined {
+    const r = this.db.prepare('SELECT message_id FROM alerts_posted WHERE alert_hash = ?').get(sha256(key)) as { message_id: string | null } | undefined;
+    return r?.message_id;
   }
 
   private tx(fn: () => void): void {

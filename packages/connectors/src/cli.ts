@@ -39,6 +39,29 @@ export interface CliIO {
 
 class UsageError extends Error {}
 
+/**
+ * What the CLI may print for an error. Usage errors are fixed text already. File-system errors and
+ * JSON syntax errors are reduced to a fixed sentence (they quote paths and file contents), and any
+ * other message has every argument value removed — a secret pasted into the wrong place, or a path
+ * typed on the command line, is never printed back.
+ */
+export function safeErrorMessage(e: unknown, argv: readonly string[]): string {
+  if (e instanceof UsageError) return e.message;
+  const code = (e as NodeJS.ErrnoException)?.code;
+  if (typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) && code !== 'ERR_SQLITE_ERROR') return `A file or directory could not be used (${code})`;
+  if (e instanceof SyntaxError) return 'A file is not valid JSON';
+  let message = e instanceof Error ? e.message : 'Unknown error';
+  const values = new Set<string>();
+  for (const a of argv) {
+    const v = a.startsWith('--') ? a.split(/=(.*)/s, 2)[1] : a;
+    if (v && v.length >= 3 && !COMMAND_WORDS.has(v)) values.add(v);
+  }
+  for (const v of [...values].sort((a, b) => b.length - a.length)) message = message.split(v).join('[argument]');
+  return message;
+}
+
+const COMMAND_WORDS = new Set(['link', 'secret', 'set', 'run', 'sync', 'status', 'events', 'replay']);
+
 const MAX_SECRET = 16 * 1024;
 const BOOLEAN_FLAGS = new Set(['once', 'help']);
 const VALUE_FLAGS = new Set(['data-dir', 'workspace', 'url', 'owner', 'project', 'config', 'endpoint']);
@@ -171,8 +194,7 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
         throw new UsageError('Unknown command');
     }
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    io.stderr.write(`krnl-connectors: ${message}\n`);
+    io.stderr.write(`krnl-connectors: ${safeErrorMessage(e, argv)}\n`);
     if (e instanceof UsageError) {
       io.stderr.write(USAGE);
       return 2;
@@ -187,7 +209,7 @@ async function link(rest: string[], flags: Map<string, string | true>, io: CliIO
   const { dataDir, workspaceId } = where(flags, io.env);
   const url = flags.get('url') as string | undefined;
   const existing: Partial<SidecarConfig> = existsSync(configPath(dataDir, workspaceId)) ? loadConfig(dataDir, workspaceId) : {};
-  const extra = flags.get('config') ? (JSON.parse(readFileSync(flags.get('config') as string, 'utf8')) as Partial<SidecarConfig>) : {};
+  const extra = flags.get('config') ? readConfigFile(flags.get('config') as string) : {};
   const krnlUrl = url ?? extra.krnlUrl ?? existing.krnlUrl;
   if (!krnlUrl) throw new UsageError('link needs --url <krnl url>');
   agentEndpoint(krnlUrl);
@@ -210,6 +232,24 @@ async function link(rest: string[], flags: Map<string, string | true>, io: CliIO
   saveConfig(dataDir, cfg);
   io.stdout.write(`Linked workspace ${workspaceId} to ${new URL(krnlUrl).origin}\n`);
   return 0;
+}
+
+/** A `--config` file, with fixed errors that never repeat its path or its contents. */
+function readConfigFile(path: string): Partial<SidecarConfig> {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (e) {
+    throw new UsageError(`Failed to read the --config file (${(e as NodeJS.ErrnoException)?.code ?? 'error'})`);
+  }
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    throw new UsageError('The --config file is not valid JSON');
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new UsageError('The --config file must hold a JSON object');
+  return v as Partial<SidecarConfig>;
 }
 
 async function secret(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
@@ -241,11 +281,15 @@ async function run(rest: string[], flags: Map<string, string | true>, io: CliIO)
   if (rest.length) throw new UsageError('run takes no arguments');
   const { dataDir, workspaceId } = where(flags, io.env);
   const sidecar = await openSidecar(io, dataDir, workspaceId);
-  const { webhook, admin } = await sidecar.start();
-  io.stdout.write(`Webhooks on ${webhook.address}:${webhook.port}, admin on 127.0.0.1:${admin.port}\n`);
-  await (io.untilStopped ?? signalled)();
-  await sidecar.close();
-  return 0;
+  // Whatever happens after opening — a port in use, a signal — the vault and state.db are closed.
+  try {
+    const { webhook, admin } = await sidecar.start();
+    io.stdout.write(`Webhooks on ${webhook.address}:${webhook.port}, admin on 127.0.0.1:${admin.port}\n`);
+    await (io.untilStopped ?? signalled)();
+    return 0;
+  } finally {
+    await sidecar.close();
+  }
 }
 
 function signalled(): Promise<void> {

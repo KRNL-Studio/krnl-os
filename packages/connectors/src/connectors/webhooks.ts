@@ -5,7 +5,9 @@
 // Presets:
 //   vercel-spend — Vercel spend management. `x-vercel-signature` is the hex HMAC of the raw body
 //                  (SHA-1, or SHA-256 when the hex is 64 long); the payload carries currentSpend,
-//                  budgetAmount and teamId, in US dollars.
+//                  budgetAmount and teamId, in US dollars. The signed body's `id` identifies the
+//                  delivery and its `createdAt` orders it; a budget scope (budgetId, projectId or
+//                  scope) gets a row of its own, so budgets of one team never overwrite each other.
 //   generic      — any sender: the signature header, algorithm, encoding and optional prefix
 //                  (`sha256=`) are configured, and dot-paths say where provider, account, mtd, cap,
 //                  month (or a timestamp) and the event id are in the JSON.
@@ -15,7 +17,8 @@
 // same threshold payload in a later billing cycle is a new event, while a redelivery is not.
 // The billing month comes from the payload when it says, else from when the event was received
 // (`ctx.now` in a handler) — never from when it happens to be processed. An event older than the
-// newest one already applied to a row is ignored, so retries cannot roll spend back.
+// newest one already applied to a row is ignored, so retries cannot roll spend back — the newest
+// time is kept per row key for the whole connector, so two endpoints feeding one row are ordered too.
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { defineConnector, type Cell, type Connector, type RawRequest, type SyncContext, type WebhookHandler } from '../sdk.js';
@@ -157,7 +160,7 @@ function timeOf(v: unknown): Date | null {
 
 /**
  * Upserts `row` unless an event newer than `eventAt` was already applied to it. The newest applied
- * event time is kept in the endpoint's cursor, per row key.
+ * event time is kept per row key in the cursor namespace all of the connector's endpoints share.
  */
 async function upsertMonotonic(ctx: SyncContext<WebhooksConfig>, row: { key: string } & Record<string, Cell>, eventAt: Date): Promise<boolean> {
   const cursorKey = `last:${row.key}`;
@@ -191,6 +194,31 @@ export function meteredFromSpend(
   return row;
 }
 
+const VERCEL_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
+
+function parsedBody(req: RawRequest): Record<string, unknown> | null {
+  try {
+    const v = JSON.parse(req.rawBody.toString('utf8'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The event time Vercel signed (`createdAt`), if it is plausible: after 2015, at most a day ahead of `now`. */
+export function vercelEventTime(root: Record<string, unknown>, now: Date): Date | null {
+  const t = timeOf(root.createdAt);
+  if (!t || Number.isNaN(t.getTime())) return null;
+  return t.getTime() > Date.UTC(2015, 0, 1) && t.getTime() <= now.getTime() + 86_400_000 ? t : null;
+}
+
+/** The Vercel account a spend belongs to: the team, plus the budget scope when the payload names one. */
+export function vercelAccount(ep: VercelEndpoint, p: Record<string, unknown>): string {
+  const base = ep.account ?? (typeof p.teamId === 'string' && p.teamId ? p.teamId : 'default');
+  const scope = [p.budgetId, p.projectId, p.scope].find((v) => typeof v === 'string' && v.trim()) as string | undefined;
+  return scope ? `${base}/${scope.trim().slice(0, 100)}` : base;
+}
+
 export function vercelSpendHandler(ep: VercelEndpoint): WebhookHandler<WebhooksConfig> {
   return {
     async verify(req, secret) {
@@ -202,7 +230,14 @@ export function vercelSpendHandler(ep: VercelEndpoint): WebhookHandler<WebhooksC
       const expected = createHmac(algorithm, await secret(ep.secret)).update(req.rawBody).digest();
       return sameSignature(expected, received);
     },
-    eventId: (req) => deliveryId(ep, req) ?? bodyHash(req),
+    eventId(req) {
+      const header = deliveryId(ep, req);
+      if (header) return header;
+      // Vercel puts the delivery's id in the signed body.
+      const id = parsedBody(req)?.id;
+      if (typeof id === 'string' && VERCEL_ID.test(id)) return `id:${id}`;
+      return bodyHash(req);
+    },
     async handle(event, ctx) {
       const root = obj(event, 'Vercel payload');
       const p = root.payload && typeof root.payload === 'object' ? (root.payload as Record<string, unknown>) : root;
@@ -213,9 +248,12 @@ export function vercelSpendHandler(ep: VercelEndpoint): WebhookHandler<WebhooksC
         ctx.log('Vercel event without currentSpend: nothing to record', { endpoint: ep.id, type: typeof root.type === 'string' ? root.type.slice(0, 40) : null });
         return;
       }
-      const account = ep.account ?? (typeof p.teamId === 'string' && p.teamId ? p.teamId : 'default');
-      const row = meteredFromSpend(ep, ctx.now, { provider: 'Vercel', account, mtd, cap: num(p.budgetAmount) });
-      if (await upsertMonotonic(ctx, row, ctx.now)) ctx.log('Recorded Vercel spend', { endpoint: ep.id, account, threshold: num(p.thresholdPercent) });
+      const account = vercelAccount(ep, p);
+      // Ordered (and dated) by when Vercel says the event happened, else by when it was received.
+      const eventAt = vercelEventTime(root, ctx.now) ?? ctx.now;
+      const row = meteredFromSpend(ep, eventAt, { provider: 'Vercel', account, mtd, cap: num(p.budgetAmount) });
+      row['Last synced'] = ctx.now.toISOString();
+      if (await upsertMonotonic(ctx, row, eventAt)) ctx.log('Recorded Vercel spend', { endpoint: ep.id, account, threshold: num(p.thresholdPercent) });
     },
   };
 }

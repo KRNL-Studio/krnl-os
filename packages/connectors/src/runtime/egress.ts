@@ -7,16 +7,20 @@
 //   between the check and the connection.
 // - Redirects are followed by hand and each hop is checked again. A cross-origin redirect is refused
 //   while the request carries credentials or a body; every redirect drops credential headers.
-// - Bounded by a timeout (which also covers reading the body) and a 10 MiB response cap; 429 and 5xx
-//   are retried, honouring Retry-After.
+// - The default transport uses its own direct agents — never Node's global agents, whatever
+//   HTTP(S)_PROXY / NODE_USE_ENV_PROXY say — so no proxy can stand between the check and the socket.
+// - Each attempt has its own deadline, which covers reading the whole body (10 MiB cap): the
+//   response handed back is already buffered, so a stalled or truncated body is a failed attempt
+//   (retried like any other) rather than a surprise for the caller. 429 and 5xx are retried,
+//   honouring Retry-After. Discarded bodies are cancelled without ever waiting on them unbounded.
 // Plain HTTP to loopback is possible only with `allowLoopbackHttp`, for tests and local setups.
 
 import { lookup as dnsLookup } from 'node:dns';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { Agent as HttpAgent, request as httpRequest, type AgentOptions } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import { Readable } from 'node:stream';
-import { capResponse, MAX_RESPONSE_BYTES } from './http-body.js';
+import { BodyTooLargeError, discardBody, MAX_RESPONSE_BYTES, readBodyCapped } from './http-body.js';
 import type { Redactor } from './redact.js';
 import { backoffMs, realSleep, retryAfterMs, type Sleep } from './retry.js';
 
@@ -121,7 +125,12 @@ export const guardedLookup: LookupFunction = (hostname, options, callback) => {
   });
 };
 
-/** fetch over node:http(s), connecting only to addresses `guardedLookup` approved. */
+// Direct agents of our own: `proxyEnv: {}` (Node ≥ 24) says "no proxy" explicitly, and on Node 22
+// a fresh agent never reads proxy variables anyway. Every socket goes through `guardedLookup`.
+const DIRECT: AgentOptions & { proxyEnv?: Record<string, string> } = { keepAlive: false, lookup: guardedLookup, proxyEnv: {} };
+export const directAgents = Object.freeze({ http: new HttpAgent(DIRECT), https: new HttpsAgent(DIRECT) });
+
+/** fetch over node:http(s) and our direct agents, connecting only to addresses `guardedLookup` approved. */
 export const pinnedFetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
   const headers: Record<string, string> = {};
@@ -130,9 +139,10 @@ export const pinnedFetch = (async (input: string | URL | Request, init: RequestI
   const body = init.body == null ? undefined : typeof init.body === 'string' ? init.body : Buffer.from(init.body as ArrayBuffer);
   const method = (init.method ?? 'GET').toUpperCase();
   return new Promise<Response>((resolve, reject) => {
-    const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(
+    const https = url.protocol === 'https:';
+    const req = (https ? httpsRequest : httpRequest)(
       url,
-      { method, headers, signal: init.signal ?? undefined, lookup: guardedLookup },
+      { method, headers, signal: init.signal ?? undefined, lookup: guardedLookup, agent: https ? directAgents.https : directAgents.http },
       (res) => {
         const h = new Headers();
         for (const [k, v] of Object.entries(res.headers)) {
@@ -236,51 +246,53 @@ export function createEgressFetch(opts: EgressOptions): typeof fetch {
   for (const h of opts.hosts) parseHostRule(h);
 
   const guarded = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
-    // The deadline starts before anything is read, the request body included.
-    const signals = [AbortSignal.timeout(timeoutMs)];
-    if (opts.signal) signals.push(opts.signal);
-    if (init.signal) signals.push(init.signal);
-    const signal = AbortSignal.any(signals);
+    const outer = [opts.signal, init.signal].filter((s): s is AbortSignal => !!s);
+    const caller = outer.length ? AbortSignal.any(outer) : new AbortController().signal;
+    const attemptSignal = () => AbortSignal.any([AbortSignal.timeout(timeoutMs), ...outer]);
 
     const req = input instanceof Request ? input : null;
     let url = checkUrl(req ? req.url : input instanceof URL ? input : String(input), opts.hosts, opts.allowLoopbackHttp);
     let method = (init.method ?? req?.method ?? 'GET').toUpperCase();
     let headers = new Headers(init.headers ?? req?.headers);
-    let body: BodyInit | undefined = init.body ?? (req && method !== 'GET' && method !== 'HEAD' ? await raced(req.arrayBuffer(), signal) : undefined);
+    // The deadline starts before anything is read, the request body included.
+    let body: BodyInit | undefined = init.body ?? (req && method !== 'GET' && method !== 'HEAD' ? await raced(req.arrayBuffer(), attemptSignal()) : undefined);
     if (body && typeof (body as ReadableStream).getReader === 'function') {
       throw new EgressError('Streaming request bodies are not supported');
     }
     const loopbackMode = () => !!opts.allowLoopbackHttp && LOOPBACK_NAMES.has(url.hostname);
+    const retryable = () => SAFE_METHODS.has(method);
 
     let redirects = 0;
     for (let attempt = 0; ; attempt++) {
+      const signal = attemptSignal();
       let res: Response;
       try {
         if (!loopbackMode()) await raced(assertPublic(url, resolve), signal);
         res = await doFetch(url, { ...init, method, headers, body, signal, redirect: 'manual' });
       } catch (e) {
         if (e instanceof EgressError) throw e;
-        if (signal.aborted) throw new EgressError(`Request to ${url.host} timed out or was aborted`);
+        if (caller.aborted) throw new EgressError(`Request to ${url.host} was aborted`);
         if ((e as { code?: string })?.code === 'EBLOCKED' || (e as { cause?: { code?: string } })?.cause?.code === 'EBLOCKED') {
           throw new EgressError(`${url.hostname} resolves to an address connectors may not reach`);
         }
-        if (attempt < maxRetries && SAFE_METHODS.has(method)) {
-          await sleep(backoffMs(attempt, 500, 10_000, opts.random), signal);
+        if (attempt < maxRetries && retryable()) {
+          await sleep(backoffMs(attempt, 500, 10_000, opts.random), caller);
           continue;
         }
+        if (signal.aborted) throw new EgressError(`Request to ${url.host} timed out`);
         throw new EgressError(`Request to ${url.host} failed: ${opts.redactor.message(e)}`);
       }
       if (res.status >= 300 && res.status < 400 && res.headers.has('location')) {
-        await res.body?.cancel().catch(() => {});
+        await discardBody(res);
         if (++redirects > maxRedirects) throw new EgressError('Too many redirects');
         const next = checkUrl(new URL(res.headers.get('location')!, url), opts.hosts, opts.allowLoopbackHttp);
-        const switchesToGet = res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST');
-        const sendsBody = body !== undefined && !switchesToGet && method !== 'GET' && method !== 'HEAD';
-        if (next.origin !== url.origin && (hasCredentials(headers) || sendsBody)) {
+        // Judged on the request as sent, before any 301/302/303 turns it into a GET.
+        const hadBody = body !== undefined && method !== 'GET' && method !== 'HEAD';
+        if (next.origin !== url.origin && (hasCredentials(headers) || hadBody)) {
           throw new EgressError(`Refusing a redirect to ${next.host} with credentials or a body`);
         }
         headers = stripCredentials(headers);
-        if (switchesToGet) {
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
           method = 'GET';
           body = undefined;
         }
@@ -288,15 +300,29 @@ export function createEgressFetch(opts: EgressOptions): typeof fetch {
         attempt = -1;
         continue;
       }
-      if (RETRY_STATUS.has(res.status) && attempt < maxRetries && (res.status === 429 || SAFE_METHODS.has(method))) {
+      if (RETRY_STATUS.has(res.status) && attempt < maxRetries && (res.status === 429 || retryable())) {
         const asked = retryAfterMs(res.headers.get('retry-after'));
         if (!(asked !== null && asked > maxWait)) {
-          await res.body?.cancel().catch(() => {});
-          await sleep(asked ?? backoffMs(attempt, 500, 30_000, opts.random), signal);
+          await discardBody(res);
+          await sleep(asked ?? backoffMs(attempt, 500, 30_000, opts.random), caller);
           continue;
         }
       }
-      return capResponse(res, maxBytes);
+      // The whole body, inside this attempt's deadline and the byte cap.
+      let bytes: Buffer;
+      try {
+        bytes = await readBodyCapped(res, maxBytes, signal);
+      } catch (e) {
+        if (e instanceof BodyTooLargeError) throw e;
+        if (caller.aborted) throw new EgressError(`Request to ${url.host} was aborted`);
+        if (attempt < maxRetries && retryable()) {
+          await sleep(backoffMs(attempt, 500, 10_000, opts.random), caller);
+          continue;
+        }
+        throw new EgressError(`Reading the response from ${url.host} ${signal.aborted ? 'timed out' : 'failed'}`);
+      }
+      const nullBody = method === 'HEAD' || [101, 103, 204, 205, 304].includes(res.status);
+      return new Response(nullBody ? null : new Uint8Array(bytes), { status: res.status, statusText: res.statusText, headers: res.headers });
     }
   };
   return guarded as typeof fetch;

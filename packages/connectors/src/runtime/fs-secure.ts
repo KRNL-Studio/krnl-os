@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 export class InsecurePathError extends Error {
   constructor(message: string) {
@@ -9,13 +10,44 @@ export class InsecurePathError extends Error {
   }
 }
 
-/** Creates `dir` (and parents) and makes sure the directory itself is real and private (0700). */
-export function ensurePrivateDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+function plainDir(dir: string): void {
   const st = lstatSync(dir);
   // Never chmod through a symlink: whatever it points at is not ours to loosen or tighten.
-  if (st.isSymbolicLink() || !st.isDirectory()) throw new InsecurePathError(`${dir} is not a plain directory`);
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new InsecurePathError('A directory on the data path is not a plain directory');
   if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+}
+
+/**
+ * Creates `dir` and makes it private (0700). With `root` (the trusted data directory), every
+ * component from just below `root` down to `dir` is created one at a time and checked: none may be a
+ * symlink, so no ancestor can redirect the vault or the cache elsewhere.
+ */
+export function ensurePrivateDir(dir: string, root?: string): void {
+  if (root === undefined) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return plainDir(dir);
+  }
+  const base = resolve(root);
+  const rel = relative(base, resolve(dir));
+  if (rel.startsWith('..') || rel === '' || rel.split(sep).includes('..')) throw new InsecurePathError('A directory is outside the data directory');
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  let cur = base;
+  for (const part of rel.split(sep)) {
+    cur = join(cur, part);
+    try {
+      mkdirSync(cur, { mode: 0o700 });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+    plainDir(cur);
+  }
+}
+
+/** The workspace directory, created private with every component below `dataDir` checked. */
+export function ensureWorkspaceDir(dataDir: string, workspaceId: string): string {
+  const dir = workspaceDir(dataDir, workspaceId);
+  ensurePrivateDir(dir, dataDir);
+  return dir;
 }
 
 /** Makes sure `path` is a regular file (never a symlink) of mode 0600, creating it if absent. */
@@ -30,7 +62,7 @@ export function ensurePrivateFile(path: string): void {
     }
   }
   const st = lstatSync(path);
-  if (st.isSymbolicLink() || !st.isFile()) throw new InsecurePathError(`${path} is not a regular file`);
+  if (st.isSymbolicLink() || !st.isFile()) throw new InsecurePathError('A file on the data path is not a regular file');
   if ((st.mode & 0o077) !== 0) chmodSync(path, 0o600);
 }
 
@@ -91,49 +123,40 @@ export function workspaceDir(dataDir: string, workspaceId: string): string {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
+const isBusy = (e: unknown) => {
+  const x = e as { errcode?: number; message?: string };
+  return x?.errcode === 5 || x?.errcode === 6 || /database is locked|busy/i.test(String(x?.message));
+};
 
 /**
- * An exclusive lock between processes (the CLI, the admin listener, another sidecar): a lock file
- * created with O_CREAT|O_EXCL holding the owner's pid. A lock whose owner is gone, or that is older
- * than `staleMs`, is broken.
+ * An exclusive lock between processes (the CLI, the admin listener, another sidecar), held as an
+ * OS advisory lock: an exclusive SQLite transaction on `lockPath`. The operating system releases it
+ * when its owner exits or crashes, so there is no stale lock to detect and nothing is ever removed by
+ * path — a contender can never delete a lock another process has just taken, and a live owner is
+ * never evicted, however long it holds the lock. Waiting is asynchronous (polling with backoff).
  */
-export async function withFileLock<T>(lockPath: string, fn: () => Promise<T> | T, opts: { timeoutMs?: number; staleMs?: number } = {}): Promise<T> {
+export async function withFileLock<T>(lockPath: string, fn: () => Promise<T> | T, opts: { timeoutMs?: number } = {}): Promise<T> {
   const deadline = Date.now() + (opts.timeoutMs ?? 10_000);
-  const staleMs = opts.staleMs ?? 30_000;
-  let fd: number | null = null;
-  for (let wait = 5; fd === null; wait = Math.min(wait * 2, 200)) {
-    try {
-      fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-      writeSync(fd, `${process.pid} ${Date.now()}\n`);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      let stale = false;
-      try {
-        const [pid] = readFileSync(lockPath, 'utf8').split(' ').map(Number);
-        stale = Date.now() - statSync(lockPath).mtimeMs > staleMs || (Number.isInteger(pid) && pid! > 0 && !pidAlive(pid!));
-      } catch {
-        // Released between our open and our read: just try again.
-      }
-      if (stale) {
-        rmSync(lockPath, { force: true });
-        continue;
-      }
-      if (Date.now() > deadline) throw new Error('Timed out waiting for the vault lock');
-      await sleep(wait);
-    }
-  }
+  ensurePrivateFile(lockPath);
+  const db = new DatabaseSync(lockPath);
   try {
-    return await fn();
+    db.exec('PRAGMA busy_timeout = 0');
+    for (let wait = 5; ; wait = Math.min(wait * 2, 100)) {
+      try {
+        db.exec('BEGIN EXCLUSIVE');
+        break;
+      } catch (e) {
+        if (!isBusy(e)) throw e;
+        if (Date.now() > deadline) throw new Error('Timed out waiting for the vault lock');
+        await sleep(wait);
+      }
+    }
+    try {
+      return await fn();
+    } finally {
+      db.exec('ROLLBACK');
+    }
   } finally {
-    closeSync(fd);
-    rmSync(lockPath, { force: true });
+    db.close();
   }
 }

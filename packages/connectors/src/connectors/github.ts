@@ -6,10 +6,12 @@
 //   usage late; and a previous month never synced after its late window closed (the sidecar was
 //   offline) is fetched once more, then recorded as final in the cursor.
 // - The cursor remembers which day × product rows carried a charge, so a correction that takes one
-//   back to $0 writes 0 instead of leaving the old charge in the ledger.
+//   back to $0 writes 0 instead of leaving the old charge in the ledger. The rows about to be written
+//   are checkpointed first (a write-ahead note, durable even if the run then fails), so a charge
+//   written by a run that failed later — say on the summary — is still corrected if it disappears.
 
 import { defineConnector, type Cell, type SyncContext } from '../sdk.js';
-import { money, obj, round2 } from './util.js';
+import { discardBody, money, obj, round2 } from './util.js';
 
 export interface GithubConfig {
   owner: string;
@@ -41,6 +43,9 @@ export interface BillingCursor {
   /** `day|product` rows that carried a charge, by month. */
   charged?: Record<string, string[]>;
 }
+
+/** Cursor key of the write-ahead note: `day|product` rows a run was about to write, by month. */
+export const PENDING_CHARGED = 'pending-charged';
 
 export function parseGithubConfig(input: unknown): GithubConfig {
   const o = obj(input, 'github config');
@@ -182,13 +187,20 @@ async function fetchUsage(ctx: SyncContext<GithubConfig>, month: string, pat: st
   });
   if (!res.ok) {
     // The status only: an upstream error body can echo anything, credentials included.
-    await res.body?.cancel().catch(() => {});
+    await discardBody(res);
     const hint = res.status === 401 || res.status === 403 ? ' (check the pat secret and its billing permission)' : res.status === 404 ? ' (check owner and ownerType)' : '';
     throw new Error(`GitHub billing usage for ${month} answered ${res.status}${hint}`);
   }
-  const body = (await res.json()) as { usageItems?: unknown };
-  if (!Array.isArray(body.usageItems)) throw new Error('GitHub billing usage had no usageItems');
-  return body.usageItems as UsageItem[];
+  // Parsed by hand: a JSON SyntaxError quotes the text it choked on, which is upstream's to choose.
+  let body: unknown;
+  try {
+    body = JSON.parse(await res.text());
+  } catch {
+    throw new Error(`GitHub billing usage for ${month} was not valid JSON`);
+  }
+  const items = body && typeof body === 'object' ? (body as { usageItems?: unknown }).usageItems : undefined;
+  if (!Array.isArray(items)) throw new Error('GitHub billing usage had no usageItems');
+  return items as UsageItem[];
 }
 
 export const githubConnector = defineConnector<GithubConfig>({
@@ -202,13 +214,21 @@ export const githubConnector = defineConnector<GithubConfig>({
       async sync(ctx) {
         const pat = await ctx.secret('pat');
         const prior = (await ctx.cursor.get<BillingCursor>()) ?? {};
+        // Rows an earlier run was about to write but never confirmed: they may carry a charge.
+        const pending = { ...((await ctx.cursor.get<Record<string, string[]>>(PENDING_CHARGED)) ?? {}) };
         const charged: Record<string, string[]> = {};
         const mtd: Record<string, number> = {};
         let finalized = prior.finalized ?? null;
         for (const month of monthsToFetch(ctx.now, finalized)) {
           const groups = groupUsage(await fetchUsage(ctx, month, pat), month);
-          const ledger = ledgerRows(ctx.config, groups, prior.charged?.[month] ?? []);
-          if (ledger.length) await ctx.rows('expenses').upsert(ledger);
+          const before = [...new Set([...(prior.charged?.[month] ?? []), ...(pending[month] ?? [])])].sort();
+          const ledger = ledgerRows(ctx.config, groups, before);
+          if (ledger.length) {
+            // Write-ahead: note every charged row before writing, so no acked charge is ever forgotten.
+            pending[month] = [...new Set([...(pending[month] ?? []), ...chargedKeys(groups)])].sort();
+            await ctx.cursor.checkpoint(pending, PENDING_CHARGED);
+            await ctx.rows('expenses').upsert(ledger);
+          }
           const summary = meteredRow(ctx.config, month, ctx.now, groups);
           await ctx.rows('metered').upsert([summary]);
           charged[month] = chargedKeys(groups);
@@ -224,6 +244,8 @@ export const githubConnector = defineConnector<GithubConfig>({
           if (c) next.charged![m] = c;
         }
         ctx.cursor.set(next);
+        // Everything noted is now in `charged` (or was zeroed): the note is cleared with the commit.
+        ctx.cursor.set({}, PENDING_CHARGED);
       },
     },
   },

@@ -450,19 +450,10 @@ describe('#9 single-flight, coalesced binding, binding backoff, backward clocks'
 
 // ---------------------------------------------------------------------------------------------
 describe('#12 vault locking, key files, symlinks, key hygiene', () => {
-  it('serializes writers with a lock file, and breaks a stale one', async () => {
+  it('serializes writers with a lock (see review-round2 #11 for crash release)', async () => {
     const v = await Vault.open({ dataDir: tmp.dir, workspaceId: 'ws_test', keyProvider: keyProvider() });
-    const lock = join(wsDir(), 'vault.lock');
-    writeFileSync(lock, `${process.pid} ${Date.now()}\n`);
-    let done = false;
-    const write = v.set('a', 'one', 'value-000001').then(() => (done = true));
-    await new Promise((r) => setTimeout(r, 40));
-    expect(done).toBe(false);
-    await import('node:fs').then((fs) => fs.rmSync(lock));
-    await write;
-    expect(await v.get('a', 'one')).toBe('value-000001');
-
-    writeFileSync(lock, '999999999 0\n'); // its owner is long gone
+    // A leftover Round 1 lock file is simply not used any more.
+    writeFileSync(join(wsDir(), 'vault.lock'), `${process.pid} ${Date.now()}\n`);
     await v.set('a', 'two', 'value-000002');
     const other = await Vault.open({ dataDir: tmp.dir, workspaceId: 'ws_test', keyProvider: keyProvider() });
     await Promise.all(Array.from({ length: 10 }, (_, i) => (i % 2 ? v : other).set('many', `n${i}`, `value-${i}-padding`)));
@@ -551,7 +542,7 @@ describe('#14 body cap clamp and server limits', () => {
       expect(server.headersTimeout).toBe(10_000);
       expect(server.keepAliveTimeout).toBe(5_000);
       expect(server.maxConnections).toBe(256);
-      expect(server.maxHeadersCount).toBe(100);
+      expect(server.maxHeadersCount).toBe(0); // never truncated: too many headers is a 431 (review-round2 #13)
     }
     await sidecar.close();
   });

@@ -1,5 +1,19 @@
 // Small helpers the built-in connectors share. Kept free of runtime imports: connectors only see the SDK.
 
+/** Discards a response body without ever waiting on it for more than `ms`. */
+export async function discardBody(res: Response, ms = 1000): Promise<void> {
+  if (!res.body) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    res.body.cancel().catch(() => {}),
+    new Promise<void>((r) => {
+      timer = setTimeout(r, ms);
+      timer.unref?.();
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
 export const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 /** A key segment: lower case, with anything but letters, digits, `.`, `_` and `-` made `-`. */
