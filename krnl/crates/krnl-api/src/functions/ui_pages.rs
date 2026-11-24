@@ -909,13 +909,16 @@ pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc, include_ar
     }
     if let Some(t) = page.get("template").filter(|t| t.is_object()) {
         let mut view = super::ui_templates::template_view(ctx, r, me, t)?;
-        match super::ui_templates::page_install_key_for_viewer(
-            ctx,
-            r,
-            me,
-            page,
-            include_archived || truthy(page.get("archived")),
-        )? {
+        let include_arch = include_archived || truthy(page.get("archived"));
+        if let Some((src, install_id)) =
+            super::ui_templates::page_template_identity_for_viewer(ctx, r, me, page, include_arch)?
+        {
+            if view.get("source").is_none_or(Value::is_null) {
+                view["source"] = json!(src);
+            }
+            view["installId"] = json!(install_id);
+        }
+        match super::ui_templates::page_install_key_for_viewer(ctx, r, me, page, include_arch)? {
             Some(key) => view["installKey"] = json!(key),
             None => {
                 if let Some(obj) = view.as_object_mut() {

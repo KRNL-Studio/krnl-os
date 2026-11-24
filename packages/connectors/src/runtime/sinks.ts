@@ -756,10 +756,11 @@ export async function resolveBindings(
 const NOT_WHOLE = /^(?:template_install: )?The install of (\S+) at (\S+) is no longer whole:/;
 
 type InstallPage = {
+  _id?: unknown;
   slug?: unknown;
   archived?: unknown;
   projectId?: unknown;
-  template?: { id?: unknown; installKey?: unknown; databases?: unknown };
+  template?: { id?: unknown; source?: unknown; installKey?: unknown; installId?: unknown; pages?: unknown; databases?: unknown };
 };
 
 /** Lists visible pages in the project (including archived template installs; optionally filtered by `install_key` via index with no 500-page cap). */
@@ -809,7 +810,7 @@ async function survivorsOf(
   wantedKey: string,
   project: string | undefined,
   signal?: AbortSignal,
-): Promise<{ databases: unknown[]; templateDbIds: Set<string> }> {
+): Promise<{ databases: unknown[]; templateDbIds: Set<string>; installId: string | null }> {
   // Query directly by `install_key` via krnl-serve's `by_workspaceId_and_installKey` index so even
   // past 500 newer pages, this install's surviving databases AND `adoptedProperties` are always recovered.
   const pages = await listInstallPages(client, project, signal, wantedKey);
@@ -817,12 +818,22 @@ async function survivorsOf(
     if (!p || typeof p !== 'object' || (!project && p.projectId)) return false;
     const t = p.template;
     if (!t || t.id !== wantedId || !Array.isArray(t.databases)) return false;
+    // Never recover a custom install's page when recovering a built-in template install.
+    if (typeof t.source === 'string' && t.source !== 'builtin') return false;
     // Prefer immutable installKey; only fall back to editable slug when installKey is absent.
     return typeof t.installKey === 'string' ? t.installKey === wantedKey : p.slug === wantedKey;
   };
   const matches = pages.filter(match);
   const exact = matches.find((p) => !p.archived) ?? matches[0];
-  return { databases: exact ? (exact.template!.databases as unknown[]) : [], templateDbIds: templateOwnedIds(pages) };
+  const installId =
+    typeof exact?.template?.installId === 'string' && exact.template.installId.trim()
+      ? exact.template.installId.trim()
+      : Array.isArray(exact?.template?.pages) && typeof exact.template.pages[0] === 'string' && exact.template.pages[0].trim()
+        ? exact.template.pages[0].trim()
+        : typeof exact?._id === 'string' && exact._id.trim()
+          ? exact._id.trim()
+          : null;
+  return { databases: exact ? (exact.template!.databases as unknown[]) : [], templateDbIds: templateOwnedIds(pages), installId };
 }
 
 /**
@@ -844,6 +855,7 @@ export async function resolveInstall(
   if (opts.project) args.project = opts.project;
   let templateDbIds: Set<string> | null = null;
   let wantedKey: string | null = null;
+  let wantedInstallId: string | null = null;
   const install = async (): Promise<{ databases?: unknown }> => {
     try {
       return await client.call<{ databases?: unknown }>('template_install', args, signal);
@@ -856,6 +868,7 @@ export async function resolveInstall(
         wantedKey = notWhole[2]!;
         const recovered = await survivorsOf(client, notWhole[1]!, wantedKey, opts.project, signal);
         templateDbIds = recovered.templateDbIds;
+        wantedInstallId = recovered.installId;
         return { databases: recovered.databases };
       }
       throw e;
@@ -929,8 +942,13 @@ export async function resolveInstall(
         const id = typeof d.id === 'string' ? d.id.trim() : '';
         if (!id || knownIds.has(id)) continue;
         const ownerKey = typeof d.templateInstallKey === 'string' ? d.templateInstallKey.trim() : '';
+        const ownerInstallId = typeof d.templateInstallId === 'string' ? d.templateInstallId.trim() : '';
         const ref = typeof d.templateRef === 'string' ? d.templateRef : '';
         if (ownerKey !== wantedKey || !ref) continue;
+        // When krnl-serve reports a per-install identity (`templateInstallId`), require it to match
+        // the recovering install's `wantedInstallId` so a different install that happened to share
+        // the same `installKey` (e.g. a Phase 2B custom bundle installed at a freed slug) is never bound.
+        if (ownerInstallId && ownerInstallId !== wantedInstallId) continue;
         const target = refTarget.get(ref);
         if (target && lacking.includes(target) && !bound[target]) {
           bound[target] = id;

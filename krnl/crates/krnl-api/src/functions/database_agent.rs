@@ -724,9 +724,10 @@ pub(crate) fn database_action(
                 .into_iter()
                 .filter_map(|(from, to)| d.get(from).map(|v| (to.into(), v.clone())))
                 .collect();
-                if let Some((key, r)) = d.get("_id").and_then(Value::as_str).and_then(|id| template_owners.get(id)) {
-                    item.insert("templateInstallKey".into(), json!(key));
-                    item.entry("templateRef").or_insert_with(|| json!(r));
+                if let Some(owner) = d.get("_id").and_then(Value::as_str).and_then(|id| template_owners.get(id)) {
+                    item.insert("templateInstallKey".into(), json!(owner.install_key));
+                    item.entry("templateRef").or_insert_with(|| json!(owner.template_ref));
+                    item.insert("templateInstallId".into(), json!(owner.install_id));
                 }
                 out.push(json!(item));
             }

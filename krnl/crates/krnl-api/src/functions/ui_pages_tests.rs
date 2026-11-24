@@ -2913,6 +2913,158 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
     let c13_v2 = f13.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(c13_v2["installed"], true);
     assert_ne!(c13_v2["pages"][0]["id"], c13_page);
+
+    // 14. Round 24 P1-1: A Phase 2B custom copy of `burn-tracker@v1` with ONLY the page title
+    //     changed (persisted separately from `spec`) MUST NOT be upgraded in place as built-in.
+    let f14 = Fixture::new("ui-template-p2b-custom-page-title");
+    let t14 = f14.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let t14_orig = t14["pages"][0]["id"].as_str().unwrap().to_owned();
+    let t14_wid = t14["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let t14_spec = f14.agent("ui_page_get", json!({ "page": t14_orig }))["spec"].clone();
+    f14.w.app.store.write(|w| w.delete(Table::UiPages, &t14_orig)).unwrap();
+    let t14_page = f14.agent(
+        "ui_page_create",
+        json!({ "project": "KOB", "slug": "burn-tracker", "title": "My Custom Burn Title", "icon": "🔥", "pinned": true, "spec": t14_spec }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2b_t14_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-tracker",
+        "databases": t14["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": t14_wid, "version": 1 }]
+    });
+    f14.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_t14_record.to_string(), &t14_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err14 = f14
+        .w
+        .call(&f14.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+        .unwrap_err();
+    assert_eq!(code_and_message(err14).0, "conflict");
+    assert_eq!(f14.agent("ui_page_get", json!({ "page": t14_page }))["spec"], t14_spec);
+
+    // 15. Round 24 P2-3: Phase 2B only ever shipped `burn-tracker@v1`. A `source`-less
+    //     `burn-tracker@v2` record MUST NOT replay as the built-in template.
+    let f15 = Fixture::new("ui-template-p2b-no-v2-inference");
+    let v2_15 = f15.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    let p15 = v2_15["pages"][0]["id"].as_str().unwrap().to_owned();
+    let w15 = v2_15["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let sourceless_v2 = json!({
+        "id": "burn-tracker@v2",
+        "installKey": "burn-tracker",
+        "databases": v2_15["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": w15, "version": 1 }]
+    });
+    f15.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.template', json(?1)) where id = ?2",
+                (sourceless_v2.to_string(), &p15),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err15 = f15
+        .w
+        .call(&f15.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+        .unwrap_err();
+    assert_eq!(code_and_message(err15).0, "conflict");
+
+    // 16. Round 24 P1-2: When a renamed Phase 2B built-in `burn-tracker@v1` install and a separate
+    //     custom install created at the freed `burn-tracker` slug (with a `db_burn_metered` ref) both
+    //     resolve to `installKey: "burn-tracker"`, `ui_page_list` and `db_list` distinguish them by
+    //     `source` and stable `installId` / `templateInstallId`.
+    let f16 = Fixture::new("ui-template-p2b-install-id-isolation");
+    let bi16 = f16.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let bi16_page = bi16["pages"][0]["id"].as_str().unwrap().to_owned();
+    let bi16_exp = by_ref(&bi16, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    let bi16_wid = bi16["widgets"][0]["id"].as_str().unwrap().to_owned();
+    f16.agent("ui_page_update", json!({ "page": bi16_page, "expected_version": 1, "slug": "burn-renamed" }));
+    let custom16_db = f16.agent("db_create", json!({ "name": "Custom Metered", "project": "KOB" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let custom16_page = f16.agent(
+        "ui_page_create",
+        json!({
+            "project": "KOB", "slug": "burn-tracker", "title": "Custom Page",
+            "spec": { "specVersion": 1, "id": "custom16", "title": "Custom Page", "root": { "type": "stack", "id": "root", "children": [] } }
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f16.agent("ui_page_update", json!({ "page": custom16_page, "expected_version": 1, "slug": "custom-renamed" }));
+    let p2b_bi16 = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-renamed",
+        "databases": bi16["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": bi16_wid, "version": 1 }]
+    });
+    let p2b_custom16 = json!({
+        "id": "custom-metrics@v1",
+        "installKey": "burn-tracker",
+        "databases": [{ "ref": "db_burn_metered", "id": custom16_db }],
+        "widgets": []
+    });
+    f16.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-renamed', '$.template', json(?1)) where id = ?2",
+                (p2b_bi16.to_string(), &bi16_page),
+            )?;
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_custom16.to_string(), &custom16_page),
+            )?;
+            w.conn().execute("update uiWidgets set doc = json_set(doc, '$.archived', json('true')) where id = ?1", [&bi16_wid])?;
+            Ok(())
+        })
+        .unwrap();
+    let (code16, msg16) = code_and_message(
+        f16.w
+            .call(&f16.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err(),
+    );
+    assert_eq!(code16, "conflict");
+    assert!(msg16.contains("is no longer whole"), "got: {msg16}");
+    let pages16 =
+        f16.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }));
+    let bi_summary = pages16["pages"].as_array().unwrap().iter().find(|p| p["_id"] == bi16_page).unwrap();
+    let cu_summary = pages16["pages"].as_array().unwrap().iter().find(|p| p["_id"] == custom16_page).unwrap();
+    assert_eq!(
+        (&bi_summary["template"]["source"], &bi_summary["template"]["installId"]),
+        (&json!("builtin"), &json!(bi16_page))
+    );
+    assert_eq!(
+        (&cu_summary["template"]["source"], &cu_summary["template"]["installId"]),
+        (&json!("custom"), &json!(custom16_page))
+    );
+    let dbs16 = f16.agent("db_list", json!({ "project": "KOB" }));
+    let bi_db_row = dbs16.as_array().unwrap().iter().find(|d| d["id"] == bi16_exp).unwrap();
+    let cu_db_row = dbs16.as_array().unwrap().iter().find(|d| d["id"] == custom16_db).unwrap();
+    assert_eq!(
+        (&bi_db_row["templateInstallKey"], &bi_db_row["templateInstallId"]),
+        (&json!("burn-tracker"), &json!(bi16_page))
+    );
+    assert_eq!(
+        (&cu_db_row["templateInstallKey"], &cu_db_row["templateInstallId"]),
+        (&json!("burn-tracker"), &json!(custom16_page))
+    );
 }
 
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2

@@ -754,4 +754,82 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
       await fresh.close();
     }
   });
+
+  it('requires templateInstallId match during recovery so a different install sharing installKey and ref is never bound', async () => {
+    // Round 24 P1-2: built-in burn-tracker@v1 (`page_builtin`) and a separate custom install
+    // (`page_custom`, with ref `db_burn_metered`) both resolve to `installKey: "burn-tracker"`.
+    // Recovery must carry `installId` and never bind `db_custom_metered`.
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      fresh.intercept = (action) => {
+        if (action === 'template_install') {
+          return {
+            status: 409,
+            body: {
+              error: {
+                code: 'conflict',
+                message: 'The install of burn-tracker@v1 at burn-tracker is no longer whole: widget archived',
+              },
+            },
+          };
+        }
+        if (action === 'ui_page_list') {
+          return {
+            status: 200,
+            body: {
+              result: {
+                pages: [
+                  {
+                    _id: 'page_custom',
+                    slug: 'custom-renamed',
+                    template: {
+                      id: 'custom-metrics@v1',
+                      source: 'custom',
+                      installKey: 'burn-tracker',
+                      installId: 'page_custom',
+                      databases: [{ ref: 'db_burn_metered', id: 'db_custom_metered' }],
+                    },
+                  },
+                  {
+                    _id: 'page_builtin',
+                    slug: 'burn-renamed',
+                    template: {
+                      id: 'burn-tracker@v1',
+                      source: 'builtin',
+                      installKey: 'burn-tracker',
+                      installId: 'page_builtin',
+                      databases: [
+                        { ref: 'db_burn_expenses', id: 'db_bi_ex' },
+                        { ref: 'db_burn_subscriptions', id: 'db_bi_sub' },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        if (action === 'db_list') {
+          return {
+            status: 200,
+            body: {
+              result: [
+                { id: 'db_bi_ex', name: 'Expenses', templateInstallKey: 'burn-tracker', templateInstallId: 'page_builtin', templateRef: 'db_burn_expenses' },
+                { id: 'db_bi_sub', name: 'Subscriptions', templateInstallKey: 'burn-tracker', templateInstallId: 'page_builtin', templateRef: 'db_burn_subscriptions' },
+                { id: 'db_custom_metered', name: 'Metered Infra', templateInstallKey: 'burn-tracker', templateInstallId: 'page_custom', templateRef: 'db_burn_metered' },
+              ],
+            },
+          };
+        }
+        return undefined;
+      };
+      const { bindings } = await resolveInstall(clientOf(fresh), { template: 'burn-tracker@v2', project: 'Finance' });
+      expect(bindings.expenses).toBe('db_bi_ex');
+      expect(bindings.subscriptions).toBe('db_bi_sub');
+      expect(bindings.metered).not.toBe('db_custom_metered');
+      expect(fresh.calls.filter((c) => c.action === 'db_create')).toHaveLength(1);
+    } finally {
+      await fresh.close();
+    }
+  });
 });

@@ -385,7 +385,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
           installed.add(slug);
           install = { project: (a.project as string | undefined) ?? install?.project, template: slug };
         }
-        return ok({ installed: !was, template: slug, source: 'built-in', pages: [], databases: surviving(template), widgets: [] });
+        return ok({ installed: !was, template: slug, source: 'builtin', pages: [], databases: surviving(template), widgets: [] });
       }
       case 'ui_page_list': {
         const bad = only('ui_page_list', a, ['project', 'pinned', 'doc', 'include_archived', 'install_key']);
@@ -396,7 +396,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         if (a.install_key !== undefined && a.install_key !== 'burn-tracker') return ok({ pages: [] });
         const page = { _id: 'page_burn', slug: 'burn-tracker', title: 'Burn tracker', ...(install.project ? { projectId: `prj_${install.project}` } : {}) };
         return ok({
-          pages: [{ ...page, template: { id: install.template, installKey: 'burn-tracker', source: 'built-in', databases: surviving(TEMPLATES[install.template]!), widgets: [], pages: [] } }],
+          pages: [{ ...page, template: { id: install.template, installKey: 'burn-tracker', source: 'builtin', databases: surviving(TEMPLATES[install.template]!), widgets: [], pages: [] } }],
         });
       }
       case 'project_add': {
