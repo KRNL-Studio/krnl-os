@@ -3,6 +3,8 @@ import { useAuth } from '@/auth';
 import { useConvex } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { activeHomeIsRemote, activeHomeOrigin, homeFetch } from '@/homes/active';
+import { HOME_BEARER } from '@/homes/transport';
 
 export type DocumentAttachment = {
   storageId: Id<'_storage'>;
@@ -20,9 +22,10 @@ export function fileId(url: string): Id<'_storage'> | undefined {
     const parsed = new URL(url, location.origin);
     const id = parsed.searchParams.get('storageId');
     const apiOrigin = new URL(import.meta.env.VITE_ATLAS_API_URL || location.origin).origin;
-    // Only Atlas's own signed routes are interpreted as private file references.
+    const homeOrigin = activeHomeOrigin();
+    // Only Atlas's own signed routes are interpreted as private file references: the page's API, or the open remote home's.
     if (
-      (parsed.origin === location.origin || parsed.origin === apiOrigin) &&
+      (parsed.origin === location.origin || parsed.origin === apiOrigin || parsed.origin === homeOrigin) &&
       parsed.pathname.startsWith('/api/storage/') &&
       id
     )
@@ -34,10 +37,10 @@ export function fileId(url: string): Id<'_storage'> | undefined {
 }
 
 async function request(path: string, init: RequestInit, tokenReader: TokenReader) {
-  const token = await tokenReader();
+  // A remote home's transport signs the request itself: this page's own token never goes there.
+  const token = activeHomeIsRemote() ? HOME_BEARER : await tokenReader();
   if (!token) throw new Error('Sign in again to upload a file.');
-  const apiBase = (import.meta.env.VITE_ATLAS_API_URL || '').replace(/\/+$/, '');
-  const response = await fetch(`${apiBase}${path}`, {
+  const response = await homeFetch(path, {
     ...init,
     headers: { ...init.headers, Authorization: `Bearer ${token}` },
   });

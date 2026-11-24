@@ -5,6 +5,9 @@
 // Realtime topics and tables it read; the client listens on those topics and re-runs
 // the query only when a write lands on one of its tables. A mutation's answer lists
 // the topics it wrote, so the writer's own queries refresh without waiting.
+//
+// One client talks to one home (src/homes): every request goes through that home's transport, and
+// `close()` lets go of everything it holds, so a client opened for another home starts from nothing.
 import {
   compareKeys,
   cursorKeys,
@@ -16,6 +19,8 @@ import {
 import { REALTIME_SUBSCRIBE_STATES, RealtimeClient, type RealtimeChannel } from '@supabase/realtime-js';
 import { getFunctionName } from 'convex/server';
 import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
+import { absoluteLinks, relativeLinks, resolveHomeLink } from '../homes/links';
+import { localTransport, type HomeTransport } from '../homes/transport';
 
 type Dep = { topic: string; tables: string[] };
 type Result =
@@ -70,7 +75,10 @@ const UNCERTAIN =
 const SIGNED_OUT_UNCERTAIN =
   'You were signed out before the server confirmed this change, so it may or may not have been saved. Sign in again and check before trying again.';
 
-export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string };
+/** The answer for every call made to a client that was closed: it was never sent. */
+const CLOSED = 'closed';
+
+export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string; transport?: HomeTransport };
 
 export class ConvexReactClient {
   private entries = new Map<string, Entry>();
@@ -87,13 +95,21 @@ export class ConvexReactClient {
    *  again, so a rollback to a server without them stops the resends. */
   private receipts = false;
   private hiddenAt = 0;
+  private closed = false;
   readonly realtime: RealtimeClient | null;
-  private readonly base: string;
+  /** How this client reaches its home: the page's own origin unless a remote home's transport is given. */
+  readonly transport: HomeTransport;
+  private readonly onVisibility = () => {
+    if (document.hidden) this.hiddenAt = Date.now();
+    else if (this.hiddenAt && Date.now() - this.hiddenAt > 30_000) this.refreshAll();
+  };
+  private readonly onOnline = () => this.refreshAll();
 
   constructor(address?: string, opts: ClientOptions = {}) {
-    this.base = (opts.apiBase ?? address ?? '').replace(/\/+$/, '');
-    const url = opts.realtimeUrl ?? import.meta.env.VITE_SUPABASE_URL;
-    const key = opts.realtimeKey ?? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+    this.transport = opts.transport ?? localTransport(opts.apiBase ?? address ?? '');
+    const target = this.transport.realtime();
+    const url = target?.url ?? opts.realtimeUrl ?? import.meta.env.VITE_SUPABASE_URL;
+    const key = target?.key ?? opts.realtimeKey ?? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
     // Channels are private: Realtime lets this client listen only on topics its pass covers
     // (/api/realtime-token). The client asks for the pass on connect and every heartbeat;
     // passPromise answers from the one it holds until shortly before it expires.
@@ -102,21 +118,48 @@ export class ConvexReactClient {
         ? new RealtimeClient(`${String(url).replace(/^http/, 'ws')}/realtime/v1`, {
             params: { apikey: key },
             accessToken: () => this.realtimePass(),
+            ...(target?.transport ? { transport: target.transport } : {}),
           })
         : null;
     if (typeof document !== 'undefined') {
       // A tab that slept may have missed changes: refresh what it shows when it wakes.
-      document.addEventListener('visibilitychange', () => {
-        if (document.hidden) this.hiddenAt = Date.now();
-        else if (this.hiddenAt && Date.now() - this.hiddenAt > 30_000) this.refreshAll();
-      });
-      window.addEventListener('online', () => this.refreshAll());
+      document.addEventListener('visibilitychange', this.onVisibility);
+      window.addEventListener('online', this.onOnline);
     }
+  }
+
+  /** Which home this client talks to. */
+  get homeId(): string {
+    return this.transport.homeId;
+  }
+
+  /** A request to this client's home, for what is not an RPC (file uploads, presence's farewell). */
+  fetch(path: string, init?: RequestInit): Promise<Response> {
+    if (this.closed) return Promise.reject(new TypeError('This home was closed.'));
+    return this.transport.fetch(path, init);
+  }
+
+  /** A link from this home's answers as one the page can load (`/api/storage/...` on a remote home). */
+  resolveUrl(link: string): string {
+    return resolveHomeLink(link, this.transport.remote ? this.transport.origin : '');
+  }
+
+  /** A value from the server: a remote home's relative file links made absolute. */
+  private decode(json: any): any {
+    const value = jsonToConvex(json);
+    return this.transport.remote ? absoluteLinks(value, this.transport.origin) : value;
+  }
+
+  /** Arguments for the server: a remote home's file links as it gave them. */
+  private encode(args: any): any {
+    const value = (args ?? {}) as Value;
+    return convexToJson(this.transport.remote ? relativeLinks(value, this.transport.origin) : value);
   }
 
   /* ------------------------------------------------------------ auth */
 
   setAuth(fetchToken: TokenFetcher, onChange?: (isAuthenticated: boolean) => void) {
+    if (this.closed) return;
     this.fetchToken = fetchToken;
     this.pass = null;
     void this.realtime?.setAuth();
@@ -126,6 +169,7 @@ export class ConvexReactClient {
   }
 
   clearAuth() {
+    if (this.closed) return;
     this.fetchToken = null;
     this.pass = null;
     this.onAuthChange?.(false);
@@ -152,7 +196,7 @@ export class ConvexReactClient {
       try {
         const token = await this.token(false);
         if (!token) return (this.pass = null);
-        const res = await fetch(`${this.base}/api/realtime-token`, { method: 'POST', headers: { authorization: `Bearer ${token}` } });
+        const res = await this.transport.fetch('/api/realtime-token', { method: 'POST', headers: { authorization: `Bearer ${token}` } });
         const pass = res.ok ? ((await res.json()) as { pass: { token: string; expiresAt: number } | null }).pass : null;
         if (!pass) return (this.pass = null);
         const claims = JSON.parse(atob(pass.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as { atlas_workspaces?: Record<string, true> };
@@ -170,6 +214,7 @@ export class ConvexReactClient {
   /* ------------------------------------------------------------ transport */
 
   private call(kind: Kind, name: string, args: any, keepalive = false): Promise<Result> {
+    if (this.closed) return Promise.resolve({ status: 'error', errorMessage: 'This home was closed.', code: CLOSED });
     if (kind === 'query') {
       return new Promise((resolve) => {
         this.queue.push({ kind, name, args, resolve });
@@ -209,16 +254,17 @@ export class ConvexReactClient {
    *  running anything. */
   private async post(calls: Call[], resend: boolean): Promise<Result[]> {
     const body = JSON.stringify({
-      calls: calls.map((c) => ({ kind: c.kind, path: c.name, args: convexToJson((c.args ?? {}) as Value), ...(c.opId ? { opId: c.opId } : {}) })),
+      calls: calls.map((c) => ({ kind: c.kind, path: c.name, args: this.encode(c.args), ...(c.opId ? { opId: c.opId } : {}) })),
     });
     const identified = calls.every((c) => c.opId);
     const failed = (message: string): Result[] => calls.map(() => ({ status: 'error', errorMessage: message, code: NETWORK }));
     // A write whose earlier attempt was lost may have been saved, whatever a later attempt is told.
     let lost = false;
     for (let attempt = 0; ; attempt++) {
+      if (this.closed) return calls.map(() => ({ status: 'error', errorMessage: 'This home was closed.', code: CLOSED }));
       try {
         const token = await this.token(attempt > 0);
-        const res = await fetch(`${this.base}/api/rpc`, {
+        const res = await this.transport.fetch('/api/rpc', {
           method: 'POST',
           // A request that never answers would hold up every write behind it, since writes go out one at a time.
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -266,8 +312,13 @@ export class ConvexReactClient {
         e.again = false;
         e.stale = false;
         const r = await this.call('query', e.name, e.args);
+        // A client closed while this was on its way keeps nothing from its home.
+        if (this.closed) {
+          e.inflight = null;
+          return;
+        }
         if (r.status === 'success') {
-          e.value = jsonToConvex(r.value);
+          e.value = this.decode(r.value);
           e.error = null;
           e.failures = 0;
           this.setDeps(e, r.deps ?? []);
@@ -296,7 +347,7 @@ export class ConvexReactClient {
 
   /** After a connection failure, fetch again with growing pauses (1s up to 30s) while anything watches it. */
   private retryLater(e: Entry) {
-    if (e.retryTimer) return;
+    if (e.retryTimer || this.closed) return;
     const delay = Math.min(30_000, 1_000 * 2 ** e.failures++);
     e.retryTimer = setTimeout(() => {
       e.retryTimer = null;
@@ -344,6 +395,7 @@ export class ConvexReactClient {
   }
 
   subscribe(name: string, args: any, onChange: () => void): () => void {
+    if (this.closed) return () => {};
     const e = this.entry(name, args);
     e.listeners.add(onChange);
     e.watchers++;
@@ -406,7 +458,7 @@ export class ConvexReactClient {
       have.count++;
       return;
     }
-    if (!this.realtime) return;
+    if (!this.realtime || this.closed) return;
     // A topic in a workspace the pass does not name yet (one just joined or created) needs a
     // fresh pass before Realtime will accept the subscription.
     const home = /^atlas-w([^-]+)-/.exec(topic)?.[1];
@@ -527,7 +579,8 @@ export class ConvexReactClient {
               }
               continue;
             }
-            const delta = jsonToConvex(result.value) as ViewResult & {
+            if (this.closed) return;
+            const delta = this.decode(result.value) as ViewResult & {
               databaseState?: { rowCount: number; conversion?: unknown };
             };
             const value = (e.name !== 'databases:view' ? e.value.initial : e.value) as ViewResult;
@@ -593,7 +646,7 @@ export class ConvexReactClient {
   async query(ref: any, args?: any): Promise<any> {
     const r = await this.call('query', nameOf(ref), args ?? {});
     if (r.status === 'error') throw toError(r);
-    return jsonToConvex(r.value);
+    return this.decode(r.value);
   }
 
   async mutation(
@@ -633,14 +686,14 @@ export class ConvexReactClient {
     // Keep the optimistic value until the real one has arrived.
     await Promise.allSettled(this.applyWrites(r.writes ?? []));
     drop();
-    return jsonToConvex(r.value);
+    return this.decode(r.value);
   }
 
   async action(ref: any, args?: any): Promise<any> {
     const r = await this.call('action', nameOf(ref), args ?? {});
     if (r.status === 'error') throw toError(r);
     void Promise.allSettled(this.applyWrites(r.writes ?? []));
-    return jsonToConvex(r.value);
+    return this.decode(r.value);
   }
 
   watchQuery(ref: any, args?: any) {
@@ -677,9 +730,38 @@ export class ConvexReactClient {
     };
   }
 
+  /** Whether `close()` has run: such a client sends nothing and keeps nothing. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  /** Let go of the home: its channels and socket, every cached query and optimistic value, retries and
+   *  queued calls, the sign-in and the listeners. Nothing from this client reaches the next one. */
   async close() {
-    for (const t of [...this.topics.keys()]) this.leave(t);
-    void this.realtime?.disconnect();
+    if (this.closed) return;
+    for (const t of [...this.topics.keys()]) {
+      const have = this.topics.get(t);
+      this.topics.delete(t);
+      if (have) void this.realtime?.removeChannel(have.channel);
+    }
+    this.closed = true;
+    for (const e of this.entries.values()) {
+      if (e.retryTimer) clearTimeout(e.retryTimer);
+      e.retryTimer = null;
+      e.listeners.clear();
+      e.deps = [];
+    }
+    this.entries.clear();
+    this.overlays = [];
+    for (const p of this.queue.splice(0)) p.resolve({ status: 'error', errorMessage: 'This home was closed.', code: CLOSED });
+    this.fetchToken = null;
+    this.onAuthChange = null;
+    this.pass = null;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibility);
+      window.removeEventListener('online', this.onOnline);
+    }
+    await this.realtime?.disconnect();
   }
 }
 

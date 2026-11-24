@@ -5,5 +5,21 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_SMOKE").is_some() && std::env::var("PROFILE").as_deref() == Ok("release") {
         panic!("the `smoke` feature prints the launch token: it is for the smoke test's debug builds, never a release");
     }
-    tauri_build::build()
+    // The app's own commands (src/remote_homes.rs COMMANDS). With an app manifest every app command needs a
+    // capability, and only the main windows on the core's loopback origin are given one (remote_homes::install).
+    const COMMANDS: &[&str] = &[
+        "remote_home_save",
+        "remote_home_forget",
+        "remote_home_status",
+        "remote_home_probe",
+        "remote_home_fetch",
+        "remote_home_socket_open",
+        "remote_home_socket_next",
+        "remote_home_socket_send",
+        "remote_home_socket_close",
+    ];
+    tauri_build::try_build(
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
+    )
+    .expect("building the app's Tauri context");
 }

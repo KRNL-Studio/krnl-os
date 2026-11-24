@@ -7,9 +7,9 @@
 //! `--import` moves a workspace exported from os.krnl.studio into the database before the window
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
-//! The UI talks to the core the way it talks to today's backend. Its only native command sets the
-//! app appearance, scoped to the core's loopback origin. Rust calls the updater and dialog plugins
-//! directly (src/update.rs).
+//! The UI talks to the core the way it talks to today's backend. Its native commands set the app
+//! appearance and reach the remote homes in the sidebar (src/remote_homes.rs), both scoped to the core's
+//! loopback origin. Rust calls the updater and dialog plugins directly (src/update.rs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -34,6 +34,7 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 mod macos;
 mod menu;
 mod native_auth;
+mod remote_homes;
 mod startup;
 mod update;
 mod window_theme;
@@ -334,6 +335,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
     }
+    if let Err(error) = remote_homes::install(&handle, &profile, &origin) {
+        tracing::warn!(%error, "could not enable remote homes");
+    }
     let mut app = App::new(store, identity, Some(ui));
     app.started = started;
     // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
@@ -382,6 +386,17 @@ fn main() -> Result<()> {
     let app = shell
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            remote_homes::remote_home_save,
+            remote_homes::remote_home_forget,
+            remote_homes::remote_home_status,
+            remote_homes::remote_home_probe,
+            remote_homes::remote_home_fetch,
+            remote_homes::remote_home_socket_open,
+            remote_homes::remote_home_socket_next,
+            remote_homes::remote_home_socket_send,
+            remote_homes::remote_home_socket_close,
+        ])
         .setup(move |tauri_app| {
             // Never an error back to Tauri: it would panic, and the app would vanish without a word.
             if let Err(failure) = start(tauri_app, windows, started) {

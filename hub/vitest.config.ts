@@ -31,7 +31,7 @@ export default defineConfig({
         test: {
           ...backend,
           name: 'app',
-          include: ['convex/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts', 'src/databases/**/*.test.ts', 'src/components/intelligent-ui/**/*.test.{ts,tsx}'],
+          include: ['convex/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts', 'src/databases/**/*.test.ts', 'src/components/intelligent-ui/**/*.test.{ts,tsx}', 'src/homes/**/*.test.{ts,tsx}'],
           exclude: [...configDefaults.exclude, '**/*.performance.test.ts', ...LONG_TRANSACTIONS],
           sequence: { groupOrder: 1 },
         },

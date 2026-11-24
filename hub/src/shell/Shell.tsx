@@ -78,6 +78,7 @@ import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
 import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
+import { HomeSwitcher } from '@/homes/HomeSwitcher';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
 
@@ -190,6 +191,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
   return (
     <Sidebar variant="inset" collapsible="offcanvas" aria-label="Workspace navigation">
       <SidebarHeader className="max-md:gap-1.5 max-md:px-2 max-md:pt-2 max-md:pb-1">
+        <HomeSwitcher />
         <div className="flex items-center gap-1">
           <WorkspaceSwitcher data={data} />
           {isMobile && (

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remote-home-forget"
+description = "Enables the remote_home_forget command without any pre-configured scope."
+commands.allow = ["remote_home_forget"]
+
+[[permission]]
+identifier = "deny-remote-home-forget"
+description = "Denies the remote_home_forget command without any pre-configured scope."
+commands.deny = ["remote_home_forget"]
