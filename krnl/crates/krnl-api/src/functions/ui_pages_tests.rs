@@ -2055,6 +2055,97 @@ fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
     }
 }
 
+// Round 17 P1-1 & P1-2:
+// 1. A Phase 2B named copy of `burn-tracker@v1` (`slug: "burn-q2"`, no `source`/`install` in record,
+//    prefixed widget slug `"burn-q2-burn-runway-gauge"`) resolves to `"burn-q2"` — NEVER `"burn-tracker"`.
+//    Installing default `burn-tracker@v2` installs beside it without upgrading or binding `"burn-q2"`,
+//    while `template_install("burn-tracker@v2", slug: "burn-q2")` upgrades `"burn-q2"` in place.
+// 2. A Phase 2B custom bundle that reused `"id": "burn-tracker@v1"` (different databases/widgets) is NOT
+//    treated as built-in, so a default `burn-tracker@v2` install refuses to overwrite its page spec.
+#[test]
+fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_builtin() {
+    let f = Fixture::new("ui-template-p2b-named-and-custom");
+    // 1. Install a named copy `burn-q2`, then rewrite its template record to Phase 2B shape (`{ id, databases, widgets }`).
+    let q2 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-q2" }));
+    let q2_page = q2["pages"][0]["id"].as_str().unwrap().to_owned();
+    let q2_expenses = by_ref(&q2, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    let q2_subs = by_ref(&q2, "db_burn_subscriptions")["id"].as_str().unwrap().to_owned();
+    let q2_widget = q2["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let p2b_q2_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-q2",
+        "databases": [
+            { "ref": "db_burn_expenses", "id": q2_expenses },
+            { "ref": "db_burn_subscriptions", "id": q2_subs }
+        ],
+        "widgets": [{ "slug": "burn-q2-burn-runway-gauge", "id": q2_widget, "version": 1 }]
+    });
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-q2', '$.template', json(?1)) where id = ?2",
+                (p2b_q2_record.to_string(), &q2_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Default `burn-tracker@v2` installs fresh beside `burn-q2` — NEVER upgrades or binds `burn-q2`!
+    let default_v2 = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(default_v2["installed"], true);
+    assert!(default_v2.get("upgradedFrom").is_none());
+    assert_ne!(default_v2["pages"][0]["id"], q2_page);
+    assert_ne!(by_ref(&default_v2, "db_burn_expenses")["id"], q2_expenses);
+    // `burn-q2` still resolves under `"burn-q2"` in `db_list` and upgrades in place when targeted explicitly.
+    let dbs = f.agent("db_list", json!({ "project": "KOB" }));
+    let q2_entry = dbs.as_array().unwrap().iter().find(|d| d["id"] == q2_expenses).unwrap();
+    assert_eq!(q2_entry["templateInstallKey"], "burn-q2");
+    let q2_up =
+        f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB", "slug": "burn-q2" }));
+    assert_eq!((&q2_up["installed"], &q2_up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
+    assert_eq!(q2_up["pages"][0]["id"], q2_page);
+    assert_eq!(q2_up["widgets"][0]["id"], q2_widget);
+
+    // 2. Phase 2B custom bundle reusing `id: "burn-tracker@v1"` on a fresh fixture: built-in v2 MUST NOT overwrite it.
+    let f2 = Fixture::new("ui-template-p2b-custom-collision");
+    let custom_db =
+        f2.agent("db_create", json!({ "name": "My Custom Burn", "project": "KOB" }))["id"].as_str().unwrap().to_owned();
+    let custom_spec = json!({
+        "specVersion": 1, "id": "custom_burn", "title": "Custom Burn",
+        "root": { "type": "stack", "id": "root", "children": [] }
+    });
+    let custom_page = f2.agent(
+        "ui_page_create",
+        json!({ "project": "KOB", "slug": "burn-tracker", "title": "Custom Burn", "spec": custom_spec }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2b_custom_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-tracker",
+        "databases": [{ "ref": "my_custom_db", "id": custom_db }],
+        "widgets": []
+    });
+    f2.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_custom_record.to_string(), &custom_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err =
+        f2.w.call(&f2.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+    assert_eq!(code_and_message(err).0, "conflict");
+    let still_custom = f2.agent("ui_page_get", json!({ "page": custom_page }));
+    assert_eq!(still_custom["spec"], custom_spec);
+}
+
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
 // `Baseline` snapshot (without decoding sibling `spec` ops), and a replica holding ONLY the
 // post-rename baseline snapshot still replays the original custom bundle without duplicating it.

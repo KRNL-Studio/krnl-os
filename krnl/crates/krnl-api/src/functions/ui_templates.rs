@@ -253,22 +253,146 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
     Ok(out)
 }
 
-/// Effective template source: stored `template.source`, or `"builtin"` for Phase 2B (`907d129a`)
-/// records that only wrote `{ id, databases, widgets }` for a built-in template.
-fn record_source(t: &Value) -> Option<&str> {
-    if let Some(s) = t.get("source").and_then(Value::as_str) {
-        return Some(s);
+/// Built-in template key whose canonical default first-page slug is `slug` (e.g. `"burn-tracker"`).
+fn builtin_key_for_default_slug(slug: &str) -> Option<String> {
+    for name in BUILT_IN {
+        if let Some(bundle) = built_in(name) {
+            if bundle.pointer("/pages/0/slug").and_then(Value::as_str) == Some(slug) {
+                return bundle.get("key").and_then(Value::as_str).map(str::to_owned);
+            }
+        }
     }
-    t.get("id").and_then(Value::as_str).filter(|id| built_in(id).is_some()).map(|_| "builtin")
+    None
 }
 
-/// The immutable install key of a template-created page. For default built-in installs (`install: null`
-/// and `built_in(template.id)` known), always returns the built-in template's canonical first-page slug
-/// (even if migration `002` backfilled a renamed slug). Otherwise uses stored `installKey`,
-/// `template.installKey`, `template.install`, or (for legacy rematerialized custom installs with
-/// `install: null`) recovers the first page's original creation slug from the sync journal (immutable
-/// across renames/clears), falling back to the first page's current slug when unsynced, and finally the
-/// template key prefix.
+/// Verifies whether a Phase 2B (`907d129a`) record (`source` absent) genuinely came from a built-in
+/// bundle rather than a Phase 2B custom bundle that reused a built-in ID (such as `burn-tracker@v1`),
+/// and recovers its original install name (`None` for the default install, `Some(prefix)` for a named
+/// copy, encoded in the prefixed widget slug `"{prefix}-{base}"`).
+///
+/// Requires structural and widget-content provenance:
+/// 1. `template.source` is absent and `built_in(template.id)` exists;
+/// 2. `template.databases` refs match the built-in bundle's database refs in order;
+/// 3. `template.widgets` match the built-in bundle's widgets (same count, slug is `base` or
+///    `"{prefix}-{base}"` with one consistent valid slug `prefix`, each widget is in `workspace`
+///    and its stored `htmlBundle` matches the built-in bundle's `htmlBundle`).
+fn phase2b_builtin_install(r: &Read, workspace: &str, t: &Value) -> AppResult<Option<Option<String>>> {
+    if t.get("source").is_some() {
+        return Ok(None);
+    }
+    let Some(tid) = t.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(bundle) = built_in(tid) else {
+        return Ok(None);
+    };
+    let want_dbs = bundle.get("databases").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let have_dbs = t.get("databases").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    if have_dbs.len() != want_dbs.len() || !have_dbs.iter().zip(want_dbs).all(|(h, w)| h.get("ref") == w.get("ref")) {
+        return Ok(None);
+    }
+    let want_widgets = bundle.get("widgets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let have_widgets = t.get("widgets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    if have_widgets.len() != want_widgets.len() || want_widgets.is_empty() {
+        return Ok(None);
+    }
+    let mut prefix: Option<Option<String>> = None;
+    for (hw, ww) in have_widgets.iter().zip(want_widgets) {
+        let (Some(h_slug), Some(wid), Some(base), Some(want_html)) = (
+            hw.get("slug").and_then(Value::as_str),
+            hw.get("id").and_then(Value::as_str),
+            ww.pointer("/manifest/slug").and_then(Value::as_str),
+            ww.get("htmlBundle").and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
+        let this_prefix = if h_slug == base {
+            None
+        } else if let Some(p) = h_slug.strip_suffix(&format!("-{base}")).filter(|p| is_valid_slug(p)) {
+            Some(p.to_owned())
+        } else {
+            return Ok(None);
+        };
+        match &prefix {
+            None => prefix = Some(this_prefix),
+            Some(existing) if *existing != this_prefix => return Ok(None),
+            _ => {}
+        }
+        if !krnl_core::id::is_id_of(wid, Table::UiWidgets) {
+            return Ok(None);
+        }
+        let ws_ok = r
+            .get_field(Table::UiWidgets, wid, "workspaceId")
+            .map_err(AppError::Internal)?
+            .and_then(|v| v.as_str().map(|s| s == workspace))
+            .unwrap_or(false);
+        if !ws_ok {
+            return Ok(None);
+        }
+        let html_ok = r
+            .get_field(Table::UiWidgets, wid, "htmlBundle")
+            .map_err(AppError::Internal)?
+            .and_then(|v| v.as_str().map(|s| s == want_html))
+            .unwrap_or(false);
+        if !html_ok {
+            return Ok(None);
+        }
+    }
+    Ok(prefix)
+}
+
+/// Effective `(source, install_name)` of a template record, verifying provenance for Phase 2B
+/// (`907d129a`) records that omitted `source` and `install`.
+fn record_provenance(r: &Read, workspace: &str, t: &Value) -> AppResult<(&'static str, Option<String>)> {
+    if let Some(s) = t.get("source").and_then(Value::as_str) {
+        let src = if s == "builtin" { "builtin" } else { "custom" };
+        let inst = t.get("install").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_owned);
+        return Ok((src, inst));
+    }
+    if let Some(inst) = phase2b_builtin_install(r, workspace, t)? {
+        return Ok(("builtin", inst));
+    }
+    Ok(("custom", t.get("install").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_owned)))
+}
+
+/// Normalize a verified Phase 2B built-in record for `template_view`, `replay`, and `upgrade`:
+/// fills `source: "builtin"`, `pages`, `install`, and unprefixed widget base slugs.
+fn normalize_p2b_builtin_record(record: &Value, pages: &[Doc], install_name: Option<&str>) -> Value {
+    let mut normalized = record.clone();
+    normalized["source"] = json!("builtin");
+    if normalized.get("install").is_none() {
+        normalized["install"] = match install_name {
+            Some(s) => json!(s),
+            None => Value::Null,
+        };
+    }
+    if normalized.get("pages").is_none() {
+        normalized["pages"] = json!(pages.iter().map(|p| str_of(p, "_id")).collect::<Vec<_>>());
+    }
+    if let Some(name) = install_name {
+        let prefix = format!("{name}-");
+        if let Some(ws) = normalized.get_mut("widgets").and_then(Value::as_array_mut) {
+            for w in ws {
+                if let Some(slug) = w.get("slug").and_then(Value::as_str) {
+                    if let Some(base) = slug.strip_prefix(&prefix) {
+                        w["slug"] = json!(base);
+                    }
+                }
+            }
+        }
+    }
+    normalized
+}
+
+/// The immutable install key of a template-created page. For verified built-in installs:
+/// - default installs (`install: null`) always return the built-in template's canonical first-page
+///   slug (even if migration `002` backfilled a renamed slug);
+/// - named copies (`install: Some(name)`, including Phase 2B copies recovered from their prefixed
+///   widget slug) always return `name`.
+///
+/// For custom installs, uses stored `installKey`, `template.installKey`, `template.install`, or
+/// recovers the first page's original creation slug from the sync journal (immutable across renames),
+/// falling back to its current slug when unsynced and finally the template key prefix.
 ///
 /// When `template.pages[0]` points to another page (`first_page_id != page_id`), verifies that the
 /// referenced page is a valid `uiPages` row in the same `workspace`, belongs to the same install, and
@@ -286,23 +410,24 @@ fn resolve_page_install_key(
     cache: &mut std::collections::HashMap<String, Option<String>>,
 ) -> AppResult<Option<String>> {
     if let Some(t) = template.filter(|t| t.is_object()) {
-        let is_default = t.get("install").is_none_or(Value::is_null);
-        let built_in_slug = t
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .and_then(built_in)
-            .and_then(|b| b.pointer("/pages/0/slug").and_then(Value::as_str).map(str::to_owned))
-            .filter(|s| !s.is_empty());
-        if is_default {
-            // Default built-in install: canonical default slug ALWAYS wins (even over a pre-002 renamed
-            // slug backfilled by migration `002`) so `ui_page_list`, `db_list`, and connector recovery
-            // stay aligned under the canonical key.
-            if let Some(slug) = built_in_slug {
+        let (src, inst) = record_provenance(r, workspace, t)?;
+        if src == "builtin" {
+            if let Some(name) = inst {
+                return Ok(Some(name));
+            }
+            if let Some(slug) = t
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .and_then(built_in)
+                .and_then(|b| b.pointer("/pages/0/slug").and_then(Value::as_str).map(str::to_owned))
+                .filter(|s| !s.is_empty())
+            {
                 return Ok(Some(slug));
             }
-            // Default custom install (`install: null` and not built-in): the install key is the first
-            // page's slug (even when backfilled onto siblings by migration `002`). Enforce
+        } else if inst.is_none() {
+            // Default custom install (`install: null` and not a verified built-in): the install key
+            // is the first page's slug (even when backfilled onto siblings by migration `002`). Enforce
             // `can_follow_page` before returning any stored or derived key so a restricted first page's
             // slug never leaks.
             let first_id = t.pointer("/pages/0").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(page_id);
@@ -510,25 +635,20 @@ fn install_pages_with_gate(
     if pages.len() > MAX_PAGES {
         return Ok(pages);
     }
-    let legacy_rows: Vec<(String, Option<String>, String, Option<String>)> = {
+    // Fallback 1: keyless legacy records only (uses composite index `ix_hasTemplate_t = 1 and ix_installKey_t = 0`).
+    let mut candidate_rows: Vec<(String, Option<String>, String, Option<String>)> = {
         let mut stmt = r
             .conn()
             .prepare_cached(
-                "select id, json_extract(doc, '$.installKey'), json_extract(doc, '$.template'), \
-                        json_extract(doc, '$.slug') from uiPages \
+                "select id, json_extract(doc, '$.template'), json_extract(doc, '$.slug') from uiPages \
                  where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
-                   and ix_hasTemplate_t = 1 \
+                   and ix_hasTemplate_t = 1 and ix_installKey_t = 0 \
                  order by created asc, id asc",
             )
             .map_err(|e| AppError::Internal(e.into()))?;
         let rows = stmt
             .query_map([workspace], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
+                Ok((row.get::<_, String>(0)?, None, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
             })
             .map_err(|e| AppError::Internal(e.into()))?;
         let mut collected = Vec::new();
@@ -537,8 +657,40 @@ fn install_pages_with_gate(
         }
         collected
     };
+    // Fallback 2: ONLY when `install_key` is a built-in default slug (e.g. `"burn-tracker"`),
+    // also check stored-key records of that built-in whose stored key may differ from the canonical
+    // slug (pre-002 renamed default installs backfilled by migration `002`). Unrelated custom
+    // installs are never touched.
+    if let Some(bk) = builtin_key_for_default_slug(install_key) {
+        let pattern = format!("{bk}@v%");
+        let mut stmt = r
+            .conn()
+            .prepare_cached(
+                "select id, json_extract(doc, '$.installKey'), json_extract(doc, '$.template'), \
+                        json_extract(doc, '$.slug') from uiPages \
+                 where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
+                   and ix_hasTemplate_t = 1 and ix_installKey_t != 0 \
+                   and json_extract(doc, '$.template.install') is null \
+                   and json_extract(doc, '$.template.id') like ?2 \
+                 order by created asc, id asc",
+            )
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let rows = stmt
+            .query_map((workspace, &pattern), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| AppError::Internal(e.into()))?;
+        for row in rows {
+            candidate_rows.push(row.map_err(|e| AppError::Internal(e.into()))?);
+        }
+    }
     let mut legacy_ids = Vec::new();
-    for (id, stored_key, tpl_json, slug) in legacy_rows {
+    for (id, stored_key, tpl_json, slug) in candidate_rows {
         if seen.contains(&id) {
             continue;
         }
@@ -600,7 +752,8 @@ fn legacy_default_install_pages(
         for row in rows {
             let (id, tpl_json) = row.map_err(|e| AppError::Internal(e.into()))?;
             let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
-            if !tpl.get("install").is_none_or(Value::is_null) || record_source(&tpl) != Some(source) {
+            let (src, inst) = record_provenance(r, workspace, &tpl)?;
+            if inst.is_some() || src != source {
                 continue;
             }
             let matches = if source == "builtin" {
@@ -739,8 +892,10 @@ fn replay(
     }
     let key_matches = legacy_default_custom
         || page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
-    let legacy_p2b = record.get("source").is_none() && record_source(record) == Some("builtin");
-    let source_ok = record_source(record) == wanted.get("source").and_then(Value::as_str);
+    let workspace = str_of(page, "workspaceId");
+    let (src, inst) = record_provenance(w, workspace, record)?;
+    let legacy_p2b = record.get("source").is_none() && src == "builtin";
+    let source_ok = Some(src) == wanted.get("source").and_then(Value::as_str);
     let digest_ok = (legacy_p2b && record.get("digest").is_none())
         || record.get("digest").unwrap_or(&Value::Null) == wanted.get("digest").unwrap_or(&Value::Null);
     let place_val = |k: &str| {
@@ -752,20 +907,15 @@ fn replay(
     };
     let same_place =
         ["projectId", "folderId"].into_iter().all(|k| place_val(k) == wanted.get(k).unwrap_or(&Value::Null));
-    let same_install = record.get("install").unwrap_or(&Value::Null) == wanted.get("install").unwrap_or(&Value::Null);
+    let same_install = inst.as_deref() == wanted.get("install").and_then(Value::as_str);
     if !key_matches || !source_ok || !digest_ok || !same_place || !same_install {
         return Err(conflict(format!(
             "{first_slug} is another install of {}: it came from a different bundle or was installed somewhere else. Give this install a slug of its own to install it beside it.",
             wanted["id"].as_str().unwrap_or_default()
         )));
     }
-    let mut normalized = record.clone();
-    if legacy_p2b {
-        normalized["source"] = json!("builtin");
-        if normalized.get("pages").is_none() {
-            normalized["pages"] = json!(pages.iter().map(|p| str_of(p, "_id")).collect::<Vec<_>>());
-        }
-    }
+    let normalized =
+        if legacy_p2b { normalize_p2b_builtin_record(record, pages, inst.as_deref()) } else { record.clone() };
     // Whole: every page it made is still here and live (the first among them), and every database and widget.
     let view = template_view(ctx, w, me, &normalized)?;
     let whole = ["databases", "widgets", "pages"]
@@ -1083,8 +1233,10 @@ fn upgradable(
         return Ok(None);
     };
     let Ok(old_version) = old_version.parse::<f64>() else { return Ok(None) };
-    let legacy_p2b = record.get("source").is_none() && record_source(record) == Some("builtin");
-    let source_ok = record_source(record) == Some("builtin");
+    let workspace = str_of(page, "workspaceId");
+    let (src, inst) = record_provenance(r, workspace, record)?;
+    let legacy_p2b = record.get("source").is_none() && src == "builtin";
+    let source_ok = src == "builtin";
     let place_val = |k: &str| {
         if legacy_p2b {
             page.get(k).unwrap_or(&Value::Null)
@@ -1094,7 +1246,7 @@ fn upgradable(
     };
     let same_place =
         ["projectId", "folderId"].into_iter().all(|k| place_val(k) == wanted.get(k).unwrap_or(&Value::Null));
-    let same_install = record.get("install").unwrap_or(&Value::Null) == wanted.get("install").unwrap_or(&Value::Null);
+    let same_install = inst.as_deref() == wanted.get("install").and_then(Value::as_str);
     let key_matches =
         legacy_default || page_install_key(r, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
     Ok((old_key == key
@@ -1104,16 +1256,15 @@ fn upgradable(
         && key_matches
         && same_place
         && same_install)
-        .then(|| {
-            let mut normalized = record.clone();
-            if legacy_p2b {
-                normalized["source"] = json!("builtin");
-                if normalized.get("pages").is_none() {
-                    normalized["pages"] = json!(pages.iter().map(|p| str_of(p, "_id")).collect::<Vec<_>>());
+        .then(
+            || {
+                if legacy_p2b {
+                    normalize_p2b_builtin_record(record, pages, inst.as_deref())
+                } else {
+                    record.clone()
                 }
-            }
-            normalized
-        }))
+            },
+        ))
 }
 
 /// A built-in template's later version over an install of an earlier one: that install, upgraded in place.

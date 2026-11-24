@@ -830,11 +830,12 @@ pub(crate) fn update_page(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: f6
 }
 
 /// Whether `me` is authorized to view `id` in their workspace (optionally including archived pages).
+/// Reads metadata without loading the page's 1 MiB `spec` payload.
 pub(crate) fn can_view_page(ctx: &Ctx, r: &Read, me: &Doc, id: &str, include_archived: bool) -> AppResult<bool> {
     if !is_id_of(id, Table::UiPages) {
         return Ok(false);
     }
-    let Some(page) = r.get(Table::UiPages, id)? else { return Ok(false) };
+    let Some((page, _)) = r.get_without(Table::UiPages, id, "spec")? else { return Ok(false) };
     if page.get("workspaceId") != me.get("workspaceId") || (!include_archived && truthy(page.get("archived"))) {
         return Ok(false);
     }
