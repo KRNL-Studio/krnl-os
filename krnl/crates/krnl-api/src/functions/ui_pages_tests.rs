@@ -3243,6 +3243,65 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             .unwrap_err();
         assert_eq!(code_and_message(err19).0, "conflict");
         assert_eq!(f19.agent("ui_page_get", json!({ "page": t19_page }))["spec"], t19_spec);
+
+        // 19b. Round 27 P1: On a baseline-only replica (where the baseline exporter strips
+        //      `computedRelations`), a Phase 2B custom DB whose `p_amount` currency was edited
+        //      to match built-in before baseline capture MUST still be refused with `conflict`.
+        let f19b = Fixture::new("ui-template-p2b-baseline-db-edit");
+        let t19b = f19b.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let t19b_page = t19b["pages"][0]["id"].as_str().unwrap().to_owned();
+        let t19b_exp = by_ref(&t19b, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+        let t19b_wid = t19b["widgets"][0]["id"].as_str().unwrap().to_owned();
+        let t19b_spec = f19b.agent("ui_page_get", json!({ "page": t19b_page }))["spec"].clone();
+        let p2b_t19b_record = json!({
+            "id": "burn-tracker@v1",
+            "installKey": "burn-tracker",
+            "databases": t19b["databases"],
+            "widgets": [{ "slug": "burn-runway-gauge", "id": t19b_wid, "version": 1 }]
+        });
+        let db19b_doc = f19b.w.app.store.read(|r| r.get(Table::Databases, &t19b_exp)).unwrap().unwrap();
+        let db19b_ops: Vec<Operation> = db19b_doc
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "_id" | "computedRelations"))
+            .map(|(k, v)| Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+            })
+            .collect();
+        f19b.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from ops where id = ?1", [&t19b_exp])?;
+                crate::functions::doc_content::tests::activate_shared_baseline(w, &f19b.s.ws, None, [], [20; 32])?;
+                for sql in [
+                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                ] {
+                    w.conn().execute(sql, (Table::Databases.number(), &t19b_exp))?;
+                }
+                w.seed_v2(&RowMutation {
+                    row: TypedRowId::new(Table::Databases, t19b_exp.clone()).unwrap(),
+                    origin: RowOrigin::LegacyBaseline { manifest: [20u8; 32] },
+                    transaction: TransactionId([20u8; 16]),
+                    placement: Placement { before: None, after: None },
+                    operations: db19b_ops,
+                })?;
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                    (p2b_t19b_record.to_string(), &t19b_page),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err19b = f19b
+            .w
+            .call(&f19b.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err19b).0, "conflict");
+        assert_eq!(f19b.agent("ui_page_get", json!({ "page": t19b_page }))["spec"], t19b_spec);
     }
 
     // 20. Round 26 P2: With two whole Phase 2B built-in `burn-tracker@v1` installs sharing the same
@@ -3317,6 +3376,13 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
     let rep20 = f20.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(rep20["installed"], false);
     assert_eq!(rep20["pages"][0]["id"], p20_1);
+    // Round 27 P2: requesting `burn-tracker@v1` after the canonical install reached v2 MUST
+    // return `conflict` (matching single-install behavior), NEVER switching to `p20_b`!
+    let v1_err20 = f20
+        .w
+        .call(&f20.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
+        .unwrap_err();
+    assert_eq!(code_and_message(v1_err20).0, "conflict");
     assert_eq!(f20.agent("ui_page_get", json!({ "page": p20_b }))["spec"], p20_b_spec_before);
     assert_eq!(f20.agent("ui_page_get", json!({ "page": p20_b }))["template"]["id"], "burn-tracker@v1");
 }

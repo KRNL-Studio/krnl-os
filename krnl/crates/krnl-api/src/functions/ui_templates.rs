@@ -336,35 +336,35 @@ fn phase2b_builtin_install(
         if *have_props != want_props {
             return Ok(None);
         }
-        // When authorizing an upgrade (`strict`) without local creation history (e.g., a
-        // baseline-only replica), reject a database whose properties were edited before the
-        // baseline was captured (`properties_for` always sets `computedRelations`, whereas
-        // `create_for` omits it for `burn-tracker@v1`).
-        if strict
-            && r.created_initial_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?.is_none()
-        {
-            let mutated_before_baseline =
-                match r.initial_field(Table::Databases, db_id, "computedRelations").map_err(AppError::Internal)? {
-                    Some(v) => v.is_some(),
+        // Verify full database property definitions (including `settings`, which Phase 2B's
+        // `template.databases[i].properties` projection omitted):
+        // - When `strict` (authorizing an in-place upgrade), require positive local creation
+        //   history (`created_initial_field`) because v2 baseline snapshots strip `computedRelations`
+        //   and cannot distinguish an unedited built-in database from a custom database edited to
+        //   match before baseline capture.
+        // - When `!strict` (install-key resolution), accept retained baseline or live properties.
+        if strict {
+            let Some(Some(props)) =
+                r.created_initial_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?
+            else {
+                return Ok(None);
+            };
+            if Some(&props) != w.get("properties") {
+                return Ok(None);
+            }
+        } else {
+            let recorded_props =
+                match r.initial_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
+                    Some(v) => Some(v),
                     None if db_ws.is_some() => {
-                        r.get_field(Table::Databases, db_id, "computedRelations").map_err(AppError::Internal)?.is_some()
+                        Some(r.get_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?)
                     }
-                    None => false,
+                    None => None,
                 };
-            if mutated_before_baseline {
-                return Ok(None);
-            }
-        }
-        let recorded_props = match r.initial_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
-            Some(v) => Some(v),
-            None if db_ws.is_some() => {
-                Some(r.get_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?)
-            }
-            None => None,
-        };
-        if let Some(props) = recorded_props {
-            if props.as_ref() != w.get("properties") {
-                return Ok(None);
+            if let Some(props) = recorded_props {
+                if props.as_ref() != w.get("properties") {
+                    return Ok(None);
+                }
             }
         }
         refs.insert(hr.to_owned(), db_id.to_owned());
@@ -1249,6 +1249,9 @@ fn replay(
     first_slug: &str,
     legacy_default_custom: bool,
 ) -> AppResult<Value> {
+    let wanted_builtin_key = (wanted.get("source").and_then(Value::as_str) == Some("builtin"))
+        .then(|| wanted.get("id").and_then(Value::as_str).and_then(|s| s.split_once("@v")).map(|(k, _)| k))
+        .flatten();
     let mut any_seen = false;
     let mut saw_same_id = false;
     for page in pages {
@@ -1260,24 +1263,8 @@ fn replay(
         let legacy_p2b = record.get("source").is_none() && src == "builtin";
         let normalized =
             if legacy_p2b { normalize_p2b_builtin_record(record, page, inst.as_deref()) } else { record.clone() };
-        let page_ids: Vec<&str> = ids(&normalized, "pages").filter_map(Value::as_str).collect();
-        let visible = if page_ids.is_empty() {
-            page_for(ctx, w, me, str_of(page, "_id"), Level::View).is_ok()
-        } else {
-            page_ids.iter().any(|id| page_for(ctx, w, me, id, Level::View).is_ok())
-        };
-        if !visible {
-            continue;
-        }
-        any_seen = true;
-        if record.get("id") != wanted.get("id") {
-            continue;
-        }
         let key_matches = legacy_default_custom
             || page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
-        let source_ok = Some(src) == wanted.get("source").and_then(Value::as_str);
-        let digest_ok = (legacy_p2b && record.get("digest").is_none())
-            || record.get("digest").unwrap_or(&Value::Null) == wanted.get("digest").unwrap_or(&Value::Null);
         let place_val = |k: &str| {
             if legacy_p2b {
                 page.get(k).unwrap_or(&Value::Null)
@@ -1288,8 +1275,44 @@ fn replay(
         let same_place =
             ["projectId", "folderId"].into_iter().all(|k| place_val(k) == wanted.get(k).unwrap_or(&Value::Null));
         let same_install = inst.as_deref() == wanted.get("install").and_then(Value::as_str);
+        let record_builtin_key = (src == "builtin")
+            .then(|| record.get("id").and_then(Value::as_str).and_then(|s| s.split_once("@v")).map(|(k, _)| k))
+            .flatten();
+        // When `wanted` is a built-in template, lock onto the exact same canonical oldest built-in
+        // install that `upgradable` selects (same key, place, and install name) so an older-version
+        // retry (e.g. v1 after the canonical install reached v2) never switches to a second install.
+        let is_canonical_builtin = wanted_builtin_key.is_some()
+            && record_builtin_key == wanted_builtin_key
+            && key_matches
+            && same_place
+            && same_install;
+        let page_ids: Vec<&str> = ids(&normalized, "pages").filter_map(Value::as_str).collect();
+        let visible = if page_ids.is_empty() {
+            page_for(ctx, w, me, str_of(page, "_id"), Level::View).is_ok()
+        } else {
+            page_ids.iter().any(|id| page_for(ctx, w, me, id, Level::View).is_ok())
+        };
+        if !visible {
+            if is_canonical_builtin {
+                return Err(taken(first_slug));
+            }
+            continue;
+        }
+        any_seen = true;
+        if record.get("id") != wanted.get("id") {
+            if is_canonical_builtin {
+                return Err(taken(first_slug));
+            }
+            continue;
+        }
+        let source_ok = Some(src) == wanted.get("source").and_then(Value::as_str);
+        let digest_ok = (legacy_p2b && record.get("digest").is_none())
+            || record.get("digest").unwrap_or(&Value::Null) == wanted.get("digest").unwrap_or(&Value::Null);
         if !key_matches || !source_ok || !digest_ok || !same_place || !same_install {
             saw_same_id = true;
+            if is_canonical_builtin {
+                break;
+            }
             continue;
         }
         // Whole: every page it made is still here and live (the first among them), and every database and widget.
