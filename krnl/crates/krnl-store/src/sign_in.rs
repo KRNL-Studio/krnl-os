@@ -174,7 +174,7 @@ mod tests {
     use crate::{temp_db, Doc, Op, Store, TOMBSTONE};
 
     fn store(name: &str) -> Store {
-        Store::open(&temp_db(name), &[9u8; 32]).unwrap()
+        Store::open_for_test(&temp_db(name), &[9u8; 32]).unwrap()
     }
 
     fn binding_row(store: &Store, token: &str) -> Doc {

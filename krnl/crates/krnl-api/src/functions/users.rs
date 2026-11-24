@@ -173,7 +173,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("krnl-ensure-{}-{name}-{}", std::process::id(), new_id(Table::Users)));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("krnl.db"), &[11u8; 32]).unwrap();
+        let store = Store::open_for_test(&dir.join("krnl.db"), &[11u8; 32]).unwrap();
         let identity = Identity {
             token_identifier: format!("local|{}", store.device()),
             name: "Me".into(),

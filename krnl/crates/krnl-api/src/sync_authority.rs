@@ -129,7 +129,7 @@ mod tests {
     fn test_store() -> Store {
         let dir = std::env::temp_dir().join(format!("krnl-authority-{}", krnl_core::new_id(Table::Users)));
         std::fs::create_dir_all(&dir).unwrap();
-        Store::open(&dir.join("krnl.db"), &[8; 32]).unwrap()
+        Store::open_for_test(&dir.join("krnl.db"), &[8; 32]).unwrap()
     }
 
     fn request(n: u8, action: Action) -> Request<'static> {

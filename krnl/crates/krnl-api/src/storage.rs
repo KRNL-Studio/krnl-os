@@ -2008,7 +2008,7 @@ pub(crate) mod tests {
             std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let dir = root.join("storage-tests").join(format!("{}-{name}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = krnl_store::Store::open(&dir.join("krnl.db"), &[9; 32]).unwrap();
+        let store = krnl_store::Store::open_for_test(&dir.join("krnl.db"), &[9; 32]).unwrap();
         let identity = crate::Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() };
         TestApp { app: App::new(store, identity, None), dir }
     }

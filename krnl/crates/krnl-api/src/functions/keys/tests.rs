@@ -23,7 +23,7 @@ impl World {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("krnl-keys-{}-{name}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+        let store = Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
         let mut w = World { app: App::new(store, me, None), ws: String::new(), owner: String::new() };
         let user = w.put(Table::Users, json!({ "tokenIdentifier": "local|rohit", "name": "Rohit" }));

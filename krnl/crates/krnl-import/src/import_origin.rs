@@ -435,7 +435,7 @@ mod tests {
             gzip.finish().unwrap()
         };
         let archive = dir.join("archive.gz");
-        let a = Store::open(&dir.join("a.db"), &[23; 32]).unwrap();
+        let a = Store::open_for_test(&dir.join("a.db"), &[23; 32]).unwrap();
         std::fs::write(&archive, build(format!("/w/old/DoCs/{}", new_id(Table::Docs)))).unwrap();
         assert!(crate::import(&a, &archive, "owner@example.test").is_err());
         assert!(a.ops_since(0, 100).unwrap().0.is_empty());
@@ -444,7 +444,7 @@ mod tests {
 
         let bytes = build(format!("/api/%2e/storage/blob?%73torageId={file}"));
         std::fs::write(&archive, &bytes).unwrap();
-        let b = Store::open(&dir.join("b.db"), &[24; 32]).unwrap();
+        let b = Store::open_for_test(&dir.join("b.db"), &[24; 32]).unwrap();
         b.write(|w| w.insert_moved(Table::Storage, &file, 1.0, Doc::new())).unwrap();
         let expected = ImportOrigin { archive_sha256: Sha256::digest(bytes).into(), importer_plan: IMPORTER_PLAN };
         for store in [&a, &b] {

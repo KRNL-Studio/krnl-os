@@ -1172,7 +1172,7 @@ mod tests {
     fn app(name: &str) -> App {
         let dir = std::env::temp_dir().join(format!("krnl-caller-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
+        let store = Store::open_for_test(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
         App::new(store, me, None)
     }

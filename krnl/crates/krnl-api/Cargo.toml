@@ -60,6 +60,7 @@ nix = { version = "=0.31.3", default-features = false, features = ["time", "fs"]
 test-identities = []
 
 [dev-dependencies]
+krnl-store = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true, features = ["test-util"] }
 # One request through the router with a caller's address (pair/tests.rs), as `serve` hands it over.
 tower = { version = "0.5", features = ["util"] }

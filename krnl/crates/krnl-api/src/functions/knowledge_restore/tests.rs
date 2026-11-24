@@ -783,7 +783,7 @@ fn content_attachment_placeholder(markdown: bool) {
     let path = f.w.app.store.path().to_owned();
     let identity = f.w.app.identity.clone();
     drop(f.w.app);
-    f.w.app = Arc::new(App::new(Store::open(&path, &[5; 32]).unwrap(), identity, None));
+    f.w.app = Arc::new(App::new(Store::open_for_test(&path, &[5; 32]).unwrap(), identity, None));
     unchanged(&f, id, &before);
 }
 

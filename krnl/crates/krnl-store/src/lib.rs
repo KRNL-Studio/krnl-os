@@ -502,6 +502,9 @@ pub const WRITES_CLOSED: &str = "the store takes no more writes: it is stopping"
 
 const MAX_IDLE_READERS: usize = 4;
 
+#[cfg(any(test, feature = "testkit"))]
+mod test_support;
+
 impl Store {
     /// Open (or create) the database at `path` with `key`. Fails if the file exists and the key is
     /// wrong, or if another process has it open.
@@ -1087,7 +1090,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_leaves_nothing() {
-        let store = Store::open(&temp_db("rollback"), &[1u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("rollback"), &[1u8; 32]).unwrap();
         store.write(|w| Ok(w.conn().execute("create table t (x)", [])?)).unwrap();
         let r: Result<()> = store.write(|w| {
             w.conn().execute("insert into t values (1)", [])?;
@@ -1100,7 +1103,7 @@ mod tests {
 
     #[test]
     fn what_a_write_asks_to_undo_runs_only_when_it_does_not_commit_last_first() {
-        let store = Store::open(&temp_db("on-rollback"), &[1u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("on-rollback"), &[1u8; 32]).unwrap();
         let undone = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let note = |what: &'static str| {
             let undone = std::sync::Arc::clone(&undone);
