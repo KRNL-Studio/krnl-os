@@ -1,0 +1,17 @@
+{
+  "name": "tier-b-acmehost-total-lakh",
+  "from": "AcmeHost Billing <billing@acmehost.in>",
+  "subject": "Payment receipt for invoice INV-55210",
+  "date": "2026-11-12",
+  "plain": "Thank you for your payment.\nDedicated servers, yearly plan.\nTotal INR 1.25 lakh",
+  "expect": {
+    "tier": "B",
+    "vendor": "AcmeHost",
+    "kind": "charge",
+    "amount": 125000,
+    "currency": "INR",
+    "billingCycle": "yearly",
+    "invoiceId": "INV-55210",
+    "verifiedVendor": false
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "noise-security-alert",
+  "from": "Cloudflare <noreply@notify.cloudflare.com>",
+  "subject": "New sign-in to your account",
+  "date": "2026-11-03",
+  "plain": "A new device signed in to your Cloudflare account.",
+  "expect": null
+}

@@ -1,0 +1,8 @@
+{
+  "name": "noise-aws-statement-will-be-charged",
+  "from": "Amazon Web Services <no-reply-aws@amazon.com>",
+  "subject": "Amazon Web Services Billing Statement Available [Account: 123456789012]",
+  "date": "2026-11-02",
+  "plain": "Greetings from Amazon Web Services,\n\nThis e-mail confirms that your latest billing statement is available on the AWS web site. Your account will be charged the following:\n\nTotal amount: USD 42.37\n\nYou can see a complete break down of all charges on the Billing & Cost Management page.",
+  "expect": null
+}

@@ -1,0 +1,18 @@
+{
+  "name": "tier-a-vercel-invoice",
+  "from": "Vercel Inc. <invoice@vercel.com>",
+  "subject": "Your Vercel invoice for November 2026 is ready",
+  "date": "2026-11-03",
+  "html": "<html><head><title>Invoice $999.00</title><style>.t{color:#000}</style></head><body>\n<table><tr><td>Invoice number:</td><td>4F2A1B3C-0007</td></tr>\n<tr><td>Pro plan &mdash; monthly</td><td>$20.00</td></tr>\n<tr><td>Subtotal</td><td>$20.00</td></tr><tr><td>Tax</td><td>$0.00</td></tr>\n<tr><td><b>Amount paid</b></td><td><b>$20.00</b></td></tr></table>\n<p>Questions? Reply to this email.</p></body></html>",
+  "expect": {
+    "tier": "A",
+    "vendor": "Vercel",
+    "vendorSlug": "vercel",
+    "kind": "charge",
+    "amount": 20,
+    "currency": "USD",
+    "billingCycle": "monthly",
+    "invoiceId": "4F2A1B3C-0007",
+    "confidence": 1
+  }
+}

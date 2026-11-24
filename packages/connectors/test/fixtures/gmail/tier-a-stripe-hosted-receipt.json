@@ -1,0 +1,17 @@
+{
+  "name": "tier-a-stripe-hosted-receipt",
+  "from": "\"Linear Orbit, Inc.\" <invoice+statements+acct_1Abc@stripe.com>",
+  "subject": "Your receipt from Linear Orbit, Inc. #2873-5531",
+  "date": "2026-11-02",
+  "html": "<div>Receipt from Linear Orbit, Inc.</div><div>Receipt #2873-5531</div>\n<div>Amount paid</div><div>$10.00</div><div>Date paid</div><div>Nov 2, 2026</div>\n<div>Linear Standard &times; 1 &ndash; monthly</div><div>Payment method &bull;&bull;&bull;&bull; 4242</div>",
+  "expect": {
+    "tier": "A",
+    "vendor": "Linear Orbit",
+    "vendorSlug": "linear-orbit",
+    "amount": 10,
+    "currency": "USD",
+    "invoiceId": "2873-5531",
+    "billingCycle": "monthly",
+    "confidence": 1
+  }
+}

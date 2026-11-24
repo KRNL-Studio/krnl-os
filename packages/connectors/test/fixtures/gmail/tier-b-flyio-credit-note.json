@@ -1,0 +1,15 @@
+{
+  "name": "tier-b-flyio-credit-note",
+  "from": "Fly.io <billing@fly.io>",
+  "subject": "Credit note CN-2026-0042",
+  "date": "2026-11-12",
+  "plain": "A credit of $12.50 has been applied to your organization.",
+  "expect": {
+    "tier": "B",
+    "vendor": "Fly.io",
+    "kind": "refund",
+    "amount": 12.5,
+    "currency": "USD",
+    "confidence": 0.65
+  }
+}
