@@ -929,6 +929,7 @@ pub(crate) struct PageFilter<'a> {
     pub project: Option<&'a str>,
     pub pinned: Option<bool>,
     pub embedded_in: Option<&'a str>,
+    pub include_archived: bool,
 }
 
 /// The pages the member may see, newest first. Each is checked where it is now while the walk goes, so the
@@ -946,7 +947,7 @@ pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppRe
         .walk(&range, Order::Desc, None)?
         .filter(keeping(&mut failed, |p| {
             if str_of(p, "workspaceId") != workspace
-                || truthy(p.get("archived"))
+                || (!f.include_archived && truthy(p.get("archived")))
                 || f.pinned.is_some_and(|want| truthy(p.get("pinned")) != want)
             {
                 return Ok(false);
@@ -1163,8 +1164,12 @@ fn list_rpc(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         id_arg(p, Table::Projects, "projectId")?;
     }
     let Some(me) = member_of(ctx, r, &a.workspace_id)? else { return Ok(Visible::empty().map(|_: ()| json!([]))) };
-    let filter =
-        PageFilter { project: a.project_id.as_deref(), pinned: a.pinned, embedded_in: a.embedded_in_doc_id.as_deref() };
+    let filter = PageFilter {
+        project: a.project_id.as_deref(),
+        pinned: a.pinned,
+        embedded_in: a.embedded_in_doc_id.as_deref(),
+        include_archived: false,
+    };
     let rows = list_pages(ctx, r, &me, &filter)?;
     let mut out = vec![];
     for p in rows {

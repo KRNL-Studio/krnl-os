@@ -1911,6 +1911,10 @@
       "type": "string",
       "description": "Only pages embedded in this doc."
      },
+     "include_archived": {
+      "type": "boolean",
+      "description": "Include archived pages as well. Default false."
+     },
      "agent": {
       "type": "string",
       "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
@@ -1923,6 +1927,7 @@
     "project",
     "pinned",
     "doc",
+    "include_archived",
     "agent"
    ]
   },

@@ -613,4 +613,77 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
     expect(expectByIds(schema, { Stage: 'Alpha' })).toEqual({ stage: 'Alpha' });
     expect(expectByIds(schema, { Stage: 'O_A' })).toEqual({ stage: 'o_b' });
   });
+
+  it('never binds one surviving database to two targets when Expenses is renamed "Metered Infra"', async () => {
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      const initial = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+      // Rename Expenses to "Metered Infra" and delete Metered Infra.
+      fresh.databases.get(initial.expenses!)!.name = 'Metered Infra';
+      fresh.databases.delete(initial.metered!);
+      const { bindings } = await resolveInstall(clientOf(fresh), { project: 'Finance' });
+      expect(bindings.expenses).toBe(initial.expenses);
+      expect(bindings.metered).not.toBe(initial.expenses);
+      expect(fresh.calls.filter((c) => c.action === 'db_create')).toHaveLength(1);
+    } finally {
+      await fresh.close();
+    }
+  });
+
+  it('excludes another install’s databases even when its page is archived or when a v1 install succeeds cleanly', async () => {
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      // A separate v2 copy owns db_v2_met ("Metered Infra") and its page was archived.
+      fresh.databases.set('db_v2_met', { name: 'Metered Infra', project: 'Finance', properties: [{ id: 'title', name: 'Name', type: 'title' }], rows: [] });
+      fresh.intercept = (action, args) => {
+        if (action === 'template_install') {
+          // Successful v1 install: returns Expenses and Subscriptions, lacks Metered.
+          return {
+            status: 200,
+            body: {
+              result: {
+                installed: false,
+                template: 'burn-tracker@v1',
+                databases: [
+                  { ref: 'db_burn_expenses', id: 'db_v1_ex', name: 'Expenses' },
+                  { ref: 'db_burn_subscriptions', id: 'db_v1_sub', name: 'Fixed Subscriptions' },
+                ],
+              },
+            },
+          };
+        }
+        if (action === 'ui_page_list') {
+          expect(args.include_archived).toBe(true);
+          return {
+            status: 200,
+            body: {
+              result: {
+                pages: [
+                  {
+                    _id: 'page_v2_archived',
+                    slug: 'burn-copy',
+                    archived: true,
+                    projectId: 'prj_Finance',
+                    template: {
+                      id: 'burn-tracker@v2',
+                      installKey: 'burn-copy',
+                      databases: [{ ref: 'db_burn_metered', id: 'db_v2_met', name: 'Metered Infra' }],
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return undefined;
+      };
+      const { bindings } = await resolveInstall(clientOf(fresh), { template: 'burn-tracker@v1', project: 'Finance' });
+      expect(bindings.expenses).toBe('db_v1_ex');
+      expect(bindings.subscriptions).toBe('db_v1_sub');
+      expect(bindings.metered).not.toBe('db_v2_met');
+      expect(fresh.calls.filter((c) => c.action === 'db_create')).toHaveLength(1);
+    } finally {
+      await fresh.close();
+    }
+  });
 });

@@ -377,7 +377,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         return ok({ installed: !was, template: slug, source: 'built-in', pages: [], databases: surviving(template), widgets: [] });
       }
       case 'ui_page_list': {
-        const bad = only('ui_page_list', a, ['project', 'pinned', 'doc']);
+        const bad = only('ui_page_list', a, ['project', 'pinned', 'doc', 'include_archived']);
         if (bad) return bad;
         if (!projectOk(a)) return fail(404, 'not_found', `No project "${String(a.project)}"`);
         // The install's page, with what it made that is still here (krnl-serve's `page_summary`).

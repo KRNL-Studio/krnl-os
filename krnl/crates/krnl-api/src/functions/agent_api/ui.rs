@@ -124,6 +124,7 @@ pub(super) fn ui_page_list(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult
         project: project.as_ref().map(|p| str_of(p, "_id")),
         pinned: flag(a, "pinned")?,
         embedded_in: doc,
+        include_archived: flag(a, "include_archived")?.unwrap_or(false),
     };
     let mut pages = vec![];
     for p in list_pages(ctx, r, me, &filter)? {

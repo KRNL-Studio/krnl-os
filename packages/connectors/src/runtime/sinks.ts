@@ -755,14 +755,49 @@ export async function resolveBindings(
  */
 const NOT_WHOLE = /^(?:template_install: )?The install of (\S+) at (\S+) is no longer whole:/;
 
+type InstallPage = {
+  slug?: unknown;
+  archived?: unknown;
+  projectId?: unknown;
+  template?: { id?: unknown; installKey?: unknown; databases?: unknown };
+};
+
+/** Lists all visible pages in the project (including archived template installs) so recovery sees every template-owned database. */
+async function listInstallPages(client: KrnlClient, project: string | undefined, signal?: AbortSignal): Promise<InstallPage[]> {
+  let listed: unknown;
+  try {
+    listed = await client.call<unknown>('ui_page_list', { ...(project ? { project } : {}), include_archived: true }, signal);
+  } catch (e) {
+    // Only fall back to name lookup when this krnl-serve does not support ui_page_list; never swallow
+    // rate-limit (429), auth, or transient failures, which would risk creating duplicate databases.
+    if (isCode(e, 'not_found') || isCode(e, 'bad_request', /unknown action/i)) return [];
+    throw e;
+  }
+  const pages = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { pages?: unknown }).pages) ? (listed as { pages: unknown[] }).pages : [];
+  return pages as InstallPage[];
+}
+
+/** Every database ID referenced by any template install's page (live or archived). */
+function templateOwnedIds(pages: readonly InstallPage[]): Set<string> {
+  const owned = new Set<string>();
+  for (const p of pages) {
+    if (!p || typeof p !== 'object' || !p.template || !Array.isArray(p.template.databases)) continue;
+    for (const d of p.template.databases as Array<Record<string, unknown>>) {
+      const id = d?.id ?? d?.databaseId;
+      if (typeof id === 'string' && id.trim()) owned.add(id.trim());
+    }
+  }
+  return owned;
+}
+
 /**
  * What survives of an install that is no longer whole, as krnl-serve tells it on the install's pages
  * (`ui_page_list`: each page's `template`, with every database it made that is still there, by ref,
  * as it is called now, with what an upgrade adopted). Matches by the immutable `template.installKey`
  * (falling back to `slug` only when a minimal stand-in omits `installKey`) and `template.id` named by
  * the conflict, so renaming the page slug never loses survivors and a separate copy is never chosen.
- * Also returns the database IDs owned by any other template install so the `db_list` fallback never
- * binds a database belonging to a separate copy.
+ * Also returns every database ID owned by any template install (live or archived) so the `db_list`
+ * fallback never binds a database belonging to a separate copy.
  */
 async function survivorsOf(
   client: KrnlClient,
@@ -770,35 +805,18 @@ async function survivorsOf(
   wantedKey: string,
   project: string | undefined,
   signal?: AbortSignal,
-): Promise<{ databases: unknown[]; otherInstallDbIds: Set<string> }> {
-  let listed: unknown;
-  try {
-    listed = await client.call<unknown>('ui_page_list', project ? { project } : {}, signal);
-  } catch (e) {
-    // Only fall back to name lookup when this krnl-serve does not support ui_page_list; never swallow
-    // rate-limit (429), auth, or transient failures, which would risk creating duplicate databases.
-    if (isCode(e, 'not_found') || isCode(e, 'bad_request', /unknown action/i)) return { databases: [], otherInstallDbIds: new Set() };
-    throw e;
-  }
-  const pages = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { pages?: unknown }).pages) ? (listed as { pages: unknown[] }).pages : [];
-  type Page = { slug?: unknown; projectId?: unknown; template?: { id?: unknown; installKey?: unknown; databases?: unknown } };
-  const match = (p: Page): boolean => {
+): Promise<{ databases: unknown[]; templateDbIds: Set<string> }> {
+  const pages = await listInstallPages(client, project, signal);
+  const match = (p: InstallPage): boolean => {
     if (!p || typeof p !== 'object' || (!project && p.projectId)) return false;
     const t = p.template;
     if (!t || t.id !== wantedId || !Array.isArray(t.databases)) return false;
     // Prefer immutable installKey; only fall back to editable slug when installKey is absent.
     return typeof t.installKey === 'string' ? t.installKey === wantedKey : p.slug === wantedKey;
   };
-  const exact = (pages as Page[]).find(match);
-  const otherInstallDbIds = new Set<string>();
-  for (const p of pages as Page[]) {
-    if (p === exact || !p || typeof p !== 'object' || !p.template || !Array.isArray(p.template.databases)) continue;
-    for (const d of p.template.databases as Array<Record<string, unknown>>) {
-      const id = d?.id ?? d?.databaseId;
-      if (typeof id === 'string' && id.trim()) otherInstallDbIds.add(id.trim());
-    }
-  }
-  return { databases: exact ? (exact.template!.databases as unknown[]) : [], otherInstallDbIds };
+  const matches = pages.filter(match);
+  const exact = matches.find((p) => !p.archived) ?? matches[0];
+  return { databases: exact ? (exact.template!.databases as unknown[]) : [], templateDbIds: templateOwnedIds(pages) };
 }
 
 /**
@@ -818,7 +836,7 @@ export async function resolveInstall(
   if (wanted.every((t) => explicit[t])) return { bindings: complete(explicit), adoptedProperties: {} };
   const args: Record<string, unknown> = { template: opts.template ?? BURN_TRACKER_TEMPLATE };
   if (opts.project) args.project = opts.project;
-  let otherInstallDbIds = new Set<string>();
+  let templateDbIds: Set<string> | null = null;
   const install = async (): Promise<{ databases?: unknown }> => {
     try {
       return await client.call<{ databases?: unknown }>('template_install', args, signal);
@@ -829,7 +847,7 @@ export async function resolveInstall(
       const notWhole = e instanceof KrnlError && e.code === 'conflict' ? NOT_WHOLE.exec(e.message) : null;
       if (notWhole) {
         const recovered = await survivorsOf(client, notWhole[1]!, notWhole[2]!, opts.project, signal);
-        otherInstallDbIds = recovered.otherInstallDbIds;
+        templateDbIds = recovered.templateDbIds;
         return { databases: recovered.databases };
       }
       throw e;
@@ -883,12 +901,16 @@ export async function resolveInstall(
   const bound = { ...found, ...explicit };
   const lacking = missingTargets(bound);
   if (lacking.length) {
+    // Any database owned by a template install (live or archived) is either already in `bound` for this
+    // install or belongs to another install — never hijack it by name from `db_list`, and never bind one
+    // database to two targets (e.g. a surviving Expenses renamed "Metered Infra").
+    const excluded = templateDbIds ?? templateOwnedIds(await listInstallPages(client, opts.project, signal));
     const listArgs: Record<string, unknown> = opts.project ? { project: opts.project } : {};
     const listed = await client.call<unknown>('db_list', listArgs, signal);
     const rows = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { databases?: unknown }).databases) ? (listed as { databases: unknown[] }).databases : [];
     for (const d of rows as Array<Record<string, unknown>>) {
       const id = typeof d.id === 'string' ? d.id.trim() : '';
-      if (!id || otherInstallDbIds.has(id)) continue;
+      if (!id || excluded.has(id) || Object.values(bound).includes(id)) continue;
       const target = typeof d?.name === 'string' ? targetOf(d.name) : null;
       if (target && lacking.includes(target) && !bound[target]) bound[target] = id;
     }
