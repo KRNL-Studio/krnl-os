@@ -895,7 +895,7 @@ pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResu
     if let Some(t) = page.get("template").filter(|t| t.is_object()) {
         let mut view = super::ui_templates::template_view(ctx, r, me, t)?;
         if view.get("installKey").is_none() {
-            if let Some(key) = super::ui_templates::page_install_key(r, page)? {
+            if let Some(key) = super::ui_templates::page_install_key(page) {
                 view["installKey"] = json!(key);
             }
         }
@@ -944,11 +944,39 @@ pub(crate) struct PageFilter<'a> {
 /// walks the workspace and keeps the pages placed in that project now.
 pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppResult<Vec<Visible<Doc>>> {
     let workspace = str_of(me, "workspaceId");
+    let ac = access(ctx, r, me);
+    if let Some(want) = f.install_key {
+        // Targeted lookup (index + legacy template pages only, never loading unrelated 1 MiB page specs).
+        let mut pages = super::ui_templates::install_pages(r, workspace, want)?;
+        pages.reverse();
+        let mut out = Vec::new();
+        for p in pages {
+            if str_of(&p, "workspaceId") != workspace
+                || (!f.include_archived && truthy(p.get("archived")))
+                || f.pinned.is_some_and(|want_pin| truthy(p.get("pinned")) != want_pin)
+                || f.embedded_in.is_some_and(|doc| p.get("embeddedInDocId").and_then(Value::as_str) != Some(doc))
+            {
+                continue;
+            }
+            let Some(place) = page_place(&ac, r, me, &p)? else { continue };
+            if f.project.is_some_and(|want_proj| place.project_id.as_deref() != Some(want_proj)) {
+                continue;
+            }
+            if ac.can(&place, Feature::Docs, Level::View)? {
+                if let Some(v) = krnl_core::access::check(&viewer_for(me), p, &in_workspace) {
+                    out.push(v);
+                    if out.len() == LIST_MAX {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
     let range = match f.embedded_in {
         Some(doc) => Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", doc),
         None => Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace),
     };
-    let ac = access(ctx, r, me);
     let mut failed = None;
     let rows = r
         .walk(&range, Order::Desc, None)?
@@ -958,11 +986,6 @@ pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppRe
                 || f.pinned.is_some_and(|want| truthy(p.get("pinned")) != want)
             {
                 return Ok(false);
-            }
-            if let Some(want) = f.install_key {
-                if super::ui_templates::page_install_key(r, p)?.as_deref() != Some(want) {
-                    return Ok(false);
-                }
             }
             let Some(place) = page_place(&ac, r, me, p)? else { return Ok(false) };
             if f.project.is_some_and(|want| place.project_id.as_deref() != Some(want)) {

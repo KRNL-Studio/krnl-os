@@ -253,65 +253,116 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
     Ok(out)
 }
 
-/// Every page an install made under this name, archived ones included, oldest first.
-fn install_pages(r: &Read, workspace: &str, install_key: &str) -> AppResult<Vec<Doc>> {
+/// The immutable install key of a template-created page. Uses ONLY immutable fields (`installKey`,
+/// `template.installKey`, `template.install`, or the template's default key from `template.id`) — never the
+/// editable `slug` — so renaming or clearing a legacy page's slug never mutates or erases its install key.
+pub(crate) fn page_install_key_parts(install_key: Option<&str>, template: Option<&Value>) -> Option<String> {
+    if let Some(s) = install_key.filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    let t = template.filter(|t| t.is_object())?;
+    for k in ["installKey", "install"] {
+        if let Some(s) = t.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Some(s.to_owned());
+        }
+    }
+    let tid = t.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    if let Some(bundle) = built_in(tid) {
+        if let Some(slug) = bundle.pointer("/pages/0/slug").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Some(slug.to_owned());
+        }
+    }
+    tid.split('@').next().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The immutable install key of a loaded `uiPages` document.
+pub(crate) fn page_install_key(p: &Doc) -> Option<String> {
+    page_install_key_parts(p.get("installKey").and_then(Value::as_str), p.get("template"))
+}
+
+/// Every page an install made under this name, archived ones included, oldest first. Checks the indexed
+/// `installKey` first and also finds legacy pages rematerialized by native sync without a top-level
+/// `installKey` (reading only `id` and `$.template`, never loading page `spec` payloads).
+pub(crate) fn install_pages(r: &Read, workspace: &str, install_key: &str) -> AppResult<Vec<Doc>> {
     let range = Index::get(Table::UiPages, "by_workspaceId_and_installKey")?
         .eq("workspaceId", workspace)
         .eq("installKey", install_key);
     let anyone = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
-    Ok(r.walk(&range, Order::Asc, None)?
+    let mut pages: Vec<Doc> = r
+        .walk(&range, Order::Asc, None)?
         .visible_take(&anyone, &|_: &krnl_core::access::Viewer, _: &Doc| true, MAX_PAGES + 1)
         .into_iter()
         .map(Visible::into_inner)
-        .collect())
-}
-
-/// The install key of a template-created page, matching `uiPages/002`'s fallback chain so a legacy page
-/// rematerialized by native sync without top-level `installKey` still resolves to its exact install key.
-pub(crate) fn page_install_key(r: &Read, p: &Doc) -> AppResult<Option<String>> {
-    if let Some(s) = p.get("installKey").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        return Ok(Some(s.to_owned()));
+        .collect();
+    if pages.len() > MAX_PAGES {
+        return Ok(pages);
     }
-    let Some(t) = p.get("template").filter(|t| t.is_object()) else { return Ok(None) };
-    for k in ["installKey", "install"] {
-        if let Some(s) = t.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            return Ok(Some(s.to_owned()));
-        }
-    }
-    if let Some(first_id) = t.get("pages").and_then(|v| v.get(0)).and_then(Value::as_str) {
-        if let Some(first) = r.get(Table::UiPages, first_id)? {
-            if let Some(s) = first.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                return Ok(Some(s.to_owned()));
+    let mut seen: HashSet<String> = pages.iter().map(|p| str_of(p, "_id").to_owned()).collect();
+    let legacy_ids: Vec<String> = {
+        let mut stmt = r
+            .conn()
+            .prepare_cached(
+                "select id, json_extract(doc, '$.template') from uiPages \
+                 where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
+                   and ix_installKey_t = 0 and json_type(doc, '$.template') = 'object' \
+                 order by created asc, id asc",
+            )
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let rows = stmt
+            .query_map([workspace], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, tpl_json) = row.map_err(|e| AppError::Internal(e.into()))?;
+            if seen.contains(&id) {
+                continue;
+            }
+            let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
+            if page_install_key_parts(None, Some(&tpl)).as_deref() == Some(install_key) {
+                seen.insert(id.clone());
+                out.push(id);
+                if pages.len() + out.len() > MAX_PAGES {
+                    break;
+                }
             }
         }
+        out
+    };
+    for id in legacy_ids {
+        if let Some(doc) = r.get(Table::UiPages, &id)? {
+            pages.push(doc);
+        }
     }
-    Ok(p.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+    Ok(pages)
 }
 
 /// Every database owned by any template install in this workspace (live or archived), read atomically from
-/// `uiPages` via `by_workspaceId` with no 500-page cap: `database_id -> (installKey, templateRef)`.
-/// Walks `by_workspaceId` (not `by_workspaceId_and_installKey`) so legacy pages rematerialized by native sync
-/// without a top-level `installKey` are still included via `page_install_key`.
+/// `uiPages` via a narrow SQLite query selecting only `id`, `$.installKey`, and `$.template` (never loading
+/// 1 MiB page `spec` payloads or non-template pages, with no 500-page cap): `database_id -> (installKey, templateRef)`.
 pub(crate) fn template_database_owners(
     r: &Read,
     workspace: &str,
 ) -> AppResult<std::collections::HashMap<String, (String, String)>> {
-    let range = Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace);
-    let anyone = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
-    let pages = r.walk(&range, Order::Asc, None)?.visible_take(
-        &anyone,
-        &|_: &krnl_core::access::Viewer, _: &Doc| true,
-        usize::MAX,
-    );
+    let mut stmt = r
+        .conn()
+        .prepare_cached(
+            "select id, json_extract(doc, '$.installKey'), json_extract(doc, '$.template') from uiPages \
+             where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
+               and json_type(doc, '$.template') = 'object' \
+             order by created asc, id asc",
+        )
+        .map_err(|e| AppError::Internal(e.into()))?;
+    let rows = stmt
+        .query_map([workspace], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?))
+        })
+        .map_err(|e| AppError::Internal(e.into()))?;
     let mut owners = std::collections::HashMap::new();
-    for page in pages {
-        let p = page.into_inner();
-        let Some(dbs) = p.get("template").and_then(|t| t.get("databases")).and_then(Value::as_array) else {
-            continue;
-        };
-        let Some(key) = page_install_key(r, &p)? else {
-            continue;
-        };
+    for row in rows {
+        let (page_id, install_key, tpl_json) = row.map_err(|e| AppError::Internal(e.into()))?;
+        let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
+        let Some(dbs) = tpl.get("databases").and_then(Value::as_array) else { continue };
+        let key = page_install_key_parts(install_key.as_deref(), Some(&tpl)).unwrap_or(page_id);
         for d in dbs {
             let (Some(id), Some(r)) = (d.get("id").and_then(Value::as_str), d.get("ref").and_then(Value::as_str))
             else {
@@ -326,8 +377,8 @@ pub(crate) fn template_database_owners(
 /// A page an install made, given a fresh id (its doc moved to another audience): the install's record, on
 /// every page of it, names the new id.
 pub(crate) fn repoint_page(w: &Write, page: &Doc, old: &str, new: &str) -> AppResult<()> {
-    let Some(key) = page.get("installKey").and_then(Value::as_str) else { return Ok(()) };
-    for row in install_pages(w, str_of(page, "workspaceId"), key)? {
+    let Some(key) = page_install_key(page) else { return Ok(()) };
+    for row in install_pages(w, str_of(page, "workspaceId"), &key)? {
         let Some(mut record) = row.get("template").filter(|t| t.is_object()).cloned() else { continue };
         let Some(pages) = record.get_mut("pages").and_then(Value::as_array_mut) else { continue };
         if !pages.iter().any(|p| p == old) {
@@ -355,13 +406,17 @@ fn replay(ctx: &Ctx, w: &Write, me: &Doc, pages: &[Doc], wanted: &Value, first_s
     if record.get("id") != wanted.get("id") {
         return Err(taken(first_slug));
     }
-    for k in ["installKey", "source", "digest", "projectId", "folderId"] {
-        if record.get(k).unwrap_or(&Value::Null) != wanted.get(k).unwrap_or(&Value::Null) {
-            return Err(conflict(format!(
-                "{first_slug} is another install of {}: it came from a different bundle or was installed somewhere else. Give this install a slug of its own to install it beside it.",
-                wanted["id"].as_str().unwrap_or_default()
-            )));
-        }
+    let key_matches =
+        page_install_key_parts(None, Some(record)).as_deref() == wanted.get("installKey").and_then(Value::as_str);
+    if !key_matches
+        || ["source", "digest", "projectId", "folderId"]
+            .into_iter()
+            .any(|k| record.get(k).unwrap_or(&Value::Null) != wanted.get(k).unwrap_or(&Value::Null))
+    {
+        return Err(conflict(format!(
+            "{first_slug} is another install of {}: it came from a different bundle or was installed somewhere else. Give this install a slug of its own to install it beside it.",
+            wanted["id"].as_str().unwrap_or_default()
+        )));
     }
     // Whole: every page it made is still here and live (the first among them), and every database and widget.
     let view = template_view(ctx, w, me, record)?;
@@ -651,10 +706,13 @@ fn upgradable(pages: &[Doc], wanted: &Value, key: &str, version: f64) -> Option<
     let (old_key, old_version) = record.get("id")?.as_str()?.split_once("@v")?;
     let old_version: f64 = old_version.parse().ok()?;
     let same = |k: &str| record.get(k).unwrap_or(&Value::Null) == wanted.get(k).unwrap_or(&Value::Null);
+    let key_matches =
+        page_install_key_parts(None, Some(record)).as_deref() == wanted.get("installKey").and_then(Value::as_str);
     (old_key == key
         && old_version < version
         && wanted["source"] == "builtin"
-        && ["source", "installKey", "projectId", "folderId"].into_iter().all(same))
+        && key_matches
+        && ["source", "projectId", "folderId"].into_iter().all(same))
     .then(|| record.clone())
 }
 

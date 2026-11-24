@@ -1826,8 +1826,24 @@ fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
     let by_key =
         f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }));
     assert_eq!(by_key["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(by_key["pages"][0]["template"]["installKey"], "burn-tracker");
     let no_key = f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "other" }));
     assert!(no_key["pages"].as_array().unwrap().is_empty());
+    // Round 11 P1-1: template_install itself finds the rematerialized legacy install (replays instead of name-taken conflict).
+    let replay_legacy = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(replay_legacy["installed"], false);
+    // Round 11 P1-2: renaming and then clearing the legacy page's slug never mutates or drops ownership.
+    f.agent("ui_page_update", json!({ "page": page, "expected_version": 2, "slug": "renamed-burn" }));
+    f.agent("ui_page_update", json!({ "page": page, "expected_version": 3, "slug": null }));
+    let listed_after_clear = f.agent("db_list", json!({ "project": "KOB" }));
+    let ex_after_clear = listed_after_clear.as_array().unwrap().iter().find(|d| d["id"] == expenses).unwrap();
+    assert_eq!(
+        (&ex_after_clear["templateInstallKey"], &ex_after_clear["templateRef"]),
+        (&json!("burn-tracker"), &json!("db_burn_expenses"))
+    );
+    let by_key_after_clear =
+        f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }));
+    assert_eq!(by_key_after_clear["pages"].as_array().unwrap().len(), 1);
     let standalone = f.agent("db_create", json!({ "name": "Standalone", "project": "KOB" }))["id"].clone();
     let listed = f.agent("db_list", json!({ "project": "KOB" }));
     assert!(listed
