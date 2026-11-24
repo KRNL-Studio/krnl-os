@@ -323,7 +323,8 @@ describe('#5 update-only subscription writes, by row id, re-verified', () => {
     const update = { id: 'a', values: { Amount: 20 }, day: '2026-11-03', vendor: 'Vercel', vendorSlug: 'vercel' };
     expect(stillValid([update], rows, {}).ok).toHaveLength(1);
     expect(stillValid([update], [...rows, { id: 'b', Name: 'Other', 'Sync key': 'sub:vercel' }], {})).toEqual({ ok: [], dropped: { ambiguous: 1 } });
-    expect(matchSubscription([{ id: 'x', Name: 'Vercel', 'Sync key': 'sub:other' }, { id: 'y', Name: 'Netlify', 'Sync key': 'sub:other' }], { vendor: 'Vercel', vendorSlug: 'vercel' }, {})).toMatchObject({ ambiguous: [{ id: 'x' }, { id: 'y' }] });
+    // A row keyed to another vendor is never matched by its Name (Round 2 #5).
+    expect(matchSubscription([{ id: 'x', Name: 'Vercel', 'Sync key': 'sub:other' }, { id: 'y', Name: 'Netlify', 'Sync key': 'sub:other' }], { vendor: 'Vercel', vendorSlug: 'vercel' }, {})).toBeNull();
     await sidecar.close();
   });
 

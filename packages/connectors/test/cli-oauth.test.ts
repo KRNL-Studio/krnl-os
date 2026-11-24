@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { main, type CliIO } from '../src/cli.js';
-import { GOOGLE_SCOPES, GoogleOAuthError, INVALID_GRANT_HINT, type PkceFlowOptions } from '../src/runtime/google-oauth.js';
+import { CALENDARLIST_READONLY_SCOPE, GOOGLE_SCOPES, GoogleOAuthError, INVALID_GRANT_HINT, type PkceFlowOptions } from '../src/runtime/google-oauth.js';
 import { Vault } from '../src/runtime/vault.js';
 import { keyProvider, MASTER_HEX, tempDir } from './helpers/setup.js';
 
@@ -53,7 +53,7 @@ describe('oauth google', () => {
     });
     const file = clientFile({ installed: { client_id: 'client-9.apps.googleusercontent.com', client_secret: CLIENT_SECRET, redirect_uris: ['http://localhost'] } });
     expect(await main(['oauth', 'google', '--client-file', file], t.io)).toBe(0);
-    expect(seen.map((o) => o.scopes)).toEqual([[GOOGLE_SCOPES.gmail], [GOOGLE_SCOPES.calendar]]);
+    expect(seen.map((o) => o.scopes)).toEqual([[GOOGLE_SCOPES.gmail], [GOOGLE_SCOPES.calendar, CALENDARLIST_READONLY_SCOPE]]);
     expect(seen[0]).toMatchObject({ clientId: 'client-9.apps.googleusercontent.com', clientSecret: CLIENT_SECRET });
     expect(t.errors()).toContain('https://accounts.google.com/o/oauth2/v2/auth?client_id=x');
     expect(t.text()).toContain('Stored the Google refresh token for gmail.');
@@ -141,7 +141,7 @@ describe('oauth google', () => {
     let exchanged: URLSearchParams | undefined;
     const fetchImpl = (async (_: unknown, init?: RequestInit) => {
       exchanged = new URLSearchParams(String(init?.body));
-      return new Response(JSON.stringify({ refresh_token: REFRESH, scope: GOOGLE_SCOPES.calendar }), { status: 200 });
+      return new Response(JSON.stringify({ refresh_token: REFRESH, scope: `${GOOGLE_SCOPES.calendar} ${CALENDARLIST_READONLY_SCOPE}` }), { status: 200 });
     }) as typeof fetch;
     let browser: Promise<Response> | undefined;
     const t = io({ fetchImpl, resolve: async () => [{ address: '142.250.0.1', family: 4 }], timeoutMs: 5000 }, (s) => {

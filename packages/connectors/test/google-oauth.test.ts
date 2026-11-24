@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { createEgressFetch } from '../src/runtime/egress.js';
-import { checkGrantedScopes, GOOGLE_SCOPES, GoogleOAuthError, GoogleTokenSource, googleFetch, pkcePair, REFRESH_EARLY_MS, sameString, startGooglePkceFlow } from '../src/runtime/google-oauth.js';
+import { checkGrantedScopes, GOOGLE_SCOPES, GoogleOAuthError, onFlushed, GoogleTokenSource, googleFetch, pkcePair, REFRESH_EARLY_MS, sameString, startGooglePkceFlow } from '../src/runtime/google-oauth.js';
 import { Redactor } from '../src/runtime/redact.js';
 import { fakeToken, upstreamFetch } from './helpers/fake-apis.js';
 
@@ -365,5 +366,52 @@ describe('Round 1 #8/#9: least privilege and a listener that never lingers', () 
     });
     expect(r.refreshToken).toBe('1//closed-first');
     expect(listenerUpDuringExchange).toBe(false);
+  });
+});
+
+describe('Round 2 #10 and #8', () => {
+  it("settles on 'finish', and treats a socket closed before it as dropped, never as delivered", () => {
+    const fake = () => Object.assign(new EventEmitter(), { writableFinished: false });
+    const seen: string[] = [];
+    const flushed = fake();
+    onFlushed(flushed as never, () => seen.push('flushed'), () => seen.push('dropped'));
+    flushed.writableFinished = true;
+    flushed.emit('finish');
+    flushed.emit('close');
+    const dropped = fake();
+    onFlushed(dropped as never, () => seen.push('flushed'), () => seen.push('dropped'));
+    dropped.emit('close');
+    dropped.emit('finish');
+    // A 'close' that comes once the response finished is not a drop either.
+    const late = fake();
+    onFlushed(late as never, () => seen.push('flushed'), () => seen.push('dropped'));
+    late.writableFinished = true;
+    late.emit('close');
+    expect(seen).toEqual(['flushed', 'dropped']);
+  });
+
+  it('reads the OAuth credential from one vault snapshot when the context offers it', async () => {
+    const asked: string[][] = [];
+    let forms: URLSearchParams | undefined;
+    const fetchImpl = (async (_: unknown, init?: RequestInit) => {
+      forms = new URLSearchParams(String(init?.body));
+      return new Response(JSON.stringify({ access_token: 'ya29.snapshot-token', expires_in: 3600, scope: GOOGLE_SCOPES.gmail }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const ctx = {
+      fetch: createEgressFetch({ hosts: ['oauth2.googleapis.com'], redactor: new Redactor(), fetchImpl, resolve: publicDns, sleep: async () => {} }),
+      secret: async (): Promise<string> => {
+        throw new Error('one at a time must not be used');
+      },
+      secrets: async (names: readonly string[]) => {
+        asked.push([...names]);
+        return { client_id: 'client-snap.apps', client_secret: 'GOCSPX-snap-secret', refresh_token: '1//snap-refresh' };
+      },
+      signal: new AbortController().signal,
+    };
+    expect(await new GoogleTokenSource().accessToken(ctx, { connector: 'gmail', scopes: [GOOGLE_SCOPES.gmail] })).toBe('ya29.snapshot-token');
+    expect(asked).toEqual([['client_id', 'client_secret', 'refresh_token']]);
+    expect(Object.fromEntries(forms!)).toMatchObject({ client_id: 'client-snap.apps', client_secret: 'GOCSPX-snap-secret', refresh_token: '1//snap-refresh' });
+    const missing = { ...ctx, secrets: async () => ({ client_id: 'client-snap.apps' }) };
+    await expect(new GoogleTokenSource().accessToken(missing, { connector: 'gmail', scopes: [GOOGLE_SCOPES.gmail] })).rejects.toThrow('client_secret is not set');
   });
 });

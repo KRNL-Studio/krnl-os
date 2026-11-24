@@ -45,6 +45,12 @@ export function checkPostAck(r: unknown): { id: string | null; deduped: boolean 
   return { id, deduped: false };
 }
 export const ROWS_PER_CALL = 500;
+
+/** Two cell values as equal for a precondition: empty (undefined, null, '') is null; strings are trimmed. */
+export function sameCell(a: unknown, b: unknown): boolean {
+  const n = (v: unknown) => (v === undefined || v === null || (typeof v === 'string' && v.trim() === '') ? null : typeof v === 'string' ? v.trim() : v);
+  return JSON.stringify(n(a)) === JSON.stringify(n(b));
+}
 const ROW_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const QUERY_PAGE = 200;
 const QUERY_MAX = 10_000;
@@ -201,7 +207,11 @@ export class KrnlSinks {
    * key is involved, so a rekeyed row is never duplicated. User-owned columns and the Sync key are
    * dropped; if the schema cannot be read, nothing is written.
    */
-  async update(target: string, rows: Array<{ id: string; values: Record<string, unknown> }>, signal?: AbortSignal): Promise<{ updated: number; missing: string[] }> {
+  async update(
+    target: string,
+    rows: Array<{ id: string; values: Record<string, unknown>; expect?: Record<string, unknown> }>,
+    signal?: AbortSignal,
+  ): Promise<{ updated: number; missing: string[]; conflicts: string[] }> {
     const database = this.databaseFor(target);
     let ownedIds: Set<string>;
     try {
@@ -222,12 +232,28 @@ export class KrnlSinks {
         if (!isCell(v)) throw new Error(`Column "${col}" holds a value that is not a cell`);
         values[col] = v;
       }
-      return { id: r.id, values };
+      const expect = r.expect && typeof r.expect === 'object' ? { ...r.expect } : undefined;
+      return { id: r.id, values, expect };
     });
     let updated = 0;
     const missing: string[] = [];
-    for (const row of shaped) {
+    const conflicts: string[] = [];
+    // Preconditions: read the rows again right before writing (krnl-serve has no compare-and-set).
+    let current: Map<string, Row> | null = null;
+    if (shaped.some((r) => r.expect && Object.keys(r.values).length)) current = new Map((await this.query(target, {}, signal)).map((r) => [r.id, r]));
+    for (const { expect, ...row } of shaped) {
       if (Object.keys(row.values).length === 0) continue;
+      if (expect && current) {
+        const now = current.get(row.id);
+        if (!now) {
+          missing.push(row.id);
+          continue;
+        }
+        if (Object.entries(expect).some(([col, want]) => !sameCell(now[col], want))) {
+          conflicts.push(row.id);
+          continue;
+        }
+      }
       try {
         const r = await this.client.call<{ updated?: unknown }>('db_rows_update', { database, edits: [row] }, signal);
         if (!r || r.updated !== 1) throw new AckError('db_rows_update did not acknowledge the row');
@@ -241,7 +267,7 @@ export class KrnlSinks {
         throw e;
       }
     }
-    return { updated, missing };
+    return { updated, missing, conflicts };
   }
 
   async query(target: string, q: RowQuery = {}, signal?: AbortSignal): Promise<Row[]> {

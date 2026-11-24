@@ -35,7 +35,7 @@ export interface SpooledEvent {
   payload: unknown;
 }
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS cursors (
   connector TEXT NOT NULL, stream TEXT NOT NULL, key TEXT NOT NULL,
@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS alerts_posted (
 CREATE TABLE IF NOT EXISTS pending_nudges (
   connector TEXT NOT NULL, stream TEXT NOT NULL, requested_at TEXT NOT NULL,
   claimed_by TEXT, claimed_until TEXT,
+  generation INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (connector, stream)
 );
 `;
@@ -74,6 +75,8 @@ export interface PendingNudge {
   requestedAt: Date;
   claimedBy: string | null;
   claimedUntil: Date | null;
+  /** Bumped by every request: a run clears the nudge only if no request came after its claim. */
+  generation: number;
 }
 
 /** How long a claimed webhook event stays claimed: longer than any run may take. */
@@ -177,6 +180,8 @@ export class StateStore {
         rebuilt = true;
       }
       db.exec(SCHEMA);
+      // v4 → v5: nudges gained a generation counter.
+      if (!columns('pending_nudges').has('generation')) db.exec('ALTER TABLE pending_nudges ADD COLUMN generation INTEGER NOT NULL DEFAULT 1');
       // Message ids were once stored verbatim: keep only the ones that are plainly ids.
       for (const r of db.prepare('SELECT alert_hash, message_id FROM alerts_posted WHERE message_id IS NOT NULL').all() as { alert_hash: string; message_id: string }[]) {
         const safe = safeMessageId(r.message_id, this.redactor);
@@ -424,7 +429,7 @@ export class StateStore {
     this.db
       .prepare(
         'INSERT INTO pending_nudges (connector, stream, requested_at) VALUES (?, ?, ?) ' +
-          'ON CONFLICT (connector, stream) DO UPDATE SET requested_at = MAX(requested_at, excluded.requested_at)',
+          'ON CONFLICT (connector, stream) DO UPDATE SET requested_at = MAX(requested_at, excluded.requested_at), generation = pending_nudges.generation + 1',
       )
       .run(connector, stream, iso(at));
   }
@@ -441,29 +446,31 @@ export class StateStore {
       requestedAt: new Date(String(r.requested_at)),
       claimedBy: (r.claimed_by as string | null) ?? null,
       claimedUntil: date(r.claimed_until),
+      generation: Number(r.generation),
     }));
   }
 
   /**
    * Claims a pending nudge atomically (unclaimed, or its lease ran out), so the daemon and a CLI
-   * replay never both run it. Returns the request time the claim covers, or null.
+   * replay never both run it. Returns the request time and generation the claim covers, or null.
    */
-  claimNudge(connector: string, stream: string, owner: string, now: Date, leaseMs = EVENT_LEASE_MS): Date | null {
+  claimNudge(connector: string, stream: string, owner: string, now: Date, leaseMs = EVENT_LEASE_MS): { requestedAt: Date; generation: number } | null {
     const r = this.db
       .prepare(
-        'UPDATE pending_nudges SET claimed_by = ?, claimed_until = ? WHERE connector = ? AND stream = ? AND (claimed_by IS NULL OR claimed_until IS NULL OR claimed_until <= ?) RETURNING requested_at',
+        'UPDATE pending_nudges SET claimed_by = ?, claimed_until = ? WHERE connector = ? AND stream = ? AND (claimed_by IS NULL OR claimed_until IS NULL OR claimed_until <= ?) RETURNING requested_at, generation',
       )
-      .get(owner, iso(new Date(now.getTime() + leaseMs)), connector, stream, iso(now)) as { requested_at: string } | undefined;
-    return r ? new Date(r.requested_at) : null;
+      .get(owner, iso(new Date(now.getTime() + leaseMs)), connector, stream, iso(now)) as { requested_at: string; generation: number } | undefined;
+    return r ? { requestedAt: new Date(r.requested_at), generation: Number(r.generation) } : null;
   }
 
   /**
    * Finishes a claimed nudge after its run succeeded: removed if no newer nudge arrived meanwhile,
    * otherwise only released (so the newer one still runs).
    */
-  finishNudge(connector: string, stream: string, owner: string, requestedAt: Date): void {
+  finishNudge(connector: string, stream: string, owner: string, generation: number): void {
     this.tx(() => {
-      const r = this.db.prepare('DELETE FROM pending_nudges WHERE connector = ? AND stream = ? AND claimed_by = ? AND requested_at = ?').run(connector, stream, owner, iso(requestedAt));
+      // By generation, not time: a second request in the same millisecond still bumps it.
+      const r = this.db.prepare('DELETE FROM pending_nudges WHERE connector = ? AND stream = ? AND claimed_by = ? AND generation = ?').run(connector, stream, owner, generation);
       if (Number(r.changes) === 0) this.releaseNudge(connector, stream, owner);
     });
   }

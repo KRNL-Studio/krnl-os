@@ -102,6 +102,16 @@ describe('stripe fee math', () => {
     expect(() => parseStripeConfig({ currency: 'ZZZ' })).toThrow('Stripe supports');
   });
 
+  it('Round 2 #7: extrapolates at full precision before rounding to the base currency', () => {
+    const jpy = parseStripeConfig({ account: 'acme', currency: 'JPY' });
+    // November has 30 days; on the 2nd, one day is complete.
+    const row = feeMeteredRow(jpy, '2026-11', new Date('2026-11-02T06:00:00Z'), [{ day: '2026-11-01', amount: 0.49 }]);
+    expect(row['MTD spend']).toBe(0);
+    expect(row['EOM projection']).toBe(15);
+    const inr = parseStripeConfig({ account: 'acme' });
+    expect(feeMeteredRow(inr, '2026-11', new Date('2026-11-02T06:00:00Z'), [{ day: '2026-11-01', amount: 0.004 }])['EOM projection']).toBe(0.12);
+  });
+
   it('Round 1 #10: checks every balance transaction strictly', () => {
     const ok = tx('2026-11-02T10:00:00Z', 100);
     expect(() => checkTransaction(ok)).not.toThrow();
@@ -423,15 +433,15 @@ describe('stripe fees stream', () => {
       const other = new StateStore({ dataDir: tmp.dir, workspaceId: 'ws_test', redactor: new Redactor() });
       try {
         other.requestNudge('stripe', 'fees', clock.now());
-        expect(other.claimNudge('stripe', 'fees', 'cli:1', clock.now(), 60_000)).not.toBeNull();
+        const claim = other.claimNudge('stripe', 'fees', 'cli:1', clock.now(), 60_000);
+        expect(claim).not.toBeNull();
         await sidecar.drainEvents();
         expect(stripe.calls).toHaveLength(0);
         // A second claim fails while the first holds; a new request during the run is kept.
         expect(sidecar.state.claimNudge('stripe', 'fees', 'daemon', clock.now())).toBeNull();
-        const firstAsk = other.pendingNudges()[0]!.requestedAt;
         clock.advance(1_000);
         other.requestNudge('stripe', 'fees', clock.now());
-        other.finishNudge('stripe', 'fees', 'cli:1', firstAsk);
+        other.finishNudge('stripe', 'fees', 'cli:1', claim!.generation);
         expect(other.pendingNudges()).toHaveLength(1);
         expect(other.pendingNudges()[0]!.claimedBy).toBeNull();
         // Now the daemon runs it, once, and clears it.

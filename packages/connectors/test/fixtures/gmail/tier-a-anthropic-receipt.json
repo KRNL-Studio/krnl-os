@@ -1,6 +1,6 @@
 {
   "name": "tier-a-anthropic-receipt",
-  "from": "Anthropic, PBC <invoice+statements@mail.anthropic.com>",
+  "from": "\"Anthropic, PBC\" <invoice+statements@mail.anthropic.com>",
   "subject": "Your receipt from Anthropic, PBC #2201-4455",
   "date": "2026-11-05",
   "plain": "Receipt from Anthropic, PBC\nReceipt #2201-4455\nAmount paid $50.00\nDate paid November 5, 2026\nClaude API credits   $50.00\nQuestions? Visit support.anthropic.com",

@@ -1,6 +1,11 @@
 // Google Calendar: subscription renewals from Fixed Subscriptions as all-day events in a calendar
-// of their own ("KRNL Renewals"), one way — KRNL OS → Calendar, never back. The scope is
-// `calendar.app.created`, so the connector can only see and touch calendars it made itself.
+// of their own ("KRNL Renewals"), one way — KRNL OS → Calendar, never back. The scopes are exactly
+// `calendar.app.created` (it can only touch calendars it made itself) and
+// `calendar.calendarlist.readonly` (to find a calendar whose create response was lost).
+// - Workspaces sharing one Google account never touch each other's calendar: the calendar's
+//   description carries `krnl-workspace:<tag>` and every event `krnlWorkspace=<tag>` (a hash of the
+//   workspace id). Only a calendar with this workspace's tag is adopted, and only this workspace's
+//   events are listed and reconciled.
 //
 // - Calendar never writes to KRNL OS: it only reads Fixed Subscriptions (`db_query`), and makes no
 //   row, template or post writes of its own (check-ins and health alerts are the sidecar's standard
@@ -24,12 +29,16 @@
 import { createHash } from 'node:crypto';
 import { defineConnector, type Connector, type Row, type SyncContext } from '../sdk.js';
 import { addDays, dayIn, dayOfCell, daysBetween } from '../runtime/dates.js';
-import { GOOGLE_SCOPES, GOOGLE_SECRETS, GOOGLE_TOKEN_HOST, GoogleTokenSource, googleFetch, jsonOf, type TokenRequest } from '../runtime/google-oauth.js';
+import { GOOGLE_CONNECTOR_SCOPES, GOOGLE_SECRETS, GOOGLE_TOKEN_HOST, GoogleTokenSource, googleFetch, jsonOf, type TokenRequest } from '../runtime/google-oauth.js';
 import { isCancelled } from './gmail.js';
 import { discardBody, money, num, obj, text } from './util.js';
 
 export const CALENDAR_API = 'https://www.googleapis.com/calendar/v3';
-export const CALENDAR_SCOPE = GOOGLE_SCOPES.calendar;
+/** The exact scopes Calendar asks for and accepts. */
+export const CALENDAR_SCOPES = GOOGLE_CONNECTOR_SCOPES.calendar;
+const TAG = /^[0-9a-f]{16}$/;
+/** The marker in the calendar's description that says which workspace it belongs to. */
+export const workspaceMarker = (tag: string) => `krnl-workspace:${tag}`;
 
 export interface CalendarConfig {
   calendarName: string;
@@ -124,7 +133,7 @@ export interface RenewalEvent {
 const clean = (s: string, n: number) => s.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
 
 /** The events Fixed Subscriptions asks for on `today`: active rows renewing from yesterday to the horizon. */
-export function desiredEvents(rows: readonly Row[], today: string, cfg: CalendarConfig): RenewalEvent[] {
+export function desiredEvents(rows: readonly Row[], today: string, cfg: CalendarConfig, workspaceTag = ''): RenewalEvent[] {
   const out = new Map<string, RenewalEvent>();
   for (const r of rows) {
     if (isCancelled(r)) continue;
@@ -147,7 +156,7 @@ export function desiredEvents(rows: readonly Row[], today: string, cfg: Calendar
       transparency: 'transparent',
       status: 'confirmed',
       reminders: cfg.reminderDays > 0 ? { useDefault: false, overrides: [{ method: 'popup', minutes: cfg.reminderDays * 1440 }] } : { useDefault: false, overrides: [] },
-      extendedProperties: { private: { krnlSource: 'krnl-renewals' } },
+      extendedProperties: { private: { krnlSource: 'krnl-renewals', ...(workspaceTag ? { krnlWorkspace: workspaceTag } : {}) } },
     };
     const hash = createHash('sha256').update(JSON.stringify(body)).digest('hex').slice(0, 16);
     out.set(id, { id, hash, body });
@@ -169,7 +178,7 @@ async function fail(res: Response, what: string): Promise<never> {
 }
 
 /** Pages of a Google list (`items`, `nextPageToken`), at most LIST_PAGES; more fails the run. */
-async function listAll(ctx: Ctx, tokens: GoogleTokenSource, req: TokenRequest, path: string, params: Record<string, string>, what: string): Promise<Record<string, unknown>[]> {
+async function listAll(ctx: Ctx, tokens: GoogleTokenSource, req: TokenRequest, path: string, params: Array<[string, string]>, what: string): Promise<Record<string, unknown>[]> {
   const out: Record<string, unknown>[] = [];
   let pageToken: string | undefined;
   for (let page = 0; page < LIST_PAGES; page++) {
@@ -187,11 +196,17 @@ async function listAll(ctx: Ctx, tokens: GoogleTokenSource, req: TokenRequest, p
   throw new Error(`Google Calendar ${what} ran past ${LIST_PAGES} pages`);
 }
 
-/** An app-created calendar with this name (the scope lists only the app's own), if there is one. */
+/**
+ * A calendar THIS workspace created with this name, if there is one: its description must carry
+ * this workspace's marker, so a calendar another workspace (on the same Google account) made is
+ * never adopted, even with the same name.
+ */
 async function findOwnCalendar(ctx: Ctx, tokens: GoogleTokenSource, req: TokenRequest, summary: string): Promise<string | null> {
-  const items = await listAll(ctx, tokens, req, '/users/me/calendarList', { maxResults: '250', minAccessRole: 'owner' }, 'calendar list');
+  const marker = workspaceMarker(ctx.workspaceTag);
+  const items = await listAll(ctx, tokens, req, '/users/me/calendarList', [['maxResults', '250'], ['minAccessRole', 'owner']], 'calendar list');
   const ids = items
-    .filter((c) => c.summary === summary && c.deleted !== true && typeof c.id === 'string' && CAL_ID.test(c.id))
+    .filter((c) => c.summary === summary && typeof c.description === 'string' && c.description.split(/\s+/).includes(marker))
+    .filter((c) => c.deleted !== true && typeof c.id === 'string' && CAL_ID.test(c.id))
     .map((c) => c.id as string)
     .sort();
   if (ids.length > 1) ctx.log('Found more than one renewals calendar; using one of them', { calendars: ids.length });
@@ -222,7 +237,7 @@ async function ensureCalendar(ctx: Ctx, tokens: GoogleTokenSource, req: TokenReq
   await ctx.cursor.checkpoint<CalendarCursor>({ events: { ...(prior.events ?? {}) }, creatingCalendar: { summary: ctx.config.calendarName, startedAt: ctx.now.toISOString() } });
   const res = await call(ctx, tokens, req, 'POST', '/calendars', {
     summary: ctx.config.calendarName,
-    description: 'Subscription renewals from KRNL OS, synced one way.',
+    description: `Subscription renewals from KRNL OS, synced one way.\n\n${workspaceMarker(ctx.workspaceTag)}`,
     timeZone: ctx.config.timeZone,
   });
   if (!res.ok) return fail(res, 'calendar creation');
@@ -247,7 +262,13 @@ async function reconcile(ctx: Ctx, tokens: GoogleTokenSource, req: TokenRequest,
     tokens,
     req,
     `/calendars/${encodeURIComponent(calendarId)}/events`,
-    { privateExtendedProperty: APP_PROPERTY, showDeleted: 'false', maxResults: '2500' },
+    // Only this workspace's events: another workspace's never count as orphans here.
+    [
+      ['privateExtendedProperty', APP_PROPERTY],
+      ['privateExtendedProperty', `krnlWorkspace=${ctx.workspaceTag}`],
+      ['showDeleted', 'false'],
+      ['maxResults', '2500'],
+    ],
     'event list',
   );
   const live = new Set(items.filter((e) => e.status !== 'cancelled' && typeof e.id === 'string' && EVENT_ID.test(e.id)).map((e) => e.id as string));
@@ -293,7 +314,8 @@ async function deleteEvent(ctx: Ctx, tokens: GoogleTokenSource, req: TokenReques
 
 async function syncRenewals(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> {
   const cfg = ctx.config;
-  const req: TokenRequest = { connector: 'calendar', scopes: [CALENDAR_SCOPE], useClientSecret: cfg.useClientSecret };
+  if (!TAG.test(ctx.workspaceTag)) throw new Error('calendar: the workspace tag is missing');
+  const req: TokenRequest = { connector: 'calendar', scopes: CALENDAR_SCOPES, useClientSecret: cfg.useClientSecret };
   const prior = (await ctx.cursor.get<CalendarCursor>()) ?? {};
   const cal = await ensureCalendar(ctx, tokens, req, prior);
   const calendarId = cal.calendarId!;
@@ -308,7 +330,7 @@ async function syncRenewals(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> 
   }
 
   const today = dayIn(ctx.now, cfg.timeZone);
-  let desired = desiredEvents(await ctx.query('subscriptions'), today, cfg);
+  let desired = desiredEvents(await ctx.query('subscriptions'), today, cfg, ctx.workspaceTag);
   if (desired.length > cfg.maxEvents) {
     ctx.log('More renewals than maxEvents: the furthest ones are left out', { renewals: desired.length, maxEvents: cfg.maxEvents });
     desired = desired.slice(0, cfg.maxEvents);

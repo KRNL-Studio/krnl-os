@@ -98,6 +98,8 @@ export interface PendingSearch {
   pageToken?: string | null;
   /** The mailbox position when the search began: the watermark once the search is exhausted. */
   targetHistoryId?: string;
+  /** When `targetHistoryId` was read (ISO). */
+  capturedAt?: string;
   /** Ids of the current page not yet read, in order. */
   pendingIds: string[];
 }
@@ -108,12 +110,20 @@ export interface PendingHistory {
   pageToken?: string | null;
   /** The mailbox position Gmail reported on the first page: the watermark once exhausted. */
   nextHistoryId?: string;
+  /** When `nextHistoryId` was read (ISO). */
+  nextCapturedAt?: string;
   pendingIds: string[];
 }
 
 export interface GmailCursor {
   /** The watermark: everything up to this history id has been read. */
   historyId?: string;
+  /**
+   * When `historyId` was read from Gmail (ISO) — not when the run finished. If the history id
+   * expires, the search starts from here minus the overlap, so mail that arrived while a long
+   * backlog was read is never skipped.
+   */
+  historyCapturedAt?: string;
   lastSyncedAt?: string;
   /** Truncated SHA-256 hashes of message ids already handled, oldest first. */
   seen?: string[];
@@ -245,31 +255,58 @@ export function senderAllowed(domainOrAddress: { address: string; domain: string
   return senders.some((s) => (s.includes('@') ? domainOrAddress.address === s : domainMatches(domainOrAddress.domain, s)));
 }
 
-/** RFC 8601 text without its comments (parenthesized, nestable, with quoted-pairs), quotes kept. */
-export function stripComments(s: string): string {
-  let out = '';
+/**
+ * RFC 8601 text as segments (split on `;`) of tokens (split on whitespace), read one character at a
+ * time: comments (nested, with `\\` quoted-pairs) are dropped, and a quoted string (with `\\"`) is
+ * one value — its `;`, `=` and spaces never split anything. `header.b="x; dkim=pass"` is one
+ * property, not a passing DKIM result. An unclosed quote or comment, or a stray `)`, is null.
+ */
+export function tokenizeAuthResults(raw: string): string[][] | null {
+  const segments: string[][] = [[]];
+  let token = '';
+  let inToken = false;
   let depth = 0;
   let quoted = false;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i]!;
-    if (c === '\\' && (depth > 0 || quoted)) {
-      if (depth === 0) out += c + (s[i + 1] ?? '');
-      i++;
+  const end = () => {
+    if (inToken) segments.at(-1)!.push(token);
+    token = '';
+    inToken = false;
+  };
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (depth > 0) {
+      if (c === '\\') i++;
+      else if (c === '(') depth++;
+      else if (c === ')') depth--;
       continue;
     }
-    if (depth === 0 && c === '"') quoted = !quoted;
-    if (!quoted && c === '(') {
-      depth++;
+    if (quoted) {
+      if (c === '\\') {
+        if (i + 1 >= raw.length) return null;
+        token += raw[++i];
+      } else if (c === '"') quoted = false;
+      else token += c;
       continue;
     }
-    if (!quoted && c === ')' && depth > 0) {
-      depth--;
-      if (depth === 0) out += ' ';
-      continue;
+    if (c === '"') {
+      quoted = true;
+      inToken = true;
+    } else if (c === '(') {
+      end();
+      depth = 1;
+    } else if (c === ')') return null;
+    else if (c === ';') {
+      end();
+      segments.push([]);
+    } else if (/\s/.test(c)) end();
+    else {
+      token += c;
+      inToken = true;
     }
-    if (depth === 0) out += c;
   }
-  return out;
+  if (quoted || depth > 0) return null;
+  end();
+  return segments;
 }
 
 export interface AuthResults {
@@ -277,27 +314,27 @@ export interface AuthResults {
   results: Array<{ method: string; result: string; props: Record<string, string> }>;
 }
 
-/** One Authentication-Results header, parsed structurally (comments stripped); null if malformed. */
+/** One Authentication-Results header, parsed structurally by the tokenizer above; null if malformed. */
 export function parseAuthResults(raw: string): AuthResults | null {
   if (raw.length > 8000) return null;
-  const segments = stripComments(raw).toLowerCase().split(';').map((s) => s.trim());
+  const segments = tokenizeAuthResults(raw.toLowerCase());
+  if (!segments) return null;
   // authserv-id, then an optional version: nothing else may share its segment.
-  const head = /^([a-z0-9.-]{1,253})(?:\s+\d{1,3})?$/.exec(segments[0] ?? '');
-  if (!head) return null;
+  const [first = [], ...rest] = segments;
+  if (first.length < 1 || first.length > 2 || !/^[a-z0-9.-]{1,253}$/.test(first[0]!) || (first[1] !== undefined && !/^\d{1,3}$/.test(first[1]))) return null;
   const results: AuthResults['results'] = [];
-  for (const seg of segments.slice(1)) {
-    if (!seg || seg === 'none') continue;
-    const tokens = seg.split(/\s+/).filter(Boolean);
-    const mr = /^([a-z0-9-]{1,32})(?:\/\d{1,3})?=([a-z]{1,16})$/.exec(tokens[0] ?? '');
+  for (const tokens of rest) {
+    if (!tokens.length || (tokens.length === 1 && tokens[0] === 'none')) continue;
+    const mr = /^([a-z0-9-]{1,32})(?:\/\d{1,3})?=([a-z]{1,16})$/.exec(tokens[0]!);
     if (!mr) continue;
     const props: Record<string, string> = {};
     for (const t of tokens.slice(1)) {
-      const pm = /^([a-z]{1,16}\.[a-z0-9-]{1,32})=(.{1,512})$/.exec(t);
-      if (pm && !(pm[1]! in props)) props[pm[1]!] = pm[2]!.replace(/^"|"$/g, '');
+      const pm = /^([a-z]{1,16}\.[a-z0-9-]{1,32})=([^]{1,512})$/.exec(t);
+      if (pm && !(pm[1]! in props)) props[pm[1]!] = pm[2]!;
     }
     results.push({ method: mr[1]!, result: mr[2]!, props });
   }
-  return { authservId: head[1]!, results };
+  return { authservId: first[0]!, results };
 }
 
 /**
@@ -415,11 +452,15 @@ function matchOne(rows: readonly Row[], r: Pick<ParsedReceipt, 'vendor' | 'vendo
   if (byKey.length === 1) return { row: byKey[0]!, how: 'key' };
   if (byKey.length > 1) return { ambiguous: byKey };
   const names = new Set([r.vendor, r.vendorSlug, ...(aliases[r.vendorSlug] ?? [])].map(norm).filter((n) => n.length >= 2));
+  // A row whose Sync key names another vendor is that vendor's, whatever its Name says: never
+  // matched by name ("Vercel" rekeyed to sub:linear is Linear's row now).
+  const ownKeys = new Set([r.vendorSlug, ...(aliases[r.vendorSlug] ?? [])].map((n) => `sub:${slug(n)}`));
+  const free = rows.filter((row) => !canonicalKey(row) || ownKeys.has(canonicalKey(row)));
   const fields = (row: Row) => [row.Name, row.Vendor, row.Provider].map(text).filter(Boolean);
-  const exact = rows.filter((row) => fields(row).some((f) => names.has(norm(f))));
+  const exact = free.filter((row) => fields(row).some((f) => names.has(norm(f))));
   if (exact.length === 1) return { row: exact[0]!, how: 'name' };
   if (exact.length > 1) return { ambiguous: exact };
-  const first = rows.filter((row) => fields(row).some((f) => names.has(norm(f.split(/[\s·\-–—:(/]+/)[0] ?? ''))));
+  const first = free.filter((row) => fields(row).some((f) => names.has(norm(f.split(/[\s·\-–—:(/]+/)[0] ?? ''))));
   if (first.length === 1) return { row: first[0]!, how: 'name' };
   if (first.length > 1) return { ambiguous: first };
   return null;
@@ -444,6 +485,8 @@ export interface Handled {
   receipt: ParsedReceipt;
   /** The sender is bound to this vendor in the `vendors` config (receipt.vendor is already the bound one). */
   bound?: boolean;
+  /** Gmail's own Authentication-Results passed for the From domain. Without it nothing is written. */
+  authVerified?: boolean;
 }
 
 /** An update-only write to one subscription row, by its id, with what it was planned against. */
@@ -456,8 +499,18 @@ export interface SubscriptionUpdate {
   vendorSlug: string;
 }
 
+/** Which subscription row a ledger row was planned against, to confirm it again before writing. */
+export interface LedgerLink {
+  key: string;
+  msgId: string;
+  rowId: string;
+  vendor: string;
+  vendorSlug: string;
+}
+
 export interface Plan {
   ledger: Array<{ key: string } & Record<string, Cell>>;
+  links: LedgerLink[];
   subscriptions: SubscriptionUpdate[];
   alerts: Array<{ key: string; title: string; body: string; severity: 'info' | 'warn' }>;
 }
@@ -479,10 +532,10 @@ const shown = (r: ParsedReceipt) => (r.amount !== null && r.currency ? ` for ${m
  * never older than what the row already says) and alerts. Pure, so it is tested without a network.
  */
 export function planWrites(handled: readonly Handled[], roster: readonly Row[], cfg: GmailConfig): Plan {
-  const plan: Plan = { ledger: [], subscriptions: [], alerts: [] };
+  const plan: Plan = { ledger: [], links: [], subscriptions: [], alerts: [] };
   const latest = new Map<string, SubscriptionUpdate>();
   const sorted = [...handled].sort((a, b) => a.receipt.date.localeCompare(b.receipt.date) || a.msgId.localeCompare(b.msgId));
-  for (const { msgId, receipt: r, bound } of sorted) {
+  for (const { msgId, receipt: r, bound, authVerified } of sorted) {
     if (cfg.exclude.includes(r.vendorSlug)) continue;
     const id12 = hashId(msgId, 12);
     const untracked = (why: string) => {
@@ -496,6 +549,11 @@ export function planWrites(handled: readonly Handled[], roster: readonly Row[], 
     };
     if (r.amount === null || !r.currency) {
       untracked('had no amount we could read');
+      continue;
+    }
+    // With requireAuth off, unauthenticated mail is still read — but only ever alerts.
+    if (authVerified !== true) {
+      untracked('was not authenticated by Gmail (DKIM/DMARC), so it was not recorded');
       continue;
     }
     // Who the vendor is must come from a verified own domain or an explicit binding — never from a
@@ -532,6 +590,7 @@ export function planWrites(handled: readonly Handled[], roster: readonly Row[], 
     };
     if (r.invoiceId) ledger.Invoice = r.invoiceId;
     plan.ledger.push(ledger);
+    plan.links.push({ key: ledger.key, msgId, rowId: row.id, vendor: r.vendor, vendorSlug: r.vendorSlug });
     if (r.kind === 'refund') continue;
     if (isCancelled(row)) {
       plan.alerts.push({
@@ -590,6 +649,22 @@ export function stillValid(updates: readonly SubscriptionUpdate[], fresh: readon
     ok.push(u);
   }
   return { ok, dropped };
+}
+
+/**
+ * The ledger rows whose subscription match still holds against `fresh` (the roster read again just
+ * before anything is written): the same row, by itself — not gone, rekeyed away or duplicated.
+ * The rest are written to neither sink.
+ */
+export function confirmLinks(links: readonly LedgerLink[], fresh: readonly Row[], aliases: Record<string, string[]>): { ok: Set<string>; lost: LedgerLink[] } {
+  const ok = new Set<string>();
+  const lost: LedgerLink[] = [];
+  for (const l of links) {
+    const m = matchSubscription(fresh, { vendor: l.vendor, vendorSlug: l.vendorSlug }, aliases);
+    if (m && !('ambiguous' in m) && m.row.id === l.rowId) ok.add(l.key);
+    else lost.push(l);
+  }
+  return { ok, lost };
 }
 
 // ---- the stream ----
@@ -679,7 +754,8 @@ async function readMessage(ctx: Ctx, tokens: GoogleTokenSource, req: TokenReques
   if (labels.some((l) => typeof l === 'string' && SKIP_LABELS.has(l))) return { handled: null, reason: 'label' };
   const sender = parseFrom(headerValues(meta, 'From')[0] ?? '');
   if (!sender || !senderAllowed(sender, ctx.config.senders)) return { handled: null, reason: 'sender' };
-  if (ctx.config.requireAuth && !authenticated(headerValues(meta, 'Authentication-Results'), sender.domain)) return { handled: null, reason: 'unauthenticated' };
+  const authVerified = authenticated(headerValues(meta, 'Authentication-Results'), sender.domain);
+  if (ctx.config.requireAuth && !authVerified) return { handled: null, reason: 'unauthenticated' };
   const size = num(meta.sizeEstimate);
   if (size !== null && size > 4 * 1024 * 1024) return { handled: null, reason: 'size' };
   const full = await fetchMsg('format=full');
@@ -693,11 +769,12 @@ async function readMessage(ctx: Ctx, tokens: GoogleTokenSource, req: TokenReques
   const receipt = parseReceipt({ from, subject: headerValues(full, 'Subject')[0] ?? '', date, text: bodyText(messageParts(full)) });
   if (!receipt) return { handled: null, reason: 'not-a-receipt' };
   const binding = bindingFor(sender, ctx.config.vendors);
-  if (binding) return { handled: { msgId: id, receipt: { ...receipt, vendor: binding.name, vendorSlug: binding.slug }, bound: true } };
-  return { handled: { msgId: id, receipt } };
+  if (binding) return { handled: { msgId: id, receipt: { ...receipt, vendor: binding.name, vendorSlug: binding.slug }, bound: true, authVerified } };
+  return { handled: { msgId: id, receipt, authVerified } };
 }
 
 const MAX_PENDING_IDS = 500;
+const validIso = (v: unknown): string | undefined => (typeof v === 'string' && v.length <= 40 && Number.isFinite(Date.parse(v)) ? v : undefined);
 const validIds = (v: unknown): string[] | null => (Array.isArray(v) && v.length <= MAX_PENDING_IDS && v.every((x) => typeof x === 'string' && MSG_ID.test(x)) ? [...(v as string[])] : null);
 const validToken = (v: unknown): string | null | undefined | false => (v === undefined ? undefined : v === null ? null : typeof v === 'string' && PAGE_TOKEN.test(v) ? v : false);
 
@@ -709,7 +786,8 @@ function loadPendingHistory(v: unknown): PendingHistory | undefined {
   const token = validToken(o.pageToken);
   if (typeof o.startHistoryId !== 'string' || !HISTORY_ID.test(o.startHistoryId) || !ids || token === false) return undefined;
   const next = typeof o.nextHistoryId === 'string' && HISTORY_ID.test(o.nextHistoryId) ? o.nextHistoryId : undefined;
-  return { startHistoryId: o.startHistoryId, ...(token !== undefined ? { pageToken: token } : {}), ...(next ? { nextHistoryId: next } : {}), pendingIds: ids };
+  const nextAt = next ? validIso(o.nextCapturedAt) : undefined;
+  return { startHistoryId: o.startHistoryId, ...(token !== undefined ? { pageToken: token } : {}), ...(next ? { nextHistoryId: next } : {}), ...(nextAt ? { nextCapturedAt: nextAt } : {}), pendingIds: ids };
 }
 
 /** A stored search backlog, if it is well formed and still the search this config asks for. */
@@ -722,7 +800,8 @@ function loadPendingSearch(v: unknown, cfg: GmailConfig): PendingSearch | undefi
   // The senders changed: a page token of the old query means nothing for the new one.
   if (o.query !== fallbackQuery(cfg.senders, o.afterEpoch * 1000)) return undefined;
   const target = typeof o.targetHistoryId === 'string' && HISTORY_ID.test(o.targetHistoryId) ? o.targetHistoryId : undefined;
-  return { query: o.query as string, afterEpoch: o.afterEpoch, ...(token !== undefined ? { pageToken: token } : {}), ...(target ? { targetHistoryId: target } : {}), pendingIds: ids };
+  const capturedAt = target ? validIso(o.capturedAt) : undefined;
+  return { query: o.query as string, afterEpoch: o.afterEpoch, ...(token !== undefined ? { pageToken: token } : {}), ...(target ? { targetHistoryId: target, ...(capturedAt ? { capturedAt } : {}) } : {}), pendingIds: ids };
 }
 
 async function syncReceipts(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> {
@@ -732,6 +811,7 @@ async function syncReceipts(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> 
   const seen = (prior.seen ?? []).filter((h) => typeof h === 'string' && /^[0-9a-f]{24}$/.test(h));
   const seenSet = new Set(seen);
   const watermark = prior.historyId && HISTORY_ID.test(prior.historyId) ? prior.historyId : undefined;
+  const capturedAt = watermark ? validIso(prior.historyCapturedAt) : undefined;
 
   let ph = loadPendingHistory(prior.pendingHistory);
   let ps = ph ? undefined : loadPendingSearch(prior.pendingSearch, cfg);
@@ -739,10 +819,14 @@ async function syncReceipts(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> 
     // The mailbox position first, so mail arriving during the search is in the next history read.
     const profile = (await gmailGet(ctx, tokens, req, 'profile', 'profile')) as { historyId?: unknown };
     const target = typeof profile.historyId === 'string' && HISTORY_ID.test(profile.historyId) ? profile.historyId : undefined;
-    const last = prior.lastSyncedAt ? Date.parse(prior.lastSyncedAt) : NaN;
-    const after = Number.isFinite(last) ? last - cfg.overlapDays * DAY_MS : ctx.now.getTime() - cfg.lookbackDays * DAY_MS;
+    // From when the watermark was READ (minus the overlap), never from when that run finished: a
+    // backlog that took days to read must not hide the mail that arrived while it was read. A
+    // watermark without its capture time (an older cursor) searches the whole lookback.
+    const snap = capturedAt ? Date.parse(capturedAt) : NaN;
+    const after = Number.isFinite(snap) ? Math.max(snap - cfg.overlapDays * DAY_MS, ctx.now.getTime() - cfg.lookbackDays * DAY_MS) : ctx.now.getTime() - cfg.lookbackDays * DAY_MS;
     const afterEpoch = Math.max(0, Math.floor(after / 1000));
-    return { query: fallbackQuery(cfg.senders, afterEpoch * 1000), afterEpoch, ...(target ? { targetHistoryId: target } : {}), pendingIds: carry };
+    const at = ctx.now.toISOString();
+    return { query: fallbackQuery(cfg.senders, afterEpoch * 1000), afterEpoch, ...(target ? { targetHistoryId: target, capturedAt: at } : {}), pendingIds: carry };
   };
   if (!ph && !ps) {
     if (watermark) ph = { startHistoryId: watermark, pendingIds: [] };
@@ -789,7 +873,10 @@ async function syncReceipts(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> 
       }
       ph.pendingIds = page.ids;
       ph.pageToken = page.next;
-      if (!ph.nextHistoryId && page.historyId) ph.nextHistoryId = page.historyId;
+      if (!ph.nextHistoryId && page.historyId) {
+        ph.nextHistoryId = page.historyId;
+        ph.nextCapturedAt = ctx.now.toISOString();
+      }
     }
   }
   if (ps) {
@@ -808,20 +895,47 @@ async function syncReceipts(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> 
     }
   }
 
-  let plan: Plan = { ledger: [], subscriptions: [], alerts: [] };
+  let plan: Plan = { ledger: [], links: [], subscriptions: [], alerts: [] };
   let updated = 0;
   if (handled.length) {
     plan = planWrites(handled, await ctx.query('subscriptions'), cfg);
-    if (plan.ledger.length) await ctx.rows('expenses').upsert(plan.ledger);
-    if (plan.subscriptions.length) {
-      // Read the rows again right before writing, and write only what still holds — by row id,
-      // update-only, so a row deleted or rekeyed meanwhile is never recreated.
-      const { ok, dropped } = stillValid(plan.subscriptions, await ctx.query('subscriptions'), cfg.aliases);
+    if (plan.ledger.length || plan.subscriptions.length) {
+      // Validate against the roster read again BEFORE either sink is written: a receipt whose row
+      // was deleted, rekeyed away or duplicated meanwhile writes neither its ledger row nor its
+      // subscription update, and alerts instead.
+      const fresh = await ctx.query('subscriptions');
+      const { ok: keep, lost } = confirmLinks(plan.links, fresh, cfg.aliases);
+      const lostRows = new Set(lost.map((l) => l.rowId));
+      for (const l of lost) {
+        plan.alerts.push({
+          key: `untracked:${hashId(l.msgId, 16)}`,
+          title: `Untracked charge: ${l.vendor}`,
+          body: `A receipt from ${l.vendor} matched a Fixed Subscriptions row that was changed, removed or duplicated while syncing, so it was not recorded. Check the row and its Sync key.`,
+          severity: 'warn',
+        });
+      }
+      plan.ledger = plan.ledger.filter((l) => keep.has(l.key));
+      const { ok, dropped } = stillValid(
+        plan.subscriptions.filter((u) => !lostRows.has(u.id)),
+        fresh,
+        cfg.aliases,
+      );
       if (Object.keys(dropped).length) ctx.log('Skipped subscription updates that no longer hold', dropped);
+      if (plan.ledger.length) await ctx.rows('expenses').upsert(plan.ledger);
       if (ok.length) {
-        const r = await ctx.rows('subscriptions').update(ok.map((u) => ({ id: u.id, values: u.values })));
+        // By row id, update-only (a row deleted meanwhile is never recreated), and only if the row
+        // still says what it said at the re-check. krnl-serve has no compare-and-set: the sink
+        // re-reads and compares just before writing, which narrows the window but cannot close it.
+        const byId = new Map(fresh.map((r) => [r.id, r]));
+        const r = await ctx.rows('subscriptions').update(
+          ok.map((u) => {
+            const row = byId.get(u.id)!;
+            return { id: u.id, values: u.values, expect: { Name: (row.Name ?? null) as Cell, 'Sync key': (row['Sync key'] ?? null) as Cell, 'Last charged': (row['Last charged'] ?? null) as Cell } };
+          }),
+        );
         updated = r.updated;
         if (r.missing.length) ctx.log('Skipped subscription rows that are gone', { rows: r.missing.length });
+        if (r.conflicts.length) ctx.log('Skipped subscription rows changed while syncing', { rows: r.conflicts.length });
       }
     }
     for (const a of plan.alerts) await ctx.alert.emit(a);
@@ -833,10 +947,15 @@ async function syncReceipts(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> 
   if (exhausted) {
     // The backlog is done: only now does the watermark move.
     const mark = mode === 'history' ? (ph?.nextHistoryId ?? ph?.startHistoryId) : ps?.targetHistoryId;
+    const markAt = mode === 'history' ? (ph?.nextHistoryId ? ph.nextCapturedAt : capturedAt) : ps?.capturedAt;
     if (mark) next.historyId = mark;
+    if (mark && markAt) next.historyCapturedAt = markAt;
     next.lastSyncedAt = ctx.now.toISOString();
   } else {
-    if (mode === 'history' && watermark) next.historyId = watermark;
+    if (mode === 'history' && watermark) {
+      next.historyId = watermark;
+      if (capturedAt) next.historyCapturedAt = capturedAt;
+    }
     if (prior.lastSyncedAt) next.lastSyncedAt = prior.lastSyncedAt;
     if (mode === 'history' && ph) next.pendingHistory = ph;
     if (mode === 'search' && ps) next.pendingSearch = ps;

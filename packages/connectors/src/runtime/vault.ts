@@ -166,6 +166,25 @@ export class Vault {
     return value;
   }
 
+  /**
+   * Several secrets of one connector from a single read of the vault file (which is only ever
+   * replaced atomically), so they come from one consistent snapshot — never half old, half new.
+   * Unset names are absent from the result.
+   */
+  async getMany(connector: string, names: readonly string[]): Promise<Record<string, string>> {
+    const entries = this.read().entries;
+    const out: Record<string, string> = {};
+    for (const name of names) {
+      const ref = refOf(connector, name);
+      const e = entries[ref];
+      if (!e) continue;
+      const value = this.decrypt(ref, e);
+      this.redactor?.add(value);
+      out[name] = value;
+    }
+    return out;
+  }
+
   async set(connector: string, name: string, value: string): Promise<void> {
     if (typeof value !== 'string' || value.length === 0) throw new VaultError('A secret cannot be empty');
     // The scrubber cannot safely replace shorter values, so the vault refuses to hold them.

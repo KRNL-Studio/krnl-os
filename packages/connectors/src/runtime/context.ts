@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 // Runs one stream (or one webhook event) of one connector inside a SyncContext, and decides what
 // the run leaves behind. Cursors are staged in memory; only once every upsert and alert the run
 // started has been acknowledged are they committed — with the success — in one transaction. Any
@@ -19,6 +20,9 @@ export const RETRY_CAP_MS = 3_600_000;
 const DEFAULT_CURSOR = 'default';
 /** The cursor namespace every webhook endpoint of a connector shares. */
 export const WEBHOOK_CURSORS = 'webhook';
+
+/** A stable, non-reversible 16-hex tag for a workspace id. */
+export const workspaceTagOf = (workspaceId: string): string => createHash('sha256').update(`krnl-workspace\0${workspaceId}`, 'utf8').digest('hex').slice(0, 16);
 
 export interface LoadedConnector {
   connector: Connector<any>;
@@ -77,6 +81,19 @@ export class Runner {
       const v = await this.deps.vault.get(connector.id, name);
       if (v === undefined) throw new SecretAccessError(`Secret ${connector.id}/${name} is not set: run \`krnl-connectors secret set ${connector.id} ${name}\``);
       return v;
+    };
+  }
+
+  /** Declared secrets of `connector`, from one vault snapshot. */
+  secretsFor(connector: Connector<any>): (names: readonly string[]) => Promise<Record<string, string>> {
+    return async (names: readonly string[]) => {
+      if (!Array.isArray(names)) throw new SecretAccessError('Secrets are asked for by a list of names');
+      for (const name of names) {
+        if (typeof name !== 'string' || !connector.secrets.includes(name)) {
+          throw new SecretAccessError(`Connector ${connector.id} did not declare a secret named "${String(name).slice(0, 64)}"`);
+        }
+      }
+      return this.deps.vault.getMany(connector.id, names);
     };
   }
 
@@ -159,6 +176,8 @@ export class Runner {
       signal: controller.signal,
       lastSuccessAt: state.getRun(c.id, stream).lastSuccessAt,
       secret: this.secretFor(c),
+      secrets: this.secretsFor(c),
+      workspaceTag: workspaceTagOf(this.deps.vault.workspaceId),
       fetch: createEgressFetch({
         hosts: c.hosts,
         redactor,
@@ -173,7 +192,7 @@ export class Runner {
       cursor,
       rows: (target: string) => ({
         upsert: (rows: Array<{ key: string } & Record<string, Cell>>) => track(sinks.upsert(target, rows, controller.signal)),
-        update: (rows: Array<{ id: string; values: Record<string, Cell> }>) => track(sinks.update(target, rows, controller.signal)),
+        update: (rows: Array<{ id: string; values: Record<string, Cell>; expect?: Record<string, Cell | null> }>) => track(sinks.update(target, rows, controller.signal)),
       }),
       query: (target: string, q?: RowQuery): Promise<Row[]> => track(sinks.query(target, q, controller.signal)),
       alert: { emit: (a: Alert) => track(sinks.emitAlert(a, now, controller.signal)) },

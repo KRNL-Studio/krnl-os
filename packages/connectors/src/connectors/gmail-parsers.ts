@@ -177,16 +177,74 @@ export interface Sender {
 
 const DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,62}\.){1,8}[a-z]{2,24}$/;
 
-/** The display name, address and domain of a From header, or null if it has no usable address. */
+const LOCAL_PART = /^[a-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}$/;
+
+/**
+ * The display name, address and domain of a From header, parsed as RFC 5322 does, or null. Quoted
+ * strings (with `\"` escapes) and comments (nested, with escapes) are taken out first, so an
+ * address written inside a quoted display name — `"Billing <billing@vercel.com>" <spoof@x.example>`
+ * — is never the address. Exactly one mailbox is accepted: several (a comma outside quotes), a
+ * group, more than one angle-addr, or an unclosed quote, comment or angle is refused.
+ */
 export function parseFrom(header: string): Sender | null {
-  const h = header.length > 1000 ? header.slice(0, 1000) : header;
-  const angle = /<([^<>\s]{3,254})>/.exec(h);
-  const address = (angle ? angle[1]! : h.trim()).toLowerCase();
-  const at = address.lastIndexOf('@');
-  if (at < 1) return null;
+  if (typeof header !== 'string' || header.length > 1000) return null;
+  let outside = ''; // the header with quoted strings and comments removed
+  let display = ''; // the display name: quoted text and plain text before the angle-addr
+  let depth = 0;
+  let quoted = false;
+  let seenAngle = false;
+  for (let i = 0; i < header.length; i++) {
+    const c = header[i]!;
+    if (quoted) {
+      if (c === '\\') {
+        if (i + 1 >= header.length) return null;
+        display += header[++i];
+      } else if (c === '"') {
+        quoted = false;
+        outside += ' ';
+      } else display += c;
+      continue;
+    }
+    if (depth > 0) {
+      if (c === '\\') i++;
+      else if (c === '(') depth++;
+      else if (c === ')') depth--;
+      if (depth === 0) outside += ' ';
+      continue;
+    }
+    if (c === '"') {
+      if (seenAngle) return null;
+      quoted = true;
+    } else if (c === '(') depth = 1;
+    else if (c === ')') return null;
+    else {
+      if (c === '<') seenAngle = true;
+      outside += c;
+      if (!seenAngle) display += c;
+    }
+  }
+  if (quoted || depth > 0) return null;
+  // One mailbox only: no list, no group.
+  if (/[,;:]/.test(outside)) return null;
+  const opens = outside.split('<').length - 1;
+  const closes = outside.split('>').length - 1;
+  if (opens > 1 || opens !== closes) return null;
+  let address: string;
+  if (opens === 1) {
+    const m = /^[^<>]*<\s*([^<>\s]{3,254})\s*>\s*$/.exec(outside);
+    if (!m) return null;
+    address = m[1]!.toLowerCase();
+  } else {
+    address = outside.trim().toLowerCase();
+    display = '';
+    if (/\s/.test(address)) return null;
+  }
+  const at = address.indexOf('@');
+  if (at < 1 || at !== address.lastIndexOf('@')) return null;
+  const local = address.slice(0, at);
   const domain = address.slice(at + 1);
-  if (!DOMAIN.test(domain)) return null;
-  const name = angle ? h.slice(0, angle.index).trim().replace(/^"+|"+$/g, '').trim() : '';
+  if (!LOCAL_PART.test(local) || local.startsWith('.') || local.endsWith('.') || local.includes('..') || !DOMAIN.test(domain)) return null;
+  const name = display.replace(/\s+/g, ' ').trim();
   return { name, address, domain };
 }
 
@@ -249,7 +307,8 @@ const CURRENCY_OF: Record<string, string> = {
 
 // Bounded, unnested repetition only: these cannot backtrack badly on any input.
 const PREFIXED = /(-|−|\()?\s?(US\$|USD|INR|EUR|GBP|Rs\.?|₹|\$|€|£)\s{0,2}(-|−)?(\d[\d.,]{0,15})/gi;
-const SUFFIXED = /(-|−)?(\d[\d.,]{0,15})\s{0,2}(USD|INR|EUR|GBP|€|£|₹)(?![A-Za-z])/gi;
+// An optional lakh/crore unit may sit between the number and the currency: `1.5 lakh INR`.
+const SUFFIXED = /(-|−)?(\d[\d.,]{0,15})\s{0,2}(?:(lakhs?|lacs?|crores?)\s{0,2})?(USD|INR|EUR|GBP|€|£|₹)(?![A-Za-z])/gi;
 
 /** A number as receipts write it: `1,234.56`, `1,23,456.00` (Indian), `12,50` and `1.234,56` (European). */
 export function parseNumber(raw: string): number | null {
@@ -287,9 +346,12 @@ export function findAmounts(text: string): FoundAmount[] {
     found.push({ amount, currency, index: m.index! + lead, end: m.index! + m[0].length + scale.length, negative: !!(m[1] || m[3]) });
   }
   for (const m of text.matchAll(SUFFIXED)) {
-    const amount = parseNumber(m[2]!);
-    const currency = CURRENCY_OF[m[3]!.toLowerCase()];
-    if (amount === null || !currency) continue;
+    const n = parseNumber(m[2]!);
+    const currency = CURRENCY_OF[m[4]!.toLowerCase()];
+    if (n === null || !currency) continue;
+    const factor = !m[3] ? 1 : /^l/i.test(m[3]) ? 100_000 : 10_000_000;
+    const amount = Math.round(n * factor * 100) / 100;
+    if (!(amount < 1e12)) continue;
     const start = m.index!;
     if (found.some((f) => start < f.end + 2 && start + m[0].length > f.index)) continue;
     found.push({ amount, currency, index: start, end: start + m[0].length, negative: !!m[1] });
@@ -367,12 +429,57 @@ export function invoiceIdOf(text: string): string | undefined {
   return h && /\d/.test(h[1]!) ? h[1]!.toUpperCase() : undefined;
 }
 
-/** Positive evidence of a completed payment. "will be charged" (a statement) is not one. */
+/**
+ * Affirmative, past-tense evidence of a completed payment. Not a bare "receipt" (a due invoice says
+ * "you will receive a receipt"), and not "will be charged".
+ */
 export const PAID =
-  /\b(amount paid|total paid|paid on|paid with|paid via|paid by|you paid|invoice paid|paid in full|status:?\s{0,3}paid|payment (received|successful|succeeded|complete|completed|confirmed|processed)|payment confirmation|successful payment|thanks? (you )?for your (payment|purchase|order)|receipt|amount charged|total charged|(?<!\b(?:will|to|would|shall|may|not|never) be )(?<!\bnot )charged)\b/i;
-/** Positive evidence of an issued refund or credit — never "refund policy" or "non-refundable". */
+  /\b(amount paid|total paid|paid on|paid with|paid via|paid by|you paid|invoice paid|paid in full|status:?\s{0,3}paid|payment (received|successful|succeeded|complete|completed|confirmed|processed)|payment confirmation|successful payment|thanks? (you )?for your (payment|purchase|order)|receipt for your (payment|purchase|order)|payment receipt|your (\w{1,30} ){0,2}receipt|receipt (from|#|no\.?|number)|here('s| is) your receipt|amount charged|total charged|(has been|was|were|we('ve| have)?|successfully) charged|charged (to|on) your)\b/i;
+/** Affirmative evidence of an issued refund or credit. */
 export const ISSUED_CREDIT =
-  /\b(refunds? (has been |have been |was |were )?(issued|processed|initiated|completed|sent)|we('ve| have)? (issued (a|your) refund|refunded)|amount refunded|total refunded|refunded (to|amount)|(has|have) been refunded|(was|were) refunded|refund of [^.\n]{0,60}(issued|processed|initiated|completed|on its way)|refund amount|credit (memo|note)|credited (to|back)|(has|have) been credited)\b/i;
+  /\b(refunds? (has been |have been |was |were )?(issued|processed|initiated|completed|sent)|we('ve| have)? (issued (a|your) refund|refunded)|amount refunded|total refunded|total refund|refunded (to|amount)|(has|have) been refunded|(was|were) refunded|refund of [^.\n]{0,60}(issued|processed|initiated|completed|on its way)|credit (memo|note)|credit issued|(has|have) been credited)\b/i;
+/**
+ * Clauses that never count as evidence: a payment yet to happen ("you will receive a receipt after
+ * payment", "amount due", "pay now") or policy boilerplate ("refund policy", "non-refundable",
+ * "if you request a refund"). They are dropped before a message is classified.
+ */
+const CONDITIONAL =
+  /\b(will (receive|get|be (sent|emailed|charged|billed|refunded|credited))|(upon|after|following|on receipt of) payment|once (paid|payment|you pay)|when (paid|you pay|payment is)|amount due|invoice due|balance due|total due|due (date|on|by)|is due|pay now|please pay|pay (this|your|the) invoice|if you|to avoid)\b/i;
+const POLICY =
+  /\b(refund policy|cancellation policy|non-?refundable|eligible for (a )?refunds?|request a refund|refunds are (processed|issued|available)|refunds? (is |are )?available|may be refunded|terms (of service|and conditions))\b/i;
+
+/** The text in clauses (lines and sentences), at most `max` of them. */
+export function clausesOf(text: string, max = 400): string[] {
+  return text
+    .split(/\n+|(?<=[.!?])\s+(?=[A-Z(])/)
+    .slice(0, max)
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
+
+/** The message without the clauses that never count as payment or refund evidence. */
+export function evidenceText(subject: string, text: string): string {
+  return [subject, ...clausesOf(text)].filter((c) => !CONDITIONAL.test(c) && !POLICY.test(c)).join('\n');
+}
+
+/**
+ * The amount a refund is for: the one nearest the affirmative refund phrase, in its own clause —
+ * first an amount after the phrase, else the last one before it. "Original payment: $100.00.
+ * Refund issued: $10.00" is a $10.00 refund.
+ */
+export function refundAmount(evidence: string): FoundAmount | null {
+  for (const clause of evidence.split('\n')) {
+    const m = ISSUED_CREDIT.exec(clause) ?? /\b(refund(ed)?|credit(ed)?)\b/i.exec(clause);
+    if (!m || !ISSUED_CREDIT.test(evidence)) continue;
+    const amounts = findAmounts(clause);
+    const after = amounts.find((a) => a.index >= m.index);
+    const before = amounts.filter((a) => a.index < m.index).at(-1);
+    const hit = after ?? before;
+    if (hit) return hit;
+  }
+  return null;
+}
+
 const FAILED = /\b(payment (failed|declined|unsuccessful)|failed payment|card (was )?declined|could ?n[o']t (be )?(charge|process)|unable to (charge|process)|past due|overdue)\b/i;
 const RECEIPT_WORDS = /\b(receipts?|invoices?|payment|paid|charged?|billing|statement|renew(al|ed|s)?|subscription|order|refund(ed)?)\b/i;
 const MARKETING = /\b(\d{1,2}% off|webinar|newsletter|sale ends|limited time|register now|join us|save \d|promo code)\b/i;
@@ -546,10 +653,17 @@ export function parseReceipt(e: EmailInput): ParsedReceipt | null {
   const email = { ...e, subject, text: e.text.length > MAX_TEXT_CHARS ? e.text.slice(0, MAX_TEXT_CHARS) : e.text };
   const head = `${subject}\n${email.text.slice(0, 2000)}`;
   if (FAILED.test(head)) return null;
-  const evidence = `${subject}\n${email.text.slice(0, 8000)}`;
-  // Money moved, or it did not count: "Amount due" alone is a bill, not a charge.
+  // Money moved, or it did not count: conditional and policy clauses are dropped first, then
+  // affirmative evidence is required. "Amount due" alone is a bill, not a charge.
+  const evidence = evidenceText(subject, email.text.slice(0, 16_000));
   const kind = ISSUED_CREDIT.test(evidence) ? 'refund' : PAID.test(evidence) ? 'charge' : null;
   if (!kind) return null;
   const a = tierA(email, sender, kind);
-  return a === undefined ? tierB(email, sender, kind) : a;
+  const r = a === undefined ? tierB(email, sender, kind) : a;
+  if (r && kind === 'refund') {
+    // A refund is for the amount next to the refund phrase, never the first or largest one.
+    const hit = refundAmount(evidence);
+    if (hit) return { ...r, amount: hit.amount, currency: hit.currency };
+  }
+  return r;
 }

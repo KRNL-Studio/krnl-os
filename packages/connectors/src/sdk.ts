@@ -59,6 +59,16 @@ export interface SyncContext<Cfg> {
   /** When this stream (or webhook endpoint) last finished cleanly, or null if it never has. */
   lastSuccessAt: Date | null;
   secret(name: string): Promise<string>;
+  /**
+   * Several declared secrets read from ONE vault snapshot, so a set that belongs together (an OAuth
+   * client and its refresh token) is never mixed across a concurrent relink. Unset names are absent.
+   */
+  secrets(names: readonly string[]): Promise<Record<string, string>>;
+  /**
+   * A stable, non-reversible tag for this workspace (16 hex characters), for marking what a
+   * connector creates in an account several workspaces may share.
+   */
+  workspaceTag: string;
   fetch: typeof fetch;
   cursor: CursorStore;
   /** Idempotent writes to a target database, keyed by each row's `key`. */
@@ -85,8 +95,13 @@ export interface IdempotentUpsert {
    * Update-only writes to existing rows, by their row id (never by key): a row that was deleted or
    * archived meanwhile is reported in `missing`, never recreated. The `Sync key` and user-owned
    * columns are dropped, exactly as for `upsert`.
+   *
+   * `expect` is a precondition: the row is read again immediately before it is written, and if any
+   * of those columns no longer holds the expected value (null: empty) it is reported in
+   * `conflicts` and not written. krnl-serve's `db_rows_update` has no server-side compare-and-set
+   * yet, so this check is the sidecar's own: it narrows the race to one round trip, not to zero.
    */
-  update(rows: Array<{ id: string; values: Record<string, Cell> }>): Promise<{ updated: number; missing: string[] }>;
+  update(rows: Array<{ id: string; values: Record<string, Cell>; expect?: Record<string, Cell | null> }>): Promise<{ updated: number; missing: string[]; conflicts: string[] }>;
 }
 
 export type Severity = 'info' | 'warn' | 'critical';

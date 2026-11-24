@@ -20,7 +20,7 @@ const vercelNov: Mail = {
 const githubNov: Mail = { id: 'm2github', from: 'GitHub <noreply@github.com>', subject: '[GitHub] Payment Receipt for acme-org', at: at('2026-11-04T10:00:00Z'), plain: 'Item: GitHub Team, billed monthly\nTotal: $20.00 USD' };
 const linearNov: Mail = {
   id: 'm3linear',
-  from: 'Linear Orbit, Inc. <invoice+statements@stripe.com>',
+  from: '"Linear Orbit, Inc." <invoice+statements@stripe.com>',
   subject: 'Your receipt from Linear Orbit, Inc. #2873-5531',
   at: at('2026-11-05T10:00:00Z'),
   plain: 'Receipt #2873-5531\nAmount paid $10.00\nLinear Standard - monthly',
@@ -142,7 +142,7 @@ describe('gmail receipts stream', () => {
 
     // An older Vercel receipt shows up late, and a new Anthropic one arrives.
     gmail.add({ ...vercelNov, id: 'm9vercelOct', at: at('2026-10-03T10:00:00Z'), html: '<p>Amount paid $18.00 (monthly)</p><p>Invoice number: 4F2A1B3C-0006</p>' });
-    gmail.add({ id: 'm10anthropic', from: 'Anthropic, PBC <invoice+statements@mail.anthropic.com>', subject: 'Your receipt from Anthropic, PBC #2201-4455', at: at('2026-11-20T05:00:00Z'), plain: 'Amount paid $50.00\nClaude API credits' });
+    gmail.add({ id: 'm10anthropic', from: '"Anthropic, PBC" <invoice+statements@mail.anthropic.com>', subject: 'Your receipt from Anthropic, PBC #2201-4455', at: at('2026-11-20T05:00:00Z'), plain: 'Amount paid $50.00\nClaude API credits' });
     clock.advance(30 * 60_000);
     expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
     expect(gmail.queries).toHaveLength(1); // no second search: history only
@@ -250,13 +250,13 @@ describe('gmail pieces', () => {
     ];
     const plan = planWrites(
       [
-        { msgId: 'a', receipt: receipt({ date: '2026-10-30' }) },
-        { msgId: 'b', receipt: receipt({ date: '2026-11-03', billingCycle: 'yearly' }) },
-        { msgId: 'c', receipt: receipt({ date: '2026-11-05', kind: 'refund', amount: 5 }) },
-        { msgId: 'd', receipt: receipt({ vendor: 'Supabase', vendorSlug: 'supabase' }) },
-        { msgId: 'e', receipt: receipt({ vendor: 'GitHub', vendorSlug: 'github' }) },
-        { msgId: 'f', receipt: receipt({ tier: 'B', confidence: 0.3 }) },
-        { msgId: 'g', receipt: receipt({ tier: 'B', confidence: 0.5, amount: null, currency: null }) },
+        { msgId: 'a', receipt: receipt({ date: '2026-10-30' }), authVerified: true },
+        { msgId: 'b', receipt: receipt({ date: '2026-11-03', billingCycle: 'yearly' }), authVerified: true },
+        { msgId: 'c', receipt: receipt({ date: '2026-11-05', kind: 'refund', amount: 5 }), authVerified: true },
+        { msgId: 'd', receipt: receipt({ vendor: 'Supabase', vendorSlug: 'supabase' }), authVerified: true },
+        { msgId: 'e', receipt: receipt({ vendor: 'GitHub', vendorSlug: 'github' }), authVerified: true },
+        { msgId: 'f', receipt: receipt({ tier: 'B', confidence: 0.3 }), authVerified: true },
+        { msgId: 'g', receipt: receipt({ tier: 'B', confidence: 0.5, amount: null, currency: null }), authVerified: true },
       ],
       roster,
       cfg,

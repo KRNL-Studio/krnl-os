@@ -35,6 +35,17 @@ export const GOOGLE_SCOPES = Object.freeze({
   calendar: 'https://www.googleapis.com/auth/calendar.app.created',
 } as const);
 export type GoogleConnectorId = keyof typeof GOOGLE_SCOPES;
+/** Read-only access to the calendar list: Calendar needs it to find a calendar a lost create made. */
+export const CALENDARLIST_READONLY_SCOPE = 'https://www.googleapis.com/auth/calendar.calendarlist.readonly';
+/**
+ * The exact scope set each Google connector asks for, and accepts — nothing more, nothing less.
+ * Calendar: app-created calendars (create, events) plus the calendar list (lost-response recovery),
+ * which `calendar.app.created` alone does not cover.
+ */
+export const GOOGLE_CONNECTOR_SCOPES: Readonly<Record<GoogleConnectorId, readonly string[]>> = Object.freeze({
+  gmail: Object.freeze([GOOGLE_SCOPES.gmail]),
+  calendar: Object.freeze([GOOGLE_SCOPES.calendar, CALENDARLIST_READONLY_SCOPE]),
+});
 /** The vault names every Google connector declares. `client_secret` is read only when `useClientSecret`. */
 export const GOOGLE_SECRETS = Object.freeze(['client_id', 'client_secret', 'refresh_token'] as const);
 /** Refresh this long before Google says a token expires. */
@@ -159,6 +170,25 @@ const CALLBACK_HTML =
   '<body style="font-family:system-ui;margin:3rem"><h1>Signed in</h1><p>You can close this window and return to the terminal.</p></body>';
 const REFUSED_HTML = '<!doctype html><meta charset="utf-8"><title>KRNL connectors</title><body style="font-family:system-ui;margin:3rem"><h1>Not accepted</h1></body>';
 
+/**
+ * Calls `flushed` once the response was fully handed off ('finish'), or `dropped` if the socket
+ * closed before that ('close' while not `writableFinished`) — a dropped socket is never a delivered
+ * page. Exactly one of them runs.
+ */
+export function onFlushed(res: Pick<ServerResponse, 'once' | 'writableFinished'>, flushed: () => void, dropped: () => void): void {
+  let done = false;
+  res.once('finish', () => {
+    if (done) return;
+    done = true;
+    flushed();
+  });
+  res.once('close', () => {
+    if (done || res.writableFinished) return;
+    done = true;
+    dropped();
+  });
+}
+
 function reply(res: ServerResponse, status: number, html: string): void {
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
@@ -221,16 +251,27 @@ export async function startGooglePkceFlow(opts: PkceFlowOptions): Promise<PkceFl
       const error = url.searchParams.get('error');
       if (error !== null) {
         done = true;
-        reply(res, 200, REFUSED_HTML);
         const code = ERROR_CODE.test(error) ? error : 'error';
-        return settle.fail(new GoogleOAuthError(`Google sign-in did not complete (${code})`, code));
+        const denied = new GoogleOAuthError(`Google sign-in did not complete (${code})`, code);
+        // Settled once the page is flushed ('finish'), or when the socket drops first.
+        onFlushed(
+          res,
+          () => settle.fail(denied),
+          () => settle.fail(denied),
+        );
+        return reply(res, 200, REFUSED_HTML);
       }
       const code = url.searchParams.get('code');
       if (!code || code.length > 2048 || !/^[\x21-\x7e]+$/.test(code)) return reply(res, 400, REFUSED_HTML);
       done = true;
       redactor.add(code);
-      // The flow goes on (and the listener closes) once the browser has its page.
-      res.once('close', () => settle.ok(code));
+      // The flow goes on (and the listener closes) once the browser has its whole page ('finish').
+      // A socket that drops before that is not a delivered page: the sign-in fails, to be run again.
+      onFlushed(
+        res,
+        () => settle.ok(code),
+        () => settle.fail(new GoogleOAuthError('The browser disconnected before the sign-in page was delivered: run the sign-in again')),
+      );
       reply(res, 200, CALLBACK_HTML);
     };
 
@@ -333,11 +374,30 @@ export interface TokenRequest {
   useClientSecret?: boolean;
 }
 
-type TokenCtx = Pick<SyncContext<unknown>, 'fetch' | 'secret' | 'signal'>;
+type TokenCtx = Pick<SyncContext<unknown>, 'fetch' | 'secret' | 'signal'> & Partial<Pick<SyncContext<unknown>, 'secrets'>>;
 
 interface Cached {
   token: string;
   expiresAt: number;
+}
+
+/**
+ * The OAuth credential, read from ONE vault snapshot (`ctx.secrets`), so a relink running at the
+ * same moment can never pair an old refresh token with a new client, or the other way round.
+ */
+async function credentialOf(ctx: TokenCtx, useClientSecret: boolean): Promise<{ clientId: string; refreshToken: string; clientSecret?: string }> {
+  if (!ctx.secrets) {
+    // Contexts without a snapshot reader (tests, embedders): one read at a time.
+    return {
+      clientId: await ctx.secret('client_id'),
+      refreshToken: await ctx.secret('refresh_token'),
+      clientSecret: useClientSecret ? await ctx.secret('client_secret') : undefined,
+    };
+  }
+  const names = useClientSecret ? ['client_id', 'client_secret', 'refresh_token'] : ['client_id', 'refresh_token'];
+  const got = await ctx.secrets(names);
+  for (const n of names) if (typeof got[n] !== 'string') throw new GoogleOAuthError(`Secret ${n} is not set: run \`krnl-connectors oauth google\``);
+  return { clientId: got.client_id!, refreshToken: got.refresh_token!, clientSecret: useClientSecret ? got.client_secret : undefined };
 }
 
 /** Resolves with `p`, or rejects as soon as `signal` aborts (the shared refresh itself keeps going). */
@@ -363,9 +423,7 @@ export class GoogleTokenSource {
 
   /** A valid access token for `req`, from the cache or a refresh. */
   async accessToken(ctx: TokenCtx, req: TokenRequest): Promise<string> {
-    const clientId = await ctx.secret('client_id');
-    const refreshToken = await ctx.secret('refresh_token');
-    const clientSecret = req.useClientSecret === false ? undefined : await ctx.secret('client_secret');
+    const { clientId, refreshToken, clientSecret } = await credentialOf(ctx, req.useClientSecret !== false);
     // The credential is part of the key (hashed), so a rotated refresh token never reuses an old access token.
     const cred = createHash('sha256').update(`${clientId}\0${refreshToken}\0${clientSecret ?? ''}`).digest('hex').slice(0, 32);
     const key = `${req.connector}\0${[...req.scopes].sort().join(' ')}\0${cred}`;

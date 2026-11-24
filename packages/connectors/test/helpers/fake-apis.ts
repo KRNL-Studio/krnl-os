@@ -9,7 +9,7 @@ export interface Call {
   body: string;
 }
 
-import { GOOGLE_SCOPES } from '../../src/runtime/google-oauth.js';
+import { CALENDARLIST_READONLY_SCOPE, GOOGLE_CONNECTOR_SCOPES, GOOGLE_SCOPES } from '../../src/runtime/google-oauth.js';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
 const b64url = (s: string) => Buffer.from(s, 'utf8').toString('base64url');
@@ -27,6 +27,8 @@ export interface FakeToken {
    * calendar scope for a token whose name says "cal", the Gmail scope otherwise.
    */
   scopeOf: (refreshToken: string) => string;
+  /** The scope each issued access token carries, for the API fakes to enforce. */
+  tokenScopes: Map<string, string>;
   handle(call: Call): Response;
 }
 
@@ -36,7 +38,8 @@ export function fakeToken(): FakeToken {
     issued: [],
     forms: [],
     expiresIn: 3600,
-    scopeOf: (r) => (/cal/i.test(r) ? GOOGLE_SCOPES.calendar : GOOGLE_SCOPES.gmail),
+    scopeOf: (r) => (/cal/i.test(r) ? GOOGLE_CONNECTOR_SCOPES.calendar.join(' ') : GOOGLE_SCOPES.gmail),
+    tokenScopes: new Map(),
     handle(call) {
       const form = new URLSearchParams(call.body);
       t.forms.push(form);
@@ -44,7 +47,9 @@ export function fakeToken(): FakeToken {
       if (form.get('grant_type') !== 'refresh_token' || !form.get('refresh_token')) return json({ error: 'unsupported_grant_type' }, 400);
       const token = `ya29.fake-access-token-${++n}`;
       t.issued.push(token);
-      return json({ access_token: token, expires_in: t.expiresIn, token_type: 'Bearer', scope: t.scopeOf(form.get('refresh_token')!) });
+      const scope = t.scopeOf(form.get('refresh_token')!);
+      t.tokenScopes.set(token, scope);
+      return json({ access_token: token, expires_in: t.expiresIn, token_type: 'Bearer', scope });
     },
   };
   return t;
@@ -160,7 +165,13 @@ export interface FakeEvent {
 }
 
 export interface FakeCalendar {
-  calendars: Map<string, { summary: string; events: Map<string, FakeEvent> }>;
+  calendars: Map<string, { summary: string; description?: string; events: Map<string, FakeEvent> }>;
+  /**
+   * The scopes behind a bearer token (wired by `upstreamFetch` from the token fake). When set, the
+   * fake enforces Google's rules: `calendarList.list` needs `calendar.calendarlist.readonly`, and
+   * calendars and events need `calendar.app.created`.
+   */
+  scopesOf?: (auth: string | null) => string[] | undefined;
   created: number;
   calls: Call[];
   handle(call: Call): Response;
@@ -174,30 +185,38 @@ export function fakeCalendar(): FakeCalendar {
     handle(call) {
       c.calls.push(call);
       const path = call.url.pathname.replace('/calendar/v3', '');
-      // With calendar.app.created, the list holds only the calendars this app created.
-      if (path === '/users/me/calendarList' && call.method === 'GET') {
-        return json({ kind: 'calendar#calendarList', items: [...c.calendars].map(([id, v]) => ({ id, summary: v.summary, accessRole: 'owner' })) });
+      const isList = path === '/users/me/calendarList';
+      if (c.scopesOf) {
+        const has = c.scopesOf(call.auth) ?? [];
+        const need = isList ? CALENDARLIST_READONLY_SCOPE : GOOGLE_SCOPES.calendar;
+        if (!has.includes(need)) return json({ error: { code: 403, message: 'Request had insufficient authentication scopes.', status: 'PERMISSION_DENIED' } }, 403);
+      }
+      // The list holds only the calendars this app created.
+      if (isList && call.method === 'GET') {
+        return json({ kind: 'calendar#calendarList', items: [...c.calendars].map(([id, v]) => ({ id, summary: v.summary, description: v.description, accessRole: 'owner' })) });
       }
       if (/^\/calendars\/[^/]+\/events$/.test(path) && call.method === 'GET') {
         const calendar = c.calendars.get(decodeURIComponent(path.split('/')[2]!));
         if (!calendar) return json({ error: { code: 404 } }, 404);
-        const prop = call.url.searchParams.get('privateExtendedProperty');
+        const props = call.url.searchParams.getAll('privateExtendedProperty');
         const showDeleted = call.url.searchParams.get('showDeleted') === 'true';
         const all = [...calendar.events.values()].filter((e) => showDeleted || e.status !== 'cancelled');
-        const items = all.filter((e) => {
-          if (!prop) return true;
-          const [k, v] = prop.split('=') as [string, string];
-          return (e.body.extendedProperties as { private?: Record<string, string> } | undefined)?.private?.[k] === v;
-        });
+        // Every privateExtendedProperty given must match (Google ANDs them).
+        const items = all.filter((e) =>
+          props.every((prop) => {
+            const [k, v] = prop.split('=') as [string, string];
+            return (e.body.extendedProperties as { private?: Record<string, string> } | undefined)?.private?.[k] === v;
+          }),
+        );
         // Two items a page, so paging is exercised.
         const from = Number(call.url.searchParams.get('pageToken') ?? 0);
         const page = items.slice(from, from + 2);
         return json({ items: page.map((e) => ({ id: e.id, status: e.status, ...e.body })), ...(from + 2 < items.length ? { nextPageToken: String(from + 2) } : {}) });
       }
       if (path === '/calendars' && call.method === 'POST') {
-        const body = JSON.parse(call.body) as { summary: string };
+        const body = JSON.parse(call.body) as { summary: string; description?: string };
         const id = `cal${++c.created}xyz@group.calendar.google.com`;
-        c.calendars.set(id, { summary: body.summary, events: new Map() });
+        c.calendars.set(id, { summary: body.summary, description: body.description, events: new Map() });
         return json({ id, summary: body.summary });
       }
       const cal = /^\/calendars\/([^/]+)(?:\/events(?:\/([^/]+))?)?$/.exec(path);
@@ -310,7 +329,12 @@ export function upstreamFetch(u: Upstreams): { fetch: typeof fetch; calls: Call[
     if (o) return o;
     if (url.hostname === 'oauth2.googleapis.com' && url.pathname === '/token' && u.token) return u.token.handle(call);
     if (url.hostname === 'gmail.googleapis.com' && u.gmail) return u.gmail.handle(call);
-    if (url.hostname === 'www.googleapis.com' && u.calendar) return u.calendar.handle(call);
+    if (url.hostname === 'www.googleapis.com' && u.calendar) {
+      // Scopes are enforced whenever the token fake is in play.
+      const token = u.token;
+      if (token && !u.calendar.scopesOf) u.calendar.scopesOf = (auth) => token.tokenScopes.get(String(auth).replace(/^Bearer /, ''))?.split(' ');
+      return u.calendar.handle(call);
+    }
     if (url.hostname === 'api.stripe.com' && u.stripe) return u.stripe.handle(call);
     return json({ error: 'no fake for this host' }, 404);
   }) as typeof fetch;

@@ -23,7 +23,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { builtinConnectors, type ConnectorFactory } from './connectors/index.js';
 import type { Resolver } from './runtime/egress.js';
-import { GOOGLE_SCOPES, startGooglePkceFlow, type GoogleConnectorId, type PkceFlowOptions, type PkceFlowResult } from './runtime/google-oauth.js';
+import { GOOGLE_CONNECTOR_SCOPES, GOOGLE_SCOPES, startGooglePkceFlow, type GoogleConnectorId, type PkceFlowOptions, type PkceFlowResult } from './runtime/google-oauth.js';
 import { configPath, loadConfig, saveConfig, parseConfig, WORKSPACE_KEY_REF, type SidecarConfig } from './runtime/config.js';
 import { resolveKeyProvider, type KeyProvider } from './runtime/keys.js';
 import { agentEndpoint } from './runtime/krnl-client.js';
@@ -436,7 +436,7 @@ async function oauth(rest: string[], flags: Map<string, string | true>, io: CliI
       const result = await flow({
         clientId: client.clientId,
         clientSecret: client.clientSecret,
-        scopes: [GOOGLE_SCOPES[c]],
+        scopes: [...GOOGLE_CONNECTOR_SCOPES[c]],
         fetchImpl: io.oauth?.fetchImpl,
         resolve: io.oauth?.resolve,
         timeoutMs: io.oauth?.timeoutMs,

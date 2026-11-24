@@ -227,9 +227,12 @@ export function feeLedgerRows(cfg: StripeConfig, groups: readonly FeeGroup[], pr
 
 export function feeMeteredRow(cfg: StripeConfig, month: string, now: Date, groups: readonly FeeGroup[]): { key: string } & Record<string, Cell> {
   const today = now.toISOString().slice(0, 10);
-  const mtd = roundTo(groups.reduce((s, g) => s + g.amount, 0), cfg.currency);
-  const completed = roundTo(groups.filter((g) => g.day < today).reduce((s, g) => s + g.amount, 0), cfg.currency);
-  const p = projection(month, now, mtd, completed);
+  // Extrapolate at full precision and round once at the end: 0.49 JPY over one day of a 30-day
+  // month projects 15 JPY, not round(0.49) × 30 = 0.
+  const mtdRaw = groups.reduce((s, g) => s + g.amount, 0);
+  const completedRaw = groups.filter((g) => g.day < today).reduce((s, g) => s + g.amount, 0);
+  const mtd = roundTo(mtdRaw, cfg.currency);
+  const p = projection(month, now, mtdRaw, completedRaw);
   return {
     key: `metered:stripe:${slug(cfg.account)}:${month}`,
     Name: `Stripe fees · ${cfg.account} · ${month}`,

@@ -273,9 +273,14 @@ describe('#6 admin writes need a token; forwarded and browser requests are refus
 describe('#8 aborting and settling work', () => {
   it('waits for writes a failed run left in flight before returning', async () => {
     let settled = false;
+    // The run throws only once the write is really in flight (a fixed delay raced the schema read
+    // under load, and the write was aborted before it started).
+    let inFlight!: () => void;
+    const writing = new Promise<void>((r) => (inFlight = r));
     const slowKrnl = (async (input: string | URL | Request, init?: RequestInit) => {
       const body = String(init?.body ?? '');
       if (body.includes('"db_rows_add"')) {
+        inFlight();
         await new Promise((r) => setTimeout(r, 40));
         try {
           return await fetch(input, init);
@@ -295,7 +300,7 @@ describe('#8 aborting and settling work', () => {
           every: '1h',
           async sync(ctx) {
             void ctx.rows('expenses').upsert([{ key: 'k', Name: 'x' }]);
-            await new Promise((r) => setTimeout(r, 5));
+            await writing;
             throw new Error('boom after starting a write');
           },
         },

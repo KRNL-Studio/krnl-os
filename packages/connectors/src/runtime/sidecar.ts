@@ -296,15 +296,15 @@ export class Sidecar {
       if (run.lastAttemptAt && now.getTime() - run.lastAttemptAt.getTime() < NUDGE_MIN_INTERVAL_MS) continue;
       // A run already in flight started before this nudge may have; never let it stand in for one.
       if (this.locks.has(`${connector}/${stream}`)) continue;
-      const requestedAt = this.state.claimNudge(connector, stream, this.workerId, now);
-      if (!requestedAt) continue;
+      const claim = this.state.claimNudge(connector, stream, this.workerId, now);
+      if (!claim) continue;
       let ok = false;
       try {
         ok = (await this.runStream(connector, stream)).ok;
       } catch (e) {
         this.logger.log('warn', 'A webhook nudge could not run its stream', { connector, stream, error: this.redactor.message(e) });
       }
-      if (ok) this.state.finishNudge(connector, stream, this.workerId, requestedAt);
+      if (ok) this.state.finishNudge(connector, stream, this.workerId, claim.generation);
       else this.state.releaseNudge(connector, stream, this.workerId);
     }
   }

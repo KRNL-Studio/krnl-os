@@ -3,6 +3,7 @@ import { base32hex, desiredEvents, parseCalendarConfig, renewalEventId } from '.
 import { fakeCalendar, fakeToken, liveEvents, upstreamFetch, type FakeCalendar } from './helpers/fake-apis.js';
 import { startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
 import { ManualClock, openSidecar, seedVault, tempDir } from './helpers/setup.js';
+import { workspaceTagOf } from '../src/runtime/context.js';
 
 let tmp: ReturnType<typeof tempDir>;
 let krnl: MockKrnl;
@@ -184,7 +185,7 @@ describe('calendar renewals stream', () => {
     // Someone deletes the event in Google Calendar, and adds an app-tagged stray (an orphan).
     calendar.events.get(id)!.status = 'cancelled';
     const stray = renewalEventId('sub:gone', '2026-12-05');
-    calendar.events.set(stray, { id: stray, status: 'confirmed', body: { id: stray, extendedProperties: { private: { krnlSource: 'krnl-renewals' } } } });
+    calendar.events.set(stray, { id: stray, status: 'confirmed', body: { id: stray, extendedProperties: { private: { krnlSource: 'krnl-renewals', krnlWorkspace: workspaceTagOf('ws_test') } } } });
     // Within the day nothing is listed, so nothing is noticed.
     clock.advance(6 * 3600_000);
     cal.calls.length = 0;
