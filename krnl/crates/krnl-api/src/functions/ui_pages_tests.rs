@@ -720,15 +720,22 @@ fn an_embedded_page_is_wherever_its_doc_is_now() {
     assert_eq!(code, "not_found");
     f.w.patch(Table::Docs, &doc, json!({ "archived": false }));
 
-    // A copy to a new id brings its pages along: they are reached as the copy is.
+    // A copy to a new id brings its pages along, each as a fresh row: they are reached as the copy is.
     let copy = f.w.put(
         Table::Docs,
         json!({ "workspaceId": f.s.ws, "projectId": f.p, "title": "Spend notes", "markdown": "", "archived": false,
                 "createdBy": f.s.owner }),
     );
     f.w.app.store.write(|w| super::ui_pages::follow_doc(w, &doc, &copy).map_err(anyhow::Error::from)).unwrap();
-    let got = get_as(&f, &f.priya, &id);
-    assert_eq!((&got["embeddedInDocId"], &got["version"]), (&json!(copy), &json!(3)));
+    assert_eq!(get_as(&f, &f.w.app.identity, &id), Value::Null);
+    let listed =
+        f.w.ui_as(&f.priya, "uiPages:list", json!({ "workspaceId": f.s.ws, "embeddedInDocId": copy })).unwrap();
+    let moved = get_as(&f, &f.priya, &listed[0]["_id"]);
+    assert_ne!(moved["_id"], id);
+    assert_eq!(
+        (&moved["embeddedInDocId"], &moved["title"], &moved["version"]),
+        (&json!(copy), &json!("Board spend"), &json!(3))
+    );
 }
 
 /// A widget with this slug and `bytes` of markup.
@@ -1083,4 +1090,159 @@ fn an_agent_clears_a_slug_only_with_null() {
     f.agent("ui_page_update", json!({ "page": made["id"], "expected_version": 1, "slug": null }));
     let got = f.agent("ui_page_get", json!({ "page": made["id"] }));
     assert_eq!((got.get("slug"), &got["version"]), (None, &json!(2)));
+}
+
+// P1 (round 2): a page read names every widget it embeds: those past the cap are said to be left out, by the
+// name the spec gives them, with nothing read for them, and none of the markup left out is in the answer.
+#[test]
+fn a_read_says_which_widgets_past_the_cap_it_left_out() {
+    let w = World::new("ui-pages-past-cap");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let slugs: Vec<String> = (0..18).map(|i| format!("g{i}")).collect();
+    for slug in &slugs[..17] {
+        sized_widget(&w, &s, &db, slug, 100, None);
+    }
+    // Made before the cap, as a page from elsewhere could be: written as it is.
+    let page = w.put(
+        Table::UiPages,
+        json!({ "workspaceId": s.ws, "title": "Many", "spec": widget_page(&db, &slugs), "version": 1,
+                "archived": false, "pinned": false }),
+    );
+    let got = w.ui("uiPages:get", json!({ "pageId": page }));
+    assert_eq!(got["widgets"].as_array().unwrap().len(), 16);
+    assert_eq!(
+        got["widgetsOmitted"],
+        json!([
+            { "widgetId": null, "widgetSlug": "g16", "reason": "too_many_widgets" },
+            { "widgetId": null, "widgetSlug": "g17", "reason": "too_many_widgets" },
+        ])
+    );
+}
+
+// P1 (round 2): what is over the budget is left out of the answer, markup and all.
+#[test]
+fn markup_over_the_budget_is_never_in_the_answer() {
+    let w = World::new("ui-pages-budget-answer");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let five: Vec<String> = (1..=5).map(|i| format!("g{i}")).collect();
+    for slug in &five {
+        sized_widget(&w, &s, &db, slug, 400_000, None);
+    }
+    let page = create(&w, &s, json!({ "spec": widget_page(&db, &five) }));
+    sized_widget(&w, &s, &db, "g5", 500_000, Some(1));
+    let got = w.ui("uiPages:get", json!({ "pageId": page["id"] }));
+    let text = got.to_string();
+    assert!(text.len() < 4 * 400_000 + 100_000, "{} bytes", text.len());
+    assert_eq!(got["widgetsOmitted"][0]["bytes"], 500_000);
+    assert!(got["widgets"].as_array().unwrap().iter().all(|d| d["htmlBundle"].as_str().unwrap().len() == 400_000));
+}
+
+fn pages_count(w: &World) -> u64 {
+    w.app.store.read(|r| r.count(Table::UiPages, &[])).unwrap()
+}
+
+// P2 (round 2): an install is found again by the name it was made under, however its pages are renamed or
+// archived since, and a second install is never made beside it unasked; a later page's slug is not its name.
+#[test]
+fn an_install_is_found_by_its_name_whatever_became_of_its_pages() {
+    let w = World::new("ui-template-install-key");
+    let s = w.studio("KRNL");
+    let install = |a: Value| {
+        let mut a = a;
+        a["workspaceId"] = json!(s.ws);
+        w.ui_as(&w.app.identity, "templates:install", a)
+    };
+    let bundle = crm_bundle(&["ops", "ops-costs"], "Deal");
+    let first = install(json!({ "bundle": bundle })).unwrap();
+    let (one, two) = (first["pages"][0]["id"].clone(), first["pages"][1]["id"].clone());
+    let made = pages_count(&w);
+    // A later page's slug is not the install's name: asking for it is the name taken, not this install.
+    let (code, message) = code_and_message(install(json!({ "bundle": bundle, "slug": "ops-costs" })).unwrap_err());
+    assert_eq!(code, "conflict");
+    assert!(message.starts_with("A page called ops-costs is already here"), "{message}");
+    // The first page renamed: the install is still found, as it is.
+    w.ui("uiPages:update", json!({ "pageId": one, "expectedVersion": 1, "slug": "operations" }));
+    let again = install(json!({ "bundle": bundle })).unwrap();
+    assert_eq!(again["installed"], false);
+    assert_eq!(again["pages"].as_array().unwrap().len(), 2);
+    // The first page archived, then gone altogether: the install is no longer whole, and nothing new is made.
+    w.ui("uiPages:remove", json!({ "pageId": one }));
+    for gone in [0, 1] {
+        let (code, message) = code_and_message(install(json!({ "bundle": bundle })).unwrap_err());
+        assert_eq!(code, "conflict");
+        assert!(message.contains("is no longer whole"), "{message}");
+        assert_eq!(pages_count(&w), made - gone);
+        if gone == 0 {
+            w.app.store.write(|tx| tx.delete(Table::UiPages, one.as_str().unwrap())).unwrap();
+        }
+    }
+    let row = w.app.store.read(|r| r.get(Table::UiPages, two.as_str().unwrap())).unwrap().unwrap();
+    assert_eq!((&row["installKey"], &row["template"]["installKey"]), (&json!("ops"), &json!("ops")));
+}
+
+// P2 (round 2): who cannot see an install hears that its name is taken and nothing else, whether it is the
+// same bundle, another one, or not an install at all.
+#[test]
+fn a_hidden_install_tells_of_nothing_but_its_name_being_taken() {
+    let f = Fixture::new("ui-template-hidden");
+    let perms = json!({ "chat": "view", "issues": "view", "docs": "edit", "boards": "view", "agents": "none" });
+    f.w.set_access(&f.pm, Some(&f.p), perms);
+    let folder = owners_folder(&f, "Board only");
+    let bundle = crm_bundle(&["crm"], "Deal");
+    let owner = |a: Value| {
+        let mut a = a;
+        a["workspaceId"] = json!(f.s.ws);
+        a["projectId"] = json!(f.p);
+        a["folderId"] = json!(folder);
+        f.w.ui("templates:install", a)
+    };
+    owner(json!({ "bundle": bundle, "slug": "same" }));
+    owner(json!({ "bundle": crm_bundle(&["crm"], "Deal size"), "slug": "other" }));
+    let plain = json!({ "specVersion": 1, "id": "plain", "title": "Plain", "root": { "type": "stack", "id": "root", "children": [] } });
+    f.w.ui(
+        "uiPages:create",
+        json!({ "workspaceId": f.s.ws, "projectId": f.p, "folderId": folder, "slug": "plain", "spec": plain }),
+    );
+    let mut said = vec![];
+    for slug in ["same", "other", "plain"] {
+        let a = json!({ "workspaceId": f.s.ws, "projectId": f.p, "bundle": bundle, "slug": slug });
+        let (code, message) = code_and_message(f.w.ui_as(&f.priya, "templates:install", a).unwrap_err());
+        said.push((code, message.replace(slug, "NAME")));
+    }
+    assert_eq!(said[0].0, "conflict");
+    assert!(said.iter().all(|x| *x == said[0]), "{said:?}");
+    assert!(said[0].1.starts_with("A page called NAME is already here"), "{}", said[0].1);
+    // The owner, who sees it, is told it is another install.
+    let a = json!({ "workspaceId": f.s.ws, "projectId": f.p, "bundle": bundle, "slug": "other", "folderId": folder });
+    let (_, message) = refused(&f.w, "templates:install", a);
+    assert!(message.starts_with("other is another install of crm@v1"), "{message}");
+}
+
+// P2 (round 2): a page in a doc that cannot be placed now (a template page whose template is gone) is out of
+// reach on its own: a listing goes on past it.
+#[test]
+fn a_listing_goes_on_past_a_page_whose_doc_cannot_be_placed() {
+    let w = World::new("ui-pages-unplaced-host");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let visible = create(&w, &s, json!({ "spec": spec(&db) }));
+    let host = w.put(
+        Table::Docs,
+        json!({ "workspaceId": s.ws, "title": "Template page", "markdown": "", "archived": false,
+                "databaseTemplateId": krnl_core::new_id(Table::DatabaseTemplates), "createdBy": s.owner }),
+    );
+    let lost = w.put(
+        Table::UiPages,
+        json!({ "workspaceId": s.ws, "embeddedInDocId": host, "title": "Lost", "spec": spec(&db), "version": 1,
+                "archived": false, "pinned": false }),
+    );
+    let listed = w.ui("uiPages:list", json!({ "workspaceId": s.ws }));
+    assert_eq!(
+        listed.as_array().unwrap().iter().map(|p| p["_id"].clone()).collect::<Vec<_>>(),
+        [visible["id"].clone()]
+    );
+    assert_eq!(w.ui("uiPages:list", json!({ "workspaceId": s.ws, "embeddedInDocId": host })), json!([]));
+    assert_eq!(w.ui("uiPages:get", json!({ "pageId": lost })), Value::Null);
 }

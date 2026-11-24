@@ -8,19 +8,23 @@
 //!
 //! Each page an install makes carries the install's record, which only the server writes: the template
 //! (`key@vN`), where it came from (`builtin` or `custom`), the SHA-256 of the bundle as canonical JSON, where
-//! it was installed, and every database, widget and page it made. Installing again with the same name finds
-//! that record and returns the install as it is, but only when every one of those matches (the same bundle
-//! from the same source, to the same place) and everything it made is still there; anything else is a
-//! conflict, never a partial answer. A custom bundle can never take a built-in template's key. A second copy
-//! takes a name of its own (`slug`), and its pages and widgets are given slugs of their own with it.
+//! it was installed, and every database, widget and page it made. Every page also carries the install's name
+//! (`installKey`, indexed, never changed: the first page's slug when it was made), so installing again with
+//! the same name finds the install however its pages were renamed or archived since, and returns it as it is,
+//! but only when every one of those matches (the same bundle from the same source, to the same place) and
+//! everything it made is still there; anything else is a conflict, never a partial answer. Who cannot see any
+//! page of an install hears only that the name is taken, whatever the install is. A custom bundle can never
+//! take a built-in template's key. A second copy takes a name of its own (`slug`), and its pages and widgets
+//! are given slugs of their own with it.
 //!
 //! `burn-tracker@v1` is built in: hub/src/components/intelligent-ui/templates/burnTracker.ts, as JSON
 //! (ui_templates/burn_tracker_v1.json; the tests check its markup is still the hub's).
 
 use std::collections::BTreeMap;
 
+use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Read, Write};
+use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -205,17 +209,52 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
                "pages": pages }))
 }
 
-/// The same install asked for again: what it made, all of it, or a conflict that says why it cannot be.
-fn replay(ctx: &Ctx, w: &Write, me: &Doc, page: &Doc, wanted: &Value, first_slug: &str) -> AppResult<Value> {
-    let record = page.get("template").filter(|t| t.is_object());
-    let same_template = record.is_some_and(|t| t.get("id") == wanted.get("id"));
-    let taken = || {
-        conflict(format!(
-            "A page called {first_slug} is already here. Give this install a slug of its own to install it beside it."
-        ))
-    };
-    let Some(record) = record.filter(|_| same_template) else { return Err(taken()) };
-    for k in ["source", "digest", "projectId", "folderId"] {
+/// Every page an install made under this name, archived ones included, oldest first.
+fn install_pages(r: &Read, workspace: &str, install_key: &str) -> AppResult<Vec<Doc>> {
+    let range = Index::get(Table::UiPages, "by_workspaceId_and_installKey")?
+        .eq("workspaceId", workspace)
+        .eq("installKey", install_key);
+    let anyone = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
+    Ok(r.walk(&range, Order::Asc, None)?
+        .visible_take(&anyone, &|_: &krnl_core::access::Viewer, _: &Doc| true, MAX_PAGES + 1)
+        .into_iter()
+        .map(Visible::into_inner)
+        .collect())
+}
+
+/// A page an install made, given a fresh id (its doc moved to another audience): the install's record, on
+/// every page of it, names the new id.
+pub(crate) fn repoint_page(w: &Write, page: &Doc, old: &str, new: &str) -> AppResult<()> {
+    let Some(key) = page.get("installKey").and_then(Value::as_str) else { return Ok(()) };
+    for row in install_pages(w, str_of(page, "workspaceId"), key)? {
+        let Some(mut record) = row.get("template").filter(|t| t.is_object()).cloned() else { continue };
+        let Some(pages) = record.get_mut("pages").and_then(Value::as_array_mut) else { continue };
+        if !pages.iter().any(|p| p == old) {
+            continue;
+        }
+        pages.iter_mut().filter(|p| *p == old).for_each(|p| *p = json!(new));
+        w.patch(Table::UiPages, str_of(&row, "_id"), fields(json!({ "template": record })))?;
+    }
+    Ok(())
+}
+
+/// The name asked for is taken, said the same whatever has it, so it tells of nothing the caller cannot see.
+fn taken(first_slug: &str) -> AppError {
+    conflict(format!(
+        "A page called {first_slug} is already here. Give this install a slug of its own to install it beside it."
+    ))
+}
+
+/// The same install asked for again: what it made, all of it, or a conflict that says why it cannot be. Only
+/// a caller who can see a page of it is told more than that the name is taken.
+fn replay(ctx: &Ctx, w: &Write, me: &Doc, pages: &[Doc], wanted: &Value, first_slug: &str) -> AppResult<Value> {
+    let seen = pages.iter().any(|p| page_for(ctx, w, me, str_of(p, "_id"), Level::View).is_ok());
+    let record = pages.iter().find_map(|p| p.get("template").filter(|t| t.is_object()));
+    let (Some(record), true) = (record, seen) else { return Err(taken(first_slug)) };
+    if record.get("id") != wanted.get("id") {
+        return Err(taken(first_slug));
+    }
+    for k in ["installKey", "source", "digest", "projectId", "folderId"] {
         if record.get(k).unwrap_or(&Value::Null) != wanted.get(k).unwrap_or(&Value::Null) {
             return Err(conflict(format!(
                 "{first_slug} is another install of {}: it came from a different bundle or was installed somewhere else. Give this install a slug of its own to install it beside it.",
@@ -223,6 +262,7 @@ fn replay(ctx: &Ctx, w: &Write, me: &Doc, page: &Doc, wanted: &Value, first_slug
             )));
         }
     }
+    // Whole: every page it made is still here and live (the first among them), and every database and widget.
     let view = template_view(ctx, w, me, record)?;
     let whole = ["databases", "widgets", "pages"]
         .iter()
@@ -282,15 +322,20 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
 
     // Whether the member may install here at all comes before anything about an earlier install.
     place_for(ctx, w, me, a.project_id.as_deref(), a.folder_id.as_deref(), "template")?;
+    let first_slug = named(pages[0].get("slug").and_then(Value::as_str).unwrap_or(key), install_name, true)?;
     let mut record = json!({
-        "id": template_id, "source": source, "digest": digest(&bundle),
+        "id": template_id, "source": source, "digest": digest(&bundle), "installKey": first_slug,
         "projectId": a.project_id, "folderId": a.folder_id, "install": install_name,
     });
 
-    // The same template under the same name again: the first install, whole, or a conflict.
-    let first_slug = named(pages[0].get("slug").and_then(Value::as_str).unwrap_or(key), install_name, true)?;
-    if let Some(page) = by_slug(w, Table::UiPages, &workspace, &first_slug)? {
-        return replay(ctx, w, me, &page, &record, &first_slug);
+    // An install under this name again (found by the name it was made under, not by a page's slug now): that
+    // install, whole, or a conflict. A page of another kind with the slug is the name taken.
+    let earlier = install_pages(w, &workspace, &first_slug)?;
+    if !earlier.is_empty() {
+        return replay(ctx, w, me, &earlier, &record, &first_slug);
+    }
+    if by_slug(w, Table::UiPages, &workspace, &first_slug)?.is_some() {
+        return Err(taken(&first_slug));
     }
 
     // Databases, by the template's refs.
@@ -401,7 +446,7 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
     // Every page holds the whole record, so a replay from any of them finds all the install made.
     record["pages"] = json!(page_ids);
     for id in &page_ids {
-        w.patch(Table::UiPages, id, fields(json!({ "template": record })))?;
+        w.patch(Table::UiPages, id, fields(json!({ "template": record, "installKey": first_slug })))?;
     }
     let view = template_view(ctx, w, me, &record)?;
     Ok(json!({ "installed": true, "template": template_id, "source": source, "pages": view["pages"],

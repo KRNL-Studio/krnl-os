@@ -194,7 +194,13 @@ fn host_place(ac: &Access, r: &Read, me: &Doc, doc_id: &str) -> AppResult<Option
             return Ok(None);
         }
     }
-    let place = ac.doc_place(&doc, None)?;
+    // A host that cannot be placed now (a database page whose row or template is gone) is no place at all:
+    // its pages are out of reach, one by one, and a listing goes on past them.
+    let place = match ac.doc_place(&doc, None) {
+        Ok(place) => place,
+        Err(AppError::App { code: "not_found" | "forbidden", .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     Ok((place.folder_id.as_deref() != Some(UNRESOLVED)).then_some(place))
 }
 
@@ -357,6 +363,42 @@ struct Stored {
     omitted: Vec<Value>,
 }
 
+/// A live widget of this workspace by id or slug, without its markup (left in SQLite: `get_without`), and
+/// the markup's size in bytes as SQLite measures it.
+fn widget_meta(r: &Read, workspace: &str, wid: Option<&str>, slug: Option<&str>) -> AppResult<Option<(Doc, usize)>> {
+    let id = match (wid, slug) {
+        (Some(id), _) if is_id_of(id, Table::UiWidgets) => id.to_owned(),
+        (None, Some(slug)) => {
+            let range =
+                Index::get(Table::UiWidgets, "by_workspaceId_and_slug")?.eq("workspaceId", workspace).eq("slug", slug);
+            let first = r
+                .walk_projected(&range, Order::Asc, &["archived"])?
+                .filter(|row| !truthy(row.get("archived")))
+                .visible_take(&anyone(), &any_row, 1)
+                .into_iter()
+                .next();
+            match first {
+                Some(row) => str_of(row.get(), "_id").to_owned(),
+                None => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    let Some((row, bytes)) = r.get_without(Table::UiWidgets, &id, "htmlBundle")? else { return Ok(None) };
+    if str_of(&row, "workspaceId") != workspace || truthy(row.get("archived")) {
+        return Ok(None);
+    }
+    if let Some(p) = row.get("projectId").and_then(Value::as_str) {
+        if live_project(r, p)?.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some((row, bytes)))
+}
+
+/// Every stored widget `refs` names, in order. The refs past the page's cap are left out as they are named,
+/// with nothing read for them; the others are read without their markup, kept when the member may see them
+/// and they fit the page's byte budget, and only then, when `full`, is the markup read, for those alone.
 fn stored_widgets(
     ac: &Access,
     r: &Read,
@@ -367,28 +409,24 @@ fn stored_widgets(
     let workspace = str_of(me, "workspaceId");
     let mut seen = HashSet::new();
     let (mut defs, mut omitted, mut bytes) = (vec![], vec![], 0usize);
-    for (wid, slug) in refs {
-        let row = match (wid, slug) {
-            (Some(id), _) if is_id_of(id, Table::UiWidgets) => r.get(Table::UiWidgets, id)?,
-            (None, Some(slug)) => by_slug(r, Table::UiWidgets, workspace, slug)?,
-            _ => None,
-        };
-        let Some(row) = row.filter(|w| str_of(w, "workspaceId") == workspace && !truthy(w.get("archived"))) else {
+    for (i, (wid, slug)) in refs.iter().enumerate() {
+        if i >= MAX_PAGE_WIDGETS {
+            omitted.push(json!({ "widgetId": wid, "widgetSlug": slug, "reason": "too_many_widgets" }));
             continue;
-        };
+        }
+        let Some((row, size)) = widget_meta(r, workspace, wid.as_deref(), slug.as_deref())? else { continue };
         if !seen.insert(str_of(&row, "_id").to_owned()) || !ac.can(&Place::of(&row), Feature::Docs, Level::View)? {
             continue;
         }
-        let size = bundle_bytes(&row);
-        if defs.len() >= MAX_PAGE_WIDGETS || bytes + size > MAX_PAGE_WIDGET_BYTES {
-            let why = if defs.len() >= MAX_PAGE_WIDGETS { "too_many_widgets" } else { "over_byte_budget" };
-            omitted.push(json!({ "id": row["_id"], "slug": row["slug"], "bytes": size, "reason": why }));
+        if bytes + size > MAX_PAGE_WIDGET_BYTES {
+            omitted.push(json!({ "id": row["_id"], "slug": row["slug"], "bytes": size, "reason": "over_byte_budget" }));
             continue;
         }
         bytes += size;
         let mut def = json!({ "id": row["_id"], "manifest": row["manifest"] });
         if full {
-            def["htmlBundle"] = row["htmlBundle"].clone();
+            def["htmlBundle"] =
+                r.get_field(Table::UiWidgets, str_of(&row, "_id"), "htmlBundle")?.unwrap_or(Value::Null);
         }
         defs.push(def);
     }
@@ -850,8 +888,8 @@ pub(crate) fn page_out(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResult<V
     let mut out = page_summary(ctx, r, me, page)?;
     out["spec"] = spec.clone();
     // Only the stored ones the spec's own widgets do not already answer, as the renderer looks them up.
-    let refs: Vec<_> = outside_refs(spec).into_iter().take(MAX_PAGE_WIDGETS).collect();
-    let stored = stored_widgets(&ac, r, me, &refs, true)?;
+    // Every one it names, so those past the cap are said to be left out, not dropped unsaid.
+    let stored = stored_widgets(&ac, r, me, &outside_refs(spec), true)?;
     out["widgets"] = Value::Array(stored.defs);
     if !stored.omitted.is_empty() {
         out["widgetsOmitted"] = Value::Array(stored.omitted);
@@ -922,8 +960,10 @@ pub(crate) fn remove_page(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: Op
     Ok(json!({ "id": id, "version": version, "archived": true }))
 }
 
-/// A doc copied to a new id (a move across audiences, knowledge/edit.rs): the pages embedded in it follow it,
-/// so they are reached as the copy is, wherever it now is, and nothing is left on the doc that goes.
+/// A doc copied to a new id (a move across audiences, knowledge/edit.rs): the pages embedded in it go the way
+/// the doc does. Each is made again under a fresh id, embedded in the copy, with everything else it had, and
+/// the old row is deleted, so on a shared workspace sync sees a creation in the new audience and a deletion
+/// in the old one, never one row that changes audience. An install that names the old page names the new one.
 pub(crate) fn follow_doc(w: &Write, from: &str, to: &str) -> AppResult<()> {
     let range = Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", from);
     let pages: Vec<Doc> = w
@@ -933,8 +973,15 @@ pub(crate) fn follow_doc(w: &Write, from: &str, to: &str) -> AppResult<()> {
         .map(Visible::into_inner)
         .collect();
     for page in pages {
-        let patch = json!({ "embeddedInDocId": to, "version": next_version(&page), "updatedAt": now_ms() });
-        w.patch(Table::UiPages, str_of(&page, "_id"), fields(patch))?;
+        let old = str_of(&page, "_id").to_owned();
+        let mut copy: Doc = page.into_iter().filter(|(k, _)| !k.starts_with('_')).collect();
+        let version = next_version(&copy);
+        copy.insert("embeddedInDocId".into(), json!(to));
+        copy.insert("version".into(), json!(version));
+        copy.insert("updatedAt".into(), json!(now_ms()));
+        let id = w.insert(Table::UiPages, copy.clone())?;
+        w.delete(Table::UiPages, &old)?;
+        super::ui_templates::repoint_page(w, &copy, &old, &id)?;
     }
     Ok(())
 }
