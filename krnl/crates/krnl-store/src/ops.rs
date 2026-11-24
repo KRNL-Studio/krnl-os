@@ -317,40 +317,28 @@ impl Read<'_> {
         Ok(history)
     }
 
-    /// The earliest recorded value of a top-level column in this row's sync journal, or `None` when
-    /// no journaled value exists. Precedence:
-    /// 1. Native v2 creation (`RowOrigin::Created`) earliest `WriteKind::User` op;
-    /// 2. Legacy v1 `ops` earliest op (beats a v2 `Baseline` snapshot captured after a rename);
-    /// 3. Fallback to v2 `Baseline` / earliest op for replicas that only received the snapshot.
-    pub fn original_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Value>> {
-        let mut baseline_fallback: Option<Value> = None;
+    /// The creation-time value of a top-level column when true creation history exists locally
+    /// (native v2 `RowOrigin::Created` earliest `WriteKind::User` op, or legacy v1 `ops` earliest op).
+    /// Unlike [`Self::original_field`], returns `None` when only a v2 `Baseline` snapshot is present
+    /// (which may have been captured after post-install edits on another replica).
+    pub fn created_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Value>> {
         if let Ok(typed) = TypedRowId::new(table, id.to_owned()) {
             let history = self.column_operations_v2(&typed, field)?;
             if let V2Creation::Established { origin, .. } = v2_creation(&history) {
-                let is_native_create = matches!(origin, RowOrigin::Created { .. });
-                let earliest_user = history
-                    .iter()
-                    .filter(|entry| entry.origin == *origin && entry.operation.kind == WriteKind::User)
-                    .filter_map(|entry| match &entry.operation.change {
-                        Change::Set { field: Field::Column(k), value } if k == field => Some((v2_rank(entry), value)),
-                        _ => None,
-                    })
-                    .min_by(|(a, _), (b, _)| a.cmp(b));
-                if is_native_create {
+                if matches!(origin, RowOrigin::Created { .. }) {
+                    let earliest_user = history
+                        .iter()
+                        .filter(|entry| entry.origin == *origin && entry.operation.kind == WriteKind::User)
+                        .filter_map(|entry| match &entry.operation.change {
+                            Change::Set { field: Field::Column(k), value } if k == field => {
+                                Some((v2_rank(entry), value))
+                            }
+                            _ => None,
+                        })
+                        .min_by(|(a, _), (b, _)| a.cmp(b));
                     if let Some((_, value)) = earliest_user {
                         return Ok(Some(value.clone()));
                     }
-                }
-                let earliest_any = history
-                    .iter()
-                    .filter(|entry| entry.origin == *origin)
-                    .filter_map(|entry| match &entry.operation.change {
-                        Change::Set { field: Field::Column(k), value } if k == field => Some((v2_rank(entry), value)),
-                        _ => None,
-                    })
-                    .min_by(|(a, _), (b, _)| a.cmp(b));
-                if let Some((_, value)) = earliest_any {
-                    baseline_fallback = Some(value.clone());
                 }
             }
         }
@@ -363,10 +351,35 @@ impl Read<'_> {
             .query_row(params![table.number(), id, field], |r| r.get(0))
             .optional()?
             .flatten();
-        if let Some(v) = parse_op_value(encoded.as_deref())? {
+        Ok(parse_op_value(encoded.as_deref())?)
+    }
+
+    /// The earliest recorded value of a top-level column in this row's sync journal, or `None` when
+    /// no journaled value exists. Precedence:
+    /// 1. Native v2 creation (`RowOrigin::Created`) earliest `WriteKind::User` op;
+    /// 2. Legacy v1 `ops` earliest op (beats a v2 `Baseline` snapshot captured after a rename);
+    /// 3. Fallback to v2 `Baseline` / earliest op for replicas that only received the snapshot.
+    pub fn original_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Value>> {
+        if let Some(v) = self.created_field(table, id, field)? {
             return Ok(Some(v));
         }
-        Ok(baseline_fallback)
+        if let Ok(typed) = TypedRowId::new(table, id.to_owned()) {
+            let history = self.column_operations_v2(&typed, field)?;
+            if let V2Creation::Established { origin, .. } = v2_creation(&history) {
+                let earliest_any = history
+                    .iter()
+                    .filter(|entry| entry.origin == *origin)
+                    .filter_map(|entry| match &entry.operation.change {
+                        Change::Set { field: Field::Column(k), value } if k == field => Some((v2_rank(entry), value)),
+                        _ => None,
+                    })
+                    .min_by(|(a, _), (b, _)| a.cmp(b));
+                if let Some((_, value)) = earliest_any {
+                    return Ok(Some(value.clone()));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 

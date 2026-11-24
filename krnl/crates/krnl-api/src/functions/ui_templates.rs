@@ -296,6 +296,39 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
         if hr != wr || !krnl_core::id::is_id_of(db_id, Table::Databases) {
             return Ok(None);
         }
+        let db_ws_ok = r
+            .get_field(Table::Databases, db_id, "workspaceId")
+            .map_err(AppError::Internal)?
+            .and_then(|v| v.as_str().map(|s| s == workspace))
+            .unwrap_or(false);
+        if !db_ws_ok {
+            return Ok(None);
+        }
+        // Phase 2B (`907d129a`) always recorded each database's creation-time `name` and
+        // `properties` (`[{id, name, type}]`) in `template.databases`. Verify that immutable
+        // creation-time schema matches the built-in bundle (and also check `created_field` on the
+        // database row when true creation history exists, covering property `settings` too).
+        if h.get("name") != w.get("name") {
+            return Ok(None);
+        }
+        let want_props: Vec<Value> = w
+            .get("properties")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|p| json!({ "id": p["id"], "name": p["name"], "type": p["type"] }))
+            .collect();
+        let Some(have_props) = h.get("properties").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        if *have_props != want_props {
+            return Ok(None);
+        }
+        if let Some(orig_props) = r.created_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
+            if Some(&orig_props) != w.get("properties") {
+                return Ok(None);
+            }
+        }
         refs.insert(hr.to_owned(), db_id.to_owned());
     }
     let want_widgets = bundle.get("widgets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -337,14 +370,17 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
         if !ws_ok {
             return Ok(None);
         }
-        let html_ok = match r.original_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
+        let edited = r
+            .get_field(Table::UiWidgets, wid, "version")
+            .map_err(AppError::Internal)?
+            .and_then(|v| v.as_f64())
+            .is_some_and(|v| v > 1.0);
+        // Use `created_field` (true creation ops only, never a post-edit v2 `Baseline` snapshot) so
+        // a baseline-only replica whose widget was edited (`version > 1`) before the snapshot still
+        // retains its built-in provenance and recovered install key.
+        let html_ok = match r.created_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
             Some(orig) => orig.as_str() == Some(want_html),
             None => {
-                let edited = r
-                    .get_field(Table::UiWidgets, wid, "version")
-                    .map_err(AppError::Internal)?
-                    .and_then(|v| v.as_f64())
-                    .is_some_and(|v| v > 1.0);
                 edited
                     || r.get_field(Table::UiWidgets, wid, "htmlBundle")
                         .map_err(AppError::Internal)?
@@ -355,13 +391,29 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
         if !html_ok {
             return Ok(None);
         }
+        let mut expected_manifest = ww.get("manifest").cloned().unwrap_or(Value::Null);
+        rebind(&mut expected_manifest, &refs);
+        if let Some(obj) = expected_manifest.as_object_mut() {
+            obj.insert("slug".into(), json!(h_slug));
+        }
+        let manifest_ok = match r.created_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)? {
+            Some(orig) => orig == expected_manifest,
+            None => {
+                edited
+                    || r.get_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)?.as_ref()
+                        == Some(&expected_manifest)
+            }
+        };
+        if !manifest_ok {
+            return Ok(None);
+        }
         slugs.insert(base.to_owned(), (wid.to_owned(), h_slug.to_owned()));
     }
     let want_pages = bundle.get("pages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     if want_pages.is_empty() {
         return Ok(None);
     }
-    let actual_spec = match r.original_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)? {
+    let actual_spec = match r.created_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)? {
         Some(orig) => Some(orig),
         None => r.get_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)?,
     };
@@ -740,8 +792,12 @@ fn install_pages_with_gate(
 
 /// Default installs (`install: null`, both built-in and custom) whose first page was renamed before
 /// migration `002` backfilled `installKey` from the renamed slug or before a v2 baseline snapshot,
-/// so retrying or upgrading the default install misses `by_workspaceId_and_installKey`. Matches via
-/// the indexed `ix_hasTemplate_t = 1` predicate.
+/// so retrying or upgrading the default install misses `by_workspaceId_and_installKey`.
+///
+/// For `source == "builtin"`, restricts the SQLite scan strictly to `ix_legacyTemplate_t = 1` via
+/// `uiPages_by_workspaceId_and_legacyTemplate` so a first-time default built-in install on a
+/// modern-only workspace reads zero modern template rows. For `source == "custom"`, scans
+/// `ix_hasTemplate_t = 1` so renamed pre-`002` default custom bundles still replay.
 fn legacy_default_install_pages(
     r: &Read,
     workspace: &str,
@@ -750,16 +806,19 @@ fn legacy_default_install_pages(
     template_id: &str,
     bundle_digest: &str,
 ) -> AppResult<Vec<Doc>> {
+    let sql = if source == "builtin" {
+        "select id, json_extract(doc, '$.template') from uiPages \
+         where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
+           and ix_legacyTemplate_t = 1 \
+         order by created asc, id asc"
+    } else {
+        "select id, json_extract(doc, '$.template') from uiPages \
+         where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
+           and ix_hasTemplate_t = 1 \
+         order by created asc, id asc"
+    };
     let legacy_ids: Vec<String> = {
-        let mut stmt = r
-            .conn()
-            .prepare_cached(
-                "select id, json_extract(doc, '$.template') from uiPages \
-                 where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
-                   and ix_hasTemplate_t = 1 \
-                 order by created asc, id asc",
-            )
-            .map_err(|e| AppError::Internal(e.into()))?;
+        let mut stmt = r.conn().prepare_cached(sql).map_err(|e| AppError::Internal(e.into()))?;
         let rows = stmt
             .query_map([workspace], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
             .map_err(|e| AppError::Internal(e.into()))?;
