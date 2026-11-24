@@ -1584,6 +1584,16 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
     if a.contains_key("edits") && a.contains_key("values") {
         return Err(bad("Each edit has its own values; give values only with row_ids or filters"));
     }
+    // The schema the caller read (db_schema's schemaHash), checked before schema-dependent validation of values,
+    // expect, or filters so a column removed since the read reports `conflict` (409) rather than `not_found`.
+    if let Some(wanted) = wanted_schema {
+        if schema_hash(database) != wanted {
+            return Err(fail(
+                "conflict",
+                "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry.",
+            ));
+        }
+    }
     let p = properties(database);
     // What `db_query` shows: relations into databases the caller cannot see are hidden and renamed. Read only
     // when an edit has a precondition to resolve against it.
@@ -1765,17 +1775,6 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         signature.insert("schemaHash".into(), json!(v));
     }
     let signature = sha256(&stable_serialize(&json!(signature)));
-    // The schema the caller read (db_schema's schemaHash), checked in this write before any row is: a property
-    // added, removed or changed since — one an `expect` could not name when it was read — refuses the update.
-    if let Some(wanted) = wanted_schema {
-        let now = w.get(Table::Databases, database_id)?.map(Value::Object).unwrap_or_else(|| database.clone());
-        if schema_hash(&now) != wanted {
-            return Err(fail(
-                "conflict",
-                "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry.",
-            ));
-        }
-    }
     let lookup = |ids: &[Value]| {
         database_rows_for(
             w,

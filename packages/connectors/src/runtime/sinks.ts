@@ -146,6 +146,8 @@ export interface SchemaProperty {
    * several choices have that key (ambiguous: never resolved here; the label goes to krnl-serve).
    */
   choices: Map<string, string | null>;
+  /** Every choice's exact id, so a value that is already an option id is never rewritten to another option of that name. */
+  optionIds: Set<string>;
 }
 
 /** What the sinks need of a db_schema answer. */
@@ -197,15 +199,17 @@ export function parseSchema(r: unknown, target?: string, adopted?: Readonly<Reco
     if (!out.names.has(normalize(x.name))) out.names.set(normalize(x.name), x.name);
     if (x.type === 'title' && out.title === null) out.title = x.name;
     const choices = new Map<string, string | null>();
+    const optionIds = new Set<string>();
     const settings = x.settings && typeof x.settings === 'object' ? (x.settings as Record<string, unknown>) : {};
     for (const c of Array.isArray(settings.options) ? settings.options : []) {
       const co = c as Record<string, unknown> | null;
       if (!co || typeof co.id !== 'string' || typeof co.name !== 'string') continue;
+      optionIds.add(co.id);
       const key = choiceKey(co.name);
       // A name two choices share is ambiguous: kept as null, never resolved to the first of them.
       choices.set(key, choices.has(key) ? null : co.id);
     }
-    out.byId.set(x.id, { id: x.id, name: x.name, type: typeof x.type === 'string' ? x.type : 'text', choices });
+    out.byId.set(x.id, { id: x.id, name: x.name, type: typeof x.type === 'string' ? x.type : 'text', choices, optionIds });
   }
   return out;
 }
@@ -250,15 +254,21 @@ function matches(row: Row, filter: Record<string, unknown> | undefined): boolean
   });
 }
 
+/** The template (or upgrade-adopted) property for a canonical column name `col`, if present in `schema`. */
+function templatePropertyOf(schema: TargetSchema, col: string): SchemaProperty | null {
+  const templateId = schema.target ? TEMPLATE_PROPERTY_IDS[schema.target]?.[col] : undefined;
+  if (!templateId) return null;
+  const adoptedId = schema.adopted?.[templateId];
+  return (adoptedId ? schema.byId.get(adoptedId) : undefined) ?? schema.byId.get(templateId) ?? null;
+}
+
 /**
  * The property `col` stands for: the template's property of that id when the database has it
  * (whatever it is called now; or the property an upgrade adopted for it), else the one of that name
  * (any case), else the title for "Name".
  */
 export function propertyOf(schema: TargetSchema, col: string): SchemaProperty | null {
-  const templateId = schema.target ? TEMPLATE_PROPERTY_IDS[schema.target]?.[col] : undefined;
-  const adoptedId = templateId ? schema.adopted?.[templateId] : undefined;
-  const byTemplate = (adoptedId ? schema.byId.get(adoptedId) : undefined) ?? (templateId ? schema.byId.get(templateId) : undefined);
+  const byTemplate = templatePropertyOf(schema, col);
   if (byTemplate) return byTemplate;
   const named = schema.names.get(normalize(col)) ?? (normalize(col) === 'name' ? schema.title : null);
   if (!named) return null;
@@ -305,14 +315,18 @@ export function expectOf(schema: TargetSchema, expect: Record<string, unknown>):
   let absent = false;
   const empty = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
   for (const [col, v] of Object.entries(expect)) {
-    const prop = schema.byId.get(col) ?? propertyOf(schema, col);
+    // Canonical template columns resolve to their template/adopted id first (matching `query`), even if
+    // another property happens to use the column's name as its id; raw property ids still win over display names.
+    const prop = templatePropertyOf(schema, col) ?? schema.byId.get(col) ?? propertyOf(schema, col);
     if (!prop) {
       if (!empty(v)) return null;
       absent = true;
       continue;
     }
-    // A label two choices share stays a label: krnl-serve resolves it, or refuses it as ambiguous (bad_request).
-    const choice = (x: unknown) => (typeof x === 'string' ? (prop.choices.get(choiceKey(x)) ?? x) : x);
+    // A value that is already an option id stays untouched (so krnl-serve can also reject id-vs-name
+    // ambiguity), and a label two choices share stays a label for krnl-serve to resolve or refuse.
+    const choice = (x: unknown) =>
+      typeof x === 'string' ? (prop.optionIds.has(x) || prop.optionIds.has(x.trim()) ? x : (prop.choices.get(choiceKey(x)) ?? x)) : x;
     out[prop.id] = empty(v) ? null : prop.type === 'select' || prop.type === 'status' ? choice(v) : prop.type === 'multi_select' && Array.isArray(v) ? v.map(choice) : v;
   }
   return { expect: out, absent };
@@ -390,7 +404,7 @@ export class KrnlSinks {
       // krnl-serve answers with the property it made ({ id, name, type }): written by that id.
       const m = made && typeof made === 'object' ? (made as Record<string, unknown>) : null;
       if (m && typeof m.id === 'string' && m.id && typeof m.name === 'string') {
-        schema.byId.set(m.id, { id: m.id, name: m.name, type: typeof m.type === 'string' ? m.type : type, choices: new Map() });
+        schema.byId.set(m.id, { id: m.id, name: m.name, type: typeof m.type === 'string' ? m.type : type, choices: new Map(), optionIds: new Set() });
         schema.names.set(normalize(m.name), m.name);
         // A schema changed by us is no longer the one read: an update must not vouch for it.
         delete schema.hash;
@@ -729,30 +743,37 @@ export async function resolveBindings(
  * "template_install: "). Anchored, so an upgrade's
  * refusal that merely names a database called "No Longer Whole" is never taken for it.
  */
-const NOT_WHOLE = /^(?:template_install: )?The install of \S+ at \S+ is no longer whole:/;
+const NOT_WHOLE = /^(?:template_install: )?The install of (\S+) at (\S+) is no longer whole:/;
 
 /**
  * What survives of an install that is no longer whole, as krnl-serve tells it on the install's pages
  * (`ui_page_list`: each page's `template`, with every database it made that is still there, by ref,
- * as it is called now, with what an upgrade adopted). The page of this template (`<key>@…`) — the
- * exact version first, the default slug first — in the project, or none.
+ * as it is called now, with what an upgrade adopted). Matches the exact install (`wantedId` at
+ * `wantedSlug`) named by the conflict so a separate copy in the same project is never chosen instead.
  */
-async function survivorsOf(client: KrnlClient, template: string, project: string | undefined, signal?: AbortSignal): Promise<unknown[]> {
+async function survivorsOf(client: KrnlClient, wantedId: string, wantedSlug: string, project: string | undefined, signal?: AbortSignal): Promise<unknown[]> {
   let listed: unknown;
   try {
     listed = await client.call<unknown>('ui_page_list', project ? { project } : {}, signal);
   } catch (e) {
-    // A krnl-serve without pages to list (or that refuses the call) leaves only the names to go by.
-    if (e instanceof KrnlError && typeof e.status === 'number' && e.status >= 400 && e.status < 500) return [];
+    // Only fall back to name lookup when this krnl-serve does not support ui_page_list; never swallow
+    // rate-limit (429), auth, or transient failures, which would risk creating duplicate databases.
+    if (isCode(e, 'not_found') || isCode(e, 'bad_request', /unknown action/i)) return [];
     throw e;
   }
   const pages = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { pages?: unknown }).pages) ? (listed as { pages: unknown[] }).pages : [];
-  const key = template.split('@')[0]!;
   type Page = { slug?: unknown; projectId?: unknown; template?: { id?: unknown; databases?: unknown } };
-  const ours = (pages as Page[]).filter((p) => p && typeof p === 'object' && p.template && typeof p.template.id === 'string' && p.template.id.startsWith(`${key}@`) && Array.isArray(p.template.databases));
-  const rank = (p: Page) => (p.template!.id === template ? 0 : 2) + (p.slug === key ? 0 : 1) + (!project && p.projectId ? 4 : 0);
-  const best = ours.sort((a, b) => rank(a) - rank(b))[0];
-  return best ? (best.template!.databases as unknown[]) : [];
+  const exact = (pages as Page[]).find(
+    (p) =>
+      p &&
+      typeof p === 'object' &&
+      p.slug === wantedSlug &&
+      (!project ? !p.projectId : true) &&
+      p.template &&
+      p.template.id === wantedId &&
+      Array.isArray(p.template.databases),
+  );
+  return exact ? (exact.template!.databases as unknown[]) : [];
 }
 
 /**
@@ -779,7 +800,8 @@ export async function resolveInstall(
       // Not whole (something it made is gone): what survives is bound as the install's pages tell it
       // (by ref, whatever it is called now, with what an upgrade adopted); only what is gone is found
       // by name or made. Any other conflict (an upgrade krnl-serve refused, a name taken) is not swallowed.
-      if (isCode(e, 'conflict', NOT_WHOLE)) return { databases: await survivorsOf(client, String(args.template), opts.project, signal) };
+      const notWhole = e instanceof KrnlError && e.code === 'conflict' ? NOT_WHOLE.exec(e.message) : null;
+      if (notWhole) return { databases: await survivorsOf(client, notWhole[1]!, notWhole[2]!, opts.project, signal) };
       throw e;
     }
   };

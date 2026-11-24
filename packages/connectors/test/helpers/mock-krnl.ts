@@ -489,6 +489,11 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         }
         if (a.by_id !== undefined && typeof a.by_id !== 'boolean') return fail(400, 'bad_request', 'by_id must be true or false');
         if (a.schema_hash !== undefined && typeof a.schema_hash !== 'string') return fail(400, 'bad_request', 'schema_hash must be text');
+        // The schema the caller read, checked before schema-dependent property validation so a removed
+        // property reports `conflict` (409) rather than `not_found`.
+        if (a.schema_hash !== undefined && a.schema_hash !== schemaHash(db)) {
+          return fail(409, 'conflict', "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry.");
+        }
         const byId = a.by_id === true;
         // Values by property id or name, as krnl-serve's `values_for` takes them (by id only with by_id).
         for (const e of edits) for (const n of Object.keys(e.values ?? {})) if (!propertyBy(db, n, byId)) return fail(404, 'not_found', byId ? `No property with the ID ${n}` : `No property ${n}`);
@@ -496,10 +501,6 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
           for (const name of Object.keys((e.expect ?? {}) as Record<string, unknown>)) {
             if (!propertyBy(db, name, byId)) return fail(400, 'bad_request', `expect names ${name}, which is no property of this database (renamed or removed?). Read db_schema and send what it names; nothing was updated.`);
           }
-        }
-        // The schema the caller read, checked before any row is written.
-        if (a.schema_hash !== undefined && a.schema_hash !== schemaHash(db)) {
-          return fail(409, 'conflict', "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry.");
         }
         const rows = edits.map((e) => db.rows.find((r) => r.id === e.id));
         if (rows.some((r) => !r)) return fail(404, 'not_found', 'A row is unavailable in this database');
@@ -509,12 +510,18 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
             const prop = propertyBy(db, name, byId);
             // krnl-serve's target contract: a precondition on a property it cannot resolve is refused, not read as empty.
             if (!prop) return fail(400, 'bad_request', `expect names ${name}, which is not a property of this database. db_schema lists them.`);
-            // A choice by a label several choices have is refused (krnl-serve's `option_ref`), never read as one of them.
+            // A choice by a label several choices have (or an ID that is also another option's name) is refused
+            // (krnl-serve's `option_ref` -> `find_ref`), never read as one of them.
             if (prop.type === 'select' || prop.type === 'status' || prop.type === 'multi_select') {
               for (const w of Array.isArray(want) ? want : [want]) {
-                if (typeof w !== 'string' || prop.settings?.options?.some((o) => o.id === w)) continue;
-                const named = prop.settings?.options?.filter((o) => o.name.toLowerCase() === w.trim().toLowerCase()) ?? [];
-                if (named.length > 1) return fail(400, 'bad_request', `${named.length} options of ${prop.name} are called ${w}. Use its ID from db_schema.`);
+                if (typeof w !== 'string') continue;
+                const opts = prop.settings?.options ?? [];
+                const byOptId = opts.find((o) => o.id === w.trim());
+                const named = opts.filter((o) => o.name.toLowerCase() === w.trim().toLowerCase());
+                if (byOptId && named.some((o) => o !== byOptId)) {
+                  return fail(400, 'bad_request', `${w.trim()} is the ID of ${byOptId.name} and the name of another option of ${prop.name}.`);
+                }
+                if (!byOptId && named.length > 1) return fail(400, 'bad_request', `${named.length} options of ${prop.name} are called ${w}. Use its ID from db_schema.`);
               }
             }
             const have = rows[i]!.values[prop.name] ?? null;

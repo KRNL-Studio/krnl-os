@@ -13,7 +13,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { KrnlClient } from '../src/runtime/krnl-client.js';
 import { Redactor } from '../src/runtime/redact.js';
-import { columnType, defuseMentions, expectByIds, KrnlSinks, parseSchema, resolveBindings, SYNC_KEY, targetOf } from '../src/runtime/sinks.js';
+import { columnType, defuseMentions, expectByIds, KrnlSinks, parseSchema, resolveBindings, resolveInstall, SYNC_KEY, targetOf } from '../src/runtime/sinks.js';
 import { StateStore } from '../src/runtime/state.js';
 import { fakeCalendar, fakeGmail, fakeToken, upstreamFetch, type Mail } from './helpers/fake-apis.js';
 import { DB_IDS, dedupeScope, messageFor, startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
@@ -496,5 +496,109 @@ describe('sign-off R3: choice labels keep their inner spacing', () => {
     expect(schema.byId.get('phase')!.choices.get('active')).toBeNull();
     expect(expectByIds(schema, { Stage: ' In progress ', Phase: 'Active' })).toEqual({ stage: 'o_one', phase: 'Active' });
     expect(expectByIds(schema, { Stage: 'IN  PROGRESS' })).toEqual({ stage: 'o_two' });
+  });
+});
+
+// Sign-off Round 4: exact conflict install match, never swallow 429 from ui_page_list, canonical template
+// column beats a property whose id equals the column name, and option id never rewritten to another option's name.
+describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, option id-vs-name ambiguity', () => {
+  it('incomplete-install recovery matches the exact install in the conflict, never a separate v2 copy', async () => {
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      fresh.intercept = (action) => {
+        if (action === 'template_install') {
+          return {
+            status: 409,
+            body: { error: { code: 'conflict', message: 'The install of burn-tracker@v1 at burn-tracker is no longer whole: something it made was removed or moved out of reach.' } },
+          };
+        }
+        if (action === 'ui_page_list') {
+          return {
+            status: 200,
+            body: {
+              result: {
+                pages: [
+                  {
+                    _id: 'page_v2',
+                    slug: 'burn-copy',
+                    projectId: 'prj_Finance',
+                    template: {
+                      id: 'burn-tracker@v2',
+                      databases: [
+                        { ref: 'db_burn_expenses', id: 'db_v2_ex', name: 'Expenses' },
+                        { ref: 'db_burn_subscriptions', id: 'db_v2_sub', name: 'Fixed Subscriptions' },
+                        { ref: 'db_burn_metered', id: 'db_v2_met', name: 'Metered Infra' },
+                      ],
+                    },
+                  },
+                  {
+                    _id: 'page_v1',
+                    slug: 'burn-tracker',
+                    projectId: 'prj_Finance',
+                    template: {
+                      id: 'burn-tracker@v1',
+                      databases: [
+                        { ref: 'db_burn_expenses', id: 'db_v1_ex', name: 'My Expenses' },
+                        { ref: 'db_burn_subscriptions', id: 'db_v1_sub', name: 'My Subs' },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return undefined;
+      };
+      const { bindings } = await resolveInstall(clientOf(fresh), { project: 'Finance' });
+      expect(bindings.expenses).toBe('db_v1_ex');
+      expect(bindings.subscriptions).toBe('db_v1_sub');
+      expect(bindings.metered).not.toBe('db_v2_met');
+    } finally {
+      await fresh.close();
+    }
+  });
+
+  it('throws on an exhausted 429 from ui_page_list instead of falling back and creating duplicate databases', async () => {
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      await resolveBindings(clientOf(fresh), { project: 'Finance' });
+      fresh.databases.delete(DB_IDS.metered);
+      fresh.intercept = (action) => (action === 'ui_page_list' ? { status: 429, body: { error: { code: 'rate_limited', message: 'slow down' } } } : undefined);
+      const client = new KrnlClient({ url: fresh.url, workspaceKey: fresh.workspaceKey, redactor: new Redactor(), maxRetries: 0, sleep: async () => {} });
+      await expect(resolveInstall(client, { project: 'Finance' })).rejects.toMatchObject({ status: 429 });
+      expect(fresh.calls.filter((c) => c.action === 'db_create')).toHaveLength(0);
+    } finally {
+      await fresh.close();
+    }
+  });
+
+  it('expectOf guards the renamed template Decision column even if another property has id "Decision"', () => {
+    const schema = parseSchema(
+      {
+        properties: [
+          { id: 's_service', name: 'Name', type: 'title' },
+          { id: 's_decision', name: 'Verdict', type: 'select', settings: { options: [{ id: 'dec_keep', name: 'Keep' }, { id: 'dec_cancel', name: 'Cancel' }] } },
+          { id: 'Decision', name: 'Other', type: 'text' },
+        ],
+        schemaHash: 'h2',
+      },
+      'subscriptions',
+    );
+    expect(expectByIds(schema, { Decision: 'Keep' })).toEqual({ s_decision: 'dec_keep' });
+  });
+
+  it('expectOf leaves an option id untouched when another option shares its name, so krnl-serve rejects ambiguity', () => {
+    const schema = parseSchema(
+      {
+        properties: [
+          { id: 'title', name: 'Name', type: 'title' },
+          { id: 'stage', name: 'Stage', type: 'select', settings: { options: [{ id: 'o_a', name: 'Alpha' }, { id: 'o_b', name: 'O_A' }] } },
+        ],
+        schemaHash: 'h3',
+      },
+      'subscriptions',
+    );
+    expect(expectByIds(schema, { Stage: 'o_a' })).toEqual({ stage: 'o_a' });
   });
 });

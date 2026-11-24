@@ -1993,6 +1993,17 @@ fn a_stale_schema_hash_refuses_the_update_and_writes_nothing() {
     let edit = json!({ "id": id, "values": { "s_cost": 3900 }, "expect": { "s_status": "Active" } });
     let r = f.agent("db_rows_update", json!({ "database": db, "schema_hash": fresh, "edits": [edit] }));
     assert_eq!(r["updated"], json!(1));
+    // Round 4 P2: removing a column referenced by the update still reports conflict (409), not not_found,
+    // when schema_hash is stale.
+    f.agent("db_property_remove", json!({ "database": db, "property_id": "s_notes" }));
+    let removed_edit = json!({ "id": id, "values": { "s_notes": "stale" }, "expect": { "s_notes": null } });
+    let e = f.w.call(
+        &f.key,
+        BOT,
+        "db_rows_update",
+        json!({ "database": db, "by_id": true, "schema_hash": fresh, "edits": [removed_edit] }),
+    );
+    assert_eq!(code_and_message(e.unwrap_err()).0, "conflict");
     let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "schema_hash": 1, "edits": [] }));
     assert_eq!(code_and_message(e.unwrap_err()).0, "bad_request");
 }
