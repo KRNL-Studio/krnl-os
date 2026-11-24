@@ -1,7 +1,12 @@
 // GitHub billing: the enhanced billing usage report for a user or organization, as a daily
 // ledger (one row per day × product in `expenses`) and a monthly summary in `metered` with the
-// month-to-date spend and an end-of-month projection. In the first 3 days of a month the previous
-// month is fetched again too, because GitHub reports usage late.
+// month-to-date spend and an end-of-month projection.
+//
+// - In the first 3 days of a month the previous month is fetched again, because GitHub reports
+//   usage late; and a previous month never synced after its late window closed (the sidecar was
+//   offline) is fetched once more, then recorded as final in the cursor.
+// - The cursor remembers which day × product rows carried a charge, so a correction that takes one
+//   back to $0 writes 0 instead of leaving the old charge in the ledger.
 
 import { defineConnector, type Cell, type SyncContext } from '../sdk.js';
 import { money, obj, round2 } from './util.js';
@@ -28,6 +33,15 @@ export interface UsageItem {
 
 export const LATE_USAGE_DAYS = 3;
 
+export interface BillingCursor {
+  syncedAt?: string;
+  /** The last previous month synced after its late-usage window closed. */
+  finalized?: string | null;
+  mtd?: Record<string, number>;
+  /** `day|product` rows that carried a charge, by month. */
+  charged?: Record<string, string[]>;
+}
+
 export function parseGithubConfig(input: unknown): GithubConfig {
   const o = obj(input, 'github config');
   const owner = o.owner;
@@ -43,13 +57,20 @@ export function parseGithubConfig(input: unknown): GithubConfig {
 
 const utcDay = (d: Date) => d.toISOString().slice(0, 10);
 
-/** The months to fetch on `today` (UTC): this one, and the last one while usage may still be late. */
-export function monthsToFetch(now: Date): string[] {
-  const day = utcDay(now);
-  const month = day.slice(0, 7);
-  if (now.getUTCDate() > LATE_USAGE_DAYS) return [month];
-  const prev = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
-  return [prev, month];
+export const previousMonthOf = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+
+/** True once the previous month's late-usage window has closed. */
+export const lateWindowClosed = (now: Date) => now.getUTCDate() > LATE_USAGE_DAYS;
+
+/**
+ * The months to fetch at `now` (UTC): this one; and the previous one while its usage may still be
+ * late, or if it was never synced after its late window closed (`finalized` is the last month that was).
+ */
+export function monthsToFetch(now: Date, finalized?: string | null): string[] {
+  const month = utcDay(now).slice(0, 7);
+  const prev = previousMonthOf(now);
+  if (!lateWindowClosed(now) || !finalized || finalized < prev) return [prev, month];
+  return [month];
 }
 
 export const daysInMonth = (month: string): number => {
@@ -80,18 +101,38 @@ export function groupUsage(items: UsageItem[], month: string): DayProduct[] {
   return [...sums.values()].sort((a, b) => (a.day + a.product).localeCompare(b.day + b.product));
 }
 
-/** Month-to-date spend and a straight-line end-of-month projection over the completed days. */
-export function projection(month: string, now: Date, mtd: number): { completedDays: number; eom: number; complete: boolean } {
+/**
+ * A straight-line end-of-month projection from the completed days' spend only (today is partial).
+ * On the 1st no day is complete yet: the projection is then the spend so far, nothing extrapolated.
+ * A past month is complete: its projection is its spend.
+ */
+export function projection(month: string, now: Date, mtd: number, completedSpend: number): { completedDays: number; eom: number; complete: boolean } {
   const current = utcDay(now).slice(0, 7);
   const dim = daysInMonth(month);
   if (month < current) return { completedDays: dim, eom: mtd, complete: true };
-  const completedDays = Math.max(1, now.getUTCDate() - 1);
-  return { completedDays, eom: Math.max(mtd, (mtd / completedDays) * dim), complete: false };
+  const completedDays = now.getUTCDate() - 1;
+  if (completedDays < 1) return { completedDays: 0, eom: mtd, complete: false };
+  return { completedDays, eom: Math.max(mtd, (completedSpend / completedDays) * dim), complete: false };
 }
 
-export function ledgerRows(cfg: GithubConfig, groups: DayProduct[]): Array<{ key: string } & Record<string, Cell>> {
-  return groups
-    .filter((g) => round2(g.usd) !== 0)
+/** `day|product` of every group that carries a charge. */
+export const chargedKeys = (groups: DayProduct[]) => groups.filter((g) => round2(g.usd) !== 0).map((g) => `${g.day}|${g.product}`);
+
+/**
+ * Ledger rows for the charged groups, plus a zero row for each group that was charged in an earlier
+ * sync (`previouslyCharged`) and is not any more — a correction back to $0.
+ */
+export function ledgerRows(cfg: GithubConfig, groups: DayProduct[], previouslyCharged: readonly string[] = []): Array<{ key: string } & Record<string, Cell>> {
+  const charged = groups.filter((g) => round2(g.usd) !== 0);
+  const now = new Set(chargedKeys(groups));
+  const zeroed = previouslyCharged
+    .filter((k) => !now.has(k))
+    .map((k) => {
+      const [day, product] = k.split('|') as [string, string];
+      return { day, product, usd: 0 };
+    });
+  return [...charged, ...zeroed]
+    .filter((g) => /^\d{4}-\d{2}-\d{2}$/.test(g.day) && g.product)
     .map((g) => ({
       key: `led:github:${cfg.owner.toLowerCase()}:${g.day}:${g.product}`,
       Name: `GitHub ${g.product} · ${g.day}`,
@@ -107,9 +148,10 @@ export function ledgerRows(cfg: GithubConfig, groups: DayProduct[]): Array<{ key
 }
 
 export function meteredRow(cfg: GithubConfig, month: string, now: Date, groups: DayProduct[]): { key: string } & Record<string, Cell> {
-  const mtdUsd = groups.reduce((s, g) => s + g.usd, 0);
-  const mtd = round2(mtdUsd * cfg.usdToInrRate);
-  const p = projection(month, now, mtd);
+  const today = utcDay(now);
+  const mtd = round2(groups.reduce((s, g) => s + g.usd, 0) * cfg.usdToInrRate);
+  const completed = round2(groups.filter((g) => g.day < today).reduce((s, g) => s + g.usd, 0) * cfg.usdToInrRate);
+  const p = projection(month, now, mtd, completed);
   return {
     key: `metered:github:${cfg.owner.toLowerCase()}:${month}`,
     Name: `GitHub · ${cfg.owner} · ${month}`,
@@ -139,8 +181,10 @@ async function fetchUsage(ctx: SyncContext<GithubConfig>, month: string, pat: st
     },
   });
   if (!res.ok) {
-    const detail = (await res.text().catch(() => '')).slice(0, 300);
-    throw new Error(`GitHub billing usage for ${month} answered ${res.status}: ${detail}`);
+    // The status only: an upstream error body can echo anything, credentials included.
+    await res.body?.cancel().catch(() => {});
+    const hint = res.status === 401 || res.status === 403 ? ' (check the pat secret and its billing permission)' : res.status === 404 ? ' (check owner and ownerType)' : '';
+    throw new Error(`GitHub billing usage for ${month} answered ${res.status}${hint}`);
   }
   const body = (await res.json()) as { usageItems?: unknown };
   if (!Array.isArray(body.usageItems)) throw new Error('GitHub billing usage had no usageItems');
@@ -157,17 +201,29 @@ export const githubConnector = defineConnector<GithubConfig>({
       every: '6h',
       async sync(ctx) {
         const pat = await ctx.secret('pat');
-        const done: Record<string, number> = {};
-        for (const month of monthsToFetch(ctx.now)) {
+        const prior = (await ctx.cursor.get<BillingCursor>()) ?? {};
+        const charged: Record<string, string[]> = {};
+        const mtd: Record<string, number> = {};
+        let finalized = prior.finalized ?? null;
+        for (const month of monthsToFetch(ctx.now, finalized)) {
           const groups = groupUsage(await fetchUsage(ctx, month, pat), month);
-          const ledger = ledgerRows(ctx.config, groups);
+          const ledger = ledgerRows(ctx.config, groups, prior.charged?.[month] ?? []);
           if (ledger.length) await ctx.rows('expenses').upsert(ledger);
           const summary = meteredRow(ctx.config, month, ctx.now, groups);
           await ctx.rows('metered').upsert([summary]);
-          done[month] = summary['MTD spend'] as number;
-          ctx.log('Synced GitHub billing', { month, days: new Set(groups.map((g) => g.day)).size, mtd: money(done[month]!, ctx.config.currency) });
+          charged[month] = chargedKeys(groups);
+          mtd[month] = summary['MTD spend'] as number;
+          if (month === previousMonthOf(ctx.now) && lateWindowClosed(ctx.now)) finalized = month;
+          ctx.log('Synced GitHub billing', { month, days: new Set(groups.map((g) => g.day)).size, mtd: money(mtd[month]!, ctx.config.currency) });
         }
-        ctx.cursor.set({ syncedAt: ctx.now.toISOString(), mtd: done });
+        // Keep what was charged for months that may still be corrected (this one and the last).
+        const keep = new Set([utcDay(ctx.now).slice(0, 7), previousMonthOf(ctx.now)]);
+        const next: BillingCursor = { syncedAt: ctx.now.toISOString(), finalized, mtd, charged: {} };
+        for (const m of keep) {
+          const c = charged[m] ?? prior.charged?.[m];
+          if (c) next.charged![m] = c;
+        }
+        ctx.cursor.set(next);
       },
     },
   },

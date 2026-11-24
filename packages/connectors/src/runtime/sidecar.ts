@@ -2,18 +2,27 @@
 // their targets, and runs them — on the scheduler, from webhooks, or once on demand. Connector code
 // runs in this process, never in krnl-serve, so a crashing or hanging connector cannot take the
 // workspace down with it.
+//
+// Every entry point (scheduled ticks, `sync --once`, `runStream()`, webhook events) goes through one
+// lock per (connector, stream), so a stream never runs twice at once. Spooled webhook events have
+// their own worker loop, independent of the scheduler and of new traffic.
 
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
 import { builtinConnectors, type ConnectorFactory } from '../connectors/index.js';
 import { systemClock, type Clock } from './clock.js';
 import { RESERVED_CONNECTOR_ID, WORKSPACE_KEY_REF, type SidecarConfig } from './config.js';
-import { Runner, type Faults, type LoadedConnector, type RunResult } from './context.js';
+import { RETRY_CAP_MS, Runner, type Faults, type LoadedConnector, type RunResult } from './context.js';
 import { durationMs } from './duration.js';
+import type { Resolver } from './egress.js';
+import { ensurePrivateFile, readPrivateFile, workspaceDir, writeFileAtomic } from './fs-secure.js';
 import type { KeyProvider } from './keys.js';
 import { KrnlClient } from './krnl-client.js';
 import { createLogger, Redactor, type LogSink, type Logger } from './redact.js';
-import type { Sleep } from './retry.js';
+import { backoffMs, realSleep, type Sleep } from './retry.js';
 import { Scheduler, type ScheduledStream } from './scheduler.js';
 import { KrnlSinks, resolveBindings, type Bindings } from './sinks.js';
 import { StateStore } from './state.js';
@@ -27,18 +36,26 @@ export interface SidecarOptions {
   registry?: readonly ConnectorFactory[];
   clock?: Clock;
   logSink?: LogSink;
-  /** The fetch behind connectors' `ctx.fetch` (still allowlisted). */
+  /** The transport behind connectors' `ctx.fetch` (still allowlisted and address-checked). */
   egressFetch?: typeof fetch;
+  /** DNS behind the egress address check. */
+  egressResolve?: Resolver;
   /** The fetch used to reach krnl-serve. */
   krnlFetch?: typeof fetch;
   sleep?: Sleep;
   random?: () => number;
   tickMs?: number;
   wakeJitterMs?: number | [number, number];
+  /** How often the webhook worker looks for due events. Default 5s. */
+  eventPollMs?: number;
+  /** The admin API's bearer token; otherwise read from (or generated into) `admin.token`. */
+  adminToken?: string;
   faults?: Faults;
 }
 
-const MAX_EVENT_ATTEMPTS = 10;
+export const MAX_EVENT_ATTEMPTS = 10;
+const EVENT_RETRY_BASE_MS = 30_000;
+const EVENT_PAGE = 100;
 
 export class Sidecar {
   readonly redactor: Redactor;
@@ -52,15 +69,21 @@ export class Sidecar {
   readonly connectors = new Map<string, LoadedConnector>();
   readonly endpoints = new Map<string, WebhookEndpoint>();
   readonly loadErrors = new Map<string, string>();
+  private readonly shutdown = new AbortController();
+  private readonly locks = new Map<string, Promise<RunResult>>();
   private bindings: Bindings | null = null;
+  private booting: Promise<Bindings> | null = null;
   private eventQueue: Promise<void> = Promise.resolve();
+  private eventWorker: Promise<void> | null = null;
   private servers: Server[] = [];
+  private closing: Promise<void> | null = null;
+  private readonly clock: Clock;
   private readonly opts: SidecarOptions;
 
   private constructor(opts: SidecarOptions, parts: { redactor: Redactor; logger: Logger; vault: Vault; state: StateStore; workspaceKey: string }) {
     this.opts = opts;
     const cfg = opts.config;
-    const clock = opts.clock ?? systemClock;
+    this.clock = opts.clock ?? systemClock;
     this.redactor = parts.redactor;
     this.logger = parts.logger;
     this.vault = parts.vault;
@@ -86,21 +109,24 @@ export class Sidecar {
       sinks: this.sinks,
       redactor: this.redactor,
       logger: this.logger,
-      clock,
-      egress: { allowLoopbackHttp: cfg.allowLoopbackHttp, fetchImpl: opts.egressFetch, sleep: opts.sleep },
+      clock: this.clock,
+      egress: { allowLoopbackHttp: cfg.allowLoopbackHttp, fetchImpl: opts.egressFetch, resolve: opts.egressResolve, sleep: opts.sleep },
       random: opts.random,
       faults: opts.faults,
+      signal: this.shutdown.signal,
     });
     this.loadConnectors(opts.registry ?? builtinConnectors);
     this.scheduler = new Scheduler({
       streams: this.scheduledStreams(),
       run: (c, s) => this.runStream(c, s),
       lastRun: (c, s) => this.state.getRun(c, s),
-      clock,
+      clock: this.clock,
       tickMs: opts.tickMs,
       wakeJitterMs: opts.wakeJitterMs,
       random: opts.random,
       sleep: opts.sleep,
+      signal: this.shutdown.signal,
+      reconcile: (now) => void this.state.reconcileClock(now, RETRY_CAP_MS),
       afterRuns: () => this.afterRuns(),
       onError: (e) => this.logger.log('error', 'Scheduler error', { error: this.redactor.message(e) }),
     });
@@ -110,10 +136,20 @@ export class Sidecar {
     const redactor = new Redactor();
     const logger = createLogger(redactor, opts.logSink).child({ workspace: opts.config.workspaceId });
     const vault = await Vault.open({ dataDir: opts.dataDir, workspaceId: opts.config.workspaceId, keyProvider: opts.keyProvider, redactor });
-    const workspaceKey = await vault.get(WORKSPACE_KEY_REF.connector, WORKSPACE_KEY_REF.name);
-    if (!workspaceKey) throw new Error('No workspace key in the vault: run `krnl-connectors link`');
-    const state = new StateStore({ dataDir: opts.dataDir, workspaceId: opts.config.workspaceId, redactor });
-    return new Sidecar(opts, { redactor, logger, vault, state, workspaceKey });
+    try {
+      const workspaceKey = await vault.get(WORKSPACE_KEY_REF.connector, WORKSPACE_KEY_REF.name);
+      if (!workspaceKey) throw new Error('No workspace key in the vault: run `krnl-connectors link`');
+      const state = new StateStore({ dataDir: opts.dataDir, workspaceId: opts.config.workspaceId, redactor });
+      try {
+        return new Sidecar(opts, { redactor, logger, vault, state, workspaceKey });
+      } catch (e) {
+        state.close();
+        throw e;
+      }
+    } catch (e) {
+      vault.close();
+      throw e;
+    }
   }
 
   private loadConnectors(registry: readonly ConnectorFactory[]): void {
@@ -153,26 +189,49 @@ export class Sidecar {
     return out;
   }
 
-  /** Binds targets to databases (once): configured ids, or burn-tracker@v1's. */
-  async boot(): Promise<Bindings> {
-    if (this.bindings) return this.bindings;
-    const cfg = this.opts.config;
-    this.bindings = await resolveBindings(this.client, { targets: cfg.targets, template: cfg.template, project: cfg.project });
-    this.sinks.setBindings(this.bindings);
-    return this.bindings;
+  /** Binds targets to databases (once; concurrent callers share one attempt): configured ids, or burn-tracker@v1's. */
+  boot(): Promise<Bindings> {
+    if (this.bindings) return Promise.resolve(this.bindings);
+    if (!this.booting) {
+      const cfg = this.opts.config;
+      this.booting = resolveBindings(this.client, { targets: cfg.targets, template: cfg.template, project: cfg.project })
+        .then((b) => {
+          this.bindings = b;
+          this.sinks.setBindings(b);
+          return b;
+        })
+        .finally(() => {
+          this.booting = null;
+        });
+    }
+    return this.booting;
   }
 
-  async runStream(connector: string, stream: string): Promise<RunResult> {
+  /** Runs `fn` unless `key` is already running, in which case the running attempt's result is shared. */
+  private withLock(key: string, fn: () => Promise<RunResult>): Promise<RunResult> {
+    const running = this.locks.get(key);
+    if (running) return running;
+    const p = fn().finally(() => {
+      if (this.locks.get(key) === p) this.locks.delete(key);
+    });
+    this.locks.set(key, p);
+    return p;
+  }
+
+  runStream(connector: string, stream: string): Promise<RunResult> {
     const lc = this.connectors.get(connector);
-    if (!lc) throw new Error(`Connector "${connector}" is not loaded`);
-    try {
-      await this.boot();
-    } catch (e) {
-      const error = this.redactor.message(e);
-      this.logger.log('error', 'Could not bind target databases', { error });
-      return { connector, stream, ok: false, error, consecutiveFailures: this.state.getRun(connector, stream).consecutiveFailures };
-    }
-    return this.runner.runStream(lc, stream);
+    if (!lc) return Promise.reject(new Error(`Connector "${connector}" is not loaded`));
+    return this.withLock(`${connector}/${stream}`, async () => {
+      if (this.shutdown.signal.aborted) throw new Error('The sidecar is shutting down');
+      try {
+        await this.boot();
+      } catch (e) {
+        // A binding failure backs off like any other failure of this stream.
+        this.logger.log('error', 'Could not bind target databases', { error: this.redactor.message(e) });
+        return this.runner.fail(connector, stream, e);
+      }
+      return this.runner.runStream(lc, stream);
+    });
   }
 
   /** Every stream of every loaded connector, once, regardless of schedule. */
@@ -184,37 +243,81 @@ export class Sidecar {
     return results;
   }
 
-  /** Processes spooled webhook events, oldest first; resolves when the queue is empty. */
+  // ---- webhook events ----
+
+  /** Processes every due spooled event, a page at a time; resolves when none is due. */
   drainEvents(): Promise<void> {
-    this.eventQueue = this.eventQueue.then(() => this.processPending()).catch((e) => {
-      this.logger.log('error', 'Webhook processing failed', { error: this.redactor.message(e) });
-    });
+    this.eventQueue = this.eventQueue
+      .then(() => this.processDue())
+      .catch((e) => {
+        this.logger.log('error', 'Webhook processing failed', { error: this.redactor.message(e) });
+      });
     return this.eventQueue;
   }
 
-  private async processPending(): Promise<void> {
-    for (const ev of this.state.pendingEvents(MAX_EVENT_ATTEMPTS)) {
-      const endpoint = this.endpoints.get(ev.endpointId);
-      const lc = endpoint && this.connectors.get(endpoint.connectorId);
-      if (!lc) continue;
-      try {
-        await this.boot();
-      } catch (e) {
-        this.state.markEventFailed(ev.endpointId, ev.eventId, this.redactor.message(e));
-        continue;
+  private async processDue(): Promise<void> {
+    const now = this.clock.now();
+    // Keyset pagination: rows that cannot run now (unknown endpoint) never hide the ones behind them.
+    for (let after = 0; !this.shutdown.signal.aborted; ) {
+      const page = this.state.dueEvents(now, after, EVENT_PAGE);
+      if (page.length === 0) return;
+      for (const ev of page) {
+        after = ev.rowid;
+        if (this.shutdown.signal.aborted) return;
+        const endpoint = this.endpoints.get(ev.endpointId);
+        const lc = endpoint && this.connectors.get(endpoint.connectorId);
+        if (!lc) continue;
+        let r: RunResult;
+        try {
+          await this.boot();
+          r = await this.withLock(`${lc.connector.id}/webhook:${ev.endpointId}`, () => this.runner.runWebhookEvent(lc, ev.endpointId, ev.payload, ev.receivedAt));
+        } catch (e) {
+          r = { connector: lc.connector.id, stream: `webhook:${ev.endpointId}`, ok: false, error: this.redactor.message(e), consecutiveFailures: 0 };
+        }
+        const at = this.clock.now();
+        if (r.ok) {
+          this.state.markEventProcessed(ev.rowid, at);
+          continue;
+        }
+        const retryAt = new Date(at.getTime() + backoffMs(ev.attempts, EVENT_RETRY_BASE_MS, RETRY_CAP_MS, this.opts.random));
+        const { failed } = this.state.recordEventFailure(ev.rowid, r.error ?? 'failed', at, retryAt, MAX_EVENT_ATTEMPTS);
+        if (failed) this.logger.log('error', 'Webhook event failed for good; replay it with `krnl-connectors events replay`', { endpoint: ev.endpointId });
       }
-      const r = await this.runner.runWebhookEvent(lc, ev.endpointId, ev.payload);
-      if (r.ok) this.state.markEventProcessed(ev.endpointId, ev.eventId, this.opts.clock?.now() ?? new Date());
-      else this.state.markEventFailed(ev.endpointId, ev.eventId, r.error ?? 'failed');
     }
   }
 
+  /** Puts failed webhook events back in the queue and processes them. Returns how many. */
+  async replayFailedEvents(endpointId?: string): Promise<number> {
+    const n = this.state.replayFailedEvents(endpointId);
+    if (n) await this.drainEvents();
+    return n;
+  }
+
+  /** The background loop that works the spool, independent of the scheduler and of new traffic. */
+  startEventWorker(): void {
+    if (this.eventWorker) return;
+    const every = this.opts.eventPollMs ?? 5_000;
+    const sleep = this.opts.sleep ?? realSleep;
+    this.eventWorker = (async () => {
+      while (!this.shutdown.signal.aborted) {
+        await this.drainEvents();
+        try {
+          await sleep(every, this.shutdown.signal);
+        } catch {
+          return;
+        }
+      }
+    })();
+  }
+
   private async afterRuns(): Promise<void> {
-    await this.drainEvents();
+    if (this.shutdown.signal.aborted) return;
     const failing = this.state.runs().filter((r) => r.consecutiveFailures > 0 && this.connectors.has(r.connector));
-    const doing = failing.length
+    const events = this.state.eventCounts();
+    let doing = failing.length
       ? `Connectors: ${failing.map((r) => `${r.connector}/${r.stream} failing (${r.consecutiveFailures}x)`).join(', ')}`
       : `Connectors: ${this.connectors.size} connector${this.connectors.size === 1 ? '' : 's'} healthy`;
+    if (events.failed) doing += `; ${events.failed} webhook event${events.failed === 1 ? '' : 's'} failed`;
     try {
       await this.sinks.checkin(doing);
     } catch (e) {
@@ -222,7 +325,7 @@ export class Sidecar {
     }
   }
 
-  /** Health and secret names — never secret values. */
+  /** Health, webhook spool state and secret names — never secret values. */
   status(): Record<string, unknown> {
     const connectors = [...new Set([...this.connectors.keys(), ...this.loadErrors.keys()])].map((id) => {
       const lc = this.connectors.get(id);
@@ -244,15 +347,40 @@ export class Sidecar {
         webhooks: Object.keys(lc?.connector.webhooks ?? {}),
       };
     });
-    return this.redactor.scrubDeep({ workspaceId: this.opts.config.workspaceId, running: this.scheduler.running(), connectors });
+    const events = {
+      ...this.state.eventCounts(),
+      failedEvents: this.state.failedEvents(20).map((e) => ({
+        endpoint: e.endpointId,
+        event: e.eventKey.slice(0, 16),
+        receivedAt: e.receivedAt.toISOString(),
+        attempts: e.attempts,
+        failedAt: e.failedAt?.toISOString() ?? null,
+        lastError: e.lastError,
+      })),
+    };
+    return this.redactor.scrubDeep({ workspaceId: this.opts.config.workspaceId, running: [...this.locks.keys()], connectors, events });
   }
 
   /** Stores a connector's declared secret. Anything undeclared is refused. */
   async setSecret(connector: string, name: string, value: string): Promise<void> {
     const lc = this.connectors.get(connector);
-    if (!lc) throw new Error(`Connector "${connector}" is not loaded`);
-    if (!lc.connector.secrets.includes(name)) throw new Error(`Connector ${connector} has no secret named "${name}"`);
+    if (!lc) throw new Error('No such connector is loaded');
+    if (!lc.connector.secrets.includes(name)) throw new Error('That connector declares no secret by that name');
     await this.vault.set(connector, name, value);
+  }
+
+  /** The admin API's bearer token: given, or kept in `admin.token` (0600), generated once. */
+  adminToken(): string {
+    if (this.opts.adminToken) return this.opts.adminToken;
+    const path = join(workspaceDir(this.opts.dataDir, this.opts.config.workspaceId), 'admin.token');
+    if (existsSync(path)) {
+      ensurePrivateFile(path);
+      const t = readPrivateFile(path).toString('utf8').trim();
+      if (t.length >= 32) return t;
+    }
+    const token = randomBytes(32).toString('base64url');
+    writeFileAtomic(path, token + '\n', 0o600);
+    return token;
   }
 
   webhookServer(): Server {
@@ -261,44 +389,85 @@ export class Sidecar {
       state: this.state,
       logger: this.logger,
       redactor: this.redactor,
-      clock: this.opts.clock ?? systemClock,
+      clock: this.clock,
       maxBodyBytes: this.opts.config.webhook?.maxBodyBytes,
       onSpooled: () => void this.drainEvents(),
     });
   }
 
   adminServer(): Server {
+    const token = this.adminToken();
+    this.redactor.add(token);
     return createAdminServer({
       status: () => this.status(),
       setSecret: this.opts.config.admin?.secretsWrite ? (c, n, v) => this.setSecret(c, n, v) : undefined,
+      replayEvents: (endpoint) => {
+        const n = this.state.replayFailedEvents(endpoint);
+        if (n) void this.drainEvents();
+        return n;
+      },
+      token,
       redactor: this.redactor,
       logger: this.logger,
     });
   }
 
-  /** Starts the webhook and admin listeners and the scheduler. */
+  /** Starts the webhook and admin listeners, the scheduler and the event worker. */
   async start(): Promise<{ webhook: AddressInfo; admin: AddressInfo }> {
     const cfg = this.opts.config;
     const listen = (server: Server, port: number, host: string) =>
       new Promise<AddressInfo>((resolve, reject) => {
         server.once('error', reject);
-        server.listen(port, host, () => resolve(server.address() as AddressInfo));
+        server.listen(port, host, () => {
+          server.off('error', reject);
+          resolve(server.address() as AddressInfo);
+        });
       });
-    const webhook = this.webhookServer();
-    const admin = this.adminServer();
-    this.servers.push(webhook, admin);
-    const w = await listen(webhook, cfg.webhook?.port ?? 8787, cfg.webhook?.host ?? '127.0.0.1');
-    const a = await listen(admin, cfg.admin?.port ?? 8788, '127.0.0.1');
-    void this.drainEvents();
-    this.scheduler.start();
-    return { webhook: w, admin: a };
+    try {
+      const webhook = this.webhookServer();
+      this.servers.push(webhook);
+      const w = await listen(webhook, cfg.webhook?.port ?? 8787, cfg.webhook?.host ?? '127.0.0.1');
+      const admin = this.adminServer();
+      this.servers.push(admin);
+      const a = await listen(admin, cfg.admin?.port ?? 8788, '127.0.0.1');
+      this.startEventWorker();
+      this.scheduler.start();
+      return { webhook: w, admin: a };
+    } catch (e) {
+      // Nothing half-started is left behind.
+      await this.closeServers();
+      throw e;
+    }
   }
 
-  async close(): Promise<void> {
-    await this.scheduler.stop();
-    await Promise.all(this.servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
+  private async closeServers(): Promise<void> {
+    const servers = this.servers;
     this.servers = [];
-    await this.eventQueue;
-    this.state.close();
+    await Promise.all(
+      servers.map(
+        (s) =>
+          new Promise<void>((r) => {
+            if (!s.listening) return r();
+            s.close(() => r());
+            s.closeIdleConnections();
+          }),
+      ),
+    );
+  }
+
+  /** Stops taking requests at once, aborts in-flight work, waits for it to settle, closes the cache. */
+  close(): Promise<void> {
+    this.closing ??= (async () => {
+      const servers = this.closeServers();
+      this.shutdown.abort(new Error('The sidecar is shutting down'));
+      await this.scheduler.stop();
+      await Promise.allSettled([...this.locks.values()]);
+      await this.eventWorker;
+      await this.eventQueue;
+      await servers;
+      this.state.close();
+      this.vault.close();
+    })();
+    return this.closing;
   }
 }

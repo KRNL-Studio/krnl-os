@@ -1,7 +1,7 @@
 // Where the vault's master key comes from. Each provider yields 32 bytes; the vault never stores it.
 
 import { randomBytes } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export interface KeyProvider {
@@ -19,6 +19,31 @@ function parseKey(text: string | Buffer, where: string): Buffer {
   const s = text.toString('utf8').trim();
   if (/^[0-9a-fA-F]{64}$/.test(s)) return Buffer.from(s, 'hex');
   throw new Error(`${where} must hold 32 bytes, as 64 hex characters`);
+}
+
+/** Reads a key file through one descriptor: no symlinks (O_NOFOLLOW), permissions checked on it. */
+function readKeyFile(path: string, checkMode: boolean): Buffer {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ELOOP') throw new Error('The key file must not be a symlink');
+    throw e;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error('The key file is not a regular file');
+    if (checkMode && (st.mode & 0o077) !== 0) throw new Error('The key file is readable by other users: chmod 600 it');
+    if (st.size > 4096) throw new Error('The key file is too large');
+    const raw = readFileSync(fd);
+    try {
+      return parseKey(raw, 'The key file');
+    } finally {
+      raw.fill(0);
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** The key as 64 hex characters in an environment variable (KRNL Cloud, development). */
@@ -47,13 +72,8 @@ export function fileKeyProvider(opts: { path?: string; env?: NodeJS.ProcessEnv; 
       const fromCredentials = !opts.path && env.CREDENTIALS_DIRECTORY;
       const path = opts.path ?? (env.CREDENTIALS_DIRECTORY ? join(env.CREDENTIALS_DIRECTORY, CREDENTIAL_NAME) : undefined);
       if (!path) throw new Error('No key file: pass a path or set CREDENTIALS_DIRECTORY');
-      const st = statSync(path);
-      if (!st.isFile()) throw new Error('The key file is not a regular file');
       // systemd already makes credentials private to the service; anything else must be 0600 or tighter.
-      if (!fromCredentials && !opts.allowLooseMode && (st.mode & 0o077) !== 0) {
-        throw new Error('The key file is readable by other users: chmod 600 it');
-      }
-      return parseKey(readFileSync(path), 'The key file');
+      return readKeyFile(path, !fromCredentials && !opts.allowLooseMode);
     },
   };
 }

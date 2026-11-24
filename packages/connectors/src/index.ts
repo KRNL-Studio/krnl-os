@@ -14,14 +14,14 @@ export {
   type KeychainBackend,
 } from './runtime/keys.js';
 export { Redactor, REDACTED, createLogger, type Logger, type LogSink } from './runtime/redact.js';
-export { createEgressFetch, EgressError, hostAllowed } from './runtime/egress.js';
+export { createEgressFetch, EgressError, hostAllowed, isBlockedAddress, pinnedFetch, guardedLookup, systemResolver, type Resolver } from './runtime/egress.js';
 export { StateStore, type StreamRun } from './runtime/state.js';
 export { KrnlClient, KrnlError } from './runtime/krnl-client.js';
-export { KrnlSinks, resolveBindings, SYNC_KEY, USER_OWNED, BURN_TRACKER_TEMPLATE, type Bindings } from './runtime/sinks.js';
+export { KrnlSinks, resolveBindings, checkRowsAck, checkPostAck, AckError, SYNC_KEY, USER_OWNED, BURN_TRACKER_TEMPLATE, type Bindings } from './runtime/sinks.js';
 export { Runner, SecretAccessError, type RunResult, type LoadedConnector, type Faults } from './runtime/context.js';
 export { Scheduler, type ScheduledStream, type SchedulerOptions } from './runtime/scheduler.js';
 export { ManualClock, systemClock, type Clock } from './runtime/clock.js';
-export { createWebhookServer, createAdminServer, MAX_WEBHOOK_BODY } from './runtime/webhook-server.js';
+export { createWebhookServer, createAdminServer, bearerMatches, isLoopbackRequest, MAX_WEBHOOK_BODY } from './runtime/webhook-server.js';
 export { durationMs } from './runtime/duration.js';
 export { builtinConnectors, githubConnector, burnAlertsConnector, createWebhooksConnector, type ConnectorFactory } from './connectors/index.js';
 export { main as cli } from './cli.js';

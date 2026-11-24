@@ -6,7 +6,7 @@
 import type { Alert, Cell, Connector, CursorStore, Row, RowQuery, SyncContext } from '../sdk.js';
 import type { Clock } from './clock.js';
 import { dayIn } from './dates.js';
-import { createEgressFetch } from './egress.js';
+import { createEgressFetch, type Resolver } from './egress.js';
 import type { Logger, Redactor } from './redact.js';
 import { backoffMs, type Sleep } from './retry.js';
 import type { KrnlSinks } from './sinks.js';
@@ -14,8 +14,8 @@ import type { StateStore } from './state.js';
 import type { Vault } from './vault.js';
 
 export const HEALTH_AFTER_FAILURES = 3;
-const RETRY_BASE_MS = 30_000;
-const RETRY_CAP_MS = 3_600_000;
+export const RETRY_BASE_MS = 30_000;
+export const RETRY_CAP_MS = 3_600_000;
 const DEFAULT_CURSOR = 'default';
 
 export interface LoadedConnector {
@@ -36,7 +36,9 @@ export interface RunnerDeps {
   redactor: Redactor;
   logger: Logger;
   clock: Clock;
-  egress?: { allowLoopbackHttp?: boolean; fetchImpl?: typeof fetch; timeoutMs?: number; sleep?: Sleep };
+  egress?: { allowLoopbackHttp?: boolean; fetchImpl?: typeof fetch; resolve?: Resolver; timeoutMs?: number; sleep?: Sleep };
+  /** Aborted at shutdown: every run, fetch, sink call and sleep stops. */
+  signal?: AbortSignal;
   random?: () => number;
   runTimeoutMs?: number;
   faults?: Faults;
@@ -82,13 +84,26 @@ export class Runner {
     return this.execute(lc, stream, (ctx) => def.sync(ctx));
   }
 
-  async runWebhookEvent(lc: LoadedConnector, endpointId: string, event: unknown): Promise<RunResult> {
+  /** Runs a spooled webhook event. Its `ctx.now` is when the delivery was received, not now. */
+  async runWebhookEvent(lc: LoadedConnector, endpointId: string, event: unknown, receivedAt: Date): Promise<RunResult> {
     const handler = lc.connector.webhooks?.[endpointId];
     if (!handler) throw new Error(`Connector ${lc.connector.id} has no webhook "${endpointId}"`);
-    return this.execute(lc, `webhook:${endpointId}`, (ctx) => handler.handle(event, ctx));
+    return this.execute(lc, `webhook:${endpointId}`, (ctx) => handler.handle(event, ctx), receivedAt);
   }
 
-  private async execute(lc: LoadedConnector, stream: string, body: (ctx: SyncContext<unknown>) => Promise<void>): Promise<RunResult> {
+  /** Records a failed run (with backoff), and raises a health alert after repeated failures. */
+  async fail(connector: string, stream: string, e: unknown, now = this.deps.clock.now()): Promise<RunResult> {
+    const { state, redactor } = this.deps;
+    const err = redactor.scrubError(e);
+    const prior = state.getRun(connector, stream).consecutiveFailures;
+    const next = new Date(now.getTime() + backoffMs(prior, RETRY_BASE_MS, RETRY_CAP_MS, this.deps.random));
+    const failures = state.recordFailure(connector, stream, now, `${err.name}: ${err.message}`, next);
+    this.deps.logger.log('error', 'Run failed', { connector, stream, error: err.message, failures, retryAt: next.toISOString() });
+    if (failures >= HEALTH_AFTER_FAILURES && !this.deps.signal?.aborted) await this.healthAlert(connector, stream, failures, err.message, now);
+    return { connector, stream, ok: false, error: err.message, consecutiveFailures: failures };
+  }
+
+  private async execute(lc: LoadedConnector, stream: string, body: (ctx: SyncContext<unknown>) => Promise<void>, ctxNow?: Date): Promise<RunResult> {
     const { state, sinks, redactor, clock } = this.deps;
     const c = lc.connector;
     const now = clock.now();
@@ -96,6 +111,10 @@ export class Runner {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('The run took too long')), this.deps.runTimeoutMs ?? 10 * 60_000);
     timer.unref?.();
+    const shutdown = this.deps.signal;
+    const onShutdown = () => controller.abort(new Error('The sidecar is shutting down'));
+    if (shutdown?.aborted) onShutdown();
+    shutdown?.addEventListener('abort', onShutdown, { once: true });
     const staged = new Map<string, unknown>();
     const pending = new Set<Promise<unknown>>();
     const track = <T>(p: Promise<T>): Promise<T> => {
@@ -116,7 +135,7 @@ export class Runner {
 
     const ctx: SyncContext<unknown> = {
       config: lc.config,
-      now,
+      now: ctxNow ?? now,
       signal: controller.signal,
       lastSuccessAt: state.getRun(c.id, stream).lastSuccessAt,
       secret: this.secretFor(c),
@@ -126,6 +145,7 @@ export class Runner {
         signal: controller.signal,
         allowLoopbackHttp: this.deps.egress?.allowLoopbackHttp,
         fetchImpl: this.deps.egress?.fetchImpl,
+        resolve: this.deps.egress?.resolve,
         timeoutMs: this.deps.egress?.timeoutMs,
         sleep: this.deps.egress?.sleep,
         random: this.deps.random,
@@ -140,6 +160,7 @@ export class Runner {
     };
 
     try {
+      if (controller.signal.aborted) throw controller.signal.reason;
       await body(ctx);
       // A connector that forgot to await still has its writes counted before anything commits.
       const settled = await Promise.allSettled([...pending]);
@@ -155,15 +176,14 @@ export class Runner {
       return { connector: c.id, stream, ok: true, consecutiveFailures: 0 };
     } catch (e) {
       if (e instanceof Crash) throw redactor.scrubError(e.cause);
-      const err = redactor.scrubError(e);
-      const prior = state.getRun(c.id, stream).consecutiveFailures;
-      const next = new Date(now.getTime() + backoffMs(prior, RETRY_BASE_MS, RETRY_CAP_MS, this.deps.random));
-      const failures = state.recordFailure(c.id, stream, now, `${err.name}: ${err.message}`, next);
-      log.log('error', 'Run failed', { error: err.message, failures, retryAt: next.toISOString() });
-      if (failures >= HEALTH_AFTER_FAILURES) await this.healthAlert(c.id, stream, failures, err.message, now);
-      return { connector: c.id, stream, ok: false, error: err.message, consecutiveFailures: failures };
+      // Stop what the run left in flight, and wait for it to settle: a retry must never overlap
+      // writes from the attempt it replaces.
+      controller.abort(new Error('The run failed'));
+      await Promise.allSettled([...pending]);
+      return this.fail(c.id, stream, e, now);
     } finally {
       clearTimeout(timer);
+      shutdown?.removeEventListener('abort', onShutdown);
     }
   }
 

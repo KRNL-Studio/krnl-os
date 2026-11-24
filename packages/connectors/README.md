@@ -49,16 +49,24 @@ The runtime guarantees:
 - **People's columns stay theirs.** `Decision`, `Owner` and `Hard cap` are dropped from anything a
   connector writes.
 - **Secrets stay in.** Every secret the vault holds is scrubbed from log lines, from stored and
-  thrown errors, and from every request body sent to `krnl-serve`. That covers the raw value and its
-  URL-encoded, JSON-escaped, base64 and hex forms.
+  thrown errors, from cursors and spooled payloads, and from every request body sent to
+  `krnl-serve`. Structured data is scrubbed field by field before it is serialized, so numbers are
+  never touched. Matching covers the raw value, percent-encoding and hex in either case, JSON escapes
+  (including `\uXXXX`), and base64. Webhook event ids and alert keys are stored only as SHA-256
+  hashes.
+- **The network is narrow.** `ctx.fetch` reaches HTTPS on port 443 of its declared hosts only (a
+  host may be declared with another port). Every address a name resolves to must be public, and the
+  default transport checks the addresses it actually connects to. A cross-origin redirect is refused
+  while the request carries credentials or a body, and every redirect drops credential headers.
+  Responses are capped at 10 MiB, and the timeout covers reading the body.
 
 ## Built-in connectors
 
 | id            | what it does                                                                                                                                                      |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `github`      | GitHub's enhanced billing usage, every 6h: a daily ledger in `expenses` and a monthly row in `metered` with the MTD spend and the EOM projection. During the first 3 days of a month it also fetches the previous month, for usage that arrives late. Secret: `pat`. |
+| `github`      | GitHub's enhanced billing usage, every 6h: a daily ledger in `expenses` and a monthly row in `metered` with the MTD spend and the EOM projection. During the first 3 days of a month it also fetches the previous month, for usage that arrives late, and so does a sidecar that was offline past day 3. A charge corrected back to $0 is written as 0. Secret: `pat`. |
 | `webhooks`    | Spend webhooks into `metered`. The `vercel-spend` preset handles Vercel spend management. The `generic` preset takes a configured signature header, algorithm, encoding and prefix, and dot-paths into the payload. One secret per endpoint. |
-| `burn-alerts` | A daily run, and again on wake. It warns about renewals due within 3 days and about spend spikes on completed days (more than twice the trailing 7-day mean, and above a floor). It also checks MTD and projected spend against each provider's `Hard cap` and against the total monthly cap (default ₹3,00,000), alerting at 80% and 100%. |
+| `burn-alerts` | A daily run, and again on wake. It warns about renewals due within 3 days and about spend spikes on completed days (more than twice the trailing 7-day mean, and above a floor). It also checks each metered row's MTD and projected spend against that row's own `Hard cap`, and all spend against the total monthly cap (default ₹3,00,000), alerting at 80% and 100%. Amounts are converted to one currency (`usdToInrRate`, `rates`) before they are summed. |
 
 ## Running it
 
@@ -73,7 +81,9 @@ krnl-connectors run --workspace ws_123
 Each workspace keeps its files in `<dataDir>/connectors/<workspaceId>/` (directory `0700`, files
 `0600`):
 
-- `vault.json` holds the secrets. Each entry is encrypted with AES-256-GCM under
+- `vault.json` holds the secrets. Writes take a lock file, so the CLI and the admin listener never
+  lose each other's updates. Symlinks are refused, and the master key is zeroed after use. Each
+  entry is encrypted with AES-256-GCM under
   `HKDF-SHA256(masterKey, salt = workspaceId, info = "krnl-connectors-vault-v1")`. The AAD
   `${workspaceId}\0${connector}/${name}` stops an entry from decrypting after it is copied to another
   workspace or renamed to another secret.
@@ -85,15 +95,27 @@ Each workspace keeps its files in `<dataDir>/connectors/<workspaceId>/` (directo
 
 The scheduler ticks every 30s against the wall clock. After a sleep, each overdue stream runs once,
 however many periods it missed, after a random wake delay of 5–15s. Failures back off with jitter,
-up to an hour between attempts. After 3 failures in a row, a `health:<connector>:<day>` alert is
-posted.
+up to an hour between attempts, and a failure to bind the target databases counts too. After 3
+failures in a row, a `health:<connector>:<day>` alert is posted. A stream never runs twice at once,
+whether a tick, `sync --once` or a webhook started it. If the clock moves backward, timestamps left
+in the future are pulled back, so work is not held up until the clock catches up.
 
-`POST /hooks/:endpointId` rejects a body over 256 KiB before buffering it. It checks the HMAC over
-the raw bytes in constant time, and answers `401` to a bad signature without storing anything. Each
-event is spooled once, by `(endpoint, event id)`, and processed after the `200`. The admin listener
-is bound to `127.0.0.1` only. `GET /admin/status` returns health and secret names, never their
-values. `PUT /admin/secrets/:connector/:name` takes a secret write-only, if `admin.secretsWrite` is
-on.
+`POST /hooks/:endpointId` rejects a body over 256 KiB before buffering it (`webhook.maxBodyBytes`
+can lower that, to no less than 1 KiB). It checks the HMAC over the raw bytes in constant time, and
+answers `401` to a bad signature without storing anything. Each event is spooled once, by
+`(endpoint, event id)`, with `synchronous=FULL`, so a `200` is durable. The id is the sender's
+delivery id where there is one; otherwise it is a hash of the body, scoped to the month the event
+was received. A worker of its own then processes the spool. Failed events back off up to an hour,
+and after 10 attempts they are marked failed. Failed events show in `status` and can be requeued
+with `krnl-connectors events replay`. A handler's `ctx.now` is the time the event was received, so
+spend lands in the month it belongs to, and an older event never overwrites newer spend.
+
+The admin listener is bound to `127.0.0.1` only. It refuses anything with an `Origin` header,
+`Forwarded` / `X-Forwarded-*` headers, or a Host that is not loopback. `GET /admin/status` returns
+health, the webhook spool and secret names, never their values. Writes need `Authorization: Bearer
+<token>`, using the token in `admin.token` (0600, generated once). The writes are
+`POST /admin/events/replay` and, if `admin.secretsWrite` is on, `PUT /admin/secrets/:connector/:name`,
+which takes a secret write-only.
 
 ## Development
 

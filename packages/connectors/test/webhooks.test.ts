@@ -9,18 +9,20 @@ const secret = async (name: string) => {
   if (name !== 'hook') throw new Error(`unexpected secret ${name}`);
   return SECRET;
 };
-const req = (body: string, headers: Record<string, string>): RawRequest => ({ method: 'POST', path: '/hooks/x', headers, rawBody: Buffer.from(body) });
+const req = (body: string, headers: Record<string, string>, receivedAt = new Date('2026-11-20T10:00:00Z')): RawRequest => ({ method: 'POST', path: '/hooks/x', headers, rawBody: Buffer.from(body), receivedAt });
 const hmac = (alg: string, body: string, enc: 'hex' | 'base64' = 'hex', key = SECRET) => createHmac(alg, key).update(body).digest(enc);
 
 function ctx(now = '2026-11-20T10:00:00Z') {
   const upserts: Array<{ target: string; rows: Array<Record<string, Cell>> }> = [];
+  const cursors = new Map<string, unknown>();
   const c = {
     config: { endpoints: [] },
     now: new Date(now),
+    cursor: { get: async (k = 'default') => cursors.get(k), set: (v: unknown, k = 'default') => void cursors.set(k, v) },
     rows: (target: string) => ({ upsert: async (rows: Array<Record<string, Cell>>) => (upserts.push({ target, rows }), { created: rows.length, updated: 0 }) }),
     log: () => {},
   } as unknown as SyncContext<never>;
-  return { c, upserts };
+  return { c, upserts, cursors };
 }
 
 const vercel = parseWebhooksConfig({ endpoints: [{ id: 'v', preset: 'vercel-spend', secret: 'hook', usdToInrRate: 85 }] }).endpoints[0] as VercelEndpoint;
@@ -68,7 +70,9 @@ describe('vercel-spend', () => {
         rows: [expect.objectContaining({ key: 'metered:vercel:team_x:2026-11', Provider: 'Vercel', Account: 'team_x', Month: '2026-11', 'MTD spend': 6821.76, 'Provider cap': 8500, Currency: 'INR' })],
       },
     ]);
-    await expect(h.handle({ nothing: true }, c)).rejects.toThrow('currentSpend');
+    // End-of-cycle notices carry no spend: acknowledged, nothing written, not retried.
+    await expect(h.handle({ type: 'endOfBillingCycle', payload: { teamId: 'team_x' } }, c)).resolves.toBeUndefined();
+    expect(upserts).toHaveLength(1);
   });
 });
 
@@ -85,7 +89,7 @@ describe('generic', () => {
 
   it('takes the event id from its path, falling back to the body hash', () => {
     expect(h.eventId(req(body, {}))).toBe('id:d-1');
-    expect(h.eventId(req('{"x":1}', {}))).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(h.eventId(req('{"x":1}', {}))).toMatch(/^body:2026-11:[0-9a-f]{64}$/);
   });
 
   it('extracts provider, account, mtd, cap and month along dot-paths', async () => {

@@ -67,6 +67,12 @@ export async function startMockKrnl(opts: { workspaceKey?: string } = {}): Promi
     const ok = (result: unknown) => ({ status: 200, body: { result } });
     const fail = (status: number, code: string, message: string) => ({ status, body: { error: { code, message } } });
     switch (action) {
+      case 'db_schema': {
+        const db = databases.get(String(a.database));
+        if (!db) return fail(404, 'not_found', 'No such database');
+        const names = new Set(['Sync key', 'Hard cap', 'Owner', 'Decision', ...db.rows.flatMap((r) => Object.keys(r.values))]);
+        return ok({ properties: [...names].map((name) => ({ id: `prop_${name.toLowerCase().replace(/\W+/g, '_')}`, name })) });
+      }
       case 'template_install':
         return ok({ installed: true, databases: { ...DB_IDS } });
       case 'db_rows_add': {

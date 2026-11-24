@@ -5,7 +5,10 @@
 //   secret set <connector> <name>   The value is read from stdin (or typed, hidden), never argv.
 //   run                             Scheduler + webhook and admin listeners, until SIGINT/SIGTERM.
 //   sync --once                     Every stream once, now; exit 1 if any failed.
-//   status                          Health and which secrets are set (never their values).
+//   status                          Health, the webhook spool and which secrets are set (never values).
+//   events replay [--endpoint <id>] Requeue webhook events that failed for good.
+//
+// Errors never repeat what was typed: a secret pasted in the wrong place is never printed back.
 //
 // Common: --data-dir <dir> (or KRNL_CONNECTORS_DATA_DIR, default ~/.krnl), --workspace <id> (or
 // KRNL_WORKSPACE_ID). The vault key comes from KRNL_CONNECTORS_KEY_FILE, CREDENTIALS_DIRECTORY or
@@ -38,7 +41,7 @@ class UsageError extends Error {}
 
 const MAX_SECRET = 16 * 1024;
 const BOOLEAN_FLAGS = new Set(['once', 'help']);
-const VALUE_FLAGS = new Set(['data-dir', 'workspace', 'url', 'owner', 'project', 'config']);
+const VALUE_FLAGS = new Set(['data-dir', 'workspace', 'url', 'owner', 'project', 'config', 'endpoint']);
 
 function parseArgs(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
   const positional: string[] = [];
@@ -62,8 +65,8 @@ function parseArgs(argv: string[]): { positional: string[]; flags: Map<string, s
       if (v === undefined) throw new UsageError(`--${name} needs a value`);
       flags.set(name, v);
     } else {
-      // Unknown flags are refused rather than ignored — never echoed, as one may hold a secret.
-      throw new UsageError(`Unknown option --${name.replace(/[^A-Za-z0-9-]/g, '').slice(0, 32)}`);
+      // Unknown flags are refused rather than ignored — and never echoed, as one may hold a secret.
+      throw new UsageError('Unknown option');
     }
   }
   return { positional, flags };
@@ -140,6 +143,7 @@ const USAGE = `Usage: krnl-connectors <command> [--data-dir <dir>] [--workspace 
   run
   sync --once
   status
+  events replay [--endpoint <id>]
 `;
 
 export async function main(argv: string[], io: CliIO): Promise<number> {
@@ -161,8 +165,10 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
         return await sync(rest, flags, io);
       case 'status':
         return await status(rest, flags, io);
+      case 'events':
+        return await events(rest, flags, io);
       default:
-        throw new UsageError(`Unknown command "${cmd.replace(/[^A-Za-z0-9-]/g, '').slice(0, 32)}"`);
+        throw new UsageError('Unknown command');
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
@@ -177,6 +183,7 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
 
 async function link(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
   if (rest.length) throw new UsageError('link takes no arguments: the workspace key is read from stdin');
+  if (flags.has('endpoint')) throw new UsageError('Unknown option');
   const { dataDir, workspaceId } = where(flags, io.env);
   const url = flags.get('url') as string | undefined;
   const existing: Partial<SidecarConfig> = existsSync(configPath(dataDir, workspaceId)) ? loadConfig(dataDir, workspaceId) : {};
@@ -194,8 +201,12 @@ async function link(rest: string[], flags: Map<string, string | true>, io: CliIO
     ...(flags.get('project') ? { project: flags.get('project') } : {}),
   });
   const vault = await Vault.open({ dataDir, workspaceId, keyProvider: keyOf(io), redactor: new Redactor() });
-  const key = await readSecret(io, 'Workspace key: ');
-  await vault.set(WORKSPACE_KEY_REF.connector, WORKSPACE_KEY_REF.name, key);
+  try {
+    const key = await readSecret(io, 'Workspace key: ');
+    await vault.set(WORKSPACE_KEY_REF.connector, WORKSPACE_KEY_REF.name, key);
+  } finally {
+    vault.close();
+  }
   saveConfig(dataDir, cfg);
   io.stdout.write(`Linked workspace ${workspaceId} to ${new URL(krnlUrl).origin}\n`);
   return 0;
@@ -206,17 +217,22 @@ async function secret(rest: string[], flags: Map<string, string | true>, io: Cli
   if (sub !== 'set') throw new UsageError('Usage: secret set <connector> <name>');
   if (extra.length) throw new UsageError('Secret values are read from stdin, never from the command line');
   if (!connector || !name) throw new UsageError('Usage: secret set <connector> <name>');
+  // Fixed messages from here on: either word might be a misplaced secret.
   const { dataDir, workspaceId } = where(flags, io.env);
   const cfg = existsSync(configPath(dataDir, workspaceId)) ? loadConfig(dataDir, workspaceId) : null;
   const factory = (io.registry ?? builtinConnectors).find((f) => f.id === connector);
-  if (!factory) throw new UsageError(`Unknown connector "${connector.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)}"`);
+  if (!factory) throw new UsageError(`Unknown connector (built in: ${(io.registry ?? builtinConnectors).map((f) => f.id).join(', ')})`);
   const declared = factory.create(cfg?.connectors[connector]?.config).secrets;
   if (!declared.includes(name)) {
-    throw new UsageError(`Connector ${connector} has no secret named "${name.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)}"${declared.length ? ` (it has: ${declared.join(', ')})` : ''}`);
+    throw new UsageError(`That connector has no secret by that name${declared.length ? ` (it has: ${declared.join(', ')})` : ' (it uses none)'}`);
   }
   const vault = await Vault.open({ dataDir, workspaceId, keyProvider: keyOf(io), redactor: new Redactor() });
-  const value = await readSecret(io, `${connector}/${name}: `);
-  await vault.set(connector, name, value);
+  try {
+    const value = await readSecret(io, `${connector}/${name}: `);
+    await vault.set(connector, name, value);
+  } finally {
+    vault.close();
+  }
   io.stdout.write(`Stored ${connector}/${name}\n`);
   return 0;
 }
@@ -264,6 +280,21 @@ async function status(rest: string[], flags: Map<string, string | true>, io: Cli
   try {
     io.stdout.write(JSON.stringify(sidecar.status(), null, 2) + '\n');
     return 0;
+  } finally {
+    await sidecar.close();
+  }
+}
+
+async function events(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
+  if (rest.length !== 1 || rest[0] !== 'replay') throw new UsageError('Usage: events replay [--endpoint <id>]');
+  const { dataDir, workspaceId } = where(flags, io.env);
+  const sidecar = await openSidecar(io, dataDir, workspaceId);
+  try {
+    const endpoint = flags.get('endpoint') as string | undefined;
+    const n = await sidecar.replayFailedEvents(endpoint);
+    const left = sidecar.state.eventCounts();
+    io.stdout.write(`Replayed ${n} failed event${n === 1 ? '' : 's'}; ${left.failed} still failed, ${left.pending} pending\n`);
+    return left.failed ? 1 : 0;
   } finally {
     await sidecar.close();
   }

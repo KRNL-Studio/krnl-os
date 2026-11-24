@@ -27,6 +27,8 @@ export interface RawRequest {
   path: string;
   headers: Record<string, string | undefined>;
   rawBody: Buffer;
+  /** When the sidecar received it. A webhook handler's `ctx.now` is this time too. */
+  receivedAt: Date;
 }
 
 export interface Stream<Cfg> {
@@ -51,6 +53,7 @@ export interface Connector<Cfg = unknown> {
 
 export interface SyncContext<Cfg> {
   config: Cfg;
+  /** When the run started — or, for a webhook handler, when the delivery was received. */
   now: Date;
   signal: AbortSignal;
   /** When this stream (or webhook endpoint) last finished cleanly, or null if it never has. */
@@ -92,7 +95,7 @@ export interface AlertEmitter {
 export interface WebhookHandler<Cfg> {
   /** Checks the signature over `req.rawBody`. Return false (or throw) to answer 401. */
   verify(req: RawRequest, secret: (name: string) => Promise<string>): Promise<boolean>;
-  /** A stable id for the delivery, so a redelivery is recognised and ignored. */
+  /** A stable id for the delivery, so a redelivery is recognised and ignored. Prefer the sender's own delivery id. */
   eventId(req: RawRequest): string;
   handle(event: unknown, ctx: SyncContext<Cfg>): Promise<void>;
 }

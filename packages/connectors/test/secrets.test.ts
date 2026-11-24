@@ -24,6 +24,7 @@ const variants = (s: string) => [
   Buffer.from(`user:${s}`).toString('base64').slice(8, -4),
 ];
 
+const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
 const egressAttempts: Array<{ host: string; ok: boolean; error?: string }> = [];
 
 const leaky = defineConnector<{}>({
@@ -181,6 +182,7 @@ describe('egress fetch', () => {
       redactor,
       sleep: async (ms) => void sleeps.push(ms),
       random: () => 0,
+      resolve: publicDns,
       fetchImpl: (async () => {
         const s = statuses.shift()!;
         return new Response(String(s), { status: s, headers: s === 429 ? { 'retry-after': '3' } : {} });

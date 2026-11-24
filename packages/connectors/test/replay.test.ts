@@ -59,8 +59,9 @@ describe('idempotent replay and crash recovery', () => {
     const before = snapshot(krnl);
     // 8 days × 2 products + day 9 actions.
     expect(before.expenses).toBe(17);
-    expect(before.metered).toBe(1);
-    expect(before.alertKeys).toEqual(['cap:github:2026-11:100', 'renewal:row_1:2026-11-12', 'spike:github:acme:2026-11-09']);
+    // November, plus October fetched once as the previous month never finalized.
+    expect(before.metered).toBe(2);
+    expect(before.alertKeys).toEqual(['cap:github:acme:2026-11:100', 'renewal:row_1:2026-11-12', 'spike:github:acme:2026-11-09']);
     const cursorBefore = first.sidecar.state.getCursor<{ syncedAt: string }>('github', 'billing', 'default');
     // The user-owned columns survived three upserts of that row.
     const metered = krnl.rows('metered')[0]!.values;

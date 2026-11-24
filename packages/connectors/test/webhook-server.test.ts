@@ -36,12 +36,15 @@ let krnl: MockKrnl;
 let sidecar: Sidecar;
 let server: Server;
 let base: string;
+let clock: ManualClock;
+const ADMIN_TOKEN = 'admin-token-for-tests-0123456789abcdef';
 
 beforeEach(async () => {
   tmp = tempDir();
   krnl = await startMockKrnl();
   await seedVault(tmp.dir, 'ws_test', { 'webhooks/vercel-main': VERCEL_SECRET, 'webhooks/cloud': GENERIC_SECRET });
-  ({ sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock: new ManualClock('2026-11-20T10:00:00Z'), connectors, config: { admin: { secretsWrite: true } } }));
+  clock = new ManualClock('2026-11-20T10:00:00Z');
+  ({ sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock, connectors, config: { admin: { secretsWrite: true } }, adminToken: ADMIN_TOKEN }));
   server = sidecar.webhookServer();
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -134,6 +137,10 @@ describe('webhook server', () => {
     await sidecar.drainEvents();
     expect(sidecar.state.pendingEvents()).toHaveLength(1);
     fail = false;
+    // Backing off: not retried before its time…
+    await sidecar.drainEvents();
+    expect(sidecar.state.pendingEvents()).toHaveLength(1);
+    clock.advance(3600_000);
     await sidecar.drainEvents();
     expect(sidecar.state.pendingEvents()).toHaveLength(0);
     expect(krnl.rows('metered')).toHaveLength(1);
@@ -177,9 +184,10 @@ describe('admin server', () => {
   });
 
   it('takes a declared secret write-only, and refuses undeclared names', async () => {
-    expect((await call('PUT', '/admin/secrets/webhooks/cloud', {}, 'whsec_rotated_value_00003\n')).status).toBe(204);
+    const auth = { authorization: `Bearer ${ADMIN_TOKEN}` };
+    expect((await call('PUT', '/admin/secrets/webhooks/cloud', auth, 'whsec_rotated_value_00003\n')).status).toBe(204);
     expect(await sidecar.vault.get('webhooks', 'cloud')).toBe('whsec_rotated_value_00003');
-    expect((await call('PUT', '/admin/secrets/webhooks/other', {}, 'x'.repeat(10))).status).toBe(400);
+    expect((await call('PUT', '/admin/secrets/webhooks/other', auth, 'x'.repeat(10))).status).toBe(400);
     expect((await call('GET', '/admin/secrets/webhooks/cloud')).status).toBe(405);
   });
 });

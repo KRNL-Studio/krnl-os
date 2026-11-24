@@ -1,7 +1,22 @@
-// `ctx.fetch`: the only network a connector gets. HTTPS to its declared hosts, nothing else.
-// Redirects are followed by hand so each hop is checked against the allowlist too; requests are
-// bounded by a timeout; 429 and 5xx are retried, honouring Retry-After.
+// `ctx.fetch`: the only network a connector gets.
+//
+// - HTTPS to its declared hosts, on port 443 unless a host is declared with its port.
+// - Every address the name resolves to must be public: loopback, private, link-local, CGNAT,
+//   multicast, reserved and IPv4-mapped IPv6 addresses are refused. The default transport checks
+//   the addresses it actually connects to (in its DNS lookup), so a name cannot be re-pointed
+//   between the check and the connection.
+// - Redirects are followed by hand and each hop is checked again. A cross-origin redirect is refused
+//   while the request carries credentials or a body; every redirect drops credential headers.
+// - Bounded by a timeout (which also covers reading the body) and a 10 MiB response cap; 429 and 5xx
+//   are retried, honouring Retry-After.
+// Plain HTTP to loopback is possible only with `allowLoopbackHttp`, for tests and local setups.
 
+import { lookup as dnsLookup } from 'node:dns';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { BlockList, isIP, type LookupFunction } from 'node:net';
+import { Readable } from 'node:stream';
+import { capResponse, MAX_RESPONSE_BYTES } from './http-body.js';
 import type { Redactor } from './redact.js';
 import { backoffMs, realSleep, retryAfterMs, type Sleep } from './retry.js';
 
@@ -12,6 +27,13 @@ export class EgressError extends Error {
   }
 }
 
+export interface ResolvedAddress {
+  address: string;
+  family: number;
+}
+/** Resolves a host name to every address it has. */
+export type Resolver = (hostname: string) => Promise<ResolvedAddress[]>;
+
 export interface EgressOptions {
   hosts: readonly string[];
   redactor: Redactor;
@@ -20,24 +42,132 @@ export interface EgressOptions {
   timeoutMs?: number;
   maxRetries?: number;
   maxRedirects?: number;
+  maxResponseBytes?: number;
   /** Longest wait a Retry-After may ask for before the call just fails. */
   maxRetryAfterMs?: number;
   signal?: AbortSignal;
+  /** The transport. Defaults to one that pins connections to checked public addresses. */
   fetchImpl?: typeof fetch;
+  /** DNS for the pre-connection check. Defaults to the system resolver. */
+  resolve?: Resolver;
   sleep?: Sleep;
   random?: () => number;
 }
 
-const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const LOOPBACK_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE']);
+const CREDENTIAL_HEADER = /^(authorization|proxy-authorization|cookie|x-api-key|api-key|x-auth-token|x-access-token)$|token|secret|signature|session|password|api[-_]?key/i;
 
-export function hostAllowed(hostname: string, hosts: readonly string[]): boolean {
+// Separate lists: one BlockList holding ::ffff:0:0/96 would also match every IPv4 address.
+const BLOCKED_V4 = new BlockList();
+const BLOCKED_V6 = new BlockList();
+for (const [net, prefix] of [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+] as const) {
+  BLOCKED_V4.addSubnet(net, prefix, 'ipv4');
+}
+for (const [net, prefix] of [
+  ['::', 128],
+  ['::1', 128],
+  ['::ffff:0:0', 96],
+  ['64:ff9b::', 96],
+  ['100::', 64],
+  ['2001:db8::', 32],
+  ['fc00::', 7],
+  ['fe80::', 10],
+  ['ff00::', 8],
+] as const) {
+  BLOCKED_V6.addSubnet(net, prefix, 'ipv6');
+}
+
+/** True for any address a connector must never reach. */
+export function isBlockedAddress(address: string): boolean {
+  const a = address.replace(/^\[|\]$/g, '').split('%')[0]!;
+  const family = isIP(a);
+  if (family === 4) return BLOCKED_V4.check(a, 'ipv4');
+  if (family === 6) return BLOCKED_V6.check(a, 'ipv6');
+  return true;
+}
+
+export const systemResolver: Resolver = (hostname) =>
+  new Promise((resolve, reject) => dnsLookup(hostname, { all: true, verbatim: true }, (err, addrs) => (err ? reject(err) : resolve(addrs))));
+
+/** A DNS lookup for sockets that refuses to hand back a blocked address. */
+export const guardedLookup: LookupFunction = (hostname, options, callback) => {
+  dnsLookup(hostname, { ...options, all: true, verbatim: true }, (err, addrs) => {
+    if (err) return callback(err, '', 0);
+    const list = addrs as ResolvedAddress[];
+    const bad = list.find((a) => isBlockedAddress(a.address));
+    if (bad || list.length === 0) {
+      const e = Object.assign(new EgressError(`${hostname} resolves to an address connectors may not reach`), { code: 'EBLOCKED' });
+      return callback(e as NodeJS.ErrnoException, '', 0);
+    }
+    if ((options as { all?: boolean }).all) return (callback as unknown as (e: null, a: ResolvedAddress[]) => void)(null, list);
+    callback(null, list[0]!.address, list[0]!.family);
+  });
+};
+
+/** fetch over node:http(s), connecting only to addresses `guardedLookup` approved. */
+export const pinnedFetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  const headers: Record<string, string> = {};
+  new Headers(init.headers).forEach((v, k) => (headers[k] = v));
+  headers['accept-encoding'] = 'identity';
+  const body = init.body == null ? undefined : typeof init.body === 'string' ? init.body : Buffer.from(init.body as ArrayBuffer);
+  const method = (init.method ?? 'GET').toUpperCase();
+  return new Promise<Response>((resolve, reject) => {
+    const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(
+      url,
+      { method, headers, signal: init.signal ?? undefined, lookup: guardedLookup },
+      (res) => {
+        const h = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) v.forEach((x) => h.append(k, x));
+          else if (v != null) h.set(k, String(v));
+        }
+        const status = res.statusCode ?? 502;
+        const empty = method === 'HEAD' || [204, 205, 304].includes(status);
+        if (empty) res.resume();
+        resolve(new Response(empty ? null : (Readable.toWeb(res) as ReadableStream<Uint8Array>), { status, statusText: res.statusMessage, headers: h }));
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}) as typeof fetch;
+
+interface HostRule {
+  host: string;
+  port: number;
+}
+
+function parseHostRule(entry: string): HostRule {
+  const m = /^(\*\.)?([a-z0-9.-]+|\[[0-9a-f:]+\])(?::(\d{1,5}))?$/i.exec(entry.trim());
+  if (!m) throw new EgressError(`Invalid host entry: ${entry}`);
+  return { host: ((m[1] ?? '') + m[2]!).toLowerCase(), port: m[3] ? Number(m[3]) : 443 };
+}
+
+export function hostAllowed(hostname: string, hosts: readonly string[], port = 443): boolean {
   const h = hostname.toLowerCase().replace(/\.$/, '');
-  return hosts.some((pattern) => {
-    const p = pattern.toLowerCase();
-    if (p.startsWith('*.')) return h.endsWith(p.slice(1)) && h.length > p.length - 1;
-    return h === p;
+  return hosts.some((entry) => {
+    const rule = parseHostRule(entry);
+    if (rule.port !== port) return false;
+    if (rule.host.startsWith('*.')) return h.endsWith(rule.host.slice(1)) && h.length > rule.host.length - 1;
+    return h === rule.host;
   });
 }
 
@@ -49,47 +179,91 @@ export function checkUrl(raw: string | URL, hosts: readonly string[], allowLoopb
     throw new EgressError('Invalid URL');
   }
   if (url.username || url.password) throw new EgressError('Credentials in URLs are not allowed');
-  const loopback = LOOPBACK.has(url.hostname);
-  if (url.protocol === 'http:') {
-    if (!(allowLoopbackHttp && loopback)) throw new EgressError(`Only HTTPS is allowed (${url.host})`);
-  } else if (url.protocol !== 'https:') {
-    throw new EgressError(`Protocol ${url.protocol} is not allowed`);
+  const loopback = LOOPBACK_NAMES.has(url.hostname);
+  if (allowLoopbackHttp && loopback && hosts.some((h) => LOOPBACK_NAMES.has(parseHostRule(h).host))) {
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new EgressError(`Protocol ${url.protocol} is not allowed`);
+    return url;
   }
-  if (!hostAllowed(url.hostname, hosts) && !(allowLoopbackHttp && loopback && hosts.some((h) => LOOPBACK.has(h)))) {
-    throw new EgressError(`Host ${url.hostname} is not in this connector's hosts`);
+  if (url.protocol !== 'https:') throw new EgressError(`Only HTTPS is allowed (${url.host})`);
+  const port = url.port ? Number(url.port) : 443;
+  if (!hostAllowed(url.hostname, hosts, port)) {
+    throw new EgressError(port === 443 ? `Host ${url.hostname} is not in this connector's hosts` : `Port ${port} on ${url.hostname} is not allowed`);
   }
   return url;
 }
 
+/** Refuses a host whose name resolves (or literally is) a blocked address. */
+async function assertPublic(url: URL, resolve: Resolver): Promise<void> {
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const addrs = isIP(host) ? [{ address: host, family: isIP(host) }] : await resolve(host).catch(() => [] as ResolvedAddress[]);
+  if (addrs.length === 0) throw new EgressError(`Could not resolve ${url.hostname}`);
+  if (addrs.some((a) => isBlockedAddress(a.address))) throw new EgressError(`${url.hostname} resolves to an address connectors may not reach`);
+}
+
+function stripCredentials(headers: Headers): Headers {
+  const out = new Headers();
+  headers.forEach((v, k) => {
+    if (!CREDENTIAL_HEADER.test(k)) out.set(k, v);
+  });
+  return out;
+}
+
+function hasCredentials(headers: Headers): boolean {
+  let found = false;
+  headers.forEach((_v, k) => (found ||= CREDENTIAL_HEADER.test(k)));
+  return found;
+}
+
+/** Resolves with `p`, or rejects as soon as `signal` aborts. */
+function raced<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new EgressError('The request was aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new EgressError('The request timed out or was aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
 export function createEgressFetch(opts: EgressOptions): typeof fetch {
-  const doFetch = opts.fetchImpl ?? fetch;
+  const doFetch = opts.fetchImpl ?? pinnedFetch;
+  const resolve = opts.resolve ?? systemResolver;
   const sleep = opts.sleep ?? realSleep;
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const maxRetries = opts.maxRetries ?? 3;
   const maxRedirects = opts.maxRedirects ?? 5;
   const maxWait = opts.maxRetryAfterMs ?? 120_000;
+  const maxBytes = opts.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+  for (const h of opts.hosts) parseHostRule(h);
 
   const guarded = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
-    const req = input instanceof Request ? input : null;
-    let url = checkUrl(req ? req.url : input instanceof URL ? input : String(input), opts.hosts, opts.allowLoopbackHttp);
-    let method = (init.method ?? req?.method ?? 'GET').toUpperCase();
-    let headers = new Headers(init.headers ?? req?.headers);
-    let body = init.body ?? (req && method !== 'GET' && method !== 'HEAD' ? await req.arrayBuffer() : undefined);
-    if (body && typeof (body as ReadableStream).getReader === 'function') {
-      throw new EgressError('Streaming request bodies are not supported');
-    }
+    // The deadline starts before anything is read, the request body included.
     const signals = [AbortSignal.timeout(timeoutMs)];
     if (opts.signal) signals.push(opts.signal);
     if (init.signal) signals.push(init.signal);
     const signal = AbortSignal.any(signals);
 
+    const req = input instanceof Request ? input : null;
+    let url = checkUrl(req ? req.url : input instanceof URL ? input : String(input), opts.hosts, opts.allowLoopbackHttp);
+    let method = (init.method ?? req?.method ?? 'GET').toUpperCase();
+    let headers = new Headers(init.headers ?? req?.headers);
+    let body: BodyInit | undefined = init.body ?? (req && method !== 'GET' && method !== 'HEAD' ? await raced(req.arrayBuffer(), signal) : undefined);
+    if (body && typeof (body as ReadableStream).getReader === 'function') {
+      throw new EgressError('Streaming request bodies are not supported');
+    }
+    const loopbackMode = () => !!opts.allowLoopbackHttp && LOOPBACK_NAMES.has(url.hostname);
+
     let redirects = 0;
     for (let attempt = 0; ; attempt++) {
       let res: Response;
       try {
+        if (!loopbackMode()) await raced(assertPublic(url, resolve), signal);
         res = await doFetch(url, { ...init, method, headers, body, signal, redirect: 'manual' });
       } catch (e) {
+        if (e instanceof EgressError) throw e;
         if (signal.aborted) throw new EgressError(`Request to ${url.host} timed out or was aborted`);
+        if ((e as { code?: string })?.code === 'EBLOCKED' || (e as { cause?: { code?: string } })?.cause?.code === 'EBLOCKED') {
+          throw new EgressError(`${url.hostname} resolves to an address connectors may not reach`);
+        }
         if (attempt < maxRetries && SAFE_METHODS.has(method)) {
           await sleep(backoffMs(attempt, 500, 10_000, opts.random), signal);
           continue;
@@ -97,14 +271,16 @@ export function createEgressFetch(opts: EgressOptions): typeof fetch {
         throw new EgressError(`Request to ${url.host} failed: ${opts.redactor.message(e)}`);
       }
       if (res.status >= 300 && res.status < 400 && res.headers.has('location')) {
+        await res.body?.cancel().catch(() => {});
         if (++redirects > maxRedirects) throw new EgressError('Too many redirects');
         const next = checkUrl(new URL(res.headers.get('location')!, url), opts.hosts, opts.allowLoopbackHttp);
-        if (next.host !== url.host) {
-          headers = new Headers(headers);
-          headers.delete('authorization');
-          headers.delete('cookie');
+        const switchesToGet = res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST');
+        const sendsBody = body !== undefined && !switchesToGet && method !== 'GET' && method !== 'HEAD';
+        if (next.origin !== url.origin && (hasCredentials(headers) || sendsBody)) {
+          throw new EgressError(`Refusing a redirect to ${next.host} with credentials or a body`);
         }
-        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
+        headers = stripCredentials(headers);
+        if (switchesToGet) {
           method = 'GET';
           body = undefined;
         }
@@ -114,12 +290,13 @@ export function createEgressFetch(opts: EgressOptions): typeof fetch {
       }
       if (RETRY_STATUS.has(res.status) && attempt < maxRetries && (res.status === 429 || SAFE_METHODS.has(method))) {
         const asked = retryAfterMs(res.headers.get('retry-after'));
-        if (asked !== null && asked > maxWait) return res;
-        await res.body?.cancel().catch(() => {});
-        await sleep(asked ?? backoffMs(attempt, 500, 30_000, opts.random), signal);
-        continue;
+        if (!(asked !== null && asked > maxWait)) {
+          await res.body?.cancel().catch(() => {});
+          await sleep(asked ?? backoffMs(attempt, 500, 30_000, opts.random), signal);
+          continue;
+        }
       }
-      return res;
+      return capResponse(res, maxBytes);
     }
   };
   return guarded as typeof fetch;

@@ -4,6 +4,7 @@
 // Retrying is safe because everything the sidecar writes is idempotent (row keys, alert keys).
 
 import type { Redactor } from './redact.js';
+import { BodyTooLargeError, MAX_RESPONSE_BYTES, readBodyCapped } from './http-body.js';
 import { backoffMs, realSleep, retryAfterMs, type Sleep } from './retry.js';
 
 export class KrnlError extends Error {
@@ -29,6 +30,7 @@ export interface KrnlClientOptions {
   timeoutMs?: number;
   /** The longest single wait a 429 may ask for; longer and the call fails instead. */
   maxRetryAfterMs?: number;
+  maxResponseBytes?: number;
 }
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -65,34 +67,49 @@ export class KrnlClient {
     const sleep = this.opts.sleep ?? realSleep;
     const maxRetries = this.opts.maxRetries ?? 5;
     const maxWait = this.opts.maxRetryAfterMs ?? 120_000;
-    // Scrubbed once, before any attempt: a secret never reaches krnl-serve, even inside row values.
-    const body = redactor.scrub(JSON.stringify({ agent: this.agent, action, args }));
+    // Scrubbed field by field, once, before any attempt: a secret never reaches krnl-serve, even
+    // inside row values — and numbers are never touched.
+    const body = redactor.stringify({ agent: this.agent, action, args });
 
     for (let attempt = 0; ; attempt++) {
       const signals = [AbortSignal.timeout(this.opts.timeoutMs ?? 30_000)];
       if (signal) signals.push(signal);
+      const deadline = AbortSignal.any(signals);
       let res: Response;
+      let raw: Buffer;
       try {
         res = await doFetch(this.endpoint, {
           method: 'POST',
-          headers: { authorization: `Bearer ${this.opts.workspaceKey}`, 'content-type': 'application/json' },
+          headers: { authorization: `Bearer ${this.opts.workspaceKey}`, 'content-type': 'application/json', accept: 'application/json' },
           body,
-          signal: AbortSignal.any(signals),
+          signal: deadline,
+          // A redirect from /api/agent is never followed: not to a login page, not to another origin.
+          redirect: 'manual',
         });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => {});
+          throw new KrnlError('redirect', `${action}: krnl-serve answered with a redirect (${res.status}); check the KRNL URL`, res.status);
+        }
+        // Read inside the same deadline and retry: a stalled or oversized body is a failed attempt.
+        raw = await readBodyCapped(res, this.opts.maxResponseBytes ?? MAX_RESPONSE_BYTES, deadline);
       } catch (e) {
+        if (e instanceof KrnlError) throw e;
+        if (e instanceof BodyTooLargeError) throw new KrnlError('too_large', `${action}: ${e.message}`, 0);
         if (signal?.aborted || attempt >= maxRetries) throw new KrnlError('network', `krnl-serve unreachable: ${redactor.message(e)}`, 0);
         await sleep(backoffMs(attempt, 500, 30_000, this.opts.random), signal);
         continue;
       }
-      const text = await res.text();
-      let parsed: { result?: unknown; error?: { code?: string; message?: string } | string } = {};
-      try {
-        parsed = text ? JSON.parse(text) : {};
-      } catch {
-        // Not JSON: a proxy page, most likely. Treated by status below.
+      const envelope = parseEnvelope(raw, res.headers.get('content-type'));
+      if (!envelope) {
+        // Not krnl-serve's envelope: a proxy page or a captive portal. Retried only as a 5xx.
+        if (res.status >= 500 && attempt < maxRetries) {
+          await sleep(backoffMs(attempt, 500, 30_000, this.opts.random), signal);
+          continue;
+        }
+        throw new KrnlError('bad_response', `${action}: krnl-serve answered ${res.status} without a result or error envelope`, res.status);
       }
-      const err = typeof parsed.error === 'string' ? { code: parsed.error, message: parsed.error } : parsed.error;
-      if (res.ok && !err) return parsed.result as T;
+      const err = envelope.error;
+      if (res.ok && !err) return envelope.result as T;
 
       const message = redactor.scrub(err?.message ?? `HTTP ${res.status}`);
       const code = err?.code ?? `http_${res.status}`;
@@ -109,6 +126,35 @@ export class KrnlClient {
       throw new KrnlError(code, `${action}: ${message}`, res.status);
     }
   }
+}
+
+interface Envelope {
+  result?: unknown;
+  error?: { code?: string; message?: string };
+}
+
+/** `{ result }` or `{ error }` as JSON, or null for anything else. */
+function parseEnvelope(raw: Buffer, contentType: string | null): Envelope | null {
+  if (contentType && !/\bjson\b/i.test(contentType)) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  if ('error' in o && o.error != null) {
+    const e = o.error;
+    if (typeof e === 'string') return { error: { code: e, message: e } };
+    if (typeof e === 'object') {
+      const eo = e as Record<string, unknown>;
+      return { error: { code: typeof eo.code === 'string' ? eo.code : undefined, message: typeof eo.message === 'string' ? eo.message : undefined } };
+    }
+    return { error: {} };
+  }
+  if ('result' in o) return { result: o.result };
+  return null;
 }
 
 /** krnl-serve's 429 says "try again in Ns" rather than sending Retry-After. */

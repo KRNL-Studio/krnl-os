@@ -37,19 +37,18 @@ describe('github billing math', () => {
 
   it('projects the month from completed days, and treats a past month as complete', () => {
     const now = new Date('2026-11-11T08:00:00Z'); // 10 completed days
-    expect(projection('2026-11', now, 1000)).toEqual({ completedDays: 10, eom: 3000, complete: false });
-    expect(projection('2026-10', now, 1000)).toEqual({ completedDays: 31, eom: 1000, complete: true });
-    expect(projection('2026-11', new Date('2026-11-01T05:00:00Z'), 100).eom).toBe(3000);
+    expect(projection('2026-11', now, 1000, 1000)).toEqual({ completedDays: 10, eom: 3000, complete: false });
+    expect(projection('2026-10', now, 1000, 1000)).toEqual({ completedDays: 31, eom: 1000, complete: true });
     const m = meteredRow(cfg, '2026-11', now, [{ day: '2026-11-01', product: 'actions', usd: 10 }]);
     expect(m).toMatchObject({ key: 'metered:github:acme:2026-11', 'MTD spend': 850, 'EOM projection': 2550, Month: '2026-11' });
     expect(Object.keys(m)).not.toEqual(expect.arrayContaining(['Hard cap']));
   });
 
   it('fetches the previous month too during the first 3 days', () => {
-    expect(monthsToFetch(new Date('2026-12-01T00:30:00Z'))).toEqual(['2026-11', '2026-12']);
-    expect(monthsToFetch(new Date('2026-12-03T23:59:00Z'))).toEqual(['2026-11', '2026-12']);
-    expect(monthsToFetch(new Date('2026-12-04T00:00:00Z'))).toEqual(['2026-12']);
-    expect(monthsToFetch(new Date('2027-01-02T00:00:00Z'))).toEqual(['2026-12', '2027-01']);
+    expect(monthsToFetch(new Date('2026-12-01T00:30:00Z'), '2026-10')).toEqual(['2026-11', '2026-12']);
+    expect(monthsToFetch(new Date('2026-12-03T23:59:00Z'), '2026-10')).toEqual(['2026-11', '2026-12']);
+    expect(monthsToFetch(new Date('2026-12-04T00:00:00Z'), '2026-11')).toEqual(['2026-12']);
+    expect(monthsToFetch(new Date('2027-01-02T00:00:00Z'), '2026-11')).toEqual(['2026-12', '2027-01']);
   });
 
   it('builds user and organization paths', () => {

@@ -3,17 +3,21 @@
 // Each entry is AES-256-GCM under a key derived with HKDF-SHA256 from the master key, salted with
 // the workspace id. The entry's additional data binds it to `${workspaceId}\0${connector}/${name}`,
 // so a ciphertext copied into another workspace, or renamed to another secret, fails to decrypt.
+// Writes are serialized across processes by a lock file, so the CLI and the admin listener cannot
+// lose each other's updates.
 
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensurePrivateDir, workspaceDir, writeFileAtomic } from './fs-secure.js';
+import { ensurePrivateDir, ensurePrivateFile, readPrivateFile, withFileLock, workspaceDir, writeFileAtomic } from './fs-secure.js';
 import type { KeyProvider } from './keys.js';
 import type { Redactor } from './redact.js';
 
 export const VAULT_INFO = 'krnl-connectors-vault-v1';
 export const MIN_SECRET_LENGTH = 6;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
 
 interface Entry {
   iv: string;
@@ -49,6 +53,9 @@ function refOf(connector: string, name: string): string {
 
 export class Vault {
   readonly path: string;
+  private readonly lockPath: string;
+  private closed = false;
+
   private constructor(
     readonly workspaceId: string,
     private readonly key: Buffer,
@@ -56,25 +63,45 @@ export class Vault {
     private readonly redactor?: Redactor,
   ) {
     this.path = join(dir, 'vault.json');
+    this.lockPath = join(dir, 'vault.lock');
   }
 
   static async open(opts: { dataDir: string; workspaceId: string; keyProvider: KeyProvider; redactor?: Redactor }): Promise<Vault> {
     const dir = workspaceDir(opts.dataDir, opts.workspaceId);
     ensurePrivateDir(dir);
     const master = await opts.keyProvider.getKey();
-    const vault = new Vault(opts.workspaceId, deriveVaultKey(master, opts.workspaceId), dir, opts.redactor);
-    master.fill(0);
-    if (existsSync(vault.path) && (statSync(vault.path).mode & 0o077) !== 0) chmodSync(vault.path, 0o600);
-    // Every stored value is known to the scrubber from the start, read or not.
-    if (opts.redactor) for (const ref of vault.refs()) opts.redactor.add(vault.decrypt(ref, vault.read().entries[ref]!));
+    let vault: Vault;
+    try {
+      vault = new Vault(opts.workspaceId, deriveVaultKey(master, opts.workspaceId), dir, opts.redactor);
+    } finally {
+      master.fill(0);
+    }
+    try {
+      if (existsSync(vault.path)) ensurePrivateFile(vault.path);
+      // Every stored value is known to the scrubber from the start, read or not.
+      if (opts.redactor) {
+        const file = vault.read();
+        for (const ref of Object.keys(file.entries)) opts.redactor.add(vault.decrypt(ref, file.entries[ref]!));
+      }
+    } catch (e) {
+      vault.close();
+      throw e;
+    }
     return vault;
   }
 
+  /** Forgets the derived key. The vault cannot be used afterwards. */
+  close(): void {
+    this.key.fill(0);
+    this.closed = true;
+  }
+
   private read(): VaultFile {
+    if (this.closed) throw new VaultError('The vault is closed');
     if (!existsSync(this.path)) return { version: 1, workspaceId: this.workspaceId, entries: {} };
     let parsed: VaultFile;
     try {
-      parsed = JSON.parse(readFileSync(this.path, 'utf8')) as VaultFile;
+      parsed = JSON.parse(readPrivateFile(this.path).toString('utf8')) as VaultFile;
     } catch {
       throw new VaultError('The vault file is unreadable');
     }
@@ -87,23 +114,39 @@ export class Vault {
   }
 
   private decrypt(ref: string, e: Entry): string {
+    const fail = () => new VaultError(`Secret ${ref} cannot be decrypted in this workspace`);
+    if (!e || typeof e.iv !== 'string' || typeof e.ct !== 'string' || typeof e.tag !== 'string') throw fail();
+    const iv = Buffer.from(e.iv, 'base64');
+    const tag = Buffer.from(e.tag, 'base64');
+    if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) throw fail();
     try {
-      const d = createDecipheriv('aes-256-gcm', this.key, Buffer.from(e.iv, 'base64'));
+      const d = createDecipheriv('aes-256-gcm', this.key, iv, { authTagLength: TAG_BYTES });
       d.setAAD(aadOf(this.workspaceId, ref));
-      d.setAuthTag(Buffer.from(e.tag, 'base64'));
+      d.setAuthTag(tag);
       return Buffer.concat([d.update(Buffer.from(e.ct, 'base64')), d.final()]).toString('utf8');
     } catch {
       // Never say more: the cause is a wrong key, another workspace's entry, or tampering.
-      throw new VaultError(`Secret ${ref} cannot be decrypted in this workspace`);
+      throw fail();
     }
   }
 
   private encrypt(ref: string, value: string): Entry {
-    const iv = randomBytes(12);
-    const c = createCipheriv('aes-256-gcm', this.key, iv);
+    const iv = randomBytes(IV_BYTES);
+    const c = createCipheriv('aes-256-gcm', this.key, iv, { authTagLength: TAG_BYTES });
     c.setAAD(aadOf(this.workspaceId, ref));
     const ct = Buffer.concat([c.update(value, 'utf8'), c.final()]);
     return { iv: iv.toString('base64'), ct: ct.toString('base64'), tag: c.getAuthTag().toString('base64'), updatedAt: new Date().toISOString() };
+  }
+
+  /** Read-modify-write under the cross-process lock. */
+  private mutate<T>(fn: (file: VaultFile) => T): Promise<T> {
+    return withFileLock(this.lockPath, () => {
+      const file = this.read();
+      const out = fn(file);
+      file.workspaceId = this.workspaceId;
+      this.write(file);
+      return out;
+    });
   }
 
   refs(): string[] {
@@ -129,18 +172,18 @@ export class Vault {
     if (value.length < MIN_SECRET_LENGTH) throw new VaultError(`A secret must be at least ${MIN_SECRET_LENGTH} characters`);
     const ref = refOf(connector, name);
     this.redactor?.add(value);
-    const file = this.read();
-    file.workspaceId = this.workspaceId;
-    file.entries[ref] = this.encrypt(ref, value);
-    this.write(file);
+    const entry = this.encrypt(ref, value);
+    await this.mutate((file) => {
+      file.entries[ref] = entry;
+    });
   }
 
   async delete(connector: string, name: string): Promise<boolean> {
     const ref = refOf(connector, name);
-    const file = this.read();
-    if (!(ref in file.entries)) return false;
-    delete file.entries[ref];
-    this.write(file);
-    return true;
+    return this.mutate((file) => {
+      if (!(ref in file.entries)) return false;
+      delete file.entries[ref];
+      return true;
+    });
   }
 }

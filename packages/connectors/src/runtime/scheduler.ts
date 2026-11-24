@@ -28,6 +28,10 @@ export interface SchedulerOptions {
   sleep?: Sleep;
   /** Called after a tick that ran something, with what it ran. */
   afterRuns?(ran: ScheduledStream[]): Promise<void> | void;
+  /** Called at the start of every tick with the time, to repair timestamps a backward clock left in the future. */
+  reconcile?(now: Date): void;
+  /** Aborting it stops ticking and cuts short wake delays. */
+  signal?: AbortSignal;
   onError?(e: unknown): void;
 }
 
@@ -36,6 +40,7 @@ export class Scheduler {
   private readonly opts: SchedulerOptions;
   private readonly clock: Clock;
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly ticks = new Set<Promise<unknown>>();
   private lastTickAt: number | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
@@ -64,9 +69,23 @@ export class Scheduler {
     return Math.round(j[0] + r * (j[1] - j[0]));
   }
 
-  /** One pass: runs every due stream once, and resolves when those runs finish. */
-  async tick(): Promise<ScheduledStream[]> {
+  /** One pass: runs every due stream once, and resolves when those runs (and afterRuns) finish. */
+  tick(): Promise<ScheduledStream[]> {
+    const p = this.tickOnce();
+    this.ticks.add(p);
+    const done = () => this.ticks.delete(p);
+    p.then(done, done);
+    return p;
+  }
+
+  private async tickOnce(): Promise<ScheduledStream[]> {
+    if (this.opts.signal?.aborted) return [];
     const now = this.clock.now();
+    try {
+      this.opts.reconcile?.(now);
+    } catch (e) {
+      this.opts.onError?.(e);
+    }
     const t = now.getTime();
     const woke = this.lastTickAt !== null && t - this.lastTickAt > (this.opts.wakeThresholdMs ?? this.tickMs * 3);
     this.lastTickAt = t;
@@ -82,10 +101,19 @@ export class Scheduler {
     try {
       if (woke) {
         const ms = this.wakeDelay();
-        if (ms > 0) await (this.opts.sleep ?? realSleep)(ms);
+        if (ms > 0) await (this.opts.sleep ?? realSleep)(ms, this.opts.signal);
       }
+    } catch {
+      // Shut down during the wake delay: run nothing.
+      for (const s of due) if (this.inFlight.get(keyOf(s)) === gate) this.inFlight.delete(keyOf(s));
+      release();
+      return [];
     } finally {
       release();
+    }
+    if (this.opts.signal?.aborted) {
+      for (const s of due) if (this.inFlight.get(keyOf(s)) === gate) this.inFlight.delete(keyOf(s));
+      return [];
     }
     await Promise.all(due.map((s) => this.launch(s)));
     try {
@@ -123,12 +151,12 @@ export class Scheduler {
     loop();
   }
 
-  /** Stops ticking and waits for runs already started. */
+  /** Stops ticking and waits for every tick already started — its runs and its afterRuns. */
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    await Promise.allSettled([...this.inFlight.values()]);
+    await Promise.allSettled([...this.ticks, ...this.inFlight.values()]);
   }
 }
 

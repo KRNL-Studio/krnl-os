@@ -5,9 +5,16 @@
 //   renewal:<rowId>:<renewsOn>              a fixed subscription renews within 3 days (or renewed
 //                                           while the machine was asleep and nobody was told)
 //   spike:<provider>:<account>:<day>        a completed day's spend above max(2 × trailing 7-day
-//                                           mean, spikeFloor)
-//   cap:<provider|total>:<YYYY-MM>:<80|100> month-to-date or projected spend at 80% / 100% of a
-//                                           provider's Hard cap, or of the total monthly cap
+//                                           mean, spikeFloor); the last 3 completed days are always
+//                                           rechecked, so a day whose usage lands late still alerts
+//   cap:<provider>:<account>:<YYYY-MM>:<80|100>
+//                                           a metered row's MTD or projected spend at 80% / 100% of
+//                                           its own Hard cap (one account's headroom never hides
+//                                           another's breach)
+//   cap:total:<YYYY-MM>:<80|100>            all spend in the month against the total monthly cap
+//
+// Every amount is converted to the base currency (`currency`, INR by default) before it is summed
+// or compared, using `usdToInrRate` and `rates`; rows in a currency with no rate are left out.
 
 import { defineConnector, type Alert, type Row } from '../sdk.js';
 import { addDays, dayIn, dayOfCell, daysBetween, monthOf } from '../runtime/dates.js';
@@ -23,6 +30,18 @@ export interface BurnAlertsConfig {
   renewalDays: number;
   /** How far back a run after a long sleep looks for renewals and spikes nobody was told about. */
   catchUpDays: number;
+  /** Completed days always rechecked for spikes, for usage that is reported late. */
+  recheckDays: number;
+  /** Units of the base currency per unit of another currency, e.g. `{ USD: 85 }`. */
+  rates: Record<string, number>;
+}
+
+/** `amount` in `currency`, as the base currency; null when there is no rate for it. */
+export function toBase(amount: number, currency: unknown, cfg: Pick<BurnAlertsConfig, 'currency' | 'rates'>): number | null {
+  const c = text(currency).trim().toUpperCase();
+  if (!c || c === cfg.currency) return amount;
+  const rate = cfg.rates[c];
+  return rate ? amount * rate : null;
 }
 
 export function parseBurnAlertsConfig(input: unknown): BurnAlertsConfig {
@@ -38,13 +57,25 @@ export function parseBurnAlertsConfig(input: unknown): BurnAlertsConfig {
   } catch {
     throw new Error('burn-alerts: timeZone is not a known time zone');
   }
+  const currency = typeof o.currency === 'string' ? o.currency.toUpperCase() : 'INR';
+  const rates: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj(o.rates, 'burn-alerts rates'))) {
+    if (typeof v !== 'number' || !(v > 0)) throw new Error(`burn-alerts: rates.${k} must be a positive number`);
+    rates[k.toUpperCase()] = v;
+  }
+  if (o.usdToInrRate !== undefined) {
+    if (typeof o.usdToInrRate !== 'number' || !(o.usdToInrRate > 0)) throw new Error('burn-alerts: usdToInrRate must be a positive number');
+    if (currency === 'INR') rates.USD = o.usdToInrRate;
+  }
   return {
     timeZone,
-    currency: typeof o.currency === 'string' ? o.currency.toUpperCase() : 'INR',
+    currency,
     spikeFloor: positive(o.spikeFloor, 1000, 'spikeFloor'),
     totalCap: positive(o.totalCap, 300_000, 'totalCap'),
     renewalDays: positive(o.renewalDays, 3, 'renewalDays'),
     catchUpDays: positive(o.catchUpDays, 7, 'catchUpDays'),
+    recheckDays: positive(o.recheckDays, 3, 'recheckDays'),
+    rates,
   };
 }
 
@@ -79,7 +110,8 @@ export function spikeAlerts(rows: Row[], today: string, fromDay: string, cfg: Bu
   const byAccount = new Map<string, { provider: string; account: string; days: Map<string, number> }>();
   for (const r of rows) {
     const day = dayOfCell(r.Date, cfg.timeZone);
-    const amount = num(r.Amount);
+    const raw = num(r.Amount);
+    const amount = raw === null ? null : toBase(raw, r.Currency, cfg);
     if (!day || amount === null) continue;
     const provider = text(r.Provider) || 'unknown';
     const account = text(r.Account) || 'default';
@@ -109,8 +141,9 @@ export function spikeAlerts(rows: Row[], today: string, fromDay: string, cfg: Bu
   return out;
 }
 
-function monthlyCost(r: Row): number {
-  const amount = num(r.Amount);
+function monthlyCost(r: Row, cfg: BurnAlertsConfig): number {
+  const raw = num(r.Amount);
+  const amount = raw === null ? null : toBase(raw, r.Currency, cfg);
   if (amount === null) return 0;
   const cycle = text(r.Billing ?? r.Cycle ?? r.Interval).toLowerCase();
   if (/year|annual/.test(cycle)) return amount / 12;
@@ -133,32 +166,29 @@ function capAlert(scope: string, label: string, month: string, mtd: number, eom:
   };
 }
 
-/** Per-provider caps (each metered row's Hard cap) and the total monthly cap. */
+/** Each metered row against its own Hard cap, and the total monthly cap. */
 export function capAlerts(metered: Row[], subscriptions: Row[], month: string, cfg: BurnAlertsConfig): Alert[] {
-  const rows = metered.filter((r) => text(r.Month) === month);
-  const providers = new Map<string, { label: string; mtd: number; eom: number; cap: number }>();
+  const out: Alert[] = [];
   let totalMtd = 0;
   let totalEom = 0;
-  for (const r of rows) {
-    const mtd = num(r['MTD spend']) ?? 0;
-    const eom = Math.max(mtd, num(r['EOM projection']) ?? mtd);
+  for (const r of metered.filter((r) => text(r.Month) === month)) {
+    const conv = (v: unknown) => {
+      const n = num(v);
+      return n === null ? null : toBase(n, r.Currency, cfg);
+    };
+    const mtd = conv(r['MTD spend']);
+    if (mtd === null) continue; // no spend, or no rate for its currency
+    const eom = Math.max(mtd, conv(r['EOM projection']) ?? mtd);
     totalMtd += mtd;
     totalEom += eom;
-    const cap = num(r['Hard cap']);
+    const cap = conv(r['Hard cap']);
     if (cap === null || cap <= 0) continue;
-    const label = text(r.Provider) || 'unknown';
-    const p = providers.get(slug(label)) ?? { label, mtd: 0, eom: 0, cap: 0 };
-    p.mtd += mtd;
-    p.eom += eom;
-    p.cap += cap;
-    providers.set(slug(label), p);
-  }
-  const fixed = subscriptions.filter((r) => !cancelled(r)).reduce((s, r) => s + monthlyCost(r), 0);
-  const out: Alert[] = [];
-  for (const [scope, p] of providers) {
-    const a = capAlert(scope, p.label, month, p.mtd, p.eom, p.cap, cfg.currency);
+    const provider = text(r.Provider) || 'unknown';
+    const account = text(r.Account) || 'default';
+    const a = capAlert(`${slug(provider)}:${slug(account)}`, `${provider} (${account})`, month, mtd, eom, cap, cfg.currency);
     if (a) out.push(a);
   }
+  const fixed = subscriptions.filter((r) => !cancelled(r)).reduce((s, r) => s + monthlyCost(r, cfg), 0);
   const total = capAlert('total', 'Total monthly spend', month, totalMtd + fixed, totalEom + fixed, cfg.totalCap, cfg.currency);
   if (total) out.push(total);
   return out;
@@ -181,6 +211,9 @@ export const burnAlertsConnector = defineConnector<BurnAlertsConfig>({
         const yesterday = addDays(today, -1);
         let fromDay = lastRunDay && daysBetween(lastRunDay, yesterday) >= 0 ? lastRunDay : yesterday;
         if (daysBetween(fromDay, yesterday) > cfg.catchUpDays) fromDay = addDays(yesterday, -cfg.catchUpDays);
+        // A run before the day's usage landed must not miss its spike: recheck the last few days too.
+        const recheckFrom = addDays(today, -Math.max(1, cfg.recheckDays));
+        if (daysBetween(recheckFrom, fromDay) > 0) fromDay = recheckFrom;
 
         const [subscriptions, expenses, metered] = await Promise.all([ctx.query('subscriptions'), ctx.query('expenses'), ctx.query('metered')]);
         const alerts = [

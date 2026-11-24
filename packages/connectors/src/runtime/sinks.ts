@@ -8,8 +8,41 @@ import type { Logger } from './redact.js';
 import type { StateStore } from './state.js';
 
 export const SYNC_KEY = 'Sync key';
-/** Columns people own. A connector never writes them, whatever it sends. */
+/** Columns people own. A connector never writes them, whatever it sends — by name in any case, or by property id. */
 export const USER_OWNED = Object.freeze(['Decision', 'Owner', 'Hard cap']);
+const normalize = (col: string) => col.trim().replace(/\s+/g, ' ').toLowerCase();
+const OWNED = new Set(USER_OWNED.map(normalize));
+
+export class AckError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AckError';
+  }
+}
+
+/** A db_rows_add acknowledgement for `sent` rows, or AckError. */
+export function checkRowsAck(r: unknown, sent: number): { added: number; updated: number } {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) throw new AckError('db_rows_add did not acknowledge the rows');
+  const o = r as Record<string, unknown>;
+  const added = o.added;
+  if (typeof added !== 'number' || !Number.isInteger(added) || added < 0 || added > sent) throw new AckError('db_rows_add acknowledged an impossible count');
+  if (!Array.isArray(o.ids) || o.ids.length !== sent || !o.ids.every((id) => typeof id === 'string' && id.length > 0)) {
+    throw new AckError(`db_rows_add acknowledged ${Array.isArray(o.ids) ? o.ids.length : 0} of ${sent} rows`);
+  }
+  const updated = o.updated === undefined ? sent - added : o.updated;
+  if (typeof updated !== 'number' || !Number.isInteger(updated) || updated !== sent - added) throw new AckError('db_rows_add acknowledged an impossible count');
+  return { added, updated };
+}
+
+/** A post acknowledgement: a message id, or `deduped: true`. */
+export function checkPostAck(r: unknown): { id: string | null; deduped: boolean } {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) throw new AckError('post did not acknowledge the alert');
+  const o = r as Record<string, unknown>;
+  const id = typeof o.id === 'string' && o.id.length > 0 ? o.id : null;
+  if (o.deduped === true) return { id, deduped: true };
+  if (!id) throw new AckError('post did not return a message id');
+  return { id, deduped: false };
+}
 export const ROWS_PER_CALL = 500;
 const QUERY_PAGE = 200;
 const QUERY_MAX = 10_000;
@@ -52,6 +85,8 @@ function matches(row: Row, filter: Record<string, unknown> | undefined): boolean
 }
 
 export class KrnlSinks {
+  private ownedIds = new Map<string, Promise<Set<string>>>();
+
   constructor(
     private readonly client: KrnlClient,
     private bindings: Bindings,
@@ -61,6 +96,27 @@ export class KrnlSinks {
 
   setBindings(b: Bindings): void {
     this.bindings = { ...b };
+    this.ownedIds.clear();
+  }
+
+  /** Property ids of the user-owned columns in a target's schema (empty if the schema is unreadable). */
+  private protectedIds(target: string, database: string, signal?: AbortSignal): Promise<Set<string>> {
+    let p = this.ownedIds.get(target);
+    if (!p) {
+      p = this.client
+        .call<{ properties?: unknown; schema?: { properties?: unknown } }>('db_schema', { database }, signal)
+        .then((r) => {
+          const props = (Array.isArray(r?.properties) ? r.properties : Array.isArray(r?.schema?.properties) ? r.schema.properties : []) as Array<Record<string, unknown>>;
+          return new Set(props.filter((x) => typeof x?.name === 'string' && OWNED.has(normalize(x.name))).map((x) => String(x.id)));
+        })
+        .catch((e) => {
+          this.ownedIds.delete(target);
+          this.opts.logger.log('warn', 'Could not read the target schema; protecting user-owned columns by name only', { target, error: String((e as Error)?.message ?? e) });
+          return new Set<string>();
+        });
+      this.ownedIds.set(target, p);
+    }
+    return p;
   }
 
   databaseFor(target: string): string {
@@ -71,12 +127,13 @@ export class KrnlSinks {
 
   async upsert(target: string, rows: Array<{ key: string } & Record<string, unknown>>, signal?: AbortSignal): Promise<{ created: number; updated: number }> {
     const database = this.databaseFor(target);
+    const ownedIds = await this.protectedIds(target, database, signal);
     const shaped = rows.map((r) => {
       if (typeof r.key !== 'string' || r.key.length === 0 || r.key.length > 500) throw new Error('Every row needs a key');
       const out: Record<string, Cell> = { [SYNC_KEY]: r.key };
       for (const [col, v] of Object.entries(r)) {
-        if (col === 'key' || col === SYNC_KEY) continue;
-        if (USER_OWNED.includes(col)) {
+        if (col === 'key' || normalize(col) === normalize(SYNC_KEY)) continue;
+        if (OWNED.has(normalize(col)) || ownedIds.has(col)) {
           this.opts.logger.log('warn', 'Dropped a user-owned column a connector tried to write', { target, column: col });
           continue;
         }
@@ -90,14 +147,11 @@ export class KrnlSinks {
     let updated = 0;
     for (let i = 0; i < shaped.length; i += ROWS_PER_CALL) {
       const chunk = shaped.slice(i, i + ROWS_PER_CALL);
-      const r = await this.client.call<{ added?: number; updated?: number; ids?: unknown[] }>(
-        'db_rows_add',
-        { database, rows: chunk, key_property: SYNC_KEY },
-        signal,
-      );
-      const added = Number(r?.added ?? 0);
-      created += added;
-      updated += Number(r?.updated ?? chunk.length - added);
+      const r = await this.client.call('db_rows_add', { database, rows: chunk, key_property: SYNC_KEY }, signal);
+      // Nothing counts as written — and no cursor moves — until the acknowledgement adds up.
+      const ack = checkRowsAck(r, chunk.length);
+      created += ack.added;
+      updated += ack.updated;
     }
     return { created, updated };
   }
@@ -134,9 +188,9 @@ export class KrnlSinks {
     };
     if (this.opts.owner) args.to = this.opts.owner;
     if (this.opts.project) args.project = this.opts.project;
-    const r = await this.client.call<{ id?: string; deduped?: boolean }>('post', args, signal);
-    this.state.recordAlert(alert.key, r?.id ? String(r.id) : null, at);
-    return { created: r?.deduped !== true };
+    const ack = checkPostAck(await this.client.call('post', args, signal));
+    this.state.recordAlert(alert.key, ack.id, at);
+    return { created: !ack.deduped };
   }
 
   async checkin(doing: string): Promise<void> {

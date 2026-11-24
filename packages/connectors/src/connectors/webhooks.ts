@@ -7,17 +7,26 @@
 //                  (SHA-1, or SHA-256 when the hex is 64 long); the payload carries currentSpend,
 //                  budgetAmount and teamId, in US dollars.
 //   generic      — any sender: the signature header, algorithm, encoding and optional prefix
-//                  (`sha256=`) are configured, and dot-paths say where provider, account, mtd, cap
-//                  and month are in the JSON.
+//                  (`sha256=`) are configured, and dot-paths say where provider, account, mtd, cap,
+//                  month (or a timestamp) and the event id are in the JSON.
+//
+// Identity: the sender's delivery id (a configured header, or the standard `webhook-id`) when
+// there is one; otherwise a hash of the body scoped to the billing month it was received in, so the
+// same threshold payload in a later billing cycle is a new event, while a redelivery is not.
+// The billing month comes from the payload when it says, else from when the event was received
+// (`ctx.now` in a handler) — never from when it happens to be processed. An event older than the
+// newest one already applied to a row is ignored, so retries cannot roll spend back.
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { defineConnector, type Cell, type Connector, type RawRequest, type WebhookHandler } from '../sdk.js';
+import { defineConnector, type Cell, type Connector, type RawRequest, type SyncContext, type WebhookHandler } from '../sdk.js';
 import { dotPath, num, obj, round2, slug } from './util.js';
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 interface Common {
   id: string;
+  /** A header carrying the sender's own delivery id. */
+  eventIdHeader?: string;
   /** Vault name of the signing secret under `webhooks/`. Defaults to the endpoint id. */
   secret: string;
   currency: string;
@@ -38,7 +47,7 @@ export interface GenericEndpoint extends Common {
   prefix?: string;
   provider?: string;
   account?: string;
-  paths: { provider?: string; account?: string; mtd: string; cap?: string; month?: string; eventId?: string };
+  paths: { provider?: string; account?: string; mtd: string; cap?: string; month?: string; timestamp?: string; eventId?: string };
 }
 
 export type Endpoint = VercelEndpoint | GenericEndpoint;
@@ -57,7 +66,13 @@ function parseEndpoint(input: unknown): Endpoint {
   const currency = typeof o.currency === 'string' ? o.currency.toUpperCase() : 'INR';
   const rate = o.usdToInrRate ?? o.rate ?? (currency === 'USD' ? 1 : undefined);
   if (typeof rate !== 'number' || !(rate > 0)) throw new Error(`webhooks: endpoint ${id} needs a positive usdToInrRate (or rate)`);
-  const common = { id, secret: o.secret === undefined ? id : str(o.secret, `secret of ${id}`, ID), currency, rate };
+  const common = {
+    id,
+    secret: o.secret === undefined ? id : str(o.secret, `secret of ${id}`, ID),
+    currency,
+    rate,
+    eventIdHeader: o.eventIdHeader === undefined ? undefined : str(o.eventIdHeader, `eventIdHeader of ${id}`, /^[A-Za-z0-9-]+$/).toLowerCase(),
+  };
   if (o.preset === 'vercel-spend') {
     return { ...common, preset: 'vercel-spend', account: o.account === undefined ? undefined : str(o.account, `account of ${id}`) };
   }
@@ -77,7 +92,15 @@ function parseEndpoint(input: unknown): Endpoint {
       prefix: o.prefix === undefined ? undefined : str(o.prefix, `prefix of ${id}`),
       provider: o.provider === undefined ? undefined : str(o.provider, `provider of ${id}`),
       account: o.account === undefined ? undefined : str(o.account, `account of ${id}`),
-      paths: { provider: path('provider'), account: path('account'), mtd: str(p.mtd, `paths.mtd of ${id}`), cap: path('cap'), month: path('month'), eventId: path('eventId') },
+      paths: {
+        provider: path('provider'),
+        account: path('account'),
+        mtd: str(p.mtd, `paths.mtd of ${id}`),
+        cap: path('cap'),
+        month: path('month'),
+        timestamp: path('timestamp'),
+        eventId: path('eventId'),
+      },
     };
   }
   throw new Error(`webhooks: endpoint ${id} needs preset 'vercel-spend' or 'generic'`);
@@ -107,9 +130,46 @@ function decodeSig(value: string, encoding: 'hex' | 'base64'): Buffer | null {
   return /^[A-Za-z0-9+/=_-]+$/.test(v) ? Buffer.from(v, v.includes('-') || v.includes('_') ? 'base64url' : 'base64') : null;
 }
 
-const bodyHash = (req: RawRequest) => `sha256:${createHash('sha256').update(req.rawBody).digest('hex')}`;
-
 const thisMonth = (now: Date) => now.toISOString().slice(0, 7);
+
+/** The body's hash, scoped to the month it was received in. */
+const bodyHash = (req: RawRequest) => `body:${thisMonth(req.receivedAt)}:${createHash('sha256').update(req.rawBody).digest('hex')}`;
+
+/** The sender's delivery id from a configured header or the standard `webhook-id`, if any. */
+function deliveryId(ep: Common, req: RawRequest): string | null {
+  for (const h of [ep.eventIdHeader, 'webhook-id']) {
+    const v = h ? req.headers[h]?.trim() : undefined;
+    if (v && v.length <= 200) return `hdr:${v}`;
+  }
+  return null;
+}
+
+/** A time from a payload field: ISO text, or epoch seconds / milliseconds. */
+function timeOf(v: unknown): Date | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return new Date(v < 1e12 ? v * 1000 : v);
+  if (typeof v === 'string' && v.trim()) {
+    const t = Date.parse(v);
+    if (!Number.isNaN(t)) return new Date(t);
+    if (/^\d+$/.test(v.trim())) return timeOf(Number(v));
+  }
+  return null;
+}
+
+/**
+ * Upserts `row` unless an event newer than `eventAt` was already applied to it. The newest applied
+ * event time is kept in the endpoint's cursor, per row key.
+ */
+async function upsertMonotonic(ctx: SyncContext<WebhooksConfig>, row: { key: string } & Record<string, Cell>, eventAt: Date): Promise<boolean> {
+  const cursorKey = `last:${row.key}`;
+  const last = await ctx.cursor.get<string>(cursorKey);
+  if (last && Date.parse(last) > eventAt.getTime()) {
+    ctx.log('Ignored an out-of-order webhook event older than one already applied', { key: row.key });
+    return false;
+  }
+  await ctx.rows('metered').upsert([row]);
+  ctx.cursor.set(eventAt.toISOString(), cursorKey);
+  return true;
+}
 
 export function meteredFromSpend(
   ep: Common,
@@ -142,16 +202,20 @@ export function vercelSpendHandler(ep: VercelEndpoint): WebhookHandler<WebhooksC
       const expected = createHmac(algorithm, await secret(ep.secret)).update(req.rawBody).digest();
       return sameSignature(expected, received);
     },
-    eventId: bodyHash,
+    eventId: (req) => deliveryId(ep, req) ?? bodyHash(req),
     async handle(event, ctx) {
       const root = obj(event, 'Vercel payload');
       const p = root.payload && typeof root.payload === 'object' ? (root.payload as Record<string, unknown>) : root;
       const mtd = num(p.currentSpend);
-      if (mtd === null) throw new Error('Vercel spend payload has no currentSpend');
+      if (mtd === null) {
+        // End-of-cycle notices (and anything else without a spend) carry nothing to record. They are
+        // acknowledged, not retried.
+        ctx.log('Vercel event without currentSpend: nothing to record', { endpoint: ep.id, type: typeof root.type === 'string' ? root.type.slice(0, 40) : null });
+        return;
+      }
       const account = ep.account ?? (typeof p.teamId === 'string' && p.teamId ? p.teamId : 'default');
       const row = meteredFromSpend(ep, ctx.now, { provider: 'Vercel', account, mtd, cap: num(p.budgetAmount) });
-      await ctx.rows('metered').upsert([row]);
-      ctx.log('Recorded Vercel spend', { endpoint: ep.id, account, threshold: num(p.thresholdPercent) });
+      if (await upsertMonotonic(ctx, row, ctx.now)) ctx.log('Recorded Vercel spend', { endpoint: ep.id, account, threshold: num(p.thresholdPercent) });
     },
   };
 }
@@ -171,6 +235,8 @@ export function genericHandler(ep: GenericEndpoint): WebhookHandler<WebhooksConf
       return sameSignature(expected, received);
     },
     eventId(req) {
+      const header = deliveryId(ep, req);
+      if (header) return header;
       if (ep.paths.eventId) {
         const v = dotPath(JSON.parse(req.rawBody.toString('utf8')), ep.paths.eventId);
         if ((typeof v === 'string' && v) || typeof v === 'number') return `id:${String(v).slice(0, 200)}`;
@@ -184,10 +250,11 @@ export function genericHandler(ep: GenericEndpoint): WebhookHandler<WebhooksConf
       const words = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 100) : undefined);
       const provider = words(read(ep.paths.provider)) ?? ep.provider ?? 'generic';
       const account = words(read(ep.paths.account)) ?? ep.account ?? 'default';
+      const eventAt = timeOf(read(ep.paths.timestamp)) ?? ctx.now;
       const month = words(read(ep.paths.month)) ?? null;
-      const row = meteredFromSpend(ep, ctx.now, { provider, account, mtd, cap: ep.paths.cap ? num(read(ep.paths.cap)) : null, month });
-      await ctx.rows('metered').upsert([row]);
-      ctx.log('Recorded webhook spend', { endpoint: ep.id, provider, account });
+      const row = meteredFromSpend(ep, eventAt, { provider, account, mtd, cap: ep.paths.cap ? num(read(ep.paths.cap)) : null, month });
+      row['Last synced'] = ctx.now.toISOString();
+      if (await upsertMonotonic(ctx, row, eventAt)) ctx.log('Recorded webhook spend', { endpoint: ep.id, provider, account });
     },
   };
 }

@@ -6,6 +6,7 @@ import type { SidecarConfig } from '../../src/runtime/config.js';
 import { WORKSPACE_KEY_REF } from '../../src/runtime/config.js';
 import type { Faults } from '../../src/runtime/context.js';
 import { envKeyProvider } from '../../src/runtime/keys.js';
+import type { Resolver } from '../../src/runtime/egress.js';
 import { Redactor } from '../../src/runtime/redact.js';
 import { Sidecar } from '../../src/runtime/sidecar.js';
 import { Vault } from '../../src/runtime/vault.js';
@@ -47,6 +48,8 @@ export async function openSidecar(opts: {
   config?: Partial<SidecarConfig>;
   wakeJitterMs?: number | [number, number];
   sleep?: (ms: number) => Promise<void>;
+  egressResolve?: Resolver;
+  adminToken?: string;
 }): Promise<Harness> {
   const workspaceId = opts.workspaceId ?? 'ws_test';
   const vault = await seedVault(opts.dataDir, workspaceId, {});
@@ -61,6 +64,9 @@ export async function openSidecar(opts: {
     clock: opts.clock,
     logSink: (l) => logs.push(l),
     egressFetch: opts.egressFetch,
+    // Fake hosts resolve to a public documentation-free address; the address check still runs.
+    egressResolve: opts.egressResolve ?? (async () => [{ address: '93.184.216.34', family: 4 }]),
+    adminToken: opts.adminToken,
     registry: opts.registry,
     faults: opts.faults,
     wakeJitterMs: opts.wakeJitterMs ?? 0,

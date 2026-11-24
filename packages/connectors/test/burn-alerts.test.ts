@@ -66,11 +66,11 @@ describe('caps', () => {
   it('warns at 80% and is critical at 100% of a provider cap, on MTD or projection', () => {
     const alerts = capAlerts([metered('GitHub', 500, 820, 1000), metered('Vercel', 1000, 1500, 1000), metered('AWS', 100, 200, 1000), metered('Old', 5000, 5000, 1000, '2026-10')], [], month, cfg);
     expect(alerts.map((a) => [a.key, a.severity])).toEqual([
-      ['cap:github:2026-11:80', 'warn'],
-      ['cap:vercel:2026-11:100', 'critical'],
+      ['cap:github:default:2026-11:80', 'warn'],
+      ['cap:vercel:default:2026-11:100', 'critical'],
     ]);
-    expect(alerts[0]!.title).toBe('GitHub is projected to reach 80% of its cap for 2026-11');
-    expect(alerts[1]!.title).toBe('Vercel is at its cap for 2026-11');
+    expect(alerts[0]!.title).toBe('GitHub (default) is projected to reach 80% of its cap for 2026-11');
+    expect(alerts[1]!.title).toBe('Vercel (default) is at its cap for 2026-11');
   });
 
   it('checks the total — metered plus monthly fixed subscriptions — against the total cap', () => {

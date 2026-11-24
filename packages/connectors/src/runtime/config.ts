@@ -5,6 +5,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ensurePrivateDir, workspaceDir, writeFileAtomic } from './fs-secure.js';
 
+/** The largest webhook body accepted, and the smallest cap that may be configured. */
+export const MAX_WEBHOOK_BODY = 256 * 1024;
+export const MIN_WEBHOOK_BODY = 1024;
+
 export const WORKSPACE_KEY_REF = { connector: 'krnl', name: 'workspace-key' } as const;
 /** No connector may use this id: its vault namespace holds the sidecar's own credentials. */
 export const RESERVED_CONNECTOR_ID = 'krnl';
@@ -26,6 +30,7 @@ export interface SidecarConfig {
   /** Explicit database ids by target; otherwise burn-tracker@v1 is installed (idempotently). */
   targets?: Record<string, string>;
   connectors: Record<string, ConnectorEntry>;
+  /** maxBodyBytes is clamped to [1 KiB, 256 KiB]. */
   webhook?: { host?: string; port?: number; maxBodyBytes?: number };
   admin?: { port?: number; secretsWrite?: boolean };
   /** Plain HTTP to loopback hosts from connectors — tests and explicit local setups only. */
@@ -44,9 +49,17 @@ export function parseConfig(raw: unknown): SidecarConfig {
     if (v === undefined) return;
     if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 65535) throw new Error(`${what} must be a port number`);
   };
-  port((c.webhook as Record<string, unknown> | undefined)?.port, 'webhook.port');
+  const webhook = { ...((c.webhook ?? {}) as Record<string, unknown>) };
+  port(webhook.port, 'webhook.port');
   port((c.admin as Record<string, unknown> | undefined)?.port, 'admin.port');
-  return { ...(c as unknown as SidecarConfig), connectors };
+  if (webhook.maxBodyBytes !== undefined) {
+    const n = webhook.maxBodyBytes;
+    if (typeof n !== 'number' || !Number.isInteger(n)) throw new Error('webhook.maxBodyBytes must be a whole number of bytes');
+    webhook.maxBodyBytes = Math.min(MAX_WEBHOOK_BODY, Math.max(MIN_WEBHOOK_BODY, n));
+  }
+  const out = { ...(c as unknown as SidecarConfig), connectors };
+  if (c.webhook !== undefined) out.webhook = webhook as SidecarConfig['webhook'];
+  return out;
 }
 
 export const configPath = (dataDir: string, workspaceId: string) => join(workspaceDir(dataDir, workspaceId), 'config.json');

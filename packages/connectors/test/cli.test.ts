@@ -53,12 +53,12 @@ describe('secret set', () => {
 
   it('refuses undeclared names, unknown connectors, empty and multi-line values', async () => {
     const cases: Array<[string[], string, string]> = [
-      [['secret', 'set', 'github', 'token'], 'x-value-123', 'has no secret named "token" (it has: pat)'],
+      [['secret', 'set', 'github', 'token'], 'x-value-123', 'That connector has no secret by that name (it has: pat)'],
       [['secret', 'set', 'nope', 'pat'], 'x-value-123', 'Unknown connector'],
       [['secret', 'set', 'github', 'pat'], '', 'No value was given'],
       [['secret', 'set', 'github', 'pat'], '\n', 'No value was given'],
       [['secret', 'set', 'github', 'pat'], 'line-one\nline-two\n', 'single line'],
-      [['secret', 'set', 'burn-alerts', 'anything'], 'x-value-123', 'has no secret named'],
+      [['secret', 'set', 'burn-alerts', 'anything'], 'x-value-123', 'has no secret by that name (it uses none)'],
       [['secret', 'get', 'github', 'pat'], '', 'Usage: secret set'],
     ];
     for (const [argv, stdin, message] of cases) {
@@ -118,6 +118,11 @@ describe('link, status and sync', () => {
     expect(JSON.parse(y.text())).toEqual([{ connector: 'burn-alerts', stream: 'daily', ok: true, consecutiveFailures: 0 }]);
     expect(krnl.checkins.at(-1)).toBe('Connectors: 1 connector healthy');
     expect(krnl.bodies.join()).not.toContain(krnl.workspaceKey);
+
+    const e = io();
+    expect(await main(['events', 'replay'], e.io)).toBe(0);
+    expect(e.text()).toBe('Replayed 0 failed events; 0 still failed, 0 pending\n');
+    expect(JSON.parse(s.text()).events).toEqual({ pending: 0, failed: 0, processed: 0, failedEvents: [] });
   });
 
   it('refuses a link without a URL, a key on argv, and plain HTTP to a remote host', async () => {
