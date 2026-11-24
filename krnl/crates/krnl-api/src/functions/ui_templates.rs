@@ -266,15 +266,37 @@ fn install_pages(r: &Read, workspace: &str, install_key: &str) -> AppResult<Vec<
         .collect())
 }
 
+/// The install key of a template-created page, matching `uiPages/002`'s fallback chain so a legacy page
+/// rematerialized by native sync without top-level `installKey` still resolves to its exact install key.
+pub(crate) fn page_install_key(r: &Read, p: &Doc) -> AppResult<Option<String>> {
+    if let Some(s) = p.get("installKey").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Ok(Some(s.to_owned()));
+    }
+    let Some(t) = p.get("template").filter(|t| t.is_object()) else { return Ok(None) };
+    for k in ["installKey", "install"] {
+        if let Some(s) = t.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Ok(Some(s.to_owned()));
+        }
+    }
+    if let Some(first_id) = t.get("pages").and_then(|v| v.get(0)).and_then(Value::as_str) {
+        if let Some(first) = r.get(Table::UiPages, first_id)? {
+            if let Some(s) = first.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                return Ok(Some(s.to_owned()));
+            }
+        }
+    }
+    Ok(p.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
 /// Every database owned by any template install in this workspace (live or archived), read atomically from
-/// `uiPages` via `by_workspaceId_and_installKey` with no 500-page cap: `database_id -> (installKey, templateRef)`.
-/// Used by `db_list` so even pre-stamp synced databases always report authoritative template ownership.
+/// `uiPages` via `by_workspaceId` with no 500-page cap: `database_id -> (installKey, templateRef)`.
+/// Walks `by_workspaceId` (not `by_workspaceId_and_installKey`) so legacy pages rematerialized by native sync
+/// without a top-level `installKey` are still included via `page_install_key`.
 pub(crate) fn template_database_owners(
     r: &Read,
     workspace: &str,
 ) -> AppResult<std::collections::HashMap<String, (String, String)>> {
-    let range =
-        Index::get(Table::UiPages, "by_workspaceId_and_installKey")?.eq("workspaceId", workspace).gte("installKey", "");
+    let range = Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace);
     let anyone = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
     let pages = r.walk(&range, Order::Asc, None)?.visible_take(
         &anyone,
@@ -284,15 +306,10 @@ pub(crate) fn template_database_owners(
     let mut owners = std::collections::HashMap::new();
     for page in pages {
         let p = page.into_inner();
-        let Some(key) = p
-            .get("installKey")
-            .and_then(Value::as_str)
-            .or_else(|| p.get("template").and_then(|t| t.get("installKey")).and_then(Value::as_str))
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(dbs) = p.get("template").and_then(|t| t.get("databases")).and_then(Value::as_array) else {
             continue;
         };
-        let Some(dbs) = p.get("template").and_then(|t| t.get("databases")).and_then(Value::as_array) else {
+        let Some(key) = page_install_key(r, &p)? else {
             continue;
         };
         for d in dbs {
@@ -300,7 +317,7 @@ pub(crate) fn template_database_owners(
             else {
                 continue;
             };
-            owners.entry(id.to_owned()).or_insert_with(|| (key.to_owned(), r.to_owned()));
+            owners.entry(id.to_owned()).or_insert_with(|| (key.clone(), r.to_owned()));
         }
     }
     Ok(owners)

@@ -893,7 +893,13 @@ pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResu
         }
     }
     if let Some(t) = page.get("template").filter(|t| t.is_object()) {
-        out["template"] = super::ui_templates::template_view(ctx, r, me, t)?;
+        let mut view = super::ui_templates::template_view(ctx, r, me, t)?;
+        if view.get("installKey").is_none() {
+            if let Some(key) = super::ui_templates::page_install_key(r, page)? {
+                view["installKey"] = json!(key);
+            }
+        }
+        out["template"] = view;
     }
     Ok(out)
 }
@@ -938,12 +944,9 @@ pub(crate) struct PageFilter<'a> {
 /// walks the workspace and keeps the pages placed in that project now.
 pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppResult<Vec<Visible<Doc>>> {
     let workspace = str_of(me, "workspaceId");
-    let range = match (f.embedded_in, f.install_key) {
-        (Some(doc), _) => Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", doc),
-        (None, Some(key)) => Index::get(Table::UiPages, "by_workspaceId_and_installKey")?
-            .eq("workspaceId", workspace)
-            .eq("installKey", key),
-        (None, None) => Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace),
+    let range = match f.embedded_in {
+        Some(doc) => Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", doc),
+        None => Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace),
     };
     let ac = access(ctx, r, me);
     let mut failed = None;
@@ -953,9 +956,13 @@ pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppRe
             if str_of(p, "workspaceId") != workspace
                 || (!f.include_archived && truthy(p.get("archived")))
                 || f.pinned.is_some_and(|want| truthy(p.get("pinned")) != want)
-                || f.install_key.is_some_and(|want| p.get("installKey").and_then(Value::as_str) != Some(want))
             {
                 return Ok(false);
+            }
+            if let Some(want) = f.install_key {
+                if super::ui_templates::page_install_key(r, p)?.as_deref() != Some(want) {
+                    return Ok(false);
+                }
             }
             let Some(place) = page_place(&ac, r, me, p)? else { return Ok(false) };
             if f.project.is_some_and(|want| place.project_id.as_deref() != Some(want)) {

@@ -65,6 +65,11 @@ pub(super) static SCHEMA: Schema = Schema {
             " (select json_extract(p.doc, '$.slug') from uiPages p where p.id = json_extract(uiPages.doc, '$.template.pages[0]')),",
             " json_extract(doc, '$.slug')) is not null;\n",
         ),
+    }, Migration {
+        // Retained as a no-op so profiles opened by commit 4723ff98 keep a known migration ledger;
+        // database template ownership is now derived atomically from `uiPages` on read (`db_list`).
+        name: "uiPages/003-database-template-ownership",
+        sql: "select 1;",
     }],
     indexes: &[
         Index::new(Table::UiPages, "by_workspaceId", &["workspaceId"]),
