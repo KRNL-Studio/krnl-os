@@ -126,8 +126,39 @@ struct Pair {
     a_admission: Arc<Admission>,
 }
 
+fn db_dir(device: &Device) -> std::path::PathBuf {
+    // On Linux CI guests, /tmp lives on ext4-over-qcow2 where hundreds of fsynced SQLCipher
+    // transactions in a single 128-item round can exceed the 30s ROUND deadline. Put the
+    // ephemeral test DB in /dev/shm when available while preserving real file reopen semantics.
+    #[cfg(target_os = "linux")]
+    {
+        let shm = std::path::Path::new("/dev/shm");
+        if shm.is_dir() {
+            if let Some(leaf) = device.dir.file_name() {
+                let dir = shm.join(leaf);
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    return dir;
+                }
+            }
+        }
+    }
+    device.dir.clone()
+}
+
 fn db(device: &Device) -> Arc<SyncDb> {
-    Arc::new(SyncDb::open(&device.dir.join("paged.db"), &device.device.sync_database_key()).unwrap())
+    Arc::new(SyncDb::open(&db_dir(device).join("paged.db"), &device.device.sync_database_key()).unwrap())
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        for device in [&self.a, &self.b] {
+            let dir = db_dir(device);
+            if dir != device.dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
 }
 
 impl Pair {
@@ -174,8 +205,13 @@ fn keep_control(db: &SyncDb, body: &[u8]) -> Hash32 {
     hash
 }
 
+// Run the multi-round QUIC+SQLCipher paged sync tests one at a time so concurrent tests on a
+// 2-vCPU CI guest do not contend for CPU/disk and exceed the 30s per-round deadline.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn entries_only_progress_resumes_over_the_round_byte_and_item_caps() {
+    let _guard = SERIAL.lock().await;
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
     let large = vec![7; V2_ROUND_BYTES + V2_FRAME_BYTES];
@@ -204,6 +240,7 @@ async fn entries_only_progress_resumes_over_the_round_byte_and_item_caps() {
 
 #[tokio::test]
 async fn proof_and_history_resume_from_encrypted_progress_after_lost_ack() {
+    let _guard = SERIAL.lock().await;
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
     let body = vec![37; V2_FRAME_BYTES + 13];
@@ -269,6 +306,7 @@ async fn proof_and_history_resume_from_encrypted_progress_after_lost_ack() {
 
 #[tokio::test]
 async fn a_completed_proof_does_not_strand_an_acknowledged_history_prefix() {
+    let _guard = SERIAL.lock().await;
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
     let stream = V2Stream {
@@ -301,6 +339,7 @@ async fn a_completed_proof_does_not_strand_an_acknowledged_history_prefix() {
 
 #[tokio::test]
 async fn authorized_routes_share_the_round_and_a_denied_route_never_reaches_commit() {
+    let _guard = SERIAL.lock().await;
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
     let control = keep_control(&pair.a_store, b"control");
@@ -338,6 +377,7 @@ async fn authorized_routes_share_the_round_and_a_denied_route_never_reaches_comm
 
 #[tokio::test]
 async fn overlength_frame_is_refused_and_cancelled_pairing_releases_its_round_slot() {
+    let _guard = SERIAL.lock().await;
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
     let conn = b.endpoint().connect(a.addr(), SYNC_V2_ALPN).await.unwrap();
@@ -400,6 +440,7 @@ async fn overlength_frame_is_refused_and_cancelled_pairing_releases_its_round_sl
 
 #[tokio::test]
 async fn pairing_confirmation_can_outlast_a_sync_round() {
+    let _guard = SERIAL.lock().await;
     let pair = Pair::new();
     let (a, b) = pair.nodes().await;
     let confirmed = b

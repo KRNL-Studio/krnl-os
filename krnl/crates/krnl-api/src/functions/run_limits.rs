@@ -561,7 +561,7 @@ mod tests {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let dir = std::env::temp_dir().join(format!("krnl-run-limits-{}-{name}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let store = Store::open(&dir.join("krnl.db"), &[12u8; 32]).unwrap();
+            let store = Store::open_for_test(&dir.join("krnl.db"), &[12u8; 32]).unwrap();
             let rohit = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
             let manmeet =
                 Identity { token_identifier: "test|manmeet".into(), name: "Manmeet".into(), email: String::new() };
@@ -777,10 +777,11 @@ mod tests {
             said.starts_with("You have used your 20 runs on rog in the last 24 hours; the next run becomes available ")
         );
         assert!(said.ends_with(" UTC. Ask Rohit to change your limit on the Agents page."), "{said}");
-        // A day less a second on, still refused; a day and a second on, free again.
-        x.pass(DAY - 1000.0);
+        // A day less a minute on, still refused; a day and a minute on, free again.
+        // A one-second margin flaked when 19 inserts took over a second on a busy 2-vCPU CI guest.
+        x.pass(DAY - 60_000.0);
         assert!(reason(&x.policy()).contains("20 runs"));
-        x.pass(2000.0);
+        x.pass(120_000.0);
         assert_eq!((&x.policy()["allowed"], &x.policy()["used"]), (&json!(true), &json!(0)));
         x.start(&x.person, &x.agent);
         assert_eq!(x.policy()["used"], json!(1));
@@ -816,16 +817,16 @@ mod tests {
         x.allow(20.0, None);
         let now = now_ms();
         let runs = [x.start(&x.person, &x.agent), x.start(&x.person, &x.agent), x.start(&x.person, &x.agent)];
-        for (run, at) in runs.iter().zip([now - 2000.0, now - 1000.0, now]) {
+        for (run, at) in runs.iter().zip([now - 120_000.0, now - 60_000.0, now]) {
             x.made_at(run, at);
         }
         x.allow(20.0, Some(json!(2)));
-        assert_eq!(x.policy()["resetsAt"].as_f64(), Some(now - 1000.0 + DAY));
+        assert_eq!(x.policy()["resetsAt"].as_f64(), Some(now - 60_000.0 + DAY));
         // A day after the first run, the two after it still count.
-        x.pass(DAY - 2000.0);
+        x.pass(DAY - 120_000.0);
         assert!(reason(&x.policy()).contains("2 runs"));
         // A day after the second, only the last does.
-        x.pass(1000.0);
+        x.pass(60_000.0);
         assert_eq!(x.policy()["allowed"], json!(true));
     }
 

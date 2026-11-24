@@ -6,6 +6,9 @@ version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+testkit = ["dep:tempfile"]
+
 [dependencies]
 krnl-core.workspace = true
 anyhow.workspace = true
@@ -16,4 +19,8 @@ serde_json.workspace = true
 hex.workspace = true
 rand.workspace = true
 tracing.workspace = true
+tempfile = { version = "3", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
 

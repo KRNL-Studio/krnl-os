@@ -52,18 +52,11 @@ env:
 jobs:
   side-by-side:
     name: side-by-side (G1)
-    # Four cores: the core's build, and then today's backend (Vite and its server) beside krnl-serve.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 45
-    services:
-      # The test Postgres the verify skill expects (hub/AGENTS.md), as Hub CI's tests have it.
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ['54329:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+    # Keep the Ubuntu 24.04 environment for both backends and the comparison.
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    # The setup hook waits for one of two slots. Allow an hour there and another
+    # hour for the cold build, the comparison and cleanup.
+    timeout-minutes: 120
     env:
       ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
     steps:
@@ -72,6 +65,9 @@ jobs:
           persist-credentials: false
           # Two commits, so the gate can read the list of known differences as it was before.
           fetch-depth: 2
+      - name: Start the guest's PostgreSQL 17
+        working-directory: .
+        run: bash .github/ci/postgres.sh start
       - name: Read the Rust version
         id: rust
         working-directory: krnl
@@ -108,10 +104,10 @@ jobs:
         env:
           KRNL_SERVE: krnl/target/debug/krnl-serve
         run: node --test krnl/tools/side-by-side/tests/*.test.mjs
-      # The verify skill's start ends with a picture of the app's first page, in headless Chromium.
+      # The verify skill launches the headless shell for its first-page screenshot.
       - name: Install Chromium for the verify skill
         working-directory: hub
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps --only-shell chromium
       # The report is written to a folder this run makes, never into the checkout: a pull request can
       # commit a file there as a symlink, and writing to it or uploading it would reach whatever it
       # points to (a file of the runner's, or /proc/self/environ with the job's runtime token).
@@ -214,3 +210,7 @@ jobs:
           path: ${{ runner.temp }}/side-by-side-report/
           if-no-files-found: warn
           retention-days: 14
+      - name: Stop PostgreSQL
+        if: always()
+        working-directory: .
+        run: bash .github/ci/postgres.sh stop

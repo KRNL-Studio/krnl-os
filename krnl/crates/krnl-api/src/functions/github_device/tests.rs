@@ -88,7 +88,7 @@ impl Fixture {
 
     fn open(&mut self) {
         drop(self.app.take());
-        let store = Store::open(&self.dir.join("krnl.db"), &[31; 32]).unwrap();
+        let store = Store::open_for_test(&self.dir.join("krnl.db"), &[31; 32]).unwrap();
         let identity = Identity {
             token_identifier: format!("local|{}", store.device()),
             name: "Rohit".into(),

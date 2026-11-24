@@ -40,11 +40,7 @@ on:
       - 'hub/server/engine/validate.ts'
       - 'hub/shared/databases.ts'
       - 'hub/shared/issueView.ts'
-  # Mac and Windows build main once a night (02:00 IST) and on demand: Actions, Core CI, Run
-  # workflow. Running them on every push to every pull request used up the organisation's GitHub
-  # minutes in two days (5-6 Nov 2026).
-  schedule:
-    - cron: '30 20 * * *'
+  # On demand in Actions → Core CI → Run workflow.
   workflow_dispatch:
 
 permissions:
@@ -64,8 +60,8 @@ env:
 jobs:
   core-checks:
     name: core checks (fmt, clippy)
-    if: github.event.action != 'labeled' && github.event_name != 'schedule'
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    if: github.event.action != 'labeled'
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
         working-directory: krnl
@@ -106,31 +102,9 @@ jobs:
         run: cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
 
   core-tests:
-    name: core test (${{ matrix.part }})
-    if: github.event.action != 'labeled' && github.event_name != 'schedule'
-    runs-on: blacksmith-2vcpu-ubuntu-2604
-    strategy:
-      fail-fast: false
-      matrix:
-        part:
-          - krnl-core
-          - krnl-docs
-          - krnl-identity
-          - krnl-import
-          - krnl-keys
-          - krnl-mcp
-          - krnl-store
-          - krnl-sync
-          - krnld
-          - api-lib-1
-          - api-lib-2
-          - api-lib-3
-          - api-lib-4
-          - api-targets
-          - api-test-identities-lib-1
-          - api-test-identities-lib-2
-          - api-test-identities-lib-3
-          - api-test-identities-lib-4
+    name: core tests
+    if: github.event.action != 'labeled'
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
         working-directory: krnl
@@ -151,51 +125,26 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
-          shared-key: core-tests-${{ matrix.part }}
-      - name: Test partition
-        env:
-          PART: ${{ matrix.part }}
+          # Reuse the default API shard's cache across this one target directory.
+          shared-key: core-tests-api-lib-1
+      - name: Test the workspace and the side-by-side build
         run: |
-          api_lib_shard() {
-            local shard=$1
-            shift
-            local listed
-            local -a names
-            listed=$(cargo test -p krnl-api --lib --locked "$@" -- --list) || return
-            # Spread tests from each module across the four jobs, including newer tests.
-            mapfile -t names < <(awk -v shard="$shard" '/: test$/ {
-              if ((n++ % 4) + 1 == shard) {
-                sub(/: test$/, "")
-                print
-              }
-            }' <<< "$listed")
-            if (( ${#names[@]} == 0 )); then
-              echo "No API library tests discovered for shard $shard" >&2
-              return 1
-            fi
-            cargo test -p krnl-api --lib --locked "$@" -- --exact "${names[@]}"
-          }
-          case "$PART" in
-            krnl-identity) cargo test -p krnl-identity --features testkit --locked --no-fail-fast ;;
-            krnl-*|krnld) cargo test -p "$PART" --locked --no-fail-fast ;;
-            api-lib-[1-4]) api_lib_shard "${PART##*-}" ;;
-            api-targets)
-              result=0
-              cargo test -p krnl-api --bins --test '*' --locked --no-fail-fast || result=$?
-              cargo test -p krnl-api --doc --locked || result=$?
-              exit "$result"
-              ;;
-            api-test-identities-lib-[1-4]) api_lib_shard "${PART##*-}" --features test-identities ;;
-            *) exit 2 ;;
-          esac
+          # Run both configurations even when one fails. A second Cargo invocation keeps
+          # test-identities out of the production-feature tests and reuses common dependencies.
+          # The guest's /tmp is RAM-backed. Keep fixtures on its quota disk and release them
+          # between invocations, while both test builds continue to share the Cargo target.
+          result=0
+          python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --features krnl-identity/testkit --locked --no-fail-fast || result=$?
+          python3 ../.github/ci/test-with-temp.py cargo test -p krnl-api --lib --features test-identities --locked || result=$?
+          exit "$result"
 
   core:
     name: core (fmt, clippy, test)
-    if: ${{ always() && github.event.action != 'labeled' && github.event_name != 'schedule' }}
+    if: ${{ always() && github.event.action != 'labeled' }}
     needs: [core-checks, core-tests]
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     steps:
-      - name: Require all core checks and test partitions
+      - name: Require all core checks and tests
         env:
           CHECKS: ${{ needs.core-checks.result }}
           TESTS: ${{ needs.core-tests.result }}
@@ -206,8 +155,8 @@ jobs:
   # does not wait for those packages.
   desktop:
     name: desktop shell (clippy)
-    if: github.event.action != 'labeled' && github.event_name != 'schedule'
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    if: github.event.action != 'labeled'
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
         working-directory: krnl
@@ -250,16 +199,16 @@ jobs:
           fi
           grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
 
-  # The Mac app is built from this job's runner until it is signed. A Mac minute costs twenty Linux
-  # minutes, so it builds and tests once, without clippy. Blacksmith's M4 runner, like the Linux jobs.
+  # Build and test on one Mac so the workspace and test binaries share one warm target.
   mac:
     name: mac (build, test)
-    # Every night on main, on demand, and on a pull request labelled "mac windows".
+    # On demand and on a pull request labelled "mac windows".
     if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
       (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-15
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: krnl
@@ -288,12 +237,13 @@ jobs:
   # requests can land.
   windows:
     name: windows (check)
-    # Every night on main, on demand, and on a pull request labelled "mac windows".
+    # On demand and on a pull request labelled "mac windows".
     if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
       (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
-    runs-on: blacksmith-2vcpu-windows-2025
+    runs-on: windows-2025
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: krnl

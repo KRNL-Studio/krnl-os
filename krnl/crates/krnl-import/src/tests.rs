@@ -21,7 +21,7 @@ impl Temp {
         Temp(dir)
     }
     fn store(&self) -> Store {
-        Store::open(&self.0.join("krnl.db"), &KEY).unwrap()
+        Store::open_for_test(&self.0.join("krnl.db"), &KEY).unwrap()
     }
     /// The lines as an export file: gzipped JSON Lines.
     fn file(&self, lines: &[Value]) -> PathBuf {

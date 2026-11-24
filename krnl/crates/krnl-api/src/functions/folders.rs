@@ -1079,7 +1079,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("krnl-channel-within-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-        let app = App::new(Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap(), me, None);
+        let app = App::new(Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap(), me, None);
         let user = put(&app, Table::Users, json!({ "tokenIdentifier": "local|rohit", "name": "Rohit" }));
         let ws = put(&app, Table::Workspaces, json!({ "name": "Studio", "color": "#000", "createdBy": user }));
         let owner = put(

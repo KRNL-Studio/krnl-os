@@ -19,7 +19,8 @@ name: krnld release
 on:
   push:
     tags: ['krnld-v*']
-  # A pull request that changes how krnld is packaged or a release laid out.
+  # A pull request that changes how krnld is packaged or a release laid out. Label it "mac smoke"
+  # before a release-path push to include the Darwin targets, or run the rehearsal manually.
   pull_request:
     paths:
       - '.github/workflows/krnld-release.yml'
@@ -57,7 +58,7 @@ jobs:
   releases-token:
     name: releases token
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - name: Check the token may publish in the releases repository
         env:
@@ -77,19 +78,16 @@ jobs:
       matrix:
         include:
           # Ubuntu 22.04, so krnld needs no newer C library than 22.04 has, and runs there and on
-          # everything since. Each on a machine of its own kind, so the build is native and can run.
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-4vcpu-ubuntu-2204 }
-          - { target: aarch64-unknown-linux-gnu, os: blacksmith-4vcpu-ubuntu-2204-arm }
-          # Blacksmith's Macs are all Apple silicon (GitHub's own are refused while the organisation's
-          # billing is stuck, 6 Nov 2026), so the Intel build is cross-compiled there, as the desktop
-          # app's Intel half is.
-          - { target: aarch64-apple-darwin, os: blacksmith-6vcpu-macos-15 }
-          - { target: x86_64-apple-darwin, os: blacksmith-6vcpu-macos-15 }
-    runs-on: ${{ matrix.os }}
-    defaults:
+          # everything since. Cross-build arm64 against Jammy's sysroot and check it with QEMU.
+          - { target: x86_64-unknown-linux-gnu, runner: krnl-2204 }
+          - { target: aarch64-unknown-linux-gnu, runner: krnl-2204 }
+    runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults: &build_defaults
       run:
         working-directory: krnl
-    steps:
+    steps: &build_steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -109,22 +107,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
         with:
           toolchain: ${{ steps.rust.outputs.version }}
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
-          key: ${{ matrix.target }}
+          key: ${{ env.TARGET }}
       - name: Build krnld
-        run: cargo build --release --locked -p krnld --target ${{ matrix.target }}
+        run: |
+          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          fi
+          cargo build --release --locked -p krnld --target "$TARGET"
       - name: Pack it
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          built=target/${{ matrix.target }}/release
-          says=$("$built/krnld" version)
+          built="target/$TARGET/release"
+          exe=("$built/krnld")
+          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
+            exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+          fi
+          says=$("${exe[@]}" version)
           [ "$says" = "krnld $VERSION" ] || { echo "the build says \"$says\", not krnld $VERSION"; exit 1; }
           mkdir -p "$RUNNER_TEMP/out"
-          archive="$RUNNER_TEMP/out/krnld-$VERSION-${{ matrix.target }}.tar.gz"
+          archive="$RUNNER_TEMP/out/krnld-$VERSION-$TARGET.tar.gz"
           # A POSIX tar of one member, which every tar reader reads alike: GNU and pax headers can
           # carry a name or size that one reader takes and another passes over. On a Mac, without
           # COPYFILE_DISABLE tar adds a ._krnld beside krnld, which krnld's update refuses.
@@ -135,11 +141,38 @@ jobs:
           ls -l "$built/krnld" "$archive"
       - uses: actions/upload-artifact@v4
         with:
-          name: krnld-${{ matrix.target }}
+          name: krnld-${{ env.TARGET }}
           # This target's archive alone, by its name: nothing else the build left there.
-          path: ${{ runner.temp }}/out/krnld-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz
+          path: ${{ runner.temp }}/out/krnld-${{ steps.version.outputs.version }}-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
           retention-days: 30
+
+  # The two checks keep their names when the Mac builds are skipped on a PR. Each builds and runs
+  # on its target architecture.
+  build-mac-arm64:
+    name: build (aarch64-apple-darwin)
+    if: &include_mac >-
+      ${{ !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke'))
+      ) }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      TARGET: aarch64-apple-darwin
+    defaults: *build_defaults
+    steps: *build_steps
+
+  build-mac-intel:
+    name: build (x86_64-apple-darwin)
+    if: *include_mac
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      TARGET: x86_64-apple-darwin
+    defaults: *build_defaults
+    steps: *build_steps
 
   # A tag's archives, each signed for its version with the release key, as the desktop app's update
   # packages are, once every run below has passed: only bytes those runs checked are signed. Not in
@@ -151,8 +184,8 @@ jobs:
   sign:
     name: sign
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
-    needs: [build, check]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: [build, build-mac-arm64, build-mac-intel, check, check-mac-arm64, check-mac-intel]
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -196,12 +229,11 @@ jobs:
   # Each archive on a clean runner of its kind, with nothing of the build. Its krnld is read out of
   # it as krnld's update reads it (krnld-archive.mjs: one POSIX tar member, krnld, with nothing in
   # it a tar reader could read differently), the system's tar must find the same, and that krnld
-  # runs and says its version. Linux on each Ubuntu since
-  # 22.04 that Blacksmith has, as GitHub's own Linux runners are refused while the organisation's
-  # billing is stuck (6 Nov 2026).
+  # runs and says its version. Check the supported Ubuntu releases, including the arm64 archives
+  # under QEMU with the target Ubuntu release's arm64 libc.
   check:
-    name: run (${{ matrix.target }}, ${{ matrix.os }})
-    needs: build
+    name: run (${{ matrix.target }}, ${{ matrix.check_label }})
+    needs: &release_builds [build, build-mac-arm64, build-mac-intel]
     # Each target's runs go ahead once the builds have ended, whichever failed: a target whose build
     # failed has no archive, and its runs fail on that. Publishing still needs every one to pass.
     if: ${{ !cancelled() && !github.event.deleted }}
@@ -209,17 +241,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204 }
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404 }
-          - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2604 }
-          - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204-arm }
-          - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404-arm }
-          - { target: aarch64-apple-darwin, os: blacksmith-6vcpu-macos-15 }
-          # The Intel build under Rosetta, as Blacksmith has no Intel Mac: the same Intel code an Intel
-          # Mac runs, translated.
-          - { target: x86_64-apple-darwin, os: blacksmith-6vcpu-macos-15 }
-    runs-on: ${{ matrix.os }}
-    steps:
+          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2204, runner: krnl-2204 }
+          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
+          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2604, runner: krnl-2604 }
+          - { target: aarch64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2204-arm, runner: krnl-2204 }
+          - { target: aarch64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2404-arm, runner: krnl-2404 }
+    runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
+    env:
+      TARGET: ${{ matrix.target }}
+    steps: &check_steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -229,17 +259,17 @@ jobs:
           node-version: '22'
       - uses: actions/download-artifact@v4
         with:
-          name: krnld-${{ matrix.target }}
+          name: krnld-${{ env.TARGET }}
           path: archive
       - name: Install Rosetta, for the Intel build on an Apple silicon Mac
-        if: matrix.target == 'x86_64-apple-darwin'
+        if: env.TARGET == 'x86_64-apple-darwin'
         run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
       - name: Unpack it and run krnld
         run: |
-          archive=$(ls archive/krnld-*-${{ matrix.target }}.tar.gz)
+          archive=$(ls archive/krnld-*-"$TARGET".tar.gz)
           [ "$(ls -A archive)" = "${archive#archive/}" ] || { echo "the artifact holds: $(ls -A archive | xargs)"; exit 1; }
           version=${archive#archive/krnld-}
-          version=${version%-${{ matrix.target }}.tar.gz}
+          version=${version%-$TARGET.tar.gz}
           mkdir unpacked by-tar
           node krnl/tools/krnld-archive.mjs "$archive" unpacked/krnld
           tar -xzf "$archive" -C by-tar
@@ -249,19 +279,48 @@ jobs:
           # A Mac runs an archive only of its target's kind (under Rosetta for Intel), so a build of
           # the wrong kind fails here rather than running natively.
           if [ "$(uname -s)" = Darwin ]; then
-            want=${{ matrix.target }}; want=${want%%-*}; [ "$want" = aarch64 ] && want=arm64
+            want=${TARGET%%-*}; [ "$want" = aarch64 ] && want=arm64
             [ "$(lipo -archs unpacked/krnld)" = "$want" ] || { echo "krnld holds $(lipo -archs unpacked/krnld), not $want"; exit 1; }
           fi
-          says=$(unpacked/krnld version)
+          exe=(unpacked/krnld)
+          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
+            exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+          fi
+          says=$("${exe[@]}" version)
           [ "$says" = "krnld $version" ] || { echo "krnld says \"$says\", not krnld $version"; exit 1; }
           echo "$says"
+
+  check-mac-arm64:
+    name: run (aarch64-apple-darwin, blacksmith-6vcpu-macos-15)
+    needs: *release_builds
+    if: &check_mac >-
+      ${{ !cancelled() && !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke'))
+      ) }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      TARGET: aarch64-apple-darwin
+    steps: *check_steps
+
+  check-mac-intel:
+    name: run (x86_64-apple-darwin, blacksmith-6vcpu-macos-15)
+    needs: *release_builds
+    if: *check_mac
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    env:
+      TARGET: x86_64-apple-darwin
+    steps: *check_steps
 
   # The scripts that lay out a release, krnld's and the desktop app's: what they lay out, and each
   # archive or package they refuse (krnl/tools/release-files-test.sh).
   release-files:
     if: ${{ !github.event.deleted }}
     name: release files (test)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -284,8 +343,8 @@ jobs:
   publish:
     name: publish
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
-    needs: [releases-token, build, sign, check, release-files]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: [releases-token, build, build-mac-arm64, build-mac-intel, sign, check, check-mac-arm64, check-mac-intel, release-files]
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     # Shares the group in krnl-release.yml because both jobs write the same branch.
     concurrency:
       group: krnl-os-releases-publish

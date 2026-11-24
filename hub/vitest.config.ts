@@ -8,7 +8,11 @@ const backend = {
   // Transform the component's extensionless ESM imports as the server bundle does.
   server: { deps: { inline: ['@convex-dev/prosemirror-sync'] } },
   environment: 'node' as const,
-  testTimeout: 30_000,
+  // Large corpus tests (e.g. 237-doc paginated search) can exceed 30s on the 2-vCPU CI guest.
+  testTimeout: 60_000,
+  // Set per project because `extends: false` projects below do not inherit CLI `--hookTimeout`.
+  // Closing a large fixture drains pending transactions before dropping its schema.
+  hookTimeout: 30_000,
   // The local test Postgres from hub/AGENTS.md unless CI or the caller names another, so
   // suites and scripts that read the variable directly need no default of their own.
   env: { ATLAS_TEST_DATABASE_URL: process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres' },

@@ -13,12 +13,17 @@ concurrency:
 
 jobs:
   check:
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
         working-directory: hub
     steps:
       - uses: actions/checkout@v4
+      - name: Enforce the CI runner cost policy
+        working-directory: .
+        run: |
+          python3 -B -m unittest discover -s .github/ci -p test_runner_cost.py
+          python3 -B .github/ci/check-runner-cost.py
       # Git for Windows refuses to check out a repository holding a name Windows reserves (CON, PRN,
       # AUX, NUL, COM1 to COM9, LPT1 to LPT9, with any extension), a character it forbids, or a name
       # ending in a dot or space. One such file kept the repository from cloning there (KOB-194).
@@ -57,7 +62,7 @@ jobs:
         run: node scripts/smoke.mjs
 
   devmode-package:
-    runs-on: blacksmith-2vcpu-ubuntu-2604
+    runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
         working-directory: packages/devmode
@@ -73,8 +78,8 @@ jobs:
         run: npm run check
 
   test:
-    runs-on: blacksmith-2vcpu-ubuntu-2604
-    # The suite is most of the run, so it is split across three machines by test file.
+    runs-on: [self-hosted, linux, x64, krnl-2604]
+    # Split the suite by test file to keep each job bounded.
     strategy:
       fail-fast: false
       matrix:
@@ -83,15 +88,6 @@ jobs:
     defaults:
       run:
         working-directory: hub
-    services:
-      # The tests run Atlas's functions on the real engine against a real Postgres.
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ['54329:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
     env:
       ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
       # The runner's systemd scope tests run here (the runner user has a systemd user manager); this
@@ -99,6 +95,9 @@ jobs:
       ATLAS_REQUIRE_SCOPES: '1'
     steps:
       - uses: actions/checkout@v4
+      - name: Start the guest's PostgreSQL 17
+        working-directory: .
+        run: bash .github/ci/postgres.sh start
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -106,3 +105,7 @@ jobs:
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
       - run: npx vitest run --shard=${{ matrix.shard }}/3
+      - name: Stop PostgreSQL
+        if: always()
+        working-directory: .
+        run: bash .github/ci/postgres.sh stop

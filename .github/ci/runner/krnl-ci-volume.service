@@ -1,0 +1,8 @@
+[Unit]
+Description=KRNL CI bounded SSD volume
+
+[Service]
+Type=exec
+ExecStart=%h/krnl-build/ci/bin/fuse2fs -f -o rw,nosuid,nodev,noexec,default_permissions %h/krnl-build/ci/ci.ext4 %h/krnl-build/ci/vol
+ExecStartPost=/usr/bin/python3 %h/krnl-build/ci/bin/ci-runner.py wait-volume
+ExecStop=/usr/bin/fusermount3 -u %h/krnl-build/ci/vol

@@ -115,7 +115,7 @@ pub(super) const FUNCTIONS: Functions = &[
 fn app(name: &str) -> Arc<App> {
     let dir = std::env::temp_dir().join(format!("krnl-jobs-{}-{name}-{}", std::process::id(), rand::random::<u32>()));
     std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
     let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
     Arc::new(App::new(store, me, None))
 }

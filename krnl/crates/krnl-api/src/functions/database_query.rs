@@ -1454,7 +1454,7 @@ mod tests {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("krnl-database-query-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
+        let store = Store::open_for_test(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
         let workspace = krnl_core::new_id(Table::Workspaces);
         let database = krnl_core::new_id(Table::Databases);
         let other = krnl_core::new_id(Table::Databases);

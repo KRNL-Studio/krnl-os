@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn a_take_loads_only_the_ranked_documents_it_reaches() {
-        let store = Store::open(&temp_db("search-lazy"), &[21u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-lazy"), &[21u8; 32]).unwrap();
         let first = store
             .write(|w| {
                 let first = w.insert(Table::Messages, obj(json!({"workspaceId":"w","body":"status status"})))?;
@@ -626,14 +626,18 @@ mod tests {
 
     #[test]
     fn many_large_documents_rank_from_the_projection_and_keep_only_the_hit_cap() {
-        let store = Store::open(&temp_db("search-large"), &[22u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-large"), &[22u8; 32]).unwrap();
         let body = format!("status {}", "x".repeat(48_000));
-        let doc = json!({"workspaceId":"w","body":body}).to_string();
+        let large = json!({"workspaceId":"w","body":body}).to_string();
+        let small = json!({"workspaceId":"w","body":"status"}).to_string();
         store
             .write(|w| {
                 let mut insert = w.conn().prepare("insert into messages (id, created, doc) values (?1, ?2, ?3)")?;
                 for i in 0..SEARCH_LIMIT + 16 {
-                    insert.execute((format!("row{i}"), i, &doc))?;
+                    // Large bodies occur on both sides of the cutoff. The other rows
+                    // exercise the real hit limit without building 50 MB of search text.
+                    let doc = if (8..SEARCH_LIMIT + 8).contains(&i) { &small } else { &large };
+                    insert.execute((format!("row{i}"), i, doc))?;
                 }
                 Ok(())
             })
@@ -644,11 +648,11 @@ mod tests {
                 let hits = r.hits(&query)?;
                 assert_eq!(hits.len(), SEARCH_LIMIT);
                 let ranked_bytes: usize = r.conn().query_row(
-                    "select sum(length(vector)) from rank_messages_search_test_body",
+                    "select max(length(vector)) from rank_messages_search_test_body",
                     [],
                     |row| row.get(0),
                 )?;
-                assert!(ranked_bytes < 128 * (SEARCH_LIMIT + 16));
+                assert!(ranked_bytes < 128);
                 let first = r.search(&query)?.visible_take(&anyone(), &all, 1);
                 assert_eq!(first[0].get()["_id"], format!("row{}", SEARCH_LIMIT + 15));
                 assert_eq!(first[0].get()["body"], body);
@@ -662,7 +666,7 @@ mod tests {
         let path = temp_db("search-vector-upgrade");
         let key = [23u8; 32];
         let id = {
-            let store = Store::open(&path, &key).unwrap();
+            let store = Store::open_for_test(&path, &key).unwrap();
             store
                 .write(|w| {
                     w.conn().execute_batch(
@@ -676,7 +680,7 @@ mod tests {
                 })
                 .unwrap()
         };
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_for_test(&path, &key).unwrap();
         assert_eq!(found(&store, &in_w("upgrade")).as_slice(), std::slice::from_ref(&id));
         store
             .write(|w| {
@@ -691,7 +695,7 @@ mod tests {
 
     #[test]
     fn every_declared_search_index_is_built_by_its_module() {
-        let store = Store::open(&temp_db("search-plan"), &[20u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-plan"), &[20u8; 32]).unwrap();
         let mut declared = 0;
         for &(schema, index) in SEARCH_INDEXES {
             declared += 1;
@@ -759,7 +763,7 @@ mod tests {
     /// Insert, patch and delete each keep the words, and none of it is in the change log.
     #[test]
     fn the_words_follow_every_write() {
-        let store = Store::open(&temp_db("search-writes"), &[21u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-writes"), &[21u8; 32]).unwrap();
         let (a, b) = store
             .write(|w| {
                 let a = w.insert(
@@ -802,8 +806,8 @@ mod tests {
     /// Changes applied from another device keep the words as that device's own writes do.
     #[test]
     fn a_change_from_another_device_is_found() {
-        let a = Store::open(&temp_db("search-sync-a"), &[22u8; 32]).unwrap();
-        let b = Store::open(&temp_db("search-sync-b"), &[23u8; 32]).unwrap();
+        let a = Store::open_for_test(&temp_db("search-sync-a"), &[22u8; 32]).unwrap();
+        let b = Store::open_for_test(&temp_db("search-sync-b"), &[23u8; 32]).unwrap();
         let id = a
             .write(|w| w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": "Ship it on Friday"}))))
             .unwrap();
@@ -826,7 +830,7 @@ mod tests {
         let path = temp_db("search-backfill");
         let key = [24u8; 32];
         let (old, older) = {
-            let store = Store::open(&path, &key).unwrap();
+            let store = Store::open_for_test(&path, &key).unwrap();
             store
                 .write(|w| {
                     // As a database from before the index: no words table, no triggers, no record of it.
@@ -845,7 +849,7 @@ mod tests {
                 })
                 .unwrap()
         };
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_for_test(&path, &key).unwrap();
         assert_eq!(found(&store, &in_w("older")), [older, old.clone()]);
         assert_eq!(words(&store, &old), ["index", "older", "than", "the"]);
     }
@@ -853,7 +857,7 @@ mod tests {
     /// Filters as sql.ts compare: undefined is a missing field, null only a null one, numbers by value.
     #[test]
     fn filters_as_todays_compare() {
-        let store = Store::open(&temp_db("search-filters"), &[25u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-filters"), &[25u8; 32]).unwrap();
         let rows = [
             json!({"workspaceId": "w", "channelId": "c", "body": "alpha"}),
             json!({"workspaceId": "w", "body": "alpha"}),
@@ -897,7 +901,7 @@ mod tests {
 
     #[test]
     fn raw_nul_filters_refuse_only_when_search_has_words() {
-        let store = Store::open(&temp_db("search-nul-filter"), &[36u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-nul-filter"), &[36u8; 32]).unwrap();
         let id = store
             .write(|w| w.insert(Table::Messages, obj(json!({"workspaceId":"w","channelId":"c","body":"alpha"}))))
             .unwrap();
@@ -923,7 +927,7 @@ mod tests {
     /// At most 1024 rows, and a `.filter()` after the search sees only those.
     #[test]
     fn at_most_1024_rows_and_a_filter_sees_only_those() {
-        let store = Store::open(&temp_db("search-limit"), &[26u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-limit"), &[26u8; 32]).unwrap();
         let ids: Vec<String> = store
             .write(|w| {
                 (0..1100)
@@ -957,7 +961,7 @@ mod tests {
     /// No words, or only words the parser drops, find nothing, and the read is still noted.
     #[test]
     fn a_search_without_words_finds_nothing() {
-        let store = Store::open(&temp_db("search-empty"), &[27u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-empty"), &[27u8; 32]).unwrap();
         let ws = store
             .write(|w| {
                 let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
@@ -988,7 +992,7 @@ mod tests {
     /// Each word of the search is a prefix of a word in the row, in any case; any word will do.
     #[test]
     fn words_match_as_prefixes() {
-        let store = Store::open(&temp_db("search-prefix"), &[28u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-prefix"), &[28u8; 32]).unwrap();
         let bodies = [
             "shipping the new release",
             "Relationship goals",
@@ -1019,7 +1023,7 @@ mod tests {
     /// Best match first, then the newest, then (where Postgres leaves it open) the greater id.
     #[test]
     fn best_first_then_newest() {
-        let store = Store::open(&temp_db("search-order"), &[29u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-order"), &[29u8; 32]).unwrap();
         let ids: Vec<String> = store
             .write(|w| {
                 ["ship ship ship", "ship", "ship", "ship it", "shipping ships"]
@@ -1058,7 +1062,7 @@ mod tests {
     /// Only the first 100 000 characters of a field are searched, counted as characters, not bytes.
     #[test]
     fn only_the_first_100000_characters_are_searched() {
-        let store = Store::open(&temp_db("search-cut"), &[30u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-cut"), &[30u8; 32]).unwrap();
         let id = store
             .write(|w| {
                 let body = format!("{}zebra", "aé ".repeat(33_332));
@@ -1073,7 +1077,7 @@ mod tests {
     /// A search pinned to a workspace is woken by a write to a row in it, and only by such a write.
     #[test]
     fn a_write_in_the_range_wakes_the_search() {
-        let store = Store::open(&temp_db("search-track"), &[31u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-track"), &[31u8; 32]).unwrap();
         let (ws, other) = store
             .write(|w| {
                 Ok((
@@ -1153,7 +1157,7 @@ mod tests {
     fn answers_as_postgres() {
         const CASES: &str = include_str!("search_cases.json");
         let cases: Value = serde_json::from_str(CASES).unwrap();
-        let store = Store::open(&temp_db("search-oracle"), &[32u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-oracle"), &[32u8; 32]).unwrap();
         let mut clock = Clock::new(9);
         let mut ops = Vec::new();
         for doc in cases["docs"].as_array().unwrap() {
@@ -1234,7 +1238,7 @@ mod tests {
             })
             .collect();
         let chars: usize = bodies.iter().map(|b| b.chars().count()).sum();
-        let store = Store::open(&temp_db("search-speed"), &[33u8; 32]).unwrap();
+        let store = Store::open_for_test(&temp_db("search-speed"), &[33u8; 32]).unwrap();
         let start = std::time::Instant::now();
         store
             .write(|w| {

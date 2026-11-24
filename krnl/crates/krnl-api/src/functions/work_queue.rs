@@ -1061,7 +1061,7 @@ mod tests {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let dir = std::env::temp_dir().join(format!("krnl-work-queue-{}-{name}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let store = Store::open(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
+            let store = Store::open_for_test(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
             World { app: App::new(store, person("owner"), None) }
         }
 

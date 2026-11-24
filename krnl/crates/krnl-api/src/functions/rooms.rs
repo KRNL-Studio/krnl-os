@@ -411,7 +411,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("krnl-rooms-tries-{}-{:x}", std::process::id(), rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = krnl_store::Store::open(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
+        let store = krnl_store::Store::open_for_test(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
         let who = krnl_core::new_id(Table::Users);
         for i in 0..20 {
             let failed: anyhow::Result<()> = store.write(|w| {

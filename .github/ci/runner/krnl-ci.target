@@ -1,0 +1,8 @@
+[Unit]
+Description=KRNL Actions guests
+Wants=krnl-ci-vm@2204.service krnl-ci-vm@2404.service krnl-ci-vm@2604.service
+Requires=krnl-ci-volume.service
+After=krnl-ci-volume.service
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=KRNL Actions runner for one job
+After=network-online.target user@1000.service
+Wants=network-online.target user@1000.service
+OnSuccess=poweroff.target
+OnFailure=poweroff.target
+
+[Service]
+Type=exec
+User=ci
+Group=ci
+UMask=0022
+Environment=HOME=/home/ci
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/krnl-ci/job-start.sh
+Environment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache
+Environment=CARGO_BUILD_JOBS=2
+Environment=CARGO_INCREMENTAL=0
+Environment=CARGO_PROFILE_DEV_DEBUG=0
+Environment=CARGO_PROFILE_TEST_DEBUG=0
+ExecStart=/usr/local/lib/krnl-ci/listen
+TimeoutStopSec=90
