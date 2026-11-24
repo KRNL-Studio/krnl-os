@@ -253,30 +253,23 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
     Ok(out)
 }
 
-/// Built-in template key whose canonical default first-page slug is `slug` (e.g. `"burn-tracker"`).
-fn builtin_key_for_default_slug(slug: &str) -> Option<String> {
-    for name in BUILT_IN {
-        if let Some(bundle) = built_in(name) {
-            if bundle.pointer("/pages/0/slug").and_then(Value::as_str) == Some(slug) {
-                return bundle.get("key").and_then(Value::as_str).map(str::to_owned);
-            }
-        }
-    }
-    None
-}
-
 /// Verifies whether a Phase 2B (`907d129a`) record (`source` absent) genuinely came from a built-in
 /// bundle rather than a Phase 2B custom bundle that reused a built-in ID (such as `burn-tracker@v1`),
 /// and recovers its original install name (`None` for the default install, `Some(prefix)` for a named
 /// copy, encoded in the prefixed widget slug `"{prefix}-{base}"`).
 ///
-/// Requires structural and widget-content provenance:
+/// Requires structural, widget, and page-spec provenance:
 /// 1. `template.source` is absent and `built_in(template.id)` exists;
-/// 2. `template.databases` refs match the built-in bundle's database refs in order;
+/// 2. `template.databases` refs match the built-in bundle's database refs in order with valid ids;
 /// 3. `template.widgets` match the built-in bundle's widgets (same count, slug is `base` or
-///    `"{prefix}-{base}"` with one consistent valid slug `prefix`, each widget is in `workspace`
-///    and its stored `htmlBundle` matches the built-in bundle's `htmlBundle`).
-fn phase2b_builtin_install(r: &Read, workspace: &str, t: &Value) -> AppResult<Option<Option<String>>> {
+///    `"{prefix}-{base}"` with one consistent valid slug `prefix`, each widget is in `workspace`, and
+///    its creation-time `htmlBundle` matches the built-in bundle — using `original_field` when synced,
+///    or requiring `htmlBundle` equality when the widget is unedited at `version <= 1` so normal
+///    `save_widget` edits on a genuine install never strip its built-in provenance);
+/// 4. the page's creation-time `spec` (`original_field` when synced, else current `spec`) equals the
+///    built-in bundle's bound page spec for those databases and widgets, so a Phase 2B custom bundle
+///    that copied the built-in databases and widget with a different page spec is never overwritten.
+fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) -> AppResult<Option<Option<String>>> {
     if t.get("source").is_some() {
         return Ok(None);
     }
@@ -288,8 +281,22 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, t: &Value) -> AppResult<Op
     };
     let want_dbs = bundle.get("databases").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let have_dbs = t.get("databases").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    if have_dbs.len() != want_dbs.len() || !have_dbs.iter().zip(want_dbs).all(|(h, w)| h.get("ref") == w.get("ref")) {
+    if have_dbs.len() != want_dbs.len() {
         return Ok(None);
+    }
+    let mut refs = BTreeMap::new();
+    for (h, w) in have_dbs.iter().zip(want_dbs) {
+        let (Some(hr), Some(wr), Some(db_id)) = (
+            h.get("ref").and_then(Value::as_str),
+            w.get("ref").and_then(Value::as_str),
+            h.get("id").and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
+        if hr != wr || !krnl_core::id::is_id_of(db_id, Table::Databases) {
+            return Ok(None);
+        }
+        refs.insert(hr.to_owned(), db_id.to_owned());
     }
     let want_widgets = bundle.get("widgets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let have_widgets = t.get("widgets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -297,6 +304,7 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, t: &Value) -> AppResult<Op
         return Ok(None);
     }
     let mut prefix: Option<Option<String>> = None;
+    let mut slugs: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (hw, ww) in have_widgets.iter().zip(want_widgets) {
         let (Some(h_slug), Some(wid), Some(base), Some(want_html)) = (
             hw.get("slug").and_then(Value::as_str),
@@ -329,27 +337,58 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, t: &Value) -> AppResult<Op
         if !ws_ok {
             return Ok(None);
         }
-        let html_ok = r
-            .get_field(Table::UiWidgets, wid, "htmlBundle")
-            .map_err(AppError::Internal)?
-            .and_then(|v| v.as_str().map(|s| s == want_html))
-            .unwrap_or(false);
+        let html_ok = match r.original_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
+            Some(orig) => orig.as_str() == Some(want_html),
+            None => {
+                let edited = r
+                    .get_field(Table::UiWidgets, wid, "version")
+                    .map_err(AppError::Internal)?
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|v| v > 1.0);
+                edited
+                    || r.get_field(Table::UiWidgets, wid, "htmlBundle")
+                        .map_err(AppError::Internal)?
+                        .and_then(|v| v.as_str().map(|s| s == want_html))
+                        .unwrap_or(false)
+            }
+        };
         if !html_ok {
             return Ok(None);
         }
+        slugs.insert(base.to_owned(), (wid.to_owned(), h_slug.to_owned()));
+    }
+    let want_pages = bundle.get("pages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    if want_pages.is_empty() {
+        return Ok(None);
+    }
+    let actual_spec = match r.original_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)? {
+        Some(orig) => Some(orig),
+        None => r.get_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)?,
+    };
+    let Some(actual_spec) = actual_spec else {
+        return Ok(None);
+    };
+    let spec_matches = want_pages.iter().any(|wp| {
+        let mut expected = wp.get("spec").cloned().unwrap_or(Value::Null);
+        rebind(&mut expected, &refs);
+        point_widgets(&mut expected, &slugs);
+        expected == actual_spec
+    });
+    if !spec_matches {
+        return Ok(None);
     }
     Ok(prefix)
 }
 
 /// Effective `(source, install_name)` of a template record, verifying provenance for Phase 2B
 /// (`907d129a`) records that omitted `source` and `install`.
-fn record_provenance(r: &Read, workspace: &str, t: &Value) -> AppResult<(&'static str, Option<String>)> {
+fn record_provenance(r: &Read, workspace: &str, page_id: &str, t: &Value) -> AppResult<(&'static str, Option<String>)> {
     if let Some(s) = t.get("source").and_then(Value::as_str) {
         let src = if s == "builtin" { "builtin" } else { "custom" };
         let inst = t.get("install").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_owned);
         return Ok((src, inst));
     }
-    if let Some(inst) = phase2b_builtin_install(r, workspace, t)? {
+    if let Some(inst) = phase2b_builtin_install(r, workspace, page_id, t)? {
         return Ok(("builtin", inst));
     }
     Ok(("custom", t.get("install").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_owned)))
@@ -410,7 +449,7 @@ fn resolve_page_install_key(
     cache: &mut std::collections::HashMap<String, Option<String>>,
 ) -> AppResult<Option<String>> {
     if let Some(t) = template.filter(|t| t.is_object()) {
-        let (src, inst) = record_provenance(r, workspace, t)?;
+        let (src, inst) = record_provenance(r, workspace, page_id, t)?;
         if src == "builtin" {
             if let Some(name) = inst {
                 return Ok(Some(name));
@@ -635,48 +674,22 @@ fn install_pages_with_gate(
     if pages.len() > MAX_PAGES {
         return Ok(pages);
     }
-    // Fallback 1: keyless legacy records only (uses composite index `ix_hasTemplate_t = 1 and ix_installKey_t = 0`).
-    let mut candidate_rows: Vec<(String, Option<String>, String, Option<String>)> = {
-        let mut stmt = r
-            .conn()
-            .prepare_cached(
-                "select id, json_extract(doc, '$.template'), json_extract(doc, '$.slug') from uiPages \
-                 where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
-                   and ix_hasTemplate_t = 1 and ix_installKey_t = 0 \
-                 order by created asc, id asc",
-            )
-            .map_err(|e| AppError::Internal(e.into()))?;
-        let rows = stmt
-            .query_map([workspace], |row| {
-                Ok((row.get::<_, String>(0)?, None, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
-            })
-            .map_err(|e| AppError::Internal(e.into()))?;
-        let mut collected = Vec::new();
-        for row in rows {
-            collected.push(row.map_err(|e| AppError::Internal(e.into()))?);
-        }
-        collected
-    };
-    // Fallback 2: ONLY when `install_key` is a built-in default slug (e.g. `"burn-tracker"`),
-    // also check stored-key records of that built-in whose stored key may differ from the canonical
-    // slug (pre-002 renamed default installs backfilled by migration `002`). Unrelated custom
-    // installs are never touched.
-    if let Some(bk) = builtin_key_for_default_slug(install_key) {
-        let pattern = format!("{bk}@v%");
+    // Fallback: scan ONLY indexed legacy/mismatched template rows (`ix_legacyTemplate_t = 1` via
+    // `uiPages_by_workspaceId_and_legacyTemplate`). Modern template rows evaluate `ix_legacyTemplate_t = 0`,
+    // so SQLite never reads unrelated modern template documents or their large `spec` payloads.
+    let candidate_rows: Vec<(String, Option<String>, String, Option<String>)> = {
         let mut stmt = r
             .conn()
             .prepare_cached(
                 "select id, json_extract(doc, '$.installKey'), json_extract(doc, '$.template'), \
                         json_extract(doc, '$.slug') from uiPages \
                  where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
-                   and ix_hasTemplate_t = 1 and ix_installKey_t != 0 \
-                   and json_extract(doc, '$.template.install') is null \
-                   and json_extract(doc, '$.template.id') like ?2 \
+                   and ix_legacyTemplate_t = 1 \
                  order by created asc, id asc",
             )
             .map_err(|e| AppError::Internal(e.into()))?;
         let rows = stmt
-            .query_map((workspace, &pattern), |row| {
+            .query_map([workspace], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
@@ -685,10 +698,12 @@ fn install_pages_with_gate(
                 ))
             })
             .map_err(|e| AppError::Internal(e.into()))?;
+        let mut collected = Vec::new();
         for row in rows {
-            candidate_rows.push(row.map_err(|e| AppError::Internal(e.into()))?);
+            collected.push(row.map_err(|e| AppError::Internal(e.into()))?);
         }
-    }
+        collected
+    };
     let mut legacy_ids = Vec::new();
     for (id, stored_key, tpl_json, slug) in candidate_rows {
         if seen.contains(&id) {
@@ -752,7 +767,7 @@ fn legacy_default_install_pages(
         for row in rows {
             let (id, tpl_json) = row.map_err(|e| AppError::Internal(e.into()))?;
             let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
-            let (src, inst) = record_provenance(r, workspace, &tpl)?;
+            let (src, inst) = record_provenance(r, workspace, &id, &tpl)?;
             if inst.is_some() || src != source {
                 continue;
             }
@@ -893,7 +908,7 @@ fn replay(
     let key_matches = legacy_default_custom
         || page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
     let workspace = str_of(page, "workspaceId");
-    let (src, inst) = record_provenance(w, workspace, record)?;
+    let (src, inst) = record_provenance(w, workspace, str_of(page, "_id"), record)?;
     let legacy_p2b = record.get("source").is_none() && src == "builtin";
     let source_ok = Some(src) == wanted.get("source").and_then(Value::as_str);
     let digest_ok = (legacy_p2b && record.get("digest").is_none())
@@ -1234,7 +1249,7 @@ fn upgradable(
     };
     let Ok(old_version) = old_version.parse::<f64>() else { return Ok(None) };
     let workspace = str_of(page, "workspaceId");
-    let (src, inst) = record_provenance(r, workspace, record)?;
+    let (src, inst) = record_provenance(r, workspace, str_of(page, "_id"), record)?;
     let legacy_p2b = record.get("source").is_none() && src == "builtin";
     let source_ok = src == "builtin";
     let place_val = |k: &str| {

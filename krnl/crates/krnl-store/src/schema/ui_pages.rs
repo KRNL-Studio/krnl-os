@@ -83,6 +83,28 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index uiPages_by_workspaceId_and_hasTemplate_and_installKey on uiPages",
             " (ix_workspaceId_t, ix_workspaceId_v, ix_hasTemplate_t, ix_installKey_t, created, id);\n",
         ),
+    }, Migration {
+        // Indexed predicate identifying ONLY legacy/mismatched template rows (keyless rematerialized
+        // rows, Phase 2B rows without `template.source`, or rows whose `002`-backfilled `installKey`
+        // differs from their canonical built-in/named install key). Modern template rows evaluate to
+        // `0`, so `install_pages` fallback seeks zero modern rows and never reads unrelated `spec`s.
+        name: "uiPages/005-legacy-template-index",
+        sql: concat!(
+            "alter table uiPages add column ix_legacyTemplate_t as (",
+            "case",
+            " when json_type(doc, '$.template') is not 'object' then 0",
+            " when json_type(doc, '$.installKey') is null then 1",
+            " when json_type(doc, '$.template.source') is null then 1",
+            " when json_type(doc, '$.template.install') = 'text'",
+            " and json_extract(doc, '$.installKey') is not json_extract(doc, '$.template.install') then 1",
+            " when json_extract(doc, '$.template.source') = 'builtin'",
+            " and json_extract(doc, '$.template.install') is null",
+            " and substr(coalesce(json_extract(doc, '$.template.id'), ''), 1, 14) = 'burn-tracker@v'",
+            " and json_extract(doc, '$.installKey') is not 'burn-tracker' then 1",
+            " else 0 end) virtual;\n",
+            "create index uiPages_by_workspaceId_and_legacyTemplate on uiPages",
+            " (ix_workspaceId_t, ix_workspaceId_v, ix_legacyTemplate_t, created, id);\n",
+        ),
     }],
     indexes: &[
         Index::new(Table::UiPages, "by_workspaceId", &["workspaceId"]),
@@ -290,13 +312,13 @@ mod tests {
                     "unexpected temp b-tree in owners plan: {owners:?}"
                 );
                 let legacy = plan(
-                    "select id, json_extract(doc, '$.template'), json_extract(doc, '$.slug') \
+                    "select id, json_extract(doc, '$.installKey'), json_extract(doc, '$.template'), json_extract(doc, '$.slug') \
                      from uiPages \
-                     where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 and ix_hasTemplate_t = 1 and ix_installKey_t = 0 \
+                     where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 and ix_legacyTemplate_t = 1 \
                      order by created asc, id asc",
                 )?;
                 assert!(
-                    legacy.iter().any(|l| l.contains("uiPages_by_workspaceId_and_hasTemplate_and_installKey")),
+                    legacy.iter().any(|l| l.contains("uiPages_by_workspaceId_and_legacyTemplate")),
                     "expected legacy template index in plan: {legacy:?}"
                 );
                 assert!(
@@ -306,5 +328,51 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        let (plain, modern_custom, modern_builtin, modern_named, keyless, p2b, renamed_pre002, upgraded_renamed_named) = (
+            new_id(Table::UiPages),
+            new_id(Table::UiPages),
+            new_id(Table::UiPages),
+            new_id(Table::UiPages),
+            new_id(Table::UiPages),
+            new_id(Table::UiPages),
+            new_id(Table::UiPages),
+            new_id(Table::UiPages),
+        );
+        store
+            .write(|w| {
+                let put = |id: &str, doc: Value| -> rusqlite::Result<()> {
+                    w.conn().execute(
+                        "insert into uiPages (id, created, doc) values (?1, 1.0, ?2)",
+                        (id, doc.to_string()),
+                    )?;
+                    Ok(())
+                };
+                put(&plain, json!({ "workspaceId": ws, "slug": "plain", "title": "Plain page" }))?;
+                put(&modern_custom, json!({ "workspaceId": ws, "installKey": "crm", "template": { "id": "crm@v1", "source": "custom", "install": null } }))?;
+                put(&modern_builtin, json!({ "workspaceId": ws, "installKey": "burn-tracker", "template": { "id": "burn-tracker@v2", "source": "builtin", "install": null } }))?;
+                put(&modern_named, json!({ "workspaceId": ws, "installKey": "burn-q2", "template": { "id": "burn-tracker@v2", "source": "builtin", "install": "burn-q2" } }))?;
+                put(&keyless, json!({ "workspaceId": ws, "template": { "id": "crm@v1", "source": "custom", "install": null } }))?;
+                put(&p2b, json!({ "workspaceId": ws, "installKey": "renamed-copy", "template": { "id": "burn-tracker@v1", "installKey": "renamed-copy" } }))?;
+                put(&renamed_pre002, json!({ "workspaceId": ws, "installKey": "my-burn", "template": { "id": "burn-tracker@v1", "source": "builtin", "install": null } }))?;
+                put(&upgraded_renamed_named, json!({ "workspaceId": ws, "installKey": "renamed-copy", "template": { "id": "burn-tracker@v2", "source": "builtin", "install": "burn-q2" } }))?;
+                Ok(())
+            })
+            .unwrap();
+        let flagged: Vec<String> = store
+            .read(|r| {
+                let mut stmt = r.conn().prepare(
+                    "select id from uiPages where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 and ix_legacyTemplate_t = 1",
+                )?;
+                let rows = stmt.query_map([&ws], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(flagged.len(), 4);
+        for id in [&keyless, &p2b, &renamed_pre002, &upgraded_renamed_named] {
+            assert!(flagged.contains(id), "expected legacy row {id} in {flagged:?}");
+        }
+        for id in [&plain, &modern_custom, &modern_builtin, &modern_named] {
+            assert!(!flagged.contains(id), "non-legacy row {id} must not be scanned as legacy");
+        }
     }
 }

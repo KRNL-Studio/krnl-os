@@ -2144,6 +2144,118 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
     assert_eq!(code_and_message(err).0, "conflict");
     let still_custom = f2.agent("ui_page_get", json!({ "page": custom_page }));
     assert_eq!(still_custom["spec"], custom_spec);
+
+    // 3. Round 18 P1: Phase 2B custom bundle keeping built-in v1 databases AND widget (`burn-runway-gauge`
+    //    with the exact built-in `htmlBundle`) but supplying a DIFFERENT page spec MUST NOT upgrade as built-in.
+    let f3 = Fixture::new("ui-template-p2b-custom-spec");
+    let v1_base = f3.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let v1_page = v1_base["pages"][0]["id"].as_str().unwrap().to_owned();
+    let base_exp = by_ref(&v1_base, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    let base_sub = by_ref(&v1_base, "db_burn_subscriptions")["id"].as_str().unwrap().to_owned();
+    let base_wid = v1_base["widgets"][0]["id"].as_str().unwrap().to_owned();
+    f3.w.app.store.write(|w| w.delete(Table::UiPages, &v1_page)).unwrap();
+    let alt_spec = json!({
+        "specVersion": 1, "id": "custom_spec_same_dbs", "title": "My Custom Layout",
+        "root": { "type": "stack", "id": "root", "children": [] }
+    });
+    let base_page = f3.agent(
+        "ui_page_create",
+        json!({ "project": "KOB", "slug": "burn-tracker", "title": "My Custom Layout", "spec": alt_spec }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2b_same_dbs_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-tracker",
+        "databases": [
+            { "ref": "db_burn_expenses", "id": base_exp },
+            { "ref": "db_burn_subscriptions", "id": base_sub }
+        ],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": base_wid, "version": 1 }]
+    });
+    f3.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_same_dbs_record.to_string(), &base_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err3 =
+        f3.w.call(&f3.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+    assert_eq!(code_and_message(err3).0, "conflict");
+    assert_eq!(f3.agent("ui_page_get", json!({ "page": base_page }))["spec"], alt_spec);
+
+    // 4. Round 18 P2-2 & P2-3: Phase 2B named copy `burn-q2` renamed to `renamed-copy` BEFORE migration `002`
+    //    AND whose widget HTML was subsequently edited via `ui_widget_save` STILL:
+    //    - resolves under `"burn-q2"` in `ui_page_list(install_key: "burn-q2")` (not `"renamed-copy"`),
+    //    - upgrades in place on `template_install("burn-tracker@v2", slug: "burn-q2")` without widget collision,
+    //    - keeps the edited widget HTML and remains findable by `"burn-q2"` after upgrade.
+    let f4 = Fixture::new("ui-template-p2b-renamed-copy-edited-widget");
+    let rc =
+        f4.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-q2" }));
+    let rc_page = rc["pages"][0]["id"].as_str().unwrap().to_owned();
+    let rc_exp = by_ref(&rc, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    let rc_sub = by_ref(&rc, "db_burn_subscriptions")["id"].as_str().unwrap().to_owned();
+    let rc_wid = rc["widgets"][0]["id"].as_str().unwrap().to_owned();
+    // Rename the page to `renamed-copy` and edit the widget's HTML bundle (bumping widget version to 2).
+    f4.agent("ui_page_update", json!({ "page": rc_page, "expected_version": 1, "slug": "renamed-copy" }));
+    let orig_widget = f4.agent("ui_widget_get", json!({ "widget": rc_wid }));
+    let edited_html = "<div>Edited runway gauge</div>";
+    f4.agent(
+        "ui_widget_save",
+        json!({
+            "project": "KOB",
+            "expected_version": orig_widget["version"],
+            "manifest": orig_widget["manifest"],
+            "html_bundle": edited_html,
+            "title": orig_widget["title"],
+        }),
+    );
+    let p2b_rc_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "renamed-copy",
+        "databases": [
+            { "ref": "db_burn_expenses", "id": rc_exp },
+            { "ref": "db_burn_subscriptions", "id": rc_sub }
+        ],
+        "widgets": [{ "slug": "burn-q2-burn-runway-gauge", "id": rc_wid, "version": 1 }]
+    });
+    f4.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'renamed-copy', '$.template', json(?1)) where id = ?2",
+                (p2b_rc_record.to_string(), &rc_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let before_list =
+        f4.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-q2" }));
+    assert_eq!(before_list["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(before_list["pages"][0]["_id"], rc_page);
+    let wrong_list =
+        f4.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "renamed-copy" }));
+    assert_eq!(wrong_list["pages"].as_array().unwrap().len(), 0);
+    let rc_up =
+        f4.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB", "slug": "burn-q2" }));
+    assert_eq!((&rc_up["installed"], &rc_up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
+    assert_eq!(rc_up["pages"][0]["id"], rc_page);
+    assert_eq!(rc_up["widgets"][0]["id"], rc_wid);
+    assert_eq!(f4.agent("ui_widget_get", json!({ "widget": rc_wid }))["htmlBundle"], edited_html);
+    let after_list =
+        f4.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-q2" }));
+    assert_eq!(after_list["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(after_list["pages"][0]["_id"], rc_page);
+    let rc_replay =
+        f4.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB", "slug": "burn-q2" }));
+    assert_eq!(rc_replay["installed"], false);
+    assert_eq!(rc_replay["pages"][0]["id"], rc_page);
 }
 
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
