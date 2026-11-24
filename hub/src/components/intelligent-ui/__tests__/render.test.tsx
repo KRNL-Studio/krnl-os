@@ -176,7 +176,8 @@ describe('embedding one block in a doc', () => {
     await act(async () => button.click());
     expect(onExecuteAction).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain('Add a row to Expenses?');
-    const confirm = [...document.querySelectorAll('button')].filter((b) => b.textContent === 'Log it').at(-1)!;
+    const buttons = [...document.querySelectorAll('button')].filter((b) => b.textContent === 'Log it');
+    const confirm = buttons[buttons.length - 1];
     await act(async () => confirm.click());
     await act(settle);
     expect(onExecuteAction).toHaveBeenCalledWith(action, { source: 'block', blockId: 'add' });
