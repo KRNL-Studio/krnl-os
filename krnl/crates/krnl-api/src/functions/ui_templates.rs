@@ -258,12 +258,21 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
 /// rematerialized custom installs with `install: null`, recovers the first page's original creation slug
 /// from the sync journal (immutable across renames/clears), falling back to the first page's current slug
 /// when unsynced, and finally the template key prefix.
-pub(crate) fn resolve_page_install_key(
+///
+/// When `template.pages[0]` points to another page (`first_page_id != page_id`), verifies that the
+/// referenced page is a valid `uiPages` row in the same `workspace`, belongs to the same install, and
+/// passes `can_follow_page` (caller visibility for API summaries). `cache` deduplicates journal lookups
+/// across multi-page installs.
+#[allow(clippy::too_many_arguments)]
+fn resolve_page_install_key(
     r: &Read,
+    workspace: &str,
     page_id: &str,
     install_key: Option<&str>,
     template: Option<&Value>,
     page_slug: Option<&str>,
+    can_follow_page: &dyn Fn(&str) -> AppResult<bool>,
+    cache: &mut std::collections::HashMap<String, Option<String>>,
 ) -> AppResult<Option<String>> {
     if let Some(s) = install_key.filter(|s| !s.is_empty()) {
         return Ok(Some(s.to_owned()));
@@ -285,41 +294,109 @@ pub(crate) fn resolve_page_install_key(
     // Legacy custom install with `install: null`: recover the first page's original creation slug from
     // the sync journal first (immutable across renames), else its current slug if unsynced.
     let first_page_id = t.pointer("/pages/0").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(page_id);
-    if let Some(Value::String(orig)) =
-        r.original_field(Table::UiPages, first_page_id, "slug").map_err(AppError::Internal)?
-    {
-        if !orig.is_empty() {
-            return Ok(Some(orig));
+    if first_page_id == page_id {
+        if let Some(cached) = cache.get(page_id) {
+            if cached.is_some() {
+                return Ok(cached.clone());
+            }
+        } else {
+            let resolved = match r.original_field(Table::UiPages, page_id, "slug").map_err(AppError::Internal)? {
+                Some(Value::String(orig)) if !orig.is_empty() => Some(orig),
+                _ => page_slug.filter(|s| !s.is_empty()).map(str::to_owned),
+            };
+            cache.insert(page_id.to_owned(), resolved.clone());
+            if resolved.is_some() {
+                return Ok(resolved);
+            }
         }
-    }
-    let first_slug: Option<String> = if first_page_id == page_id {
-        page_slug.filter(|s| !s.is_empty()).map(str::to_owned)
-    } else {
-        let mut stmt = r
-            .conn()
-            .prepare_cached("select json_extract(doc, '$.slug') from uiPages where id = ?1")
-            .map_err(|e| AppError::Internal(e.into()))?;
-        let mut rows = stmt.query([first_page_id]).map_err(|e| AppError::Internal(e.into()))?;
-        match rows.next().map_err(|e| AppError::Internal(e.into()))? {
-            Some(row) => row.get::<_, Option<String>>(0).map_err(|e| AppError::Internal(e.into()))?,
-            None => None,
+    } else if krnl_core::id::is_id_of(first_page_id, Table::UiPages) {
+        // Verify workspace, same-install membership, and caller visibility before touching `first_page_id`.
+        let first_meta: Option<(Option<String>, Option<String>, Option<String>)> = {
+            let mut stmt = r
+                .conn()
+                .prepare_cached(
+                    "select json_extract(doc, '$.workspaceId'), json_extract(doc, '$.slug'), \
+                            json_extract(doc, '$.template') \
+                     from uiPages where id = ?1",
+                )
+                .map_err(|e| AppError::Internal(e.into()))?;
+            let mut rows = stmt.query([first_page_id]).map_err(|e| AppError::Internal(e.into()))?;
+            match rows.next().map_err(|e| AppError::Internal(e.into()))? {
+                Some(row) => Some((
+                    row.get::<_, Option<String>>(0).map_err(|e| AppError::Internal(e.into()))?,
+                    row.get::<_, Option<String>>(1).map_err(|e| AppError::Internal(e.into()))?,
+                    row.get::<_, Option<String>>(2).map_err(|e| AppError::Internal(e.into()))?,
+                )),
+                None => None,
+            }
+        };
+        let same_install = first_meta.as_ref().is_some_and(|(ws, _, tpl_json)| {
+            if ws.as_deref() != Some(workspace) {
+                return false;
+            }
+            let Some(ft) = tpl_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+                return false;
+            };
+            ft.is_object()
+                && ft.get("id") == t.get("id")
+                && ft.get("install").is_none_or(Value::is_null)
+                && ft.pointer("/pages/0").and_then(Value::as_str) == Some(first_page_id)
+                && ft.get("pages").and_then(Value::as_array).is_some_and(|ps| ps.iter().any(|p| p == page_id))
+        });
+        if same_install {
+            if !can_follow_page(first_page_id)? {
+                // Caller cannot view the install's first page: do not leak its slug or fabricate another key.
+                return Ok(None);
+            }
+            if let Some(cached) = cache.get(first_page_id) {
+                if cached.is_some() {
+                    return Ok(cached.clone());
+                }
+            } else {
+                let current_slug = first_meta.and_then(|(_, s, _)| s).filter(|s| !s.is_empty());
+                let resolved =
+                    match r.original_field(Table::UiPages, first_page_id, "slug").map_err(AppError::Internal)? {
+                        Some(Value::String(orig)) if !orig.is_empty() => Some(orig),
+                        _ => current_slug,
+                    };
+                cache.insert(first_page_id.to_owned(), resolved.clone());
+                if resolved.is_some() {
+                    return Ok(resolved);
+                }
+            }
         }
-        .filter(|s| !s.is_empty())
-    };
-    if first_slug.is_some() {
-        return Ok(first_slug);
     }
     Ok(tid.and_then(|s| s.split('@').next()).filter(|s| !s.is_empty()).map(str::to_owned))
 }
 
-/// The immutable install key of a loaded `uiPages` document.
+/// The immutable install key of a loaded `uiPages` document (for internal workspace operations).
 pub(crate) fn page_install_key(r: &Read, p: &Doc) -> AppResult<Option<String>> {
+    let mut cache = std::collections::HashMap::new();
     resolve_page_install_key(
         r,
+        str_of(p, "workspaceId"),
         str_of(p, "_id"),
         p.get("installKey").and_then(Value::as_str),
         p.get("template"),
         p.get("slug").and_then(Value::as_str),
+        &|_| Ok(true),
+        &mut cache,
+    )
+}
+
+/// The immutable install key of a `uiPages` document for a specific viewer (`page_summary`),
+/// never reading or exposing a referenced `pages[0]` the viewer cannot view.
+pub(crate) fn page_install_key_for_viewer(ctx: &Ctx, r: &Read, me: &Doc, p: &Doc) -> AppResult<Option<String>> {
+    let mut cache = std::collections::HashMap::new();
+    resolve_page_install_key(
+        r,
+        str_of(p, "workspaceId"),
+        str_of(p, "_id"),
+        p.get("installKey").and_then(Value::as_str),
+        p.get("template"),
+        p.get("slug").and_then(Value::as_str),
+        &|first_id| Ok(page_for(ctx, r, me, first_id, Level::View).is_ok()),
+        &mut cache,
     )
 }
 
@@ -363,13 +440,17 @@ pub(crate) fn install_pages(r: &Read, workspace: &str, install_key: &str) -> App
         }
         collected
     };
+    let mut cache = std::collections::HashMap::new();
     let mut legacy_ids = Vec::new();
     for (id, tpl_json, slug) in legacy_rows {
         if seen.contains(&id) {
             continue;
         }
         let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
-        if resolve_page_install_key(r, &id, None, Some(&tpl), slug.as_deref())?.as_deref() == Some(install_key) {
+        if resolve_page_install_key(r, workspace, &id, None, Some(&tpl), slug.as_deref(), &|_| Ok(true), &mut cache)?
+            .as_deref()
+            == Some(install_key)
+        {
             seen.insert(id.clone());
             legacy_ids.push(id);
             if pages.len() + legacy_ids.len() > MAX_PAGES {
@@ -377,6 +458,56 @@ pub(crate) fn install_pages(r: &Read, workspace: &str, install_key: &str) -> App
             }
         }
     }
+    for id in legacy_ids {
+        if let Some(doc) = r.get(Table::UiPages, &id)? {
+            pages.push(doc);
+        }
+    }
+    Ok(pages)
+}
+
+/// Legacy default custom installs (`install: null`, no stored `installKey`) whose first page was
+/// renamed before a v2 baseline snapshot, so a replica holding only the snapshot has no record of
+/// the original default slug. Matches by exact `(source: "custom", id, digest, install: null)` using
+/// the indexed legacy-template predicate.
+fn legacy_default_custom_install_pages(
+    r: &Read,
+    workspace: &str,
+    template_id: &str,
+    bundle_digest: &str,
+) -> AppResult<Vec<Doc>> {
+    let legacy_ids: Vec<String> = {
+        let mut stmt = r
+            .conn()
+            .prepare_cached(
+                "select id, json_extract(doc, '$.template') from uiPages \
+                 where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
+                   and ix_hasTemplate_t = 1 and ix_installKey_t = 0 \
+                 order by created asc, id asc",
+            )
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let rows = stmt
+            .query_map([workspace], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, tpl_json) = row.map_err(|e| AppError::Internal(e.into()))?;
+            let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
+            if tpl.get("installKey").is_none_or(Value::is_null)
+                && tpl.get("install").is_none_or(Value::is_null)
+                && tpl.get("source").and_then(Value::as_str) == Some("custom")
+                && tpl.get("id").and_then(Value::as_str) == Some(template_id)
+                && tpl.get("digest").and_then(Value::as_str) == Some(bundle_digest)
+            {
+                out.push(id);
+                if out.len() > MAX_PAGES {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    let mut pages = Vec::new();
     for id in legacy_ids {
         if let Some(doc) = r.get(Table::UiPages, &id)? {
             pages.push(doc);
@@ -420,12 +551,22 @@ pub(crate) fn template_database_owners(
         }
         out
     };
+    let mut cache = std::collections::HashMap::new();
     let mut owners = std::collections::HashMap::new();
     for (page_id, install_key, tpl_json, slug) in entries {
         let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
         let Some(dbs) = tpl.get("databases").and_then(Value::as_array) else { continue };
-        let key = resolve_page_install_key(r, &page_id, install_key.as_deref(), Some(&tpl), slug.as_deref())?
-            .unwrap_or(page_id);
+        let key = resolve_page_install_key(
+            r,
+            workspace,
+            &page_id,
+            install_key.as_deref(),
+            Some(&tpl),
+            slug.as_deref(),
+            &|_| Ok(true),
+            &mut cache,
+        )?
+        .unwrap_or(page_id);
         for d in dbs {
             let (Some(id), Some(r)) = (d.get("id").and_then(Value::as_str), d.get("ref").and_then(Value::as_str))
             else {
@@ -462,14 +603,23 @@ fn taken(first_slug: &str) -> AppError {
 
 /// The same install asked for again: what it made, all of it, or a conflict that says why it cannot be. Only
 /// a caller who can see a page of it is told more than that the name is taken.
-fn replay(ctx: &Ctx, w: &Write, me: &Doc, pages: &[Doc], wanted: &Value, first_slug: &str) -> AppResult<Value> {
+fn replay(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    pages: &[Doc],
+    wanted: &Value,
+    first_slug: &str,
+    legacy_default_custom: bool,
+) -> AppResult<Value> {
     let seen = pages.iter().any(|p| page_for(ctx, w, me, str_of(p, "_id"), Level::View).is_ok());
     let carrier = pages.iter().find_map(|p| p.get("template").filter(|t| t.is_object()).map(|t| (p, t)));
     let (Some((page, record)), true) = (carrier, seen) else { return Err(taken(first_slug)) };
     if record.get("id") != wanted.get("id") {
         return Err(taken(first_slug));
     }
-    let key_matches = page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
+    let key_matches = legacy_default_custom
+        || page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
     if !key_matches
         || ["source", "digest", "projectId", "folderId"]
             .into_iter()
@@ -553,7 +703,18 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, mut a: Install) -> AppResu
         if let Some(from) = upgradable(w, &earlier, &record, key, version)? {
             return upgrade(ctx, w, me, &earlier, record, &bundle, &from, &first_slug, &a, install_name);
         }
-        return replay(ctx, w, me, &earlier, &record, &first_slug);
+        return replay(ctx, w, me, &earlier, &record, &first_slug, false);
+    }
+    if install_name.is_none() && source == "custom" {
+        let legacy_default = legacy_default_custom_install_pages(
+            w,
+            &workspace,
+            &template_id,
+            record["digest"].as_str().unwrap_or_default(),
+        )?;
+        if !legacy_default.is_empty() {
+            return replay(ctx, w, me, &legacy_default, &record, &first_slug, true);
+        }
     }
     if by_slug(w, Table::UiPages, &workspace, &first_slug)?.is_some() {
         return Err(taken(&first_slug));
@@ -969,6 +1130,9 @@ fn upgrade(
         let spec = page_spec(i, p, &refs, &props, &slugs)?;
         let page = match earlier_pages.get(i) {
             Some(id) => {
+                // Reconcile any unjournaled local migration-002 fields against the v2 sync journal
+                // before mutating so both sender and peer see identical `installKey` before/after images.
+                w.rematerialize_if_journaled_v2(Table::UiPages, id).map_err(AppError::Internal)?;
                 let page = page_for(ctx, w, me, id, Level::Edit)?;
                 let version = page["version"].as_f64().unwrap_or(1.0);
                 update_page(ctx, w, me, id, version, PageChange { spec: Some(spec), ..PageChange::default() })?

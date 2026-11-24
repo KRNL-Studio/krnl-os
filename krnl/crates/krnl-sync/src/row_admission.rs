@@ -910,5 +910,36 @@ mod tests {
             operations: vec![set("title", json!("Renamed"))],
         };
         assert!(admit_row(&view, &benign, Some(&before), &scope).is_ok());
+
+        // Upgrading a pre-002 legacy page whose `before` lacks both `installKey` fields:
+        // preserving `None -> None` is admitted on the peer; injecting `template.installKey` is refused.
+        let legacy_id = id(Table::UiPages);
+        let legacy_before = doc(json!({
+            "workspaceId": view.workspace.id(),
+            "projectId": project.id(),
+            "template": { "id": "burn-tracker@v1" }
+        }));
+        view.rows.insert(legacy_id.clone(), legacy_before.clone());
+        let legacy_placement = Placement { before: Some(scope.clone()), after: Some(scope.clone()) };
+        let legacy_origin = RowOrigin::Created { device: [2; 32], transaction };
+        let legacy_upgrade_ok = RowMutation {
+            row: legacy_id.clone(),
+            transaction,
+            origin: legacy_origin.clone(),
+            placement: legacy_placement.clone(),
+            operations: vec![set("template", json!({ "id": "burn-tracker@v2" }))],
+        };
+        assert!(admit_row(&view, &legacy_upgrade_ok, Some(&legacy_before), &scope).is_ok());
+        let legacy_upgrade_inject = RowMutation {
+            row: legacy_id,
+            transaction,
+            origin: legacy_origin,
+            placement: legacy_placement,
+            operations: vec![set("template", json!({ "id": "burn-tracker@v2", "installKey": "burn-tracker" }))],
+        };
+        assert!(matches!(
+            admit_row(&view, &legacy_upgrade_inject, Some(&legacy_before), &scope),
+            Err(AdmissionError::Refused(_))
+        ));
     }
 }

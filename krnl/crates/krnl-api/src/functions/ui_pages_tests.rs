@@ -1856,11 +1856,16 @@ fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
         .is_none());
 }
 
-// Round 12 P1-1: upgrading a rematerialized legacy v1 install with native sync enabled preserves the
-// existing page's stored `installKey` and `template.installKey` (both absent) so row admission never
-// rejects the upgrade, while still upgrading the install in place and deriving `installKey` on read.
+// Round 12/13 P1-1: upgrading a pre-002 v1 install with native sync enabled succeeds on BOTH sender
+// (even when local migration `002` backfilled unjournaled `installKey`/`template.installKey` onto
+// `uiPages.doc`) AND a peer whose rematerialized page lacks those keys — `rematerialize_if_journaled_v2`
+// reconciles the sender before patching so sender and peer have identical `None -> None` admission images.
 #[test]
 fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
+    use krnl_core::sync_types::{
+        Change, Field, Operation, Placement, RowMutation, RowOrigin, TransactionId, TypedRowId, WriteKind,
+    };
+
     let f = Fixture::new("ui-template-legacy-v1-sync-upgrade");
     f.w.app
         .store
@@ -1869,12 +1874,58 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
     let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let page = v1["pages"][0]["id"].as_str().unwrap().to_owned();
     let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
-    // Simulate a pre-002 rematerialized v1 page (neither `installKey` nor `template.installKey` stored).
+
+    // Build a genuine pre-002 v2 sync mutation for `page` (no `installKey`, no `template.installKey`)
+    // and install it as the established journal on BOTH sender and a separate peer store.
+    let mut legacy_doc = f.w.app.store.read(|r| r.get(Table::UiPages, &page)).unwrap().unwrap();
+    legacy_doc.remove("installKey");
+    if let Some(t) = legacy_doc.get_mut("template").and_then(Value::as_object_mut) {
+        t.remove("installKey");
+    }
+    let row_id = TypedRowId::new(Table::UiPages, page.clone()).unwrap();
+    let tx = TransactionId([77; 16]);
+    let origin = RowOrigin::Created { device: [11; 32], transaction: tx };
+    let mut ops = Vec::new();
+    for (k, v) in &legacy_doc {
+        if k == "_id" {
+            continue;
+        }
+        ops.push(Operation {
+            hlc: krnl_core::Hlc { millis: 1_700_000_000_000, counter: ops.len() as u32, device: 11 },
+            kind: WriteKind::User,
+            change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+        });
+    }
+    let pre_002_mutation = RowMutation {
+        row: row_id.clone(),
+        transaction: tx,
+        origin,
+        placement: Placement { before: None, after: None },
+        operations: ops,
+    };
+
+    // Replace sender's page journal with the pre-002 journal, then apply migration `002`'s unjournaled
+    // local backfill directly onto sender's `uiPages.doc` (simulating a device that ran `002` locally).
     f.w.app
         .store
         .write(|w| {
             w.conn().execute(
-                "update uiPages set doc = json_remove(doc, '$.installKey', '$.template.installKey') where id = ?1",
+                "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                (Table::UiPages.number(), &page),
+            )?;
+            w.conn().execute(
+                "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                (Table::UiPages.number(), &page),
+            )?;
+            w.conn().execute(
+                "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                (Table::UiPages.number(), &page),
+            )?;
+            w.conn().execute("delete from uiPages where id = ?1", [&page])?;
+            w.apply_v2(&pre_002_mutation)?;
+            // Local unjournaled migration 002 backfill on sender ONLY:
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template.installKey', 'burn-tracker') where id = ?1",
                 [&page],
             )?;
             w.conn().execute(
@@ -1884,12 +1935,27 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
             Ok(())
         })
         .unwrap();
+
+    // Peer holds the exact same pre-002 page rematerialized from the journal (no `installKey`).
+    let peer_world = World::new("ui-template-legacy-v1-sync-peer");
+    let peer = &peer_world.app.store;
+    peer.write(|w| {
+        w.enable_sync_capture_v2([22; 32])?;
+        w.apply_v2(&pre_002_mutation)?;
+        Ok(())
+    })
+    .unwrap();
+    let peer_before = peer.read(|r| r.get(Table::UiPages, &page)).unwrap().unwrap();
+    assert!(peer_before.get("installKey").is_none());
+    assert!(peer_before.get("template").and_then(|t| t.get("installKey")).is_none());
+
     let after = f.w.app.store.read(|r| Ok(r.sync_outbox_v2(0, 1000)?.keys().last().copied().unwrap_or(0))).unwrap();
     let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
     assert_eq!(up["pages"][0]["id"], page);
-    // Inspect the captured v2 sync mutation for the upgraded page: both `installKey` fields stay
-    // unchanged (`None` -> `None`), satisfying `krnl_sync::row_admission::admit_row`.
+
+    // Inspect sender's captured v2 sync mutation AND apply it on the peer: BOTH sender and peer
+    // preserve `None -> None` on `installKey` and `template.installKey` (matching `row_admission`).
     let outbox = f.w.app.store.read(|r| r.sync_outbox_v2(after, 100)).unwrap();
     let page_records: Vec<_> = outbox
         .values()
@@ -1897,7 +1963,7 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
         .filter(|rec| rec.mutation.row.table() == Table::UiPages && rec.mutation.row.id() == page)
         .collect();
     assert!(!page_records.is_empty(), "expected captured v2 sync mutation for upgraded page");
-    for rec in page_records {
+    for rec in &page_records {
         let before = rec.before.as_ref().expect("existing page has before image");
         let after_doc = rec.after.as_ref().expect("upgraded page has after image");
         assert_eq!(before.get("installKey"), after_doc.get("installKey"));
@@ -1907,7 +1973,20 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
         );
         assert!(after_doc.get("installKey").is_none());
         assert!(after_doc.get("template").and_then(|t| t.get("installKey")).is_none());
+        peer.write(|w| {
+            w.apply_v2(&rec.mutation)?;
+            Ok(())
+        })
+        .unwrap();
     }
+    let peer_after = peer.read(|r| r.get(Table::UiPages, &page)).unwrap().unwrap();
+    assert_eq!(peer_before.get("installKey"), peer_after.get("installKey"));
+    assert_eq!(
+        peer_before.get("template").and_then(|t| t.get("installKey")),
+        peer_after.get("template").and_then(|t| t.get("installKey"))
+    );
+    assert_eq!(peer_after["template"]["id"], "burn-tracker@v2");
+
     let got = f.agent("ui_page_get", json!({ "page": page }));
     assert_eq!(
         (&got["template"]["id"], &got["template"]["installKey"]),
@@ -1915,6 +1994,188 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
     );
     let replay = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(replay["installed"], false);
+}
+
+// Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
+// `Baseline` snapshot (without decoding sibling `spec` ops), and a replica holding ONLY the
+// post-rename baseline snapshot still replays the original custom bundle without duplicating it.
+#[test]
+fn original_field_prefers_v1_ops_over_v2_baseline_and_replica_replays_post_rename_custom_bundle() {
+    use krnl_core::sync_types::{
+        Change, Field, Operation, Placement, RowMutation, RowOrigin, TransactionId, TypedRowId, WriteKind,
+    };
+
+    let f = Fixture::new("ui-template-v1-ops-vs-baseline");
+    let bundle = json!({
+        "key": "crm",
+        "version": 1,
+        "name": "CRM",
+        "databases": [{ "ref": "deals", "name": "Deals", "properties": [{ "id": "p_name", "name": "Name", "type": "title" }] }],
+        "widgets": [],
+        "pages": [{
+            "slug": "sales",
+            "title": "Sales",
+            "spec": { "specVersion": 1, "id": "sales", "title": "Sales", "root": { "type": "stack", "id": "root", "children": [] } }
+        }]
+    });
+    let first = f.agent("template_install", json!({ "bundle": bundle, "project": "KOB" }));
+    let page = first["pages"][0]["id"].as_str().unwrap().to_owned();
+    // Rename to `revenue` before the v2 baseline snapshot, then strip `installKey`/`template.installKey`.
+    f.agent("ui_page_update", json!({ "page": page, "expected_version": 1, "slug": "revenue" }));
+    let mut snap_doc = f.w.app.store.read(|r| r.get(Table::UiPages, &page)).unwrap().unwrap();
+    snap_doc.remove("installKey");
+    if let Some(t) = snap_doc.get_mut("template").and_then(Value::as_object_mut) {
+        t.remove("installKey");
+    }
+    let row_id = TypedRowId::new(Table::UiPages, page.clone()).unwrap();
+    let baseline_ops: Vec<Operation> = snap_doc
+        .iter()
+        .filter(|(k, _)| k.as_str() != "_id")
+        .map(|(k, v)| Operation {
+            hlc: Operation::BASELINE_CLOCK,
+            kind: WriteKind::Baseline,
+            change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+        })
+        .collect();
+    let baseline_mutation = RowMutation {
+        row: row_id,
+        transaction: TransactionId([88; 16]),
+        origin: RowOrigin::LegacyBaseline { manifest: [9; 32] },
+        placement: Placement { before: None, after: None },
+        operations: baseline_ops,
+    };
+    f.w.app
+        .store
+        .write(|w| {
+            crate::functions::doc_content::tests::activate_shared_baseline(w, &f.s.ws, None, [], [13; 32])?;
+            w.conn().execute(
+                "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                (Table::UiPages.number(), &page),
+            )?;
+            w.conn().execute(
+                "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                (Table::UiPages.number(), &page),
+            )?;
+            w.conn().execute(
+                "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                (Table::UiPages.number(), &page),
+            )?;
+            w.conn().execute("delete from uiPages where id = ?1", [&page])?;
+            let seeded = w.seed_v2(&baseline_mutation)?;
+            assert!(matches!(seeded, krnl_store::V2Apply::Applied { changed: true, .. }), "seed_v2 returned {seeded:?}");
+            Ok(())
+        })
+        .unwrap();
+
+    // Case A: replica with ONLY the post-rename v2 baseline snapshot (no v1 `ops`) still replays
+    // the original custom bundle cleanly instead of creating a duplicate install/database.
+    let replay_replica = f.agent("template_install", json!({ "bundle": bundle, "project": "KOB" }));
+    assert_eq!(replay_replica["installed"], false);
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 1);
+
+    // Case B: on a source device that also holds the legacy v1 `ops` record (`slug: "sales"` -> `"revenue"`),
+    // `original_field` prefers v1 `ops` (`"sales"`) over the post-rename v2 `Baseline` (`"revenue"`).
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, 'slug', '\"sales\"')",
+                ("0000000000001-000000-0000000000000001", Table::UiPages.number(), &page),
+            )?;
+            w.conn().execute(
+                "insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, 'slug', '\"revenue\"')",
+                ("0000000000002-000000-0000000000000001", Table::UiPages.number(), &page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let orig = f.w.app.store.read(|r| r.original_field(Table::UiPages, &page, "slug")).unwrap();
+    assert_eq!(orig, Some(json!("sales")));
+    let listed = f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "sales" }));
+    assert_eq!(listed["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["pages"][0]["template"]["installKey"], "sales");
+}
+
+// Round 13 P1-3: `page_summary` never follows `template.pages[0]` to leak a restricted/hidden first
+// page's slug, and cross-workspace `template.pages[0]` references are ignored.
+#[test]
+fn legacy_install_key_never_leaks_unviewable_or_cross_workspace_first_page_slug() {
+    let f = Fixture::new("ui-template-legacy-visibility");
+    let bundle = json!({
+        "key": "crm",
+        "version": 1,
+        "name": "CRM",
+        "databases": [{ "ref": "deals", "name": "Deals", "properties": [{ "id": "p_name", "name": "Name", "type": "title" }] }],
+        "widgets": [],
+        "pages": [
+            {
+                "slug": "secret-sales",
+                "title": "Secret Sales",
+                "spec": { "specVersion": 1, "id": "secret-sales", "title": "Secret Sales", "root": { "type": "stack", "id": "root", "children": [] } }
+            },
+            {
+                "slug": "public-notes",
+                "title": "Public Notes",
+                "spec": { "specVersion": 1, "id": "public-notes", "title": "Public Notes", "root": { "type": "stack", "id": "root", "children": [] } }
+            }
+        ]
+    });
+    let first = f.agent("template_install", json!({ "bundle": bundle, "project": "KOB" }));
+    let p0 = first["pages"][0]["id"].as_str().unwrap().to_owned();
+    let p1 = first["pages"][1]["id"].as_str().unwrap().to_owned();
+    // Move `p0` into a restricted folder only the owner can see, and strip stored install keys.
+    let secret_folder =
+        f.w.ui("folders:create", json!({ "projectId": f.p, "name": "Executive" })).as_str().unwrap().to_owned();
+    f.w.app
+        .store
+        .write(|w| {
+            w.patch(Table::Folders, &secret_folder, super::fields(json!({ "restrictedTo": [f.s.owner] })))?;
+            w.patch(Table::UiPages, &p0, super::fields(json!({ "folderId": secret_folder })))?;
+            w.conn().execute(
+                "update uiPages set doc = json_remove(doc, '$.installKey', '$.template.installKey') where id in (?1, ?2)",
+                (&p0, &p1),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // Owner can view `p0` and sees `installKey: "secret-sales"` on `p1`.
+    let owner_p1 = f.w.ui("uiPages:get", json!({ "pageId": p1 }));
+    assert_eq!(owner_p1["template"]["installKey"], "secret-sales");
+    // Priya can view `p1` (in project KOB) but NOT `p0` (in Executive folder): `p1`'s summary MUST NOT leak `"secret-sales"`.
+    let priya_p1 = f.w.ui_as(&f.priya, "uiPages:get", json!({ "pageId": p1 })).unwrap();
+    assert!(
+        priya_p1["template"].get("installKey").is_none(),
+        "must not leak restricted first page slug to Priya: {}",
+        priya_p1["template"]
+    );
+    // Cross-workspace `template.pages[0]` forgery is never followed even for the owner.
+    let other_ws = f.w.studio("Other");
+    let other_page = f
+        .w
+        .ui(
+            "uiPages:create",
+            json!({
+                "workspaceId": other_ws.ws,
+                "slug": "other-ws-secret",
+                "title": "Other",
+                "spec": { "specVersion": 1, "id": "other", "title": "Other", "root": { "type": "stack", "id": "root", "children": [] } }
+            }),
+        )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.template.pages[0]', ?1) where id = ?2",
+                (&other_page, &p1),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let owner_forged = f.w.ui("uiPages:get", json!({ "pageId": p1 }));
+    assert_ne!(owner_forged["template"]["installKey"], "other-ws-secret");
 }
 
 // Round 12 P1-2: a rematerialized legacy custom install whose bundle `key` differs from its first

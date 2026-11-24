@@ -895,7 +895,7 @@ pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResu
     if let Some(t) = page.get("template").filter(|t| t.is_object()) {
         let mut view = super::ui_templates::template_view(ctx, r, me, t)?;
         if view.get("installKey").is_none() {
-            if let Some(key) = super::ui_templates::page_install_key(r, page)? {
+            if let Some(key) = super::ui_templates::page_install_key_for_viewer(ctx, r, me, page)? {
                 view["installKey"] = json!(key);
             }
         }

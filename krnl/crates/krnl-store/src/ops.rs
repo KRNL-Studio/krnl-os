@@ -279,19 +279,69 @@ impl Read<'_> {
         Ok(history)
     }
 
-    /// The earliest recorded value of a top-level column in this row's sync journal (v2 first,
-    /// then legacy v1 `ops`), or `None` when the row has no journaled value for that field.
-    /// Used to recover immutable creation metadata (such as a legacy custom template page's
-    /// original install slug) even after the field is edited or cleared.
+    /// Admitted history for one top-level column (plus creation/deletion markers only), filtered in
+    /// SQLite so large sibling column payloads (such as 1 MiB `uiPages.spec` entries) are never
+    /// loaded or decoded into Rust.
+    fn column_operations_v2(&self, row: &TypedRowId, field: &str) -> Result<Vec<AcceptedV2Operation>> {
+        let sql = if self.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)? {
+            "select j.seq, j.op_id, j.transaction_id from sync_journal_v2 j \
+             where j.tbl = ?1 and j.id = ?2 \
+               and (json_extract(cast(j.op_id as text), '$[6].set.field.column') in (?3, '_creationTime') \
+                 or json_extract(cast(j.op_id as text), '$[6]') = 'delete') \
+               and (exists (select 1 from sync_retained_ops_v2 r where r.op_id = j.op_id) \
+                 or exists (select 1 from sync_batch_ops_v2 b where b.op_id = j.op_id \
+                    and not exists (select 1 from sync_excluded_batches_v2 x where x.batch_hash = b.batch_hash))) \
+             order by j.seq"
+        } else {
+            "select j.seq, j.op_id, j.transaction_id from sync_journal_v2 j \
+             where j.tbl = ?1 and j.id = ?2 \
+               and (json_extract(cast(j.op_id as text), '$[6].set.field.column') in (?3, '_creationTime') \
+                 or json_extract(cast(j.op_id as text), '$[6]') = 'delete') \
+             order by j.seq"
+        };
+        let mut stmt = self.conn().prepare_cached(sql)?;
+        let mut rows = stmt.query(params![row.table().number(), row.id(), field])?;
+        let mut history = Vec::new();
+        while let Some(stored) = rows.next()? {
+            let identity: Vec<u8> = stored.get(1)?;
+            let (origin, indexed_row, operation) = Operation::from_id(&identity)?;
+            ensure!(indexed_row == *row, "sync journal identity does not match its index");
+            history.push(AcceptedV2Operation {
+                sequence: stored.get(0)?,
+                identity,
+                transaction: TransactionId(stored.get(2)?),
+                origin,
+                operation,
+            });
+        }
+        Ok(history)
+    }
+
+    /// The earliest recorded value of a top-level column in this row's sync journal, or `None` when
+    /// no journaled value exists. Precedence:
+    /// 1. Native v2 creation (`RowOrigin::Created`) earliest `WriteKind::User` op;
+    /// 2. Legacy v1 `ops` earliest op (beats a v2 `Baseline` snapshot captured after a rename);
+    /// 3. Fallback to v2 `Baseline` / earliest op for replicas that only received the snapshot.
     pub fn original_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Value>> {
+        let mut baseline_fallback: Option<Value> = None;
         if let Ok(typed) = TypedRowId::new(table, id.to_owned()) {
-            let history = if self.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)? {
-                self.eligible_operations_v2(&typed)?
-            } else {
-                self.accepted_operations_v2(&typed)?
-            };
+            let history = self.column_operations_v2(&typed, field)?;
             if let V2Creation::Established { origin, .. } = v2_creation(&history) {
-                let earliest = history
+                let is_native_create = matches!(origin, RowOrigin::Created { .. });
+                let earliest_user = history
+                    .iter()
+                    .filter(|entry| entry.origin == *origin && entry.operation.kind == WriteKind::User)
+                    .filter_map(|entry| match &entry.operation.change {
+                        Change::Set { field: Field::Column(k), value } if k == field => Some((v2_rank(entry), value)),
+                        _ => None,
+                    })
+                    .min_by(|(a, _), (b, _)| a.cmp(b));
+                if is_native_create {
+                    if let Some((_, value)) = earliest_user {
+                        return Ok(Some(value.clone()));
+                    }
+                }
+                let earliest_any = history
                     .iter()
                     .filter(|entry| entry.origin == *origin)
                     .filter_map(|entry| match &entry.operation.change {
@@ -299,8 +349,8 @@ impl Read<'_> {
                         _ => None,
                     })
                     .min_by(|(a, _), (b, _)| a.cmp(b));
-                if let Some((_, value)) = earliest {
-                    return Ok(Some(value.clone()));
+                if let Some((_, value)) = earliest_any {
+                    baseline_fallback = Some(value.clone());
                 }
             }
         }
@@ -313,7 +363,10 @@ impl Read<'_> {
             .query_row(params![table.number(), id, field], |r| r.get(0))
             .optional()?
             .flatten();
-        Ok(parse_op_value(encoded.as_deref())?)
+        if let Some(v) = parse_op_value(encoded.as_deref())? {
+            return Ok(Some(v));
+        }
+        Ok(baseline_fallback)
     }
 }
 
@@ -518,6 +571,22 @@ impl Write<'_> {
             self.store.clock.lock().unwrap().observe(clock);
         }
         Ok(V2Record::Recorded { waiting: !known && !creating })
+    }
+
+    /// Reconcile a locally stored row with its eligible v2 sync journal before mutating it.
+    /// If a local schema migration (such as `uiPages/002`) wrote unjournaled fields to `doc`
+    /// on a row that already has an established v2 sync journal, rematerializing from the journal
+    /// ensures the sender's `before` image matches every peer's materialized row.
+    pub fn rematerialize_if_journaled_v2(&self, table: Table, id: &str) -> Result<bool> {
+        if !self.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)? {
+            return Ok(false);
+        }
+        let Ok(typed) = TypedRowId::new(table, id.to_owned()) else { return Ok(false) };
+        let history = self.eligible_operations_v2(&typed)?;
+        if !matches!(v2_creation(&history), V2Creation::Established { .. }) {
+            return Ok(false);
+        }
+        Ok(self.materialize_v2(&typed, &history)?.changed)
     }
 
     pub(crate) fn materialize_v2(&self, row: &TypedRowId, history: &[AcceptedV2Operation]) -> Result<V2Materialized> {
