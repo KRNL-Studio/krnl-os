@@ -336,6 +336,25 @@ fn phase2b_builtin_install(
         if *have_props != want_props {
             return Ok(None);
         }
+        // When authorizing an upgrade (`strict`) without local creation history (e.g., a
+        // baseline-only replica), reject a database whose properties were edited before the
+        // baseline was captured (`properties_for` always sets `computedRelations`, whereas
+        // `create_for` omits it for `burn-tracker@v1`).
+        if strict
+            && r.created_initial_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?.is_none()
+        {
+            let mutated_before_baseline =
+                match r.initial_field(Table::Databases, db_id, "computedRelations").map_err(AppError::Internal)? {
+                    Some(v) => v.is_some(),
+                    None if db_ws.is_some() => {
+                        r.get_field(Table::Databases, db_id, "computedRelations").map_err(AppError::Internal)?.is_some()
+                    }
+                    None => false,
+                };
+            if mutated_before_baseline {
+                return Ok(None);
+            }
+        }
         let recorded_props = match r.initial_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
             Some(v) => Some(v),
             None if db_ws.is_some() => {
@@ -402,6 +421,23 @@ fn phase2b_builtin_install(
             }
         }
         let widget_exists = widget_ws.is_some();
+        // When authorizing an upgrade (`strict`) without local creation history (e.g., a
+        // baseline-only replica), require the baseline/initial widget to be unedited (`version == 1`)
+        // so a custom widget edited before the baseline snapshot was captured can never qualify.
+        if strict && r.created_initial_field(Table::UiWidgets, wid, "version").map_err(AppError::Internal)?.is_none() {
+            let initial_ver = match r.initial_field(Table::UiWidgets, wid, "version").map_err(AppError::Internal)? {
+                Some(v) => Some(v),
+                None if widget_exists => {
+                    Some(r.get_field(Table::UiWidgets, wid, "version").map_err(AppError::Internal)?)
+                }
+                None => None,
+            };
+            if let Some(v) = initial_ver {
+                if v.as_ref().and_then(Value::as_f64) != Some(1.0) {
+                    return Ok(None);
+                }
+            }
+        }
         // Always verify widget manifest, title, and description against creation/retained baseline
         // history (`initial_field`, ignoring post-creation/post-baseline edits), or against the
         // stored widget when live and history-less (never bypassed by `version > 1`).
@@ -514,6 +550,16 @@ fn phase2b_builtin_install(
             None => r.get_field(Table::UiPages, page_id, field).map_err(AppError::Internal),
         }
     };
+    // When authorizing an upgrade (`strict`) without local creation history (e.g., a baseline-only
+    // replica), require the baseline/initial page to be unedited (`version == 1`) so a custom page
+    // edited before the first v2 baseline was captured (e.g., adding `icon: "🔥"` or rewriting its
+    // spec/title/slug) can never pass as an untouched built-in.
+    if strict
+        && r.created_initial_field(Table::UiPages, page_id, "version").map_err(AppError::Internal)?.is_none()
+        && init_or_live("version")?.and_then(|v| v.as_f64()) != Some(1.0)
+    {
+        return Ok(None);
+    }
     // Check creation/retained-baseline spec and persisted page metadata (`title`, `icon`, `pinned`)
     // via `initial_field` first so editing a custom page's live fields (including adding an omitted
     // `icon` later) can never make it qualify as built-in.
@@ -1580,7 +1626,7 @@ fn upgradable(
             continue;
         };
         let Ok(old_version) = old_version.parse::<f64>() else { continue };
-        if old_key != key || old_version >= version {
+        if old_key != key {
             continue;
         }
         let workspace = str_of(page, "workspaceId");
@@ -1602,6 +1648,11 @@ fn upgradable(
         let key_matches =
             legacy_default || page_install_key(r, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
         if key_matches && same_place && same_install {
+            if old_version >= version {
+                // The canonical selected install for this key and place is already at or past
+                // `version`; let `replay` answer it rather than switching to a second older install.
+                return Ok(None);
+            }
             return Ok(Some(if legacy_p2b {
                 normalize_p2b_builtin_record(record, page, inst.as_deref())
             } else {

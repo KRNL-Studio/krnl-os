@@ -3164,6 +3164,161 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
     let rep18 = f18.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(rep18["installed"], false);
     assert_eq!(rep18["pages"][0]["id"], bi18_page);
+
+    // 19. Round 26 P1: On a baseline-only replica where a Phase 2B custom copy omitted `icon` at
+    //     creation and added `icon: "🔥"` BEFORE the v2 baseline was captured (so the baseline
+    //     carries `icon: "🔥"` and `version: 2`, with no local `ops`), `burn-tracker@v2` MUST
+    //     refuse with `conflict` and never overwrite the custom page's spec.
+    {
+        use krnl_core::sync_types::{
+            Change, Field, Operation, Placement, RowMutation, RowOrigin, TransactionId, TypedRowId, WriteKind,
+        };
+        let f19 = Fixture::new("ui-template-p2b-baseline-post-icon-edit");
+        let t19 = f19.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let t19_orig = t19["pages"][0]["id"].as_str().unwrap().to_owned();
+        let t19_wid = t19["widgets"][0]["id"].as_str().unwrap().to_owned();
+        let t19_spec = f19.agent("ui_page_get", json!({ "page": t19_orig }))["spec"].clone();
+        f19.w.app.store.write(|w| w.delete(Table::UiPages, &t19_orig)).unwrap();
+        let t19_page = f19.agent(
+            "ui_page_create",
+            json!({ "project": "KOB", "slug": "burn-tracker", "title": "Burn & Runway", "pinned": true, "spec": t19_spec }),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f19.agent("ui_page_update", json!({ "page": t19_page, "expected_version": 1, "icon": "🔥" }));
+        let p2b_t19_record = json!({
+            "id": "burn-tracker@v1",
+            "installKey": "burn-tracker",
+            "databases": t19["databases"],
+            "widgets": [{ "slug": "burn-runway-gauge", "id": t19_wid, "version": 1 }]
+        });
+        f19.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                    (p2b_t19_record.to_string(), &t19_page),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let p19_doc = f19.w.app.store.read(|r| r.get(Table::UiPages, &t19_page)).unwrap().unwrap();
+        let p19_ops: Vec<Operation> = p19_doc
+            .iter()
+            .filter(|(k, _)| k.as_str() != "_id")
+            .map(|(k, v)| Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+            })
+            .collect();
+        f19.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from ops where id = ?1", [&t19_page])?;
+                crate::functions::doc_content::tests::activate_shared_baseline(w, &f19.s.ws, None, [], [19; 32])?;
+                for sql in [
+                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                ] {
+                    w.conn().execute(sql, (Table::UiPages.number(), &t19_page))?;
+                }
+                w.seed_v2(&RowMutation {
+                    row: TypedRowId::new(Table::UiPages, t19_page.clone()).unwrap(),
+                    origin: RowOrigin::LegacyBaseline { manifest: [19u8; 32] },
+                    transaction: TransactionId([19u8; 16]),
+                    placement: Placement { before: None, after: None },
+                    operations: p19_ops,
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        let err19 = f19
+            .w
+            .call(&f19.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err19).0, "conflict");
+        assert_eq!(f19.agent("ui_page_get", json!({ "page": t19_page }))["spec"], t19_spec);
+    }
+
+    // 20. Round 26 P2: With two whole Phase 2B built-in `burn-tracker@v1` installs sharing the same
+    //     key and place, the first `burn-tracker@v2` upgrades the oldest install, and an identical
+    //     retry replays that same upgraded install instead of switching to and mutating the second.
+    let f20 = Fixture::new("ui-template-p2b-two-builtins-no-switch");
+    let first20 = f20.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let p20_1 = first20["pages"][0]["id"].as_str().unwrap().to_owned();
+    let w20_1 = first20["widgets"][0]["id"].as_str().unwrap().to_owned();
+    // Free both page slug and widget slug (simulating Phase 2B rename + archive, then second install, then unarchive).
+    f20.agent("ui_page_update", json!({ "page": p20_1, "expected_version": 1, "slug": "burn-old" }));
+    f20.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute("update uiWidgets set doc = json_set(doc, '$.archived', json('true')) where id = ?1", [&w20_1])?;
+            w.conn().execute("update uiPages set doc = json_set(doc, '$.installKey', 'burn-old', '$.template.installKey', 'burn-old') where id = ?1", [&p20_1])?;
+            Ok(())
+        })
+        .unwrap();
+    let p2b_20_1 = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-old",
+        "databases": first20["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": w20_1, "version": 1 }]
+    });
+    // Temporarily move `p20_1` to another workspace so a genuine second default v1 installs at
+    // `burn-tracker` (simulating Phase 2B's duplicate default install), then restore `p20_1`.
+    let other_ws = f20.w.studio("TempMove").ws;
+    f20.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.workspaceId', ?1) where id = ?2",
+                (&other_ws, &p20_1),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let real_second20 = f20.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let p20_b = real_second20["pages"][0]["id"].as_str().unwrap().to_owned();
+    let w20_b = real_second20["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let p20_b_spec_before = f20.agent("ui_page_get", json!({ "page": p20_b }))["spec"].clone();
+    let p2b_20_b = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-tracker",
+        "databases": real_second20["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": w20_b, "version": 1 }]
+    });
+    f20.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute("update uiWidgets set doc = json_set(doc, '$.archived', json('false')) where id = ?1", [&w20_1])?;
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.workspaceId', ?1, '$.installKey', 'burn-old', '$.template', json(?2)) where id = ?3",
+                (&f20.s.ws, p2b_20_1.to_string(), &p20_1),
+            )?;
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_20_b.to_string(), &p20_b),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // First call upgrades the oldest (`p20_1`) in place.
+    let up20 = f20.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!((&up20["installed"], &up20["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
+    assert_eq!(up20["pages"][0]["id"], p20_1);
+    // Identical retry MUST replay `p20_1` (`installed: false`) and leave `p20_b` untouched at v1!
+    let rep20 = f20.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(rep20["installed"], false);
+    assert_eq!(rep20["pages"][0]["id"], p20_1);
+    assert_eq!(f20.agent("ui_page_get", json!({ "page": p20_b }))["spec"], p20_b_spec_before);
+    assert_eq!(f20.agent("ui_page_get", json!({ "page": p20_b }))["template"]["id"], "burn-tracker@v1");
 }
 
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
