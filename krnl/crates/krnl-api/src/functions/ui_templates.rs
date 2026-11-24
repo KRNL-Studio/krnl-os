@@ -296,13 +296,10 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
         if hr != wr || !krnl_core::id::is_id_of(db_id, Table::Databases) {
             return Ok(None);
         }
-        let db_ws_ok = r
-            .get_field(Table::Databases, db_id, "workspaceId")
-            .map_err(AppError::Internal)?
-            .and_then(|v| v.as_str().map(|s| s == workspace))
-            .unwrap_or(false);
-        if !db_ws_ok {
-            return Ok(None);
+        if let Some(db_ws) = r.get_field(Table::Databases, db_id, "workspaceId").map_err(AppError::Internal)? {
+            if db_ws.as_str() != Some(workspace) {
+                return Ok(None);
+            }
         }
         // Phase 2B (`907d129a`) always recorded each database's creation-time `name` and
         // `properties` (`[{id, name, type}]`) in `template.databases`. Verify that immutable
@@ -362,49 +359,76 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
         if !krnl_core::id::is_id_of(wid, Table::UiWidgets) {
             return Ok(None);
         }
-        let ws_ok = r
-            .get_field(Table::UiWidgets, wid, "workspaceId")
-            .map_err(AppError::Internal)?
-            .and_then(|v| v.as_str().map(|s| s == workspace))
-            .unwrap_or(false);
-        if !ws_ok {
-            return Ok(None);
-        }
-        let edited = r
-            .get_field(Table::UiWidgets, wid, "version")
-            .map_err(AppError::Internal)?
-            .and_then(|v| v.as_f64())
-            .is_some_and(|v| v > 1.0);
-        // Use `created_field` (true creation ops only, never a post-edit v2 `Baseline` snapshot) so
-        // a baseline-only replica whose widget was edited (`version > 1`) before the snapshot still
-        // retains its built-in provenance and recovered install key.
-        let html_ok = match r.created_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
-            Some(orig) => orig.as_str() == Some(want_html),
-            None => {
-                edited
-                    || r.get_field(Table::UiWidgets, wid, "htmlBundle")
-                        .map_err(AppError::Internal)?
-                        .and_then(|v| v.as_str().map(|s| s == want_html))
-                        .unwrap_or(false)
-            }
-        };
-        if !html_ok {
-            return Ok(None);
-        }
         let mut expected_manifest = ww.get("manifest").cloned().unwrap_or(Value::Null);
         rebind(&mut expected_manifest, &refs);
         if let Some(obj) = expected_manifest.as_object_mut() {
             obj.insert("slug".into(), json!(h_slug));
         }
+        let widget_ws = r.get_field(Table::UiWidgets, wid, "workspaceId").map_err(AppError::Internal)?;
+        if let Some(ws) = &widget_ws {
+            if ws.as_str() != Some(workspace) {
+                return Ok(None);
+            }
+        }
+        let widget_exists = widget_ws.is_some();
+        // Always verify widget manifest against creation history (`created_field`), or against the
+        // stored manifest when only a baseline snapshot exists (never bypassed by `version > 1`).
         let manifest_ok = match r.created_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)? {
             Some(orig) => orig == expected_manifest,
             None => {
-                edited
+                !widget_exists
                     || r.get_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)?.as_ref()
                         == Some(&expected_manifest)
             }
         };
         if !manifest_ok {
+            return Ok(None);
+        }
+        // Verify widget HTML against true creation history (`created_field`, never a post-edit v2
+        // `Baseline` snapshot). On a baseline-only replica where the widget was edited (`version > 1`)
+        // before the snapshot, allow an HTML edit only while the widget's manifest, title, and
+        // description still match the shipped built-in widget.
+        let html_ok = match r.created_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
+            Some(orig) => orig.as_str() == Some(want_html),
+            None => {
+                if !widget_exists
+                    || r.get_field(Table::UiWidgets, wid, "htmlBundle")
+                        .map_err(AppError::Internal)?
+                        .and_then(|v| v.as_str().map(|s| s == want_html))
+                        .unwrap_or(false)
+                {
+                    true
+                } else {
+                    let edited = r
+                        .get_field(Table::UiWidgets, wid, "version")
+                        .map_err(AppError::Internal)?
+                        .and_then(|v| v.as_f64())
+                        .is_some_and(|v| v > 1.0);
+                    let want_title = ww
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .or_else(|| ww.pointer("/manifest/name").and_then(Value::as_str))
+                        .unwrap_or_default();
+                    let want_desc = ww
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .or_else(|| ww.pointer("/manifest/description").and_then(Value::as_str))
+                        .unwrap_or_default();
+                    let title_ok = r
+                        .get_field(Table::UiWidgets, wid, "title")
+                        .map_err(AppError::Internal)?
+                        .and_then(|v| v.as_str().map(|s| s == want_title))
+                        .unwrap_or(false);
+                    let desc_ok = r
+                        .get_field(Table::UiWidgets, wid, "description")
+                        .map_err(AppError::Internal)?
+                        .and_then(|v| v.as_str().map(|s| s == want_desc))
+                        .unwrap_or(false);
+                    edited && title_ok && desc_ok
+                }
+            }
+        };
+        if !html_ok {
             return Ok(None);
         }
         slugs.insert(base.to_owned(), (wid.to_owned(), h_slug.to_owned()));

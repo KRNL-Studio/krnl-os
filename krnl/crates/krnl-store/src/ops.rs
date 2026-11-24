@@ -345,8 +345,10 @@ impl Read<'_> {
         let encoded: Option<String> = self
             .conn()
             .prepare_cached(
-                "select value from ops where tbl = ?1 and id = ?2 and field = ?3 and value is not null \
-                 order by hlc asc limit 1",
+                "select o.value from ops o \
+                 where o.tbl = ?1 and o.id = ?2 and o.field = ?3 and o.value is not null \
+                   and exists (select 1 from ops c where c.tbl = ?1 and c.id = ?2 and c.field = '_creationTime') \
+                 order by o.hlc asc limit 1",
             )?
             .query_row(params![table.number(), id, field], |r| r.get(0))
             .optional()?

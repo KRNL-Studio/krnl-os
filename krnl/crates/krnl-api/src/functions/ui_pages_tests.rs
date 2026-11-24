@@ -2358,6 +2358,20 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
                 Ok(())
             })
             .unwrap();
+        // Round 20 P2-2: A subsequent local edit on the baseline-only replica writes to legacy `ops`
+        // without a `_creationTime` row; `created_field` must ignore that post-baseline patch so
+        // `burn-q2` keeps resolving and upgrading in place.
+        let rep_edited_again = "<div>Edited again locally on baseline replica</div>";
+        f6.agent(
+            "ui_widget_save",
+            json!({
+                "project": "KOB",
+                "expected_version": 2,
+                "manifest": rep_widget_orig["manifest"],
+                "html_bundle": rep_edited_again,
+                "title": rep_widget_orig["title"],
+            }),
+        );
         let rep_listed =
             f6.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-q2" }));
         assert_eq!(rep_listed["pages"].as_array().unwrap().len(), 1);
@@ -2367,8 +2381,112 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
         assert_eq!((&rep_up["installed"], &rep_up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
         assert_eq!(rep_up["pages"][0]["id"], rep_page);
         assert_eq!(rep_up["widgets"][0]["id"], rep_wid);
-        assert_eq!(f6.agent("ui_widget_get", json!({ "widget": rep_wid }))["htmlBundle"], rep_edited_html);
+        assert_eq!(f6.agent("ui_widget_get", json!({ "widget": rep_wid }))["htmlBundle"], rep_edited_again);
+
+        // 7. Round 20 P1: On a baseline-only replica, a Phase 2B custom `burn-tracker@v1` bundle
+        //    that kept the built-in DB schemas, page spec, and widget HTML, shipped a DIFFERENT
+        //    widget manifest, and reached `version: 2` via a title edit before the baseline snapshot
+        //    MUST NOT qualify as built-in or be overwritten by v2.
+        let f7 = Fixture::new("ui-template-p2b-custom-manifest-v2-replica");
+        let cm = f7.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let cm_page = cm["pages"][0]["id"].as_str().unwrap().to_owned();
+        let cm_wid = cm["widgets"][0]["id"].as_str().unwrap().to_owned();
+        let cm_widget = f7.agent("ui_widget_get", json!({ "widget": cm_wid }));
+        let mut custom_manifest = cm_widget["manifest"].clone();
+        custom_manifest["description"] = json!("Custom widget manifest description");
+        f7.agent(
+            "ui_widget_save",
+            json!({
+                "project": "KOB",
+                "expected_version": cm_widget["version"],
+                "manifest": custom_manifest,
+                "html_bundle": cm_widget["htmlBundle"],
+                "title": "Edited Custom Title",
+            }),
+        );
+        let p2b_cm_record = json!({
+            "id": "burn-tracker@v1",
+            "installKey": "burn-tracker",
+            "databases": cm["databases"],
+            "widgets": [{ "slug": "burn-runway-gauge", "id": cm_wid, "version": 1 }]
+        });
+        let cm_doc = f7.w.app.store.read(|r| r.get(Table::UiWidgets, &cm_wid)).unwrap().unwrap();
+        let cm_ops: Vec<Operation> = cm_doc
+            .iter()
+            .filter(|(k, _)| k.as_str() != "_id")
+            .map(|(k, v)| Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+            })
+            .collect();
+        let cm_orig_spec = f7.agent("ui_page_get", json!({ "page": cm_page }))["spec"].clone();
+        f7.w.app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from ops where id in (?1, ?2)", (&cm_wid, &cm_page))?;
+                crate::functions::doc_content::tests::activate_shared_baseline(w, &f7.s.ws, None, [], [15; 32])?;
+                for sql in [
+                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                ] {
+                    w.conn().execute(sql, (Table::UiWidgets.number(), &cm_wid))?;
+                }
+                w.seed_v2(&RowMutation {
+                    row: TypedRowId::new(Table::UiWidgets, cm_wid.clone()).unwrap(),
+                    origin: RowOrigin::LegacyBaseline { manifest: [8u8; 32] },
+                    transaction: TransactionId([8u8; 16]),
+                    placement: Placement { before: None, after: None },
+                    operations: cm_ops,
+                })?;
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                    (p2b_cm_record.to_string(), &cm_page),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err7 =
+            f7.w.call(&f7.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+                .unwrap_err();
+        assert_eq!(code_and_message(err7).0, "conflict");
+        assert_eq!(f7.agent("ui_page_get", json!({ "page": cm_page }))["spec"], cm_orig_spec);
     }
+
+    // 8. Round 20 P2-3: Permanently deleting a Phase 2B database must still report `"is no longer whole"`
+    //    on `burn-tracker@v2` so `packages/connectors` can recover surviving DBs and recreate the missing one.
+    let f8 = Fixture::new("ui-template-p2b-deleted-db-recovery");
+    let del = f8.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let del_page = del["pages"][0]["id"].as_str().unwrap().to_owned();
+    let del_sub = by_ref(&del, "db_burn_subscriptions")["id"].as_str().unwrap().to_owned();
+    let del_wid = del["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let p2b_del_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-tracker",
+        "databases": del["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": del_wid, "version": 1 }]
+    });
+    f8.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_del_record.to_string(), &del_page),
+            )?;
+            w.delete(Table::Databases, &del_sub)?;
+            Ok(())
+        })
+        .unwrap();
+    let (code8, msg8) = code_and_message(
+        f8.w.call(&f8.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err(),
+    );
+    assert_eq!(code8, "conflict");
+    assert!(
+        msg8.contains("is no longer whole"),
+        "expected no-longer-whole conflict for connector recovery, got: {msg8}"
+    );
 }
 
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
