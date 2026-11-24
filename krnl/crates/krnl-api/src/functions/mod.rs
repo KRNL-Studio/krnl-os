@@ -113,6 +113,11 @@ mod search;
 mod session_route;
 mod sessions;
 mod text_merge;
+mod ui_pages;
+#[cfg(test)]
+mod ui_pages_tests;
+mod ui_spec;
+mod ui_templates;
 mod users;
 mod what_changed;
 pub(crate) mod whats_true;
@@ -277,6 +282,8 @@ const MODULES: &[Functions] = &[
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
     search::FUNCTIONS,
+    ui_pages::FUNCTIONS,
+    ui_templates::FUNCTIONS,
     users::FUNCTIONS,
     what_changed::FUNCTIONS,
     whats_true::FUNCTIONS,

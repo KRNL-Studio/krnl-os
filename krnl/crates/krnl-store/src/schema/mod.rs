@@ -127,6 +127,7 @@ mod search_test;
 mod slice;
 mod stale_digests;
 mod storage;
+mod ui_pages;
 mod whats_true;
 mod working_rules;
 
@@ -197,6 +198,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &reviews::SCHEMA,
     &working_rules::SCHEMA,
     &release_boundary::SCHEMA,
+    &ui_pages::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

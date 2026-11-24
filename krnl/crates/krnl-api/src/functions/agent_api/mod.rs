@@ -38,6 +38,7 @@ mod reviews;
 mod reviews_tests;
 mod runner;
 pub(crate) mod shapes;
+mod ui;
 mod work;
 mod writes;
 
@@ -96,8 +97,8 @@ enum Action {
 /// names it until it is ported.
 macro_rules! actions {
     ($($a:literal),* $(,)?) => {
-        const ACTIONS: [&str; 121] = [$($a),*];
-        const UNPORTED: [&str; 121] = [$(concat!("agentApi:", $a)),*];
+        const ACTIONS: [&str; 129] = [$($a),*];
+        const UNPORTED: [&str; 129] = [$(concat!("agentApi:", $a)),*];
     };
 }
 
@@ -120,12 +121,15 @@ actions! {
     "github_automation", "github_no_repository", "github_dismiss_stray", "github_proposals",
     "github_proposals_decide", "boards", "board_create", "board_add", "board_edit", "board_upload_url",
     "board_image", "board_read", "board_comments", "board_comment", "board_comment_delete", "runner_poll",
-    "run_claim", "run_update", "message_edit", "run_cancel", "board_update", "doc_update",
+    "run_claim", "run_update", "message_edit", "run_cancel", "board_update",
+    // The core's own: the Intelligent UI (ui.rs). Before doc_update, so the list still ends as today's does.
+    "ui_page_create", "ui_page_update", "ui_page_get", "ui_page_list", "ui_widget_save", "ui_widget_get",
+    "ui_widget_list", "template_install", "doc_update",
 }
 
 /// The actions that only read (TS `READ_ACTIONS`). They run as a query: no writes, nothing for live
 /// queries to re-run. The first call under a new name still goes through `call`, which creates the member.
-pub const READ_ACTIONS: [&str; 37] = [
+pub const READ_ACTIONS: [&str; 41] = [
     "heartbeat",
     "work_queue",
     "invites",
@@ -163,6 +167,10 @@ pub const READ_ACTIONS: [&str; 37] = [
     "db_row_page",
     "db_row_comments",
     "board_comments",
+    "ui_page_get",
+    "ui_page_list",
+    "ui_widget_get",
+    "ui_widget_list",
 ];
 
 /// A read action whose call writes, so it goes the write path: a row page's new body, or a query that
@@ -299,6 +307,14 @@ fn action_of(name: &str) -> Option<Action> {
         "db_row_comments" => Action::Read(databases::db_row_comments),
         "db_row_comment" => Action::Write(databases::db_row_comment),
         "db_row_comment_delete" => Action::Write(databases::db_row_comment_delete),
+        "ui_page_create" => Action::Write(ui::ui_page_create),
+        "ui_page_update" => Action::Write(ui::ui_page_update),
+        "ui_page_get" => Action::Read(ui::ui_page_get),
+        "ui_page_list" => Action::Read(ui::ui_page_list),
+        "ui_widget_save" => Action::Write(ui::ui_widget_save),
+        "ui_widget_get" => Action::Read(ui::ui_widget_get),
+        "ui_widget_list" => Action::Read(ui::ui_widget_list),
+        "template_install" => Action::Write(ui::template_install),
         _ => {
             let at = ACTIONS.iter().position(|a| *a == name)?;
             Action::Unported(UNPORTED[at])

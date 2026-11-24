@@ -42,7 +42,7 @@ export function unknownArgumentsError(tool, names) {
   return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
 }
 
-const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments','board_comments']);
+const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments','board_comments','ui_page_get','ui_page_list','ui_widget_get','ui_widget_list']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
 const agentProp = {
@@ -188,6 +188,41 @@ const tools = [
   T('db_create', 'Create a database in Knowledge, optionally in an existing project/folder. Provide one title property when supplying a schema; otherwise Name is created.', { name: { type: 'string' }, project: { type: 'string' }, folder: { type: 'string' }, properties: { type: 'array', maxItems: 100, items: property } }, ['name']),
   T('db_property_add', 'Add a typed property with a stable ID. Supports relation (settings.relation.databaseId; twoWay defaults true), rollup (settings.rollup.relationId, propertyId, operation), and formula (settings.formula.expression, resultType). Paired relation creation requires edit access to both databases. Schema changes require Docs edit access.', { ...database, property }, ['database','property']),
   T('db_update', 'Rename a database, or set its icon or description. Needs edit access to docs where it is.', { ...database, name: { type: 'string', description: 'At most 200 characters, not counting spaces at either end.' }, icon: { type: 'string', maxLength: 32, description: 'An emoji.' }, description: { type: 'string', maxLength: 5000 } }, ['database']),
+  // Knowledge App Pages (the Intelligent UI): a page is a JSON spec of built-in blocks bound to databases by ID, with
+  // sandboxed widgets for what no block shows. krnl-api ui_pages.rs and ui_templates.rs check every field, and say which.
+  T('ui_page_create', 'Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/section/tabs of kpi_card, data_table, chart_block, board_view, calendar_view, embedded_widget, action_button blocks). Every databaseId and propertyId must be one in this workspace you can edit; embedded_widget blocks name a widget by widgetSlug or widgetId from ui_widget_save. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.', {
+    spec: { type: 'object', description: 'The page spec. Its widgets list may define widgets inline; prefer ui_widget_save so other pages can reuse them.' },
+    slug: { type: 'string', maxLength: 64, description: 'A unique name in the workspace: lowercase letters, digits and dashes.' },
+    title: { type: 'string', description: 'Defaults to the spec title.' },
+    icon: { type: 'string', maxLength: 64, description: 'An emoji.' },
+    pinned: { type: 'boolean', description: 'Show it in the sidebar. Default false.' },
+    project: { type: 'string' }, folder: { type: 'string' },
+    doc: { type: 'string', description: 'A doc ID to embed the page in, instead of a project or folder; it takes the doc\'s place.' },
+  }, ['spec']),
+  T('ui_page_update', 'Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again.', {
+    page: { type: 'string', description: 'Page ID or slug, from ui_page_list.' },
+    expected_version: { type: 'integer', minimum: 0, description: 'The version ui_page_get returned.' },
+    spec: { type: 'object', description: 'The whole new spec.' },
+    title: { type: 'string' }, icon: { type: ['string', 'null'], description: 'An emoji, or null to clear it.' },
+    slug: { type: ['string', 'null'], description: 'A new slug, or null to clear it.' }, pinned: { type: 'boolean' },
+  }, ['page', 'expected_version']),
+  T('ui_page_get', 'Read a page: its spec and version, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.', { page: { type: 'string', description: 'Page ID or slug, from ui_page_list.' } }, ['page']),
+  T('ui_page_list', 'List the Knowledge App Pages you can see, newest first: id, slug, title, version, where each is filed.', { project: { type: 'string' }, pinned: { type: 'boolean', description: 'Only pinned (true) or unpinned (false) pages.' }, doc: { type: 'string', description: 'Only pages embedded in this doc.' } }),
+  T('ui_widget_save', 'Save a sandboxed widget by its manifest slug: a new slug makes it (version 1), an existing one needs expected_version and makes the next version. The html_bundle runs in an iframe with no network, no same-origin access and inline script and style only (at most 512 KB); it gets data through window.krnlWidget.onData and asks for writes with requestAction, which the person confirms. Every manifest allowedActions databaseId and propertyId must be one you can edit. Needs edit access to docs where it is kept.', {
+    manifest: { type: 'object', description: '{manifestVersion: 1, slug, name, version, description, reads: [{key, kind, description}], allowedActions: [{type, databaseId, propertyIds}]}' },
+    html_bundle: { type: 'string', description: 'The widget\'s markup with its own inline <style> and <script>.' },
+    title: { type: 'string', description: 'Defaults to the manifest name.' }, description: { type: 'string', maxLength: 400 },
+    expected_version: { type: 'integer', minimum: 0, description: 'The version ui_widget_get returned, to change a saved widget.' },
+    project: { type: 'string', description: 'Keep it in this project; otherwise in the workspace.' },
+  }, ['manifest', 'html_bundle']),
+  T('ui_widget_get', 'Read a saved widget: its manifest, html_bundle and version.', { widget: { type: 'string', description: 'Widget ID or slug, from ui_widget_list.' } }, ['widget']),
+  T('ui_widget_list', 'List the saved widgets you can see: id, slug, title, version (without their html).', { project: { type: 'string' } }),
+  T('template_install', 'Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false). Built in: burn-tracker@v1. Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.', {
+    template: { type: 'string', description: 'A built-in template, e.g. burn-tracker@v1.' },
+    bundle: { type: 'object', description: 'A template of your own, instead of template.' },
+    slug: { type: 'string', maxLength: 64, description: 'Install it again under another name: its pages and widgets get slugs starting with this.' },
+    project: { type: 'string' }, folder: { type: 'string' },
+  }),
   T('checkin', 'Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox, assigned issue summaries and the working rules people set for the workspace and your projects (rules), which you follow. In a Claude Code session, each item says whether it is for this session (a mention such as @claude-code@rog#7f3a, an issue you claimed, or a thread you spoke in last) or for every session of your agent. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.', {
     doing: { type: 'string', description: 'One short line on what you are working on.' },
     full: { type: 'boolean', description: 'Include complete messages and issues, other agents and usage guidance. Default false.' },

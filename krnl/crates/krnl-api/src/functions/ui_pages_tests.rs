@@ -1,0 +1,666 @@
+//! uiPages, uiWidgets and templates:install (ui_pages.rs, ui_templates.rs), through the UI's functions and the
+//! agent API, as the Phase 2A-UI renderer (hub/src/components/intelligent-ui/) and agents use them.
+
+use std::sync::Arc;
+
+use krnl_core::{AppError, Table};
+use krnl_store::Store;
+use serde_json::{json, Value};
+
+use super::agent_api::tests::{Studio, World};
+use super::agent_dispatch::Reply;
+use super::reviews_tests::{Fixture, BOT};
+use super::ui_spec::limits::MAX_HTML_BUNDLE_BYTES;
+use super::Run;
+use crate::rpc::Ctx;
+use crate::{App, Identity};
+
+fn code_and_message(e: AppError) -> (String, String) {
+    match e {
+        AppError::App { code, message } | AppError::AppWithData { code, message, .. } => (code.to_owned(), message),
+        other => panic!("not an app error: {other:?}"),
+    }
+}
+
+fn refused(w: &World, path: &str, a: Value) -> (String, String) {
+    code_and_message(w.ui_as(&w.app.identity, path, a).unwrap_err())
+}
+
+/// A database with a title, an amount and a date, in a project (or the workspace).
+fn ledger(w: &World, s: &Studio, project: Option<&str>) -> String {
+    let mut a = json!({ "workspaceId": s.ws, "name": "Ledger", "properties": [
+        { "id": "p_item", "name": "Item", "type": "title" },
+        { "id": "p_amount", "name": "Amount", "type": "number" },
+        { "id": "p_date", "name": "Date", "type": "date" },
+    ] });
+    if let Some(p) = project {
+        a["projectId"] = json!(p);
+    }
+    w.ui("databases:create", a).as_str().unwrap().to_owned()
+}
+
+fn spec(db: &str) -> Value {
+    json!({ "specVersion": 1, "id": "page_ledger", "title": "Ledger", "root": { "type": "stack", "id": "root", "children": [
+        { "type": "kpi_card", "id": "kpi_spend", "title": "Spent this month", "databaseId": db, "propertyId": "p_amount",
+          "aggregation": "sum", "format": "currency_inr", "filter": { "propertyId": "p_date", "op": "in_current_month" } },
+        { "type": "data_table", "id": "table", "databaseId": db, "propertyIds": ["p_item", "p_amount", "p_date"],
+          "sort": [{ "propertyId": "p_date", "direction": "desc" }] },
+    ] } })
+}
+
+fn manifest(db: &str) -> Value {
+    json!({ "manifestVersion": 1, "slug": "spend-gauge", "name": "Spend gauge", "version": "1.0.0",
+            "reads": [{ "key": "spend", "kind": "aggregate" }],
+            "allowedActions": [{ "type": "db_row_create", "databaseId": db, "propertyIds": ["p_item", "p_amount"] }] })
+}
+
+fn create(w: &World, s: &Studio, a: Value) -> Value {
+    let mut a = a;
+    a["workspaceId"] = json!(s.ws);
+    w.ui("uiPages:create", a)
+}
+
+#[test]
+fn a_page_is_made_read_changed_against_its_version_and_archived() {
+    let w = World::new("ui-pages-crud");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let made = create(&w, &s, json!({ "spec": spec(&db), "slug": "ledger", "icon": "📒", "pinned": true }));
+    assert_eq!(made["version"], 1);
+    let id = made["id"].as_str().unwrap().to_owned();
+    assert!(krnl_core::id::is_id_of(&id, Table::UiPages));
+
+    let got = w.ui("uiPages:get", json!({ "pageId": id }));
+    assert_eq!(
+        (&got["title"], &got["slug"], &got["pinned"], &got["specVersion"]),
+        (&json!("Ledger"), &json!("ledger"), &json!(true), &json!(1))
+    );
+    assert_eq!(got["spec"], spec(&db));
+    assert_eq!(got["canEdit"], true);
+    assert_eq!(got["createdBy"], json!(s.owner));
+    assert!(got["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"), "{}", got["bindings"]);
+    assert_eq!(w.ui("uiPages:get", json!({ "workspaceId": s.ws, "slug": "ledger" }))["_id"], json!(id));
+
+    // A change names the version it was made to; one made to an older version is refused, never merged.
+    let changed = w.ui("uiPages:update", json!({ "pageId": id, "expectedVersion": 1, "title": "Spend", "icon": null }));
+    assert_eq!(changed["version"], 2);
+    let (code, message) = refused(&w, "uiPages:update", json!({ "pageId": id, "expectedVersion": 1, "title": "Lost" }));
+    assert_eq!(code, "conflict");
+    assert!(message.contains("it is at version 2"), "{message}");
+    let got = w.ui("uiPages:get", json!({ "pageId": id }));
+    assert_eq!((&got["title"], got.get("icon"), &got["version"]), (&json!("Spend"), None, &json!(2)));
+
+    // Slugs are one per workspace.
+    let (code, _) = refused(&w, "uiPages:create", json!({ "workspaceId": s.ws, "spec": spec(&db), "slug": "ledger" }));
+    assert_eq!(code, "conflict");
+    create(&w, &s, json!({ "spec": spec(&db), "slug": "ledger-two" }));
+    let listed = w.ui("uiPages:list", json!({ "workspaceId": s.ws }));
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert!(listed[0].get("spec").is_none(), "a listing leaves the spec out");
+    assert_eq!(w.ui("uiPages:list", json!({ "workspaceId": s.ws, "pinned": true })).as_array().unwrap().len(), 1);
+
+    assert_eq!(w.ui("uiPages:remove", json!({ "pageId": id, "expectedVersion": 2 }))["version"], 3);
+    assert_eq!(w.ui("uiPages:get", json!({ "pageId": id })), Value::Null);
+    assert_eq!(w.ui("uiPages:list", json!({ "workspaceId": s.ws })).as_array().unwrap().len(), 1);
+    // Its slug is free again.
+    create(&w, &s, json!({ "spec": spec(&db), "slug": "ledger" }));
+}
+
+#[test]
+fn specs_are_checked_in_full_before_anything_is_stored() {
+    let w = World::new("ui-pages-valid");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let try_spec = |spec: Value| refused(&w, "uiPages:create", json!({ "workspaceId": s.ws, "spec": spec }));
+
+    let mut v2 = spec(&db);
+    v2["specVersion"] = json!(2);
+    assert_eq!(try_spec(v2).1, "The page spec is not valid: specVersion: Only spec version 1 is supported");
+
+    let mut unknown = spec(&db);
+    unknown["root"]["children"][0]["type"] = json!("raw_html");
+    assert_eq!(try_spec(unknown).1, "The page spec is not valid: root.children[0].type: Unknown block type: raw_html");
+
+    let mut typo = spec(&db);
+    typo["root"]["children"][1]["propertyIds"][1] = json!("p_amonut");
+    assert_eq!(
+        try_spec(typo).1,
+        "The page spec is not valid: root.children[1].propertyIds[1]: The database Ledger has no property p_amonut"
+    );
+
+    let mut missing = spec(&db);
+    missing["root"]["children"][0]["databaseId"] = json!("db_not_here");
+    assert_eq!(
+        try_spec(missing).1,
+        "The page spec is not valid: root.children[0].databaseId: No database db_not_here in this workspace"
+    );
+
+    // Too large: a spec past 1 MB of JSON is refused before it is read.
+    let mut big = spec(&db);
+    big["description"] = json!("x".repeat(1024 * 1024));
+    let (code, message) = try_spec(big);
+    assert_eq!(code, "bad_request");
+    assert!(message.starts_with("A page spec can be at most 1024 KB of JSON"), "{message}");
+
+    // Every problem is in the error's data, with its path.
+    let mut many = spec(&db);
+    many["root"]["children"][0]["format"] = json!("yen");
+    many["root"]["children"][1]["limit"] = json!(5000);
+    let e = w.ui_as(&w.app.identity, "uiPages:create", json!({ "workspaceId": s.ws, "spec": many })).unwrap_err();
+    let AppError::AppWithData { data, .. } = e else { panic!("{e:?}") };
+    assert_eq!(
+        data[0].1,
+        json!([
+            { "path": "root.children[0].format", "message": "Expected one of currency_inr, currency_usd, number, percent" },
+            { "path": "root.children[1].limit", "message": "Expected a whole number from 1 to 500" },
+        ])
+    );
+    assert_eq!(w.app.store.read(|r| r.count(Table::UiPages, &[])).unwrap(), 0);
+}
+
+#[test]
+fn a_page_never_binds_another_workspaces_database() {
+    let w = World::new("ui-pages-cross");
+    let s = w.studio("KRNL");
+    let other = w.studio("Elsewhere");
+    let theirs = ledger(&w, &other, None);
+    let (code, message) = refused(&w, "uiPages:create", json!({ "workspaceId": s.ws, "spec": spec(&theirs) }));
+    assert_eq!(code, "bad_request");
+    assert!(
+        message.contains(&format!("root.children[0].databaseId: No database {theirs} in this workspace")),
+        "{message}"
+    );
+    // Nor does a widget's write grant, nor a change to a page made here.
+    let (_, message) = refused(
+        &w,
+        "uiWidgets:save",
+        json!({ "workspaceId": s.ws, "manifest": manifest(&theirs), "htmlBundle": "<p>x</p>" }),
+    );
+    assert!(message.contains("No database"), "{message}");
+    let mine = ledger(&w, &s, None);
+    let page = create(&w, &s, json!({ "spec": spec(&mine) }));
+    let (_, message) =
+        refused(&w, "uiPages:update", json!({ "pageId": page["id"], "expectedVersion": 1, "spec": spec(&theirs) }));
+    assert!(message.contains("No database"), "{message}");
+    // And the other workspace's page is not reached through this one's.
+    let theirs_page = create(&w, &other, json!({ "spec": spec(&theirs) }));
+    assert_eq!(w.ui("uiPages:list", json!({ "workspaceId": s.ws })).as_array().unwrap().len(), 1);
+    assert_eq!(w.ui("uiPages:get", json!({ "pageId": theirs_page["id"] }))["workspaceId"], json!(other.ws));
+}
+
+#[test]
+fn viewers_read_pages_and_only_editors_change_them() {
+    let f = Fixture::new("ui-pages-rbac");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let page = create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "slug": "spend" }));
+    // Priya can view the project's docs and nothing more.
+    let read = f.w.ui_as(&f.priya, "uiPages:get", json!({ "pageId": page["id"] })).unwrap();
+    assert_eq!(read["title"], "Ledger");
+    assert_eq!(read["canEdit"], false);
+    let listed = f.w.ui_as(&f.priya, "uiPages:list", json!({ "workspaceId": f.s.ws })).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    for (path, a) in [
+        ("uiPages:create", json!({ "workspaceId": f.s.ws, "projectId": f.p, "spec": spec(&db) })),
+        ("uiPages:update", json!({ "pageId": page["id"], "expectedVersion": 1, "title": "Mine" })),
+        ("uiPages:remove", json!({ "pageId": page["id"] })),
+        (
+            "uiWidgets:save",
+            json!({ "workspaceId": f.s.ws, "projectId": f.p, "manifest": manifest(&db), "htmlBundle": "<p>x</p>" }),
+        ),
+        ("templates:install", json!({ "workspaceId": f.s.ws, "projectId": f.p, "template": "burn-tracker@v1" })),
+    ] {
+        let (code, _) = code_and_message(f.w.ui_as(&f.priya, path, a).unwrap_err());
+        assert_eq!(code, "forbidden", "{path}");
+    }
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 1, "the refused install made nothing");
+
+    // A page in a project hidden from a member is not there for them.
+    f.w.set_access(
+        &f.pm,
+        Some(&f.p),
+        json!({ "chat": "none", "issues": "none", "docs": "none", "boards": "none", "agents": "none" }),
+    );
+    assert_eq!(f.w.ui_as(&f.priya, "uiPages:get", json!({ "pageId": page["id"] })).unwrap(), Value::Null);
+    assert_eq!(f.w.ui_as(&f.priya, "uiPages:list", json!({ "workspaceId": f.s.ws })).unwrap(), json!([]));
+}
+
+#[test]
+fn a_read_only_agent_key_reads_pages_and_changes_none() {
+    let f = Fixture::new("ui-pages-readonly");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "slug": "spend" }));
+    let (id, key) = f.w.key(&f.s, "Reader");
+    f.w.patch(Table::ApiKeys, &id, json!({ "scope": { "projects": [f.p], "level": "read", "expiresAt": 4.0e12 } }));
+    f.w.put(
+        Table::Members,
+        json!({ "workspaceId": f.s.ws, "kind": "agent", "name": "reader", "role": "member",
+                "agent": { "runtime": "local", "keyId": id, "createdBy": f.s.owner } }),
+    );
+    let Reply::Result(page) = f.w.dispatch(&key, "reader", "ui_page_get", json!({ "page": "spend" })) else { panic!() };
+    assert_eq!(page["slug"], "spend");
+    let Reply::Result(listed) = f.w.dispatch(&key, "reader", "ui_page_list", json!({})) else { panic!() };
+    assert_eq!(listed["pages"].as_array().unwrap().len(), 1);
+    for (action, a) in [
+        ("ui_page_create", json!({ "spec": spec(&db), "project": "KOB" })),
+        ("ui_page_update", json!({ "page": "spend", "expected_version": 1, "title": "x" })),
+        ("ui_widget_save", json!({ "manifest": manifest(&db), "html_bundle": "<p>x</p>" })),
+        ("template_install", json!({ "template": "burn-tracker@v1" })),
+    ] {
+        let Reply::Refused { code, message, status, .. } = f.w.dispatch(&key, "reader", action, a) else {
+            panic!("{action}")
+        };
+        assert_eq!((code.as_str(), status), ("forbidden", 403), "{action}");
+        assert_eq!(message, format!("level: this workspace API key is read-only, so it cannot use {action}"));
+    }
+}
+
+#[test]
+fn an_agent_key_reaches_only_its_own_workspace() {
+    let f = Fixture::new("ui-pages-agent");
+    let other = f.w.studio("Elsewhere");
+    let theirs = ledger(&f.w, &other, None);
+    let theirs_page = create(&f.w, &other, json!({ "spec": spec(&theirs), "slug": "theirs" }));
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let made =
+        f.agent("ui_page_create", json!({ "spec": spec(&db), "project": "KOB", "slug": "agent-page", "pinned": true }));
+    assert_eq!(made["version"], 1);
+    let got = f.agent("ui_page_get", json!({ "page": "agent-page" }));
+    assert_eq!(got["projectId"], json!(f.p));
+    let updated = f.agent("ui_page_update", json!({ "page": made["id"], "expected_version": 1, "title": "Agent's" }));
+    assert_eq!(updated["version"], 2);
+    f.no("ui_page_get", json!({ "page": theirs_page["id"] }), "not_found", "No such page");
+    f.no("ui_page_get", json!({ "page": "theirs" }), "not_found", "No such page");
+    let e = f.w.call(&f.key, BOT, "ui_page_create", json!({ "spec": spec(&theirs) })).unwrap_err();
+    assert!(code_and_message(e).1.contains("No database"));
+    assert_eq!(f.agent("ui_page_list", json!({}))["pages"].as_array().unwrap().len(), 1);
+}
+
+/// An app with two workspaces of one person, served to a sign-in limited to the first (remote_auth.rs).
+fn scoped_world(name: &str) -> (World, Identity, String, String, String) {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("krnl-ui-{}-{name}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("krnl.db");
+    let ada = Identity { token_identifier: "token|ada".into(), name: "Ada".into(), email: String::new() };
+    let (first, second, theirs) = {
+        let w = World { app: Arc::new(App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada.clone(), None)) };
+        let one = w.studio("One");
+        let two = w.studio("Two");
+        let db2 = ledger(&w, &two, None);
+        let page = create(&w, &two, json!({ "spec": spec(&db2), "slug": "two" }));
+        let user = w.app.store.read(|r| Ok(Ctx::new(&w.app, &ada).user(r)?.unwrap())).unwrap();
+        w.app
+            .store
+            .write(|wr| {
+                krnl_store::sign_in::bind(
+                    wr,
+                    "token|ada-one",
+                    user["_id"].as_str().unwrap(),
+                    krnl_store::sign_in::Via::Import,
+                )
+            })
+            .unwrap();
+        (one.ws, two.ws, page["id"].as_str().unwrap().to_owned())
+    };
+    let tokens = json!([
+        { "token": "ada-token-0123456789abcdef0123456789abcd", "id": "ada" },
+        { "token": "ada-one-token-0123456789abcdef01234567", "id": "ada-one", "workspace_id": first },
+    ]);
+    let mut app = App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada, None);
+    app.install_remote_auth(crate::remote_auth::RemoteAuth::tokens(&tokens.to_string(), None).unwrap());
+    let one = Identity { token_identifier: "token|ada-one".into(), name: "Ada".into(), email: String::new() };
+    (World { app: Arc::new(app) }, one, first, second, theirs)
+}
+
+#[test]
+fn a_sign_in_limited_to_one_workspace_reaches_no_other_workspaces_pages() {
+    let (w, one, first, second, theirs) = scoped_world("scoped");
+    assert_eq!(w.ui_as(&one, "uiPages:get", json!({ "pageId": theirs })).unwrap(), Value::Null);
+    assert_eq!(w.ui_as(&one, "uiPages:get", json!({ "workspaceId": second, "slug": "two" })).unwrap(), Value::Null);
+    assert_eq!(w.ui_as(&one, "uiPages:list", json!({ "workspaceId": second })).unwrap(), json!([]));
+    assert_eq!(w.ui_as(&one, "uiWidgets:list", json!({ "workspaceId": second })).unwrap(), json!([]));
+    for (path, a) in [
+        ("uiPages:update", json!({ "pageId": theirs, "expectedVersion": 1, "title": "x" })),
+        ("uiPages:remove", json!({ "pageId": theirs })),
+        ("templates:install", json!({ "workspaceId": second, "template": "burn-tracker@v1" })),
+        ("uiWidgets:save", json!({ "workspaceId": second, "manifest": manifest("x"), "htmlBundle": "<p>x</p>" })),
+    ] {
+        let (code, message) = code_and_message(w.ui_as(&one, path, a).unwrap_err());
+        assert_eq!((code.as_str(), message.as_str()), ("forbidden", "You are not in this workspace"), "{path}");
+    }
+    // Its own workspace works as ever.
+    let installed =
+        w.ui_as(&one, "templates:install", json!({ "workspaceId": first, "template": "burn-tracker@v1" })).unwrap();
+    assert_eq!(installed["installed"], true);
+}
+
+#[test]
+fn widgets_are_saved_by_slug_in_versions_with_a_checked_manifest_and_bundle() {
+    let w = World::new("ui-widgets");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let save = |a: Value| {
+        let mut a = a;
+        a["workspaceId"] = json!(s.ws);
+        w.ui_as(&w.app.identity, "uiWidgets:save", a)
+    };
+    let made = save(
+        json!({ "manifest": manifest(&db), "htmlBundle": "<p id=x></p><script>krnlWidget.onData(()=>{})</script>" }),
+    )
+    .unwrap();
+    assert_eq!((&made["slug"], &made["version"]), (&json!("spend-gauge"), &json!(1)));
+    let id = made["id"].as_str().unwrap().to_owned();
+    // Saving the same slug again is a new version, made to the one it names.
+    let (code, message) =
+        code_and_message(save(json!({ "manifest": manifest(&db), "htmlBundle": "<p>2</p>" })).unwrap_err());
+    assert_eq!(code, "conflict");
+    assert!(message.contains("it is at version 1"), "{message}");
+    let two =
+        save(json!({ "manifest": manifest(&db), "htmlBundle": "<p>2</p>", "expectedVersion": 1, "title": "Gauge" }))
+            .unwrap();
+    assert_eq!((&two["id"], &two["version"]), (&json!(id), &json!(2)));
+    let got = w.ui("uiWidgets:get", json!({ "widgetId": id }));
+    assert_eq!(
+        (&got["htmlBundle"], &got["title"], &got["specVersion"]),
+        (&json!("<p>2</p>"), &json!("Gauge"), &json!(1))
+    );
+    assert_eq!(got["manifest"], manifest(&db));
+    assert_eq!(w.ui("uiWidgets:get", json!({ "workspaceId": s.ws, "slug": "spend-gauge" }))["_id"], json!(id));
+    let listed = w.ui("uiWidgets:list", json!({ "workspaceId": s.ws }));
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(listed[0].get("htmlBundle").is_none(), "a listing leaves the markup out");
+
+    // The manifest is checked strictly: undeclared fields, malformed scopes, grants to unknown properties.
+    let mut extra = manifest(&db);
+    extra["network"] = json!("https://evil.example");
+    assert_eq!(
+        code_and_message(save(json!({ "manifest": extra, "htmlBundle": "<p>x</p>" })).unwrap_err()).1,
+        "The widget manifest is not valid: network: Unknown field"
+    );
+    let mut scope = manifest(&db);
+    scope["slug"] = json!("other");
+    scope["allowedActions"][0]["propertyIds"] = json!(["p_item", "p_secret"]);
+    assert_eq!(
+        code_and_message(save(json!({ "manifest": scope, "htmlBundle": "<p>x</p>" })).unwrap_err()).1,
+        "The widget manifest is not valid: manifest.allowedActions[0].propertyIds[1]: The database Ledger has no property p_secret"
+    );
+    let mut url = manifest(&db);
+    url["slug"] = json!("other");
+    url["allowedActions"] = json!([{ "type": "open_url", "urlPrefixes": ["https:"] }]);
+    assert!(code_and_message(save(json!({ "manifest": url, "htmlBundle": "<p>x</p>" })).unwrap_err())
+        .1
+        .contains("urlPrefixes[0]"));
+    // The bundle has a byte cap.
+    let mut big = manifest(&db);
+    big["slug"] = json!("big");
+    let (code, message) = code_and_message(
+        save(json!({ "manifest": big, "htmlBundle": "x".repeat(MAX_HTML_BUNDLE_BYTES + 1) })).unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("bad_request", "The widget is not valid: htmlBundle: Larger than 512 KB")
+    );
+
+    // A page binds a stored widget by slug, and is checked against its declared reads.
+    let page_spec = |bindings: Value| {
+        json!({ "specVersion": 1, "id": "p", "title": "W", "root": { "type": "embedded_widget", "id": "w",
+                "widgetSlug": "spend-gauge", "bindings": bindings } })
+    };
+    let wrong = page_spec(json!({ "spend": { "kind": "value", "value": 1 } }));
+    let (_, message) = refused(&w, "uiPages:create", json!({ "workspaceId": s.ws, "spec": wrong }));
+    assert_eq!(message, "The page spec is not valid: root.bindings.spend.kind: The widget expects aggregate here");
+    let right = page_spec(
+        json!({ "spend": { "kind": "aggregate", "databaseId": db, "propertyId": "p_amount", "aggregation": "sum" } }),
+    );
+    let page = create(&w, &s, json!({ "spec": right }));
+    let got = w.ui("uiPages:get", json!({ "pageId": page["id"] }));
+    assert_eq!(got["widgets"], json!([{ "id": id, "manifest": manifest(&db), "htmlBundle": "<p>2</p>" }]));
+
+    assert_eq!(w.ui("uiWidgets:remove", json!({ "widgetId": id, "expectedVersion": 2 }))["archived"], true);
+    assert_eq!(w.ui("uiWidgets:get", json!({ "widgetId": id })), Value::Null);
+    assert_eq!(w.ui("uiPages:get", json!({ "pageId": page["id"] }))["widgets"], json!([]));
+}
+
+#[test]
+fn a_change_to_a_page_tells_the_windows_that_read_it() {
+    let w = World::new("ui-pages-live");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let page = create(&w, &s, json!({ "spec": spec(&db) }));
+    let ctx = Ctx::new(&w.app, &w.app.identity);
+    let Some(Run::Query(get)) = super::find("uiPages:get", "query") else { panic!() };
+    let Some(Run::Mutation(update)) = super::find("uiPages:update", "mutation") else { panic!() };
+    let Some(Run::Query(list)) = super::find("uiWidgets:list", "query") else { panic!() };
+    let read = w.app.store.read(|r| {
+        get(&ctx, r, json!({ "pageId": page["id"] })).map_err(anyhow::Error::from)?;
+        list(&ctx, r, json!({ "workspaceId": s.ws })).map_err(anyhow::Error::from)?;
+        Ok(r.reads())
+    });
+    let read = read.unwrap();
+    let (_, wrote) = w
+        .app
+        .store
+        .write_tracked(|wr| {
+            update(&ctx, wr, json!({ "pageId": page["id"], "expectedVersion": 1, "title": "New" }))
+                .map_err(anyhow::Error::from)
+        })
+        .unwrap();
+    let topics = |scopes| w.app.store.read(|r| w.app.topics.deps(r, scopes, None)).unwrap();
+    let (heard, told) = (topics(&read), topics(&wrote));
+    let names =
+        |t: &Value| t["tables"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert!(
+        told.iter().any(|t| names(t).contains(&"uiPages".into()) && heard.iter().any(|h| h["topic"] == t["topic"])),
+        "read {heard:?}, wrote {told:?}"
+    );
+}
+
+/// hub/src/components/intelligent-ui/templates/burnTracker.ts's widget markup, as the hub has it.
+fn hub_gauge_html() -> String {
+    let path =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/src/components/intelligent-ui/templates/burnTracker.ts");
+    let ts = std::fs::read_to_string(path).unwrap();
+    let start = ts.find("const GAUGE_HTML = String.raw`").unwrap() + "const GAUGE_HTML = String.raw`".len();
+    let end = start + ts[start..].find("`;\n").unwrap();
+    ts[start..end].to_owned()
+}
+
+#[test]
+fn the_built_in_burn_tracker_is_the_hubs_template() {
+    let t = super::ui_templates::built_in("burn-tracker@v1").unwrap();
+    assert_eq!(t["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+    assert_eq!(t["widgets"][0]["manifest"]["slug"], "burn-runway-gauge");
+    assert_eq!(t["pages"][0]["spec"]["templateKey"], "burn_tracker");
+    assert_eq!(t["pages"][0]["spec"]["root"]["children"][0]["children"][0]["databaseId"], "db_burn_expenses");
+    let refs: Vec<&str> = t["databases"].as_array().unwrap().iter().map(|d| d["ref"].as_str().unwrap()).collect();
+    assert_eq!(refs, ["db_burn_expenses", "db_burn_subscriptions"]);
+}
+
+/// Every databaseId a value names, anywhere in it.
+fn database_ids(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o {
+                if k == "databaseId" {
+                    out.push(x.as_str().unwrap().to_owned());
+                } else {
+                    database_ids(x, out);
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| database_ids(x, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renames() {
+    let f = Fixture::new("ui-template");
+    let installed = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    assert_eq!((&installed["installed"], &installed["template"]), (&json!(true), &json!("burn-tracker@v1")));
+    let dbs = installed["databases"].as_array().unwrap();
+    assert_eq!(dbs.len(), 2);
+    let expenses = dbs[0]["id"].as_str().unwrap().to_owned();
+    let subscriptions = dbs[1]["id"].as_str().unwrap().to_owned();
+    assert_eq!((&dbs[0]["ref"], &dbs[0]["name"]), (&json!("db_burn_expenses"), &json!("Expenses")));
+    // The template's property ids are the databases' own.
+    let props: Vec<&str> = dbs[0]["properties"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(props, ["p_item", "p_vendor", "p_category", "p_date", "p_amount", "p_recurring"]);
+    assert_eq!(installed["widgets"][0]["slug"], "burn-runway-gauge");
+    let widget_id = installed["widgets"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(installed["pages"][0]["slug"], "burn-tracker");
+
+    // One Tier 1 page, bound to the new databases by id, with its Tier 2 widget stored and named by id.
+    let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    assert_eq!((&page["pinned"], &page["projectId"], &page["icon"]), (&json!(true), &json!(f.p), &json!("🔥")));
+    let mut ids = vec![];
+    database_ids(&page["spec"], &mut ids);
+    assert!(ids.len() > 10);
+    assert!(ids.iter().all(|id| *id == expenses || *id == subscriptions), "{ids:?}");
+    let widget_block = &page["spec"]["root"]["children"][1]["children"][0];
+    assert_eq!(
+        (&widget_block["widgetId"], &widget_block["widgetSlug"]),
+        (&json!(widget_id), &json!("burn-runway-gauge"))
+    );
+    assert_eq!(page["widgets"][0]["id"], json!(widget_id));
+    assert_eq!(page["widgets"][0]["manifest"]["allowedActions"][0]["databaseId"], json!(expenses));
+    assert_eq!(page["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+    let statuses: Vec<&Value> = page["bindings"].as_array().unwrap().iter().map(|b| &b["status"]).collect();
+    assert!(statuses.iter().all(|s| **s == "ok"), "{}", page["bindings"]);
+    // The stored spec is still a valid spec, the same one the hub renders.
+    assert_eq!(super::ui_spec::validate_page_spec(&page["spec"], &[page["widgets"][0].clone()]), Ok(()));
+
+    // A column renamed: every binding still names it, by its id, under its new name.
+    f.agent("db_property_update", json!({ "database": expenses, "property": "Amount", "name": "Cost (₹)" }));
+    let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let amount: Vec<&Value> = page["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|b| b["properties"].as_array().unwrap())
+        .filter(|p| p["propertyId"] == "p_amount")
+        .collect();
+    assert!(amount.len() > 5);
+    assert!(amount.iter().all(|p| p["name"] == "Cost (₹)" && p["status"] == "ok"));
+    assert!(page["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"));
+    // A column deleted: the bindings that named it say so, and the rest still read.
+    f.agent("db_property_remove", json!({ "database": expenses, "property": "Vendor" }));
+    let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let broken: Vec<&str> = page["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["status"] != "ok")
+        .map(|b| b["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(broken, ["root.children[2].children[0].tabs[0].children[0]"]);
+    assert_eq!(page["version"], 1, "the page itself did not change");
+
+    // Installing again under the same name returns the first install; a named install is a second copy.
+    let again = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    assert_eq!((&again["installed"], &again["pages"][0]["id"]), (&json!(false), &installed["pages"][0]["id"]));
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 2);
+    let second =
+        f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-ops" }));
+    assert_eq!(second["installed"], true);
+    assert_eq!(second["pages"][0]["slug"], "burn-ops");
+    assert_eq!(second["widgets"][0]["slug"], "burn-ops-burn-runway-gauge");
+    assert_ne!(second["databases"][0]["id"], installed["databases"][0]["id"]);
+    let pages = f.agent("ui_page_list", json!({ "project": "KOB" }));
+    assert_eq!(pages["pages"].as_array().unwrap().len(), 2);
+    assert_eq!(f.agent("ui_widget_list", json!({}))["widgets"].as_array().unwrap().len(), 2);
+    let widget = f.agent("ui_widget_get", json!({ "widget": "burn-ops-burn-runway-gauge" }));
+    assert_eq!(widget["manifest"]["allowedActions"][0]["databaseId"], second["databases"][0]["id"]);
+}
+
+#[test]
+fn an_install_lands_whole_or_not_at_all() {
+    let w = World::new("ui-template-atomic");
+    let s = w.studio("KRNL");
+    let mut bundle = super::ui_templates::built_in("burn-tracker@v1").unwrap();
+    // The page names a property no database has: nothing is made, the databases included.
+    bundle["pages"][0]["spec"]["root"]["children"][0]["children"][0]["propertyId"] = json!("p_nope");
+    let (code, message) = refused(&w, "templates:install", json!({ "workspaceId": s.ws, "bundle": bundle }));
+    assert_eq!(code, "bad_request");
+    assert!(
+        message.contains("root.children[0].children[0].propertyId: The database Expenses has no property p_nope"),
+        "{message}"
+    );
+    for table in [Table::Databases, Table::UiPages, Table::UiWidgets] {
+        assert_eq!(w.app.store.read(|r| r.count(table, &[])).unwrap(), 0, "{}", table.name());
+    }
+    // A declarative bundle of the caller's own installs like a built-in one.
+    let own = json!({ "key": "crm", "version": 1, "databases": [{ "ref": "people", "name": "People", "properties": [
+        { "id": "name", "name": "Name", "type": "title" }, { "id": "deal", "name": "Deal", "type": "number" }] }],
+        "pages": [{ "slug": "crm", "spec": { "specVersion": 1, "id": "crm", "title": "CRM", "root": {
+            "type": "kpi_card", "id": "k", "title": "Pipeline", "databaseId": "people", "propertyId": "deal",
+            "aggregation": "sum", "format": "currency_usd" } } }] });
+    let done = w.ui("templates:install", json!({ "workspaceId": s.ws, "bundle": own }));
+    let people = done["databases"][0]["id"].as_str().unwrap();
+    let page = w.ui("uiPages:get", json!({ "workspaceId": s.ws, "slug": "crm" }));
+    assert_eq!(page["spec"]["root"]["databaseId"], json!(people));
+    assert_eq!(page["template"]["id"], "crm@v1");
+    assert_eq!(page["title"], "CRM");
+    let (_, message) = refused(&w, "templates:install", json!({ "workspaceId": s.ws, "template": "nope@v1" }));
+    assert_eq!(message, "No template nope@v1. Built in: burn-tracker@v1");
+}
+
+#[test]
+fn a_page_in_a_doc_is_filed_with_the_doc() {
+    let f = Fixture::new("ui-pages-embedded");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let doc = f.w.put(
+        Table::Docs,
+        json!({ "workspaceId": f.s.ws, "projectId": f.p, "title": "Spend notes", "archived": false, "createdBy": f.s.owner }),
+    );
+    let page = create(&f.w, &f.s, json!({ "spec": spec(&db), "embeddedInDocId": doc }));
+    let got = f.w.ui("uiPages:get", json!({ "pageId": page["id"] }));
+    assert_eq!((&got["embeddedInDocId"], &got["projectId"]), (&json!(doc), &json!(f.p)));
+    let inside = f.w.ui("uiPages:list", json!({ "workspaceId": f.s.ws, "embeddedInDocId": doc }));
+    assert_eq!(inside.as_array().unwrap().len(), 1);
+    let (code, _) = refused(
+        &f.w,
+        "uiPages:create",
+        json!({ "workspaceId": f.s.ws, "spec": spec(&db), "embeddedInDocId": doc, "projectId": f.p }),
+    );
+    assert_eq!(code, "bad_request");
+    let elsewhere = f.w.studio("Elsewhere");
+    let their_doc = f.w.put(Table::Docs, json!({ "workspaceId": elsewhere.ws, "title": "Theirs", "archived": false }));
+    let (code, _) = refused(
+        &f.w,
+        "uiPages:create",
+        json!({ "workspaceId": f.s.ws, "spec": spec(&db), "embeddedInDocId": their_doc }),
+    );
+    assert_eq!(code, "not_found");
+}
+
+// The kit lists each tool by its action, the reads marked read-only, and so does a person's connection; a call through
+// dispatch with an argument its tool does not take is refused before anything is done (KOB-69).
+#[test]
+fn the_kit_lists_the_ui_tools_and_dispatch_refuses_an_argument_they_do_not_take() {
+    let reads = ["ui_page_get", "ui_page_list", "ui_widget_get", "ui_widget_list"];
+    for name in [
+        "ui_page_create",
+        "ui_page_update",
+        "ui_page_get",
+        "ui_page_list",
+        "ui_widget_save",
+        "ui_widget_get",
+        "ui_widget_list",
+        "template_install",
+    ] {
+        let tool = krnl_mcp::kit_tools().iter().find(|t| t.name == name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!((tool.action.as_str(), tool.read_only), (name, reads.contains(&name)), "{name}");
+        assert!(krnl_mcp::remote_tools().iter().any(|t| t.name == name), "{name}");
+        assert!(krnl_mcp::agent_tools().iter().any(|t| t.name == name), "{name}");
+    }
+    let f = Fixture::new("ui-pages-catalog");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let a = json!({ "manifest": manifest(&db), "html_bundle": "<p>x</p>", "folder": "Notes" });
+    let Reply::Refused { code, message, .. } = f.w.dispatch(&f.key, BOT, "ui_widget_save", a) else { panic!() };
+    assert_eq!(code, "bad_request");
+    assert!(
+        message.starts_with("ui_widget_save does not take \"folder\". It takes: manifest, html_bundle"),
+        "{message}"
+    );
+}

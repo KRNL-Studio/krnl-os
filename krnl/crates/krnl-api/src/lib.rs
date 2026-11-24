@@ -737,6 +737,48 @@ fn security_headers(port: u16, hosted_host: Option<&str>) -> Vec<(header::Header
     headers
 }
 
+/// Where the Intelligent UI's widget sandbox is served from. TS: hub/src/components/intelligent-ui/widgetBridge.ts
+/// WIDGET_SANDBOX_PATH (the file is hub/public/widget-sandbox.html).
+pub(crate) const WIDGET_SANDBOX_PATH: &str = "/widget-sandbox.html";
+
+/// The sandbox document's own policy, the same as the `<meta>` it carries. TS: widgetBridge.ts WIDGET_CSP
+pub(crate) const WIDGET_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
+
+/// What the sandbox is sent with, and the only Content-Security-Policy it may have: the site's says
+/// `script-src 'self'`, and two policies are both enforced, so under it the sandbox's inline runtime never
+/// starts. `frame-ancestors 'self'` keeps other sites from framing it, and `sandbox allow-scripts` keeps it in
+/// an opaque origin even when it is opened on its own. TS: widgetBridge.ts WIDGET_SANDBOX_RESPONSE_HEADERS
+fn widget_sandbox_headers() -> [(header::HeaderName, String); 5] {
+    [
+        (header::CONTENT_SECURITY_POLICY, format!("{WIDGET_CSP}; frame-ancestors 'self'; sandbox allow-scripts")),
+        (header::X_FRAME_OPTIONS, "SAMEORIGIN".into()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        (header::REFERRER_POLICY, "no-referrer".into()),
+        (header::CACHE_CONTROL, "no-cache".into()),
+    ]
+}
+
+/// The widget sandbox: the file, with its own headers and never the site's policy or the session hint, or a
+/// 404 when this build has none (the app shell in its place would run the app inside a widget's frame).
+async fn widget_sandbox(root: &Path, method: &Method) -> Response {
+    let Ok(bytes) = tokio::fs::read(root.join(WIDGET_SANDBOX_PATH.trim_start_matches('/'))).await else {
+        return missing_asset(method);
+    };
+    let mut res = Response::new(Body::from(bytes));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    for (k, v) in widget_sandbox_headers() {
+        h.insert(k, HeaderValue::from_str(&v).expect("a header value"));
+    }
+    // The baseline's other two hold here as everywhere; nosniff is already among the sandbox's own.
+    for (k, v) in BASELINE_HEADERS {
+        if !h.contains_key(&k) {
+            h.insert(k, HeaderValue::from_static(v));
+        }
+    }
+    res
+}
+
 /// An /api path no route answers. TS: hub/server/handler.ts:492, with its `json` (:78-79).
 pub(crate) fn no_route() -> Response {
     (
@@ -792,6 +834,9 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     if path.starts_with("/api/") {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
+    }
+    if path == WIDGET_SANDBOX_PATH {
+        return widget_sandbox(root, req.method()).await;
     }
     let rel = path.trim_start_matches('/');
     // Plain names only: no `..`, no dot files, and nothing Windows reads as a drive or a separator.
@@ -1376,6 +1421,96 @@ mod tests {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], b"Not found");
+    }
+
+    /// One GET over a real socket: the status, every header as sent (a name lowercased, in order), and the body.
+    async fn fetch(port: u16, path: &str) -> (u16, Vec<(String, String)>, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(": "))
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned()))
+            .collect();
+        (out[9..12].parse().unwrap(), headers, body.to_owned())
+    }
+
+    fn all<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+        headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect()
+    }
+
+    // TS: hub/src/components/intelligent-ui/widgetBridge.ts WIDGET_SANDBOX_RESPONSE_HEADERS. The sandbox is sent with
+    // its own policy alone, the very one the hub names and the file's <meta> carries; the app shell keeps the site's,
+    // whose `frame-src 'self'` lets it frame the sandbox. A build without the file answers 404, never the app shell.
+    #[tokio::test]
+    async fn the_widget_sandbox_is_served_with_its_own_policy_and_never_the_sites() {
+        let hub = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../hub");
+        let bridge = std::fs::read_to_string(hub.join("src/components/intelligent-ui/widgetBridge.ts")).unwrap();
+        let page = std::fs::read_to_string(hub.join("public/widget-sandbox.html")).unwrap();
+        let named = bridge.split("export const WIDGET_CSP =").nth(1).unwrap().split('"').nth(1).unwrap();
+        assert_eq!(named, WIDGET_CSP);
+        assert!(bridge.contains(&format!("export const WIDGET_SANDBOX_PATH = '{WIDGET_SANDBOX_PATH}';")));
+        assert!(page.contains(&format!(r#"<meta http-equiv="Content-Security-Policy" content="{WIDGET_CSP}">"#)));
+        let block = bridge
+            .split("export const WIDGET_SANDBOX_RESPONSE_HEADERS = {")
+            .nth(1)
+            .unwrap()
+            .split("} as const;")
+            .next()
+            .unwrap();
+        let hubs: Vec<(String, String)> = block
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').split_once(": "))
+            .map(|(k, v)| {
+                let v = v.trim_matches(|c| c == '\'' || c == '`').replace("${WIDGET_CSP}", WIDGET_CSP);
+                (k.trim_matches('\'').to_ascii_lowercase(), v)
+            })
+            .collect();
+        let ours: Vec<(String, String)> =
+            widget_sandbox_headers().into_iter().map(|(k, v)| (k.as_str().to_owned(), v)).collect();
+        assert_eq!(hubs, ours);
+
+        let ui = std::env::temp_dir().join(format!("krnl-widget-sandbox-{}", std::process::id()));
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        std::fs::write(ui.join("widget-sandbox.html"), &page).unwrap();
+        let mut app = app("widget-sandbox");
+        app.ui = Some(ui.clone());
+        let (port, task) = serve(Arc::new(app), 0).await.unwrap();
+
+        for path in [WIDGET_SANDBOX_PATH, "/widget-sandbox.html?v=2"] {
+            let (status, headers, body) = fetch(port, path).await;
+            assert_eq!(status, 200, "{path}");
+            assert_eq!(body, page);
+            assert_eq!(all(&headers, "content-type"), ["text/html; charset=utf-8"]);
+            for (name, value) in &ours {
+                assert_eq!(all(&headers, name), [value.as_str()], "{name}");
+            }
+            let csp = all(&headers, "content-security-policy")[0];
+            assert!(!csp.contains("script-src 'self'") && !csp.contains("allow-same-origin"), "{csp}");
+            assert!(all(&headers, "set-cookie").is_empty());
+            assert_eq!(all(&headers, "permissions-policy").len(), 1);
+        }
+
+        let (status, headers, body) = fetch(port, "/").await;
+        assert_eq!((status, body.as_str()), (200, "App shell"));
+        let site = all(&headers, "content-security-policy");
+        assert_eq!(site.len(), 1);
+        assert!(site[0].contains("frame-src 'self'") && site[0].contains("script-src 'self'"), "{}", site[0]);
+        assert_eq!(all(&headers, "x-frame-options"), ["SAMEORIGIN"]);
+
+        std::fs::remove_file(ui.join("widget-sandbox.html")).unwrap();
+        let (status, headers, body) = fetch(port, WIDGET_SANDBOX_PATH).await;
+        task.abort();
+        std::fs::remove_dir_all(ui).unwrap();
+        assert_eq!((status, body.as_str()), (404, "Not found"));
+        assert!(all(&headers, "content-security-policy").is_empty());
     }
 
     // TS: hub/server/handler.ts:244-263. Normalize and rewrite paths before deciding HEAD.

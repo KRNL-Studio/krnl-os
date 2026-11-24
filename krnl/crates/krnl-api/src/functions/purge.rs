@@ -265,7 +265,7 @@ fn position(table: &str) -> usize {
 }
 
 /// Every table, in the order a walk visits them under one parent: today's order, the tables the core lacks left
-/// out, and the core's own (deviceSignIns) beside its nearest sibling. Ways in come first, so a purge cuts
+/// out, and the core's own (deviceSignIns, uiPages, uiWidgets) beside its nearest sibling. Ways in come first, so a purge cuts
 /// access before it removes what that access led to. TS: lib/purge.ts:108 cascade
 pub(crate) static CASCADE: &[Entry] = &[
     // Ways in: keys, connections, codes and grants.
@@ -592,6 +592,28 @@ pub(crate) static CASCADE: &[Entry] = &[
         table: Table::DatabaseConfirmations,
         parents: &[under!(Databases, "by_databaseId", "databaseId")],
         references: &[("targets", "rows a preview named; one gone since makes the confirm ask for a fresh preview")],
+        ..ENTRY
+    },
+    // The core's own: Knowledge App Pages and the sandboxed widgets they show (Intelligent UI). Filed like a
+    // database, so they go with its place; an embedded page goes with the doc it sits in, too.
+    Entry {
+        table: Table::UiPages,
+        parents: &[
+            in_workspace!("by_workspaceId"),
+            in_project!("by_workspaceId_and_projectId"),
+            IN_FOLDER,
+            under!(Docs, "by_embeddedInDocId", "embeddedInDocId"),
+        ],
+        references: &[
+            ("spec", "the databases and widgets its blocks read; one that is gone shows a Repair binding card"),
+            ("template", "the databases and widgets a template install made; reinstalling makes them again"),
+        ],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::UiWidgets,
+        parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId")],
+        references: &[("manifest", "the databases its actions may write; one that is gone refuses the action")],
         ..ENTRY
     },
     // TS: hub/convex/lib/purge.ts:400-408

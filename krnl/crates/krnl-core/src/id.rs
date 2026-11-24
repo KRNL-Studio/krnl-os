@@ -110,6 +110,10 @@ tables! {
     SiteConnections = 10191 => "siteConnections",
     Sites = 10190 => "sites",
     StaleDigests = 10340 => "staleDigests",
+    // Knowledge App Pages and their sandboxed widgets (Intelligent UI, Phase 2). The core's own, so
+    // numbered from 40000 like docUpdates.
+    UiPages = 40010 => "uiPages",
+    UiWidgets = 40011 => "uiWidgets",
     Users = 10016 => "users",
     WhatsTrueEvents = 10370 => "whatsTrueEvents",
     WhatsTrueLinks = 10360 => "whatsTrueLinks",

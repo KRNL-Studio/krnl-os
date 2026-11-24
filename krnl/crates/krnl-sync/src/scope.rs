@@ -59,7 +59,10 @@ impl Scope {
             | Table::DocMedia
             | Table::DocRevisions
             | Table::DocUpdates
-            | Table::Docs => Some(Scope::Docs),
+            | Table::Docs
+            // Knowledge App Pages and their widgets live beside the databases they draw.
+            | Table::UiPages
+            | Table::UiWidgets => Some(Scope::Docs),
             // A project's what's true? link travels with the project (D9).
             Table::WhatsTrueLinks => Some(Scope::Workspace),
             // The events what's true? sent stay on the device that took them (D9); the issues they
@@ -198,7 +201,7 @@ pub fn v2_table(table: Table) -> Option<V2Table> {
         Table::Runs => (Issues, Run),
         Table::Boards => (Boards, Direct),
         Table::BoardComments | Table::BoardMedia | Table::BoardOps => (Boards, Inherit("boardId", Table::Boards)),
-        Table::Databases => (Docs, Direct),
+        Table::Databases | Table::UiPages | Table::UiWidgets => (Docs, Direct),
         Table::DatabaseRows
         | Table::DatabaseChanges
         | Table::DatabaseForms
@@ -559,6 +562,8 @@ mod v2_tests {
                     Docs,
                     DocUpdates,
                     DocMedia,
+                    UiPages,
+                    UiWidgets,
                 ],
                 Feature::Docs,
             ),

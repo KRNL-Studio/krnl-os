@@ -1714,6 +1714,357 @@
    ]
   },
   {
+   "name": "ui_page_create",
+   "description": "Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/section/tabs of kpi_card, data_table, chart_block, board_view, calendar_view, embedded_widget, action_button blocks). Every databaseId and propertyId must be one in this workspace you can edit; embedded_widget blocks name a widget by widgetSlug or widgetId from ui_widget_save. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.",
+   "action": "ui_page_create",
+   "aliases": [
+    "atlas_ui_page_create"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "spec": {
+      "type": "object",
+      "description": "The page spec. Its widgets list may define widgets inline; prefer ui_widget_save so other pages can reuse them."
+     },
+     "slug": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "A unique name in the workspace: lowercase letters, digits and dashes."
+     },
+     "title": {
+      "type": "string",
+      "description": "Defaults to the spec title."
+     },
+     "icon": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "An emoji."
+     },
+     "pinned": {
+      "type": "boolean",
+      "description": "Show it in the sidebar. Default false."
+     },
+     "project": {
+      "type": "string"
+     },
+     "folder": {
+      "type": "string"
+     },
+     "doc": {
+      "type": "string",
+      "description": "A doc ID to embed the page in, instead of a project or folder; it takes the doc's place."
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": [
+     "spec"
+    ]
+   },
+   "readOnly": false,
+   "propertyOrder": [
+    "spec",
+    "slug",
+    "title",
+    "icon",
+    "pinned",
+    "project",
+    "folder",
+    "doc",
+    "agent"
+   ]
+  },
+  {
+   "name": "ui_page_update",
+   "description": "Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again.",
+   "action": "ui_page_update",
+   "aliases": [
+    "atlas_ui_page_update"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "page": {
+      "type": "string",
+      "description": "Page ID or slug, from ui_page_list."
+     },
+     "expected_version": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The version ui_page_get returned."
+     },
+     "spec": {
+      "type": "object",
+      "description": "The whole new spec."
+     },
+     "title": {
+      "type": "string"
+     },
+     "icon": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "An emoji, or null to clear it."
+     },
+     "slug": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "A new slug, or null to clear it."
+     },
+     "pinned": {
+      "type": "boolean"
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": [
+     "page",
+     "expected_version"
+    ]
+   },
+   "readOnly": false,
+   "propertyOrder": [
+    "page",
+    "expected_version",
+    "spec",
+    "title",
+    "icon",
+    "slug",
+    "pinned",
+    "agent"
+   ]
+  },
+  {
+   "name": "ui_page_get",
+   "description": "Read a page: its spec and version, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.",
+   "action": "ui_page_get",
+   "aliases": [
+    "atlas_ui_page_get"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "page": {
+      "type": "string",
+      "description": "Page ID or slug, from ui_page_list."
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": [
+     "page"
+    ]
+   },
+   "readOnly": true,
+   "propertyOrder": [
+    "page",
+    "agent"
+   ]
+  },
+  {
+   "name": "ui_page_list",
+   "description": "List the Knowledge App Pages you can see, newest first: id, slug, title, version, where each is filed.",
+   "action": "ui_page_list",
+   "aliases": [
+    "atlas_ui_page_list"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "project": {
+      "type": "string"
+     },
+     "pinned": {
+      "type": "boolean",
+      "description": "Only pinned (true) or unpinned (false) pages."
+     },
+     "doc": {
+      "type": "string",
+      "description": "Only pages embedded in this doc."
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": []
+   },
+   "readOnly": true,
+   "propertyOrder": [
+    "project",
+    "pinned",
+    "doc",
+    "agent"
+   ]
+  },
+  {
+   "name": "ui_widget_save",
+   "description": "Save a sandboxed widget by its manifest slug: a new slug makes it (version 1), an existing one needs expected_version and makes the next version. The html_bundle runs in an iframe with no network, no same-origin access and inline script and style only (at most 512 KB); it gets data through window.krnlWidget.onData and asks for writes with requestAction, which the person confirms. Every manifest allowedActions databaseId and propertyId must be one you can edit. Needs edit access to docs where it is kept.",
+   "action": "ui_widget_save",
+   "aliases": [
+    "atlas_ui_widget_save"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "manifest": {
+      "type": "object",
+      "description": "{manifestVersion: 1, slug, name, version, description, reads: [{key, kind, description}], allowedActions: [{type, databaseId, propertyIds}]}"
+     },
+     "html_bundle": {
+      "type": "string",
+      "description": "The widget's markup with its own inline <style> and <script>."
+     },
+     "title": {
+      "type": "string",
+      "description": "Defaults to the manifest name."
+     },
+     "description": {
+      "type": "string",
+      "maxLength": 400
+     },
+     "expected_version": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The version ui_widget_get returned, to change a saved widget."
+     },
+     "project": {
+      "type": "string",
+      "description": "Keep it in this project; otherwise in the workspace."
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": [
+     "manifest",
+     "html_bundle"
+    ]
+   },
+   "readOnly": false,
+   "propertyOrder": [
+    "manifest",
+    "html_bundle",
+    "title",
+    "description",
+    "expected_version",
+    "project",
+    "agent"
+   ]
+  },
+  {
+   "name": "ui_widget_get",
+   "description": "Read a saved widget: its manifest, html_bundle and version.",
+   "action": "ui_widget_get",
+   "aliases": [
+    "atlas_ui_widget_get"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "widget": {
+      "type": "string",
+      "description": "Widget ID or slug, from ui_widget_list."
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": [
+     "widget"
+    ]
+   },
+   "readOnly": true,
+   "propertyOrder": [
+    "widget",
+    "agent"
+   ]
+  },
+  {
+   "name": "ui_widget_list",
+   "description": "List the saved widgets you can see: id, slug, title, version (without their html).",
+   "action": "ui_widget_list",
+   "aliases": [
+    "atlas_ui_widget_list"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "project": {
+      "type": "string"
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": []
+   },
+   "readOnly": true,
+   "propertyOrder": [
+    "project",
+    "agent"
+   ]
+  },
+  {
+   "name": "template_install",
+   "description": "Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false). Built in: burn-tracker@v1. Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.",
+   "action": "template_install",
+   "aliases": [
+    "atlas_template_install"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "template": {
+      "type": "string",
+      "description": "A built-in template, e.g. burn-tracker@v1."
+     },
+     "bundle": {
+      "type": "object",
+      "description": "A template of your own, instead of template."
+     },
+     "slug": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Install it again under another name: its pages and widgets get slugs starting with this."
+     },
+     "project": {
+      "type": "string"
+     },
+     "folder": {
+      "type": "string"
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": []
+   },
+   "readOnly": false,
+   "propertyOrder": [
+    "template",
+    "bundle",
+    "slug",
+    "project",
+    "folder",
+    "agent"
+   ]
+  },
+  {
    "name": "checkin",
    "description": "Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox, assigned issue summaries and the working rules people set for the workspace and your projects (rules), which you follow. In a Claude Code session, each item says whether it is for this session (a mention such as @claude-code@rog#7f3a, an issue you claimed, or a thread you spoke in last) or for every session of your agent. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.",
    "action": "checkin",

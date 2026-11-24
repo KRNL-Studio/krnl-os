@@ -1383,7 +1383,7 @@ fn purging_a_databases_project_takes_its_templates() {
 
 // TS: hub/convex/lib/purge.ts:108 `cascade`, its keys in order (copied from :108 to :527). ORDER is the whole list,
 // as a census meets the tables, kept ones among them; the map is the list without the tables the core does not have,
-// with deviceSignIns, the core's own, after users. So at the census's limit the same rows are met first, and equal
+// with deviceSignIns, the core's own, after users, and uiPages and uiWidgets after databaseConfirmations. So at the census's limit the same rows are met first, and equal
 // counts come out in the same order.
 #[test]
 fn the_map_is_in_todays_order() {
@@ -1473,6 +1473,8 @@ fn the_map_is_in_todays_order() {
         todays.iter().copied().filter(|name| Table::ALL.iter().any(|t| t.name() == *name)).collect();
     let users = core.iter().position(|t| *t == "users").unwrap();
     core.insert(users + 1, "deviceSignIns");
+    let confirmations = core.iter().position(|t| *t == "databaseConfirmations").unwrap();
+    core.splice(confirmations + 1..confirmations + 1, ["uiPages", "uiWidgets"]);
     let ours: Vec<&str> = CASCADE.iter().map(|e| e.table.name()).collect();
     assert_eq!(ours, core);
     // Every table krnl-import keeps rows of under a parent is in the order, so a census meets them where today's does.
