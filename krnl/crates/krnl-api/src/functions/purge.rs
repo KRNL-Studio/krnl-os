@@ -394,6 +394,14 @@ pub(crate) static CASCADE: &[Entry] = &[
         ],
         ..ENTRY
     },
+    // The core's own: the dedupe keys `post` has seen. Each goes with its workspace; one whose message went
+    // first still answers `deduped`, with no id, so a connector's retry never posts twice.
+    Entry {
+        table: Table::AlertKeys,
+        parents: &[in_workspace!("by_workspaceId")],
+        references: &[("messageId", "the message the key made; one that is gone answers a retry with no id")],
+        ..ENTRY
+    },
     // Issues, and what is filed against them.
     Entry {
         table: Table::Issues,

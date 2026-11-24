@@ -374,6 +374,7 @@ fn baseline_inventory_table(table: Table) -> bool {
                 | Table::ReleaseFeedQueue
                 | Table::GithubDeliveries
                 | Table::StaleDigests
+                | Table::AlertKeys
                 | Table::SiteConnections
                 | Table::IssueBulkJobs
                 | Table::IssueBulkPieces
