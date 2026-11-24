@@ -3487,6 +3487,104 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
             .unwrap_err();
         assert_eq!(code_and_message(err21_v1).0, "conflict");
+
+        // 21b. Round 29 P2-1: Even when the oldest renamed Phase 2B page ALSO lost its local page
+        //      creation history (only a post-rename baseline with `slug = "burn-old-21"` and
+        //      `version = 2` exists), BOTH `burn-tracker@v2` and `burn-tracker@v1` MUST still
+        //      recognize it as the oldest indeterminate candidate and return `conflict` instead of
+        //      upgrading or replaying `p21_2`.
+        let p21_1_doc = f21.w.app.store.read(|r| r.get(Table::UiPages, &p21_1)).unwrap().unwrap();
+        let p21_1_ops: Vec<Operation> = p21_1_doc
+            .iter()
+            .filter(|(k, _)| k.as_str() != "_id")
+            .map(|(k, v)| Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+            })
+            .collect();
+        f21.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from ops where id = ?1", [&p21_1])?;
+                for sql in [
+                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                ] {
+                    w.conn().execute(sql, (Table::UiPages.number(), &p21_1))?;
+                }
+                w.seed_v2(&RowMutation {
+                    row: TypedRowId::new(Table::UiPages, p21_1.clone()).unwrap(),
+                    origin: RowOrigin::LegacyBaseline { manifest: [22u8; 32] },
+                    transaction: TransactionId([22u8; 16]),
+                    placement: Placement { before: None, after: None },
+                    operations: p21_1_ops,
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        let err21b_v2 = f21
+            .w
+            .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err21b_v2).0, "conflict");
+        assert_eq!(f21.agent("ui_page_get", json!({ "page": p21_2 }))["spec"], p21_2_spec_before);
+        let err21b_v1 = f21
+            .w
+            .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err21b_v1).0, "conflict");
+
+        // 21c. Round 29 P2-2: Nine indexed rows at `installKey = "burn-tracker"` (8 archived custom
+        //      pages in another project + `p21_2` in KOB) MUST NOT prevent `install_pages` from
+        //      scanning legacy rows and finding the older renamed indeterminate candidate `p21_1`.
+        let other_proj = f21.agent("project_add", json!({ "name": "ArchiveProj" }))["id"].as_str().unwrap().to_owned();
+        let stub_spec = json!({
+            "specVersion": 1, "id": "stub", "title": "Stub",
+            "root": { "type": "stack", "id": "root", "children": [] }
+        });
+        for i in 0..8 {
+            let pid = f21.agent(
+                "ui_page_create",
+                json!({ "project": "ArchiveProj", "slug": format!("arch-stub-{i}"), "title": format!("Stub {i}"), "spec": stub_spec }),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tpl = json!({
+                "id": format!("other-tpl-{i}@v1"),
+                "source": "custom",
+                "installKey": "burn-tracker",
+                "projectId": other_proj,
+                "pages": [pid],
+                "databases": [],
+                "widgets": []
+            });
+            f21.w
+                .app
+                .store
+                .write(|w| {
+                    w.conn().execute(
+                        "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.archived', json('true'), '$.template', json(?1)) where id = ?2",
+                        (tpl.to_string(), &pid),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let err21c_v2 = f21
+            .w
+            .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err21c_v2).0, "conflict");
+        assert_eq!(f21.agent("ui_page_get", json!({ "page": p21_2 }))["spec"], p21_2_spec_before);
+        let err21c_v1 = f21
+            .w
+            .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err21c_v1).0, "conflict");
     }
 }
 
