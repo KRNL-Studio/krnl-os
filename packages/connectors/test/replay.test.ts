@@ -4,7 +4,9 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
+import { alertKeysIn, startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
+
+const ALERT_KEYS = ['cap:github:acme:2026-11:100', 'cap:github:acme:2026-11:80', 'renewal:row_1:2026-11-12', 'spike:github:acme:2026-11-09'];
 import { fakeGithub, item, ManualClock, openSidecar, seedVault, tempDir } from './helpers/setup.js';
 
 const T0 = '2026-11-10T03:30:00Z'; // 09:00 in Asia/Kolkata
@@ -42,7 +44,7 @@ const snapshot = (k: MockKrnl) => ({
   metered: k.rows('metered').length,
   subscriptions: k.rows('subscriptions').length,
   alerts: k.messages.length,
-  alertKeys: k.messages.map((m) => m.dedupe_key).sort(),
+  alertKeys: alertKeysIn(k.messages, ALERT_KEYS),
 });
 
 describe('idempotent replay and crash recovery', () => {
@@ -104,10 +106,10 @@ describe('idempotent replay and crash recovery', () => {
     const fresh = await openSidecar({ dataDir: tmp.dir, krnl, clock, connectors, egressFetch: gh.fetch });
     expect((await fresh.sidecar.syncOnce()).every((r) => r.ok)).toBe(true);
     expect(snapshot(krnl)).toEqual(before);
-    // And krnl-serve said "deduped" rather than posting again.
+    // krnl-serve has no idempotency key: the alerts were found in the channel, not posted again.
     const posts = krnl.calls.filter((c) => c.action === 'post');
-    expect(posts.length).toBeGreaterThan(before.alerts);
-    expect(new Set(posts.map((p) => p.args.dedupe_key)).size).toBe(before.alerts);
+    expect(posts).toHaveLength(before.alerts);
+    expect(krnl.calls.filter((c) => c.action === 'messages').length).toBeGreaterThan(before.alerts);
     await fresh.sidecar.close();
   });
 

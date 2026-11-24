@@ -41,8 +41,20 @@ export default defineConnector<{ account: string }>({
 The runtime guarantees:
 
 - **Writes are idempotent.** Rows upsert on their `key`, which is stored in the `Sync key` column,
-  in batches of up to 500. Alerts post with their `key` as `dedupe_key`. Replaying a run never
-  duplicates anything.
+  in batches of up to 500. krnl-serve's `post` has no idempotency key, so each alert's text ends
+  with a short reference to its key (`` `alert <16 hex>` ``, a SHA-256 prefix: the key itself never
+  reaches chat). Before posting, the sidecar checks its own record in `state.db`, then the newest
+  100 messages where alerts go for its own message with that reference; and a post is never resent
+  once it may have landed (only a 429 is retried). Replaying a run never duplicates anything.
+- **The burn tracker is squared with what connectors write.** `burn-tracker@v1` makes Expenses
+  (title `Item`) and Subscriptions (title `Service`) and none of the connectors' columns. A column a
+  connector writes that a database lacks is added with `db_property_add` (typed from its values:
+  number, checkbox, a `YYYY-MM-DD` date, else text); `Name` is written to, and read back from, the
+  database's title property; the Metered database the template does not make is found by name in
+  the project (`db_list`) or made there (`db_create`, `Metered Infra`). A configured project that
+  does not exist yet is made, and so is `#burn-alerts` (`channel_add`); with no project, alerts go
+  to the workspace's `#general`. Alert text has every `@` defused, so no vendor or row name can
+  mention anyone (or start an agent's run).
 - **Cursors commit last.** `ctx.cursor.set()` is staged in memory. It commits to `state.db`, together
   with the run's success, only after every upsert and alert the run started has been acknowledged
   (a `db_rows_add` acknowledgement must account for every row, `added` + `updated`). If anything
@@ -123,7 +135,8 @@ Each workspace keeps its files in `<dataDir>/connectors/<workspaceId>/` (directo
 - `state.db` holds cursors, stream health, the webhook spool and the keys of alerts already posted.
   It holds no secrets. An upgrade migrates it in place, in one transaction, and never drops a
   spooled delivery, a cursor or a posted alert. If you delete it, the next sync replays
-  idempotently, but webhook deliveries still waiting in the spool are lost.
+  idempotently (alerts are found in the channel by their reference, among its newest 100
+  messages), but webhook deliveries still waiting in the spool are lost.
 - `config.json` holds the KRNL URL, the owner and the configuration of each connector. The workspace
   key itself is kept in the vault.
 
@@ -236,7 +249,7 @@ secret.
   are taken out first, so an address inside a quoted display name
   (`"Billing <billing@vercel.com>" <spoof@shared.example>`) is never the sender. Exactly one
   mailbox is accepted. A list, a group, a second angle-addr, or an unclosed quote or comment is
-  refused.
+  refused, and so is a message with more than one `From` header (a mail client may show the other).
 - **`requireAuth: false`.** Mail that fails authentication is still read, but it only ever alerts.
   It never writes `expenses` or Fixed Subscriptions.
 - **Incremental sync.** The cursor keeps Gmail's `historyId` as a watermark. On a cold start, or
@@ -313,7 +326,7 @@ standard channel, as for every connector.
 
 The calendar is created once. The intent to create it is checkpointed before `POST /calendars`,
 and its id the moment it exists. Before creating, the connector searches the app's own calendars
-(`calendarList`, with `calendar.calendarlist.readonly`) for one with this name and this
+(`calendarList`, with `calendar.calendarlist.readonly`, hidden calendars included) for one with this name and this
 workspace's marker, and adopts it. The marker is `krnl-workspace:<tag>` in the calendar's
 description, where the tag is a hash of the workspace id. Every event also carries
 `extendedProperties.private.krnlWorkspace = <tag>`, and reconciliation lists only events with this
@@ -362,4 +375,16 @@ amounts are never used.
 ```sh
 npm install
 npm run check   # typecheck, tests, build
+```
+
+`test/helpers/mock-krnl.ts` is a stand-in for krnl-serve's `/api/agent`, held to its contract by
+`test/live-krnl-serve.test.ts`: its contract cases and a full end-to-end scenario (template install,
+GitHub billing, a signed webhook, burn alerts and a Gmail receipt; three replays; a person's own
+columns; canary secrets) always run against the stand-in. Point `KRNL_SERVE_BIN` at a built
+krnl-serve to run the same cases and scenario against the real thing, on a temporary database and
+a free loopback port, and to check that no canary reached its database or its logs:
+
+```sh
+(cd ../../krnl && cargo build -p krnl-api --bin krnl-serve)
+KRNL_SERVE_BIN=../../krnl/target/debug/krnl-serve npx vitest run test/live-krnl-serve.test.ts
 ```

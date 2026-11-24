@@ -247,7 +247,13 @@ describe('Round 3 #9, #10, #12, #14: whitespace binding, rollover zero-correctio
   it('rejects whitespace-only target IDs in bindings (#9)', async () => {
     expect(missingTargets({ expenses: ' ', metered: 'db_m', subscriptions: 'db_s' })).toEqual(['expenses']);
     krnl.intercept = (action) =>
-      action === 'template_install' ? { status: 200, body: { result: { databases: { expenses: '   ', metered: 'db_m', subscriptions: 'db_s' } } } } : undefined;
+      action === 'template_install'
+        ? { status: 200, body: { result: { databases: { expenses: '   ', metered: 'db_m', subscriptions: 'db_s' } } } }
+        : action === 'db_list'
+          ? { status: 200, body: { result: [{ id: '  ', name: 'Expenses' }] } }
+          : action === 'db_create'
+            ? { status: 200, body: { result: { id: ' ' } } }
+            : undefined;
     const client = new KrnlClient({ url: krnl.url, workspaceKey: krnl.workspaceKey, redactor: new Redactor() });
     await expect(resolveBindings(client, {})).rejects.toThrow('no database for: expenses');
   });

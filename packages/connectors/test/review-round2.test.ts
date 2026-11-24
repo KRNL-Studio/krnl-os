@@ -500,8 +500,17 @@ describe('#8 shutdown stops network waits and never commits an aborted run', () 
 describe('#9 an incomplete binding is never cached', () => {
   it('fails the run, backs off, and binds again once the template answers in full', async () => {
     let partial = true;
+    // A partial template, nothing to find by name, and a create that answers without an id.
     krnl.intercept = (action) =>
-      action === 'template_install' && partial ? { status: 200, body: { result: { databases: { expenses: 'db_expenses', metered: 'db_metered' } } } } : undefined;
+      !partial
+        ? undefined
+        : action === 'template_install'
+          ? { status: 200, body: { result: { databases: { expenses: 'db_expenses', metered: 'db_metered' } } } }
+          : action === 'db_list'
+            ? { status: 200, body: { result: [] } }
+            : action === 'db_create'
+              ? { status: 200, body: { result: {} } }
+              : undefined;
     const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock: new ManualClock(T0), connectors: { 'burn-alerts': {} } });
     const r = await sidecar.runStream('burn-alerts', 'daily');
     expect(r.ok).toBe(false);
