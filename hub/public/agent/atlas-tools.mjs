@@ -190,7 +190,7 @@ const tools = [
   T('db_update', 'Rename a database, or set its icon or description. Needs edit access to docs where it is.', { ...database, name: { type: 'string', description: 'At most 200 characters, not counting spaces at either end.' }, icon: { type: 'string', maxLength: 32, description: 'An emoji.' }, description: { type: 'string', maxLength: 5000 } }, ['database']),
   // Knowledge App Pages (the Intelligent UI): a page is a JSON spec of built-in blocks bound to databases by ID, with
   // sandboxed widgets for what no block shows. krnl-api ui_pages.rs and ui_templates.rs check every field, and say which.
-  T('ui_page_create', 'Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/section/tabs of kpi_card, data_table, chart_block, board_view, calendar_view, embedded_widget, action_button blocks). Every databaseId and propertyId must be one in this workspace you can edit; embedded_widget blocks name a widget by widgetSlug or widgetId from ui_widget_save. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.', {
+  T('ui_page_create', 'Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/section/tabs of kpi_card, data_table, chart_block, board_view, calendar_view, embedded_widget, action_button blocks). Every databaseId and propertyId must be one in this workspace you can see, of the type its block needs; a button action or a widget grant needs one you can edit; embedded_widget blocks name a widget by widgetSlug or widgetId from ui_widget_save. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.', {
     spec: { type: 'object', description: 'The page spec. Its widgets list may define widgets inline; prefer ui_widget_save so other pages can reuse them.' },
     slug: { type: 'string', maxLength: 64, description: 'A unique name in the workspace: lowercase letters, digits and dashes.' },
     title: { type: 'string', description: 'Defaults to the spec title.' },
@@ -204,7 +204,7 @@ const tools = [
     expected_version: { type: 'integer', minimum: 0, description: 'The version ui_page_get returned.' },
     spec: { type: 'object', description: 'The whole new spec.' },
     title: { type: 'string' }, icon: { type: ['string', 'null'], description: 'An emoji, or null to clear it.' },
-    slug: { type: ['string', 'null'], description: 'A new slug, or null to clear it.' }, pinned: { type: 'boolean' },
+    slug: { type: ['string', 'null'], description: 'A new slug, or null to clear it. An empty string is not a slug and is refused.' }, pinned: { type: 'boolean' },
   }, ['page', 'expected_version']),
   T('ui_page_get', 'Read a page: its spec and version, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.', { page: { type: 'string', description: 'Page ID or slug, from ui_page_list.' } }, ['page']),
   T('ui_page_list', 'List the Knowledge App Pages you can see, newest first: id, slug, title, version, where each is filed.', { project: { type: 'string' }, pinned: { type: 'boolean', description: 'Only pinned (true) or unpinned (false) pages.' }, doc: { type: 'string', description: 'Only pages embedded in this doc.' } }),
@@ -214,6 +214,7 @@ const tools = [
     title: { type: 'string', description: 'Defaults to the manifest name.' }, description: { type: 'string', maxLength: 400 },
     expected_version: { type: 'integer', minimum: 0, description: 'The version ui_widget_get returned, to change a saved widget.' },
     project: { type: 'string', description: 'Keep it in this project; otherwise in the workspace.' },
+    folder: { type: 'string', description: 'Keep it in this folder of the project, so only who the folder lets in can see it.' },
   }, ['manifest', 'html_bundle']),
   T('ui_widget_get', 'Read a saved widget: its manifest, html_bundle and version.', { widget: { type: 'string', description: 'Widget ID or slug, from ui_widget_list.' } }, ['widget']),
   T('ui_widget_list', 'List the saved widgets you can see: id, slug, title, version (without their html).', { project: { type: 'string' } }),

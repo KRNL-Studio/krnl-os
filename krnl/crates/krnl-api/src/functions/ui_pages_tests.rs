@@ -578,6 +578,7 @@ fn an_install_lands_whole_or_not_at_all() {
     let w = World::new("ui-template-atomic");
     let s = w.studio("KRNL");
     let mut bundle = super::ui_templates::built_in("burn-tracker@v1").unwrap();
+    bundle["key"] = json!("burn-copy");
     // The page names a property no database has: nothing is made, the databases included.
     bundle["pages"][0]["spec"]["root"]["children"][0]["children"][0]["propertyId"] = json!("p_nope");
     let (code, message) = refused(&w, "templates:install", json!({ "workspaceId": s.ws, "bundle": bundle }));
@@ -615,7 +616,10 @@ fn a_page_in_a_doc_is_filed_with_the_doc() {
     );
     let page = create(&f.w, &f.s, json!({ "spec": spec(&db), "embeddedInDocId": doc }));
     let got = f.w.ui("uiPages:get", json!({ "pageId": page["id"] }));
+    // It is given the doc's project as it is now, and keeps no place of its own.
     assert_eq!((&got["embeddedInDocId"], &got["projectId"]), (&json!(doc), &json!(f.p)));
+    let stored = f.w.app.store.read(|r| r.get(Table::UiPages, page["id"].as_str().unwrap())).unwrap().unwrap();
+    assert!(stored.get("projectId").is_none() && stored.get("folderId").is_none(), "{stored:?}");
     let inside = f.w.ui("uiPages:list", json!({ "workspaceId": f.s.ws, "embeddedInDocId": doc }));
     assert_eq!(inside.as_array().unwrap().len(), 1);
     let (code, _) = refused(
@@ -656,11 +660,427 @@ fn the_kit_lists_the_ui_tools_and_dispatch_refuses_an_argument_they_do_not_take(
     }
     let f = Fixture::new("ui-pages-catalog");
     let db = ledger(&f.w, &f.s, Some(&f.p));
-    let a = json!({ "manifest": manifest(&db), "html_bundle": "<p>x</p>", "folder": "Notes" });
+    let a = json!({ "manifest": manifest(&db), "html_bundle": "<p>x</p>", "fodler": "Notes" });
     let Reply::Refused { code, message, .. } = f.w.dispatch(&f.key, BOT, "ui_widget_save", a) else { panic!() };
     assert_eq!(code, "bad_request");
     assert!(
-        message.starts_with("ui_widget_save does not take \"folder\". It takes: manifest, html_bundle"),
+        message.starts_with("ui_widget_save does not take \"fodler\". It takes: manifest, html_bundle"),
         "{message}"
     );
+}
+
+/// A folder only the owner is let into.
+fn owners_folder(f: &Fixture, name: &str) -> String {
+    let folder = f.w.ui("folders:create", json!({ "projectId": f.p, "name": name })).as_str().unwrap().to_owned();
+    f.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [f.s.owner] }));
+    folder
+}
+
+fn get_as(f: &Fixture, who: &Identity, page: &Value) -> Value {
+    f.w.ui_as(who, "uiPages:get", json!({ "pageId": page })).unwrap()
+}
+
+// P1: an embedded page is reached where its doc is now, so a doc moved into a restricted folder takes its page with
+// it at once, one archived takes it away, and a doc copied to a new id (a move across audiences) brings it along.
+#[test]
+fn an_embedded_page_is_wherever_its_doc_is_now() {
+    let f = Fixture::new("ui-pages-embedded-move");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let doc = f.w.put(
+        Table::Docs,
+        json!({ "workspaceId": f.s.ws, "projectId": f.p, "title": "Spend notes", "markdown": "", "archived": false,
+                "createdBy": f.s.owner }),
+    );
+    let page = create(&f.w, &f.s, json!({ "spec": spec(&db), "embeddedInDocId": doc, "slug": "notes-spend" }));
+    let id = page["id"].clone();
+    assert_eq!(get_as(&f, &f.priya, &id)["projectId"], json!(f.p));
+    assert_eq!(
+        f.w.ui_as(&f.priya, "uiPages:list", json!({ "workspaceId": f.s.ws })).unwrap().as_array().unwrap().len(),
+        1
+    );
+
+    let folder = owners_folder(&f, "Board only");
+    f.w.ui("knowledge:move", json!({ "docId": doc, "parentId": null, "folderId": folder }));
+    assert_eq!(get_as(&f, &f.priya, &id), Value::Null);
+    for a in [
+        json!({ "workspaceId": f.s.ws }),
+        json!({ "workspaceId": f.s.ws, "projectId": f.p }),
+        json!({ "workspaceId": f.s.ws, "embeddedInDocId": doc }),
+    ] {
+        assert_eq!(f.w.ui_as(&f.priya, "uiPages:list", a.clone()).unwrap(), json!([]), "{a}");
+    }
+    assert_eq!(get_as(&f, &f.w.app.identity, &id)["folderId"], json!(folder));
+    // The owner still edits it where it now is.
+    f.w.ui("uiPages:update", json!({ "pageId": id, "expectedVersion": 1, "title": "Board spend" }));
+
+    // A doc that is archived takes its page with it, for everyone, and fails closed for a change too.
+    f.w.patch(Table::Docs, &doc, json!({ "archived": true }));
+    assert_eq!(get_as(&f, &f.w.app.identity, &id), Value::Null);
+    let (code, _) = refused(&f.w, "uiPages:update", json!({ "pageId": id, "expectedVersion": 2, "title": "x" }));
+    assert_eq!(code, "not_found");
+    f.w.patch(Table::Docs, &doc, json!({ "archived": false }));
+
+    // A copy to a new id brings its pages along: they are reached as the copy is.
+    let copy = f.w.put(
+        Table::Docs,
+        json!({ "workspaceId": f.s.ws, "projectId": f.p, "title": "Spend notes", "markdown": "", "archived": false,
+                "createdBy": f.s.owner }),
+    );
+    f.w.app.store.write(|w| super::ui_pages::follow_doc(w, &doc, &copy).map_err(anyhow::Error::from)).unwrap();
+    let got = get_as(&f, &f.priya, &id);
+    assert_eq!((&got["embeddedInDocId"], &got["version"]), (&json!(copy), &json!(3)));
+}
+
+/// A widget with this slug and `bytes` of markup.
+fn sized_widget(w: &World, s: &Studio, db: &str, slug: &str, bytes: usize, expected: Option<i64>) -> Value {
+    let mut m = manifest(db);
+    m["slug"] = json!(slug);
+    let mut a = json!({ "workspaceId": s.ws, "manifest": m, "htmlBundle": "x".repeat(bytes) });
+    if let Some(v) = expected {
+        a["expectedVersion"] = json!(v);
+    }
+    w.ui("uiWidgets:save", a)
+}
+
+fn widget_page(db: &str, slugs: &[String]) -> Value {
+    let blocks: Vec<Value> = slugs
+        .iter()
+        .enumerate()
+        .map(|(i, slug)| {
+            json!({ "type": "embedded_widget", "id": format!("w{i}"), "widgetSlug": slug,
+                    "bindings": { "spend": { "kind": "aggregate", "databaseId": db, "aggregation": "count" } } })
+        })
+        .collect();
+    json!({ "specVersion": 1, "id": "widgets", "title": "Widgets", "root": { "type": "stack", "id": "root", "children": blocks } })
+}
+
+// P1: a page names at most 16 stored widgets, each once however many blocks show it, and their markup comes to at
+// most 2 MB together, on a write (checked before any widget is read, and by manifest only) and on a read.
+#[test]
+fn a_page_embeds_stored_widgets_within_its_budget() {
+    let w = World::new("ui-pages-budget");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let many: Vec<String> = (0..17).map(|i| format!("g{i}")).collect();
+    let (code, message) =
+        refused(&w, "uiPages:create", json!({ "workspaceId": s.ws, "spec": widget_page(&db, &many) }));
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("bad_request", "A page can embed at most 16 stored widgets; this one names 17")
+    );
+    // One widget in forty blocks is one widget.
+    sized_widget(&w, &s, &db, "g0", 100, None);
+    create(&w, &s, json!({ "spec": widget_page(&db, &vec!["g0".to_owned(); 40]) }));
+
+    let five: Vec<String> = (1..=5).map(|i| format!("g{i}")).collect();
+    for slug in &five {
+        sized_widget(&w, &s, &db, slug, 400_000, None);
+    }
+    let page = create(&w, &s, json!({ "spec": widget_page(&db, &five) }));
+    let got = w.ui("uiPages:get", json!({ "pageId": page["id"] }));
+    assert_eq!(got["widgets"].as_array().unwrap().len(), 5);
+    assert!(got.get("widgetsOmitted").is_none());
+    // One grows past the budget: a read draws what fits and says what it left out, and a save is refused.
+    sized_widget(&w, &s, &db, "g5", 500_000, Some(1));
+    let got = w.ui("uiPages:get", json!({ "pageId": page["id"] }));
+    assert_eq!(got["widgets"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        (&got["widgetsOmitted"][0]["slug"], &got["widgetsOmitted"][0]["reason"]),
+        (&json!("g5"), &json!("over_byte_budget"))
+    );
+    let (code, message) = refused(
+        &w,
+        "uiPages:update",
+        json!({ "pageId": page["id"], "expectedVersion": 1, "spec": widget_page(&db, &five) }),
+    );
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("bad_request", "The stored widgets a page embeds can come to at most 2048 KB of markup together")
+    );
+    assert_eq!(w.ui("uiWidgets:get", json!({ "workspaceId": s.ws, "slug": "g5" }))["bytes"], 500_000);
+}
+
+/// A bundle of the caller's own, with one database and the pages named.
+fn crm_bundle(pages: &[&str], deal: &str) -> Value {
+    let pages: Vec<Value> = pages
+        .iter()
+        .map(|slug| {
+            json!({ "slug": slug, "spec": { "specVersion": 1, "id": slug.replace('-', "_"), "title": "CRM", "root": {
+                "type": "kpi_card", "id": "k", "title": "Pipeline", "databaseId": "people", "propertyId": "deal",
+                "aggregation": "sum", "format": "currency_usd" } } })
+        })
+        .collect();
+    json!({ "key": "crm", "version": 1, "databases": [{ "ref": "people", "name": "People", "properties": [
+        { "id": "name", "name": "Name", "type": "title" }, { "id": "deal", "name": deal, "type": "number" }] }],
+        "pages": pages })
+}
+
+// P1: a custom bundle cannot take a built-in's key, and an install is replayed only for the same bundle from the same
+// source to the same place: its record carries the source and the bundle's SHA-256.
+#[test]
+fn a_custom_bundle_never_passes_for_a_built_in_and_a_replay_is_the_same_install() {
+    let w = World::new("ui-template-provenance");
+    let s = w.studio("KRNL");
+    let install = |a: Value| {
+        let mut a = a;
+        a["workspaceId"] = json!(s.ws);
+        w.ui_as(&w.app.identity, "templates:install", a)
+    };
+    let fake = super::ui_templates::built_in("burn-tracker@v1").unwrap();
+    let (code, message) = code_and_message(install(json!({ "bundle": fake })).unwrap_err());
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("bad_request", "burn-tracker is a built-in template's key. Give your template a key of its own.")
+    );
+    for table in [Table::Databases, Table::UiPages, Table::UiWidgets] {
+        assert_eq!(w.app.store.read(|r| r.count(table, &[])).unwrap(), 0, "{}", table.name());
+    }
+    let built = install(json!({ "template": "burn-tracker@v1" })).unwrap();
+    assert_eq!((&built["installed"], &built["source"]), (&json!(true), &json!("builtin")));
+    // Another key on the built-in's first page slug is not that install.
+    let mut copy = super::ui_templates::built_in("burn-tracker@v1").unwrap();
+    copy["key"] = json!("burn-copy");
+    let (code, message) = code_and_message(install(json!({ "bundle": copy })).unwrap_err());
+    assert_eq!(code, "conflict");
+    assert!(message.starts_with("A page called burn-tracker is already here"), "{message}");
+
+    let first = install(json!({ "bundle": crm_bundle(&["crm"], "Deal") })).unwrap();
+    let page = w.ui("uiPages:get", json!({ "workspaceId": s.ws, "slug": "crm" }));
+    let stored = w.app.store.read(|r| r.get(Table::UiPages, page["_id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(stored["template"]["source"], "custom");
+    assert_eq!(stored["template"]["digest"], json!(super::ui_templates::digest(&crm_bundle(&["crm"], "Deal"))));
+    assert_eq!(stored["template"]["digest"].as_str().unwrap().len(), 64);
+    // The same bundle again is the install as it is.
+    let again = install(json!({ "bundle": crm_bundle(&["crm"], "Deal") })).unwrap();
+    assert_eq!((&again["installed"], &again["pages"]), (&json!(false), &first["pages"]));
+    // The same key and version with other contents, or to another place, is another install.
+    for a in [
+        json!({ "bundle": crm_bundle(&["crm"], "Deal size") }),
+        json!({ "bundle": crm_bundle(&["crm"], "Deal"), "projectId": w.project(&s, "Sales") }),
+    ] {
+        let (code, message) = code_and_message(install(a.clone()).unwrap_err());
+        assert_eq!(code, "conflict", "{a}");
+        assert!(message.starts_with("crm is another install of crm@v1"), "{message}");
+    }
+}
+
+// P2: who may install where comes before anything about an earlier install; a replay returns every page it made, and
+// one that is no longer whole is a conflict, not a partial answer.
+#[test]
+fn a_replay_checks_the_destination_first_returns_every_page_and_refuses_a_broken_install() {
+    let f = Fixture::new("ui-template-replay");
+    let a = json!({ "workspaceId": f.s.ws, "projectId": f.p, "bundle": crm_bundle(&["ops", "ops-costs"], "Deal") });
+    let first = f.w.ui("templates:install", a.clone());
+    assert_eq!(first["pages"].as_array().unwrap().len(), 2);
+    let (code, _) = code_and_message(f.w.ui_as(&f.priya, "templates:install", a.clone()).unwrap_err());
+    assert_eq!(code, "forbidden");
+    let again = f.w.ui("templates:install", a.clone());
+    assert_eq!((&again["installed"], &again["pages"]), (&json!(false), &first["pages"]));
+    assert_eq!(again["databases"], first["databases"]);
+    f.w.ui("uiPages:remove", json!({ "pageId": first["pages"][1]["id"] }));
+    let (code, message) = refused(&f.w, "templates:install", a);
+    assert_eq!(code, "conflict");
+    assert!(message.contains("is no longer whole"), "{message}");
+}
+
+// P2: what a page says of its template is what the reader can see now: a database moved out of their reach drops out,
+// and the names are today's, never the ones stored at install.
+#[test]
+fn a_page_tells_of_its_template_only_what_the_reader_can_see_now() {
+    let f = Fixture::new("ui-template-view");
+    let installed =
+        f.w.ui("templates:install", json!({ "workspaceId": f.s.ws, "projectId": f.p, "template": "burn-tracker@v1" }));
+    let expenses = installed["databases"][0]["id"].as_str().unwrap().to_owned();
+    let subscriptions = installed["databases"][1]["id"].as_str().unwrap().to_owned();
+    let template =
+        || f.w.ui_as(&f.priya, "uiPages:list", json!({ "workspaceId": f.s.ws })).unwrap()[0]["template"].clone();
+    let names = |t: &Value| t["databases"].as_array().unwrap().iter().map(|d| d["name"].clone()).collect::<Vec<_>>();
+    assert_eq!(names(&template()), [json!("Expenses"), json!("Subscriptions")]);
+    let folder = owners_folder(&f, "Finance only");
+    f.w.patch(Table::Databases, &expenses, json!({ "folderId": folder }));
+    f.agent("db_update", json!({ "database": subscriptions, "name": "Renewals" }));
+    let t = template();
+    assert_eq!(names(&t), [json!("Renewals")]);
+    assert!(!t.to_string().contains(&expenses) && !t.to_string().contains("Expenses"), "{t}");
+}
+
+// P2: removing a folder moves the pages and widgets in it up with everything else, and an install in a restricted
+// folder keeps its widgets there, not at the project's root.
+#[test]
+fn a_folder_removed_moves_its_pages_and_widgets_up_and_an_install_keeps_its_widgets_in_its_folder() {
+    let f = Fixture::new("ui-pages-folders");
+    let folder = owners_folder(&f, "Board only");
+    let installed = f.w.ui(
+        "templates:install",
+        json!({ "workspaceId": f.s.ws, "projectId": f.p, "folderId": folder, "template": "burn-tracker@v1" }),
+    );
+    let widget = installed["widgets"][0]["id"].clone();
+    let page = installed["pages"][0]["id"].clone();
+    assert_eq!(f.w.ui("uiWidgets:get", json!({ "widgetId": widget }))["folderId"], json!(folder));
+    assert_eq!(f.w.ui_as(&f.priya, "uiWidgets:get", json!({ "widgetId": widget })).unwrap(), Value::Null);
+    assert_eq!(f.w.ui_as(&f.priya, "uiWidgets:list", json!({ "workspaceId": f.s.ws })).unwrap(), json!([]));
+    assert_eq!(get_as(&f, &f.priya, &page), Value::Null);
+
+    f.w.ui("folders:remove", json!({ "folderId": folder }));
+    assert!(f.w.ui("uiWidgets:get", json!({ "widgetId": widget })).get("folderId").is_none());
+    assert!(get_as(&f, &f.w.app.identity, &page).get("folderId").is_none());
+    assert_eq!(get_as(&f, &f.priya, &page)["_id"], page);
+    assert_eq!(
+        f.w.ui_as(&f.priya, "uiWidgets:list", json!({ "workspaceId": f.s.ws })).unwrap().as_array().unwrap().len(),
+        1
+    );
+}
+
+// P2: a page's reads need view access to a database, and what it writes (a button's action, a grant of a widget it
+// defines) needs edit access; a row change must name a live row of that database.
+#[test]
+fn what_a_page_writes_needs_edit_access_and_a_real_row() {
+    let f = Fixture::new("ui-pages-writes");
+    let q = f.w.project(&f.s, "Finance");
+    let db = ledger(&f.w, &f.s, Some(&q));
+    let perms =
+        |docs: &str| json!({ "chat": "view", "issues": "view", "docs": docs, "boards": "view", "agents": "none" });
+    f.w.set_access(&f.pm, Some(&f.p), perms("edit"));
+    f.w.set_access(&f.pm, Some(&q), perms("view"));
+    let page = |root: Value, widgets: Value| {
+        json!({ "workspaceId": f.s.ws, "projectId": f.p,
+                "spec": { "specVersion": 1, "id": "w", "title": "W", "root": root, "widgets": widgets } })
+    };
+    let kpi = json!({ "type": "kpi_card", "id": "k", "title": "Spend", "databaseId": db, "propertyId": "p_amount",
+                      "aggregation": "sum", "format": "number" });
+    f.w.ui_as(&f.priya, "uiPages:create", page(kpi, json!([]))).unwrap();
+    let button = |action: Value| json!({ "type": "action_button", "id": "b", "label": "Add", "action": action });
+    let add = button(json!({ "type": "db_row_create", "databaseId": db, "values": { "p_item": "x" } }));
+    let (code, message) = code_and_message(f.w.ui_as(&f.priya, "uiPages:create", page(add, json!([]))).unwrap_err());
+    assert_eq!(code, "bad_request");
+    assert_eq!(
+        message,
+        format!(
+            "The page spec is not valid: root.action.databaseId: No database {db} in this workspace that you can edit"
+        )
+    );
+    let inline = json!([{ "id": "w1", "manifest": manifest(&db), "htmlBundle": "<p>x</p>" }]);
+    let gauge = json!({ "type": "embedded_widget", "id": "g", "widgetId": "w1",
+                        "bindings": { "spend": { "kind": "aggregate", "databaseId": db, "aggregation": "count" } } });
+    let (_, message) = code_and_message(f.w.ui_as(&f.priya, "uiPages:create", page(gauge, inline)).unwrap_err());
+    assert!(message.contains("widgets[0].manifest.allowedActions[0].databaseId: No database"), "{message}");
+
+    // A row change names a live row of the database it says.
+    let other = ledger(&f.w, &f.s, Some(&q));
+    let theirs = f.w.put(
+        Table::DatabaseRows,
+        json!({ "workspaceId": f.s.ws, "databaseId": other, "values": {}, "archived": false }),
+    );
+    let mine = f
+        .w
+        .put(Table::DatabaseRows, json!({ "workspaceId": f.s.ws, "databaseId": db, "values": {}, "archived": false }));
+    let change = |row: &str| {
+        button(json!({ "type": "db_row_update", "databaseId": db, "rowId": row, "values": { "p_item": "y" } }))
+    };
+    let (code, message) = refused(&f.w, "uiPages:create", page(change(&theirs), json!([])));
+    assert_eq!(code, "bad_request");
+    assert_eq!(
+        message,
+        format!("The page spec is not valid: root.action.rowId: The database Ledger has no row {theirs}")
+    );
+    f.w.ui("uiPages:create", page(change(&mine), json!([])));
+}
+
+// P2: rows a reader may not see never use up a listing's limit, so an older visible page or widget is still listed.
+#[test]
+fn rows_a_reader_cannot_see_never_use_up_a_listings_limit() {
+    let f = Fixture::new("ui-pages-limit");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let page = create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p }));
+    f.w.ui(
+        "uiWidgets:save",
+        json!({ "workspaceId": f.s.ws, "projectId": f.p, "manifest": manifest(&db), "htmlBundle": "<p>x</p>" }),
+    );
+    let hidden = f.w.project(&f.s, "Hidden");
+    let theirs = create(&f.w, &f.s, json!({ "spec": spec(&ledger(&f.w, &f.s, Some(&hidden))), "projectId": hidden }));
+    assert_eq!(get_as(&f, &f.priya, &theirs["id"]), Value::Null, "Priya cannot see the Hidden project");
+    let ws = f.s.ws.clone();
+    f.w.app
+        .store
+        .write(|w| {
+            for i in 0..super::ui_pages::LIST_MAX + 1 {
+                let row = json!({ "workspaceId": ws, "projectId": hidden, "title": format!("Hidden {i}"), "spec": {},
+                                  "version": 1, "archived": false });
+                w.insert(Table::UiPages, super::fields(row))?;
+                let row = json!({ "workspaceId": ws, "projectId": hidden, "slug": format!("hidden-{i}"), "manifest": {},
+                                  "htmlBundle": "", "version": 1, "archived": false });
+                w.insert(Table::UiWidgets, super::fields(row))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let pages = f.w.ui_as(&f.priya, "uiPages:list", json!({ "workspaceId": f.s.ws })).unwrap();
+    assert_eq!(pages.as_array().unwrap().iter().map(|p| p["_id"].clone()).collect::<Vec<_>>(), [page["id"].clone()]);
+    let widgets = f.w.ui_as(&f.priya, "uiWidgets:list", json!({ "workspaceId": f.s.ws })).unwrap();
+    assert_eq!(widgets.as_array().unwrap().len(), 1);
+}
+
+// P3: a binding must fit its property's type, as the renderer needs it, and a page says when one no longer does.
+#[test]
+fn a_binding_must_fit_its_propertys_type_and_a_page_says_when_one_no_longer_does() {
+    let w = World::new("ui-pages-types");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let calendar = |date: &str, filter: Value| {
+        let mut b = json!({ "type": "calendar_view", "id": "c", "databaseId": db, "datePropertyId": date,
+                            "titlePropertyId": "p_item" });
+        if !filter.is_null() {
+            b["filter"] = filter;
+        }
+        json!({ "workspaceId": s.ws, "spec": { "specVersion": 1, "id": "c", "title": "Due", "root": b } })
+    };
+    let (code, message) = refused(&w, "uiPages:create", calendar("p_item", Value::Null));
+    assert_eq!(code, "bad_request");
+    assert_eq!(
+        message,
+        "The page spec is not valid: root.datePropertyId: Item is a title property, and this needs a date property"
+    );
+    let (_, message) = refused(
+        &w,
+        "uiPages:create",
+        calendar("p_date", json!({ "propertyId": "p_amount", "op": "in_current_month" })),
+    );
+    assert_eq!(
+        message,
+        "The page spec is not valid: root.filter.propertyId: Amount is a number property, and this needs a property this filter condition fits"
+    );
+    let page = w.ui("uiPages:create", calendar("p_date", Value::Null));
+    // The date column becomes text: the page still reads, and says which binding no longer fits.
+    let props = w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().unwrap()["properties"].clone();
+    let mut props = props.as_array().unwrap().clone();
+    props[2]["type"] = json!("text");
+    w.patch(Table::Databases, &db, json!({ "properties": props }));
+    let got = w.ui("uiPages:get", json!({ "pageId": page["id"] }));
+    assert_eq!(got["bindings"][0]["status"], "incompatible_type");
+    let date = &got["bindings"][0]["properties"][0];
+    assert_eq!(
+        (&date["propertyId"], &date["status"], &date["type"], &date["needs"]),
+        (&json!("p_date"), &json!("incompatible_type"), &json!("text"), &json!("a date property"))
+    );
+}
+
+// P3: through the agent, as over the RPC, "" is not a slug and is refused; only null clears it.
+#[test]
+fn an_agent_clears_a_slug_only_with_null() {
+    let f = Fixture::new("ui-pages-slug");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let made = f.agent("ui_page_create", json!({ "spec": spec(&db), "project": "KOB", "slug": "spend" }));
+    f.no(
+        "ui_page_update",
+        json!({ "page": made["id"], "expected_version": 1, "slug": "" }),
+        "bad_request",
+        "A slug is up to 64 lower-case letters, digits and hyphens, starting with a letter or digit",
+    );
+    let (_, message) =
+        refused(&f.w, "uiPages:update", json!({ "pageId": made["id"], "expectedVersion": 1, "slug": "" }));
+    assert!(message.starts_with("A slug is up to 64"), "{message}");
+    assert_eq!(f.agent("ui_page_get", json!({ "page": "spend" }))["version"], 1);
+    f.agent("ui_page_update", json!({ "page": made["id"], "expected_version": 1, "slug": null }));
+    let got = f.agent("ui_page_get", json!({ "page": made["id"] }));
+    assert_eq!((got.get("slug"), &got["version"]), (None, &json!(2)));
 }

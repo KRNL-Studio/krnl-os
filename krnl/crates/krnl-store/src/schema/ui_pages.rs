@@ -28,11 +28,13 @@ pub(super) static SCHEMA: Schema = Schema {
             key!("uiWidgets", "workspaceId"),
             key!("uiWidgets", "projectId"),
             key!("uiWidgets", "slug"),
+            key!("uiWidgets", "folderId"),
             "create index uiWidgets_by_workspaceId on uiWidgets (ix_workspaceId_t, ix_workspaceId_v, created, id);\n",
             "create index uiWidgets_by_workspaceId_and_projectId on uiWidgets",
             " (ix_workspaceId_t, ix_workspaceId_v, ix_projectId_t, ix_projectId_v, created, id);\n",
             "create index uiWidgets_by_workspaceId_and_slug on uiWidgets",
             " (ix_workspaceId_t, ix_workspaceId_v, ix_slug_t, ix_slug_v, created, id);\n",
+            "create index uiWidgets_by_folderId on uiWidgets (ix_folderId_t, ix_folderId_v, created, id);\n",
         ),
     }],
     indexes: &[
@@ -44,5 +46,6 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::UiWidgets, "by_workspaceId", &["workspaceId"]),
         Index::new(Table::UiWidgets, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
         Index::new(Table::UiWidgets, "by_workspaceId_and_slug", &["workspaceId", "slug"]),
+        Index::new(Table::UiWidgets, "by_folderId", &["folderId"]),
     ],
 };

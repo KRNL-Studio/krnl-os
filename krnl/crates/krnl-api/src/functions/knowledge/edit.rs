@@ -973,6 +973,8 @@ fn copy_across_scopes(
             if !metadata.is_empty() {
                 w.patch(Table::Docs, &id, metadata)?;
             }
+            // Knowledge App Pages embedded in it go with it, and are reached where the copy now is.
+            crate::functions::ui_pages::follow_doc(w, original, &id)?;
             copies.insert(original.to_owned(), id);
         }
         for row in &pages {

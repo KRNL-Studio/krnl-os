@@ -161,6 +161,9 @@ pub enum V2Routing {
     Folder,
     Direct,
     Inherit(&'static str, Table),
+    /// Inherits from the parent the field names when it names one (a page embedded in a doc), and is
+    /// placed by its own project and folder otherwise.
+    InheritWhen(&'static str, Table),
     Doc,
     Run,
 }
@@ -174,7 +177,7 @@ pub struct V2Table {
 /// Every table is classified explicitly. None excludes the table from ordinary v2 mutations.
 pub fn v2_table(table: Table) -> Option<V2Table> {
     use Feature::*;
-    use V2Routing::{BoundUser, Direct, Doc, Folder, Inherit, Project, Run};
+    use V2Routing::{BoundUser, Direct, Doc, Folder, Inherit, InheritWhen, Project, Run};
     let (feature, routing) = match table {
         Table::Workspaces | Table::GithubInstallations => (Workspace, V2Routing::Workspace),
         Table::Users => (Workspace, BoundUser),
@@ -201,7 +204,8 @@ pub fn v2_table(table: Table) -> Option<V2Table> {
         Table::Runs => (Issues, Run),
         Table::Boards => (Boards, Direct),
         Table::BoardComments | Table::BoardMedia | Table::BoardOps => (Boards, Inherit("boardId", Table::Boards)),
-        Table::Databases | Table::UiPages | Table::UiWidgets => (Docs, Direct),
+        Table::Databases | Table::UiWidgets => (Docs, Direct),
+        Table::UiPages => (Docs, InheritWhen("embeddedInDocId", Table::Docs)),
         Table::DatabaseRows
         | Table::DatabaseChanges
         | Table::DatabaseForms

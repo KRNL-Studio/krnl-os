@@ -972,65 +972,191 @@ pub(crate) fn is_url_prefix(raw: &str) -> bool {
 // ---------------------------------------------------------------------------------------------------------
 // Bindings
 
-/// One database a spec or manifest names, with every property of it named alongside, each with its path.
+/// What a binding needs of the property it names, as resolve.ts `Need` says: any property, a number, a date,
+/// one rows can be grouped by, one that reads as text, or what a filter condition means on it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Need {
+    Any,
+    Number,
+    Date,
+    Groupable,
+    Text,
+    Filter { op: String, value: Option<Value> },
+}
+
+const NUMERIC: &[&str] = &["number"];
+const DATES: &[&str] = &["date", "created_time", "edited_time"];
+const UNGROUPABLE: &[&str] = &["files", "relation", "rollup"];
+
+/// shared/databases.ts `resultType`: what a formula or rollup reads as.
+pub(crate) fn result_type(p: &Value) -> &str {
+    match p.get("type").and_then(Value::as_str).unwrap_or_default() {
+        "formula" => p.pointer("/settings/formula/resultType").and_then(Value::as_str).unwrap_or("text"),
+        "rollup" => match p.pointer("/settings/rollup/operation").and_then(Value::as_str) {
+            Some("earliest" | "latest") => "date",
+            _ => "number",
+        },
+        t => t,
+    }
+}
+
+/// resolve.ts `toDay`: whether a value names a day.
+fn is_day(v: Option<&Value>) -> bool {
+    let day = |s: &str| {
+        let b = s.as_bytes();
+        b.len() >= 10
+            && b[..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[7] == b'-'
+            && b[8..10].iter().all(u8::is_ascii_digit)
+    };
+    match v {
+        Some(Value::String(s)) => day(s),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(f64::is_finite),
+        Some(Value::Object(o)) => o.get("start").and_then(Value::as_str).is_some_and(day),
+        _ => false,
+    }
+}
+
+impl Need {
+    /// resolve.ts `fits` and `filterFits`.
+    pub(crate) fn fits(&self, property: &Value) -> bool {
+        let kind = result_type(property);
+        let (number, date) = (NUMERIC.contains(&kind), DATES.contains(&kind));
+        let text_like = !number && !date && kind != "checkbox";
+        match self {
+            Need::Any => true,
+            Need::Number => number,
+            Need::Date => date,
+            Need::Groupable => {
+                !UNGROUPABLE.contains(&property.get("type").and_then(Value::as_str).unwrap_or_default())
+                    && kind != "files"
+            }
+            Need::Text => kind != "files",
+            Need::Filter { op, value } => match op.as_str() {
+                "empty" | "not_empty" => true,
+                "is_checked" | "is_unchecked" => kind == "checkbox",
+                "in_current_month" | "in_previous_month" | "within_past_days" | "within_next_days" | "before_today"
+                | "on_or_after_today" => date,
+                "gt" | "gte" | "lt" | "lte" => {
+                    (number && value.as_ref().is_some_and(Value::is_number)) || (date && is_day(value.as_ref()))
+                }
+                "contains" | "not_contains" => text_like && value.as_ref().is_some_and(Value::is_string),
+                "any_of" | "none_of" => text_like && value.as_ref().is_some_and(|v| v.is_string() || v.is_array()),
+                "equals" | "not_equals" => {
+                    if kind == "checkbox" {
+                        value.as_ref().is_some_and(Value::is_boolean)
+                    } else if number {
+                        value.as_ref().is_some_and(Value::is_number)
+                    } else if date {
+                        is_day(value.as_ref())
+                    } else {
+                        value.as_ref().is_some_and(Value::is_string)
+                    }
+                }
+                _ => true,
+            },
+        }
+    }
+
+    /// What it asks for, in words, for a report.
+    pub(crate) fn describe(&self) -> &'static str {
+        match self {
+            Need::Any => "any property",
+            Need::Number => "a number property",
+            Need::Date => "a date property",
+            Need::Groupable => "a property rows can be grouped by",
+            Need::Text => "a property that reads as text",
+            Need::Filter { .. } => "a property this filter condition fits",
+        }
+    }
+}
+
+/// One property a binding names, with its path and what it needs of the property.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BoundProperty {
+    pub path: String,
+    pub id: String,
+    pub need: Need,
+}
+
+/// One database a spec or manifest names, with every property of it named alongside, each with its path. A
+/// write target (an action a button runs, or a grant a widget the spec defines may ask for) needs edit
+/// access to the database; a read needs only view. `row_id` is the row a `db_row_update` changes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Binding {
     pub path: String,
     pub database_id: String,
-    pub properties: Vec<(String, String)>,
+    pub properties: Vec<BoundProperty>,
+    pub write: bool,
+    pub row_id: Option<String>,
 }
 
-fn filter_props(path: &str, f: Option<&Value>, out: &mut Vec<(String, String)>) {
+fn push(out: &mut Vec<BoundProperty>, path: String, id: &str, need: Need) {
+    out.push(BoundProperty { path, id: id.to_owned(), need });
+}
+
+fn filter_props(path: &str, f: Option<&Value>, out: &mut Vec<BoundProperty>) {
     let Some(f) = f else { return };
     if let Some(list) = f.get("filters").and_then(Value::as_array) {
         for (i, sub) in list.iter().enumerate() {
             filter_props(&format!("{path}.filters[{i}]"), Some(sub), out);
         }
     } else if let Some(p) = f.get("propertyId").and_then(Value::as_str) {
-        out.push((format!("{path}.propertyId"), p.to_owned()));
+        let op = f.get("op").and_then(Value::as_str).unwrap_or_default().to_owned();
+        push(out, format!("{path}.propertyId"), p, Need::Filter { op, value: f.get("value").cloned() });
     }
 }
 
-fn sort_props(path: &str, s: Option<&Value>, out: &mut Vec<(String, String)>) {
+fn sort_props(path: &str, s: Option<&Value>, out: &mut Vec<BoundProperty>) {
     for (i, s) in s.and_then(Value::as_array).into_iter().flatten().enumerate() {
         if let Some(p) = s.get("propertyId").and_then(Value::as_str) {
-            out.push((format!("{path}[{i}].propertyId"), p.to_owned()));
+            push(out, format!("{path}[{i}].propertyId"), p, Need::Any);
         }
     }
 }
 
-fn prop(path: &str, key: &str, v: &Value, out: &mut Vec<(String, String)>) {
+fn prop(path: &str, key: &str, v: &Value, need: Need, out: &mut Vec<BoundProperty>) {
     if let Some(p) = v.get(key).and_then(Value::as_str) {
-        out.push((format!("{path}.{key}"), p.to_owned()));
+        push(out, format!("{path}.{key}"), p, need);
     }
 }
 
-fn prop_list(path: &str, key: &str, v: &Value, out: &mut Vec<(String, String)>) {
+fn prop_list(path: &str, key: &str, v: &Value, out: &mut Vec<BoundProperty>) {
     for (i, p) in v.get(key).and_then(Value::as_array).into_iter().flatten().enumerate() {
         if let Some(p) = p.as_str() {
-            out.push((format!("{path}.{key}[{i}]"), p.to_owned()));
+            push(out, format!("{path}.{key}[{i}]"), p, Need::Any);
         }
     }
 }
 
-/// The database and properties one binding-like object names (a data block, a widget binding, an action).
-fn bound(path: &str, v: &Value, out: &mut Vec<Binding>) {
+/// The database and properties one binding-like object names (a data block, a widget binding, an action or
+/// a grant), each property with what resolve.ts needs of it there.
+fn bound(path: &str, v: &Value, write: bool, out: &mut Vec<Binding>) {
     let Some(db) = v.get("databaseId").and_then(Value::as_str) else { return };
     let mut props = vec![];
-    for key in
-        ["propertyId", "groupByPropertyId", "datePropertyId", "titlePropertyId", "badgePropertyId", "valuePropertyId"]
-    {
-        prop(path, key, v, &mut props);
-    }
+    // A value or a KPI's figure is a number, except a count, which counts rows of any kind.
+    let counted =
+        || if v.get("aggregation").and_then(Value::as_str) == Some("count") { Need::Any } else { Need::Number };
+    prop(path, "propertyId", v, counted(), &mut props);
+    prop(path, "valuePropertyId", v, counted(), &mut props);
+    prop(path, "groupByPropertyId", v, Need::Groupable, &mut props);
+    prop(path, "datePropertyId", v, Need::Date, &mut props);
+    prop(path, "titlePropertyId", v, Need::Text, &mut props);
+    prop(path, "badgePropertyId", v, Need::Any, &mut props);
     for key in ["propertyIds", "cardPropertyIds"] {
         prop_list(path, key, v, &mut props);
     }
     filter_props(&format!("{path}.filter"), v.get("filter"), &mut props);
     sort_props(&format!("{path}.sort"), v.get("sort"), &mut props);
     if let Some(values) = v.get("values").and_then(Value::as_object) {
-        props.extend(values.keys().map(|k| (format!("{path}.values.{k}"), k.clone())));
+        for k in values.keys() {
+            push(&mut props, format!("{path}.values.{k}"), k, Need::Any);
+        }
     }
-    out.push(Binding { path: path.to_owned(), database_id: db.to_owned(), properties: props });
+    let row_id = v.get("rowId").and_then(Value::as_str).map(str::to_owned);
+    out.push(Binding { path: path.to_owned(), database_id: db.to_owned(), properties: props, write, row_id });
 }
 
 fn block_bindings(path: &str, b: &Value, out: &mut Vec<Binding>) {
@@ -1047,21 +1173,22 @@ fn block_bindings(path: &str, b: &Value, out: &mut Vec<Binding>) {
                 block_bindings(&format!("{path}.children[{i}]"), c, out);
             }
         }
-        Some("action_button") => bound(&format!("{path}.action"), &b["action"], out),
+        // A button writes what its action says, so the action is a write target.
+        Some("action_button") => bound(&format!("{path}.action"), &b["action"], true, out),
         Some("embedded_widget") => {
             for (key, v) in b["bindings"].as_object().into_iter().flatten() {
-                bound(&format!("{path}.bindings.{key}"), v, out);
+                bound(&format!("{path}.bindings.{key}"), v, false, out);
             }
         }
-        _ => bound(path, b, out),
+        _ => bound(path, b, false, out),
     }
 }
 
-/// Every database and property a manifest's grants name, under `path`.
+/// Every database and property a manifest's grants name, under `path`: each a write target.
 pub(crate) fn manifest_bindings(path: &str, m: &Value) -> Vec<Binding> {
     let mut out = vec![];
     for (i, g) in m["allowedActions"].as_array().into_iter().flatten().enumerate() {
-        bound(&join(path, &format!("allowedActions[{i}]")), g, &mut out);
+        bound(&join(path, &format!("allowedActions[{i}]")), g, true, &mut out);
     }
     out
 }
@@ -1157,7 +1284,13 @@ mod tests {
             vec![Binding {
                 path: "root.children[0]".into(),
                 database_id: "db1".into(),
-                properties: vec![("root.children[0].propertyId".into(), "p1".into())],
+                properties: vec![BoundProperty {
+                    path: "root.children[0].propertyId".into(),
+                    id: "p1".into(),
+                    need: Need::Number,
+                }],
+                write: false,
+                row_id: None,
             }]
         );
     }

@@ -91,10 +91,13 @@ pub(super) fn ui_page_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verif
     let page = find_page(ctx, w, me, page_ref(a)?, Level::Edit)?;
     let expected = version(a, "expected_version")?
         .ok_or_else(|| bad("expected_version is required: the version ui_page_get returned"))?;
+    // null clears; any text, "" too, is set as given, so "" is refused as a slug the way the RPC refuses it
+    // and never read as clearing it.
     let nullable = |k: &str, max: usize| -> AppResult<Option<Option<String>>> {
         match a.get(k) {
             None => Ok(None),
             Some(Value::Null) => Ok(Some(None)),
+            Some(Value::String(s)) if s.is_empty() => Ok(Some(Some(String::new()))),
             Some(_) => Ok(Some(str(a, k, max)?.map(str::to_owned))),
         }
     };
@@ -122,15 +125,15 @@ pub(super) fn ui_page_list(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult
         pinned: flag(a, "pinned")?,
         embedded_in: doc,
     };
-    let pages: Vec<Value> = list_pages(ctx, r, me, &filter)?.into_iter().map(|p| page_summary(p.get())).collect();
+    let mut pages = vec![];
+    for p in list_pages(ctx, r, me, &filter)? {
+        pages.push(page_summary(ctx, r, me, p.get())?);
+    }
     Ok(plain(json!({ "pages": pages })))
 }
 
 pub(super) fn ui_widget_save(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
-    let (project_id, folder) = filed(ctx, w, me, a)?;
-    if folder.is_some() {
-        return Err(bad("A widget is kept in a project or the workspace, not a folder"));
-    }
+    let (project_id, folder_id) = filed(ctx, w, me, a)?;
     let html_bundle = match a.get("html_bundle") {
         Some(v @ Value::String(_)) => v.clone(),
         _ => return Err(bad("html_bundle is required: the widget's markup, with its own inline <style> and <script>")),
@@ -141,6 +144,7 @@ pub(super) fn ui_widget_save(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verif
         me,
         SaveWidget {
             project_id,
+            folder_id,
             manifest: object(a, "manifest", true)?.expect("required"),
             html_bundle,
             title: str(a, "title", 400)?.map(str::to_owned),

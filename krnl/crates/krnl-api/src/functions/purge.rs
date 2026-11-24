@@ -612,7 +612,7 @@ pub(crate) static CASCADE: &[Entry] = &[
     },
     Entry {
         table: Table::UiWidgets,
-        parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId")],
+        parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER],
         references: &[("manifest", "the databases its actions may write; one that is gone refuses the action")],
         ..ENTRY
     },

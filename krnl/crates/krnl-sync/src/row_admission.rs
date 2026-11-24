@@ -228,6 +228,17 @@ fn resolve_at(
             }
             Ok(Route { feature, ..route })
         }
+        V2Routing::InheritWhen(field, parent_table) => match link(doc, field, parent_table)? {
+            Some(parent) => {
+                // Filed where its parent is, live: a folder of its own would say otherwise.
+                if link(doc, "folderId", Table::Folders)?.is_some() {
+                    return Err(AdmissionError::Refused("row names a folder and a parent to inherit from"));
+                }
+                let (route, _) = inherited(view, &parent, doc, depth, ancestry_root)?;
+                Ok(Route { feature, ..route })
+            }
+            None => choose_direct(),
+        },
         V2Routing::Doc => {
             let parent = link(doc, "parentId", Table::Docs)?;
             let database_row = link(doc, "databaseRowId", Table::DatabaseRows)?;
@@ -630,6 +641,47 @@ mod tests {
                 Err(AdmissionError::CrossAudience)
             ));
         }
+    }
+
+    #[test]
+    fn an_embedded_page_routes_with_its_host_doc_and_a_standalone_page_by_its_own_place() {
+        let mut view = View::new();
+        let project = view.project();
+        let folder = id(Table::Folders);
+        view.rows.insert(folder.clone(), doc(json!({"workspaceId": view.workspace.id(), "projectId": project.id()})));
+        view.restricted.insert(folder.clone());
+        let host = id(Table::Docs);
+        view.rows.insert(
+            host.clone(),
+            doc(json!({"workspaceId": view.workspace.id(), "projectId": project.id(), "folderId": folder.id()})),
+        );
+        let restricted = view.scope(Place::RestrictedFolder(folder.clone()), Feature::Docs);
+        let open = view.scope(Place::Project(project.clone()), Feature::Docs);
+        // Inside the doc: wherever the doc is, here a restricted folder, never the project the page might claim.
+        let embedded = json!({"workspaceId": view.workspace.id(), "embeddedInDocId": host.id()});
+        assert_eq!(
+            admit_row(&view, &create(id(Table::UiPages), restricted.clone(), embedded.clone()), None, &restricted)
+                .unwrap()
+                .scope,
+            restricted
+        );
+        assert!(matches!(
+            admit_row(&view, &create(id(Table::UiPages), open.clone(), embedded.clone()), None, &open),
+            Err(AdmissionError::Refused(_))
+        ));
+        // A page names its doc or a folder, not both.
+        let mut both = embedded;
+        both["folderId"] = json!(folder.id());
+        assert!(matches!(
+            admit_row(&view, &create(id(Table::UiPages), restricted.clone(), both), None, &restricted),
+            Err(AdmissionError::Refused(_))
+        ));
+        // On its own, a page is where its project says.
+        let standalone = json!({"workspaceId": view.workspace.id(), "projectId": project.id()});
+        assert_eq!(
+            admit_row(&view, &create(id(Table::UiPages), open.clone(), standalone), None, &open).unwrap().scope,
+            open
+        );
     }
 
     #[test]

@@ -3,16 +3,19 @@
 //! hub/src/components/intelligent-ui/schema.ts and widgetBridge.ts).
 //!
 //! A page is a versioned Tier 1 layout spec (`specVersion: 1`) bound to databases by their stable ids. It is
-//! filed like a database (a workspace, an optional project and folder), may be pinned in Knowledge, or may
-//! live inside a doc (`embeddedInDocId`), and then is filed where that doc is. A widget is a versioned
-//! Tier 2 bundle (`htmlBundle`) with the manifest of the reads it declares and the actions it may ask for.
+//! filed like a database (a workspace, an optional project and folder) and may be pinned in Knowledge, or it
+//! lives inside a doc (`embeddedInDocId`) and then has no place of its own: it is wherever that doc is now,
+//! read live on every call, so moving the doc moves the page and one whose doc is gone reads as gone. A
+//! widget is a versioned Tier 2 bundle (`htmlBundle`) with the manifest of the reads it declares and the
+//! actions it may ask for, filed in a workspace, project or folder.
 //!
-//! Every write is checked in full before anything is stored: the spec or manifest against the catalog
-//! (ui_spec.rs), its size, and every database it names, which must be one of this workspace's that the
-//! writer can see (and edit, for a widget's write grants), with every property it names. Access is the docs
-//! feature's: viewers read, editors and up write, inside the folders that let them in. Each row carries a
-//! `version` that every change advances: a change names the version it was made against, and one made
-//! against an older version is refused (`conflict`), never merged.
+//! Every write is checked in full before anything is stored: the spec's shape and caps first (ui_spec.rs),
+//! then its size, the widgets it embeds (by manifest only, at most MAX_PAGE_WIDGETS of them and
+//! MAX_PAGE_WIDGET_BYTES of markup together), and every database it names, which must be one of this
+//! workspace's that the writer can see, and edit where the page writes (a button's action, a widget grant).
+//! Access is the docs feature's: viewers read, editors and up write, inside the folders that let them in.
+//! Each row carries a `version` that every change advances: a change names the version it was made
+//! against, and one made against an older version is refused (`conflict`), never merged.
 //!
 //! Queries read through the store, so the live updates that tell open windows to read again come with
 //! every write here, as for any other table.
@@ -34,8 +37,8 @@ use super::ui_spec::{
 };
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, assert_can_at, in_workspace, live_project, member_of, require_member, viewer_for, visible_folder, Feature,
-    Level, Place,
+    access, assert_can_at, in_workspace, live_project, member_of, require_member, viewer_for, visible_folder, Access,
+    Feature, Level, Place, UNRESOLVED,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -59,6 +62,10 @@ pub(crate) const TITLE_MAX: usize = 200;
 pub(crate) const ICON_MAX: usize = 64;
 /// Rows a listing returns at most.
 pub(crate) const LIST_MAX: usize = 500;
+/// The most stored widgets one page may embed, each counted once however many blocks show it.
+pub(crate) const MAX_PAGE_WIDGETS: usize = 16;
+/// The most markup those stored widgets may come to together, as a page is saved and as it is read.
+pub(crate) const MAX_PAGE_WIDGET_BYTES: usize = 2 * 1024 * 1024;
 
 fn bad(message: impl Into<String>) -> AppError {
     AppError::app("bad_request", message)
@@ -126,7 +133,7 @@ fn check_slug(slug: &str) -> AppResult<()> {
 }
 
 /// The live row of `table` with this slug in the workspace, if any.
-fn by_slug(r: &Read, table: Table, workspace_id: &str, slug: &str) -> AppResult<Option<Doc>> {
+pub(crate) fn by_slug(r: &Read, table: Table, workspace_id: &str, slug: &str) -> AppResult<Option<Doc>> {
     let range = Index::get(table, "by_workspaceId_and_slug")?.eq("workspaceId", workspace_id).eq("slug", slug);
     let rows = r.walk(&range, Order::Asc, None)?;
     let first = rows.filter(|row| !truthy(row.get("archived"))).visible_take(&anyone(), &any_row, 1).into_iter().next();
@@ -142,11 +149,11 @@ fn anyone() -> krnl_core::access::Viewer {
     krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() }
 }
 
-/// Where a new page or widget goes: a project of this workspace and, for a page, a folder of it that lets the
-/// member in, where they can edit docs.
-fn place_for(
+/// Where something new goes: a project of this workspace and a folder of it that lets the member in, where
+/// they can edit docs.
+pub(crate) fn place_for(
     ctx: &Ctx,
-    w: &Write,
+    w: &Read,
     me: &Doc,
     project_id: Option<&str>,
     folder_id: Option<&str>,
@@ -172,12 +179,45 @@ fn place_for(
     Ok(place)
 }
 
+/// Where a doc is now, for what is inside it: one of this workspace's that is live, in a live project, and
+/// filed somewhere that resolves. Anything else is None, so what is inside a gone doc is gone too.
+fn host_place(ac: &Access, r: &Read, me: &Doc, doc_id: &str) -> AppResult<Option<Place>> {
+    if !is_id_of(doc_id, Table::Docs) {
+        return Ok(None);
+    }
+    let Some(doc) = r.get(Table::Docs, doc_id)? else { return Ok(None) };
+    if doc.get("workspaceId") != me.get("workspaceId") || truthy(doc.get("archived")) {
+        return Ok(None);
+    }
+    if let Some(p) = doc.get("projectId").and_then(Value::as_str) {
+        if live_project(r, p)?.is_none() {
+            return Ok(None);
+        }
+    }
+    let place = ac.doc_place(&doc, None)?;
+    Ok((place.folder_id.as_deref() != Some(UNRESOLVED)).then_some(place))
+}
+
+/// Where a page is, read live: its own place, or its host doc's as that doc is filed now. None when the
+/// page's project or host doc is gone, so it fails closed.
+pub(crate) fn page_place(ac: &Access, r: &Read, me: &Doc, page: &Doc) -> AppResult<Option<Place>> {
+    if let Some(doc) = page.get("embeddedInDocId").and_then(Value::as_str) {
+        return host_place(ac, r, me, doc);
+    }
+    if let Some(p) = page.get("projectId").and_then(Value::as_str) {
+        if live_project(r, p)?.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Place::of(page)))
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Bindings
 
 /// A database a binding names, as the member may see it: one of this workspace's, live, that they can view
 /// (or edit, when `need` says so). Anything else reads as not there, so no other workspace's ids leak.
-fn bound_database(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -> AppResult<Option<Doc>> {
+pub(crate) fn bound_database(ac: &Access, r: &Read, me: &Doc, id: &str, need: Level) -> AppResult<Option<Doc>> {
     if !is_id_of(id, Table::Databases) {
         return Ok(None);
     }
@@ -190,45 +230,59 @@ fn bound_database(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -> AppRe
             return Ok(None);
         }
     }
-    Ok(access(ctx, r, me).can(&Place::of(&db), Feature::Docs, need)?.then_some(db))
+    Ok(ac.can(&Place::of(&db), Feature::Docs, need)?.then_some(db))
 }
 
-fn property_ids(db: &Doc) -> HashSet<String> {
-    db.get("properties")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect()
+fn find_property<'d>(db: &'d Doc, id: &str) -> Option<&'d Value> {
+    db.get("properties")?.as_array()?.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(id))
 }
 
-/// Every binding must name one of this workspace's databases the member can reach, and properties it has.
-pub(crate) fn check_bindings(
-    ctx: &Ctx,
-    r: &Read,
-    me: &Doc,
-    bindings: &[Binding],
-    need: Level,
-) -> AppResult<Vec<Issue>> {
+/// Every binding must name one of this workspace's databases the member can reach (and edit, for a write
+/// target), properties it has of the type the binding needs, and for a row change a live row of it.
+pub(crate) fn check_bindings(ctx: &Ctx, r: &Read, me: &Doc, bindings: &[Binding]) -> AppResult<Vec<Issue>> {
+    let ac = access(ctx, r, me);
     let mut issues = vec![];
-    let mut seen: BTreeMap<String, Option<Doc>> = BTreeMap::new();
+    let mut seen: BTreeMap<(String, bool), Option<Doc>> = BTreeMap::new();
     for b in bindings {
-        if !seen.contains_key(&b.database_id) {
-            let db = bound_database(ctx, r, me, &b.database_id, need)?;
-            seen.insert(b.database_id.clone(), db);
+        let key = (b.database_id.clone(), b.write);
+        if !seen.contains_key(&key) {
+            let need = if b.write { Level::Edit } else { Level::View };
+            seen.insert(key.clone(), bound_database(&ac, r, me, &b.database_id, need)?);
         }
-        let Some(db) = &seen[&b.database_id] else {
-            let why = if need == Level::Edit { " that you can edit" } else { "" };
+        let Some(db) = &seen[&key] else {
+            let why = if b.write { " that you can edit" } else { "" };
             issues.push(Issue::new(
                 format!("{}.databaseId", b.path),
                 format!("No database {} in this workspace{why}", b.database_id),
             ));
             continue;
         };
-        let props = property_ids(db);
-        for (path, p) in &b.properties {
-            if !props.contains(p) {
-                issues.push(Issue::new(path, format!("The database {} has no property {p}", str_of(db, "name"))));
+        for p in &b.properties {
+            match find_property(db, &p.id) {
+                None => issues
+                    .push(Issue::new(&p.path, format!("The database {} has no property {}", str_of(db, "name"), p.id))),
+                Some(found) if !p.need.fits(found) => issues.push(Issue::new(
+                    &p.path,
+                    format!(
+                        "{} is a {} property, and this needs {}",
+                        found["name"].as_str().unwrap_or(&p.id),
+                        found["type"].as_str().unwrap_or("different"),
+                        p.need.describe()
+                    ),
+                )),
+                Some(_) => {}
+            }
+        }
+        if let Some(row) = &b.row_id {
+            let live = is_id_of(row, Table::DatabaseRows)
+                && r.get(Table::DatabaseRows, row)?.is_some_and(|x| {
+                    !truthy(x.get("archived")) && x.get("databaseId").and_then(Value::as_str) == Some(&b.database_id)
+                });
+            if !live {
+                issues.push(Issue::new(
+                    format!("{}.rowId", b.path),
+                    format!("The database {} has no row {row}", str_of(db, "name")),
+                ));
             }
         }
     }
@@ -236,36 +290,40 @@ pub(crate) fn check_bindings(
 }
 
 /// How each binding of a stored page reads now: the database's and property's current names, or what is
-/// missing, for the renderer's "Repair binding" card and for an agent to fix.
-fn binding_report(ctx: &Ctx, r: &Read, me: &Doc, bindings: &[Binding]) -> AppResult<Vec<Value>> {
+/// missing or no longer the right type, for the renderer's "Repair binding" card and for an agent to fix.
+fn binding_report(ac: &Access, r: &Read, me: &Doc, bindings: &[Binding]) -> AppResult<Vec<Value>> {
     let mut out = vec![];
     let mut seen: BTreeMap<String, Option<Doc>> = BTreeMap::new();
     for b in bindings {
         if !seen.contains_key(&b.database_id) {
-            seen.insert(b.database_id.clone(), bound_database(ctx, r, me, &b.database_id, Level::View)?);
+            seen.insert(b.database_id.clone(), bound_database(ac, r, me, &b.database_id, Level::View)?);
         }
         let db = &seen[&b.database_id];
         let props: Vec<Value> = b
             .properties
             .iter()
-            .map(|(path, pid)| {
-                let found = db.as_ref().and_then(|d| {
-                    d.get("properties")?.as_array()?.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(pid))
-                });
-                match found {
-                    Some(p) => {
-                        json!({ "path": path, "propertyId": pid, "name": p["name"], "type": p["type"], "status": "ok" })
+            .map(|p| match db.as_ref().and_then(|d| find_property(d, &p.id)) {
+                Some(found) => {
+                    let status = if p.need.fits(found) { "ok" } else { "incompatible_type" };
+                    let mut v = json!({ "path": p.path, "propertyId": p.id, "name": found["name"],
+                                        "type": found["type"], "status": status });
+                    if status != "ok" {
+                        v["needs"] = json!(p.need.describe());
                     }
-                    None => json!({ "path": path, "propertyId": pid, "status": "missing_property" }),
+                    v
                 }
+                None => json!({ "path": p.path, "propertyId": p.id, "status": "missing_property" }),
             })
             .collect();
+        let has = |s: &str| props.iter().any(|p| p["status"] == s);
         let status = match db {
             None => "missing_database",
-            Some(_) if props.iter().any(|p| p["status"] != "ok") => "missing_property",
+            Some(_) if has("missing_property") => "missing_property",
+            Some(_) if has("incompatible_type") => "incompatible_type",
             Some(_) => "ok",
         };
-        let mut entry = json!({ "path": b.path, "databaseId": b.database_id, "status": status, "properties": props });
+        let mut entry = json!({ "path": b.path, "databaseId": b.database_id, "status": status, "properties": props,
+                                "write": b.write });
         if let Some(d) = db {
             entry["databaseName"] = d["name"].clone();
         }
@@ -277,15 +335,38 @@ fn binding_report(ctx: &Ctx, r: &Read, me: &Doc, bindings: &[Binding]) -> AppRes
 // ---------------------------------------------------------------------------------------------------------
 // Widgets
 
-/// A widget as the renderer takes one (schema.ts `UiWidgetDefinitionV1`): its row id, manifest and markup.
-pub(crate) fn widget_definition(row: &Doc) -> Value {
-    json!({ "id": row["_id"], "manifest": row["manifest"], "htmlBundle": row["htmlBundle"] })
+/// A stored widget's markup in bytes, as saved beside it, so a page counts it without reading it out.
+fn bundle_bytes(row: &Doc) -> usize {
+    row.get("bundleBytes")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| row.get("htmlBundle").and_then(Value::as_str).map_or(0, str::len))
 }
 
-/// The widget rows a member may see in the workspace, as definitions, for checking and drawing a page.
-fn stored_widgets(ctx: &Ctx, r: &Read, me: &Doc, refs: &[(Option<String>, Option<String>)]) -> AppResult<Vec<Value>> {
+/// Each widget reference once, in the order the spec names them.
+fn distinct(refs: Vec<(Option<String>, Option<String>)>) -> Vec<(Option<String>, Option<String>)> {
+    let mut seen = HashSet::new();
+    refs.into_iter().filter(|r| seen.insert(r.clone())).collect()
+}
+
+/// The stored widgets a page embeds, as far as the member may see them and as far as the page's budget
+/// goes: definitions the renderer takes (`{id, manifest}`, and the markup only when `full`), and the ones
+/// left out, with why.
+struct Stored {
+    defs: Vec<Value>,
+    omitted: Vec<Value>,
+}
+
+fn stored_widgets(
+    ac: &Access,
+    r: &Read,
+    me: &Doc,
+    refs: &[(Option<String>, Option<String>)],
+    full: bool,
+) -> AppResult<Stored> {
     let workspace = str_of(me, "workspaceId");
-    let mut out: Vec<Value> = vec![];
+    let mut seen = HashSet::new();
+    let (mut defs, mut omitted, mut bytes) = (vec![], vec![], 0usize);
     for (wid, slug) in refs {
         let row = match (wid, slug) {
             (Some(id), _) if is_id_of(id, Table::UiWidgets) => r.get(Table::UiWidgets, id)?,
@@ -295,20 +376,29 @@ fn stored_widgets(ctx: &Ctx, r: &Read, me: &Doc, refs: &[(Option<String>, Option
         let Some(row) = row.filter(|w| str_of(w, "workspaceId") == workspace && !truthy(w.get("archived"))) else {
             continue;
         };
-        if !access(ctx, r, me).can(&Place::of(&row), Feature::Docs, Level::View)? {
+        if !seen.insert(str_of(&row, "_id").to_owned()) || !ac.can(&Place::of(&row), Feature::Docs, Level::View)? {
             continue;
         }
-        let def = widget_definition(&row);
-        if !out.iter().any(|d| d["id"] == def["id"]) {
-            out.push(def);
+        let size = bundle_bytes(&row);
+        if defs.len() >= MAX_PAGE_WIDGETS || bytes + size > MAX_PAGE_WIDGET_BYTES {
+            let why = if defs.len() >= MAX_PAGE_WIDGETS { "too_many_widgets" } else { "over_byte_budget" };
+            omitted.push(json!({ "id": row["_id"], "slug": row["slug"], "bytes": size, "reason": why }));
+            continue;
         }
+        bytes += size;
+        let mut def = json!({ "id": row["_id"], "manifest": row["manifest"] });
+        if full {
+            def["htmlBundle"] = row["htmlBundle"].clone();
+        }
+        defs.push(def);
     }
-    Ok(out)
+    Ok(Stored { defs, omitted })
 }
 
 /// What a widget is saved with.
 pub(crate) struct SaveWidget {
     pub project_id: Option<String>,
+    pub folder_id: Option<String>,
     pub manifest: Value,
     pub html_bundle: Value,
     pub title: Option<String>,
@@ -337,25 +427,30 @@ pub(crate) fn save_widget(ctx: &Ctx, w: &Write, me: &Doc, a: SaveWidget) -> AppR
             assert_can_at(ctx, w, me, &Place::of(had), Feature::Docs, Level::Edit, "widget")?;
         }
         None => {
-            place_for(ctx, w, me, a.project_id.as_deref(), None, "widget")?;
+            place_for(ctx, w, me, a.project_id.as_deref(), a.folder_id.as_deref(), "widget")?;
         }
     }
-    let issues = check_bindings(ctx, w, me, &manifest_bindings("manifest", &a.manifest), Level::Edit)?;
+    let issues = check_bindings(ctx, w, me, &manifest_bindings("manifest", &a.manifest))?;
     if !issues.is_empty() {
         return Err(invalid("The widget manifest", issues));
     }
     let now = now_ms();
+    let bytes = a.html_bundle.as_str().map_or(0, str::len);
     let mut row = json!({
         "slug": slug, "title": title, "description": js_trim(&description), "specVersion": SPEC_VERSION,
-        "manifest": a.manifest, "htmlBundle": a.html_bundle, "updatedBy": me["_id"], "updatedAt": now,
+        "manifest": a.manifest, "htmlBundle": a.html_bundle, "bundleBytes": bytes, "updatedBy": me["_id"],
+        "updatedAt": now,
     });
     match had {
         Some(had) => {
             if a.expected_version != Some(version_of(&had)) {
                 return Err(stale("widget", version_of(&had)));
             }
-            if a.project_id.is_some() && a.project_id.as_deref() != had.get("projectId").and_then(Value::as_str) {
-                return Err(bad("A widget stays in the project it was made in"));
+            let moved = |given: &Option<String>, key: &str| {
+                given.is_some() && given.as_deref() != had.get(key).and_then(Value::as_str)
+            };
+            if moved(&a.project_id, "projectId") || moved(&a.folder_id, "folderId") {
+                return Err(bad("A widget stays in the project and folder it was made in"));
             }
             row["version"] = json!(next_version(&had));
             let id = str_of(&had, "_id").to_owned();
@@ -374,8 +469,10 @@ pub(crate) fn save_widget(ctx: &Ctx, w: &Write, me: &Doc, a: SaveWidget) -> AppR
             row["archived"] = json!(false);
             row["createdBy"] = me["_id"].clone();
             row["createdAt"] = json!(now);
-            if let Some(p) = a.project_id {
-                row["projectId"] = json!(p);
+            for (k, v) in [("projectId", a.project_id), ("folderId", a.folder_id)] {
+                if let Some(v) = v {
+                    row[k] = json!(v);
+                }
             }
             let id = w.insert(Table::UiWidgets, fields(row))?;
             Ok(w.get(Table::UiWidgets, &id)?.expect("just written"))
@@ -392,6 +489,11 @@ pub(crate) fn widget_for(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -
     let row = r.get(Table::UiWidgets, id)?.ok_or_else(gone)?;
     if row.get("workspaceId") != me.get("workspaceId") || truthy(row.get("archived")) {
         return Err(gone());
+    }
+    if let Some(p) = row.get("projectId").and_then(Value::as_str) {
+        if live_project(r, p)?.is_none() {
+            return Err(gone());
+        }
     }
     assert_can_at(ctx, r, me, &Place::of(&row), Feature::Docs, need, "widget")?;
     Ok(row)
@@ -415,15 +517,37 @@ pub(crate) fn widget_out(row: &Doc, full: bool) -> Value {
         "description": row["description"], "specVersion": row["specVersion"], "version": row["version"],
         "manifest": row["manifest"], "archived": row["archived"], "createdBy": row["createdBy"],
         "updatedBy": row["updatedBy"], "createdAt": row["createdAt"], "updatedAt": row["updatedAt"],
+        "bytes": bundle_bytes(row),
     });
-    if let Some(p) = row.get("projectId") {
-        out["projectId"] = p.clone();
+    for k in ["projectId", "folderId"] {
+        if let Some(v) = row.get(k) {
+            out[k] = v.clone();
+        }
     }
     if full {
         out["htmlBundle"] = row["htmlBundle"].clone();
-        out["bytes"] = json!(row["htmlBundle"].as_str().map_or(0, str::len));
     }
     out
+}
+
+/// Runs `keep` on each row of a walk as it goes, so rows it refuses never count toward a listing's limit.
+/// The first error it meets is kept and returned once the walk is done.
+fn keeping<'a>(
+    failed: &'a mut Option<AppError>,
+    mut keep: impl FnMut(&Doc) -> AppResult<bool> + 'a,
+) -> impl FnMut(&Doc) -> bool + 'a {
+    move |row| {
+        if failed.is_some() {
+            return false;
+        }
+        match keep(row) {
+            Ok(yes) => yes,
+            Err(e) => {
+                *failed = Some(e);
+                false
+            }
+        }
+    }
 }
 
 /// The widgets the member may see in the workspace (or one project of it), newest first.
@@ -436,18 +560,25 @@ pub(crate) fn list_widgets(ctx: &Ctx, r: &Read, me: &Doc, project: Option<&str>)
         None => Index::get(Table::UiWidgets, "by_workspaceId")?.eq("workspaceId", workspace),
     };
     let ac = access(ctx, r, me);
-    let rows = r.walk(&range, Order::Desc, None)?.filter(|w| !truthy(w.get("archived"))).visible_take(
-        &viewer_for(me),
-        &in_workspace,
-        LIST_MAX,
-    );
-    let mut out = vec![];
-    for row in rows {
-        if ac.can(&Place::of(row.get()), Feature::Docs, Level::View)? {
-            out.push(row);
-        }
+    let mut failed = None;
+    let rows = r
+        .walk(&range, Order::Desc, None)?
+        .filter(keeping(&mut failed, |w| {
+            if truthy(w.get("archived")) {
+                return Ok(false);
+            }
+            if let Some(p) = w.get("projectId").and_then(Value::as_str) {
+                if live_project(r, p)?.is_none() {
+                    return Ok(false);
+                }
+            }
+            ac.can(&Place::of(w), Feature::Docs, Level::View)
+        }))
+        .visible_take(&viewer_for(me), &in_workspace, LIST_MAX);
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(rows),
     }
-    Ok(out)
 }
 
 pub(crate) fn remove_widget(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: Option<f64>) -> AppResult<Value> {
@@ -478,12 +609,21 @@ pub(crate) struct NewPage {
     pub pinned: bool,
     pub embedded_in_doc_id: Option<String>,
     pub spec: Value,
-    /// The template a page came from (`burn-tracker@v1`), and the databases it made, by the names the
-    /// template gave them.
+    /// The install a page came from (ui_templates.rs): server-made, never a caller's.
     pub template: Option<Value>,
 }
 
-/// Checks a spec in full for this member: its shape, its size, and every binding.
+/// The stored widgets a spec's blocks name that its own widgets do not answer, each once.
+fn outside_refs(spec: &Value) -> Vec<(Option<String>, Option<String>)> {
+    let own: Vec<Value> = spec["widgets"].as_array().cloned().unwrap_or_default();
+    distinct(widget_refs(spec))
+        .into_iter()
+        .filter(|(wid, slug)| find_widget(&own, wid.as_deref(), slug.as_deref()).is_none())
+        .collect()
+}
+
+/// Checks a spec in full for this member: its size, its shape and caps before anything is read, then the
+/// stored widgets it embeds (by manifest, within the page's budget), then every binding.
 pub(crate) fn check_spec(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResult<()> {
     let bytes = serde_json::to_string(spec).map_or(usize::MAX, |s| s.len());
     if bytes > MAX_SPEC_BYTES {
@@ -496,9 +636,26 @@ pub(crate) fn check_spec(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResu
     if !spec.is_object() {
         return Err(invalid("The page spec", vec![Issue::new("", "Expected a page spec")]));
     }
-    let registry = stored_widgets(ctx, r, me, &widget_refs(spec))?;
-    validate_page_spec(spec, &registry).map_err(|e| invalid("The page spec", e))?;
-    let issues = check_bindings(ctx, r, me, &page_bindings(spec), Level::View)?;
+    // The shape and its caps, with no widget read: a stored widget it names is checked once found.
+    validate_page_spec(spec, &[]).map_err(|e| invalid("The page spec", e))?;
+    let refs = outside_refs(spec);
+    if refs.len() > MAX_PAGE_WIDGETS {
+        return Err(bad(format!(
+            "A page can embed at most {MAX_PAGE_WIDGETS} stored widgets; this one names {}",
+            refs.len()
+        )));
+    }
+    let stored = stored_widgets(&access(ctx, r, me), r, me, &refs, false)?;
+    if !stored.omitted.is_empty() {
+        return Err(bad(format!(
+            "The stored widgets a page embeds can come to at most {} KB of markup together",
+            MAX_PAGE_WIDGET_BYTES / 1024
+        )));
+    }
+    if !stored.defs.is_empty() {
+        validate_page_spec(spec, &stored.defs).map_err(|e| invalid("The page spec", e))?;
+    }
+    let issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
     if !issues.is_empty() {
         return Err(invalid("The page spec", issues));
     }
@@ -518,27 +675,9 @@ fn check_free_slug(r: &Read, workspace_id: &str, slug: &str, except: Option<&str
     Ok(())
 }
 
-/// The doc a page is embedded in: one of this workspace's the member can edit. Returns where it is filed.
-fn host_doc(ctx: &Ctx, r: &Read, me: &Doc, doc_id: &str) -> AppResult<Place> {
-    let gone = || AppError::app("not_found", "No such doc");
-    if !is_id_of(doc_id, Table::Docs) {
-        return Err(gone());
-    }
-    let doc = r.get(Table::Docs, doc_id)?.ok_or_else(gone)?;
-    if doc.get("workspaceId") != me.get("workspaceId") || truthy(doc.get("archived")) {
-        return Err(gone());
-    }
-    let place = access(ctx, r, me).doc_place(&doc, None)?;
-    if place.folder_id.as_deref() == Some(crate::access::UNRESOLVED) {
-        return Err(gone());
-    }
-    assert_can_at(ctx, r, me, &place, Feature::Docs, Level::Edit, "doc")?;
-    Ok(place)
-}
-
 pub(crate) fn create_page(ctx: &Ctx, w: &Write, me: &Doc, a: NewPage) -> AppResult<Doc> {
     let workspace_id = str_of(me, "workspaceId").to_owned();
-    // A page inside a doc is filed where the doc is, so whoever can see the doc can see the page.
+    // A page inside a doc has no place of its own: it is wherever the doc is, read live.
     let place = match &a.embedded_in_doc_id {
         Some(doc) => {
             if a.project_id.is_some() || a.folder_id.is_some() {
@@ -546,9 +685,10 @@ pub(crate) fn create_page(ctx: &Ctx, w: &Write, me: &Doc, a: NewPage) -> AppResu
                     "A page in a doc is filed with the doc: give embeddedInDocId or a project and folder, not both",
                 ));
             }
-            let mut place = host_doc(ctx, w, me, doc)?;
-            place.row_id = None;
-            place
+            let place = host_place(&access(ctx, w, me), w, me, doc)?
+                .ok_or_else(|| AppError::app("not_found", "No such doc"))?;
+            assert_can_at(ctx, w, me, &place, Feature::Docs, Level::Edit, "doc")?;
+            Place::default()
         }
         None => place_for(ctx, w, me, a.project_id.as_deref(), a.folder_id.as_deref(), "page")?,
     };
@@ -632,7 +772,7 @@ pub(crate) fn update_page(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: f6
     Ok(w.get(Table::UiPages, id)?.expect("just written"))
 }
 
-/// The page, if the member may reach it at `need`. One in a doc is reached as the doc is.
+/// The page, if the member may reach it at `need` where it is now. One in a doc is reached as the doc is.
 pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -> AppResult<Doc> {
     let gone = || AppError::app("not_found", "No such page");
     if !is_id_of(id, Table::UiPages) {
@@ -642,12 +782,8 @@ pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -> 
     if page.get("workspaceId") != me.get("workspaceId") || truthy(page.get("archived")) {
         return Err(gone());
     }
-    if let Some(p) = page.get("projectId").and_then(Value::as_str) {
-        if live_project(r, p)?.is_none() {
-            return Err(gone());
-        }
-    }
-    assert_can_at(ctx, r, me, &Place::of(&page), Feature::Docs, need, "page")?;
+    let place = page_place(&access(ctx, r, me), r, me, &page)?.ok_or_else(gone)?;
+    assert_can_at(ctx, r, me, &place, Feature::Docs, need, "page")?;
     Ok(page)
 }
 
@@ -662,8 +798,10 @@ pub(crate) fn find_page(ctx: &Ctx, r: &Read, me: &Doc, id_or_slug: &str, need: L
     }
 }
 
-/// A page's fields without its spec, for a listing.
-pub(crate) fn page_summary(page: &Doc) -> Value {
+/// A page's fields without its spec, for a listing. An embedded page is given its host doc's project and
+/// folder as they are now. Which template it came from is told only as far as the reader may see what that
+/// install made (ui_templates.rs `template_view`).
+pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResult<Value> {
     let mut out = json!({});
     for k in [
         "_id",
@@ -683,37 +821,47 @@ pub(crate) fn page_summary(page: &Doc) -> Value {
         "updatedBy",
         "createdAt",
         "updatedAt",
-        "template",
     ] {
         if let Some(v) = page.get(k) {
             out[k] = v.clone();
         }
     }
-    out
+    if page.get("embeddedInDocId").is_some() {
+        if let Some(place) = page_place(&access(ctx, r, me), r, me, page)? {
+            for (k, v) in [("projectId", place.project_id), ("folderId", place.folder_id)] {
+                if let Some(v) = v {
+                    out[k] = json!(v);
+                }
+            }
+        }
+    }
+    if let Some(t) = page.get("template").filter(|t| t.is_object()) {
+        out["template"] = super::ui_templates::template_view(ctx, r, me, t)?;
+    }
+    Ok(out)
 }
 
 /// A page as its reader gets it: its fields and spec, the stored widgets its blocks name that the reader may
-/// see (as definitions the renderer takes), how each binding reads now, and whether they can change it.
+/// see (as definitions the renderer takes, within the page's budget; the rest in `widgetsOmitted`), how each
+/// binding reads now, and whether they can change it.
 pub(crate) fn page_out(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResult<Value> {
+    let ac = access(ctx, r, me);
     let spec = &page["spec"];
-    let mut out = page_summary(page);
+    let mut out = page_summary(ctx, r, me, page)?;
     out["spec"] = spec.clone();
-    let own: Vec<Value> = spec["widgets"].as_array().cloned().unwrap_or_default();
-    let stored = stored_widgets(ctx, r, me, &widget_refs(spec))?;
     // Only the stored ones the spec's own widgets do not already answer, as the renderer looks them up.
-    let widgets: Vec<Value> = widget_refs(spec)
-        .iter()
-        .filter(|(wid, slug)| find_widget(&own, wid.as_deref(), slug.as_deref()).is_none())
-        .filter_map(|(wid, slug)| find_widget(&stored, wid.as_deref(), slug.as_deref()).cloned())
-        .fold(vec![], |mut acc: Vec<Value>, w| {
-            if !acc.iter().any(|x| x["id"] == w["id"]) {
-                acc.push(w);
-            }
-            acc
-        });
-    out["widgets"] = Value::Array(widgets);
-    out["bindings"] = Value::Array(binding_report(ctx, r, me, &page_bindings(spec))?);
-    out["canEdit"] = json!(access(ctx, r, me).can(&Place::of(page), Feature::Docs, Level::Edit)?);
+    let refs: Vec<_> = outside_refs(spec).into_iter().take(MAX_PAGE_WIDGETS).collect();
+    let stored = stored_widgets(&ac, r, me, &refs, true)?;
+    out["widgets"] = Value::Array(stored.defs);
+    if !stored.omitted.is_empty() {
+        out["widgetsOmitted"] = Value::Array(stored.omitted);
+    }
+    out["bindings"] = Value::Array(binding_report(&ac, r, me, &page_bindings(spec))?);
+    let can_edit = match page_place(&ac, r, me, page)? {
+        Some(place) => ac.can(&place, Feature::Docs, Level::Edit)?,
+        None => false,
+    };
+    out["canEdit"] = json!(can_edit);
     Ok(out)
 }
 
@@ -726,29 +874,37 @@ pub(crate) struct PageFilter<'a> {
     pub embedded_in: Option<&'a str>,
 }
 
-/// The pages the member may see, newest first.
+/// The pages the member may see, newest first. Each is checked where it is now while the walk goes, so the
+/// ones refused never use up the limit. An embedded page has no project of its own, so a project's listing
+/// walks the workspace and keeps the pages placed in that project now.
 pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppResult<Vec<Visible<Doc>>> {
     let workspace = str_of(me, "workspaceId");
-    let range = match (f.embedded_in, f.project) {
-        (Some(doc), _) => Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", doc),
-        (None, Some(p)) => {
-            Index::get(Table::UiPages, "by_workspaceId_and_projectId")?.eq("workspaceId", workspace).eq("projectId", p)
-        }
-        (None, None) => Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace),
+    let range = match f.embedded_in {
+        Some(doc) => Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", doc),
+        None => Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace),
     };
     let ac = access(ctx, r, me);
+    let mut failed = None;
     let rows = r
         .walk(&range, Order::Desc, None)?
-        .filter(|p| !truthy(p.get("archived")) && f.pinned.is_none_or(|want| truthy(p.get("pinned")) == want))
+        .filter(keeping(&mut failed, |p| {
+            if str_of(p, "workspaceId") != workspace
+                || truthy(p.get("archived"))
+                || f.pinned.is_some_and(|want| truthy(p.get("pinned")) != want)
+            {
+                return Ok(false);
+            }
+            let Some(place) = page_place(&ac, r, me, p)? else { return Ok(false) };
+            if f.project.is_some_and(|want| place.project_id.as_deref() != Some(want)) {
+                return Ok(false);
+            }
+            ac.can(&place, Feature::Docs, Level::View)
+        }))
         .visible_take(&viewer_for(me), &in_workspace, LIST_MAX);
-    let mut out = vec![];
-    for row in rows {
-        let project_ok = f.project.is_none_or(|p| row.get().get("projectId").and_then(Value::as_str) == Some(p));
-        if project_ok && ac.can(&Place::of(row.get()), Feature::Docs, Level::View)? {
-            out.push(row);
-        }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(rows),
     }
-    Ok(out)
 }
 
 /// Archives a page. It keeps its row (and its version moves on), so a window that has it open hears of it.
@@ -764,6 +920,23 @@ pub(crate) fn remove_page(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: Op
         fields(json!({ "archived": true, "pinned": false, "version": version, "updatedBy": me["_id"], "updatedAt": now_ms() })),
     )?;
     Ok(json!({ "id": id, "version": version, "archived": true }))
+}
+
+/// A doc copied to a new id (a move across audiences, knowledge/edit.rs): the pages embedded in it follow it,
+/// so they are reached as the copy is, wherever it now is, and nothing is left on the doc that goes.
+pub(crate) fn follow_doc(w: &Write, from: &str, to: &str) -> AppResult<()> {
+    let range = Index::get(Table::UiPages, "by_embeddedInDocId")?.eq("embeddedInDocId", from);
+    let pages: Vec<Doc> = w
+        .walk(&range, Order::Asc, None)?
+        .visible_take(&anyone(), &any_row, usize::MAX)
+        .into_iter()
+        .map(Visible::into_inner)
+        .collect();
+    for page in pages {
+        let patch = json!({ "embeddedInDocId": to, "version": next_version(&page), "updatedAt": now_ms() });
+        w.patch(Table::UiPages, str_of(&page, "_id"), fields(patch))?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -927,7 +1100,12 @@ fn list_rpc(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let filter =
         PageFilter { project: a.project_id.as_deref(), pinned: a.pinned, embedded_in: a.embedded_in_doc_id.as_deref() };
     let rows = list_pages(ctx, r, &me, &filter)?;
-    Ok(Visible::from_rows(rows.into_iter().map(|p| p.map(|p| page_summary(&p))).collect()).flatten().map(Value::Array))
+    let mut out = vec![];
+    for p in rows {
+        let summary = page_summary(ctx, r, &me, p.get())?;
+        out.push(p.map(|_| summary));
+    }
+    Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
 #[derive(Deserialize)]
@@ -954,6 +1132,8 @@ struct SaveWidgetArgs {
     workspace_id: String,
     #[serde(default, deserialize_with = "optional")]
     project_id: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    folder_id: Option<String>,
     manifest: Value,
     html_bundle: Value,
     #[serde(default, deserialize_with = "optional")]
@@ -974,6 +1154,7 @@ fn save_widget_rpc(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         &me,
         SaveWidget {
             project_id: a.project_id,
+            folder_id: a.folder_id,
             manifest: a.manifest,
             html_bundle: a.html_bundle,
             title: a.title,

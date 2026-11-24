@@ -14,7 +14,10 @@ function openUrl(url: string) {
   else window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-/** A button that adds a row, changes a row or opens a link. With `confirmMessage` it asks first. */
+/**
+ * A button that adds a row, changes a row or opens a link. One that writes always asks first, saying what it will
+ * change (with `confirmMessage` as its note, when there is one); a link asks only when given `confirmMessage`.
+ */
 export function ActionButton({ block }: { block: ActionButtonBlock }) {
   const env = useIntelligentUi();
   const [asking, setAsking] = useState(false);
@@ -24,8 +27,9 @@ export function ActionButton({ block }: { block: ActionButtonBlock }) {
     else if (action.type === 'open_url') openUrl(action.url);
   };
   const canRun = !!env.onExecuteAction || block.action.type === 'open_url';
+  const asks = !!block.confirmMessage || block.action.type !== 'open_url';
   const onClick = async () => {
-    if (block.confirmMessage) return setAsking(true);
+    if (asks) return setAsking(true);
     setRunning(true);
     try {
       await run(block.action);
@@ -42,12 +46,12 @@ export function ActionButton({ block }: { block: ActionButtonBlock }) {
         variant={block.variant ?? 'default'}
         disabled={!canRun || running}
         title={canRun ? undefined : 'Actions are not connected here'}
-        aria-haspopup={block.confirmMessage ? 'dialog' : undefined}
+        aria-haspopup={asks ? 'dialog' : undefined}
         onClick={() => void onClick()}
       >
         {block.label}
       </Button>
-      {block.confirmMessage && (
+      {asks && (
         <ConfirmDialog
           open={asking}
           onOpenChange={setAsking}

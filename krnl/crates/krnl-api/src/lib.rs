@@ -758,6 +758,21 @@ fn widget_sandbox_headers() -> [(header::HeaderName, String); 5] {
     ]
 }
 
+/// Whether a path is another spelling of the sandbox's: the same name once percent-escapes are decoded,
+/// case is folded and empty and `.` segments are dropped, but not the exact path itself.
+fn is_widget_sandbox_alias(path: &str) -> bool {
+    if path == WIDGET_SANDBOX_PATH {
+        return false;
+    }
+    let decoded = url::form_urlencoded::parse(format!("x={}", path.replace('+', "%2B")).as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    let name: Vec<String> =
+        decoded.split(['/', '\\']).filter(|seg| !seg.is_empty() && *seg != ".").map(str::to_ascii_lowercase).collect();
+    name == [WIDGET_SANDBOX_PATH.trim_start_matches('/')]
+}
+
 /// The widget sandbox: the file, with its own headers and never the site's policy or the session hint, or a
 /// 404 when this build has none (the app shell in its place would run the app inside a widget's frame).
 async fn widget_sandbox(root: &Path, method: &Method) -> Response {
@@ -837,6 +852,11 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     if path == WIDGET_SANDBOX_PATH {
         return widget_sandbox(root, req.method()).await;
+    }
+    // Any other spelling of it (another case, doubled or trailing slashes, `.` segments, percent-escapes) is
+    // never the sandbox under the site's policy, a session hint, or the app shell: it is not there.
+    if is_widget_sandbox_alias(path) {
+        return missing_asset(req.method());
     }
     let rel = path.trim_start_matches('/');
     // Plain names only: no `..`, no dot files, and nothing Windows reads as a drive or a separator.
@@ -1425,9 +1445,13 @@ mod tests {
 
     /// One GET over a real socket: the status, every header as sent (a name lowercased, in order), and the body.
     async fn fetch(port: u16, path: &str) -> (u16, Vec<(String, String)>, String) {
+        fetch_as(port, "GET", path).await
+    }
+
+    async fn fetch_as(port: u16, method: &str, path: &str) -> (u16, Vec<(String, String)>, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
         s.write_all(request.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
@@ -1484,10 +1508,12 @@ mod tests {
         app.ui = Some(ui.clone());
         let (port, task) = serve(Arc::new(app), 0).await.unwrap();
 
-        for path in [WIDGET_SANDBOX_PATH, "/widget-sandbox.html?v=2"] {
-            let (status, headers, body) = fetch(port, path).await;
-            assert_eq!(status, 200, "{path}");
-            assert_eq!(body, page);
+        for (method, path) in
+            [("GET", WIDGET_SANDBOX_PATH), ("GET", "/widget-sandbox.html?v=2"), ("HEAD", WIDGET_SANDBOX_PATH)]
+        {
+            let (status, headers, body) = fetch_as(port, method, path).await;
+            assert_eq!(status, 200, "{method} {path}");
+            assert_eq!(body, if method == "HEAD" { "" } else { page.as_str() }, "{method} {path}");
             assert_eq!(all(&headers, "content-type"), ["text/html; charset=utf-8"]);
             for (name, value) in &ours {
                 assert_eq!(all(&headers, name), [value.as_str()], "{name}");
@@ -1498,6 +1524,28 @@ mod tests {
             assert_eq!(all(&headers, "permissions-policy").len(), 1);
         }
 
+        // No other spelling of the path is the sandbox, the app shell, or anything with the site's policy.
+        let aliases = [
+            "/WIDGET-SANDBOX.HTML",
+            "/Widget-Sandbox.html",
+            "//widget-sandbox.html",
+            "/widget-sandbox.html/",
+            "/./widget-sandbox.html",
+            "/widget%2Dsandbox.html",
+            "/widget-sandbox%2Ehtml?v=1",
+        ];
+        for method in ["GET", "HEAD"] {
+            for alias in aliases {
+                let (status, headers, body) = fetch_as(port, method, alias).await;
+                assert_eq!(status, 404, "{method} {alias}");
+                assert_eq!(body, if method == "HEAD" { "" } else { "Not found" }, "{method} {alias}");
+                assert!(all(&headers, "content-security-policy").is_empty(), "{method} {alias}");
+                assert!(all(&headers, "set-cookie").is_empty(), "{method} {alias}");
+            }
+        }
+        // A name that only looks like it is the app shell as before.
+        assert_eq!(fetch(port, "/widget-sandbox.htmlx").await.2, "App shell");
+
         let (status, headers, body) = fetch(port, "/").await;
         assert_eq!((status, body.as_str()), (200, "App shell"));
         let site = all(&headers, "content-security-policy");
@@ -1506,11 +1554,20 @@ mod tests {
         assert_eq!(all(&headers, "x-frame-options"), ["SAMEORIGIN"]);
 
         std::fs::remove_file(ui.join("widget-sandbox.html")).unwrap();
-        let (status, headers, body) = fetch(port, WIDGET_SANDBOX_PATH).await;
+        let mut missing = vec![];
+        for (method, path) in
+            [("GET", WIDGET_SANDBOX_PATH), ("HEAD", WIDGET_SANDBOX_PATH), ("GET", "/WIDGET-SANDBOX.HTML")]
+        {
+            missing.push((method, fetch_as(port, method, path).await));
+        }
         task.abort();
         std::fs::remove_dir_all(ui).unwrap();
-        assert_eq!((status, body.as_str()), (404, "Not found"));
-        assert!(all(&headers, "content-security-policy").is_empty());
+        for (method, (status, headers, body)) in missing {
+            assert_eq!(status, 404, "{method}");
+            assert_eq!(body, if method == "HEAD" { "" } else { "Not found" }, "{method}");
+            assert!(all(&headers, "content-security-policy").is_empty());
+            assert!(all(&headers, "set-cookie").is_empty());
+        }
     }
 
     // TS: hub/server/handler.ts:244-263. Normalize and rewrite paths before deciding HEAD.

@@ -1715,7 +1715,7 @@
   },
   {
    "name": "ui_page_create",
-   "description": "Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/section/tabs of kpi_card, data_table, chart_block, board_view, calendar_view, embedded_widget, action_button blocks). Every databaseId and propertyId must be one in this workspace you can edit; embedded_widget blocks name a widget by widgetSlug or widgetId from ui_widget_save. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.",
+   "description": "Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/section/tabs of kpi_card, data_table, chart_block, board_view, calendar_view, embedded_widget, action_button blocks). Every databaseId and propertyId must be one in this workspace you can see, of the type its block needs; a button action or a widget grant needs one you can edit; embedded_widget blocks name a widget by widgetSlug or widgetId from ui_widget_save. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.",
    "action": "ui_page_create",
    "aliases": [
     "atlas_ui_page_create"
@@ -1815,7 +1815,7 @@
        "string",
        "null"
       ],
-      "description": "A new slug, or null to clear it."
+      "description": "A new slug, or null to clear it. An empty string is not a slug and is refused."
      },
      "pinned": {
       "type": "boolean"
@@ -1942,6 +1942,10 @@
       "type": "string",
       "description": "Keep it in this project; otherwise in the workspace."
      },
+     "folder": {
+      "type": "string",
+      "description": "Keep it in this folder of the project, so only who the folder lets in can see it."
+     },
      "agent": {
       "type": "string",
       "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
@@ -1960,6 +1964,7 @@
     "description",
     "expected_version",
     "project",
+    "folder",
     "agent"
    ]
   },

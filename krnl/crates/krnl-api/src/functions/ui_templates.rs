@@ -4,9 +4,15 @@
 //! with each ref replaced by the database's new id, all in one write: it lands whole or not at all.
 //!
 //! Property ids are the template's own and stay as they are (a database's property ids are its own), so a
-//! binding keeps naming the same property when someone renames it later. Installing the same template again
-//! under the same name finds the first install and returns it; a second copy takes a name of its own
-//! (`slug`), and its pages and widgets are given slugs of their own with it.
+//! binding keeps naming the same property when someone renames it later.
+//!
+//! Each page an install makes carries the install's record, which only the server writes: the template
+//! (`key@vN`), where it came from (`builtin` or `custom`), the SHA-256 of the bundle as canonical JSON, where
+//! it was installed, and every database, widget and page it made. Installing again with the same name finds
+//! that record and returns the install as it is, but only when every one of those matches (the same bundle
+//! from the same source, to the same place) and everything it made is still there; anything else is a
+//! conflict, never a partial answer. A custom bundle can never take a built-in template's key. A second copy
+//! takes a name of its own (`slug`), and its pages and widgets are given slugs of their own with it.
 //!
 //! `burn-tracker@v1` is built in: hub/src/components/intelligent-ui/templates/burnTracker.ts, as JSON
 //! (ui_templates/burn_tracker_v1.json; the tests check its markup is still the hub's).
@@ -14,16 +20,19 @@
 use std::collections::BTreeMap;
 
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Write};
+use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::args::{args, id_arg, optional};
 use super::databases::{create_for, NewDatabase};
-use super::ui_pages::{create_page, save_widget, NewPage, SaveWidget};
+use super::ui_pages::{
+    bound_database, by_slug, create_page, page_for, place_for, save_widget, widget_for, NewPage, SaveWidget,
+};
 use super::ui_spec::{is_valid_slug, rebind};
-use super::{str_of, Functions, Run};
-use crate::access::require_member;
+use super::{fields, str_of, Functions, Run};
+use crate::access::{access, require_member, Level};
 use crate::rpc::Ctx;
 
 pub const FUNCTIONS: Functions = &[("templates:install", Run::Mutation(install_rpc))];
@@ -37,6 +46,10 @@ fn bad(message: impl Into<String>) -> AppError {
     AppError::app("bad_request", message)
 }
 
+fn conflict(message: impl Into<String>) -> AppError {
+    AppError::app("conflict", message)
+}
+
 /// The built-in templates, by `key@vN`.
 pub(crate) fn built_in(name: &str) -> Option<Value> {
     match name {
@@ -48,6 +61,49 @@ pub(crate) fn built_in(name: &str) -> Option<Value> {
 }
 
 pub(crate) const BUILT_IN: &[&str] = &["burn-tracker@v1"];
+
+/// Whether a key is a built-in template's, at any version: no custom bundle may use one.
+fn reserved(key: &str) -> bool {
+    BUILT_IN.iter().any(|b| b.split('@').next() == Some(key))
+}
+
+/// A value as canonical JSON: object keys sorted at every depth, no spaces, so one bundle has one digest.
+fn canonical(v: &Value, out: &mut String) {
+    match v {
+        Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                canonical(&o[k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical(x, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// The SHA-256 of a bundle as canonical JSON, in hex.
+pub(crate) fn digest(bundle: &Value) -> String {
+    let mut text = String::new();
+    canonical(bundle, &mut text);
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
 
 /// What an install is asked for.
 pub(crate) struct Install {
@@ -111,13 +167,86 @@ fn page_view(page: &Doc) -> Value {
             "pinned": page["pinned"] })
 }
 
+fn ids<'v>(record: &'v Value, key: &str) -> impl Iterator<Item = &'v Value> {
+    record.get(key).and_then(Value::as_array).into_iter().flatten()
+}
+
+/// An install's record as a reader may be told it: what it is, and only the databases, widgets and pages it
+/// made that the reader can see now, with their names and properties as they are now, never as they were.
+pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> AppResult<Value> {
+    let ac = access(ctx, r, me);
+    let mut databases = vec![];
+    for d in ids(record, "databases") {
+        let Some(id) = d.get("id").and_then(Value::as_str) else { continue };
+        if let Some(db) = bound_database(&ac, r, me, id, Level::View)? {
+            let props: Vec<Value> = db["properties"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| json!({ "id": p["id"], "name": p["name"], "type": p["type"] }))
+                .collect();
+            databases.push(json!({ "ref": d["ref"], "id": id, "name": db["name"], "properties": props }));
+        }
+    }
+    let mut widgets = vec![];
+    for x in ids(record, "widgets") {
+        let Some(id) = x.get("id").and_then(Value::as_str) else { continue };
+        if let Ok(row) = widget_for(ctx, r, me, id, Level::View) {
+            widgets.push(json!({ "slug": row["slug"], "id": id, "version": row["version"] }));
+        }
+    }
+    let mut pages = vec![];
+    for id in ids(record, "pages").filter_map(Value::as_str) {
+        if let Ok(page) = page_for(ctx, r, me, id, Level::View) {
+            pages.push(page_view(&page));
+        }
+    }
+    Ok(json!({ "id": record["id"], "source": record["source"], "databases": databases, "widgets": widgets,
+               "pages": pages }))
+}
+
+/// The same install asked for again: what it made, all of it, or a conflict that says why it cannot be.
+fn replay(ctx: &Ctx, w: &Write, me: &Doc, page: &Doc, wanted: &Value, first_slug: &str) -> AppResult<Value> {
+    let record = page.get("template").filter(|t| t.is_object());
+    let same_template = record.is_some_and(|t| t.get("id") == wanted.get("id"));
+    let taken = || {
+        conflict(format!(
+            "A page called {first_slug} is already here. Give this install a slug of its own to install it beside it."
+        ))
+    };
+    let Some(record) = record.filter(|_| same_template) else { return Err(taken()) };
+    for k in ["source", "digest", "projectId", "folderId"] {
+        if record.get(k).unwrap_or(&Value::Null) != wanted.get(k).unwrap_or(&Value::Null) {
+            return Err(conflict(format!(
+                "{first_slug} is another install of {}: it came from a different bundle or was installed somewhere else. Give this install a slug of its own to install it beside it.",
+                wanted["id"].as_str().unwrap_or_default()
+            )));
+        }
+    }
+    let view = template_view(ctx, w, me, record)?;
+    let whole = ["databases", "widgets", "pages"]
+        .iter()
+        .all(|k| view[k].as_array().map_or(0, Vec::len) == ids(record, k).count());
+    if !whole || ids(record, "pages").count() == 0 {
+        return Err(conflict(format!(
+            "The install of {} at {first_slug} is no longer whole: something it made was removed or moved out of reach. Give this install a slug of its own to install it again.",
+            wanted["id"].as_str().unwrap_or_default()
+        )));
+    }
+    Ok(json!({ "installed": false, "template": record["id"], "source": record["source"], "pages": view["pages"],
+               "databases": view["databases"], "widgets": view["widgets"] }))
+}
+
 /// Installs a template for the member: every database, widget and page, or nothing.
 pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<Value> {
-    let bundle = match (&a.template, a.bundle) {
-        (Some(name), None) => built_in(name).ok_or_else(|| {
-            AppError::app("not_found", format!("No template {name}. Built in: {}", BUILT_IN.join(", ")))
-        })?,
-        (None, Some(b)) if b.is_object() => b,
+    let (bundle, source) = match (&a.template, a.bundle) {
+        (Some(name), None) => (
+            built_in(name).ok_or_else(|| {
+                AppError::app("not_found", format!("No template {name}. Built in: {}", BUILT_IN.join(", ")))
+            })?,
+            "builtin",
+        ),
+        (None, Some(b)) if b.is_object() => (b, "custom"),
         (None, Some(_)) => return Err(bad("A template bundle is an object")),
         _ => return Err(bad("Name a built-in template, or give a template bundle, not both")),
     };
@@ -126,6 +255,9 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
         .and_then(Value::as_str)
         .filter(|k| is_valid_slug(k))
         .ok_or_else(|| bad("A template needs a key: a slug such as burn-tracker"))?;
+    if source == "custom" && reserved(key) {
+        return Err(bad(format!("{key} is a built-in template's key. Give your template a key of its own.")));
+    }
     let version = bundle
         .get("version")
         .and_then(Value::as_f64)
@@ -148,30 +280,21 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
     let install_name = a.slug.as_deref().filter(|s| Some(*s) != pages[0].get("slug").and_then(Value::as_str));
     let workspace = str_of(me, "workspaceId").to_owned();
 
-    // The same template under the same name again: the first install, as it is.
+    // Whether the member may install here at all comes before anything about an earlier install.
+    place_for(ctx, w, me, a.project_id.as_deref(), a.folder_id.as_deref(), "template")?;
+    let mut record = json!({
+        "id": template_id, "source": source, "digest": digest(&bundle),
+        "projectId": a.project_id, "folderId": a.folder_id, "install": install_name,
+    });
+
+    // The same template under the same name again: the first install, whole, or a conflict.
     let first_slug = named(pages[0].get("slug").and_then(Value::as_str).unwrap_or(key), install_name, true)?;
-    let range = krnl_store::Index::get(Table::UiPages, "by_workspaceId_and_slug")?
-        .eq("workspaceId", workspace.as_str())
-        .eq("slug", first_slug.as_str());
-    let existing = w
-        .walk(&range, krnl_store::Order::Asc, None)?
-        .filter(|p| !super::js::truthy(p.get("archived")))
-        .visible_take(&crate::access::viewer_for(me), &crate::access::in_workspace, 1);
-    if let Some(page) = existing.into_iter().next().map(|p| p.into_inner()) {
-        if page.get("template").and_then(|t| t.get("id")).and_then(Value::as_str) == Some(template_id.as_str()) {
-            super::ui_pages::page_for(ctx, w, me, str_of(&page, "_id"), crate::access::Level::View)?;
-            let t = &page["template"];
-            return Ok(json!({ "installed": false, "template": template_id, "pages": [page_view(&page)],
-                              "databases": t["databases"], "widgets": t["widgets"] }));
-        }
-        return Err(AppError::app(
-            "conflict",
-            format!("A page called {first_slug} is already here. Give this install a slug of its own to install it beside it."),
-        ));
+    if let Some(page) = by_slug(w, Table::UiPages, &workspace, &first_slug)? {
+        return replay(ctx, w, me, &page, &record, &first_slug);
     }
 
     // Databases, by the template's refs.
-    let mut ids: BTreeMap<String, String> = BTreeMap::new();
+    let mut refs: BTreeMap<String, String> = BTreeMap::new();
     let mut made = vec![];
     for (i, d) in databases.iter().enumerate() {
         let r = d
@@ -179,7 +302,7 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
             .and_then(Value::as_str)
             .filter(|r| ref_ok(r))
             .ok_or_else(|| bad(format!("databases[{i}] needs a ref: an id-like name the specs use")))?;
-        if ids.contains_key(r) {
+        if refs.contains_key(r) {
             return Err(bad(format!("Two databases use the ref {r}")));
         }
         for k in d.as_object().into_iter().flatten().map(|(k, _)| k) {
@@ -196,25 +319,13 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
             ctx,
             w,
             me,
-            NewDatabase {
-                name: name.clone(),
-                project_id: a.project_id.clone(),
-                folder_id: a.folder_id.clone(),
-                properties,
-            },
+            NewDatabase { name, project_id: a.project_id.clone(), folder_id: a.folder_id.clone(), properties },
         )?;
-        ids.insert(r.to_owned(), id.clone());
-        let db = w.get(Table::Databases, &id)?.expect("just made");
-        let props: Vec<Value> = db["properties"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| json!({ "id": p["id"], "name": p["name"], "type": p["type"] }))
-            .collect();
-        made.push(json!({ "ref": r, "id": id, "name": db["name"], "properties": props }));
+        refs.insert(r.to_owned(), id.clone());
+        made.push(json!({ "ref": r, "id": id }));
     }
 
-    // Widgets, with their grants pointed at the new databases.
+    // Widgets, filed where the pages go, with their grants pointed at the new databases.
     let mut slugs: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut saved = vec![];
     for (i, wd) in widgets.iter().enumerate() {
@@ -224,7 +335,7 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
             }
         }
         let mut manifest = wd.get("manifest").cloned().unwrap_or(Value::Null);
-        rebind(&mut manifest, &ids);
+        rebind(&mut manifest, &refs);
         let base = manifest.get("slug").and_then(Value::as_str).unwrap_or_default().to_owned();
         if let (Some(name), true) = (install_name, manifest.is_object()) {
             manifest["slug"] = json!(named(&base, Some(name), false)?);
@@ -236,6 +347,7 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
             me,
             SaveWidget {
                 project_id: a.project_id.clone(),
+                folder_id: a.folder_id.clone(),
                 manifest,
                 html_bundle: wd.get("htmlBundle").cloned().unwrap_or(Value::Null),
                 title: text("title"),
@@ -244,19 +356,19 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
             },
         )
         .map_err(|e| match e {
-            AppError::AppWithData { code: "conflict", .. } => AppError::app(
-                "conflict",
-                format!("A widget called {base} is already here. Give this install a slug of its own to install it beside it."),
-            ),
+            AppError::AppWithData { code: "conflict", .. } => conflict(format!(
+                "A widget called {base} is already here. Give this install a slug of its own to install it beside it."
+            )),
             other => other,
         })?;
         slugs.insert(base.clone(), (str_of(&row, "_id").to_owned(), str_of(&row, "slug").to_owned()));
-        saved.push(json!({ "slug": row["slug"], "id": row["_id"], "version": row["version"] }));
+        saved.push(json!({ "slug": base, "id": row["_id"] }));
     }
 
     // Pages last, bound to both.
-    let record = json!({ "id": template_id, "databases": made, "widgets": saved });
-    let mut out_pages = vec![];
+    record["databases"] = json!(made);
+    record["widgets"] = json!(saved);
+    let mut page_ids = vec![];
     for (i, p) in pages.iter().enumerate() {
         for k in p.as_object().into_iter().flatten().map(|(k, _)| k) {
             if !["slug", "title", "icon", "pinned", "spec"].contains(&k.as_str()) {
@@ -264,7 +376,7 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
             }
         }
         let mut spec = p.get("spec").cloned().unwrap_or(Value::Null);
-        rebind(&mut spec, &ids);
+        rebind(&mut spec, &refs);
         point_widgets(&mut spec, &slugs);
         let base = p.get("slug").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| format!("{key}-{i}"));
         let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_owned);
@@ -281,12 +393,19 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, a: Install) -> AppResult<V
                 pinned: p.get("pinned").and_then(Value::as_bool).unwrap_or(false),
                 embedded_in_doc_id: None,
                 spec,
-                template: Some(record.clone()),
+                template: None,
             },
         )?;
-        out_pages.push(page_view(&page));
+        page_ids.push(str_of(&page, "_id").to_owned());
     }
-    Ok(json!({ "installed": true, "template": template_id, "pages": out_pages, "databases": made, "widgets": saved }))
+    // Every page holds the whole record, so a replay from any of them finds all the install made.
+    record["pages"] = json!(page_ids);
+    for id in &page_ids {
+        w.patch(Table::UiPages, id, fields(json!({ "template": record })))?;
+    }
+    let view = template_view(ctx, w, me, &record)?;
+    Ok(json!({ "installed": true, "template": template_id, "source": source, "pages": view["pages"],
+               "databases": view["databases"], "widgets": view["widgets"] }))
 }
 
 #[derive(Deserialize)]

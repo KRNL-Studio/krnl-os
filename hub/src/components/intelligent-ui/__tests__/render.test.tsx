@@ -158,6 +158,29 @@ describe('embedding one block in a doc', () => {
     );
     expect(text('[data-kpi-value]')).toBe('48');
   });
+
+  test('a button that writes asks first even without a confirmMessage, then runs', async () => {
+    const onExecuteAction = vi.fn();
+    const action = { type: 'db_row_create', databaseId: BURN_DB.expenses, values: { [P.item]: 'Printer ink' } } as const;
+    await render(
+      <IntelligentUiBlock
+        trusted
+        block={{ type: 'action_button', id: 'add', label: 'Log it', action }}
+        data={createStaticDataSource(burnTrackerSampleData(TODAY))}
+        context={context}
+        onExecuteAction={onExecuteAction}
+      />,
+    );
+    const button = q<HTMLButtonElement>('[data-block-id="add"] button')!;
+    expect(button.getAttribute('aria-haspopup')).toBe('dialog');
+    await act(async () => button.click());
+    expect(onExecuteAction).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('Add a row to Expenses?');
+    const confirm = [...document.querySelectorAll('button')].filter((b) => b.textContent === 'Log it').at(-1)!;
+    await act(async () => confirm.click());
+    await act(settle);
+    expect(onExecuteAction).toHaveBeenCalledWith(action, { source: 'block', blockId: 'add' });
+  });
 });
 
 const settle = () => new Promise((r) => setTimeout(r, 10));
