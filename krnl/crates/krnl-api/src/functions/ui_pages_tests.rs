@@ -2282,6 +2282,12 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             Change, Field, Operation, Placement, RowMutation, RowOrigin, TransactionId, TypedRowId, WriteKind,
         };
 
+        // 6. Round 19 P2-2 + Round 20/21 + Round 32 P2: A replica whose widget has ONLY v2
+        //    `Baseline` ops (edited before baseline, no `ops` for the widget) while the renamed
+        //    page (`burn-q2` -> `renamed-copy`) retains its local creation slug still resolves
+        //    under `"burn-q2"` in `ui_page_list` (install-key recovery), while
+        //    `template_install("burn-tracker@v2", slug: "burn-q2")` refuses to blindly overwrite
+        //    the page spec without positive creation evidence for the modified widget HTML.
         let f6 = Fixture::new("ui-template-p2b-baseline-replica-edited-widget");
         let rep =
             f6.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-q2" }));
@@ -2329,8 +2335,8 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
         f6.w.app
             .store
             .write(|w| {
-                // Remove all v1 `ops` for the widget and page (simulating a replica that only received a v2 baseline).
-                w.conn().execute("delete from ops where id in (?1, ?2)", (&rep_wid, &rep_page))?;
+                // Remove v1 `ops` for the widget (simulating a baseline-only widget snapshot).
+                w.conn().execute("delete from ops where id = ?1", [&rep_wid])?;
                 crate::functions::doc_content::tests::activate_shared_baseline(w, &f6.s.ws, None, [], [14; 32])?;
                 w.conn().execute(
                     "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
@@ -3630,95 +3636,109 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
         assert_eq!((&up22["installed"], &up22["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
         assert_eq!(up22["pages"][0]["id"], genuine22_page);
 
-        // 21d. Round 31 P2: On a baseline-only replica, an unedited (`version: 1`) Phase 2B custom
-        //      page at `quarterly-budget` with a prefixed widget `burn-q2-burn-runway-gauge` MUST
-        //      require its baseline slug to match `burn-q2` — so it stays under `quarterly-budget`
-        //      and NEVER blocks replay or upgrade of a genuine `burn-q2` install in the same project.
-        let f23 = Fixture::new("ui-template-p2b-baseline-v1-named-custom-slug");
-        let base23 = f23
-            .agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-q2" }));
-        let orig23_page = base23["pages"][0]["id"].as_str().unwrap().to_owned();
-        let w23_1 = base23["widgets"][0]["id"].as_str().unwrap().to_owned();
-        let spec23 = f23.agent("ui_page_get", json!({ "page": orig23_page }))["spec"].clone();
-        f23.w.app.store.write(|w| w.delete(Table::UiPages, &orig23_page)).unwrap();
-        let custom23_page = f23.agent(
-            "ui_page_create",
-            json!({
-                "project": "KOB", "slug": "quarterly-budget", "title": "Burn & Runway",
-                "icon": "🔥", "pinned": true, "spec": spec23
-            }),
-        )["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let p2b_custom23 = json!({
-            "id": "burn-tracker@v1",
-            "installKey": "quarterly-budget",
-            "databases": base23["databases"],
-            "widgets": [{ "slug": "burn-q2-burn-runway-gauge", "id": w23_1, "version": 1 }]
-        });
-        f23.w
-            .app
-            .store
-            .write(|w| {
-                w.conn().execute(
-                    "update uiPages set doc = json_set(doc, '$.installKey', 'quarterly-budget', '$.template', json(?1)) where id = ?2",
-                    (p2b_custom23.to_string(), &custom23_page),
-                )?;
-                w.conn().execute("update uiWidgets set doc = json_set(doc, '$.archived', json('true')) where id = ?1", [&w23_1])?;
-                Ok(())
-            })
-            .unwrap();
-        let custom23_doc = f23.w.app.store.read(|r| r.get(Table::UiPages, &custom23_page)).unwrap().unwrap();
-        let custom23_ops: Vec<Operation> = custom23_doc
-            .iter()
-            .filter(|(k, _)| k.as_str() != "_id")
-            .map(|(k, v)| Operation {
-                hlc: Operation::BASELINE_CLOCK,
-                kind: WriteKind::Baseline,
-                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
-            })
-            .collect();
-        f23.w
-            .app
-            .store
-            .write(|w| {
-                w.conn().execute("delete from ops where id = ?1", [&custom23_page])?;
-                crate::functions::doc_content::tests::activate_shared_baseline(w, &f23.s.ws, None, [], [24; 32])?;
-                for sql in [
-                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
-                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
-                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
-                ] {
-                    w.conn().execute(sql, (Table::UiPages.number(), &custom23_page))?;
-                }
-                w.seed_v2(&RowMutation {
-                    row: TypedRowId::new(Table::UiPages, custom23_page.clone()).unwrap(),
-                    origin: RowOrigin::LegacyBaseline { manifest: [24u8; 32] },
-                    transaction: TransactionId([24u8; 16]),
-                    placement: Placement { before: None, after: None },
-                    operations: custom23_ops,
-                })?;
-                Ok(())
-            })
-            .unwrap();
-        let genuine23 = f23
-            .agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-q2" }));
-        let genuine23_page = genuine23["pages"][0]["id"].as_str().unwrap().to_owned();
-        let qb_list23 = f23.agent(
-            "ui_page_list",
-            json!({ "project": "KOB", "include_archived": true, "install_key": "quarterly-budget" }),
-        );
-        assert_eq!(qb_list23["pages"].as_array().unwrap().len(), 1);
-        assert_eq!(qb_list23["pages"][0]["_id"], custom23_page);
-        let q2_list23 =
-            f23.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-q2" }));
-        assert_eq!(q2_list23["pages"].as_array().unwrap().len(), 1);
-        assert_eq!(q2_list23["pages"][0]["_id"], genuine23_page);
-        let up23 = f23
-            .agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB", "slug": "burn-q2" }));
-        assert_eq!((&up23["installed"], &up23["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
-        assert_eq!(up23["pages"][0]["id"], genuine23_page);
+        // 21d. Round 31/32 P2: On a baseline-only replica, a Phase 2B custom page at
+        //      `quarterly-budget` with a prefixed widget `burn-q2-burn-runway-gauge` — BOTH when
+        //      unedited (`version: 1`) AND after saving its existing `pinned: true` (`version: 2`,
+        //      leaving the slug unchanged) — MUST require its baseline slug to match `burn-q2`, so
+        //      it stays under `quarterly-budget` and NEVER blocks replay or upgrade of a genuine
+        //      `burn-q2` install in the same project.
+        for bump_version in [false, true] {
+            let f23 = Fixture::new(&format!("ui-template-p2b-baseline-named-custom-slug-{bump_version}"));
+            let base23 = f23.agent(
+                "template_install",
+                json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-q2" }),
+            );
+            let orig23_page = base23["pages"][0]["id"].as_str().unwrap().to_owned();
+            let w23_1 = base23["widgets"][0]["id"].as_str().unwrap().to_owned();
+            let spec23 = f23.agent("ui_page_get", json!({ "page": orig23_page }))["spec"].clone();
+            f23.w.app.store.write(|w| w.delete(Table::UiPages, &orig23_page)).unwrap();
+            let custom23_page = f23.agent(
+                "ui_page_create",
+                json!({
+                    "project": "KOB", "slug": "quarterly-budget", "title": "Burn & Runway",
+                    "icon": "🔥", "pinned": true, "spec": spec23
+                }),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if bump_version {
+                f23.agent("ui_page_update", json!({ "page": custom23_page, "expected_version": 1, "pinned": true }));
+            }
+            let p2b_custom23 = json!({
+                "id": "burn-tracker@v1",
+                "installKey": "quarterly-budget",
+                "databases": base23["databases"],
+                "widgets": [{ "slug": "burn-q2-burn-runway-gauge", "id": w23_1, "version": 1 }]
+            });
+            f23.w
+                .app
+                .store
+                .write(|w| {
+                    w.conn().execute(
+                        "update uiPages set doc = json_set(doc, '$.installKey', 'quarterly-budget', '$.template', json(?1)) where id = ?2",
+                        (p2b_custom23.to_string(), &custom23_page),
+                    )?;
+                    w.conn().execute("update uiWidgets set doc = json_set(doc, '$.archived', json('true')) where id = ?1", [&w23_1])?;
+                    Ok(())
+                })
+                .unwrap();
+            let custom23_doc = f23.w.app.store.read(|r| r.get(Table::UiPages, &custom23_page)).unwrap().unwrap();
+            let custom23_ops: Vec<Operation> = custom23_doc
+                .iter()
+                .filter(|(k, _)| k.as_str() != "_id")
+                .map(|(k, v)| Operation {
+                    hlc: Operation::BASELINE_CLOCK,
+                    kind: WriteKind::Baseline,
+                    change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+                })
+                .collect();
+            let seed_byte = if bump_version { 25u8 } else { 24u8 };
+            f23.w
+                .app
+                .store
+                .write(|w| {
+                    w.conn().execute("delete from ops where id = ?1", [&custom23_page])?;
+                    crate::functions::doc_content::tests::activate_shared_baseline(w, &f23.s.ws, None, [], [seed_byte; 32])?;
+                    for sql in [
+                        "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                        "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                        "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                    ] {
+                        w.conn().execute(sql, (Table::UiPages.number(), &custom23_page))?;
+                    }
+                    w.seed_v2(&RowMutation {
+                        row: TypedRowId::new(Table::UiPages, custom23_page.clone()).unwrap(),
+                        origin: RowOrigin::LegacyBaseline { manifest: [seed_byte; 32] },
+                        transaction: TransactionId([seed_byte; 16]),
+                        placement: Placement { before: None, after: None },
+                        operations: custom23_ops,
+                    })?;
+                    Ok(())
+                })
+                .unwrap();
+            let genuine23 = f23.agent(
+                "template_install",
+                json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-q2" }),
+            );
+            let genuine23_page = genuine23["pages"][0]["id"].as_str().unwrap().to_owned();
+            let qb_list23 = f23.agent(
+                "ui_page_list",
+                json!({ "project": "KOB", "include_archived": true, "install_key": "quarterly-budget" }),
+            );
+            assert_eq!(qb_list23["pages"].as_array().unwrap().len(), 1);
+            assert_eq!(qb_list23["pages"][0]["_id"], custom23_page);
+            let q2_list23 = f23
+                .agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-q2" }));
+            assert_eq!(q2_list23["pages"].as_array().unwrap().len(), 1);
+            assert_eq!(q2_list23["pages"][0]["_id"], genuine23_page);
+            let up23 = f23.agent(
+                "template_install",
+                json!({ "template": "burn-tracker@v2", "project": "KOB", "slug": "burn-q2" }),
+            );
+            assert_eq!((&up23["installed"], &up23["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
+            assert_eq!(up23["pages"][0]["id"], genuine23_page);
+        }
     }
 }
 
