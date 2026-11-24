@@ -4,7 +4,7 @@
 // localStorage), renames and removes one (forgetting its token and what this device kept for it), and
 // HomesRoot opens each home on a client of its own, with the switcher always in reach and Back and Forward
 // kept in the home they belong to. The page is the desktop app's window, with a stand-in native side.
-import { act } from 'react';
+import { act, useMemo, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { useConvex } from '../../backend/react';
@@ -17,7 +17,10 @@ import { createHomeRegistry, HOMES_KEY, type HomeRegistry } from '../registry';
 import { homeScopedKey } from '../scope';
 import type { HomeVault } from '../vault';
 import { rememberDesktopPlace } from '@/lib/desktopNavigation';
-import { asDesktopWindow, fakeNative, type FakeNative } from './fakes';
+import { asDesktopWindow, fakeNative, MemoryStorage, type FakeNative } from './fakes';
+import { LocalHomeOnly } from '../LocalHomeOnly';
+import { STATUS_CHECKS_AT_ONCE } from '../status';
+import { useSaveGuard, type GuardedEditor } from '../../docs/saveGuard';
 
 vi.mock('@supabase/realtime-js', () => ({
   REALTIME_SUBSCRIBE_STATES: { SUBSCRIBED: 'SUBSCRIBED' },
@@ -106,9 +109,9 @@ beforeEach(() => {
   const watched: HomeVault = {
     save: (home, token) => vault.save(home, token),
     has: (home) => vault.has(home),
-    forget: async (ref: string) => {
-      forgotten.push(ref);
-      await vault.forget(ref);
+    forget: async (home) => {
+      forgotten.push(home.authRef!);
+      await vault.forget(home);
     },
   };
   env.vault = watched;
@@ -184,6 +187,29 @@ describe('the sidebar switcher', () => {
     expect(location.pathname).toBe('/');
   });
 
+  test(`asks at most ${STATUS_CHECKS_AT_ONCE} homes at once whether they answer, however many there are (R2 #4)`, async () => {
+    for (let n = 1; n <= 5; n++)
+      registry.add({
+        name: `VPS ${n}`,
+        hostType: 'vps',
+        endpointUrl: `https://vps${n}.example.com`,
+        authMode: 'token',
+      });
+    native.holdProbes = true;
+    render(<Switcher client={{ close: async () => {} } as unknown as ConvexReactClient} />);
+    await settle();
+    expect(probes()).toHaveLength(STATUS_CHECKS_AT_ONCE);
+    native.held.shift()!();
+    await settle();
+    expect(probes()).toHaveLength(STATUS_CHECKS_AT_ONCE + 1);
+    for (let i = 0; i < 10 && native.held.length; i++) {
+      for (const go of native.held.splice(0)) go();
+      await settle();
+    }
+    expect(probes()).toHaveLength(5);
+    expect(document.querySelectorAll('[data-testid="home-switcher"]')).toHaveLength(1);
+  });
+
   test('is shown only in the desktop app, never on a page without its native side (#4)', async () => {
     undoWindow();
     vi.stubEnv('VITE_KRNL_HOMES', '1');
@@ -253,6 +279,30 @@ describe('Add remote home', () => {
     expect(localStorage.getItem(HOMES_KEY)).toBeNull();
   });
 
+  test('a home this device would not list leaves no token behind (R2 #7)', async () => {
+    // Storage that will not keep the list (full, or blocked).
+    const full = new MemoryStorage();
+    full.setItem = (key: string, value: string) => {
+      if (key === HOMES_KEY) throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      MemoryStorage.prototype.setItem.call(full, key, value);
+    };
+    registry = createHomeRegistry(full, { session: sessionStorage });
+    await openAdd();
+    await type(document.getElementById('home-name'), 'ROG VPS');
+    await type(document.getElementById('home-url'), 'https://vps.example.com');
+    await type(document.getElementById('home-token'), TOKEN);
+    await click(byText('Add home', 'button'));
+    await settle();
+    expect(byText(/would not keep the change to your homes/, '[role="alert"]')).toBeTruthy();
+    expect(registry.list().map((h) => h.id)).toEqual(['local']);
+    // The token saved first was forgotten again, at its own address.
+    expect(native.calls.filter((c) => c.command === 'remote_home_save')).toHaveLength(1);
+    expect(native.calls.filter((c) => c.command === 'remote_home_forget').map((c) => c.args.endpoint)).toEqual([
+      'https://vps.example.com',
+    ]);
+    expect(native.records.size).toBe(0);
+  });
+
   test('says clearly when the server cannot be reached or refuses the token', async () => {
     native.health.set('https://down.example.com', {
       ok: false,
@@ -274,7 +324,7 @@ describe('Add remote home', () => {
     expect(document.querySelector('[data-probe]')?.textContent).toBe('The server refused this token.');
   });
 
-  test("an answer for an earlier test, or for a form changed since, is not shown (#13)", async () => {
+  test('an answer for an earlier test, or for a form changed since, is not shown (#13)', async () => {
     await openAdd();
     native.holdProbes = true;
     await type(document.getElementById('home-url'), 'https://vps.example.com');
@@ -472,5 +522,124 @@ describe('HomesRoot', () => {
     expect(registry.active().id).toBe('local');
     expect(location.pathname).toBe('/w/local-ws/inbox');
     expect(routerHeard).not.toHaveBeenCalled();
+  });
+
+  test('typing left unsaved when the home changes is kept in the home it was typed in (R2 #1)', async () => {
+    const vps = addVps();
+    native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: TOKEN });
+    registry.setActive(vps.id);
+    // An editor as DocEditor keeps one: its home from its own client, and typing never saved.
+    function Editor() {
+      const client = useConvex();
+      const [homeId] = useState(client.homeId);
+      const editor = useMemo(
+        () =>
+          ({
+            document: [{ id: 'b1', typed: `in ${client.homeId}` }],
+            onChange: () => () => {},
+            replaceBlocks: () => {},
+            _tiptapEditor: {},
+          }) as unknown as GuardedEditor,
+        [client],
+      );
+      const failed = useRef(false);
+      useSaveGuard(editor, 'd1', failed, homeId, () => true);
+      return <p data-testid="app">{client.homeId}</p>;
+    }
+    open(<Editor />);
+    await settle();
+    await settle();
+    expect(document.querySelector('[data-testid="app"]')?.textContent).toBe(vps.id);
+    // HomesRoot opens Local (and names it the open home) before this editor's cleanup keeps its typing.
+    await act(async () => switchHome(registry, 'local'));
+    await settle();
+    expect(document.querySelector('[data-testid="app"]')?.textContent).toBe('local');
+    const kept = localStorage.getItem(homeScopedKey('atlas.unsaved.d1', vps.id));
+    expect(kept).toContain(`in ${vps.id}`);
+    // Local's own backup holds nothing from the VPS (the Local editor's own cleanup has not run yet).
+    expect(localStorage.getItem('atlas.unsaved.d1') ?? '').not.toContain(vps.id);
+  });
+
+  test("the MCP review is always the Local home's, however the window reaches it (R2 #2)", async () => {
+    const vps = addVps();
+    native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: TOKEN });
+    // The desktop app's handoff loads the review in a window that had the VPS open.
+    registry.setActive(vps.id);
+    history.replaceState(null, '', '/connect/mcp#review-mcp=req-1');
+    open();
+    await settle();
+    expect(registry.active().id).toBe('local');
+    expect(document.querySelector('[data-testid="app"]')?.textContent).toBe('local');
+    expect(location.pathname + location.hash).toBe('/connect/mcp#review-mcp=req-1');
+    expect((history.state as Record<string, unknown>)[HISTORY_HOME]).toBe('local');
+
+    // A link to it from inside the VPS opens Local there too.
+    await act(async () => switchHome(registry, vps.id));
+    await settle();
+    await settle();
+    expect(document.querySelector('[data-testid="app"]')?.textContent).toBe(vps.id);
+    await act(async () => history.pushState(null, '', '/connect/mcp?client_id=x'));
+    await settle();
+    expect(registry.active().id).toBe('local');
+    expect((history.state as Record<string, unknown>)[HISTORY_HOME]).toBe('local');
+    expect(document.querySelector('[data-testid="app"]')?.textContent).toBe('local');
+  });
+
+  test('the review page shows nothing inside a remote home, and opens Local (R2 #2)', async () => {
+    const vps = addVps();
+    const client = { homeId: vps.id } as ConvexReactClient;
+    render(
+      <HomesContext.Provider value={{ registry, env, home: vps, client }}>
+        <LocalHomeOnly>
+          <p data-testid="review">Review</p>
+        </LocalHomeOnly>
+      </HomesContext.Provider>,
+    );
+    await settle();
+    expect(document.querySelector('[data-testid="review"]')).toBeNull();
+    expect(registry.active().id).toBe('local');
+  });
+
+  test('a home removed in another window opens Local at its root, and Back to a removed home goes to the root too (R2 #6)', async () => {
+    const vps = addVps();
+    native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: TOKEN });
+    registry.setActive(vps.id);
+    open();
+    await settle();
+    await settle();
+    history.pushState(null, '', '/w/vps-ws/docs');
+    // Another window removes the VPS: this one opens Local, at Local's root, not at the VPS's address.
+    localStorage.setItem(HOMES_KEY, '[]');
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: HOMES_KEY }));
+    });
+    await settle();
+    expect(registry.active().id).toBe('local');
+    expect(location.pathname).toBe('/');
+    expect((history.state as Record<string, unknown>)[HISTORY_HOME]).toBe('local');
+    expect(document.querySelector('[data-testid="app"]')?.textContent).toBe('local');
+
+    // An entry of a removed home, reached by Back: the mounted router is told, at the open home's root.
+    const gone = addVps();
+    native.records.set(gone.authRef!, { endpoint: gone.endpointUrl, token: TOKEN });
+    await act(async () => switchHome(registry, gone.id));
+    await settle();
+    history.pushState(null, '', '/w/gone-ws/inbox');
+    await act(async () => switchHome(registry, 'local'));
+    await settle();
+    registry.remove(gone.id);
+    const routerHeard = vi.fn(() => location.pathname);
+    addEventListener('popstate', routerHeard);
+    await act(async () => {
+      history.back();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await settle();
+    removeEventListener('popstate', routerHeard);
+    expect(registry.active().id).toBe('local');
+    expect(location.pathname).toBe('/');
+    expect(routerHeard).toHaveBeenCalledTimes(1);
+    expect(routerHeard.mock.results[0].value).toBe('/');
+    expect((history.state as Record<string, unknown>)[HISTORY_HOME]).toBe('local');
   });
 });

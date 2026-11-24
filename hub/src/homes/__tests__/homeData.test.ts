@@ -14,7 +14,10 @@ import { uploadDocumentAttachment } from '../../knowledge/attachments';
 import { setActiveHomeClient } from '../active';
 import { clientFor, createHomeEnv } from '../connection';
 import { profileHint } from '../localOnly';
-import { forgetHomeData, homeScopedKey } from '../scope';
+import { forgetHomeData, homeKeyPrefix, homeScopedKey } from '../scope';
+import { homeMediaLinks } from '../links';
+import { imageSource } from '../../boards/boardExport';
+import { forgetStagedExports, memoryStaging, type Run } from '../../export/staging';
 import type { WorkspaceHome } from '../types';
 import { asDesktopWindow, fakeNative, MemoryStorage, settle, type FakeNative } from './fakes';
 
@@ -136,19 +139,12 @@ describe('what the browser keeps is filed under its home (#2)', () => {
     expect(keyOf({ scope: 'personal', userId: 'u1' }, 'home_2')).toBe('krnl.home.home_2:me:u1');
   });
 
-  test("a page's backup in one home is not offered in another with the same page id", async () => {
-    const first = remote(1);
-    setActiveHomeClient(first);
-    writeBackup('d1', [{ id: 'typed in VPS 1' }], Date.now(), localStorage);
-    expect(readBackup('d1', [], Date.now(), localStorage)?.blocks).toEqual([{ id: 'typed in VPS 1' }]);
-    const second = remote(2);
-    setActiveHomeClient(second);
-    expect(readBackup('d1', [], Date.now(), localStorage)).toBeNull();
-    setActiveHomeClient(null);
-    expect(readBackup('d1', [], Date.now(), localStorage)).toBeNull();
+  test("a page's backup in one home is not offered in another with the same page id", () => {
+    writeBackup('d1', [{ id: 'typed in VPS 1' }], 'home_1', Date.now(), localStorage);
+    expect(readBackup('d1', [], 'home_1', Date.now(), localStorage)?.blocks).toEqual([{ id: 'typed in VPS 1' }]);
+    expect(readBackup('d1', [], 'home_2', Date.now(), localStorage)).toBeNull();
+    expect(readBackup('d1', [], 'local', Date.now(), localStorage)).toBeNull();
     expect(localStorage.getItem('krnl.home.home_1:atlas.unsaved.d1')).toContain('typed in VPS 1');
-    await first.close();
-    await second.close();
   });
 
   test("a board's queue belongs to its home's client, sends only there, and stops when it closes", async () => {
@@ -211,23 +207,30 @@ describe("files go through their home's transport (#10)", () => {
     const client = remote(1);
     const pageFetch = vi.fn(async () => new Response('local bytes'));
     vi.stubGlobal('fetch', pageFetch);
-    const blob = await fileFetcher(client)(`${home(1).endpointUrl}/api/storage/x?storageId=s1&token=t`, new AbortController().signal);
+    const blob = await fileFetcher(client)(
+      `${home(1).endpointUrl}/api/storage/x?storageId=s1&token=t`,
+      new AbortController().signal,
+    );
     expect(await blob.text()).toBe('{"ok":1}');
     expect(fetches().slice(-1)[0]).toMatchObject({ method: 'GET', path: '/api/storage/x?storageId=s1&token=t' });
     expect(pageFetch).not.toHaveBeenCalled();
     // A link to anywhere else is not fetched with this home's sign-in.
-    await expect(fileFetcher(client)('https://evil.example.com/api/storage/x', new AbortController().signal)).rejects.toThrow(
-      /Not a link on this home/,
-    );
+    await expect(
+      fileFetcher(client)('https://evil.example.com/api/storage/x', new AbortController().signal),
+    ).rejects.toThrow(/Not a link on this home/);
 
-    const local = await fileFetcher(null)('https://public.example.com/api/storage/x?storageId=s1', new AbortController().signal);
+    const local = await fileFetcher(null)(
+      'https://public.example.com/api/storage/x?storageId=s1',
+      new AbortController().signal,
+    );
     expect(await local.text()).toBe('local bytes');
     expect(pageFetch).toHaveBeenCalledWith(`${location.origin}/api/storage/x?storageId=s1`, expect.anything());
     await client.close();
   });
 
   test("a board image goes to the board's home, by the upload link that home gave", async () => {
-    native.other = (args) => (args.path.startsWith('/api/storage/upload') ? { status: 200, body: { storageId: 's9' } } : null);
+    native.other = (args) =>
+      args.path.startsWith('/api/storage/upload') ? { status: 200, body: { storageId: 's9' } } : null;
     const client: ConvexReactClient = remote(1);
     const res = await client.fetch(`${home(1).endpointUrl}/api/storage/upload?token=abc`, {
       method: 'POST',
@@ -245,9 +248,14 @@ describe("files go through their home's transport (#10)", () => {
 });
 
 describe('the Local sign-in stays local (#11)', () => {
-  const user = { firstName: 'Ada', lastName: 'Lovelace', email: 'ada@example.com', profilePictureUrl: 'https://p/x.png' };
+  const user = {
+    firstName: 'Ada',
+    lastName: 'Lovelace',
+    email: 'ada@example.com',
+    profilePictureUrl: 'https://p/x.png',
+  };
 
-  test("users.ensure is told the Local profile on the Local home only", () => {
+  test('users.ensure is told the Local profile on the Local home only', () => {
     expect(profileHint('local', user)).toEqual({
       name: 'Ada Lovelace',
       email: 'ada@example.com',
@@ -256,7 +264,7 @@ describe('the Local sign-in stays local (#11)', () => {
     expect(profileHint('home_1', user)).toEqual({});
   });
 
-  test("the launch token is not offered for GitHub while a remote home is open", async () => {
+  test('the launch token is not offered for GitHub while a remote home is open', async () => {
     expect(nativeGitHubToken()).toBe('local-launch-token');
     const client = remote(1);
     setActiveHomeClient(client);
@@ -264,5 +272,60 @@ describe('the Local sign-in stays local (#11)', () => {
     setActiveHomeClient(null);
     expect(nativeGitHubToken()).toBe('local-launch-token');
     await client.close();
+  });
+});
+
+describe("a remote home's board pictures (R2 #3)", () => {
+  test('the media map, keyed by file name, is resolved against the home, and only its storage links', () => {
+    const media = {
+      'photo.png': '/api/storage/abc?storageId=s1&token=t',
+      'public.png': 'https://cdn.example.com/public.png',
+      'note.txt': 'plain text',
+    };
+    expect(homeMediaLinks(media, 'https://vps1.example.com')).toEqual({
+      'photo.png': 'https://vps1.example.com/api/storage/abc?storageId=s1&token=t',
+      'public.png': 'https://cdn.example.com/public.png',
+      'note.txt': 'plain text',
+    });
+    // The Local home's are the page's own, unchanged.
+    expect(homeMediaLinks(media, '')).toBe(media);
+  });
+
+  test("a picture of the board reads the home's images through its transport, and still leaves other sites out", async () => {
+    const client = remote(1);
+    native.other = (args) =>
+      args.path === '/api/storage/abc?storageId=s1' ? { status: 200, body: { picture: 'bytes' } } : null;
+    const home = { origin: client.transport.origin, fetch: (path: string) => client.fetch(path) };
+    const read = imageSource('https://vps1.example.com/api/storage/abc?storageId=s1', location.href, home);
+    expect(read).toBeTruthy();
+    const res = await read!();
+    expect(res.status).toBe(200);
+    const asked = native.calls.filter((c) => c.command === 'remote_home_fetch').slice(-1)[0].args;
+    expect([asked.endpoint, asked.method, asked.path]).toEqual([
+      'https://vps1.example.com',
+      'GET',
+      '/api/storage/abc?storageId=s1',
+    ]);
+    // Another site's picture cannot be read from here, and another home's is not this one's.
+    expect(imageSource('https://cdn.example.com/x.png', location.href, home)).toBeNull();
+    expect(imageSource('https://vps2.example.com/api/storage/abc', location.href, home)).toBeNull();
+    expect(imageSource('https://vps1.example.com/api/storage/abc', location.href, null)).toBeNull();
+    await client.close();
+  });
+});
+
+describe("a removed home's staged exports (R2 #7)", () => {
+  test('are forgotten with it, and only its own', async () => {
+    const staging = memoryStaging();
+    const run = (key: string) => ({ key }) as unknown as Run;
+    for (const key of [
+      keyOf({ scope: 'personal', userId: 'u1' }, 'home_1'),
+      'me:u1',
+      keyOf({ scope: 'personal', userId: 'u1' }, 'home_2'),
+    ])
+      await staging.save(run(key), [{ path: 'a.md', seq: 0, kind: 'text', text: key }]);
+    await forgetStagedExports(homeKeyPrefix('home_1'), staging);
+    expect([...staging.runs.keys()].sort()).toEqual(['krnl.home.home_2:me:u1', 'me:u1']);
+    expect([...staging.chunks.keys()].some((k) => k.startsWith('krnl.home.home_1:'))).toBe(false);
   });
 });

@@ -155,7 +155,7 @@ async fn a_token_is_kept_with_its_address_and_never_handed_back() {
     // What the page is told names the address, never the token.
     assert!(!serde_json::to_string(&status).unwrap().contains(TOKEN));
     assert!(fake.0.lock().unwrap()[REF].contains(TOKEN));
-    homes.forget(REF).await.unwrap();
+    homes.forget(REF, HOME).await.unwrap();
     assert!(fake.0.lock().unwrap().is_empty());
     assert!(!homes.status(REF, HOME).await.unwrap().saved);
 }
@@ -207,7 +207,7 @@ async fn saving_and_forgetting_one_home_run_one_at_a_time() {
             if n % 2 == 0 {
                 homes.save(REF, HOME, &format!("token-number-{n:02}-0123456789")).await.unwrap();
             } else {
-                homes.forget(REF).await.unwrap();
+                homes.forget(REF, HOME).await.unwrap();
             }
         }));
     }
@@ -533,7 +533,7 @@ async fn forgetting_a_home_or_closing_a_window_cancels_an_open_still_connecting(
         }
         assert_eq!(homes.open_count(), 1, "{cancel}");
         if cancel == "forget" {
-            homes.forget(REF).await.unwrap();
+            homes.forget(REF, &origin).await.unwrap();
         } else {
             homes.close_window("main-1");
         }
@@ -657,4 +657,167 @@ fn every_granted_permission_is_one_the_build_made() {
             .unwrap_or_else(|_| panic!("no permission file for {command}"));
         assert!(file.contains(&format!("identifier = \"{id}\"")), "{id} is not in {command}.toml");
     }
+}
+
+// ----- round 2: places before work, cancelling calls, forgetting by address -----
+
+/// Take every place among the requests (or the probes), as calls already running would.
+async fn fill(places: &Arc<Semaphore>, n: usize) -> OwnedSemaphorePermit {
+    places.clone().acquire_many_owned(n as u32).await.unwrap()
+}
+
+/// Whether `task` is still waiting after a moment.
+async fn still_waiting<T>(task: &tokio::task::JoinHandle<T>) -> bool {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    !task.is_finished()
+}
+
+#[tokio::test]
+async fn a_request_takes_its_place_before_its_body_is_decoded_or_its_record_read() {
+    let (_, homes) = homes();
+    let homes = Arc::new(homes);
+    let busy = fill(&homes.requests, MAX_REQUESTS).await;
+    // Never saved, and a body that is not base64: either would fail at once if it were looked at first.
+    let call = {
+        let homes = homes.clone();
+        tokio::spawn(async move { homes.fetch(REF, HOME, "POST", "/api/rpc", &[], Some("not base64 !")).await })
+    };
+    assert!(still_waiting(&call).await, "it waits for a place before anything else");
+    drop(busy);
+    assert_eq!(call.await.unwrap().unwrap_err(), "This home has no token saved on this device.");
+}
+
+#[tokio::test]
+async fn connection_tests_run_a_few_at_a_time() {
+    let (_, homes) = homes();
+    let homes = Arc::new(homes);
+    let busy = fill(&homes.probes, MAX_PROBES).await;
+    let test = {
+        let homes = homes.clone();
+        tokio::spawn(async move { homes.probe("http://krnl.example.com", None, None).await })
+    };
+    assert!(still_waiting(&test).await, "a fourth test waits for its turn");
+    drop(busy);
+    assert_eq!(test.await.unwrap().kind, Some("invalid"));
+}
+
+#[tokio::test]
+async fn a_cancelled_call_is_never_sent() {
+    let (origin, server) = serve_once("200 OK", "{}").await;
+    let (_, homes) = homes();
+    let homes = Arc::new(homes);
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    let me = owner("main-1", "page_00000001");
+    let call = |request: &'static str| {
+        let homes = homes.clone();
+        let origin = origin.clone();
+        let me = me.clone();
+        tokio::spawn(async move {
+            homes.fetch_for(&me, request, REF, &origin, "POST", "/api/rpc", &[], Some(&B64.encode(b"{}"))).await
+        })
+    };
+
+    // A cancel that overtakes its call: the call ends before it starts.
+    homes.cancel(&me, "req_00000001");
+    assert_eq!(call("req_00000001").await.unwrap().unwrap_err(), CANCELLED);
+    assert_eq!(homes.flight_count(), 0);
+
+    // Cancelled while it waits: by the page, by forgetting the home, by the page going.
+    let busy = fill(&homes.requests, MAX_REQUESTS).await;
+    for how in ["page", "another page", "forget", "window"] {
+        if how == "forget" || how == "window" {
+            homes.save(REF, &origin, TOKEN).await.unwrap();
+        }
+        let waiting = call("req_00000002");
+        assert!(still_waiting(&waiting).await, "{how}");
+        match how {
+            "page" => homes.cancel(&me, "req_00000002"),
+            "another page" => {
+                // Another page's cancel names another call: this one waits on.
+                homes.cancel(&owner("main-1", "page_00000002"), "req_00000002");
+                homes.cancel(&owner("main-2", "page_00000001"), "req_00000002");
+                assert!(still_waiting(&waiting).await);
+                homes.cancel(&me, "req_00000002");
+            }
+            "forget" => homes.forget(REF, &origin).await.unwrap(),
+            _ => homes.close_window("main-1"),
+        }
+        assert_eq!(waiting.await.unwrap().unwrap_err(), CANCELLED, "{how}");
+    }
+    drop(busy);
+    // Nothing reached the server.
+    assert!(!server.is_finished());
+    homes.close_window("main-1");
+    homes.close_window("main-2");
+    assert_eq!(homes.flight_count(), 0);
+    assert_eq!(homes.requests.available_permits(), MAX_REQUESTS);
+
+    // A call nobody cancels is sent, and its place is given back.
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    assert_eq!(call("req_00000003").await.unwrap().unwrap().status, 200);
+    assert!(server.await.unwrap().starts_with("POST /api/rpc"));
+    assert_eq!(homes.flight_count(), 0);
+    assert!(call("not a request id").await.unwrap().is_err());
+}
+
+/// A keychain whose reads wait until they are let through, so work can happen while one is read.
+struct Gated {
+    inner: Fake,
+    reading: AtomicBool,
+    open: AtomicBool,
+}
+
+impl Keychain for Gated {
+    fn load(&self, auth_ref: &str) -> Result<Option<String>, String> {
+        self.reading.store(true, Ordering::Release);
+        while !self.open.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.inner.load(auth_ref)
+    }
+    fn save(&self, auth_ref: &str, record: &str) -> Result<(), String> {
+        self.inner.save(auth_ref, record)
+    }
+    fn remove(&self, auth_ref: &str) -> Result<(), String> {
+        self.inner.remove(auth_ref)
+    }
+}
+
+#[tokio::test]
+async fn the_page_going_while_the_keychain_is_read_cancels_an_open() {
+    let (origin, _) = serve_socket(vec![], None).await;
+    let gated =
+        Arc::new(Gated { inner: Fake::default(), reading: AtomicBool::new(false), open: AtomicBool::new(false) });
+    let record = serde_json::to_string(&Record { endpoint: origin.clone(), token: TOKEN.into() }).unwrap();
+    gated.inner.save(REF, &record).unwrap();
+    let homes = Arc::new(RemoteHomes::with_keychain(gated.clone()));
+    let opening = {
+        let homes = homes.clone();
+        let origin = origin.clone();
+        tokio::spawn(async move { homes.socket_open(owner("main-1", "page_00000001"), REF, &origin, WS).await })
+    };
+    while !gated.reading.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The page reloads while its open is still reading the keychain.
+    homes.close_window("main-1");
+    gated.open.store(true, Ordering::Release);
+    assert_eq!(opening.await.unwrap().unwrap_err(), "This connection was closed while it opened.");
+    assert_eq!(homes.open_count(), 0);
+}
+
+#[tokio::test]
+async fn forgetting_names_the_address_too() {
+    let (fake, homes) = homes();
+    homes.save(REF, HOME, TOKEN).await.unwrap();
+    let refused = homes.forget(REF, "https://evil.example.com").await.unwrap_err();
+    assert_eq!(refused, "This home's saved token is for another address.");
+    assert!(homes.forget(REF, "not an address").await.is_err());
+    assert!(homes.status(REF, HOME).await.unwrap().saved, "a refused forget leaves the token");
+    homes.forget(REF, HOME).await.unwrap();
+    assert!(fake.0.lock().unwrap().is_empty());
+    // A damaged record is good for nothing, and can be removed.
+    fake.0.lock().unwrap().insert(REF.into(), "not json".into());
+    homes.forget(REF, HOME).await.unwrap();
+    assert!(fake.0.lock().unwrap().is_empty());
 }

@@ -55,3 +55,16 @@ export function relativeLinks<T>(value: T, origin: string): T {
 export function resolveHomeLink(link: string, origin: string): string {
   return origin && link.startsWith('/') && !link.startsWith('//') ? `${origin}${link}` : link;
 }
+
+/** A board's pictures by file name (`boards.media`), as the canvas can load them: a hosted core's relative
+ *  links resolved against its origin. The names are not link keys, so the answer's own rewriting leaves
+ *  them alone. */
+export function homeMediaLinks(media: Record<string, string>, origin: string): Record<string, string> {
+  if (!origin) return media;
+  let out: Record<string, string> | null = null;
+  for (const [name, link] of Object.entries(media)) {
+    if (!link.startsWith(STORAGE)) continue;
+    (out ??= { ...media })[name] = `${origin}${link}`;
+  }
+  return out ?? media;
+}

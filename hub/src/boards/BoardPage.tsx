@@ -26,6 +26,7 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
+import { homeMediaLinks } from '@/homes/links';
 import { canvasFonts } from '@/boards/canvasLook';
 import { BoardPreview } from '@/boards/BoardPreview';
 import { useTheme } from '@/lib/theme';
@@ -88,7 +89,10 @@ function BoardPage() {
   const load = useQuery(api.boards.load, { boardId: id });
   const media = useQuery(api.boards.media, { boardId: id });
   const [renewedMedia, setRenewedMedia] = useState<{ source: typeof media; value: typeof media }>();
-  const currentMedia = renewedMedia && renewedMedia.source === media ? renewedMedia.value : media;
+  const renewed = renewedMedia && renewedMedia.source === media ? renewedMedia.value : media;
+  // A remote home's pictures as the canvas loads them: against that home's address (src/homes/links.ts).
+  const homeOrigin = backend.transport.remote ? backend.transport.origin : '';
+  const currentMedia = useMemo(() => renewed && homeMediaLinks(renewed, homeOrigin), [renewed, homeOrigin]);
   const list = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
   const people = useMentionables();
   const saveSnapshot = useMutation(api.boards.saveSnapshot);
@@ -562,7 +566,11 @@ function BoardPage() {
     const toastId = toast.loading(which === 'board' ? 'Drawing the board…' : 'Drawing the selection…');
     try {
       const { drawBoard, exportFile, exportFileName, saveFile } = await import('@/boards/boardExport');
-      const drawn = await drawBoard(win, which);
+      // A remote home's pictures are read through its own transport (src/homes).
+      const home = backend.transport.remote
+        ? { origin: backend.transport.origin, fetch: (path: string) => backend.fetch(path) }
+        : null;
+      const drawn = await drawBoard(win, which, home);
       if (!drawn) {
         toast.message(
           which === 'board' ? 'This board has no cards to download yet.' : 'Select a card to download it.',

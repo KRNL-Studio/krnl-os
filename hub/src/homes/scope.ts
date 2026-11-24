@@ -5,7 +5,9 @@
 import { LOCAL_HOME_ID } from './types';
 
 const MARK = 'krnl.home.';
-const prefixOf = (homeId: string) => `${MARK}${homeId}:`;
+/** What every key kept for a remote home starts with. */
+export const homeKeyPrefix = (homeId: string) => `${MARK}${homeId}:`;
+const prefixOf = homeKeyPrefix;
 
 /** `key` for `homeId`: unchanged for the Local home (or when no home is known), and otherwise behind a prefix
  *  naming the home, so keys that are found by their own prefix (a document's drafts) still are. */

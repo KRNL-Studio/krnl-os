@@ -2,8 +2,9 @@ import { createContext, useContext, useEffect, useSyncExternalStore } from 'reac
 import type { ConvexReactClient } from '../backend/client';
 import { restoreDesktopPlace } from '@/lib/desktopNavigation';
 import type { HomeEnv } from './connection';
+import { isLocalOnlyPath } from './localOnly';
 import type { HomeRegistry } from './registry';
-import type { WorkspaceHome } from './types';
+import { HISTORY_HOME, LOCAL_HOME_ID, type WorkspaceHome } from './types';
 
 export type HomesValue = {
   registry: HomeRegistry;
@@ -28,8 +29,7 @@ export function useActiveHome(registry: HomeRegistry): WorkspaceHome {
   return useSyncExternalStore(registry.subscribe, registry.active, registry.active);
 }
 
-/** The history entry's home, kept beside the router's own state (`bindHistory`). */
-export const HISTORY_HOME = 'krnlHome';
+export { HISTORY_HOME };
 
 /** Open another home. Routes name one home's workspaces, so the app starts again at that home's own last place
  *  (or its root), never at a path from the home it leaves. It is a new history entry, so Back returns to the
@@ -50,10 +50,21 @@ export function switchHome(registry: HomeRegistry, id: string) {
 let bound: HomeRegistry | null = null;
 let patched = false;
 
+const pathOf = (url: string | URL | null | undefined) => {
+  if (url === undefined || url === null) return window.location.pathname;
+  try {
+    return new URL(url, window.location.href).pathname;
+  } catch {
+    return window.location.pathname;
+  }
+};
+
 /** Tag every history entry with the home it was made in, and keep Back and Forward in the home they belong
- *  to: an entry from another home opens that home again (the app remounts on it, at that place), or, for a
- *  home since removed, the open home's root. The router never sees a path from the wrong home. Call before
- *  the router starts; a later call moves the binding to another registry (tests). */
+ *  to: an entry from another home opens that home again (the app remounts on it, at that place), and one
+ *  from a home since removed becomes the open home's root, which the mounted router is told of. The router
+ *  never sees a path from the wrong home. A page only the Local home shows (localOnly.ts, the MCP review)
+ *  opens Local, however it is reached: a load, a link, Back. Call before the router starts; a later call
+ *  moves the binding to another registry (tests). */
 export function bindHistory(registry: HomeRegistry) {
   if (typeof window === 'undefined') return;
   bound = registry;
@@ -62,28 +73,56 @@ export function bindHistory(registry: HomeRegistry) {
     patched = true;
     const push = h.pushState.bind(h);
     const replace = h.replaceState.bind(h);
-    // An entry keeps a home it already names (switchHome's), and otherwise is the open home's.
-    const tag = (state: unknown) => {
+    // An entry keeps a home it already names (switchHome's), a Local-only page is Local's, and any other
+    // entry is the open home's.
+    const tag = (state: unknown, url: string | URL | null | undefined) => {
       const given = state && typeof state === 'object' ? (state as Record<string, unknown>) : {};
-      const home = typeof given[HISTORY_HOME] === 'string' ? given[HISTORY_HOME] : (bound?.active().id ?? 'local');
+      const home = isLocalOnlyPath(pathOf(url))
+        ? LOCAL_HOME_ID
+        : typeof given[HISTORY_HOME] === 'string'
+          ? given[HISTORY_HOME]
+          : (bound?.active().id ?? LOCAL_HOME_ID);
       return { ...given, [HISTORY_HOME]: home };
     };
-    h.pushState = (state: unknown, unused: string, url?: string | URL | null) => push(tag(state), unused, url);
-    h.replaceState = (state: unknown, unused: string, url?: string | URL | null) => replace(tag(state), unused, url);
+    // A link to a Local-only page from a remote home: the entry is Local's, and Local opens on it.
+    const follow = (entry: Record<string, unknown>) => {
+      const home = entry[HISTORY_HOME];
+      if (bound && home === LOCAL_HOME_ID && bound.active().id !== LOCAL_HOME_ID) bound.setActive(LOCAL_HOME_ID);
+    };
+    h.pushState = (state: unknown, unused: string, url?: string | URL | null) => {
+      const entry = tag(state, url);
+      push(entry, unused, url);
+      follow(entry);
+    };
+    h.replaceState = (state: unknown, unused: string, url?: string | URL | null) => {
+      const entry = tag(state, url);
+      replace(entry, unused, url);
+      follow(entry);
+    };
     // Capturing, and registered before any router: an entry from another home stops here.
     window.addEventListener(
       'popstate',
       (e) => {
-        const home = (e.state as Record<string, unknown> | null)?.[HISTORY_HOME];
+        const given = e.state as Record<string, unknown> | null;
+        const home = isLocalOnlyPath(window.location.pathname) ? LOCAL_HOME_ID : given?.[HISTORY_HOME];
         const registry = bound;
         if (!registry || typeof home !== 'string' || home === registry.active().id) return;
-        e.stopImmediatePropagation();
-        if (registry.get(home)) registry.setActive(home);
-        else replace({ [HISTORY_HOME]: registry.active().id }, '', '/');
+        if (registry.get(home)) {
+          // The app remounts on that home, and its new router reads this entry.
+          e.stopImmediatePropagation();
+          registry.setActive(home);
+          return;
+        }
+        // A home since removed: this entry becomes the open home's root, and the router hears of it as it
+        // would of any Back, so the mounted app follows the address rather than keeping a stale page.
+        replace({ ...given, [HISTORY_HOME]: registry.active().id }, '', '/');
       },
       { capture: true },
     );
   }
+  // A page only Local shows, loaded in a window that had a remote home open (the desktop app's MCP handoff).
+  if (isLocalOnlyPath(window.location.pathname) && registry.active().id !== LOCAL_HOME_ID)
+    registry.setActive(LOCAL_HOME_ID);
   const state = h.state as Record<string, unknown> | null;
   if (typeof state?.[HISTORY_HOME] !== 'string') h.replaceState(state, '');
 }

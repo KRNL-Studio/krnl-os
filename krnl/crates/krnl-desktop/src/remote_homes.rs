@@ -24,7 +24,7 @@
 //! appearance command (window_theme.rs), and every other app command stays refused (build.rs's app manifest).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,19 +34,20 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::CapabilityBuilder;
 use tauri::{AppHandle, Manager, State};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use url::{Host, Url};
 
 /// The commands the page may call, as build.rs's app manifest names them (a test keeps the two the same).
-pub const COMMANDS: [&str; 10] = [
+pub const COMMANDS: [&str; 11] = [
     "remote_home_save",
     "remote_home_forget",
     "remote_home_status",
     "remote_home_probe",
     "remote_home_fetch",
+    "remote_home_cancel",
     "remote_home_broadcast",
     "remote_home_socket_open",
     "remote_home_socket_next",
@@ -69,6 +70,11 @@ pub(crate) const MAX_ANSWER: usize = 110 * 1024 * 1024;
 const LARGE_ANSWER: usize = 8 * 1024 * 1024;
 /// Requests to remote homes in flight at once, across every window.
 const MAX_REQUESTS: usize = 8;
+/// Connection tests at once (the switcher's status dots, the add dialog's test), apart from the requests.
+pub(crate) const MAX_PROBES: usize = 3;
+/// Calls in flight, and cancels that overtook their call, kept for the pages at once.
+const MAX_FLIGHTS: usize = 1024;
+const CANCELLED: &str = "This request was cancelled.";
 /// The health answer is a small JSON object.
 pub(crate) const MAX_HEALTH: usize = 64 * 1024;
 /// One Realtime message or frame, either way.
@@ -426,6 +432,58 @@ struct Socket {
     slot: Mutex<Option<Slot>>,
 }
 
+/// An HTTP call a page has in flight. The page cancels it when its home closes (`remote_home_cancel`), and
+/// forgetting the home or the page going cancels it too: whatever of it has not been sent by then never is.
+struct Flight {
+    auth_ref: String,
+    /// A cancel that arrived before its call: the call, when it comes, is refused at once.
+    early: bool,
+    cancelled: AtomicBool,
+    wake: Notify,
+}
+
+impl Flight {
+    fn new(auth_ref: &str, early: bool) -> Arc<Flight> {
+        Arc::new(Flight {
+            auth_ref: auth_ref.to_owned(),
+            early,
+            cancelled: AtomicBool::new(early),
+            wake: Notify::new(),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // One waiter at most, and a permit is kept if it is not waiting yet.
+        self.wake.notify_one();
+    }
+
+    async fn cancelled(&self) {
+        while !self.cancelled.load(Ordering::Acquire) {
+            self.wake.notified().await;
+        }
+    }
+}
+
+/// (window, page, request id)
+type FlightKey = (String, String, String);
+
+/// A call's place in `flights`, given up when the call ends however it ends.
+struct InFlight<'a> {
+    flights: &'a Mutex<HashMap<FlightKey, Arc<Flight>>>,
+    key: FlightKey,
+    flight: Arc<Flight>,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut flights = self.flights.lock().unwrap();
+        if flights.get(&self.key).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+            flights.remove(&self.key);
+        }
+    }
+}
+
 // ----- the state -----
 
 pub struct RemoteHomes {
@@ -440,7 +498,9 @@ pub struct RemoteHomes {
     /// Saving and forgetting one home's record run one at a time.
     record_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     requests: Arc<Semaphore>,
+    probes: Arc<Semaphore>,
     large_answers: Arc<Semaphore>,
+    flights: Mutex<HashMap<FlightKey, Arc<Flight>>>,
 }
 
 /// The TLS a remote home is reached with: rustls on ring, trusting the system's roots, as krnld does.
@@ -475,7 +535,9 @@ impl RemoteHomes {
             generations: Mutex::new(HashMap::new()),
             record_locks: Mutex::new(HashMap::new()),
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            probes: Arc::new(Semaphore::new(MAX_PROBES)),
             large_answers: Arc::new(Semaphore::new(1)),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -542,13 +604,25 @@ impl RemoteHomes {
         self.blocking(move |k| k.save(&key, &record)).await?
     }
 
-    pub async fn forget(&self, auth_ref: &str) -> Result<(), String> {
+    /// Forget the token saved as `auth_ref` for `expected`, the address the page holds for it. A record for
+    /// another address is left alone; a damaged one, which can be used for nothing, is removed.
+    pub async fn forget(&self, auth_ref: &str, expected: &str) -> Result<(), String> {
         check_auth_ref(auth_ref)?;
+        let expected = endpoint(expected)?;
         let lock = self.record_lock(auth_ref);
         let _held = lock.lock().await;
-        // Bump first, then close: an open that finishes after this is refused (`socket_open`).
+        if let Ok(Some((saved, _))) = self.saved(auth_ref).await {
+            if origin_of(&saved) != origin_of(&expected) {
+                return Err("This home's saved token is for another address.".into());
+            }
+        }
+        // Bump first, then close: an open that finishes after this is refused (`socket_open`). Its calls in
+        // flight are cancelled, so none is sent after it is forgotten.
         self.bump(format!("ref:{auth_ref}"));
         self.close_where(|s| s.auth_ref == auth_ref);
+        for flight in self.flights.lock().unwrap().values().filter(|f| f.auth_ref == auth_ref) {
+            flight.cancel();
+        }
         let key = auth_ref.to_owned();
         self.blocking(move |k| k.remove(&key)).await?
     }
@@ -563,8 +637,15 @@ impl RemoteHomes {
 
     /// Is there a KRNL OS core at `address`, and does it take the token (given, or saved for `auth_ref`)?
     /// The whole test, every request in it, ends within `PROBE_DEADLINE`.
+    /// At most `MAX_PROBES` run at once; one waiting for its turn waits within its deadline.
     pub async fn probe(&self, address: &str, token: Option<&str>, auth_ref: Option<&str>) -> Probe {
-        tokio::time::timeout(PROBE_DEADLINE, self.probe_now(address, token, auth_ref))
+        let test = async {
+            let Ok(_permit) = self.probes.clone().acquire_owned().await else {
+                return Probe::fail("unreachable", "The app is closing.");
+            };
+            self.probe_now(address, token, auth_ref).await
+        };
+        tokio::time::timeout(PROBE_DEADLINE, test)
             .await
             .unwrap_or_else(|_| Probe::fail("timeout", "The server did not answer in time."))
     }
@@ -641,6 +722,9 @@ impl RemoteHomes {
         if body.is_some_and(|b| b.len() > b64_len(MAX_REQUEST)) {
             return Err("The request is too large to send.".into());
         }
+        // A place among the requests before anything is decoded or read: no number of calls at once holds more
+        // than `MAX_REQUESTS` bodies.
+        let _permit = self.requests.clone().acquire_owned().await.map_err(|_| "The app is closing.".to_owned())?;
         let (origin, token) = self.record(auth_ref, expected).await?;
         let (url, route) = api_url(&origin, path)?;
         if !route.methods().contains(&method) {
@@ -658,7 +742,6 @@ impl RemoteHomes {
             let bytes = B64.decode(body).map_err(|_| "The request body was not readable.".to_owned())?;
             request = request.body(bytes);
         }
-        let _permit = self.requests.clone().acquire_owned().await.map_err(|_| "The app is closing.".to_owned())?;
         let answer = request.send().await.map_err(|e| failure(&e).message)?;
         let status = answer.status().as_u16();
         let headers = answer
@@ -669,6 +752,71 @@ impl RemoteHomes {
             .collect();
         let bytes = self.read_answer(answer).await?;
         Ok(Answer { status, headers, body: B64.encode(bytes) })
+    }
+
+    /// `fetch` for a page's call `request`, which ends as soon as it is cancelled: by the page (`cancel`), by
+    /// forgetting the home, or by the page going. Nothing of it is sent after that.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_for(
+        &self,
+        owner: &Owner,
+        request: &str,
+        auth_ref: &str,
+        expected: &str,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: Option<&str>,
+    ) -> Result<Answer, String> {
+        if !plain_id(request) {
+            return Err("This request has no valid id.".into());
+        }
+        let call = self.begin(owner, request, auth_ref)?;
+        tokio::select! {
+            biased;
+            () = call.flight.cancelled() => Err(CANCELLED.into()),
+            answer = self.fetch(auth_ref, expected, method, path, headers, body) => answer,
+        }
+    }
+
+    fn begin(&self, owner: &Owner, request: &str, auth_ref: &str) -> Result<InFlight<'_>, String> {
+        let key = (owner.window.clone(), owner.page.clone(), request.to_owned());
+        let mut flights = self.flights.lock().unwrap();
+        match flights.get(&key) {
+            // The cancel overtook the call: it ends before it starts.
+            Some(f) if f.early => {
+                flights.remove(&key);
+                return Err(CANCELLED.into());
+            }
+            Some(_) => return Err("This request id is already in use.".into()),
+            None if flights.len() >= MAX_FLIGHTS => return Err("Too many requests to remote homes are waiting.".into()),
+            None => {}
+        }
+        let flight = Flight::new(auth_ref, false);
+        flights.insert(key.clone(), flight.clone());
+        Ok(InFlight { flights: &self.flights, key, flight })
+    }
+
+    /// Cancel `owner`'s call `request`. A cancel for a call not seen yet is kept, so the call is refused
+    /// when it arrives; one for a call that has ended changes nothing.
+    pub fn cancel(&self, owner: &Owner, request: &str) {
+        if !plain_id(request) {
+            return;
+        }
+        let key = (owner.window.clone(), owner.page.clone(), request.to_owned());
+        let mut flights = self.flights.lock().unwrap();
+        match flights.get(&key) {
+            Some(flight) => flight.cancel(),
+            None if flights.len() < MAX_FLIGHTS => {
+                flights.insert(key, Flight::new("", true));
+            }
+            None => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flight_count(&self) -> usize {
+        self.flights.lock().unwrap().len()
     }
 
     /// An answer's body, up to `MAX_ANSWER`. One above `LARGE_ANSWER` waits for the large-answer slot, so
@@ -722,13 +870,14 @@ impl RemoteHomes {
     }
 
     pub async fn socket_open(&self, owner: Owner, auth_ref: &str, expected: &str, path: &str) -> Result<u64, String> {
+        // Taken before the keychain is read, so a forget or the page going while it is read is seen.
+        let ref_key = format!("ref:{auth_ref}");
+        let win_key = format!("win:{}", owner.window);
+        let started = (self.generation(&ref_key), self.generation(&win_key));
         let (origin, _) = self.record(auth_ref, expected).await?;
         let url = socket_url(&origin, path)?;
         // An earlier page in this window is gone: its sockets go with it.
         self.close_where(|s| s.owner.window == owner.window && s.owner.page != owner.page);
-        let ref_key = format!("ref:{auth_ref}");
-        let win_key = format!("win:{}", owner.window);
-        let started = (self.generation(&ref_key), self.generation(&win_key));
         // The place is taken before the handshake, so no number of opens at once can pass the limit.
         let slot = Slot::take(&self.open_sockets)
             .ok_or_else(|| "Too many connections to remote homes are open.".to_owned())?;
@@ -853,6 +1002,14 @@ impl RemoteHomes {
     pub fn close_window(&self, window: &str) {
         self.bump(format!("win:{window}"));
         self.close_where(|s| s.owner.window == window);
+        // Its calls in flight end unsent, and cancels kept for it go.
+        self.flights.lock().unwrap().retain(|(w, _, _), flight| {
+            if w != window {
+                return true;
+            }
+            flight.cancel();
+            false
+        });
     }
 
     fn close_where(&self, which: impl Fn(&Socket) -> bool) {
@@ -983,8 +1140,12 @@ pub async fn remote_home_save(
 }
 
 #[tauri::command]
-pub async fn remote_home_forget(homes: State<'_, RemoteHomes>, auth_ref: String) -> Result<(), String> {
-    homes.forget(&auth_ref).await
+pub async fn remote_home_forget(
+    homes: State<'_, RemoteHomes>,
+    auth_ref: String,
+    endpoint: String,
+) -> Result<(), String> {
+    homes.forget(&auth_ref, &endpoint).await
 }
 
 #[tauri::command]
@@ -1009,7 +1170,10 @@ pub async fn remote_home_probe(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn remote_home_fetch(
+    window: tauri::WebviewWindow,
     homes: State<'_, RemoteHomes>,
+    page: String,
+    request: String,
     auth_ref: String,
     endpoint: String,
     method: String,
@@ -1017,7 +1181,19 @@ pub async fn remote_home_fetch(
     headers: Vec<(String, String)>,
     body: Option<String>,
 ) -> Result<Answer, String> {
-    homes.fetch(&auth_ref, &endpoint, &method, &path, &headers, body.as_deref()).await
+    let owner = Owner::new(window.label(), &page)?;
+    homes.fetch_for(&owner, &request, &auth_ref, &endpoint, &method, &path, &headers, body.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn remote_home_cancel(
+    window: tauri::WebviewWindow,
+    homes: State<'_, RemoteHomes>,
+    page: String,
+    request: String,
+) -> Result<(), String> {
+    homes.cancel(&Owner::new(window.label(), &page)?, &request);
+    Ok(())
 }
 
 #[tauri::command]

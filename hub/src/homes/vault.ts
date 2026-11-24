@@ -9,7 +9,8 @@ import type { WorkspaceHome } from './types';
 export interface HomeVault {
   /** Keep `token` for `home` (its authRef and address). Throws an Error whose message can be shown. */
   save: (home: WorkspaceHome, token: string) => Promise<void>;
-  forget: (authRef: string) => Promise<void>;
+  /** Forget `home`'s token. The address is checked too: a token kept for another address is left alone. */
+  forget: (home: WorkspaceHome) => Promise<void>;
   /** Whether a token is kept for this home at this address. */
   has: (home: WorkspaceHome) => Promise<boolean>;
 }
@@ -42,9 +43,10 @@ export function keychainVault(bridge: NativeBridge): HomeVault {
         throw new Error(nativeError(e));
       }
     },
-    forget: async (authRef) => {
+    forget: async (home) => {
+      if (!home.authRef) return;
       try {
-        await bridge.invoke('remote_home_forget', { authRef });
+        await bridge.invoke('remote_home_forget', { authRef: home.authRef, endpoint: home.endpointUrl });
       } catch (e) {
         throw new Error(nativeError(e));
       }

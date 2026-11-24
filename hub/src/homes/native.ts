@@ -22,6 +22,13 @@ export const PAGE_ID: string = (() => {
   return 'page_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 })();
 
+/** A new id for one native call, so the page can cancel it (`remote_home_cancel`). */
+export function requestId(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return 'req_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 /** What a native command's refusal says, as a message a person can read. */
 export function nativeError(error: unknown): string {
   if (typeof error === 'string' && error.trim()) return error;

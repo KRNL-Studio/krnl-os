@@ -110,7 +110,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
       onOpenChange(false);
       onAdded?.(added);
     } catch (err) {
-      if (saved?.authRef) await env.vault.forget(saved.authRef).catch(() => {});
+      if (saved) await env.vault.forget(saved).catch(() => {});
       setError(err instanceof Error ? err.message : 'The home could not be added.');
     } finally {
       setBusy(false);

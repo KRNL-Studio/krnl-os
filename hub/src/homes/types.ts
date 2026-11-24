@@ -19,6 +19,9 @@ export type WorkspaceHome = {
 
 export const LOCAL_HOME_ID = 'local';
 
+/** The history entry's home, kept beside the router's own state (context.ts `bindHistory`). */
+export const HISTORY_HOME = 'krnlHome';
+
 export const HOST_LABEL: Record<HostType, string> = { local: 'Local', vps: 'VPS', cloud: 'Cloud' };
 export const AUTH_LABEL: Record<HomeAuthMode, string> = {
   local: 'This device',

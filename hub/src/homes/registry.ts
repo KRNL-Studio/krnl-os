@@ -8,7 +8,8 @@
    (sessionStorage): opening a home in one window leaves the others where they are, and a new window opens
    the home last chosen in any window. */
 import { normalizeEndpoint } from './endpoint';
-import { LOCAL_HOME_ID, type HomeAuthMode, type HostType, type WorkspaceHome } from './types';
+import { restoreDesktopPlace } from '@/lib/desktopNavigation';
+import { HISTORY_HOME, LOCAL_HOME_ID, type HomeAuthMode, type HostType, type WorkspaceHome } from './types';
 
 export const HOMES_KEY = 'krnl.homes.v1';
 /** This window's open home, in sessionStorage. */
@@ -111,6 +112,20 @@ export function safeSessionStorage(): Storage | null {
   }
 }
 
+const WORKOS_UNAVAILABLE = 'WorkOS sign-in is not available in the desktop app yet. Connect with a bearer token.';
+
+/** Another window removed the home this one had open, and Local opens in its place: at Local's root, as a switch
+ *  would, so the Local app never reads the removed home's address (its workspace ids). The entry is replaced,
+ *  not added, so Back does not return to the removed home. */
+function leaveRemovedHome() {
+  try {
+    window.history.replaceState({ ...(window.history.state as object | null), [HISTORY_HOME]: LOCAL_HOME_ID }, '', '/');
+    restoreDesktopPlace(LOCAL_HOME_ID);
+  } catch {
+    /* a page with no history */
+  }
+}
+
 export function createHomeRegistry(
   storage: Storage | null = safeLocalStorage(),
   {
@@ -165,6 +180,18 @@ export function createHomeRegistry(
   };
 
   const writeList = () => put(storage, HOMES_KEY, JSON.stringify(remotes));
+  /** Keep a change the person made, or say it was not kept: a home added but never stored would be gone at the
+   *  next load, with its token left in the keychain (AddHomeDialog forgets the token when this throws). */
+  const commit = (next: WorkspaceHome[]) => {
+    try {
+      storage?.setItem(HOMES_KEY, JSON.stringify(next));
+    } catch {
+      throw new Error('This device would not keep the change to your homes. Free some space and try again.');
+    }
+    remotes = next;
+    snapshot = [LOCAL_HOME, ...remotes];
+    notify();
+  };
   const writeActive = () => {
     put(session, ACTIVE_HOME_KEY, activeId);
     put(storage, LAST_HOME_KEY, activeId);
@@ -172,11 +199,6 @@ export function createHomeRegistry(
 
   const notify = () => {
     for (const l of [...listeners]) l();
-  };
-  const changed = () => {
-    snapshot = [LOCAL_HOME, ...remotes];
-    writeList();
-    notify();
   };
   const known = (id: string | null) => !!id && remotes.some((h) => h.id === id);
 
@@ -194,6 +216,7 @@ export function createHomeRegistry(
       if (!known(activeId) && activeId !== LOCAL_HOME_ID) {
         activeId = LOCAL_HOME_ID;
         put(session, ACTIVE_HOME_KEY, activeId);
+        leaveRemovedHome();
       }
       notify();
     });
@@ -213,8 +236,7 @@ export function createHomeRegistry(
   function draft(input: NewHome): WorkspaceHome {
     const name = cleanName(input.name);
     if (input.hostType !== 'vps' && input.hostType !== 'cloud') throw new Error('Choose VPS or Cloud.');
-    if (input.authMode === 'workos')
-      throw new Error('WorkOS sign-in is not available in the desktop app yet. Connect with a bearer token.');
+    if (input.authMode === 'workos') throw new Error(WORKOS_UNAVAILABLE);
     if (input.authMode !== 'token') throw new Error('Choose how this home signs in.');
     const endpoint = normalizeEndpoint(input.endpointUrl);
     if (!endpoint.ok) throw new Error(endpoint.error);
@@ -234,9 +256,9 @@ export function createHomeRegistry(
   function insert(given: WorkspaceHome): WorkspaceHome {
     const home = stored(given);
     if (!home) throw new Error('This home is not one KRNL OS can keep.');
+    if (home.authMode !== 'token') throw new Error(WORKOS_UNAVAILABLE);
     taken(home);
-    remotes = [...remotes, home];
-    changed();
+    commit([...remotes, home]);
     return home;
   }
 
@@ -256,20 +278,19 @@ export function createHomeRegistry(
       const home = remotes.find((h) => h.id === id);
       if (!home) throw new Error(id === LOCAL_HOME_ID ? 'The Local home keeps its name.' : 'This home is gone.');
       const renamed = { ...home, name };
-      remotes = remotes.map((h) => (h.id === id ? renamed : h));
-      changed();
+      commit(remotes.map((h) => (h.id === id ? renamed : h)));
       return renamed;
     },
     remove: (id) => {
       if (id === LOCAL_HOME_ID) throw new Error('The Local home cannot be removed.');
       const home = remotes.find((h) => h.id === id);
       if (!home) throw new Error('This home is gone.');
-      remotes = remotes.filter((h) => h.id !== id);
+      commit(remotes.filter((h) => h.id !== id));
       if (activeId === id) {
         activeId = LOCAL_HOME_ID;
         writeActive();
+        notify();
       }
-      changed();
       return home;
     },
     setActive: (id) => {

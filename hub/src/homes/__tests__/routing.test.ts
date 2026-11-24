@@ -145,7 +145,12 @@ describe('routing', () => {
     // The page's own fetch is never used for a remote home.
     expect(pageFetch).not.toHaveBeenCalled();
     const sent = native.calls.find((c) => c.command === 'remote_home_fetch')!;
-    expect(sent.args).toMatchObject({ authRef: VPS.authRef, endpoint: VPS.endpointUrl, method: 'POST', path: '/api/rpc' });
+    expect(sent.args).toMatchObject({
+      authRef: VPS.authRef,
+      endpoint: VPS.endpointUrl,
+      method: 'POST',
+      path: '/api/rpc',
+    });
     // No bearer crosses IPC: the stand-in is dropped and the native side adds the keychain's.
     expect(sent.args.headers.map(([k]: [string]) => k)).not.toContain('authorization');
     expect(JSON.stringify(sent.args)).not.toContain(HOME_BEARER);
@@ -248,11 +253,18 @@ describe('routing', () => {
     const pageFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 202 })));
     vi.stubGlobal('fetch', pageFetch);
     const realtime = { accessTokenValue: 'realtime-pass-0123456789', apiKey: 'local' } as any;
-    const channel = { subTopic: 'presence:w1', broadcastEndpointURL: 'https://vps.example.com/realtime/v1/api/broadcast' } as any;
+    const channel = {
+      subTopic: 'presence:w1',
+      broadcastEndpointURL: 'https://vps.example.com/realtime/v1/api/broadcast',
+    } as any;
     postBye(realtime, channel, { userId: 'u1' }, transport);
     await settle();
     const sent = native.calls.find((c) => c.command === 'remote_home_broadcast')!;
-    expect(sent.args).toMatchObject({ authRef: VPS.authRef, endpoint: VPS.endpointUrl, pass: 'realtime-pass-0123456789' });
+    expect(sent.args).toMatchObject({
+      authRef: VPS.authRef,
+      endpoint: VPS.endpointUrl,
+      pass: 'realtime-pass-0123456789',
+    });
     expect(JSON.parse(sent.args.body)).toEqual({
       messages: [{ topic: 'presence:w1', event: 'bye', payload: { userId: 'u1' }, private: true }],
     });
@@ -260,7 +272,12 @@ describe('routing', () => {
     expect(pageFetch).not.toHaveBeenCalled();
 
     // The Local home's is the browser's own request, as it always was.
-    postBye(realtime, { ...channel, broadcastEndpointURL: 'http://127.0.0.1:4321/realtime/v1/api/broadcast' }, {}, localTransport(''));
+    postBye(
+      realtime,
+      { ...channel, broadcastEndpointURL: 'http://127.0.0.1:4321/realtime/v1/api/broadcast' },
+      {},
+      localTransport(''),
+    );
     expect(pageFetch).toHaveBeenCalledWith(
       'http://127.0.0.1:4321/realtime/v1/api/broadcast',
       expect.objectContaining({ keepalive: true }),
@@ -359,6 +376,29 @@ describe('switching homes', () => {
     expect(closes).toEqual(['closed', 'late']);
   });
 
+  test('closing a home cancels its calls still waiting on the native side, so none is sent after (R2 #5)', async () => {
+    const native = nativeWithVps(() => 'saved');
+    native.holdFetches = true;
+    const client = clientFor(VPS, createHomeEnv(native));
+    client.setAuth(async () => HOME_BEARER);
+    const written = client.mutation('items:add', { name: 'after close?' });
+    const chunk = client.fetch('/api/storage/upload', { method: 'POST', body: 'chunk' });
+    await until(() => native.heldFetches.length === 2);
+    const asked = native.calls.filter((c) => c.command === 'remote_home_fetch').map((c) => c.args.request as string);
+    expect(new Set(asked).size).toBe(2);
+    await client.close();
+    // Each call is cancelled by its own id, for this page.
+    const cancels = native.calls.filter((c) => c.command === 'remote_home_cancel').map((c) => c.args);
+    expect(cancels.map((c) => c.request).sort()).toEqual([...asked].sort());
+    expect(cancels.every((c) => /^page_[0-9a-f]{32}$/.test(c.page))).toBe(true);
+    // The native side lets the waiting calls go: they are refused, and nothing reaches the server.
+    for (const go of native.heldFetches) go();
+    await expect(written).rejects.toBeInstanceOf(HomeClosedError);
+    await expect(chunk).rejects.toBeInstanceOf(HomeClosedError);
+    await settle();
+    expect(native.sent).toEqual([]);
+  });
+
   test('closing a home lets go of its cache, channels, socket, retries and listeners, and the next home starts empty', async () => {
     let answer: (v: unknown) => void = () => {};
     const { seen } = servers((origin) => (origin === 'local' ? 'local secret' : 'vps value'));
@@ -419,7 +459,9 @@ describe('switching homes', () => {
     await until(() => remote.current('items:list', {}).loaded);
     expect(remote.current('items:list', {}).value).toBe('vps value');
     expect(pageFetch).not.toHaveBeenCalled();
-    expect(native.calls.filter((c) => c.command === 'remote_home_fetch').every((c) => c.args.endpoint === VPS.endpointUrl)).toBe(true);
+    expect(
+      native.calls.filter((c) => c.command === 'remote_home_fetch').every((c) => c.args.endpoint === VPS.endpointUrl),
+    ).toBe(true);
     const remoteRt = rt.clients.slice(-1)[0];
     expect(remoteRt).not.toBe(localRt);
     expect(remoteRt.channels.map((c) => c.topic)).toEqual(['atlas-wR-items']);

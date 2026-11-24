@@ -10,7 +10,7 @@
    A remote transport always drops any Authorization or Cookie header it is handed (the native side sets its
    own), so the local core's launch token can never reach another server. */
 import type { WebSocketLikeConstructor } from '@supabase/realtime-js';
-import { bodyBytes, fromBase64, nativeError, toBase64, type NativeBridge } from './native';
+import { bodyBytes, fromBase64, nativeError, PAGE_ID, requestId, toBase64, type NativeBridge } from './native';
 import { nativeSocketClass } from './nativeSocket';
 import type { WorkspaceHome } from './types';
 
@@ -104,7 +104,12 @@ export function nativeTransport(home: WorkspaceHome, bridge: NativeBridge): Home
       if (signal?.aborted) throw aborted(signal);
       const bytes = await bodyBytes(init?.body);
       if (signal?.aborted) throw aborted(signal);
+      // The call has an id, so closing the home (its client's signal) cancels it on the native side too:
+      // whatever of it has not been sent by then never is.
+      const request = requestId();
       const sent = bridge.invoke<NativeAnswer>('remote_home_fetch', {
+        page: PAGE_ID,
+        request,
         authRef,
         endpoint,
         method,
@@ -112,13 +117,21 @@ export function nativeTransport(home: WorkspaceHome, bridge: NativeBridge): Home
         headers: [...headers.entries()],
         body: bytes ? toBase64(bytes) : null,
       });
+      const cancel = () => void bridge.invoke('remote_home_cancel', { page: PAGE_ID, request }).catch(() => {});
       let answer: NativeAnswer;
       try {
         answer = await (signal
           ? Promise.race([
               sent,
               new Promise<never>((_, reject) =>
-                signal.addEventListener('abort', () => reject(aborted(signal)), { once: true }),
+                signal.addEventListener(
+                  'abort',
+                  () => {
+                    cancel();
+                    reject(aborted(signal));
+                  },
+                  { once: true },
+                ),
               ),
             ])
           : sent);

@@ -107,20 +107,20 @@ describe('unsaved typing kept on this device', () => {
 
   it('offers typing back after a reload when the page does not have it', () => {
     const storage = memory();
-    writeBackup('doc1', typed, 10, storage);
-    expect(readBackup('doc1', saved, 20, storage)).toEqual({ blocks: typed, savedAt: 10 });
-    expect(readBackup('doc2', saved, 20, storage)).toBeNull();
+    writeBackup('doc1', typed, 'local', 10, storage);
+    expect(readBackup('doc1', saved, 'local', 20, storage)).toEqual({ blocks: typed, savedAt: 10 });
+    expect(readBackup('doc2', saved, 'local', 20, storage)).toBeNull();
   });
 
   it('drops a copy the page already has, a stale one, or an unreadable one', () => {
     const storage = memory();
-    writeBackup('doc1', typed, 10, storage);
-    expect(readBackup('doc1', typed, 20, storage)).toBeNull();
+    writeBackup('doc1', typed, 'local', 10, storage);
+    expect(readBackup('doc1', typed, 'local', 20, storage)).toBeNull();
     expect(storage.items.size).toBe(0);
-    writeBackup('doc1', typed, 10, storage);
-    expect(readBackup('doc1', saved, 10 + 31 * 24 * 60 * 60 * 1000, storage)).toBeNull();
+    writeBackup('doc1', typed, 'local', 10, storage);
+    expect(readBackup('doc1', saved, 'local', 10 + 31 * 24 * 60 * 60 * 1000, storage)).toBeNull();
     storage.setItem('atlas.unsaved.doc1', '{not json');
-    expect(readBackup('doc1', saved, 20, storage)).toBeNull();
+    expect(readBackup('doc1', saved, 'local', 20, storage)).toBeNull();
     expect(storage.items.size).toBe(0);
   });
 
@@ -131,7 +131,7 @@ describe('unsaved typing kept on this device', () => {
         throw new Error('QuotaExceededError');
       },
     };
-    expect(writeBackup('doc1', typed, 10, full)).toBe(false);
-    expect(() => clearBackup('doc1', full)).not.toThrow();
+    expect(writeBackup('doc1', typed, 'local', 10, full)).toBe(false);
+    expect(() => clearBackup('doc1', 'local', full)).not.toThrow();
   });
 });

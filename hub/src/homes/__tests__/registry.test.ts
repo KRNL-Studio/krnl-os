@@ -183,7 +183,12 @@ describe('the registry', () => {
   test('each window has its own home open, and a new window opens the one last chosen (#12)', () => {
     const first = registry();
     const vps = first.add({ name: 'VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
-    const cloud = first.add({ name: 'Cloud', hostType: 'cloud', endpointUrl: 'https://c.example.com', authMode: 'token' });
+    const cloud = first.add({
+      name: 'Cloud',
+      hostType: 'cloud',
+      endpointUrl: 'https://c.example.com',
+      authMode: 'token',
+    });
     first.setActive(vps.id);
     const secondSession = new MemoryStorage();
     const second = registry(secondSession);
@@ -209,7 +214,11 @@ describe('the registry', () => {
     const twin = { ...vps, id: 'home_twin', endpointUrl: 'https://twin.example.com' };
     expect(() => r.insert(twin)).toThrow(/sign-in is already used/);
     storage.setItem(HOMES_KEY, JSON.stringify([vps, twin]));
-    expect(registry().list().map((h) => h.id)).toEqual(['local', vps.id]);
+    expect(
+      registry()
+        .list()
+        .map((h) => h.id),
+    ).toEqual(['local', vps.id]);
   });
 
   test('a home is drafted first and listed only when inserted, checked again then (#14)', () => {
@@ -236,6 +245,50 @@ describe('the registry', () => {
     expect(() =>
       registry().add({ name: 'Cloud', hostType: 'cloud', endpointUrl: 'https://c.example.com', authMode: 'workos' }),
     ).toThrow(/bearer token/);
+  });
+
+  test('a change storage will not keep is refused, not lost, and leaves the list as it was (R2 #7)', () => {
+    const r = registry();
+    const kept = r.add({ name: 'Kept', hostType: 'vps', endpointUrl: 'https://kept.example.com', authMode: 'token' });
+    const setItem = storage.setItem.bind(storage);
+    storage.setItem = (key: string, value: string) => {
+      if (key === HOMES_KEY) throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      setItem(key, value);
+    };
+    const home = r.draft({ name: 'Full', hostType: 'vps', endpointUrl: 'https://full.example.com', authMode: 'token' });
+    expect(() => r.insert(home)).toThrow(/would not keep the change/);
+    expect(() => r.rename(kept.id, 'Renamed')).toThrow(/would not keep the change/);
+    expect(() => r.remove(kept.id)).toThrow(/would not keep the change/);
+    expect(r.list().map((h) => h.name)).toEqual(['Local', 'Kept']);
+    storage.setItem = setItem;
+    expect(
+      registry()
+        .list()
+        .map((h) => h.name),
+    ).toEqual(['Local', 'Kept']);
+  });
+
+  test('insert refuses a WorkOS home too, not only draft (R2 #7)', () => {
+    const r = registry();
+    const home = r.draft({ name: 'VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    expect(() => r.insert({ ...home, authMode: 'workos', authRef: undefined })).toThrow(/WorkOS/);
+    expect(r.list()).toHaveLength(1);
+  });
+
+  test("forgetting a home's token names its address, and the native side checks it (R2 #7)", async () => {
+    const native = fakeNative();
+    const vault = keychainVault(native);
+    const r = registry();
+    const home = r.add({ name: 'VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    await vault.save(home, TOKEN);
+    await expect(vault.forget({ ...home, endpointUrl: 'https://evil.example.com' })).rejects.toThrow(/another address/);
+    expect(native.records.has(home.authRef!)).toBe(true);
+    await vault.forget(home);
+    expect(native.calls.filter((c) => c.command === 'remote_home_forget').slice(-1)[0]?.args).toEqual({
+      authRef: home.authRef,
+      endpoint: 'https://vps.example.com',
+    });
+    expect(native.records.size).toBe(0);
   });
 
   test('tokens are checked before they are kept', () => {

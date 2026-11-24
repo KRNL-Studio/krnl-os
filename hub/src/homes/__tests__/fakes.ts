@@ -44,6 +44,13 @@ export type FakeNative = NativeBridge & {
   /** Hold `remote_home_probe` answers until released. */
   holdProbes: boolean;
   held: (() => void)[];
+  /** Hold `remote_home_fetch` calls until released, as calls waiting for a place on the native side. */
+  holdFetches: boolean;
+  heldFetches: (() => void)[];
+  /** Calls the page cancelled, by request id. */
+  cancelled: Set<string>;
+  /** Calls the native side sent to a server. */
+  sent: any[];
   /** The RPC value for each call, by home address. */
   value: (endpoint: string, call: { kind: string; path: string; args: any }) => unknown;
   /** Answer a non-RPC request. */
@@ -68,9 +75,13 @@ export function fakeNative(): FakeNative {
     fail: new Map(),
     holdProbes: false,
     held: [],
+    holdFetches: false,
+    heldFetches: [],
+    cancelled: new Set(),
+    sent: [],
     value: () => null,
     other: () => null,
-    invoke: async <T,>(command: string, args: Record<string, unknown> = {}): Promise<T> => {
+    invoke: async <T>(command: string, args: Record<string, unknown> = {}): Promise<T> => {
       native.calls.push({ command, args });
       const failure = native.fail.get(command);
       if (failure) refuse(failure);
@@ -88,9 +99,12 @@ export function fakeNative(): FakeNative {
           native.records.set(a.authRef, { endpoint: a.endpoint, token: a.token });
           return null as T;
         }
-        case 'remote_home_forget':
+        case 'remote_home_forget': {
+          const r = native.records.get(a.authRef);
+          if (r && r.endpoint !== a.endpoint) refuse("This home's saved token is for another address.");
           native.records.delete(a.authRef);
           return null as T;
+        }
         case 'remote_home_status': {
           const r = native.records.get(a.authRef);
           const ok = !!r && r.endpoint === a.endpoint;
@@ -113,6 +127,12 @@ export function fakeNative(): FakeNative {
           return { ok: true, message: token ? 'Connected. The server accepted this token.' : 'Connected.' } as T;
         }
         case 'remote_home_fetch': {
+          if (!/^page_[0-9a-f]{32}$/.test(a.page) || !/^req_[0-9a-f]{24}$/.test(a.request))
+            refuse('This request has no valid id.');
+          if (native.cancelled.has(a.request)) refuse('This request was cancelled.');
+          if (native.holdFetches) await new Promise<void>((r) => native.heldFetches.push(r));
+          if (native.cancelled.has(a.request)) refuse('This request was cancelled.');
+          native.sent.push(a);
           const r = saved(a.authRef, a.endpoint);
           if (!native.accepted.has(r.token)) return { status: 401, headers: [], body: enc('{}') } as T;
           if (a.path === '/api/rpc') {
@@ -137,6 +157,9 @@ export function fakeNative(): FakeNative {
             body: enc(JSON.stringify(answer.body ?? {})),
           } as T;
         }
+        case 'remote_home_cancel':
+          native.cancelled.add(a.request);
+          return null as T;
         case 'remote_home_broadcast':
           saved(a.authRef, a.endpoint);
           return 202 as T;
