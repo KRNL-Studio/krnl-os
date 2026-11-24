@@ -1,0 +1,185 @@
+// Runs one stream (or one webhook event) of one connector inside a SyncContext, and decides what
+// the run leaves behind. Cursors are staged in memory; only once every upsert and alert the run
+// started has been acknowledged are they committed — with the success — in one transaction. Any
+// failure leaves the old cursors in place, so the next run replays the same work idempotently.
+
+import type { Alert, Cell, Connector, CursorStore, Row, RowQuery, SyncContext } from '../sdk.js';
+import type { Clock } from './clock.js';
+import { dayIn } from './dates.js';
+import { createEgressFetch } from './egress.js';
+import type { Logger, Redactor } from './redact.js';
+import { backoffMs, type Sleep } from './retry.js';
+import type { KrnlSinks } from './sinks.js';
+import type { StateStore } from './state.js';
+import type { Vault } from './vault.js';
+
+export const HEALTH_AFTER_FAILURES = 3;
+const RETRY_BASE_MS = 30_000;
+const RETRY_CAP_MS = 3_600_000;
+const DEFAULT_CURSOR = 'default';
+
+export interface LoadedConnector {
+  connector: Connector<any>;
+  config: unknown;
+}
+
+/** Test hooks. `beforeCommit` runs after every sink acked and before cursors commit; whatever it
+ * throws escapes the runner unrecorded, as if the process had died at that instant. */
+export interface Faults {
+  beforeCommit?(connector: string, stream: string): void;
+}
+
+export interface RunnerDeps {
+  state: StateStore;
+  vault: Vault;
+  sinks: KrnlSinks;
+  redactor: Redactor;
+  logger: Logger;
+  clock: Clock;
+  egress?: { allowLoopbackHttp?: boolean; fetchImpl?: typeof fetch; timeoutMs?: number; sleep?: Sleep };
+  random?: () => number;
+  runTimeoutMs?: number;
+  faults?: Faults;
+}
+
+export interface RunResult {
+  connector: string;
+  stream: string;
+  ok: boolean;
+  error?: string;
+  consecutiveFailures: number;
+}
+
+class Crash {
+  constructor(readonly cause: unknown) {}
+}
+
+export class SecretAccessError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SecretAccessError';
+  }
+}
+
+export class Runner {
+  constructor(private readonly deps: RunnerDeps) {}
+
+  /** Reads a declared secret of `connector`. Anything undeclared throws, set or not. */
+  secretFor(connector: Connector<any>): (name: string) => Promise<string> {
+    return async (name: string) => {
+      if (typeof name !== 'string' || !connector.secrets.includes(name)) {
+        throw new SecretAccessError(`Connector ${connector.id} did not declare a secret named "${String(name).slice(0, 64)}"`);
+      }
+      const v = await this.deps.vault.get(connector.id, name);
+      if (v === undefined) throw new SecretAccessError(`Secret ${connector.id}/${name} is not set: run \`krnl-connectors secret set ${connector.id} ${name}\``);
+      return v;
+    };
+  }
+
+  async runStream(lc: LoadedConnector, stream: string): Promise<RunResult> {
+    const def = lc.connector.streams?.[stream];
+    if (!def) throw new Error(`Connector ${lc.connector.id} has no stream "${stream}"`);
+    return this.execute(lc, stream, (ctx) => def.sync(ctx));
+  }
+
+  async runWebhookEvent(lc: LoadedConnector, endpointId: string, event: unknown): Promise<RunResult> {
+    const handler = lc.connector.webhooks?.[endpointId];
+    if (!handler) throw new Error(`Connector ${lc.connector.id} has no webhook "${endpointId}"`);
+    return this.execute(lc, `webhook:${endpointId}`, (ctx) => handler.handle(event, ctx));
+  }
+
+  private async execute(lc: LoadedConnector, stream: string, body: (ctx: SyncContext<unknown>) => Promise<void>): Promise<RunResult> {
+    const { state, sinks, redactor, clock } = this.deps;
+    const c = lc.connector;
+    const now = clock.now();
+    const log = this.deps.logger.child({ connector: c.id, stream });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('The run took too long')), this.deps.runTimeoutMs ?? 10 * 60_000);
+    timer.unref?.();
+    const staged = new Map<string, unknown>();
+    const pending = new Set<Promise<unknown>>();
+    const track = <T>(p: Promise<T>): Promise<T> => {
+      pending.add(p);
+      p.catch(() => {});
+      return p;
+    };
+
+    const cursor: CursorStore = {
+      async get<T>(key = DEFAULT_CURSOR) {
+        if (staged.has(key)) return structuredClone(staged.get(key)) as T;
+        return state.getCursor<T>(c.id, stream, key);
+      },
+      set<T>(value: T, key = DEFAULT_CURSOR) {
+        staged.set(key, structuredClone(value));
+      },
+    };
+
+    const ctx: SyncContext<unknown> = {
+      config: lc.config,
+      now,
+      signal: controller.signal,
+      lastSuccessAt: state.getRun(c.id, stream).lastSuccessAt,
+      secret: this.secretFor(c),
+      fetch: createEgressFetch({
+        hosts: c.hosts,
+        redactor,
+        signal: controller.signal,
+        allowLoopbackHttp: this.deps.egress?.allowLoopbackHttp,
+        fetchImpl: this.deps.egress?.fetchImpl,
+        timeoutMs: this.deps.egress?.timeoutMs,
+        sleep: this.deps.egress?.sleep,
+        random: this.deps.random,
+      }),
+      cursor,
+      rows: (target: string) => ({
+        upsert: (rows: Array<{ key: string } & Record<string, Cell>>) => track(sinks.upsert(target, rows, controller.signal)),
+      }),
+      query: (target: string, q?: RowQuery): Promise<Row[]> => track(sinks.query(target, q, controller.signal)),
+      alert: { emit: (a: Alert) => track(sinks.emitAlert(a, now, controller.signal)) },
+      log: (msg, data) => log.log('info', msg, data),
+    };
+
+    try {
+      await body(ctx);
+      // A connector that forgot to await still has its writes counted before anything commits.
+      const settled = await Promise.allSettled([...pending]);
+      const failed = settled.find((s) => s.status === 'rejected') as PromiseRejectedResult | undefined;
+      if (failed) throw failed.reason;
+      try {
+        this.deps.faults?.beforeCommit?.(c.id, stream);
+      } catch (e) {
+        throw new Crash(e);
+      }
+      state.commitSuccess(c.id, stream, staged, now);
+      log.log('info', 'Run finished');
+      return { connector: c.id, stream, ok: true, consecutiveFailures: 0 };
+    } catch (e) {
+      if (e instanceof Crash) throw redactor.scrubError(e.cause);
+      const err = redactor.scrubError(e);
+      const prior = state.getRun(c.id, stream).consecutiveFailures;
+      const next = new Date(now.getTime() + backoffMs(prior, RETRY_BASE_MS, RETRY_CAP_MS, this.deps.random));
+      const failures = state.recordFailure(c.id, stream, now, `${err.name}: ${err.message}`, next);
+      log.log('error', 'Run failed', { error: err.message, failures, retryAt: next.toISOString() });
+      if (failures >= HEALTH_AFTER_FAILURES) await this.healthAlert(c.id, stream, failures, err.message, now);
+      return { connector: c.id, stream, ok: false, error: err.message, consecutiveFailures: failures };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async healthAlert(connector: string, stream: string, failures: number, error: string, now: Date): Promise<void> {
+    try {
+      await this.deps.sinks.emitAlert(
+        {
+          key: `health:${connector}:${dayIn(now, 'UTC')}`,
+          title: `Connector ${connector} is failing`,
+          body: `${connector}/${stream} has failed ${failures} times in a row. Last error: ${error}`,
+          severity: 'warn',
+        },
+        now,
+      );
+    } catch (e) {
+      this.deps.logger.log('warn', 'Could not post the health alert', { connector, error: this.deps.redactor.message(e) });
+    }
+  }
+}

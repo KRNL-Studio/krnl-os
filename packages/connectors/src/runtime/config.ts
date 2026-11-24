@@ -1,0 +1,65 @@
+// The sidecar's configuration: `<dataDir>/connectors/<workspaceId>/config.json` (0600). It holds no
+// secret — the workspace key lives in the vault as `krnl/workspace-key`.
+
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ensurePrivateDir, workspaceDir, writeFileAtomic } from './fs-secure.js';
+
+export const WORKSPACE_KEY_REF = { connector: 'krnl', name: 'workspace-key' } as const;
+/** No connector may use this id: its vault namespace holds the sidecar's own credentials. */
+export const RESERVED_CONNECTOR_ID = 'krnl';
+
+export interface ConnectorEntry {
+  enabled?: boolean;
+  config?: unknown;
+}
+
+export interface SidecarConfig {
+  workspaceId: string;
+  krnlUrl: string;
+  agent?: string;
+  /** Who burn alerts are addressed to (a member handle). */
+  owner?: string;
+  project?: string;
+  alertsChannel?: string;
+  template?: string;
+  /** Explicit database ids by target; otherwise burn-tracker@v1 is installed (idempotently). */
+  targets?: Record<string, string>;
+  connectors: Record<string, ConnectorEntry>;
+  webhook?: { host?: string; port?: number; maxBodyBytes?: number };
+  admin?: { port?: number; secretsWrite?: boolean };
+  /** Plain HTTP to loopback hosts from connectors — tests and explicit local setups only. */
+  allowLoopbackHttp?: boolean;
+}
+
+export function parseConfig(raw: unknown): SidecarConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Config must be an object');
+  const c = raw as Record<string, unknown>;
+  if (typeof c.workspaceId !== 'string') throw new Error('Config needs a workspaceId');
+  if (typeof c.krnlUrl !== 'string') throw new Error('Config needs a krnlUrl');
+  const connectors = (c.connectors ?? {}) as Record<string, ConnectorEntry>;
+  if (typeof connectors !== 'object' || Array.isArray(connectors)) throw new Error('connectors must be an object');
+  if (RESERVED_CONNECTOR_ID in connectors) throw new Error(`"${RESERVED_CONNECTOR_ID}" is not a connector id`);
+  const port = (v: unknown, what: string) => {
+    if (v === undefined) return;
+    if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 65535) throw new Error(`${what} must be a port number`);
+  };
+  port((c.webhook as Record<string, unknown> | undefined)?.port, 'webhook.port');
+  port((c.admin as Record<string, unknown> | undefined)?.port, 'admin.port');
+  return { ...(c as unknown as SidecarConfig), connectors };
+}
+
+export const configPath = (dataDir: string, workspaceId: string) => join(workspaceDir(dataDir, workspaceId), 'config.json');
+
+export function loadConfig(dataDir: string, workspaceId: string): SidecarConfig {
+  const path = configPath(dataDir, workspaceId);
+  if (!existsSync(path)) throw new Error(`Workspace ${workspaceId} is not linked: run \`krnl-connectors link\``);
+  const cfg = parseConfig(JSON.parse(readFileSync(path, 'utf8')));
+  if (cfg.workspaceId !== workspaceId) throw new Error('The config belongs to another workspace');
+  return cfg;
+}
+
+export function saveConfig(dataDir: string, cfg: SidecarConfig): void {
+  ensurePrivateDir(workspaceDir(dataDir, cfg.workspaceId));
+  writeFileAtomic(configPath(dataDir, cfg.workspaceId), JSON.stringify(parseConfig(cfg), null, 2) + '\n', 0o600);
+}

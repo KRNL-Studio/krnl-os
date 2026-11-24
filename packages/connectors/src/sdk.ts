@@ -1,0 +1,100 @@
+// @krnl/connectors/sdk — the contract a connector is written against.
+//
+// This module has no runtime dependencies and imports nothing: a connector can depend on it alone.
+// Everything a connector may touch arrives through its SyncContext, so the sidecar decides what a
+// connector can reach (its declared hosts), which secrets it can read (its declared names), and when
+// its progress counts (cursors commit only after every row and alert it wrote was acknowledged).
+
+/** Milliseconds, or a string such as `'30s'`, `'15m'`, `'6h'` or `'1d'`. */
+export type Duration = number | `${number}${'s' | 'm' | 'h' | 'd'}`;
+
+/** A value a connector can write into a database column. */
+export type Cell = string | number | boolean | null | string[];
+
+/** A database row as a connector reads it: its id, and its values by column name. */
+export type Row = { id: string; [prop: string]: unknown };
+
+export type RowQuery = {
+  /** Keep only rows whose column equals the value (or one of the values, for an array). */
+  filter?: Record<string, unknown>;
+  limit?: number;
+  cursor?: string | null;
+};
+
+/** A webhook request exactly as it arrived; `rawBody` holds the bytes the sender signed. */
+export interface RawRequest {
+  method: string;
+  path: string;
+  headers: Record<string, string | undefined>;
+  rawBody: Buffer;
+}
+
+export interface Stream<Cfg> {
+  every: Duration;
+  /** Also run when the machine wakes from sleep, even before `every` has passed. */
+  onWake?: boolean;
+  sync(ctx: SyncContext<Cfg>): Promise<void>;
+}
+
+export interface Connector<Cfg = unknown> {
+  id: string;
+  /** The only secret names `ctx.secret()` will return; any other name throws. */
+  secrets: readonly string[];
+  /** The only hosts `ctx.fetch()` will reach, over HTTPS; redirects elsewhere are refused. */
+  hosts: readonly string[];
+  /** Validates the connector's configuration, throwing on anything it cannot use. */
+  config(input: unknown): Cfg;
+  streams?: Record<string, Stream<Cfg>>;
+  /** Webhook handlers by endpoint id: requests to `POST /hooks/<endpointId>` reach them. */
+  webhooks?: Record<string, WebhookHandler<Cfg>>;
+}
+
+export interface SyncContext<Cfg> {
+  config: Cfg;
+  now: Date;
+  signal: AbortSignal;
+  /** When this stream (or webhook endpoint) last finished cleanly, or null if it never has. */
+  lastSuccessAt: Date | null;
+  secret(name: string): Promise<string>;
+  fetch: typeof fetch;
+  cursor: CursorStore;
+  /** Idempotent writes to a target database, keyed by each row's `key`. */
+  rows(target: string): IdempotentUpsert;
+  query(target: string, q?: RowQuery): Promise<Row[]>;
+  alert: AlertEmitter;
+  log(msg: string, data?: Record<string, unknown>): void;
+}
+
+export interface CursorStore {
+  get<T>(key?: string): Promise<T | undefined>;
+  /** Staged in memory; committed only after every upsert and alert of this run was acknowledged. */
+  set<T>(value: T, key?: string): void;
+}
+
+export interface IdempotentUpsert {
+  upsert(rows: Array<{ key: string } & Record<string, Cell>>): Promise<{ created: number; updated: number }>;
+}
+
+export type Severity = 'info' | 'warn' | 'critical';
+
+export interface Alert {
+  /** Stable identity: the same key never posts twice. */
+  key: string;
+  title: string;
+  body: string;
+  severity: Severity;
+}
+
+export interface AlertEmitter {
+  emit(a: Alert): Promise<{ created: boolean }>;
+}
+
+export interface WebhookHandler<Cfg> {
+  /** Checks the signature over `req.rawBody`. Return false (or throw) to answer 401. */
+  verify(req: RawRequest, secret: (name: string) => Promise<string>): Promise<boolean>;
+  /** A stable id for the delivery, so a redelivery is recognised and ignored. */
+  eventId(req: RawRequest): string;
+  handle(event: unknown, ctx: SyncContext<Cfg>): Promise<void>;
+}
+
+export const defineConnector = <C>(c: Connector<C>): Connector<C> => c;

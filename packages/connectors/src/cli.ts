@@ -1,0 +1,270 @@
+// krnl-connectors — the sidecar's command line.
+//
+//   link --workspace <id> --url <krnl url> [--owner <handle>] [--project <name>] [--config <file.json>]
+//        The workspace key is read from stdin (or typed, hidden). It is never an argument.
+//   secret set <connector> <name>   The value is read from stdin (or typed, hidden), never argv.
+//   run                             Scheduler + webhook and admin listeners, until SIGINT/SIGTERM.
+//   sync --once                     Every stream once, now; exit 1 if any failed.
+//   status                          Health and which secrets are set (never their values).
+//
+// Common: --data-dir <dir> (or KRNL_CONNECTORS_DATA_DIR, default ~/.krnl), --workspace <id> (or
+// KRNL_WORKSPACE_ID). The vault key comes from KRNL_CONNECTORS_KEY_FILE, CREDENTIALS_DIRECTORY or
+// KRNL_CONNECTORS_KEY_HEX.
+
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { builtinConnectors, type ConnectorFactory } from './connectors/index.js';
+import { configPath, loadConfig, saveConfig, parseConfig, WORKSPACE_KEY_REF, type SidecarConfig } from './runtime/config.js';
+import { resolveKeyProvider, type KeyProvider } from './runtime/keys.js';
+import { agentEndpoint } from './runtime/krnl-client.js';
+import { Redactor } from './runtime/redact.js';
+import { Sidecar, type SidecarOptions } from './runtime/sidecar.js';
+import { Vault } from './runtime/vault.js';
+
+export interface CliIO {
+  stdin: NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?(mode: boolean): unknown };
+  stdout: { write(s: string): unknown };
+  stderr: { write(s: string): unknown };
+  env: NodeJS.ProcessEnv;
+  keyProvider?: KeyProvider;
+  registry?: readonly ConnectorFactory[];
+  sidecar?: Partial<SidecarOptions>;
+  /** Resolves when `run` should stop. Defaults to SIGINT/SIGTERM. */
+  untilStopped?: () => Promise<void>;
+}
+
+class UsageError extends Error {}
+
+const MAX_SECRET = 16 * 1024;
+const BOOLEAN_FLAGS = new Set(['once', 'help']);
+const VALUE_FLAGS = new Set(['data-dir', 'workspace', 'url', 'owner', 'project', 'config']);
+
+function parseArgs(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
+  const positional: string[] = [];
+  const flags = new Map<string, string | true>();
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === '--') {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (!a.startsWith('--')) {
+      positional.push(a);
+      continue;
+    }
+    const [name, inline] = a.slice(2).split(/=(.*)/s, 2) as [string, string | undefined];
+    if (BOOLEAN_FLAGS.has(name)) {
+      if (inline !== undefined) throw new UsageError(`--${name} takes no value`);
+      flags.set(name, true);
+    } else if (VALUE_FLAGS.has(name)) {
+      const v = inline ?? argv[++i];
+      if (v === undefined) throw new UsageError(`--${name} needs a value`);
+      flags.set(name, v);
+    } else {
+      // Unknown flags are refused rather than ignored — never echoed, as one may hold a secret.
+      throw new UsageError(`Unknown option --${name.replace(/[^A-Za-z0-9-]/g, '').slice(0, 32)}`);
+    }
+  }
+  return { positional, flags };
+}
+
+/** Reads one secret: hidden typing on a terminal, otherwise all of stdin (one trailing newline dropped). */
+export async function readSecret(io: CliIO, prompt: string): Promise<string> {
+  const { stdin } = io;
+  let value: string;
+  if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
+    io.stderr.write(prompt);
+    value = await new Promise<string>((resolve, reject) => {
+      let buf = '';
+      stdin.setRawMode!(true);
+      stdin.resume();
+      const done = (err?: Error) => {
+        stdin.setRawMode!(false);
+        stdin.pause();
+        stdin.removeListener('data', onData);
+        io.stderr.write('\n');
+        if (err) reject(err);
+        else resolve(buf);
+      };
+      const onData = (chunk: Buffer | string) => {
+        for (const ch of chunk.toString('utf8')) {
+          if (ch === '\r' || ch === '\n' || ch === '\u0004') return done();
+          if (ch === '\u0003') return done(new UsageError('Cancelled'));
+          if (ch === '\u007f' || ch === '\b') buf = buf.slice(0, -1);
+          else buf += ch;
+          if (buf.length > MAX_SECRET) return done(new UsageError('That value is too long'));
+        }
+      };
+      stdin.on('data', onData);
+    });
+  } else {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const c of stdin as AsyncIterable<Buffer | string>) {
+      const b = typeof c === 'string' ? Buffer.from(c) : c;
+      size += b.length;
+      if (size > MAX_SECRET) throw new UsageError('That value is too long');
+      chunks.push(b);
+    }
+    value = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+  }
+  if (!value) throw new UsageError('No value was given on stdin');
+  if (/[\r\n]/.test(value)) throw new UsageError('A secret must be a single line');
+  return value;
+}
+
+function where(flags: Map<string, string | true>, env: NodeJS.ProcessEnv): { dataDir: string; workspaceId: string } {
+  const dataDir = (flags.get('data-dir') as string | undefined) ?? env.KRNL_CONNECTORS_DATA_DIR ?? join(homedir(), '.krnl');
+  const workspaceId = (flags.get('workspace') as string | undefined) ?? env.KRNL_WORKSPACE_ID;
+  if (!workspaceId) throw new UsageError('Which workspace? Pass --workspace <id> or set KRNL_WORKSPACE_ID');
+  return { dataDir, workspaceId };
+}
+
+const keyOf = (io: CliIO) => io.keyProvider ?? resolveKeyProvider(io.env);
+
+async function openSidecar(io: CliIO, dataDir: string, workspaceId: string): Promise<Sidecar> {
+  return Sidecar.open({
+    dataDir,
+    config: loadConfig(dataDir, workspaceId),
+    keyProvider: keyOf(io),
+    registry: io.registry,
+    logSink: (line) => void io.stderr.write(line + '\n'),
+    ...io.sidecar,
+  });
+}
+
+const USAGE = `Usage: krnl-connectors <command> [--data-dir <dir>] [--workspace <id>]
+  link --url <krnl url> [--owner <handle>] [--project <name>] [--config <file.json>]   (workspace key on stdin)
+  secret set <connector> <name>                                                       (value on stdin)
+  run
+  sync --once
+  status
+`;
+
+export async function main(argv: string[], io: CliIO): Promise<number> {
+  try {
+    const { positional, flags } = parseArgs(argv);
+    const [cmd, ...rest] = positional;
+    if (!cmd || flags.has('help')) {
+      io.stdout.write(USAGE);
+      return cmd ? 0 : 2;
+    }
+    switch (cmd) {
+      case 'link':
+        return await link(rest, flags, io);
+      case 'secret':
+        return await secret(rest, flags, io);
+      case 'run':
+        return await run(rest, flags, io);
+      case 'sync':
+        return await sync(rest, flags, io);
+      case 'status':
+        return await status(rest, flags, io);
+      default:
+        throw new UsageError(`Unknown command "${cmd.replace(/[^A-Za-z0-9-]/g, '').slice(0, 32)}"`);
+    }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    io.stderr.write(`krnl-connectors: ${message}\n`);
+    if (e instanceof UsageError) {
+      io.stderr.write(USAGE);
+      return 2;
+    }
+    return 1;
+  }
+}
+
+async function link(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
+  if (rest.length) throw new UsageError('link takes no arguments: the workspace key is read from stdin');
+  const { dataDir, workspaceId } = where(flags, io.env);
+  const url = flags.get('url') as string | undefined;
+  const existing: Partial<SidecarConfig> = existsSync(configPath(dataDir, workspaceId)) ? loadConfig(dataDir, workspaceId) : {};
+  const extra = flags.get('config') ? (JSON.parse(readFileSync(flags.get('config') as string, 'utf8')) as Partial<SidecarConfig>) : {};
+  const krnlUrl = url ?? extra.krnlUrl ?? existing.krnlUrl;
+  if (!krnlUrl) throw new UsageError('link needs --url <krnl url>');
+  agentEndpoint(krnlUrl);
+  const cfg = parseConfig({
+    connectors: { github: { enabled: false }, 'burn-alerts': {} },
+    ...existing,
+    ...extra,
+    workspaceId,
+    krnlUrl,
+    ...(flags.get('owner') ? { owner: flags.get('owner') } : {}),
+    ...(flags.get('project') ? { project: flags.get('project') } : {}),
+  });
+  const vault = await Vault.open({ dataDir, workspaceId, keyProvider: keyOf(io), redactor: new Redactor() });
+  const key = await readSecret(io, 'Workspace key: ');
+  await vault.set(WORKSPACE_KEY_REF.connector, WORKSPACE_KEY_REF.name, key);
+  saveConfig(dataDir, cfg);
+  io.stdout.write(`Linked workspace ${workspaceId} to ${new URL(krnlUrl).origin}\n`);
+  return 0;
+}
+
+async function secret(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
+  const [sub, connector, name, ...extra] = rest;
+  if (sub !== 'set') throw new UsageError('Usage: secret set <connector> <name>');
+  if (extra.length) throw new UsageError('Secret values are read from stdin, never from the command line');
+  if (!connector || !name) throw new UsageError('Usage: secret set <connector> <name>');
+  const { dataDir, workspaceId } = where(flags, io.env);
+  const cfg = existsSync(configPath(dataDir, workspaceId)) ? loadConfig(dataDir, workspaceId) : null;
+  const factory = (io.registry ?? builtinConnectors).find((f) => f.id === connector);
+  if (!factory) throw new UsageError(`Unknown connector "${connector.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)}"`);
+  const declared = factory.create(cfg?.connectors[connector]?.config).secrets;
+  if (!declared.includes(name)) {
+    throw new UsageError(`Connector ${connector} has no secret named "${name.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)}"${declared.length ? ` (it has: ${declared.join(', ')})` : ''}`);
+  }
+  const vault = await Vault.open({ dataDir, workspaceId, keyProvider: keyOf(io), redactor: new Redactor() });
+  const value = await readSecret(io, `${connector}/${name}: `);
+  await vault.set(connector, name, value);
+  io.stdout.write(`Stored ${connector}/${name}\n`);
+  return 0;
+}
+
+async function run(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
+  if (rest.length) throw new UsageError('run takes no arguments');
+  const { dataDir, workspaceId } = where(flags, io.env);
+  const sidecar = await openSidecar(io, dataDir, workspaceId);
+  const { webhook, admin } = await sidecar.start();
+  io.stdout.write(`Webhooks on ${webhook.address}:${webhook.port}, admin on 127.0.0.1:${admin.port}\n`);
+  await (io.untilStopped ?? signalled)();
+  await sidecar.close();
+  return 0;
+}
+
+function signalled(): Promise<void> {
+  return new Promise((resolve) => {
+    const stop = () => {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+      resolve();
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  });
+}
+
+async function sync(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
+  if (rest.length || !flags.has('once')) throw new UsageError('Usage: sync --once');
+  const { dataDir, workspaceId } = where(flags, io.env);
+  const sidecar = await openSidecar(io, dataDir, workspaceId);
+  try {
+    const results = await sidecar.syncOnce();
+    io.stdout.write(JSON.stringify(results, null, 2) + '\n');
+    return results.every((r) => r.ok) ? 0 : 1;
+  } finally {
+    await sidecar.close();
+  }
+}
+
+async function status(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
+  if (rest.length) throw new UsageError('status takes no arguments');
+  const { dataDir, workspaceId } = where(flags, io.env);
+  const sidecar = await openSidecar(io, dataDir, workspaceId);
+  try {
+    io.stdout.write(JSON.stringify(sidecar.status(), null, 2) + '\n');
+    return 0;
+  } finally {
+    await sidecar.close();
+  }
+}
