@@ -258,18 +258,20 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
 /// and recovers its original install name (`None` for the default install, `Some(prefix)` for a named
 /// copy, encoded in the prefixed widget slug `"{prefix}-{base}"`).
 ///
-/// Requires structural, widget, and page-spec provenance:
-/// 1. `template.source` is absent and `built_in(template.id)` exists;
-/// 2. `template.databases` refs match the built-in bundle's database refs in order with valid ids;
-/// 3. `template.widgets` match the built-in bundle's widgets (same count, slug is `base` or
-///    `"{prefix}-{base}"` with one consistent valid slug `prefix`, each widget is in `workspace`, and
-///    its creation-time `htmlBundle` matches the built-in bundle — using `original_field` when synced,
-///    or requiring `htmlBundle` equality when the widget is unedited at `version <= 1` so normal
-///    `save_widget` edits on a genuine install never strip its built-in provenance);
-/// 4. the page's creation-time `spec` (`original_field` when synced, else current `spec`) equals the
-///    built-in bundle's bound page spec for those databases and widgets, so a Phase 2B custom bundle
-///    that copied the built-in databases and widget with a different page spec is never overwritten.
-fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) -> AppResult<Option<Option<String>>> {
+/// When `strict` is `true` (authorizing an in-place upgrade or built-in replay), requires positive
+/// creation evidence (`created_field`) or an exact live match for full database property definitions
+/// (including `settings`), widget `manifest`, widget `htmlBundle`, and page `spec` — never relying on
+/// `version > 1` heuristics on a baseline-only replica to overwrite a potentially custom bundle.
+/// When `strict` is `false` (install-key resolution for listing/ownership), allows an edited widget's
+/// HTML on a baseline-only replica while its manifest, title, description, database projection, and
+/// page spec still match the shipped built-in.
+fn phase2b_builtin_install(
+    r: &Read,
+    workspace: &str,
+    page_id: &str,
+    t: &Value,
+    strict: bool,
+) -> AppResult<Option<Option<String>>> {
     if t.get("source").is_some() {
         return Ok(None);
     }
@@ -296,15 +298,17 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
         if hr != wr || !krnl_core::id::is_id_of(db_id, Table::Databases) {
             return Ok(None);
         }
-        if let Some(db_ws) = r.get_field(Table::Databases, db_id, "workspaceId").map_err(AppError::Internal)? {
-            if db_ws.as_str() != Some(workspace) {
+        let db_ws = r.get_field(Table::Databases, db_id, "workspaceId").map_err(AppError::Internal)?;
+        if let Some(ws) = &db_ws {
+            if ws.as_str() != Some(workspace) {
                 return Ok(None);
             }
         }
         // Phase 2B (`907d129a`) always recorded each database's creation-time `name` and
         // `properties` (`[{id, name, type}]`) in `template.databases`. Verify that immutable
-        // creation-time schema matches the built-in bundle (and also check `created_field` on the
-        // database row when true creation history exists, covering property `settings` too).
+        // creation-time schema matches the built-in bundle, and also verify full property
+        // definitions (including `settings`) via `created_field` when creation history exists or
+        // against the live database when authorizing an upgrade on a baseline-only replica.
         if h.get("name") != w.get("name") {
             return Ok(None);
         }
@@ -321,10 +325,19 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
         if *have_props != want_props {
             return Ok(None);
         }
-        if let Some(orig_props) = r.created_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
-            if Some(&orig_props) != w.get("properties") {
-                return Ok(None);
+        match r.created_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
+            Some(orig_props) => {
+                if Some(&orig_props) != w.get("properties") {
+                    return Ok(None);
+                }
             }
+            None if strict && db_ws.is_some() => {
+                let live_props = r.get_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?;
+                if live_props.as_ref() != w.get("properties") {
+                    return Ok(None);
+                }
+            }
+            None => {}
         }
         refs.insert(hr.to_owned(), db_id.to_owned());
     }
@@ -385,9 +398,10 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
             return Ok(None);
         }
         // Verify widget HTML against true creation history (`created_field`, never a post-edit v2
-        // `Baseline` snapshot). On a baseline-only replica where the widget was edited (`version > 1`)
-        // before the snapshot, allow an HTML edit only while the widget's manifest, title, and
-        // description still match the shipped built-in widget.
+        // `Baseline` snapshot). When `strict` (authorizing an upgrade), require positive creation
+        // evidence or an exact live match — never letting an unverified baseline-only HTML edit
+        // qualify a custom bundle for upgrade. When `!strict` (install-key resolution only), allow an
+        // edited widget's HTML while its manifest, title, and description match the built-in widget.
         let html_ok = match r.created_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
             Some(orig) => orig.as_str() == Some(want_html),
             None => {
@@ -398,6 +412,8 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
                         .unwrap_or(false)
                 {
                     true
+                } else if strict {
+                    false
                 } else {
                     let edited = r
                         .get_field(Table::UiWidgets, wid, "version")
@@ -457,14 +473,21 @@ fn phase2b_builtin_install(r: &Read, workspace: &str, page_id: &str, t: &Value) 
 }
 
 /// Effective `(source, install_name)` of a template record, verifying provenance for Phase 2B
-/// (`907d129a`) records that omitted `source` and `install`.
-fn record_provenance(r: &Read, workspace: &str, page_id: &str, t: &Value) -> AppResult<(&'static str, Option<String>)> {
+/// (`907d129a`) records that omitted `source` and `install`. Pass `strict = true` when authorizing an
+/// in-place upgrade or built-in replay; pass `strict = false` for install-key resolution.
+fn record_provenance(
+    r: &Read,
+    workspace: &str,
+    page_id: &str,
+    t: &Value,
+    strict: bool,
+) -> AppResult<(&'static str, Option<String>)> {
     if let Some(s) = t.get("source").and_then(Value::as_str) {
         let src = if s == "builtin" { "builtin" } else { "custom" };
         let inst = t.get("install").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_owned);
         return Ok((src, inst));
     }
-    if let Some(inst) = phase2b_builtin_install(r, workspace, page_id, t)? {
+    if let Some(inst) = phase2b_builtin_install(r, workspace, page_id, t, strict)? {
         return Ok(("builtin", inst));
     }
     Ok(("custom", t.get("install").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_owned)))
@@ -525,7 +548,7 @@ fn resolve_page_install_key(
     cache: &mut std::collections::HashMap<String, Option<String>>,
 ) -> AppResult<Option<String>> {
     if let Some(t) = template.filter(|t| t.is_object()) {
-        let (src, inst) = record_provenance(r, workspace, page_id, t)?;
+        let (src, inst) = record_provenance(r, workspace, page_id, t, false)?;
         if src == "builtin" {
             if let Some(name) = inst {
                 return Ok(Some(name));
@@ -561,13 +584,6 @@ fn resolve_page_install_key(
         }
     }
     let tid = t.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
-    if let Some(tid) = tid {
-        if let Some(bundle) = built_in(tid) {
-            if let Some(slug) = bundle.pointer("/pages/0/slug").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                return Ok(Some(slug.to_owned()));
-            }
-        }
-    }
     // Legacy custom install with `install: null`: recover the first page's original creation slug from
     // the sync journal first (immutable across renames), else its current slug if unsynced.
     let first_page_id = t.pointer("/pages/0").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(page_id);
@@ -850,7 +866,7 @@ fn legacy_default_install_pages(
         for row in rows {
             let (id, tpl_json) = row.map_err(|e| AppError::Internal(e.into()))?;
             let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
-            let (src, inst) = record_provenance(r, workspace, &id, &tpl)?;
+            let (src, inst) = record_provenance(r, workspace, &id, &tpl, true)?;
             if inst.is_some() || src != source {
                 continue;
             }
@@ -991,7 +1007,7 @@ fn replay(
     let key_matches = legacy_default_custom
         || page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
     let workspace = str_of(page, "workspaceId");
-    let (src, inst) = record_provenance(w, workspace, str_of(page, "_id"), record)?;
+    let (src, inst) = record_provenance(w, workspace, str_of(page, "_id"), record, true)?;
     let legacy_p2b = record.get("source").is_none() && src == "builtin";
     let source_ok = Some(src) == wanted.get("source").and_then(Value::as_str);
     let digest_ok = (legacy_p2b && record.get("digest").is_none())
@@ -1332,7 +1348,7 @@ fn upgradable(
     };
     let Ok(old_version) = old_version.parse::<f64>() else { return Ok(None) };
     let workspace = str_of(page, "workspaceId");
-    let (src, inst) = record_provenance(r, workspace, str_of(page, "_id"), record)?;
+    let (src, inst) = record_provenance(r, workspace, str_of(page, "_id"), record, true)?;
     let legacy_p2b = record.get("source").is_none() && src == "builtin";
     let source_ok = src == "builtin";
     let place_val = |k: &str| {

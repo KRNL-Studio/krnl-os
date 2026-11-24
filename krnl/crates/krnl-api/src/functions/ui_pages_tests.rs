@@ -2358,9 +2358,11 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
                 Ok(())
             })
             .unwrap();
-        // Round 20 P2-2: A subsequent local edit on the baseline-only replica writes to legacy `ops`
-        // without a `_creationTime` row; `created_field` must ignore that post-baseline patch so
-        // `burn-q2` keeps resolving and upgrading in place.
+        // Round 20 P2-2 + Round 21 P1-1: A subsequent local edit on the baseline-only replica writes
+        // to legacy `ops` without a `_creationTime` row; `created_field` ignores that post-baseline
+        // patch, so `burn-q2` STILL resolves under `"burn-q2"` in `ui_page_list` (install-key
+        // recovery), while `template_install("burn-tracker@v2", slug: "burn-q2")` refuses to blindly
+        // overwrite the page spec without positive creation evidence for the modified widget HTML.
         let rep_edited_again = "<div>Edited again locally on baseline replica</div>";
         f6.agent(
             "ui_widget_save",
@@ -2376,17 +2378,24 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             f6.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-q2" }));
         assert_eq!(rep_listed["pages"].as_array().unwrap().len(), 1);
         assert_eq!(rep_listed["pages"][0]["_id"], rep_page);
-        let rep_up =
-            f6.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB", "slug": "burn-q2" }));
-        assert_eq!((&rep_up["installed"], &rep_up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
-        assert_eq!(rep_up["pages"][0]["id"], rep_page);
-        assert_eq!(rep_up["widgets"][0]["id"], rep_wid);
+        let rep_orig_spec = f6.agent("ui_page_get", json!({ "page": rep_page }))["spec"].clone();
+        let rep_err =
+            f6.w.call(
+                &f6.key,
+                BOT,
+                "template_install",
+                json!({ "template": "burn-tracker@v2", "project": "KOB", "slug": "burn-q2" }),
+            )
+            .unwrap_err();
+        assert_eq!(code_and_message(rep_err).0, "conflict");
+        assert_eq!(f6.agent("ui_page_get", json!({ "page": rep_page }))["spec"], rep_orig_spec);
         assert_eq!(f6.agent("ui_widget_get", json!({ "widget": rep_wid }))["htmlBundle"], rep_edited_again);
 
-        // 7. Round 20 P1: On a baseline-only replica, a Phase 2B custom `burn-tracker@v1` bundle
-        //    that kept the built-in DB schemas, page spec, and widget HTML, shipped a DIFFERENT
-        //    widget manifest, and reached `version: 2` via a title edit before the baseline snapshot
-        //    MUST NOT qualify as built-in or be overwritten by v2.
+        // 7. Round 20 P1 + Round 21 P1-1 & P1-2: On a baseline-only replica:
+        //    (a) a Phase 2B custom `burn-tracker@v1` with a different widget manifest + title edit (`v2`),
+        //    (b) a Phase 2B custom `burn-tracker@v1` differing ONLY in widget HTML (`v2`, shipped manifest/title/desc),
+        //    (c) a Phase 2B custom `burn-tracker@v1` differing ONLY in `p_amount.settings.currency`
+        //    MUST ALL be refused with `conflict` and NEVER overwritten by v2.
         let f7 = Fixture::new("ui-template-p2b-custom-manifest-v2-replica");
         let cm = f7.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
         let cm_page = cm["pages"][0]["id"].as_str().unwrap().to_owned();
@@ -2452,7 +2461,86 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
                 .unwrap_err();
         assert_eq!(code_and_message(err7).0, "conflict");
         assert_eq!(f7.agent("ui_page_get", json!({ "page": cm_page }))["spec"], cm_orig_spec);
+
+        // 7b. Round 21 P1-2: Baseline-only Phase 2B custom `burn-tracker@v1` differing ONLY in
+        //     `p_amount.settings.currency` (same `{id, name, type}` projection) is refused.
+        let f7b = Fixture::new("ui-template-p2b-custom-currency-replica");
+        let cc = f7b.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let cc_page = cc["pages"][0]["id"].as_str().unwrap().to_owned();
+        let cc_exp = by_ref(&cc, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+        let cc_wid = cc["widgets"][0]["id"].as_str().unwrap().to_owned();
+        let mut cc_db_doc = f7b.w.app.store.read(|r| r.get(Table::Databases, &cc_exp)).unwrap().unwrap();
+        for p in cc_db_doc["properties"].as_array_mut().unwrap() {
+            if p["id"] == "p_amount" {
+                p["settings"]["currency"] = json!("$");
+            }
+        }
+        let p2b_cc_record = json!({
+            "id": "burn-tracker@v1",
+            "installKey": "burn-tracker",
+            "databases": cc["databases"],
+            "widgets": [{ "slug": "burn-runway-gauge", "id": cc_wid, "version": 1 }]
+        });
+        let cc_orig_spec = f7b.agent("ui_page_get", json!({ "page": cc_page }))["spec"].clone();
+        f7b.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from ops where id in (?1, ?2, ?3)", (&cc_exp, &cc_wid, &cc_page))?;
+                w.conn().execute(
+                    "update databases set doc = json_set(doc, '$.properties', json(?1)) where id = ?2",
+                    (cc_db_doc["properties"].to_string(), &cc_exp),
+                )?;
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                    (p2b_cc_record.to_string(), &cc_page),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err7b = f7b
+            .w
+            .call(&f7b.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err7b).0, "conflict");
+        assert_eq!(f7b.agent("ui_page_get", json!({ "page": cc_page }))["spec"], cc_orig_spec);
     }
+
+    // 9. Round 21 P2-3: A keyless rematerialized Phase 2B custom `burn-tracker@v1` bundle with
+    //    first-page slug `quarterly-budget` resolves to `"quarterly-budget"` (NEVER `"burn-tracker"`),
+    //    so a default built-in `burn-tracker@v2` install succeeds beside it without conflict.
+    let f9 = Fixture::new("ui-template-p2b-keyless-custom-no-block");
+    let custom_q_spec = json!({
+        "specVersion": 1, "id": "quarterly_budget", "title": "Quarterly Budget",
+        "root": { "type": "stack", "id": "root", "children": [] }
+    });
+    let q_page = f9.agent(
+        "ui_page_create",
+        json!({ "project": "KOB", "slug": "quarterly-budget", "title": "Quarterly Budget", "spec": custom_q_spec }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2b_q_record = json!({ "id": "burn-tracker@v1", "databases": [], "widgets": [] });
+    f9.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_remove(json_set(doc, '$.template', json(?1)), '$.installKey') where id = ?2",
+                (p2b_q_record.to_string(), &q_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let default_ok = f9.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(default_ok["installed"], true);
+    assert_ne!(default_ok["pages"][0]["id"], q_page);
+    let q_listed = f9.agent(
+        "ui_page_list",
+        json!({ "project": "KOB", "include_archived": true, "install_key": "quarterly-budget" }),
+    );
+    assert_eq!(q_listed["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(q_listed["pages"][0]["_id"], q_page);
 
     // 8. Round 20 P2-3: Permanently deleting a Phase 2B database must still report `"is no longer whole"`
     //    on `burn-tracker@v2` so `packages/connectors` can recover surviving DBs and recreate the missing one.
