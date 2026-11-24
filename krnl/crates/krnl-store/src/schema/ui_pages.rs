@@ -48,12 +48,22 @@ pub(super) static SCHEMA: Schema = Schema {
             "update uiPages set doc = json_remove(doc, '$.projectId', '$.folderId')",
             " where json_type(doc, '$.embeddedInDocId') = 'text'",
             " and (json_type(doc, '$.projectId') is not null or json_type(doc, '$.folderId') is not null);\n",
-            // An install made before then is named as it was made: its own name, or its first page's slug.
-            "update uiPages set doc = json_set(doc, '$.installKey', coalesce(json_extract(doc, '$.template.install'),",
-            " (select json_extract(p.doc, '$.slug') from uiPages p where p.id = json_extract(uiPages.doc, '$.template.pages[0]'))))",
-            " where json_type(doc, '$.template') = 'object' and json_type(doc, '$.installKey') is null",
-            " and coalesce(json_extract(doc, '$.template.install'),",
-            " (select json_extract(p.doc, '$.slug') from uiPages p where p.id = json_extract(uiPages.doc, '$.template.pages[0]'))) is not null;\n",
+            // An install made before then is named as it was made: its own name, its first page's slug,
+            // or (for Round 1 single-page records without `pages`/`install`) the page's own slug. Write
+            // both the indexed top-level `installKey` and nested `template.installKey` for replay.
+            "update uiPages set doc = json_set(doc, '$.installKey',",
+            " coalesce(json_extract(doc, '$.template.installKey'), json_extract(doc, '$.template.install'),",
+            " (select json_extract(p.doc, '$.slug') from uiPages p where p.id = json_extract(uiPages.doc, '$.template.pages[0]')),",
+            " json_extract(doc, '$.slug')),",
+            " '$.template.installKey',",
+            " coalesce(json_extract(doc, '$.template.installKey'), json_extract(doc, '$.template.install'),",
+            " (select json_extract(p.doc, '$.slug') from uiPages p where p.id = json_extract(uiPages.doc, '$.template.pages[0]')),",
+            " json_extract(doc, '$.slug')))",
+            " where json_type(doc, '$.template') = 'object'",
+            " and (json_type(doc, '$.installKey') is null or json_type(doc, '$.template.installKey') is null)",
+            " and coalesce(json_extract(doc, '$.template.installKey'), json_extract(doc, '$.template.install'),",
+            " (select json_extract(p.doc, '$.slug') from uiPages p where p.id = json_extract(uiPages.doc, '$.template.pages[0]')),",
+            " json_extract(doc, '$.slug')) is not null;\n",
         ),
     }],
     indexes: &[
@@ -99,7 +109,8 @@ mod tests {
     fn a_round_one_database_is_upgraded_by_the_new_migration() {
         let path = temp_db("ui-pages-upgrade");
         let key = [5u8; 32];
-        let (embedded, standalone, first, second, widget) = (
+        let (embedded, standalone, first, second, round1_install, widget) = (
+            new_id(Table::UiPages),
             new_id(Table::UiPages),
             new_id(Table::UiPages),
             new_id(Table::UiPages),
@@ -119,7 +130,8 @@ mod tests {
                 conn.execute("insert into migrations values (?1, 1.0)", [m.name]).unwrap();
             }
             let record = json!({ "id": "crm@v1", "install": null, "pages": [first, second] });
-            let rows: [(&str, &str, Value); 5] = [
+            let round1_record = json!({ "id": "burn-tracker@v1", "databases": [], "widgets": [] });
+            let rows: [(&str, &str, Value); 6] = [
                 (
                     "uiPages",
                     &embedded,
@@ -129,6 +141,11 @@ mod tests {
                 ("uiPages", &standalone, json!({ "workspaceId": ws, "projectId": project, "folderId": folder })),
                 ("uiPages", &first, json!({ "workspaceId": ws, "slug": "crm", "template": record })),
                 ("uiPages", &second, json!({ "workspaceId": ws, "slug": "crm-costs", "template": record })),
+                (
+                    "uiPages",
+                    &round1_install,
+                    json!({ "workspaceId": ws, "slug": "burn-tracker", "template": round1_record }),
+                ),
                 (
                     "uiWidgets",
                     &widget,
@@ -167,6 +184,20 @@ mod tests {
                 let mut want = vec![first.clone(), second.clone()];
                 want.sort();
                 assert_eq!(installed, want);
+                // Both row-level installKey and nested template.installKey are populated,
+                // including for Round 1 records that lacked `template.install` and `template.pages`.
+                let first_doc = r.get(Table::UiPages, &first)?.unwrap();
+                assert_eq!(first_doc["template"]["installKey"], "crm");
+                let r1_installed = all(
+                    r,
+                    "by_workspaceId_and_installKey",
+                    Table::UiPages,
+                    &[("workspaceId", &ws), ("installKey", "burn-tracker")],
+                );
+                assert_eq!(r1_installed, vec![round1_install.clone()]);
+                let r1_doc = r.get(Table::UiPages, &round1_install)?.unwrap();
+                assert_eq!(r1_doc["installKey"], "burn-tracker");
+                assert_eq!(r1_doc["template"]["installKey"], "burn-tracker");
                 let ran: i64 =
                     r.conn().query_row("select count(*) from migrations where name = ?1", [UPGRADE], |x| x.get(0))?;
                 assert_eq!(ran, 1);

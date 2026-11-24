@@ -518,6 +518,25 @@ pub(crate) fn save_widget(ctx: &Ctx, w: &Write, me: &Doc, a: SaveWidget) -> AppR
     }
 }
 
+/// The widget's metadata (without its HTML markup, kept in SQLite), if the member may reach it at `need`.
+pub(crate) fn widget_meta_for(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -> AppResult<Doc> {
+    let gone = || AppError::app("not_found", "No such widget");
+    if !is_id_of(id, Table::UiWidgets) {
+        return Err(gone());
+    }
+    let (row, _) = r.get_without(Table::UiWidgets, id, "htmlBundle")?.ok_or_else(gone)?;
+    if row.get("workspaceId") != me.get("workspaceId") || truthy(row.get("archived")) {
+        return Err(gone());
+    }
+    if let Some(p) = row.get("projectId").and_then(Value::as_str) {
+        if live_project(r, p)?.is_none() {
+            return Err(gone());
+        }
+    }
+    assert_can_at(ctx, r, me, &Place::of(&row), Feature::Docs, need, "widget")?;
+    Ok(row)
+}
+
 /// The widget, if the member may reach it at `need`.
 pub(crate) fn widget_for(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -> AppResult<Doc> {
     let gone = || AppError::app("not_found", "No such widget");

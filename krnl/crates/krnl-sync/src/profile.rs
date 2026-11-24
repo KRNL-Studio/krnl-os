@@ -2055,8 +2055,35 @@ mod v2 {
                         return Ok(true);
                     }
                     let mut view = View::new(tx, &past, self.policy.as_ref())?;
+                    let is_delete = |mutation: &RowMutation| {
+                        mutation.operations.iter().any(|op| matches!(op.change, Change::Delete))
+                    };
                     let mut pending =
                         opened.mutations.iter().map(|mutation| (&mutation.row, mutation)).collect::<BTreeMap<_, _>>();
+                    // Admit deletions against the pre-delete snapshot first so child rows deleted
+                    // alongside their host (e.g. embedded uiPages with their host doc) still
+                    // resolve their prior scope, then overlay all tombstones before creates/updates.
+                    let mut admitted_deletes = Vec::new();
+                    for mutation in opened.mutations.iter().filter(|row| is_delete(row)) {
+                        let Some(before) = view.before_candidate(mutation)? else {
+                            return Ok(false);
+                        };
+                        match admit_row(&view, mutation, before.as_ref(), &stream.scope) {
+                            Ok(_) => {
+                                admitted_deletes.push((mutation, before));
+                                pending.remove(&mutation.row);
+                            }
+                            Err(AdmissionError::MissingRow(_)) => return Ok(false),
+                            Err(AdmissionError::Store(error)) => return Err(error),
+                            Err(error) => {
+                                self.db().refuse(&link.hash, &format!("row admission: {error:?}"))?;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    for (mutation, before) in admitted_deletes {
+                        view.overlay_mutation(mutation, before);
+                    }
                     while !pending.is_empty() {
                         let count = pending.len();
                         for mutation in
@@ -3205,6 +3232,68 @@ mod v2_tests {
             .read(|r| {
                 assert_eq!(r.get(Table::DatabaseRows, &row)?.unwrap()["pageId"], page);
                 assert_eq!(r.get(Table::Docs, &page)?.unwrap()["databaseRowId"], row);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn v2_profile_admits_same_batch_host_doc_and_embedded_ui_page_delete() {
+        let f = Fixture::new(true);
+        let scope = Scope { feature: Feature::Docs, ..f.issues.clone() };
+        let address = v2_address(&scope);
+        let grants = f.a.graph().unwrap().0.controls.policies[&v2_address(&f.issues)].grants.clone();
+        f.a.author_control(
+            Control::SetPolicy { policy: ScopePolicy { address, epoch: 1, grants }, cuts: vec![] },
+            now_ms(),
+        )
+        .unwrap();
+        f.a.publish_keys(&scope).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Key(scope.clone(), f.b_profile.device.id())).unwrap();
+        let route = V2HistoryRoute::Batch(V2Stream { scope, author: f.a_profile.device.id() });
+        let (host, ui_page) = f
+            .a_profile
+            .store
+            .write(|w| {
+                let host = w.insert(
+                    Table::Docs,
+                    doc(json!({
+                        "title": "Host doc", "projectId": f.project.id(), "workspaceId": f.issues.workspace.id()
+                    })),
+                )?;
+                let ui_page = w.insert(
+                    Table::UiPages,
+                    doc(json!({
+                        "title": "Embedded", "embeddedInDocId": host, "workspaceId": f.issues.workspace.id(),
+                        "specVersion": 1, "spec": { "version": 1, "blocks": [] }
+                    })),
+                )?;
+                Ok((host, ui_page))
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route.clone()).unwrap();
+        assert!(f.b_profile.store.read(|r| r.get(Table::UiPages, &ui_page)).unwrap().is_some());
+
+        // Delete both the host doc and its embedded uiPage in one transaction (the source half
+        // of a cross-audience move or doc purge). Outbox orders Docs before UiPages; peer
+        // admission must accept the batch and tombstone both rows.
+        f.a_profile
+            .store
+            .write(|w| {
+                w.delete(Table::Docs, &host)?;
+                w.delete(Table::UiPages, &ui_page)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route).unwrap();
+        f.b_profile
+            .store
+            .read(|r| {
+                assert!(r.get(Table::Docs, &host)?.is_none());
+                assert!(r.get(Table::UiPages, &ui_page)?.is_none());
                 Ok(())
             })
             .unwrap();

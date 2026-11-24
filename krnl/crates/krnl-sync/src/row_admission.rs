@@ -481,6 +481,16 @@ pub fn admit_row(
         workspace_ok(view, workspace, &read(view, workspace)?)?;
     }
     let after = candidate_row(view, mutation, before)?;
+    if row.table() == Table::UiPages {
+        if let (Some(prev), Some(next_doc)) = (before, after.as_ref()) {
+            if prev.get("installKey") != next_doc.get("installKey")
+                || prev.get("template").and_then(|t| t.get("installKey"))
+                    != next_doc.get("template").and_then(|t| t.get("installKey"))
+            {
+                return Err(AdmissionError::Refused("installKey is immutable"));
+            }
+        }
+    }
     if row.table() == Table::DatabaseViews
         && before
             .into_iter()
@@ -847,5 +857,58 @@ mod tests {
             ..mutation.operations[0].clone()
         });
         assert!(matches!(admit_row(&view, &mutation, None, &scope), Err(AdmissionError::Refused(_))));
+    }
+
+    #[test]
+    fn ui_page_install_key_is_immutable_on_update() {
+        let mut view = View::new();
+        let project = view.project();
+        let scope = view.scope(Place::Project(project.clone()), Feature::Docs);
+        let page_id = id(Table::UiPages);
+        let before = doc(json!({
+            "workspaceId": view.workspace.id(),
+            "projectId": project.id(),
+            "installKey": "burn-tracker",
+            "template": { "id": "burn-tracker@v1", "installKey": "burn-tracker" }
+        }));
+        view.rows.insert(page_id.clone(), before.clone());
+        let placement = Placement { before: Some(scope.clone()), after: Some(scope.clone()) };
+        let transaction = TransactionId([1; 16]);
+        let origin = RowOrigin::Created { device: [1; 32], transaction };
+        let change_top = RowMutation {
+            row: page_id.clone(),
+            transaction,
+            origin: origin.clone(),
+            placement: placement.clone(),
+            operations: vec![set("installKey", json!("hijacked"))],
+        };
+        assert!(matches!(admit_row(&view, &change_top, Some(&before), &scope), Err(AdmissionError::Refused(_))));
+        let clear_top = RowMutation {
+            row: page_id.clone(),
+            transaction,
+            origin: origin.clone(),
+            placement: placement.clone(),
+            operations: vec![Operation {
+                change: Change::Clear { field: Field::Column("installKey".into()) },
+                ..set("installKey", json!(null))
+            }],
+        };
+        assert!(matches!(admit_row(&view, &clear_top, Some(&before), &scope), Err(AdmissionError::Refused(_))));
+        let change_nested = RowMutation {
+            row: page_id.clone(),
+            transaction,
+            origin: origin.clone(),
+            placement: placement.clone(),
+            operations: vec![set("template", json!({ "id": "burn-tracker@v1", "installKey": "other" }))],
+        };
+        assert!(matches!(admit_row(&view, &change_nested, Some(&before), &scope), Err(AdmissionError::Refused(_))));
+        let benign = RowMutation {
+            row: page_id,
+            transaction,
+            origin,
+            placement,
+            operations: vec![set("title", json!("Renamed"))],
+        };
+        assert!(admit_row(&view, &benign, Some(&before), &scope).is_ok());
     }
 }

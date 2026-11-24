@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use super::args::{args, id_arg, optional};
 use super::databases::{create_for, NewDatabase};
 use super::ui_pages::{
-    bound_database, by_slug, create_page, page_for, place_for, save_widget, widget_for, NewPage, SaveWidget,
+    bound_database, by_slug, create_page, page_for, place_for, save_widget, widget_meta_for, NewPage, SaveWidget,
 };
 use super::ui_spec::{is_valid_slug, rebind};
 use super::{fields, str_of, Functions, Run};
@@ -195,7 +195,8 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
     let mut widgets = vec![];
     for x in ids(record, "widgets") {
         let Some(id) = x.get("id").and_then(Value::as_str) else { continue };
-        if let Ok(row) = widget_for(ctx, r, me, id, Level::View) {
+        // Metadata only: template summaries never load widget HTML markup into memory.
+        if let Ok(row) = widget_meta_for(ctx, r, me, id, Level::View) {
             widgets.push(json!({ "slug": row["slug"], "id": id, "version": row["version"] }));
         }
     }
