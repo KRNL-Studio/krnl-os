@@ -106,10 +106,11 @@ describe('idempotent replay and crash recovery', () => {
     const fresh = await openSidecar({ dataDir: tmp.dir, krnl, clock, connectors, egressFetch: gh.fetch });
     expect((await fresh.sidecar.syncOnce()).every((r) => r.ok)).toBe(true);
     expect(snapshot(krnl)).toEqual(before);
-    // krnl-serve has no idempotency key: the alerts were found in the channel, not posted again.
+    // Each alert was sent again with its dedupe_key, and krnl-serve answered deduped: no new message.
     const posts = krnl.calls.filter((c) => c.action === 'post');
-    expect(posts).toHaveLength(before.alerts);
-    expect(krnl.calls.filter((c) => c.action === 'messages').length).toBeGreaterThan(before.alerts);
+    expect(posts).toHaveLength(2 * before.alerts);
+    expect(posts.every((c) => typeof c.args.dedupe_key === 'string')).toBe(true);
+    expect(krnl.calls.some((c) => c.action === 'messages')).toBe(false);
     await fresh.sidecar.close();
   });
 

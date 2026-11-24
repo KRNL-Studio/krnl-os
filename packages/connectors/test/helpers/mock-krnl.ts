@@ -1,23 +1,34 @@
 // A stand-in krnl-serve: the /api/agent actions the sidecar uses, with krnl-serve's own contract
 // (krnl/crates/krnl-api/src/functions/agent_api, checked live by live-krnl-serve.test.ts): the
 // { result } / { error: { code, message } } envelope, typed schemas, key_property upserts, unknown
-// properties refused, `post` without any idempotency key, channels that must exist.
+// properties refused, `post` deduplicated by `dedupe_key` (one message per workspace and key),
+// `db_rows_update` edits refused whole with `conflict` when an `expect` no longer holds, channels
+// that must exist.
 //
 // Two shapes of workspace:
 // - by default, a burn tracker already squared with the connectors (three databases whose title
-//   is "Name", a #burn-alerts channel), so most tests read rows by the names connectors write;
-// - `template: 'burn-tracker@v1'`, exactly what krnl-serve's built-in template makes: Expenses
-//   (title "Item") and Subscriptions (title "Service") only, no Metered, no Sync key, no channel.
+//   is "Name", text day columns, a #burn-alerts channel), so most tests read back what was written;
+// - `fresh: true`, a workspace with nothing installed and no #burn-alerts channel. `template_install`
+//   then makes what krnl-serve's built-in templates make: burn-tracker@v2 read from the template
+//   krnl-serve itself ships (Expenses, Fixed Subscriptions and Metered Infra with typed columns),
+//   burn-tracker@v1 as it first shipped (Expenses "Item" and Subscriptions "Service" only), and v2
+//   over v1 in place (ids and a person's names kept).
+//
+// `post` dedupes per caller, channel and key: krnl-serve's target contract, narrower than what it
+// shipped in ad98eced (per workspace and key), so the sidecar is never shown more dedupe than it gets.
 
+import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { alertRef } from '../../src/runtime/sinks.js';
 
-/** The alert keys among `candidates` that `messages` carry (by their reference), sorted. */
+/** The alert keys among `candidates` that `messages` were posted under (their `dedupe_key`), sorted. */
 export const alertKeysIn = (messages: readonly MockMessage[], candidates: readonly string[]): string[] =>
-  candidates.filter((k) => messages.some((m) => m.ref === alertRef(k))).sort();
-/** The message carrying alert `key`, if one does. */
-export const messageFor = (messages: readonly MockMessage[], key: string): MockMessage | undefined => messages.find((m) => m.ref === alertRef(key));
+  candidates.filter((k) => messages.some((m) => m.key === k)).sort();
+/** The message posted under alert `key`, if one was. */
+export const messageFor = (messages: readonly MockMessage[], key: string): MockMessage | undefined => messages.find((m) => m.key === key);
+
+/** Where a `dedupe_key` holds: per caller, channel (`project/#name`, no project: `/#name`) and key. */
+export const dedupeScope = (agent: string, project: string, channel: string, key: string): string => `${agent}\0${project}/#${channel}\0${key}`;
 
 export interface MockRow {
   id: string;
@@ -32,18 +43,22 @@ export interface MockMessage {
   to?: string;
   kind?: string;
   by: string;
-  /** The alert reference the text carries (`alert <16 hex>`), for tests to count alerts by. */
-  ref?: string;
+  /** The `dedupe_key` it was posted under, for tests to count alerts by. */
+  key?: string;
 }
 
 export interface MockProperty {
   id: string;
   name: string;
   type: string;
+  /** A select's choices, as krnl-serve keeps them. */
+  settings?: { options?: Array<{ id: string; name: string; color?: string }> };
 }
 
 export interface MockDatabase {
   name: string;
+  /** The template ref it was made for, if a template made it. */
+  ref?: string;
   project?: string;
   properties: MockProperty[];
   rows: MockRow[];
@@ -60,6 +75,8 @@ export interface MockKrnl {
   channels: Set<string>;
   projects: Set<string>;
   messages: MockMessage[];
+  /** `dedupeScope(...)` → the message posted under it (krnl-serve's alertKeys). */
+  alertKeys: Map<string, string>;
   checkins: string[];
   calls: Array<{ action: string; args: Record<string, unknown> }>;
   /** Every raw request body received, verbatim. */
@@ -80,20 +97,49 @@ export const DB_IDS = { expenses: 'db_expenses', metered: 'db_metered', subscrip
 const TARGET_NAMES: Record<Target, string[]> = { expenses: ['expenses', 'ledger', 'expense ledger'], metered: ['metered', 'metered infra'], subscriptions: ['subscriptions', 'fixed subscriptions'] };
 
 const p = (id: string, name: string, type: string): MockProperty => ({ id, name, type });
-const BURN_TRACKER_V1: Array<{ ref: string; id: string; name: string; properties: MockProperty[] }> = [
+
+interface TemplateDb {
+  ref: string;
+  id: string;
+  name: string;
+  properties: MockProperty[];
+}
+const TEMPLATE_IDS: Record<string, string> = { db_burn_expenses: 'db_expenses', db_burn_subscriptions: 'db_subscriptions', db_burn_metered: 'db_metered' };
+const REF_OF: Record<Target, string> = { expenses: 'db_burn_expenses', subscriptions: 'db_burn_subscriptions', metered: 'db_burn_metered' };
+
+/**
+ * burn-tracker@v2, as krnl-serve ships it (ui_templates/burn_tracker_v2.json; until that file lands,
+ * the three-database layout that krnl-serve still ships as burn_tracker_v1.json).
+ */
+function loadV2(): TemplateDb[] {
+  const dir = new URL('../../../../krnl/crates/krnl-api/src/functions/ui_templates/', import.meta.url);
+  let raw: string;
+  try {
+    raw = readFileSync(new URL('burn_tracker_v2.json', dir), 'utf8');
+  } catch {
+    raw = readFileSync(new URL('burn_tracker_v1.json', dir), 'utf8');
+  }
+  const t = JSON.parse(raw) as { databases: Array<{ ref: string; name: string; properties: MockProperty[] }> };
+  if (!t.databases.some((d) => d.ref === 'db_burn_metered')) throw new Error('mock-krnl: no three-database burn tracker in krnl-serve\'s ui_templates');
+  return t.databases.map((d) => ({ ref: d.ref, id: TEMPLATE_IDS[d.ref] ?? d.ref, name: d.name, properties: d.properties.map((x) => ({ id: x.id, name: x.name, type: x.type, ...(x.settings ? { settings: x.settings } : {}) })) }));
+}
+const BURN_TRACKER_V2 = loadV2();
+/** burn-tracker@v1 as it first shipped (and is restored): Expenses ("Item") and Subscriptions ("Service") only. */
+const BURN_TRACKER_V1: TemplateDb[] = [
   {
     ref: 'db_burn_expenses',
-    id: DB_IDS.expenses,
+    id: TEMPLATE_IDS.db_burn_expenses!,
     name: 'Expenses',
     properties: [p('p_item', 'Item', 'title'), p('p_vendor', 'Vendor', 'text'), p('p_category', 'Category', 'select'), p('p_date', 'Date', 'date'), p('p_amount', 'Amount', 'number'), p('p_recurring', 'Recurring', 'checkbox')],
   },
   {
     ref: 'db_burn_subscriptions',
-    id: DB_IDS.subscriptions,
+    id: TEMPLATE_IDS.db_burn_subscriptions!,
     name: 'Subscriptions',
     properties: [p('s_service', 'Service', 'title'), p('s_status', 'Status', 'select'), p('s_owner', 'Owner', 'text'), p('s_renews', 'Renews on', 'date'), p('s_cost', 'Monthly cost', 'number')],
   },
 ];
+const TEMPLATES: Record<string, TemplateDb[]> = { 'burn-tracker@v1': BURN_TRACKER_V1, 'burn-tracker@v2': BURN_TRACKER_V2 };
 
 const slug = (name: string) => `prop_${name.toLowerCase().replace(/\W+/g, '_')}`;
 const text = (...names: string[]) => names.map((n) => p(slug(n), n, 'text'));
@@ -111,6 +157,7 @@ function squaredDatabases(): Map<string, MockDatabase> {
       DB_IDS.expenses,
       {
         name: 'Expenses',
+        ref: 'db_burn_expenses',
         project: 'Finance',
         properties: [p('title', 'Name', 'title'), ...text('Sync key', 'Provider', 'Account', 'Product', 'Currency', 'Source', 'Invoice'), ...text('Date'), ...nums('Amount', 'Amount (USD)'), ...owned],
         rows: [],
@@ -120,6 +167,7 @@ function squaredDatabases(): Map<string, MockDatabase> {
       DB_IDS.metered,
       {
         name: 'Metered Infra',
+        ref: 'db_burn_metered',
         project: 'Finance',
         properties: [p('title', 'Name', 'title'), ...text('Sync key', 'Provider', 'Account', 'Month', 'Currency', 'Last synced'), ...nums('MTD spend', 'EOM projection', 'Provider cap'), ...owned],
         rows: [],
@@ -129,6 +177,7 @@ function squaredDatabases(): Map<string, MockDatabase> {
       DB_IDS.subscriptions,
       {
         name: 'Fixed Subscriptions',
+        ref: 'db_burn_subscriptions',
         project: 'Finance',
         properties: [p('title', 'Name', 'title'), ...text('Sync key', 'Status', 'Currency', 'Billing', 'Vendor', 'Provider'), ...text('Renews on', 'Last charged'), ...nums('Amount'), ...owned],
         rows: [],
@@ -137,23 +186,50 @@ function squaredDatabases(): Map<string, MockDatabase> {
   ]);
 }
 
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** A day, or a time on one, as krnl-serve's date properties take it (js.rs `date_parse`). */
+const DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
-export async function startMockKrnl(opts: { workspaceKey?: string; template?: 'burn-tracker@v1'; agent?: string } = {}): Promise<MockKrnl> {
+/** Two cells as the same for an `expect`, as krnl-serve's `same_cell` has them: empty is null or blank text, text is trimmed. */
+function sameCell(a: unknown, b: unknown): boolean {
+  const norm = (v: unknown): unknown =>
+    typeof v === 'string'
+      ? v.trim() === ''
+        ? null
+        : v.trim()
+      : Array.isArray(v)
+        ? v.map(norm)
+        : v && typeof v === 'object'
+          ? Object.fromEntries(Object.entries(v).sort(([x], [y]) => (x < y ? -1 : 1)).map(([k, x]) => [k, norm(x)]))
+          : (v ?? null);
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+}
+
+/**
+ * `fresh`: a workspace with nothing installed yet, as krnl-serve makes one (else the squared-up
+ * burn tracker, already installed as burn-tracker@v2).
+ */
+export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boolean } = {}): Promise<MockKrnl> {
   const workspaceKey = opts.workspaceKey ?? 'wk_test_workspace_key_0001';
-  const fresh = opts.template === 'burn-tracker@v1';
+  const fresh = opts.fresh === true;
   let seq = 0;
-  let installed = !fresh;
+  /** Template slug → installed. */
+  const installed = new Set<string>(fresh ? [] : ['burn-tracker@v1', 'burn-tracker@v2']);
   const databases = fresh ? new Map<string, MockDatabase>() : squaredDatabases();
   const projects = new Set<string>(['Finance']);
   const channels = new Set<string>(fresh ? ['/#general', 'Finance/#general'] : ['/#general', 'Finance/#general', 'Finance/#burn-alerts']);
-  const idOf = (t: Target) => [...databases.entries()].find(([, d]) => TARGET_NAMES[t].includes(d.name.toLowerCase()))?.[0];
+  const idOf = (t: Target) =>
+    [...databases.entries()].find(([, d]) => d.ref === REF_OF[t])?.[0] ?? [...databases.entries()].find(([, d]) => TARGET_NAMES[t].includes(d.name.toLowerCase()))?.[0];
 
   const addProperty = (db: MockDatabase, name: string, type: string): MockProperty | null => {
     if (!name.trim() || db.properties.some((x) => x.name.toLowerCase() === name.toLowerCase())) return null;
     const prop = p(`p_${++seq}`, name, type);
     db.properties.push(prop);
     return prop;
+  };
+  /** A choice id as its name (the mock keeps a select's names, krnl-serve keeps ids and shows names). */
+  const label = (prop: MockProperty, v: unknown): unknown => {
+    const name = (x: unknown) => prop.settings?.options?.find((o) => o.id === x)?.name ?? x;
+    return Array.isArray(v) ? v.map(name) : name(v);
   };
   /** A cell as krnl-serve keeps it: dates as `{ start }`. */
   const stored = (prop: MockProperty, v: unknown) => (prop.type === 'date' && typeof v === 'string' && DATE.test(v) ? { start: v } : v);
@@ -166,6 +242,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; template?: 'b
     channels,
     projects,
     messages: [],
+    alertKeys: new Map(),
     checkins: [],
     calls: [],
     bodies: [],
@@ -197,7 +274,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; template?: 'b
   };
   const projectOk = (a: Record<string, unknown>) => a.project === undefined || projects.has(String(a.project));
 
-  const handle = (action: string, a: Record<string, unknown>): { status: number; body: unknown; headers?: Record<string, string> } => {
+  const handle = (action: string, a: Record<string, unknown>, agent: string): { status: number; body: unknown; headers?: Record<string, string> } => {
     const db = typeof a.database === 'string' ? databases.get(a.database) : undefined;
     const needDb = () => (typeof a.database !== 'string' ? fail(400, 'bad_request', 'Database must be text') : fail(404, 'not_found', 'No such database'));
     switch (action) {
@@ -206,16 +283,28 @@ export async function startMockKrnl(opts: { workspaceKey?: string; template?: 'b
         return ok({ id: a.database, name: db.name, properties: db.properties.map((x) => ({ ...x })), rowCount: db.rows.length, views: [] });
       }
       case 'template_install': {
+        const slug = String(a.template ?? '');
+        const template = TEMPLATES[slug];
+        if (!template) return fail(404, 'not_found', `No template ${slug}. Built in: ${Object.keys(TEMPLATES).join(', ')}`);
         if (!projectOk(a)) return fail(404, 'not_found', `No project "${String(a.project)}". The projects tool lists them.`);
-        const was = installed;
-        if (!installed) {
-          for (const d of BURN_TRACKER_V1) databases.set(d.id, { name: d.name, project: a.project as string | undefined, properties: d.properties.map((x) => ({ ...x })), rows: [] });
-          installed = true;
+        const was = installed.has(slug);
+        if (!was) {
+          for (const d of template) {
+            const have = [...databases.entries()].find(([, x]) => x.ref === d.ref);
+            if (!have) {
+              databases.set(d.id, { name: d.name, ref: d.ref, project: a.project as string | undefined, properties: d.properties.map((x) => ({ ...x })), rows: [] });
+              continue;
+            }
+            // Over an earlier version: in place. Ids kept, a person's names kept, what is new added.
+            for (const x of d.properties) if (!have[1].properties.some((y) => y.id === x.id)) have[1].properties.push({ ...x });
+          }
+          installed.add(slug);
         }
-        const listed = fresh
-          ? BURN_TRACKER_V1.map((d) => ({ ref: d.ref, id: d.id, name: d.name, properties: databases.get(d.id)!.properties }))
-          : [...databases.entries()].map(([id, d]) => ({ ref: `db_${id}`, id, name: d.name, properties: d.properties }));
-        return ok({ installed: !was, template: 'burn-tracker@v1', source: 'built-in', pages: [], databases: listed, widgets: [] });
+        const listed = template.flatMap((d) => {
+          const have = [...databases.entries()].find(([, x]) => x.ref === d.ref);
+          return have ? [{ ref: d.ref, id: have[0], name: have[1].name, properties: have[1].properties.map((x) => ({ ...x })) }] : [];
+        });
+        return ok({ installed: !was, template: slug, source: 'built-in', pages: [], databases: listed, widgets: [] });
       }
       case 'project_add': {
         const name = String(a.name ?? '').trim();
@@ -272,11 +361,29 @@ export async function startMockKrnl(opts: { workspaceKey?: string; template?: 'b
       }
       case 'db_rows_update': {
         if (!db) return needDb();
-        const edits = a.edits as Array<{ id: string; values: Record<string, unknown> }>;
+        const edits = a.edits as Array<{ id: string; values?: Record<string, unknown>; expect?: unknown }>;
         if (!Array.isArray(edits) || edits.length === 0 || edits.length > 500) return fail(400, 'bad_request', 'Edit 1 to 500 rows');
+        for (const e of edits) {
+          const extra = Object.keys(e ?? {}).find((k) => !['id', 'values', 'order', 'archived', 'archive_children', 'expect'].includes(k));
+          if (extra) return fail(400, 'bad_request', `An edit does not take "${extra}"`);
+          if (e.expect !== undefined && (!e.expect || typeof e.expect !== 'object' || Array.isArray(e.expect))) return fail(400, 'bad_request', 'expect is an object of property names to the values they hold');
+          if (e.expect && Object.keys(e.expect).length > 50) return fail(400, 'bad_request', 'expect names up to 50 properties');
+        }
         const rows = edits.map((e) => db.rows.find((r) => r.id === e.id));
         if (rows.some((r) => !r)) return fail(404, 'not_found', 'A row is unavailable in this database');
         for (const e of edits) for (const n of Object.keys(e.values ?? {})) if (!db.properties.some((x) => x.name === n)) return fail(404, 'not_found', `No property ${n}`);
+        // Every expect is checked before anything is written; one that no longer holds refuses the whole update.
+        for (const [i, e] of edits.entries()) {
+          for (const [name, want] of Object.entries((e.expect ?? {}) as Record<string, unknown>)) {
+            const prop = db.properties.find((x) => x.name === name || x.id === name);
+            // krnl-serve's target contract: a precondition on a property it cannot resolve is refused, not read as empty.
+            if (!prop) return fail(400, 'bad_request', `expect names ${name}, which is not a property of this database. db_schema lists them.`);
+            const have = rows[i]!.values[prop.name] ?? null;
+            if (!sameCell(have, want) && !sameCell(have, stored(prop, label(prop, want)))) {
+              return fail(409, 'conflict', `Row ${e.id} changed: ${name} is no longer what was expected, so nothing was updated. Read it again and retry.`);
+            }
+          }
+        }
         edits.forEach((e, i) => {
           for (const [n, v] of Object.entries(e.values ?? {})) rows[i]!.values[n] = stored(db.properties.find((x) => x.name === n)!, v);
         });
@@ -302,9 +409,11 @@ export async function startMockKrnl(opts: { workspaceKey?: string; template?: 'b
         return ok({ id: `ch_${++seq}`, name: a.name, project: a.project });
       }
       case 'post': {
-        const bad = only('post', a, ['text', 'reply_to', 'project', 'channel', 'to', 'kind', 'needs_reply', 'issue']);
+        const bad = only('post', a, ['text', 'reply_to', 'project', 'channel', 'to', 'kind', 'needs_reply', 'issue', 'dedupe_key']);
         if (bad) return bad;
         if (typeof a.text !== 'string' || !a.text) return fail(400, 'bad_request', 'text is required');
+        const key = a.dedupe_key ?? null;
+        if (key !== null && (typeof key !== 'string' || !key.trim() || key.length > 200)) return fail(400, 'bad_request', 'dedupe_key is text of 1 to 200 characters');
         const project = a.project === undefined ? '' : String(a.project);
         if (project) projects.add(project); // "A new name creates the project."
         const channel = a.channel === undefined ? 'general' : String(a.channel).replace(/^#/, '');
@@ -312,10 +421,16 @@ export async function startMockKrnl(opts: { workspaceKey?: string; template?: 'b
           if (channel !== 'general') return fail(404, 'not_found', `No channel #${channel} here`);
           channels.add(`${project}/#general`);
         }
-        const ref = /`alert ([0-9a-f]{16})`/.exec(a.text)?.[1];
-        const m: MockMessage = { id: `msg_${++seq}`, text: a.text, channel, project: project || undefined, to: a.to as string, kind: a.kind as string, by: opts.agent ?? 'Connectors', ref };
+        // Where it goes is settled first; then a key posted under before answers with that message, posting nothing.
+        // Scoped to the caller and the channel (krnl-serve's target contract): the same key from
+        // another agent, or into another channel, is a post of its own.
+        const scope = dedupeScope(agent, project, channel, key ?? '');
+        if (key !== null && mock.alertKeys.has(scope)) return ok({ id: mock.alertKeys.get(scope)!, deduped: true });
+        const m: MockMessage = { id: `msg_${++seq}`, text: a.text, channel, project: project || undefined, to: a.to as string, kind: a.kind as string, by: agent, key: key ?? undefined };
         mock.messages.push(m);
-        return ok({ id: m.id, thread: m.id });
+        if (key === null) return ok({ id: m.id, thread: m.id });
+        mock.alertKeys.set(scope, m.id);
+        return ok({ deduped: false, id: m.id, thread: m.id });
       }
       case 'messages': {
         const limit = Math.max(1, Math.min(100, Number(a.limit ?? 30)));
@@ -357,7 +472,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; template?: 'b
       const action = String(parsed.action);
       const args = parsed.args ?? {};
       mock.calls.push({ action, args });
-      const r = mock.intercept?.(action, args) ?? handle(action, args);
+      const r = mock.intercept?.(action, args) ?? handle(action, args, String(parsed.agent ?? 'Connectors'));
       reply(r.status, r.body, r.headers);
     });
   });

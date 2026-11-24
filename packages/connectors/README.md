@@ -41,20 +41,30 @@ export default defineConnector<{ account: string }>({
 The runtime guarantees:
 
 - **Writes are idempotent.** Rows upsert on their `key`, which is stored in the `Sync key` column,
-  in batches of up to 500. krnl-serve's `post` has no idempotency key, so each alert's text ends
-  with a short reference to its key (`` `alert <16 hex>` ``, a SHA-256 prefix: the key itself never
-  reaches chat). Before posting, the sidecar checks its own record in `state.db`, then the newest
-  100 messages where alerts go for its own message with that reference; and a post is never resent
-  once it may have landed (only a 429 is retried). Replaying a run never duplicates anything.
-- **The burn tracker is squared with what connectors write.** `burn-tracker@v1` makes Expenses
-  (title `Item`) and Subscriptions (title `Service`) and none of the connectors' columns. A column a
-  connector writes that a database lacks is added with `db_property_add` (typed from its values:
-  number, checkbox, a `YYYY-MM-DD` date, else text); `Name` is written to, and read back from, the
-  database's title property; the Metered database the template does not make is found by name in
-  the project (`db_list`) or made there (`db_create`, `Metered Infra`). A configured project that
-  does not exist yet is made, and so is `#burn-alerts` (`channel_add`); with no project, alerts go
-  to the workspace's `#general`. Alert text has every `@` defused, so no vendor or row name can
-  mention anyone (or start an agent's run).
+  in batches of up to 500. Each alert is posted with its key as `post`'s `dedupe_key`, which
+  krnl-serve records with the message in the same write: a repeat for the same caller and channel
+  answers `{ id, deduped: true }` and posts nothing. The sidecar checks its own record in `state.db`
+  first, and always sends an alert to the same channel, so a retry after a 5xx, a lost answer, a
+  crash or a lost `state.db` never posts twice. Replaying a run never duplicates anything.
+- **Updates are compare-and-set.** An update that names an `expect` (Gmail's update of a Fixed
+  Subscriptions row) sends it with the edit, by property id and with a select's choice id, and
+  krnl-serve checks it in the same write. A row that changed meanwhile answers `conflict` and
+  nothing is written; Gmail reads the row again and decides again, at most twice in all, then skips
+  it and logs it. A precondition krnl-serve refuses (`bad_request` or `forbidden`: a property it
+  cannot compare) is logged as an error and skipped, never retried.
+- **The burn tracker is bound by its ids.** `burn-tracker@v2` (the sidecar's one template slug,
+  `BURN_TRACKER_TEMPLATE`) makes Expenses, Fixed Subscriptions and Metered Infra with every column
+  the connectors write, and over a `burn-tracker@v1` workspace it upgrades it in place. Each target
+  is bound by its database's template `ref`, and each column by the template's property id
+  (`TEMPLATE_PROPERTY_IDS`), so a database or column a person renamed is still found, and read back
+  under the name connectors use. A fresh install binds and syncs with no schema change. Only a
+  workspace a person edited is squared again: a column a connector writes that a database lacks is
+  added with `db_property_add` (typed from its values: number, checkbox, a `YYYY-MM-DD` date, else
+  text), and a target database that is gone is found by name in the project (`db_list`) or made
+  there (`db_create`); both are found before they are made, so neither is made twice. A configured
+  project that does not exist yet is made, and so is `#burn-alerts` (`channel_add`); with no
+  project, alerts go to the workspace's `#general`. Alert text has every `@` defused, so no vendor
+  or row name can mention anyone (or start an agent's run).
 - **Cursors commit last.** `ctx.cursor.set()` is staged in memory. It commits to `state.db`, together
   with the run's success, only after every upsert and alert the run started has been acknowledged
   (a `db_rows_add` acknowledgement must account for every row, `added` + `updated`). If anything
@@ -135,8 +145,8 @@ Each workspace keeps its files in `<dataDir>/connectors/<workspaceId>/` (directo
 - `state.db` holds cursors, stream health, the webhook spool and the keys of alerts already posted.
   It holds no secrets. An upgrade migrates it in place, in one transaction, and never drops a
   spooled delivery, a cursor or a posted alert. If you delete it, the next sync replays
-  idempotently (alerts are found in the channel by their reference, among its newest 100
-  messages), but webhook deliveries still waiting in the spool are lost.
+  idempotently (each alert is sent again with its `dedupe_key`, and krnl-serve answers with the
+  message it already has), but webhook deliveries still waiting in the spool are lost.
 - `config.json` holds the KRNL URL, the owner and the configuration of each connector. The workspace
   key itself is kept in the vault.
 
@@ -299,8 +309,9 @@ secret.
     duplicated, the receipt writes neither its ledger row nor its update, and alerts instead. If
     the row is cancelled meanwhile, or its `Last charged` is newer than the receipt, only the
     update is skipped. The update then carries a precondition on the row's `Name`, `Sync key` and
-    `Last charged`: the sink reads the row again and skips it if any of these changed. krnl-serve
-    has no compare-and-set, so this narrows the race but cannot close it. A row deleted or rekeyed
+    `Last charged` (and an empty `Billing`, when it fills one), which krnl-serve checks in the same
+    write. If the row changed, nothing is written, the roster is read again and the update decided
+    again, at most twice in all; a row still changing is skipped and logged. A row deleted or rekeyed
     meanwhile is never recreated or overwritten. `Last charged` never moves back, and `Owner`, `Decision`, `Hard cap` and `Notes`
     are never written.
   - Unmatched, ambiguous, unbound, amount-less or low-confidence receipts (at or above
@@ -378,9 +389,12 @@ npm run check   # typecheck, tests, build
 ```
 
 `test/helpers/mock-krnl.ts` is a stand-in for krnl-serve's `/api/agent`, held to its contract by
-`test/live-krnl-serve.test.ts`: its contract cases and a full end-to-end scenario (template install,
-GitHub billing, a signed webhook, burn alerts and a Gmail receipt; three replays; a person's own
-columns; canary secrets) always run against the stand-in. Point `KRNL_SERVE_BIN` at a built
+`test/live-krnl-serve.test.ts`: its contract cases (template install and upgrade, `dedupe_key`,
+`expect` and `conflict`, a fresh install with no schema change, one message for an alert sent
+twice) and a full end-to-end scenario (GitHub billing, a signed webhook, burn alerts and a Gmail
+receipt; three replays; a person's own columns; canary secrets) always run against the stand-in.
+It reads burn-tracker@v2 from the template krnl-serve ships, and is never more lenient than
+krnl-serve (a `dedupe_key` holds per caller and channel). Point `KRNL_SERVE_BIN` at a built
 krnl-serve to run the same cases and scenario against the real thing, on a temporary database and
 a free loopback port, and to check that no canary reached its database or its logs:
 
@@ -388,3 +402,7 @@ a free loopback port, and to check that no canary reached its database or its lo
 (cd ../../krnl && cargo build -p krnl-api --bin krnl-serve)
 KRNL_SERVE_BIN=../../krnl/target/debug/krnl-serve npx vitest run test/live-krnl-serve.test.ts
 ```
+
+Cases marked `[target]` need a krnl-serve that ships burn-tracker@v2 (and v1 as it first shipped),
+per-channel `dedupe_key` and a refused `expect` on an unknown property. Against an older krnl-serve,
+whose v1 already has the three databases, `KRNL_LIVE_TEMPLATE=burn-tracker@v1` runs the rest.

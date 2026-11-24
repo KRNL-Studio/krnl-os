@@ -84,7 +84,7 @@ describe('wall-clock catch-up', () => {
     expect(renewalKeys(krnl)).toContain(`renewal:${subs.later.id}:2026-11-17`);
     expect(renewalKeys(krnl).some((k) => k.startsWith(`renewal:${subs.gone.id}`))).toBe(false);
     expect(krnl.messages.length).toBe(messagesAfterWake + 1);
-    expect(new Set(krnl.messages.map((m) => m.ref)).size).toBe(krnl.messages.length);
+    expect(new Set(krnl.messages.map((m) => m.key)).size).toBe(krnl.messages.length);
     await sidecar.close();
   });
 

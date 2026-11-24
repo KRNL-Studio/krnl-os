@@ -80,7 +80,10 @@ describe('#1 krnl-serve redirects and acknowledgements', () => {
     for (const bad of [null, {}, { ids: ['a'], added: 1 }, { ids: ['a', 'b'], added: 3 }, { ids: ['a', 'b'], added: 1, updated: 5 }, { ids: ['a', ''], added: 0 }]) {
       expect(() => checkRowsAck(bad, 2)).toThrow(AckError);
     }
-    expect(checkPostAck({ id: 'm1' })).toEqual({ id: 'm1', deduped: false });
+    expect(checkPostAck({ id: 'm1', deduped: false })).toEqual({ id: 'm1', deduped: false });
+    // A message id without `deduped`: a krnl-serve that ignored the key.
+    expect(() => checkPostAck({ id: 'm1' })).toThrow(/deduplicated/);
+    expect(() => checkPostAck({ id: '', deduped: false })).toThrow(AckError);
     expect(checkPostAck({ id: 'm1', deduped: true })).toEqual({ id: 'm1', deduped: true });
     expect(checkPostAck({ deduped: true })).toEqual({ id: null, deduped: true });
     expect(() => checkPostAck({})).toThrow(AckError);

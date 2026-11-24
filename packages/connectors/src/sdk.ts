@@ -96,18 +96,19 @@ export interface IdempotentUpsert {
    * archived meanwhile is reported in `missing`, never recreated. The `Sync key` and user-owned
    * columns are dropped, exactly as for `upsert`.
    *
-   * `expect` is a precondition: the row is read again immediately before it is written, and if any
-   * of those columns no longer holds the expected value (null: empty) it is reported in
-   * `conflicts` and not written. krnl-serve's `db_rows_update` has no server-side compare-and-set
-   * yet, so this check is the sidecar's own: it narrows the race to one round trip, not to zero.
+   * `expect` is a precondition krnl-serve checks in the same write (`db_rows_update` with `expect`):
+   * if any of those columns no longer holds the expected value (null: empty; a value as `query`
+   * read it), nothing is written and the row is reported in `conflicts`. Read it again and decide.
+   * A precondition krnl-serve cannot check (a hidden or computed property) is refused, not raced:
+   * nothing is written and the row is reported in `refused` (and logged as an error).
    */
-  update(rows: Array<{ id: string; values: Record<string, Cell>; expect?: Record<string, Cell | null> }>): Promise<{ updated: number; missing: string[]; conflicts: string[] }>;
+  update(rows: Array<{ id: string; values: Record<string, Cell>; expect?: Record<string, Cell | null> }>): Promise<{ updated: number; missing: string[]; conflicts: string[]; refused: string[] }>;
 }
 
 export type Severity = 'info' | 'warn' | 'critical';
 
 export interface Alert {
-  /** Stable identity: the same key never posts twice. */
+  /** Stable identity, 1 to 200 characters: the same key never posts twice (krnl-serve's `dedupe_key`). */
   key: string;
   title: string;
   body: string;

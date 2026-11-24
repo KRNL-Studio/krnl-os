@@ -62,7 +62,7 @@ export class KrnlClient {
   }
 
   /**
-   * One action. `idempotent: false` (for `post`, which krnl-serve cannot deduplicate) never resends
+   * One action. `idempotent: false` (for a write krnl-serve cannot deduplicate, such as a `post` without a `dedupe_key`) never resends
    * a request that may have landed: only a 429, which krnl-serve answers before doing anything, is
    * retried; a network failure or a 5xx fails the call at once.
    */

@@ -27,7 +27,7 @@ export interface SidecarConfig {
   project?: string;
   alertsChannel?: string;
   template?: string;
-  /** Explicit database ids by target; otherwise burn-tracker@v1 is installed (idempotently). */
+  /** Explicit database ids by target; otherwise the burn tracker (BURN_TRACKER_TEMPLATE) is installed (idempotently). */
   targets?: Record<string, string>;
   connectors: Record<string, ConnectorEntry>;
   /** maxBodyBytes is clamped to [1 KiB, 256 KiB]. */

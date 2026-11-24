@@ -197,7 +197,7 @@ export class Sidecar {
 
   /**
    * Binds targets to databases (once; concurrent callers share one attempt): configured ids, or
-   * burn-tracker@v1's. Only a complete binding (every required target) is kept; anything less fails
+   * the burn tracker's (BURN_TRACKER_TEMPLATE). Only a complete binding (every required target) is kept; anything less fails
    * and is tried again on the next run, with the stream's backoff. Shutdown aborts it.
    */
   boot(): Promise<Bindings> {

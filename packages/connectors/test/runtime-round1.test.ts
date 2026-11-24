@@ -29,7 +29,7 @@ describe('KrnlSinks.update (db_rows_update, by row id)', () => {
       { id: row.id, values: { Amount: 20, Owner: 'mallory', 'Hard cap': 0, 'Sync key': 'sub:evil', Decision: 'Cancel' } },
       { id: 'row_missing_1', values: { Amount: 1 } },
     ]);
-    expect(r).toEqual({ updated: 1, missing: ['row_missing_1'], conflicts: [] });
+    expect(r).toEqual({ updated: 1, missing: ['row_missing_1'], conflicts: [], refused: [] });
     expect(row.values).toEqual({ Name: 'Vercel', 'Sync key': 'sub:vercel', Owner: 'rohit', 'Hard cap': 10, Amount: 20 });
     expect(krnl.rows('subscriptions')).toHaveLength(1);
     expect(krnl.calls.filter((c) => c.action === 'db_rows_add')).toEqual([]);
@@ -41,7 +41,7 @@ describe('KrnlSinks.update (db_rows_update, by row id)', () => {
     await sidecar.close();
   });
 
-  it('Round 2 #5: an expect precondition re-reads the row right before writing, and skips a changed one', async () => {
+  it('an expect precondition goes to krnl-serve by property id, which refuses a changed row (conflict) and writes nothing', async () => {
     const a = krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel', 'Last charged': '2026-10-03' });
     const b = krnl.seed('subscriptions', { Name: 'GitHub', 'Last charged': '2026-10-04' });
     const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock: new ManualClock('2026-11-20T06:00:00Z'), connectors: {} });
@@ -52,10 +52,15 @@ describe('KrnlSinks.update (db_rows_update, by row id)', () => {
       { id: a.id, values: { 'Last charged': '2026-11-03' }, expect: { 'Sync key': 'sub:vercel', 'Last charged': '2026-10-03' } },
       { id: b.id, values: { 'Last charged': '2026-11-04' }, expect: { 'Sync key': null, 'Last charged': '2026-10-04' } },
     ]);
-    expect(r).toEqual({ updated: 1, missing: [], conflicts: [b.id] });
+    expect(r).toEqual({ updated: 1, missing: [], conflicts: [b.id], refused: [] });
     expect(a.values['Last charged']).toBe('2026-11-03');
     expect(b.values['Last charged']).toBe('2026-11-10');
-    expect(krnl.calls.filter((c) => c.action === 'db_rows_update')).toHaveLength(1);
+    // No read of its own: the precondition travels with each edit.
+    expect(krnl.calls.filter((c) => c.action === 'db_query')).toEqual([]);
+    expect(krnl.calls.filter((c) => c.action === 'db_rows_update').map((c) => (c.args.edits as Array<{ expect: unknown }>)[0]!.expect)).toEqual([
+      { prop_sync_key: 'sub:vercel', prop_last_charged: '2026-10-03' },
+      { prop_sync_key: null, prop_last_charged: '2026-10-04' },
+    ]);
     await sidecar.close();
   });
 

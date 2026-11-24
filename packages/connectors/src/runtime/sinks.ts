@@ -1,15 +1,15 @@
 // Where connector output lands in KRNL OS: rows into the workspace's burn-tracker databases
 // (`db_rows_add` keyed by "Sync key", so a replay updates instead of duplicating), alerts into
-// #burn-alerts (`post`, each carrying a short reference to its key, looked for in the channel before
-// it is posted, so a retry or a lost state.db never posts twice), health via `checkin`.
+// #burn-alerts (`post` with a `dedupe_key`, which krnl-serve records with the message in one write,
+// so a retry or a lost state.db never posts twice), health via `checkin`.
 //
-// krnl-serve's burn-tracker@v1 makes Expenses (title "Item") and Subscriptions (title "Service")
-// only, with none of the columns connectors write. So the sinks square the schema with what is
-// written: a column a connector writes that the database lacks is added (`db_property_add`, typed
-// from its values), "Name" is the database's title property whatever it is called, and the
-// Metered database is found (`db_list`) or made (`db_create`) beside the template's.
+// krnl-serve's burn-tracker@v2 makes Expenses, Fixed Subscriptions and Metered Infra with every
+// column the connectors write, so a fresh install binds and syncs with no schema changes. Targets are
+// bound by template ref and columns by template property id, so renames are tolerated. A workspace
+// a person has edited may lack some: a column a connector writes that the database lacks is added
+// again (`db_property_add`, typed from its values), and a target database that is gone is found
+// (`db_list`) or made (`db_create`). Updates carry `expect` (by property id), checked by krnl-serve.
 
-import { createHash } from 'node:crypto';
 import type { Alert, Cell, Row, RowQuery } from '../sdk.js';
 import { KrnlError, type KrnlClient } from './krnl-client.js';
 import type { Logger } from './redact.js';
@@ -43,22 +43,22 @@ export function checkRowsAck(r: unknown, sent: number): { added: number; updated
   return { added, updated };
 }
 
-/** A post acknowledgement: a message id (krnl-serve's), or `deduped: true` (older stand-ins). */
+/**
+ * A keyed post's acknowledgement: `{ id, deduped: false }` for a new message, or `{ id, deduped: true }`
+ * when the workspace posted under the key before (`id` is null if the caller cannot see that message).
+ * An answer without `deduped` came from a krnl-serve that ignored the key: AckError.
+ */
 export function checkPostAck(r: unknown): { id: string | null; deduped: boolean } {
   if (!r || typeof r !== 'object' || Array.isArray(r)) throw new AckError('post did not acknowledge the alert');
   const o = r as Record<string, unknown>;
   const id = typeof o.id === 'string' && o.id.length > 0 ? o.id : null;
   if (o.deduped === true) return { id, deduped: true };
   if (!id) throw new AckError('post did not return a message id');
+  if (o.deduped !== false) throw new AckError('post did not say whether the alert was deduplicated (krnl-serve too old for dedupe_key?)');
   return { id, deduped: false };
 }
 export const ROWS_PER_CALL = 500;
 
-/** Two cell values as equal for a precondition: empty (undefined, null, '') is null; strings are trimmed. */
-export function sameCell(a: unknown, b: unknown): boolean {
-  const n = (v: unknown) => (v === undefined || v === null || (typeof v === 'string' && v.trim() === '') ? null : typeof v === 'string' ? v.trim() : v);
-  return JSON.stringify(n(a)) === JSON.stringify(n(b));
-}
 const ROW_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const QUERY_PAGE = 200;
 const QUERY_MAX = 10_000;
@@ -66,13 +66,37 @@ const QUERY_MAX = 10_000;
 /** Target name (`expenses`, `metered`, `subscriptions`) → database id. */
 export type Bindings = Record<string, string>;
 
-export const BURN_TRACKER_TEMPLATE = 'burn-tracker@v1';
-/** The databases burn-tracker@v1 makes, by target, with the names they are given. */
+/** The template the sidecar installs and binds: the one place its slug is named. */
+export const BURN_TRACKER_TEMPLATE = 'burn-tracker@v2';
+/** The databases the burn tracker makes, by target, with the names they may go by (a fallback: they are bound by `ref`). */
 export const BURN_TRACKER_TARGETS: Record<string, string[]> = {
   expenses: ['expenses', 'ledger', 'expense ledger'],
   metered: ['metered', 'metered infra'],
   subscriptions: ['subscriptions', 'fixed subscriptions'],
 };
+/** The template's own ref for each target's database (`template_install` answers with it). */
+export const TEMPLATE_REFS: Record<string, string> = { expenses: 'db_burn_expenses', metered: 'db_burn_metered', subscriptions: 'db_burn_subscriptions' };
+
+/**
+ * The template's stable property ids for the columns connectors write and read, by target and the
+ * name connectors use. A column is found by its id first, so one a person renamed (or that an
+ * upgrade from burn-tracker@v1 kept under its old name, `Item`, `Vendor`, `Service`, `Monthly
+ * cost`) is still the same column; by name only when the database has no property with that id.
+ */
+export const TEMPLATE_PROPERTY_IDS: Record<string, Readonly<Record<string, string>>> = Object.freeze({
+  expenses: Object.freeze({
+    Name: 'p_item', Provider: 'p_vendor', Category: 'p_category', Date: 'p_date', Amount: 'p_amount', Recurring: 'p_recurring', 'Sync key': 'p_sync_key',
+    Account: 'p_account', Product: 'p_product', Currency: 'p_currency', 'Amount (USD)': 'p_amount_usd', Source: 'p_source', Invoice: 'p_invoice',
+  }),
+  subscriptions: Object.freeze({
+    Name: 's_service', Status: 's_status', Owner: 's_owner', 'Renews on': 's_renews', Amount: 's_cost', 'Sync key': 's_sync_key', Currency: 's_currency',
+    Billing: 's_billing', 'Last charged': 's_last_charged', Decision: 's_decision', Notes: 's_notes',
+  }),
+  metered: Object.freeze({
+    Name: 'm_name', 'Sync key': 'm_sync_key', Provider: 'm_provider', Account: 'm_account', Month: 'm_month', 'MTD spend': 'm_mtd', 'EOM projection': 'm_eom',
+    'Provider cap': 'm_provider_cap', 'Hard cap': 'm_hard_cap', Currency: 'm_currency', Owner: 'm_owner', Decision: 'm_decision', 'Last synced': 'm_last_synced',
+  }),
+});
 
 export interface SinkOptions {
   owner?: string;
@@ -92,29 +116,53 @@ export class SchemaError extends Error {
   }
 }
 
+/** One property of a db_schema answer. */
+export interface SchemaProperty {
+  id: string;
+  name: string;
+  type: string;
+  /** A select's (or multi-select's) choices: normalized name → choice id. */
+  choices: Map<string, string>;
+}
+
 /** What the sinks need of a db_schema answer. */
 export interface TargetSchema {
-  /** Property ids of the user-owned columns. */
+  /** Property ids of the user-owned columns (by name, or by the template's id for one). */
   ownedIds: Set<string>;
   /** Every property by normalized name → its exact name. */
   names: Map<string, string>;
   /** The title property's name (krnl-serve reports types), or null. */
   title: string | null;
+  /** Every property by id. */
+  byId: Map<string, SchemaProperty>;
+  /** The target it was read for (its template property ids apply), if any. */
+  target?: string;
 }
 
-/** A db_schema answer as a TargetSchema, or SchemaError if it is not a usable schema. */
-export function parseSchema(r: unknown): TargetSchema {
+/** The template property ids of user-owned columns. */
+const OWNED_TEMPLATE_IDS = new Set(Object.values(TEMPLATE_PROPERTY_IDS).flatMap((cols) => Object.entries(cols).filter(([n]) => OWNED.has(normalize(n))).map(([, id]) => id)));
+
+/** A db_schema answer as a TargetSchema (for `target`'s database, if given), or SchemaError if it is not a usable schema. */
+export function parseSchema(r: unknown, target?: string): TargetSchema {
   const o = r && typeof r === 'object' && !Array.isArray(r) ? (r as Record<string, unknown>) : {};
   const nested = o.schema && typeof o.schema === 'object' ? (o.schema as Record<string, unknown>).properties : undefined;
   const props = Array.isArray(o.properties) ? o.properties : Array.isArray(nested) ? nested : null;
   if (!props || props.length === 0) throw new SchemaError('db_schema returned no properties');
-  const out: TargetSchema = { ownedIds: new Set(), names: new Map(), title: null };
+  const out: TargetSchema = { ownedIds: new Set(), names: new Map(), title: null, byId: new Map(), target };
+  const templateIds = target ? new Set(Object.values(TEMPLATE_PROPERTY_IDS[target] ?? {})) : new Set<string>();
   for (const p of props) {
     const x = p as Record<string, unknown> | null;
     if (!x || typeof x !== 'object' || typeof x.id !== 'string' || !x.id || typeof x.name !== 'string') throw new SchemaError('db_schema returned a malformed property');
-    if (OWNED.has(normalize(x.name))) out.ownedIds.add(x.id);
+    if (OWNED.has(normalize(x.name)) || (templateIds.has(x.id) && OWNED_TEMPLATE_IDS.has(x.id))) out.ownedIds.add(x.id);
     if (!out.names.has(normalize(x.name))) out.names.set(normalize(x.name), x.name);
     if (x.type === 'title' && out.title === null) out.title = x.name;
+    const choices = new Map<string, string>();
+    const settings = x.settings && typeof x.settings === 'object' ? (x.settings as Record<string, unknown>) : {};
+    for (const c of Array.isArray(settings.options) ? settings.options : []) {
+      const co = c as Record<string, unknown> | null;
+      if (co && typeof co.id === 'string' && typeof co.name === 'string' && !choices.has(normalize(co.name))) choices.set(normalize(co.name), co.id);
+    }
+    out.byId.set(x.id, { id: x.id, name: x.name, type: typeof x.type === 'string' ? x.type : 'text', choices });
   }
   return out;
 }
@@ -133,10 +181,6 @@ export function columnType(values: readonly unknown[]): 'number' | 'checkbox' | 
   if (seen.every((v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v))) return 'date';
   return 'text';
 }
-
-/** The reference an alert's text carries: non-reversible, so the key itself never reaches chat. */
-export const alertRef = (key: string): string => createHash('sha256').update(`krnl-alert\0${key}`, 'utf8').digest('hex').slice(0, 16);
-const refTag = (key: string) => `\`alert ${alertRef(key)}\``;
 
 /**
  * Alert text with every `@` defused (a word joiner after it), so a vendor, provider or row name can
@@ -163,16 +207,50 @@ function matches(row: Row, filter: Record<string, unknown> | undefined): boolean
   });
 }
 
-/** The column `col` is written to: the schema's own spelling, the title for "Name", or null if it is not there. */
-export function columnOf(schema: TargetSchema, col: string): string | null {
-  const named = schema.names.get(normalize(col));
-  if (named) return named;
-  if (normalize(col) === 'name' && schema.title) return schema.title;
+/**
+ * The property `col` stands for: the template's property of that id when the database has it
+ * (whatever it is called now), else the one of that name (any case), else the title for "Name".
+ */
+export function propertyOf(schema: TargetSchema, col: string): SchemaProperty | null {
+  const templateId = schema.target ? TEMPLATE_PROPERTY_IDS[schema.target]?.[col] : undefined;
+  const byTemplate = templateId ? schema.byId.get(templateId) : undefined;
+  if (byTemplate) return byTemplate;
+  const named = schema.names.get(normalize(col)) ?? (normalize(col) === 'name' ? schema.title : null);
+  if (!named) return null;
+  for (const prop of schema.byId.values()) if (prop.name === named) return prop;
   return null;
+}
+
+/** The column `col` is written to, as the schema spells it now, or null if it is not there. */
+export function columnOf(schema: TargetSchema, col: string): string | null {
+  const prop = propertyOf(schema, col);
+  if (prop) return prop.name;
+  // A schema built by hand (tests) may list names only.
+  return schema.names.get(normalize(col)) ?? (normalize(col) === 'name' ? schema.title : null);
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : 'unknown error');
 const isCode = (e: unknown, code: string, text?: RegExp) => e instanceof KrnlError && e.code === code && (!text || text.test(e.message));
+
+/**
+ * An update's `expect` as krnl-serve takes it: by property id, a select's (or multi-select's) choice
+ * by its id. A column the database lacks is empty: expecting it empty is dropped (it holds), and
+ * expecting a value there returns null (it cannot hold: a conflict, nothing sent).
+ */
+export function expectByIds(schema: TargetSchema, expect: Record<string, unknown>): Record<string, unknown> | null {
+  const out: Record<string, unknown> = {};
+  const empty = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+  for (const [col, v] of Object.entries(expect)) {
+    const prop = schema.byId.get(col) ?? propertyOf(schema, col);
+    if (!prop) {
+      if (empty(v)) continue;
+      return null;
+    }
+    const choice = (x: unknown) => (typeof x === 'string' ? (prop.choices.get(normalize(x)) ?? x) : x);
+    out[prop.id] = empty(v) ? null : prop.type === 'select' || prop.type === 'status' ? choice(v) : prop.type === 'multi_select' && Array.isArray(v) ? v.map(choice) : v;
+  }
+  return out;
+}
 
 export class KrnlSinks {
   private schemas = new Map<string, { schema: Promise<TargetSchema>; at: number }>();
@@ -199,7 +277,7 @@ export class KrnlSinks {
     const hit = this.schemas.get(target);
     // Reject negative elapsed time too so a backward clock jump invalidates the cache instead of extending it.
     if (hit && now >= hit.at && now - hit.at < (this.opts.schemaTtlMs ?? 60_000)) return hit.schema;
-    const schema = this.client.call('db_schema', { database }, signal).then(parseSchema);
+    const schema = this.client.call('db_schema', { database }, signal).then((r) => parseSchema(r, target));
     const entry = { schema, at: now };
     this.schemas.set(target, entry);
     schema.catch(() => {
@@ -257,9 +335,10 @@ export class KrnlSinks {
       const out: Array<[string, Cell]> = [];
       for (const [col, v] of Object.entries(r)) {
         if (skip(col)) continue;
-        const exact = columnOf(schema, col);
-        // By name in any case, by property id, or as the schema spells an owned column.
-        if (OWNED.has(normalize(col)) || schema.ownedIds.has(col) || (exact !== null && OWNED.has(normalize(exact)))) {
+        const prop = propertyOf(schema, col);
+        const exact = prop?.name ?? columnOf(schema, col);
+        // By name in any case, by property id (given, or the one it resolves to), or as the schema spells an owned column.
+        if (OWNED.has(normalize(col)) || schema.ownedIds.has(col) || (prop !== null && schema.ownedIds.has(prop.id)) || (exact !== null && OWNED.has(normalize(exact)))) {
           this.opts.logger.log('warn', 'Dropped a user-owned column a connector tried to write', { target, column: col });
           continue;
         }
@@ -318,14 +397,22 @@ export class KrnlSinks {
    * Update-only writes by row id (`db_rows_update`, one row per call so each outcome is known): a
    * row that is gone answers not_found and is reported in `missing` — it is never recreated, and no
    * key is involved, so a rekeyed row is never duplicated. User-owned columns and the Sync key are
-   * dropped; if the schema cannot be read, nothing is written. A row with `expect` is written only
-   * if, read again just before, it still holds those values (else it is in `conflicts`).
+   * dropped; if the schema cannot be read, nothing is written.
+   *
+   * A row's `expect` goes to krnl-serve with the edit, by property id (a template column by the
+   * template's id, whatever it is called now) and with a choice's id for a select, and krnl-serve
+   * checks it in the same write. A row that no longer holds those values answers `conflict`: nothing
+   * is written and the row is in `conflicts`, for the caller to read again and decide. A column the
+   * database does not have is empty, so expecting it empty holds and expecting a value is a conflict
+   * at once. An `expect` krnl-serve refuses (`bad_request` or `forbidden`: a property it cannot
+   * compare, hidden or computed) is a bug, not a race: it is logged as an error, nothing is written
+   * or retried, and the row is in `refused`.
    */
   async update(
     target: string,
     rows: Array<{ id: string; values: Record<string, unknown>; expect?: Record<string, unknown> }>,
     signal?: AbortSignal,
-  ): Promise<{ updated: number; missing: string[]; conflicts: string[] }> {
+  ): Promise<{ updated: number; missing: string[]; conflicts: string[]; refused: string[] }> {
     const database = this.databaseFor(target);
     for (const r of rows) if (typeof r.id !== 'string' || !ROW_ID.test(r.id)) throw new Error('Every update needs a row id');
     const values = await this.shape(
@@ -335,40 +422,50 @@ export class KrnlSinks {
       (col) => normalize(col) === normalize(SYNC_KEY) || col === 'key' || col === 'id',
       signal,
     );
-    const shaped = rows.map((r, i) => ({ id: r.id, values: values[i]!, expect: r.expect && typeof r.expect === 'object' ? { ...r.expect } : undefined }));
+    const schema = await this.writableSchema(target, database, signal);
     let updated = 0;
     const missing: string[] = [];
     const conflicts: string[] = [];
-    // Preconditions: read the rows again right before writing (krnl-serve has no compare-and-set).
-    let current: Map<string, Row> | null = null;
-    if (shaped.some((r) => r.expect && Object.keys(r.values).length)) current = new Map((await this.query(target, {}, signal)).map((r) => [r.id, r]));
-    for (const { expect, ...row } of shaped) {
-      if (Object.keys(row.values).length === 0) continue;
-      if (expect && current) {
-        const now = current.get(row.id);
-        if (!now) {
-          missing.push(row.id);
+    const refused: string[] = [];
+    for (const [i, r] of rows.entries()) {
+      const edit: Record<string, unknown> = { id: r.id, values: values[i]! };
+      if (Object.keys(edit.values as object).length === 0) continue;
+      if (r.expect && typeof r.expect === 'object') {
+        const expect = expectByIds(schema, r.expect);
+        if (expect === null) {
+          conflicts.push(r.id);
           continue;
         }
-        if (Object.entries(expect).some(([col, want]) => !sameCell(now[col], want))) {
-          conflicts.push(row.id);
-          continue;
-        }
+        if (Object.keys(expect).length) edit.expect = expect;
       }
       try {
-        const r = await this.client.call<{ updated?: unknown }>('db_rows_update', { database, edits: [row] }, signal);
-        if (!r || r.updated !== 1) throw new AckError('db_rows_update did not acknowledge the row');
+        const res = await this.client.call<{ updated?: unknown }>('db_rows_update', { database, edits: [edit] }, signal);
+        if (!res || res.updated !== 1) throw new AckError('db_rows_update did not acknowledge the row');
         updated++;
       } catch (e) {
         if (isCode(e, 'not_found')) {
-          missing.push(row.id);
+          missing.push(r.id);
+          continue;
+        }
+        if (edit.expect && isCode(e, 'conflict')) {
+          conflicts.push(r.id);
           continue;
         }
         this.schemas.delete(target);
+        if (edit.expect && (isCode(e, 'bad_request') || isCode(e, 'forbidden'))) {
+          this.opts.logger.log('error', 'krnl-serve refused an update precondition: a bug in what the sidecar expects, not a change to the row', {
+            target,
+            code: (e as KrnlError).code,
+            error: errText(e),
+            properties: Object.keys(edit.expect as object),
+          });
+          refused.push(r.id);
+          continue;
+        }
         throw e;
       }
     }
-    return { updated, missing, conflicts };
+    return { updated, missing, conflicts, refused };
   }
 
   /** Rows by property name, with `Name` standing for the title property when the database has no column of that name. */
@@ -376,7 +473,15 @@ export class KrnlSinks {
     const database = this.databaseFor(target);
     // A read needs no protection: without a schema, rows are only not aliased.
     const schema = await this.schemaFor(target, database, signal).catch(() => null);
-    const alias = schema?.title && !schema.names.has('name') ? schema.title : null;
+    // Each column connectors read, under the name they use, from the property it resolves to (a
+    // renamed template column by its id, the title for Name).
+    const aliases: Array<[string, string]> = [];
+    if (schema) {
+      for (const col of new Set(['Name', ...Object.keys(TEMPLATE_PROPERTY_IDS[target] ?? {})])) {
+        const prop = propertyOf(schema, col);
+        if (prop && prop.name !== col) aliases.push([col, prop.name]);
+      }
+    }
     const limit = Math.min(q.limit ?? QUERY_MAX, QUERY_MAX);
     const out: Row[] = [];
     let cursor: string | null | undefined = q.cursor ?? undefined;
@@ -387,7 +492,7 @@ export class KrnlSinks {
       const page = await this.client.call<{ rows?: Array<{ id: string; values?: Record<string, unknown> }>; cursor?: string | null }>('db_query', args, signal);
       for (const r of page?.rows ?? []) {
         const row: Row = { ...(r.values ?? {}), id: String(r.id) };
-        if (alias && !('Name' in row)) row.Name = row[alias] ?? null;
+        for (const [col, from] of aliases) row[col] = (r.values ?? {})[from] ?? null;
         if (matches(row, q.filter)) out.push(row);
         if (out.length >= limit) return out;
       }
@@ -397,33 +502,30 @@ export class KrnlSinks {
   }
 
   /**
-   * Posts an alert once. krnl-serve's `post` has no idempotency key, so: the local record first;
-   * then the channel's latest messages, for this agent's message carrying the alert's reference
-   * (a crash after posting, or a lost state.db); only then a post, never resent if its answer is
-   * lost. A missing #burn-alerts is made in the project (`channel_add`); with no project it goes to
-   * the workspace's #general.
+   * Posts an alert once. The local record first; then `post` with the alert's key as `dedupe_key`,
+   * which krnl-serve records with the message in the same write and answers `deduped: true` for ever
+   * after (a crash after posting, a lost answer, a lost state.db, another sidecar). So a resend is
+   * never blind: whatever landed before, at most one message exists per key. A missing #burn-alerts
+   * is made in the project (`channel_add`); with no project it goes to the workspace's #general.
    */
   async emitAlert(alert: Alert, at: Date, signal?: AbortSignal): Promise<{ created: boolean }> {
-    if (!alert.key || alert.key.length > 200) throw new Error('An alert needs a key of at most 200 characters');
+    if (typeof alert.key !== 'string' || !alert.key.trim() || alert.key.length > 200) throw new Error('An alert needs a key of 1 to 200 characters');
     if (this.state.alertPosted(alert.key)) return { created: false };
     const mark = alert.severity === 'critical' ? '🔴' : alert.severity === 'warn' ? '🟠' : '🔵';
     const channel = this.opts.channel ?? 'burn-alerts';
-    const tag = refTag(alert.key);
-    const prior = await this.findPosted(tag, signal);
-    if (prior) {
-      this.state.recordAlert(alert.key, prior, at);
-      return { created: false };
-    }
     const args: Record<string, unknown> = {
       channel,
       kind: 'status',
-      text: `${mark} **${defuseMentions(alert.title)}**\n\n${defuseMentions(alert.body)}\n\n${tag}`,
+      text: `${mark} **${defuseMentions(alert.title)}**\n\n${defuseMentions(alert.body)}`,
+      dedupe_key: alert.key,
     };
     if (this.opts.owner) args.to = this.opts.owner;
     if (this.opts.project) args.project = this.opts.project;
+    // Keyed, so krnl-serve deduplicates a resend: a 5xx or a dropped connection may be retried.
+    const send = () => this.client.call('post', args, signal, { idempotent: true });
     let r: unknown;
     try {
-      r = await this.client.call('post', args, signal, { idempotent: false });
+      r = await send();
     } catch (e) {
       if (!isCode(e, 'not_found', /no channel/i)) throw e;
       if (this.opts.project) {
@@ -436,27 +538,20 @@ export class KrnlSinks {
         this.opts.logger.log('warn', 'There is no alerts channel and no project to make it in: posting in #general', { channel });
         delete args.channel;
       }
-      r = await this.client.call('post', args, signal, { idempotent: false });
+      r = await send();
     }
-    const ack = checkPostAck(r);
+    let ack: { id: string | null; deduped: boolean };
+    try {
+      ack = checkPostAck(r);
+    } catch (e) {
+      // A message id without `deduped`: posted by a krnl-serve that ignored the key. It landed, so
+      // it is recorded (never posted again from here), and the run fails so the mismatch is seen.
+      const id = r && typeof r === 'object' && typeof (r as { id?: unknown }).id === 'string' ? (r as { id: string }).id : null;
+      if (id) this.state.recordAlert(alert.key, id, at);
+      throw e;
+    }
     this.state.recordAlert(alert.key, ack.id, at);
     return { created: !ack.deduped };
-  }
-
-  /** The id of this agent's latest message carrying `tag`, among the newest messages where alerts go. */
-  private async findPosted(tag: string, signal?: AbortSignal): Promise<string | null> {
-    const args: Record<string, unknown> = { limit: 100 };
-    if (this.opts.project) args.project = this.opts.project;
-    const r = await this.client.call<unknown>('messages', args, signal);
-    const list = Array.isArray(r) ? r : r && typeof r === 'object' && Array.isArray((r as { messages?: unknown }).messages) ? (r as { messages: unknown[] }).messages : [];
-    for (const m of [...list].reverse()) {
-      const o = m as Record<string, unknown> | null;
-      if (!o || typeof o.text !== 'string' || !o.text.includes(tag)) continue;
-      // krnl-serve names an agent as it was given, trimmed and cut to 60.
-      if (typeof o.by === 'string' && o.by.trim() !== this.client.agent.trim().slice(0, 60).trim()) continue;
-      return typeof o.id === 'string' && o.id ? o.id : '';
-    }
-    return null;
   }
 
   async checkin(doing: string, signal?: AbortSignal): Promise<void> {
@@ -464,7 +559,7 @@ export class KrnlSinks {
   }
 }
 
-/** The targets every binding must have: the databases burn-tracker@v1 makes. */
+/** The targets every binding must have: the databases the burn tracker makes. */
 export const REQUIRED_TARGETS = Object.freeze(Object.keys(BURN_TRACKER_TARGETS));
 
 /** The required targets missing (or not a non-blank database id) from `b`. */
@@ -482,11 +577,12 @@ export const MADE_DATABASES: Record<string, string> = { expenses: 'Expenses', me
 
 /**
  * The database ids for each target: explicit ones from configuration, otherwise from installing
- * burn-tracker@v1 (idempotent: an installed template answers with the databases it already made).
- * A target the template does not make (Metered, today) is found by name in the same project
- * (`db_list`) or else made there (`db_create`) — found first, so a create whose answer was lost is
- * never made twice. Throws unless every required target is bound, so an incomplete binding is
- * never cached.
+ * BURN_TRACKER_TEMPLATE (idempotent: an installed template answers with the databases it already
+ * made, and over burn-tracker@v1 it upgrades that workspace in place), bound by each database's
+ * template `ref`. A fresh install binds every target this way, with no schema change. A target the
+ * answer lacks (a database a person deleted) is found by name in the same project (`db_list`) or
+ * else made there (`db_create`) — found first, so a create whose answer was lost is never made
+ * twice. Throws unless every required target is bound, so an incomplete binding is never cached.
  */
 export async function resolveBindings(
   client: KrnlClient,
@@ -514,19 +610,28 @@ export async function resolveBindings(
     }
     r = await client.call<{ databases?: unknown }>('template_install', args, signal);
   }
+  // By the template's ref first: a database a person renamed is still the template's. By name
+  // only for an answer without refs.
   const found: Bindings = {};
-  const consider = (key: string, id: unknown) => {
-    const target = targetOf(key);
-    if (target && typeof id === 'string' && id.trim() && !found[target]) found[target] = id.trim();
-  };
   const dbs = r?.databases;
-  if (Array.isArray(dbs)) {
-    for (const d of dbs as Array<Record<string, unknown>>) {
-      const id = d?.id ?? d?.databaseId;
-      for (const k of [d?.key, d?.ref, d?.name]) if (typeof k === 'string') consider(k, id);
+  const listed: Array<{ id: unknown; keys: unknown[] }> = Array.isArray(dbs)
+    ? (dbs as Array<Record<string, unknown>>).map((d) => ({ id: d?.id ?? d?.databaseId, keys: [d?.ref, d?.key, d?.name] }))
+    : dbs && typeof dbs === 'object'
+      ? Object.entries(dbs).map(([k, v]) => ({ id: typeof v === 'string' ? v : (v as Record<string, unknown>)?.id, keys: [k] }))
+      : [];
+  const refTarget = new Map(Object.entries(TEMPLATE_REFS).map(([t, ref]) => [ref, t]));
+  for (const pass of ['ref', 'name'] as const) {
+    for (const d of listed) {
+      if (typeof d.id !== 'string' || !d.id.trim() || Object.values(found).includes(d.id.trim())) continue;
+      for (const k of d.keys) {
+        if (typeof k !== 'string') continue;
+        const target = pass === 'ref' ? refTarget.get(k) : targetOf(k);
+        if (target && !found[target]) {
+          found[target] = d.id.trim();
+          break;
+        }
+      }
     }
-  } else if (dbs && typeof dbs === 'object') {
-    for (const [k, v] of Object.entries(dbs)) consider(k, typeof v === 'string' ? v : (v as Record<string, unknown>)?.id);
   }
   const bound = { ...found, ...explicit };
   const lacking = missingTargets(bound);
