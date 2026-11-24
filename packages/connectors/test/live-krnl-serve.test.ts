@@ -181,10 +181,11 @@ function contractCases(fresh: () => Promise<Backend & { close(): Promise<void> }
     const monthly = billing.choices.get('monthly')!;
     expect(monthly).toEqual(expect.any(String));
     const update = (values: Record<string, unknown>, expect: Record<string, unknown>) => client.call('db_rows_update', { database: subs, edits: [{ id: row.id, values, expect }] });
-    // As db_query read it, or a plain day; a select by its choice id.
+    // Values must match as db_query read them (dates as { start }, not parsed from a plain day); a select by its choice id.
     expect(await update({ Amount: 21 }, { [S.Name!]: 'Vercel', [S[SYNC_KEY]!]: 'sub:v', [S['Last charged']!]: row.values['Last charged'], [S.Billing!]: monthly, [S.Notes!]: null })).toMatchObject({ updated: 1 });
-    expect(await update({ Amount: 22 }, { [S['Last charged']!]: '2026-10-03' })).toMatchObject({ updated: 1 });
-    await expect(update({ Amount: 23 }, { [S['Last charged']!]: '2026-10-04' })).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    expect(await update({ Amount: 22 }, { [S['Last charged']!]: { start: '2026-10-03' } })).toMatchObject({ updated: 1 });
+    await expect(update({ Amount: 23 }, { [S['Last charged']!]: '2026-10-03' })).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    await expect(update({ Amount: 23 }, { [S['Last charged']!]: { start: '2026-10-04' } })).rejects.toMatchObject({ code: 'conflict', status: 409 });
     const other = [...billing.choices.values()].find((c) => c !== monthly)!;
     await expect(update({ Amount: 24 }, { [S.Billing!]: other })).rejects.toMatchObject({ code: 'conflict', status: 409 });
     await expect(update({ Amount: 25 }, ['x'] as never)).rejects.toMatchObject({ code: 'bad_request' });

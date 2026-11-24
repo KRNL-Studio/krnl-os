@@ -379,7 +379,12 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
             // krnl-serve's target contract: a precondition on a property it cannot resolve is refused, not read as empty.
             if (!prop) return fail(400, 'bad_request', `expect names ${name}, which is not a property of this database. db_schema lists them.`);
             const have = rows[i]!.values[prop.name] ?? null;
-            if (!sameCell(have, want) && !sameCell(have, stored(prop, label(prop, want)))) {
+            // krnl-serve's one comparison (`same_cell`): values must match as `db_query` shows them
+            // (choices by id or unambiguous label; dates as `{ start }`, never parsed from plain strings).
+            const matches =
+              sameCell(have, want) ||
+              ((prop.type === 'select' || prop.type === 'status' || prop.type === 'multi_select') && sameCell(have, label(prop, want)));
+            if (!matches) {
               return fail(409, 'conflict', `Row ${e.id} changed: ${name} is no longer what was expected, so nothing was updated. Read it again and retry.`);
             }
           }
