@@ -3,7 +3,7 @@
 // #burn-alerts (`post` with a dedupe_key, so a retry never posts twice), health via `checkin`.
 
 import type { Alert, Cell, Row, RowQuery } from '../sdk.js';
-import type { KrnlClient } from './krnl-client.js';
+import { KrnlError, type KrnlClient } from './krnl-client.js';
 import type { Logger } from './redact.js';
 import type { StateStore } from './state.js';
 
@@ -45,6 +45,7 @@ export function checkPostAck(r: unknown): { id: string | null; deduped: boolean 
   return { id, deduped: false };
 }
 export const ROWS_PER_CALL = 500;
+const ROW_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const QUERY_PAGE = 200;
 const QUERY_MAX = 10_000;
 
@@ -192,6 +193,55 @@ export class KrnlSinks {
       updated += ack.updated;
     }
     return { created, updated };
+  }
+
+  /**
+   * Update-only writes by row id (`db_rows_update`, one row per call so each outcome is known): a
+   * row that is gone answers not_found and is reported in `missing` — it is never recreated, and no
+   * key is involved, so a rekeyed row is never duplicated. User-owned columns and the Sync key are
+   * dropped; if the schema cannot be read, nothing is written.
+   */
+  async update(target: string, rows: Array<{ id: string; values: Record<string, unknown> }>, signal?: AbortSignal): Promise<{ updated: number; missing: string[] }> {
+    const database = this.databaseFor(target);
+    let ownedIds: Set<string>;
+    try {
+      ownedIds = await this.protectedIds(target, database, signal);
+    } catch (e) {
+      throw new SchemaError(`Refusing to write ${target}: its schema could not be read, so user-owned columns cannot be protected (${e instanceof Error ? e.message : 'unknown error'})`);
+    }
+    const shaped = rows.map((r) => {
+      if (typeof r.id !== 'string' || !ROW_ID.test(r.id)) throw new Error('Every update needs a row id');
+      const values: Record<string, Cell> = {};
+      for (const [col, v] of Object.entries(r.values ?? {})) {
+        if (normalize(col) === normalize(SYNC_KEY) || col === 'key' || col === 'id') continue;
+        if (OWNED.has(normalize(col)) || ownedIds.has(col)) {
+          this.opts.logger.log('warn', 'Dropped a user-owned column a connector tried to write', { target, column: col });
+          continue;
+        }
+        if (v === undefined) continue;
+        if (!isCell(v)) throw new Error(`Column "${col}" holds a value that is not a cell`);
+        values[col] = v;
+      }
+      return { id: r.id, values };
+    });
+    let updated = 0;
+    const missing: string[] = [];
+    for (const row of shaped) {
+      if (Object.keys(row.values).length === 0) continue;
+      try {
+        const r = await this.client.call<{ updated?: unknown }>('db_rows_update', { database, edits: [row] }, signal);
+        if (!r || r.updated !== 1) throw new AckError('db_rows_update did not acknowledge the row');
+        updated++;
+      } catch (e) {
+        if (e instanceof KrnlError && e.code === 'not_found') {
+          missing.push(row.id);
+          continue;
+        }
+        this.ownedIds.delete(target);
+        throw e;
+      }
+    }
+    return { updated, missing };
   }
 
   async query(target: string, q: RowQuery = {}, signal?: AbortSignal): Promise<Row[]> {

@@ -266,36 +266,50 @@ export class Sidecar {
   }
 
   private async processDue(): Promise<void> {
-    const nudges = new Set<string>();
     try {
-      await this.processPages(nudges);
+      await this.processPages();
     } finally {
-      await this.runNudges(nudges);
+      await this.runDueNudges();
     }
   }
 
   /**
-   * Runs the streams handled webhook events asked for (`WebhookHandler.nudge`), each once: through
-   * the stream's own lock, never while it backs off after failures, and at most once a minute.
+   * Runs the streams handled webhook events asked for (`WebhookHandler.nudge`). Nudges live in
+   * state.db (recorded with the event itself), so one that cannot run yet — the stream ran less than
+   * a minute ago, or is backing off — still runs on a later pass, and survives a restart. Each is
+   * claimed atomically, so the daemon and `events replay` never both run it, and it is cleared only
+   * by a successful run that started after it was requested.
    */
-  private async runNudges(nudges: Set<string>): Promise<void> {
-    for (const key of nudges) {
+  private async runDueNudges(): Promise<void> {
+    for (const n of this.state.pendingNudges()) {
       if (this.shutdown.signal.aborted) return;
-      const [connector, stream] = key.split('\0') as [string, string];
-      if (!this.connectors.get(connector)?.connector.streams?.[stream]) continue;
+      const { connector, stream } = n;
+      const lc = this.connectors.get(connector);
+      if (!lc) continue; // not loaded here: keep it for a process that has it
+      if (!lc.connector.streams?.[stream]) {
+        this.state.dropNudge(connector, stream);
+        continue;
+      }
       const now = this.clock.now();
       const run = this.state.getRun(connector, stream);
       if (run.nextRetryAt && run.nextRetryAt.getTime() > now.getTime()) continue;
       if (run.lastAttemptAt && now.getTime() - run.lastAttemptAt.getTime() < NUDGE_MIN_INTERVAL_MS) continue;
+      // A run already in flight started before this nudge may have; never let it stand in for one.
+      if (this.locks.has(`${connector}/${stream}`)) continue;
+      const requestedAt = this.state.claimNudge(connector, stream, this.workerId, now);
+      if (!requestedAt) continue;
+      let ok = false;
       try {
-        await this.runStream(connector, stream);
+        ok = (await this.runStream(connector, stream)).ok;
       } catch (e) {
         this.logger.log('warn', 'A webhook nudge could not run its stream', { connector, stream, error: this.redactor.message(e) });
       }
+      if (ok) this.state.finishNudge(connector, stream, this.workerId, requestedAt);
+      else this.state.releaseNudge(connector, stream, this.workerId);
     }
   }
 
-  private async processPages(nudges: Set<string>): Promise<void> {
+  private async processPages(): Promise<void> {
     const now = this.clock.now();
     const maxRunMs = Math.max(1_000, EVENT_LEASE_MS - 60_000);
     // Keyset pagination: rows that cannot run now (unknown endpoint) never hide the ones behind them.
@@ -333,9 +347,9 @@ export class Sidecar {
         }
         const at = this.clock.now();
         if (r.ok) {
-          if (!this.state.markEventProcessed(ev.rowid, this.workerId, at)) this.logger.log('warn', 'Lost the claim on a webhook event before finishing it', { endpoint: ev.endpointId });
           const nudge = endpoint?.handler.nudge;
-          if (typeof nudge === 'string' && nudge) nudges.add(`${lc.connector.id}\0${nudge}`);
+          const ask = typeof nudge === 'string' && nudge ? { connector: lc.connector.id, stream: nudge } : undefined;
+          if (!this.state.markEventProcessed(ev.rowid, this.workerId, at, ask)) this.logger.log('warn', 'Lost the claim on a webhook event before finishing it', { endpoint: ev.endpointId });
           continue;
         }
         // Orderly shutdown releases the claim without burning a delivery's retry budget.
@@ -413,6 +427,7 @@ export class Sidecar {
     });
     const events = {
       ...this.state.eventCounts(),
+      pendingNudges: this.state.pendingNudges().map((n) => ({ connector: n.connector, stream: n.stream, requestedAt: n.requestedAt.toISOString() })),
       failedEvents: this.state.failedEvents(20).map((e) => ({
         endpoint: e.endpointId,
         event: e.eventKey.slice(0, 16),

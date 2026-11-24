@@ -9,7 +9,14 @@
 // - A transaction's fee is its `fee`, in the minor units of its currency (zero-decimal currencies
 //   such as JPY, KRW and VND; three-decimal ones such as KWD and BHD), plus Stripe's own charges
 //   billed as `stripe_fee` / `stripe_fx_fee` / `tax_fee` transactions (a negative amount, no fee).
-//   Sums are kept in integer minor units per currency, then converted into the base currency.
+//   Sums are kept in integer minor units per currency, then converted into the base currency and
+//   rounded to its own precision (0, 2 or 3 decimals). UGX is two-decimal in the API (Stripe keeps
+//   it that way for backwards compatibility), so it is not in the zero-decimal set.
+// - Fail closed: a transaction with an unknown currency, a bad `created`, a non-integer fee or
+//   amount, a duplicate id, or pagination that does not advance fails the run before ANY row (or
+//   $0 correction) is written — every month is fetched and checked first, then written.
+// - The api_key must be a restricted key (`rk_live_…` / `rk_test_…`) with read access to balance
+//   transactions; a secret key (`sk_…`) is refused without being echoed.
 // - The late-usage window, rollover and $0 corrections are GitHub's: the previous month is fetched
 //   again during the first 3 days (or until it was synced once after them), the days that carried a
 //   fee are remembered, and the rows about to be written are checkpointed first, so a fee refunded
@@ -22,7 +29,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { defineConnector, type Cell, type Connector, type RawRequest, type SyncContext, type WebhookHandler } from '../sdk.js';
 import { lateWindowClosed, monthsToFetch, previousMonthOf, projection } from './github.js';
-import { discardBody, money, obj, round2, slug } from './util.js';
+import { discardBody, money, obj, slug } from './util.js';
 
 export const STRIPE_API = 'https://api.stripe.com/v1';
 
@@ -38,12 +45,27 @@ export interface StripeConfig {
   webhook?: { endpoint: string; toleranceSec: number };
 }
 
-/** Currencies Stripe counts in whole units. */
-export const ZERO_DECIMAL = Object.freeze(new Set(['bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga', 'pyg', 'rwf', 'ugx', 'vnd', 'vuv', 'xaf', 'xof', 'xpf']));
+/**
+ * Currencies Stripe counts in whole units. Not UGX (nor ISK): Stripe represents those as
+ * two-decimal amounts for backwards compatibility — 5 UGX is an amount of 500.
+ */
+export const ZERO_DECIMAL = Object.freeze(new Set(['bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga', 'pyg', 'rwf', 'vnd', 'vuv', 'xaf', 'xof', 'xpf']));
 /** Currencies Stripe counts in thousandths. */
 export const THREE_DECIMAL = Object.freeze(new Set(['bhd', 'jod', 'kwd', 'omr', 'tnd']));
 /** Stripe's own charges that show as a balance transaction with a negative amount and no fee. */
 export const FEE_TYPES = Object.freeze(new Set(['stripe_fee', 'stripe_fx_fee', 'tax_fee']));
+
+/** Every currency Stripe settles in; anything else in a balance transaction fails the run. */
+export const STRIPE_CURRENCIES = Object.freeze(
+  new Set(
+    (
+      'usd aed afn all amd ang aoa ars aud awg azn bam bbd bdt bgn bhd bif bmd bnd bob brl bsd bwp byn bzd cad cdf chf clp cny cop crc cve czk djf dkk dop dzd ' +
+      'egp etb eur fjd fkp gbp gel gip gmd gnf gtq gyd hkd hnl htg huf idr ils inr isk jmd jod jpy kes kgs khr kmf krw kwd kyd kzt lak lbp lkr lrd lsl mad mdl ' +
+      'mga mkd mmk mnt mop mur mvr mwk mxn myr mzn nad ngn nio nok npr nzd omr pab pen pgk php pkr pln pyg qar ron rsd rub rwf sar sbd scr sek sgd shp sle sos ' +
+      'srd std stn szl thb tjs tnd top try ttd twd tzs uah ugx uyu uzs vnd vuv wst xaf xcd xof xpf yer zar zmw'
+    ).split(' '),
+  ),
+);
 
 export const decimalsOf = (currency: string): number => {
   const c = currency.toLowerCase();
@@ -52,6 +74,16 @@ export const decimalsOf = (currency: string): number => {
 
 /** An integer amount in `currency`'s minor units, as major units. */
 export const toMajor = (minor: number, currency: string): number => minor / 10 ** decimalsOf(currency);
+
+/** `n` rounded to `currency`'s own precision (0, 2 or 3 decimals). */
+export const roundTo = (n: number, currency: string): number => {
+  const f = 10 ** decimalsOf(currency);
+  const r = Math.round(n * f) / f;
+  return Object.is(r, -0) ? 0 : r;
+};
+
+/** A restricted Stripe key; secret keys (`sk_…`) are refused. */
+export const RESTRICTED_KEY = /^rk_(live|test)_[A-Za-z0-9_]{6,256}$/;
 
 const ACCOUNT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const ENDPOINT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -64,7 +96,7 @@ export function parseStripeConfig(input: unknown): StripeConfig {
   const account = o.account ?? 'default';
   if (typeof account !== 'string' || !ACCOUNT.test(account)) throw new Error('stripe: account must be a short name (letters, digits, . _ -)');
   const currency = typeof o.currency === 'string' ? o.currency.toUpperCase() : 'INR';
-  if (!/^[A-Z]{3}$/.test(currency)) throw new Error('stripe: currency must be a 3-letter code');
+  if (!/^[A-Z]{3}$/.test(currency) || !STRIPE_CURRENCIES.has(currency.toLowerCase())) throw new Error('stripe: currency must be a 3-letter code Stripe supports');
   const rates: Record<string, number> = { [currency]: 1 };
   for (const [k, v] of Object.entries(obj(o.rates, 'stripe rates'))) {
     if (!/^[A-Za-z]{3}$/.test(k) || typeof v !== 'number' || !Number.isFinite(v) || !(v > 0)) throw new Error(`stripe: rates.${k.slice(0, 8)} must be a positive number`);
@@ -101,10 +133,29 @@ export interface BalanceTransaction {
 
 const int = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) ? v : null);
 
+/**
+ * Checks a balance transaction strictly, throwing (never skipping) on anything malformed: a
+ * skipped fee would silently understate spend, or write a $0 correction over a real one.
+ * `bounds` are the `[gte, lt)` epoch seconds it was fetched for.
+ */
+export function checkTransaction(tx: unknown, bounds?: [number, number]): asserts tx is BalanceTransaction & { id: string; created: number; currency: string; fee: number; amount: number; type: string } {
+  if (!tx || typeof tx !== 'object' || Array.isArray(tx)) throw new Error('Stripe returned a balance transaction that is not an object');
+  const t = tx as BalanceTransaction;
+  if (typeof t.id !== 'string' || !TXN_ID.test(t.id)) throw new Error('Stripe returned a balance transaction without a valid id');
+  const created = int(t.created);
+  if (created === null || created <= 0) throw new Error('Stripe returned a balance transaction with an invalid created time');
+  if (bounds && (created < bounds[0] || created >= bounds[1])) throw new Error('Stripe returned a balance transaction outside the requested month');
+  if (typeof t.currency !== 'string' || !/^[a-z]{3}$/.test(t.currency) || !STRIPE_CURRENCIES.has(t.currency)) throw new Error('Stripe returned a balance transaction in an unknown currency');
+  if (int(t.fee) === null) throw new Error('Stripe returned a balance transaction whose fee is not a whole number of minor units');
+  if (int(t.amount) === null) throw new Error('Stripe returned a balance transaction whose amount is not a whole number of minor units');
+  if (typeof t.type !== 'string' || !EVT_TYPE.test(t.type)) throw new Error('Stripe returned a balance transaction without a valid type');
+}
+
 /** A transaction's fee in minor units: its `fee`, or Stripe's own charge for a fee-type transaction. */
 export function feeMinor(tx: BalanceTransaction): number {
-  const fee = int(tx.fee) ?? 0;
-  const amount = int(tx.amount) ?? 0;
+  const fee = int(tx.fee);
+  const amount = int(tx.amount);
+  if (fee === null || amount === null) throw new Error('Stripe returned a balance transaction whose fee or amount is not a whole number of minor units');
   if (typeof tx.type === 'string' && FEE_TYPES.has(tx.type) && fee === 0) return -amount;
   return fee;
 }
@@ -115,19 +166,20 @@ export interface DayFees {
   minor: Record<string, number>;
 }
 
-/** Fees summed per UTC day and currency, keeping only days in `month`. */
+/** Fees summed per UTC day and currency, keeping only days in `month`. Throws on any malformed transaction. */
 export function groupFees(txs: readonly BalanceTransaction[], month: string): DayFees[] {
   const days = new Map<string, DayFees>();
   for (const tx of txs) {
-    const created = int(tx.created);
-    const currency = typeof tx.currency === 'string' && /^[a-z]{3}$/i.test(tx.currency) ? tx.currency.toLowerCase() : null;
-    if (created === null || created <= 0 || !currency) continue;
+    checkTransaction(tx);
+    const created = tx.created;
+    const currency = tx.currency;
     const day = new Date(created * 1000).toISOString().slice(0, 10);
     if (day.slice(0, 7) !== month) continue;
     const minor = feeMinor(tx);
     if (minor === 0) continue;
     const d = days.get(day) ?? { day, minor: {} };
     d.minor[currency] = (d.minor[currency] ?? 0) + minor;
+    if (!Number.isSafeInteger(d.minor[currency])) throw new Error('Stripe fees overflowed a safe integer');
     days.set(day, d);
   }
   return [...days.values()].sort((a, b) => a.day.localeCompare(b.day));
@@ -149,11 +201,12 @@ export interface FeeGroup {
   amount: number;
 }
 
-export const chargedDays = (groups: readonly FeeGroup[]) => groups.filter((g) => round2(g.amount) !== 0).map((g) => g.day);
+/** Days whose fee, at the base currency's precision, is not zero. */
+export const chargedDays = (groups: readonly FeeGroup[], currency = 'INR') => groups.filter((g) => roundTo(g.amount, currency) !== 0).map((g) => g.day);
 
 /** Ledger rows for the days that carry a fee, plus a 0 row for each day charged before and not any more. */
 export function feeLedgerRows(cfg: StripeConfig, groups: readonly FeeGroup[], previouslyCharged: readonly string[] = []): Array<{ key: string } & Record<string, Cell>> {
-  const now = new Set(chargedDays(groups));
+  const now = new Set(chargedDays(groups, cfg.currency));
   const rows = [...groups.filter((g) => now.has(g.day)), ...previouslyCharged.filter((d) => !now.has(d)).map((day) => ({ day, amount: 0 }))];
   const account = slug(cfg.account);
   return rows
@@ -166,7 +219,7 @@ export function feeLedgerRows(cfg: StripeConfig, groups: readonly FeeGroup[], pr
       Provider: 'Stripe',
       Account: cfg.account,
       Product: 'fees',
-      Amount: round2(g.amount),
+      Amount: roundTo(g.amount, cfg.currency),
       Currency: cfg.currency,
       Source: 'stripe',
     }));
@@ -174,8 +227,8 @@ export function feeLedgerRows(cfg: StripeConfig, groups: readonly FeeGroup[], pr
 
 export function feeMeteredRow(cfg: StripeConfig, month: string, now: Date, groups: readonly FeeGroup[]): { key: string } & Record<string, Cell> {
   const today = now.toISOString().slice(0, 10);
-  const mtd = round2(groups.reduce((s, g) => s + g.amount, 0));
-  const completed = round2(groups.filter((g) => g.day < today).reduce((s, g) => s + g.amount, 0));
+  const mtd = roundTo(groups.reduce((s, g) => s + g.amount, 0), cfg.currency);
+  const completed = roundTo(groups.filter((g) => g.day < today).reduce((s, g) => s + g.amount, 0), cfg.currency);
   const p = projection(month, now, mtd, completed);
   return {
     key: `metered:stripe:${slug(cfg.account)}:${month}`,
@@ -184,7 +237,7 @@ export function feeMeteredRow(cfg: StripeConfig, month: string, now: Date, group
     Account: cfg.account,
     Month: month,
     'MTD spend': mtd,
-    'EOM projection': round2(p.eom),
+    'EOM projection': roundTo(p.eom, cfg.currency),
     Currency: cfg.currency,
     'Last synced': now.toISOString(),
   };
@@ -201,6 +254,7 @@ type Ctx = SyncContext<StripeConfig>;
 export async function fetchMonth(ctx: Ctx, month: string, apiKey: string): Promise<BalanceTransaction[]> {
   const [gte, lt] = monthBounds(month);
   const out: BalanceTransaction[] = [];
+  const ids = new Set<string>();
   let after: string | null = null;
   for (let page = 0; page < ctx.config.maxPages; page++) {
     const q = new URLSearchParams({ 'created[gte]': String(gte), 'created[lt]': String(lt), limit: '100' });
@@ -220,11 +274,20 @@ export async function fetchMonth(ctx: Ctx, month: string, apiKey: string): Promi
     }
     const list = body && typeof body === 'object' ? (body as { data?: unknown; has_more?: unknown }) : {};
     if (!Array.isArray(list.data) || typeof list.has_more !== 'boolean') throw new Error('Stripe balance transactions had no list');
-    out.push(...(list.data as BalanceTransaction[]));
-    if (!list.has_more) return out;
     const last = (list.data[list.data.length - 1] as BalanceTransaction | undefined)?.id;
-    if (typeof last !== 'string' || !TXN_ID.test(last)) throw new Error('Stripe balance transactions paged without a usable id');
-    after = last;
+    if (list.has_more) {
+      if (typeof last !== 'string' || !TXN_ID.test(last)) throw new Error('Stripe balance transactions paged without a usable id');
+      // A page that says "more" but does not move the cursor would loop (or be read twice).
+      if (last === after || ids.has(last)) throw new Error(`Stripe balance transactions for ${month} stalled: pagination did not advance`);
+    }
+    for (const tx of list.data as unknown[]) {
+      checkTransaction(tx, [gte, lt]);
+      if (ids.has(tx.id)) throw new Error(`Stripe balance transactions for ${month} repeated a transaction across pages`);
+      ids.add(tx.id);
+      out.push(tx);
+    }
+    if (!list.has_more) return out;
+    after = last as string;
   }
   throw new Error(`Stripe balance transactions for ${month} run past ${ctx.config.maxPages} pages: raise maxPages in the stripe config`);
 }
@@ -242,6 +305,8 @@ export const PENDING_CHARGED = 'pending-charged';
 
 async function syncFees(ctx: Ctx): Promise<void> {
   const apiKey = await ctx.secret('api_key');
+  // Never the key itself in the message: only what kind of key is wanted.
+  if (!RESTRICTED_KEY.test(apiKey)) throw new Error('stripe: api_key must be a restricted key (rk_live_… or rk_test_…) with read access to balance transactions; secret keys are refused');
   const prior = (await ctx.cursor.get<FeesCursor>()) ?? {};
   const pending = { ...((await ctx.cursor.get<Record<string, string[]>>(PENDING_CHARGED)) ?? {}) };
   const charged: Record<string, string[]> = {};
@@ -250,20 +315,24 @@ async function syncFees(ctx: Ctx): Promise<void> {
   // Any month with unconfirmed write-ahead days is fetched again, so a rollover never drops a $0 correction.
   const pendingMonths = Object.keys(pending).filter((m) => /^\d{4}-\d{2}$/.test(m) && (pending[m]?.length ?? 0) > 0);
   const months = [...new Set([...pendingMonths, ...monthsToFetch(ctx.now, finalized)])].sort();
+  // Fetch and check every month first: one malformed transaction anywhere writes nothing at all.
+  const fetched: Array<[string, FeeGroup[]]> = [];
   for (const month of months) {
     const days = groupFees(await fetchMonth(ctx, month, apiKey), month);
-    const groups: FeeGroup[] = days.map((d) => ({ day: d.day, amount: dayTotal(d, ctx.config) }));
+    fetched.push([month, days.map((d) => ({ day: d.day, amount: dayTotal(d, ctx.config) }))]);
+  }
+  for (const [month, groups] of fetched) {
     const before = [...new Set([...(prior.charged?.[month] ?? []), ...(pending[month] ?? [])])].sort();
     const ledger = feeLedgerRows(ctx.config, groups, before);
     if (ledger.length) {
       // Write-ahead: note every charged day before writing, so no acknowledged fee is ever forgotten.
-      pending[month] = [...new Set([...(pending[month] ?? []), ...chargedDays(groups)])].sort();
+      pending[month] = [...new Set([...(pending[month] ?? []), ...chargedDays(groups, ctx.config.currency)])].sort();
       await ctx.cursor.checkpoint(pending, PENDING_CHARGED);
       await ctx.rows('expenses').upsert(ledger);
     }
     const summary = feeMeteredRow(ctx.config, month, ctx.now, groups);
     await ctx.rows('metered').upsert([summary]);
-    charged[month] = chargedDays(groups);
+    charged[month] = chargedDays(groups, ctx.config.currency);
     mtd[month] = summary['MTD spend'] as number;
     if (month === previousMonthOf(ctx.now) && lateWindowClosed(ctx.now)) finalized = month;
     ctx.log('Synced Stripe fees', { month, days: charged[month]!.length, mtd: money(mtd[month]!, ctx.config.currency) });

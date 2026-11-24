@@ -35,7 +35,7 @@ export interface SpooledEvent {
   payload: unknown;
 }
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS cursors (
   connector TEXT NOT NULL, stream TEXT NOT NULL, key TEXT NOT NULL,
@@ -61,7 +61,20 @@ CREATE INDEX IF NOT EXISTS webhook_events_due ON webhook_events (processed_at, f
 CREATE TABLE IF NOT EXISTS alerts_posted (
   alert_hash TEXT PRIMARY KEY, message_id TEXT, posted_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_nudges (
+  connector TEXT NOT NULL, stream TEXT NOT NULL, requested_at TEXT NOT NULL,
+  claimed_by TEXT, claimed_until TEXT,
+  PRIMARY KEY (connector, stream)
+);
 `;
+
+export interface PendingNudge {
+  connector: string;
+  stream: string;
+  requestedAt: Date;
+  claimedBy: string | null;
+  claimedUntil: Date | null;
+}
 
 /** How long a claimed webhook event stays claimed: longer than any run may take. */
 export const EVENT_LEASE_MS = 15 * 60_000;
@@ -293,6 +306,8 @@ export class StateStore {
       changed += Number(this.db.prepare('UPDATE stream_runs SET next_retry_at = ? WHERE next_retry_at > ?').run(cap, cap).changes);
       changed += Number(this.db.prepare('UPDATE webhook_events SET next_retry_at = ? WHERE next_retry_at > ?').run(cap, cap).changes);
       changed += Number(this.db.prepare('UPDATE webhook_events SET claimed_until = ? WHERE claimed_until > ?').run(cap, cap).changes);
+      changed += Number(this.db.prepare('UPDATE pending_nudges SET claimed_until = ? WHERE claimed_until > ?').run(cap, cap).changes);
+      changed += Number(this.db.prepare('UPDATE pending_nudges SET requested_at = ? WHERE requested_at > ?').run(n, n).changes);
     });
     return changed;
   }
@@ -383,15 +398,83 @@ export class StateStore {
     return { pending: Number(r.pending ?? 0), failed: Number(r.failed ?? 0), processed: Number(r.processed ?? 0) };
   }
 
-  /** Marks a claimed event processed. False (and nothing changed) when `owner` no longer holds the claim. */
-  markEventProcessed(rowid: number, owner: string, at: Date): boolean {
+  /**
+   * Marks a claimed event processed — and, in the same transaction, records the stream run it asks
+   * for (`nudge`), so a crash between the two can never lose the nudge. False (and nothing changed)
+   * when `owner` no longer holds the claim.
+   */
+  markEventProcessed(rowid: number, owner: string, at: Date, nudge?: { connector: string; stream: string }): boolean {
+    let done = false;
+    this.tx(() => {
+      const r = this.db
+        .prepare(
+          'UPDATE webhook_events SET processed_at = ?, next_retry_at = NULL, last_error = NULL, claimed_by = NULL, claimed_until = NULL ' +
+            'WHERE rowid = ? AND claimed_by = ? AND processed_at IS NULL',
+        )
+        .run(iso(at), rowid, owner);
+      done = Number(r.changes) === 1;
+      if (done && nudge) this.putNudge(nudge.connector, nudge.stream, at);
+    });
+    return done;
+  }
+
+  // ---- durable stream nudges ----
+
+  private putNudge(connector: string, stream: string, at: Date): void {
+    this.db
+      .prepare(
+        'INSERT INTO pending_nudges (connector, stream, requested_at) VALUES (?, ?, ?) ' +
+          'ON CONFLICT (connector, stream) DO UPDATE SET requested_at = MAX(requested_at, excluded.requested_at)',
+      )
+      .run(connector, stream, iso(at));
+  }
+
+  /** Asks for one more run of a stream (coalesced with any nudge already pending). */
+  requestNudge(connector: string, stream: string, at: Date): void {
+    this.putNudge(connector, stream, at);
+  }
+
+  pendingNudges(): PendingNudge[] {
+    return (this.db.prepare('SELECT * FROM pending_nudges ORDER BY requested_at, connector, stream').all() as Record<string, unknown>[]).map((r) => ({
+      connector: String(r.connector),
+      stream: String(r.stream),
+      requestedAt: new Date(String(r.requested_at)),
+      claimedBy: (r.claimed_by as string | null) ?? null,
+      claimedUntil: date(r.claimed_until),
+    }));
+  }
+
+  /**
+   * Claims a pending nudge atomically (unclaimed, or its lease ran out), so the daemon and a CLI
+   * replay never both run it. Returns the request time the claim covers, or null.
+   */
+  claimNudge(connector: string, stream: string, owner: string, now: Date, leaseMs = EVENT_LEASE_MS): Date | null {
     const r = this.db
       .prepare(
-        'UPDATE webhook_events SET processed_at = ?, next_retry_at = NULL, last_error = NULL, claimed_by = NULL, claimed_until = NULL ' +
-          'WHERE rowid = ? AND claimed_by = ? AND processed_at IS NULL',
+        'UPDATE pending_nudges SET claimed_by = ?, claimed_until = ? WHERE connector = ? AND stream = ? AND (claimed_by IS NULL OR claimed_until IS NULL OR claimed_until <= ?) RETURNING requested_at',
       )
-      .run(iso(at), rowid, owner);
-    return Number(r.changes) === 1;
+      .get(owner, iso(new Date(now.getTime() + leaseMs)), connector, stream, iso(now)) as { requested_at: string } | undefined;
+    return r ? new Date(r.requested_at) : null;
+  }
+
+  /**
+   * Finishes a claimed nudge after its run succeeded: removed if no newer nudge arrived meanwhile,
+   * otherwise only released (so the newer one still runs).
+   */
+  finishNudge(connector: string, stream: string, owner: string, requestedAt: Date): void {
+    this.tx(() => {
+      const r = this.db.prepare('DELETE FROM pending_nudges WHERE connector = ? AND stream = ? AND claimed_by = ? AND requested_at = ?').run(connector, stream, owner, iso(requestedAt));
+      if (Number(r.changes) === 0) this.releaseNudge(connector, stream, owner);
+    });
+  }
+
+  releaseNudge(connector: string, stream: string, owner: string): void {
+    this.db.prepare('UPDATE pending_nudges SET claimed_by = NULL, claimed_until = NULL WHERE connector = ? AND stream = ? AND claimed_by = ?').run(connector, stream, owner);
+  }
+
+  /** Drops a nudge for a stream that no longer exists. */
+  dropNudge(connector: string, stream: string): void {
+    this.db.prepare('DELETE FROM pending_nudges WHERE connector = ? AND stream = ? AND claimed_by IS NULL').run(connector, stream);
   }
 
   /**

@@ -5,9 +5,14 @@
 //
 // - `startGooglePkceFlow` is the one-time sign-in: an ephemeral listener on 127.0.0.1 (port 0), an
 //   S256 PKCE challenge, a random `state` compared in constant time, and the code exchanged at
-//   oauth2.googleapis.com over the egress-checked fetch. The listener takes `GET /callback` with a
-//   loopback Host only, answers with fixed HTML (never echoing the query), and is torn down however
-//   the flow ends.
+//   oauth2.googleapis.com over the egress-checked fetch. The listener takes exactly `GET /callback`
+//   (raw path, plus a query) with a single `Host: 127.0.0.1:<port>` header only, refuses requests
+//   with too many headers (431), answers with fixed HTML (never echoing the query), and is closed as
+//   soon as the callback's response is flushed — before the code exchange — or however the flow ends.
+//   A browser opener that hangs never holds it open: the timeout and the abort signal race it.
+// - Least privilege: one flow per connector, each asking for that connector's scope alone. The
+//   granted scope is checked on the exchange and on every refresh: anything narrower, or any scope
+//   that was not asked for, fails closed.
 // - `GoogleTokenSource` turns the refresh token into short-lived access tokens through `ctx.fetch`
 //   (so the allowlist, DNS pinning, byte cap, timeout and scrubbing all apply). Tokens are cached in
 //   memory only, per (connector, scopes, credential), against the monotonic clock, refreshed 60s
@@ -37,6 +42,27 @@ export const REFRESH_EARLY_MS = 60_000;
 const MAX_TOKEN_BODY = 64 * 1024;
 const TOKEN = /^[\x21-\x7e]{10,4096}$/;
 const ERROR_CODE = /^[a-z_]{1,64}$/;
+/** Requests to the loopback listener with more headers than this are refused (431). */
+export const MAX_CALLBACK_HEADERS = 64;
+const CALLBACK_REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * Checks what Google granted against what was asked for: every scope present, and nothing else
+ * (a refresh token minted for a broader scope is never used). Throws a fixed message otherwise.
+ */
+export function checkGrantedScopes(scope: unknown, wanted: readonly string[], what: string): void {
+  if (typeof scope !== 'string' || scope.length > 4096) throw new GoogleOAuthError(`Google did not say which scopes it granted during ${what}: sign in again with \`krnl-connectors oauth google\``);
+  const granted = new Set(scope.split(/\s+/).filter(Boolean));
+  const missing = wanted.filter((s) => !granted.has(s));
+  if (missing.length) throw new GoogleOAuthError(`Google did not grant every scope asked for during ${what} (missing: ${missing.join(', ')}): sign in again and allow them all`);
+  const extra = [...granted].filter((s) => !wanted.includes(s));
+  if (extra.length) {
+    const named = extra.filter((s) => /^https:\/\/www\.googleapis\.com\/auth\/[a-z.]{1,64}$/.test(s));
+    throw new GoogleOAuthError(
+      `Google granted more than this connector needs during ${what}${named.length ? ` (${named.join(', ')})` : ''}: run \`krnl-connectors oauth google\` again, which signs each connector in with its own scope`,
+    );
+  }
+}
 
 export class GoogleOAuthError extends Error {
   constructor(
@@ -171,17 +197,23 @@ export async function startGooglePkceFlow(opts: PkceFlowOptions): Promise<PkceFl
 
     const onRequest = (req: IncomingMessage, res: ServerResponse) => {
       req.resume();
-      const host = req.headers.host ?? '';
-      // DNS rebinding and stray local requests: only this exact loopback origin, only GET /callback.
-      if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return reply(res, 400, REFUSED_HTML);
+      // Counted on the raw list: Node keeps only the first of repeated Host headers.
+      if (req.rawHeaders.length / 2 > MAX_CALLBACK_HEADERS) return reply(res, 431, REFUSED_HTML);
+      const hosts: string[] = [];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) if (req.rawHeaders[i]!.toLowerCase() === 'host') hosts.push(req.rawHeaders[i + 1]!);
+      // DNS rebinding and stray local requests: one Host header, exactly the redirect URI's origin.
+      if (hosts.length !== 1 || hosts[0] !== `127.0.0.1:${port}`) return reply(res, 400, REFUSED_HTML);
       if (req.method !== 'GET') return reply(res, 405, REFUSED_HTML);
+      // The raw request target, not a normalized URL: `/callback` exactly, then an optional query.
+      const target = req.url ?? '';
+      const q = target.indexOf('?');
+      if ((q === -1 ? target : target.slice(0, q)) !== '/callback') return reply(res, 404, REFUSED_HTML);
       let url: URL;
       try {
-        url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+        url = new URL(target, `http://127.0.0.1:${port}`);
       } catch {
         return reply(res, 400, REFUSED_HTML);
       }
-      if (url.pathname !== '/callback') return reply(res, 404, REFUSED_HTML);
       if (done) return reply(res, 410, REFUSED_HTML);
       // Without the right state nothing counts — not even an error — so a stray request cannot end the flow.
       const got = url.searchParams.get('state') ?? '';
@@ -197,13 +229,26 @@ export async function startGooglePkceFlow(opts: PkceFlowOptions): Promise<PkceFl
       if (!code || code.length > 2048 || !/^[\x21-\x7e]+$/.test(code)) return reply(res, 400, REFUSED_HTML);
       done = true;
       redactor.add(code);
+      // The flow goes on (and the listener closes) once the browser has its page.
+      res.once('close', () => settle.ok(code));
       reply(res, 200, CALLBACK_HTML);
-      settle.ok(code);
     };
 
-    server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000, keepAliveTimeout: 1_000, maxHeaderSize: 16 * 1024 }, onRequest);
+    server = createServer(
+      {
+        requestTimeout: CALLBACK_REQUEST_TIMEOUT_MS,
+        headersTimeout: 5_000,
+        keepAliveTimeout: 1_000,
+        maxHeaderSize: 16 * 1024,
+        // Timeouts are only enforced when connections are checked: check often enough to honor them.
+        connectionsCheckingInterval: 1_000,
+      },
+      onRequest,
+    );
     server.maxConnections = 16;
-    server.maxHeadersCount = 64;
+    // 0 = Node does not silently drop headers past a count (which could hide a second Host); the
+    // handler refuses too many itself, with 431.
+    server.maxHeadersCount = 0;
     await new Promise<void>((resolve, reject) => {
       server!.once('error', reject);
       server!.listen(0, '127.0.0.1', () => {
@@ -237,8 +282,15 @@ export async function startGooglePkceFlow(opts: PkceFlowOptions): Promise<PkceFl
       access_type: 'offline',
       prompt: 'consent',
     });
-    await opts.openUrl(auth.toString());
+    // Not awaited: an opener that hangs must not outlive the timeout or the abort.
+    Promise.resolve()
+      .then(() => opts.openUrl(auth.toString()))
+      .catch((e: unknown) => settle.fail(e instanceof GoogleOAuthError ? e : new GoogleOAuthError('Could not show the Google sign-in URL')));
     const code = await codePromise;
+    // The listener's job is done: close it before talking to Google.
+    clearTimeout(timer);
+    await closeServer(server);
+    server = undefined;
 
     const fetchToken = createEgressFetch({ hosts: [GOOGLE_TOKEN_HOST], redactor, fetchImpl: opts.fetchImpl, resolve: opts.resolve, signal: opts.signal, maxRetries: 1 });
     let res: Response;
@@ -256,22 +308,20 @@ export async function startGooglePkceFlow(opts: PkceFlowOptions): Promise<PkceFl
     if (typeof refreshToken !== 'string' || !TOKEN.test(refreshToken)) {
       throw new GoogleOAuthError('Google did not return a refresh token: remove the app at https://myaccount.google.com/permissions and sign in again');
     }
-    const scope = typeof body.scope === 'string' ? body.scope : '';
-    const granted = new Set(scope.split(/\s+/).filter(Boolean));
-    const missing = opts.scopes.filter((s) => !granted.has(s));
-    if (missing.length) throw new GoogleOAuthError(`Google did not grant every scope asked for (missing: ${missing.join(', ')}): sign in again and allow them all`);
-    return { refreshToken, scope };
+    checkGrantedScopes(body.scope, opts.scopes, 'sign-in');
+    return { refreshToken, scope: body.scope as string };
   } finally {
     clearTimeout(timer);
     if (onAbort) opts.signal?.removeEventListener('abort', onAbort);
-    if (server) {
-      const s = server;
-      await new Promise<void>((r) => {
-        s.close(() => r());
-        s.closeAllConnections();
-      });
-    }
+    if (server) await closeServer(server);
   }
+}
+
+function closeServer(s: Server): Promise<void> {
+  return new Promise<void>((r) => {
+    s.close(() => r());
+    s.closeAllConnections();
+  });
 }
 
 // ---- access tokens for a sync ----
@@ -326,7 +376,7 @@ export class GoogleTokenSource {
       if (hit) this.cache.delete(key);
       let p = this.inflight.get(key);
       if (!p) {
-        p = this.refresh(ctx, { clientId, clientSecret, refreshToken }).then((c) => {
+        p = this.refresh(ctx, { clientId, clientSecret, refreshToken }, req.scopes).then((c) => {
           this.cache.set(key, c);
           return c;
         });
@@ -349,7 +399,7 @@ export class GoogleTokenSource {
     for (const k of [...this.cache.keys()]) if (connector === undefined || k.startsWith(`${connector}\0`)) this.cache.delete(k);
   }
 
-  private async refresh(ctx: TokenCtx, c: { clientId: string; clientSecret?: string; refreshToken: string }): Promise<Cached> {
+  private async refresh(ctx: TokenCtx, c: { clientId: string; clientSecret?: string; refreshToken: string }, scopes: readonly string[]): Promise<Cached> {
     this.refreshes++;
     let res: Response;
     try {
@@ -366,6 +416,8 @@ export class GoogleTokenSource {
     const body = await tokenResponse(res, 'token refresh');
     const token = body.access_token;
     if (typeof token !== 'string' || !TOKEN.test(token)) throw new GoogleOAuthError("Google's token endpoint returned no usable access token");
+    // Every refresh: the token must carry this connector's scope and nothing broader.
+    checkGrantedScopes(body.scope, scopes, 'token refresh');
     const expiresIn = typeof body.expires_in === 'number' && Number.isFinite(body.expires_in) && body.expires_in > 0 ? Math.min(body.expires_in, 86_400) : 3600;
     return { token, expiresAt: started + Math.max(0, expiresIn * 1000 - REFRESH_EARLY_MS) };
   }

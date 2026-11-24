@@ -5,7 +5,12 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  checkTransaction,
+  chargedDays,
   createStripeConnector,
+  decimalsOf,
+  feeMeteredRow,
+  roundTo,
   dayTotal,
   feeLedgerRows,
   feeMinor,
@@ -20,8 +25,10 @@ import {
 import { fakeStripe, tx, upstreamFetch, type FakeStripe } from './helpers/fake-apis.js';
 import { startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
 import { ManualClock, openSidecar, seedVault, tempDir } from './helpers/setup.js';
+import { StateStore } from '../src/runtime/state.js';
+import { Redactor } from '../src/runtime/redact.js';
 
-const API_KEY = 'sk_test_stripe_api_key_0001';
+const API_KEY = 'rk_test_stripe_api_key_0001';
 const WH_SECRET = 'whsec_stripe_signing_secret_0001';
 const cfg = parseStripeConfig({ account: 'acme', usdToInrRate: 85, rates: { JPY: 0.56, KWD: 276 } });
 
@@ -41,7 +48,8 @@ describe('stripe fee math', () => {
     expect(feeMinor({ type: 'refund', amount: -10_000, fee: -20 })).toBe(-20);
     expect(feeMinor({ type: 'stripe_fee', amount: -500, fee: 0 })).toBe(500);
     expect(feeMinor({ type: 'payout', amount: -9_000, fee: 0 })).toBe(0);
-    expect(feeMinor({ type: 'charge', amount: 1, fee: 1.5 })).toBe(0);
+    // Round 1 #10: a non-integer fee fails closed instead of counting as 0.
+    expect(() => feeMinor({ type: 'charge', amount: 1, fee: 1.5 })).toThrow('whole number');
   });
 
   it('sums fees per UTC day and currency within the month, into the base currency', () => {
@@ -72,6 +80,45 @@ describe('stripe fee math', () => {
       ['led:stripe:acme:2026-11-01:fees', 0],
       ['led:stripe:acme:2026-11-02:fees', 42.5],
     ]);
+  });
+
+  it('Round 1 #6: UGX is two-decimal in the API, and rows round to the base currency precision', () => {
+    expect(decimalsOf('ugx')).toBe(2);
+    expect(toMajor(500, 'ugx')).toBe(5);
+    const ugx = parseStripeConfig({ account: 'acme', currency: 'UGX' });
+    expect(dayTotal({ day: '2026-11-01', minor: { ugx: 500 } }, ugx)).toBe(5);
+    // A three-decimal base keeps a fee of 0.004 KWD instead of rounding it to 0.
+    const kwd = parseStripeConfig({ account: 'acme', currency: 'KWD' });
+    const groups = [{ day: '2026-11-02', amount: dayTotal({ day: '2026-11-02', minor: { kwd: 4 } }, kwd) }];
+    expect(groups[0]!.amount).toBe(0.004);
+    expect(chargedDays(groups, 'KWD')).toEqual(['2026-11-02']);
+    expect(feeLedgerRows(kwd, groups).map((r) => [r.key, r.Amount, r.Currency])).toEqual([['led:stripe:acme:2026-11-02:fees', 0.004, 'KWD']]);
+    expect(feeMeteredRow(kwd, '2026-11', new Date('2026-11-03T00:00:00Z'), groups)['MTD spend']).toBe(0.004);
+    // A zero-decimal base rounds to whole units, and the $0 comparison uses that precision too.
+    const jpy = parseStripeConfig({ account: 'acme', currency: 'JPY' });
+    expect(feeLedgerRows(jpy, [{ day: '2026-11-03', amount: 12.6 }]).map((r) => r.Amount)).toEqual([13]);
+    expect(chargedDays([{ day: '2026-11-03', amount: 0.4 }], 'JPY')).toEqual([]);
+    expect(roundTo(0.0049, 'INR')).toBe(0);
+    expect(() => parseStripeConfig({ currency: 'ZZZ' })).toThrow('Stripe supports');
+  });
+
+  it('Round 1 #10: checks every balance transaction strictly', () => {
+    const ok = tx('2026-11-02T10:00:00Z', 100);
+    expect(() => checkTransaction(ok)).not.toThrow();
+    const bad: Array<[Record<string, unknown>, string]> = [
+      [{ ...ok, currency: 'zzz' }, 'unknown currency'],
+      [{ ...ok, currency: 'USD' }, 'unknown currency'],
+      [{ ...ok, created: '1730000000' }, 'created'],
+      [{ ...ok, created: -5 }, 'created'],
+      [{ ...ok, fee: 1.5 }, 'fee'],
+      [{ ...ok, fee: '100' }, 'fee'],
+      [{ ...ok, amount: Number.MAX_SAFE_INTEGER + 2 }, 'amount'],
+      [{ ...ok, id: 'nope' }, 'id'],
+      [{ ...ok, type: 7 }, 'type'],
+    ];
+    for (const [t, want] of bad) expect(() => checkTransaction(t), want).toThrow(want);
+    expect(() => checkTransaction(ok, monthBounds('2026-12'))).toThrow('outside the requested month');
+    expect(() => groupFees([ok, { ...ok, fee: 2.5 }], '2026-11')).toThrow('whole number');
   });
 
   it('validates its configuration and only declares the webhook secret when it has a webhook', () => {
@@ -243,5 +290,179 @@ describe('stripe fees stream', () => {
     }
     const db = readFileSync(join(tmp.dir, 'connectors', 'ws_test', 'state.db')).toString('latin1');
     for (const s of ['customer.pii@example.com', 'Jane Customer', 'billing_details', '999999']) expect(db).not.toContain(s);
+  });
+
+  it('Round 1 #10: one malformed transaction next to valid ones writes nothing — not even a $0 correction', async () => {
+    const clock = new ManualClock('2026-12-02T06:00:00Z');
+    // November had a charged day before; December's page holds one bad item among good ones.
+    stripe.txs.push(tx('2026-11-29T10:00:00Z', 100), tx('2026-12-01T10:00:00Z', 300), tx('2026-12-01T11:00:00Z', 1.5), tx('2026-12-01T12:00:00Z', 200));
+    const { sidecar } = await open(clock);
+    sidecar.state.putCursor('stripe', 'fees', 'default', { finalized: '2026-10', charged: { '2026-11': ['2026-11-15'] } }, clock.now());
+    const r = await sidecar.runStream('stripe', 'fees');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('whole number');
+    expect(krnl.rows('expenses')).toHaveLength(0);
+    expect(krnl.rows('metered')).toHaveLength(0);
+    expect(krnl.calls.filter((c) => c.action === 'db_rows_add')).toHaveLength(0);
+    await sidecar.close();
+  });
+
+  it('Round 1 #10: unknown currencies, invalid created times and stalled pagination fail before any write', async () => {
+    const cases: Array<[(s: FakeStripe) => void, string]> = [
+      [(s) => s.txs.push(tx('2026-11-10T10:00:00Z', 100), tx('2026-11-11T10:00:00Z', 100, 'xyz')), 'unknown currency'],
+      [(s) => s.txs.push(tx('2026-11-10T10:00:00Z', 100), { ...tx('2026-11-11T10:00:00Z', 100), created: Date.parse('2026-11-11T10:00:00Z') / 1000 + 0.5 }), 'created'],
+      [
+        (s) => {
+          s.txs.push(tx('2026-11-10T10:00:00Z', 100), tx('2026-11-11T10:00:00Z', 100));
+          // Every page claims more but returns the same items: starting_after never advances.
+          s.handle = (call) => {
+            s.calls.push(call);
+            return new Response(JSON.stringify({ object: 'list', data: [s.txs[0]], has_more: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+          };
+        },
+        'stalled',
+      ],
+    ];
+    for (const [arrange, want] of cases) {
+      stripe = fakeStripe();
+      arrange(stripe);
+      const { sidecar } = await open(new ManualClock('2026-11-20T06:00:00Z'));
+      sidecar.state.putCursor('stripe', 'fees', 'default', { finalized: '2026-10', charged: { '2026-11': ['2026-11-01'] } }, new Date('2026-11-20T06:00:00Z'));
+      const r = await sidecar.runStream('stripe', 'fees');
+      expect(r.ok, want).toBe(false);
+      expect(r.error).toContain(want);
+      expect(krnl.rows('expenses')).toHaveLength(0);
+      expect(krnl.rows('metered')).toHaveLength(0);
+      await sidecar.close();
+    }
+  });
+
+  it('Round 1 #6: writes UGX fees as 5 UGX for 500 minor units, and keeps 0.004 KWD', async () => {
+    stripe.txs.push(tx('2026-11-10T10:00:00Z', 500, 'ugx'), tx('2026-11-11T10:00:00Z', 4, 'kwd'));
+    const { sidecar } = await open(new ManualClock('2026-11-20T06:00:00Z'), { currency: 'UGX', rates: { KWD: 12_000 } });
+    sidecar.state.putCursor('stripe', 'fees', 'default', { finalized: '2026-10', charged: {} }, new Date('2026-11-20T06:00:00Z'));
+    expect((await sidecar.runStream('stripe', 'fees')).ok).toBe(true);
+    expect(ledger()).toEqual({ 'led:stripe:acme:2026-11-10:fees': 5, 'led:stripe:acme:2026-11-11:fees': 48 });
+    await sidecar.close();
+    krnl.databases.get('db_expenses')!.rows.length = 0;
+    const { sidecar: k } = await open(new ManualClock('2026-11-20T06:00:00Z'), { currency: 'KWD', rates: { UGX: 0.0001 } });
+    k.state.putCursor('stripe', 'fees', 'default', { finalized: '2026-10', charged: {} }, new Date('2026-11-20T06:00:00Z'));
+    expect((await k.runStream('stripe', 'fees')).ok).toBe(true);
+    expect(ledger()).toEqual({ 'led:stripe:acme:2026-11-10:fees': 0.001, 'led:stripe:acme:2026-11-11:fees': 0.004 });
+    await k.close();
+  });
+
+  it('Round 1 #13: refuses a secret key (sk_…) without echoing it, and calls nothing', async () => {
+    const SK = 'sk_live_should_never_be_echoed_0001';
+    await seedVault(tmp.dir, 'ws_test', { 'stripe/api_key': SK });
+    stripe.txs.push(tx('2026-11-10T10:00:00Z', 100));
+    const logs: string[] = [];
+    const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock: new ManualClock('2026-11-20T06:00:00Z'), connectors: { stripe: { config: { account: 'acme' } } }, egressFetch: upstreamFetch({ stripe }).fetch, logs });
+    const r = await sidecar.runStream('stripe', 'fees');
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain('restricted key (rk_live_… or rk_test_…)');
+    expect(JSON.stringify(r) + logs.join('\n') + JSON.stringify(sidecar.status())).not.toContain(SK);
+    expect(JSON.stringify(r) + logs.join('\n')).not.toContain('should_never');
+    expect(stripe.calls).toHaveLength(0);
+    await sidecar.close();
+  });
+
+  describe('Round 1 #11: durable webhook nudges', () => {
+    const spool = (sidecar: Awaited<ReturnType<typeof open>>['sidecar'], id: string, when: Date) => {
+      expect(sidecar.state.spoolEvent('stripe', `id:${id}`, { id, type: 'charge.succeeded', created: 1 }, when)).toBe(true);
+    };
+
+    it('a lone event during the cooldown still polls once the cooldown is over', async () => {
+      const clock = new ManualClock('2026-11-20T10:00:00Z');
+      stripe.txs.push(tx('2026-11-20T09:00:00Z', 250));
+      const { sidecar } = await open(clock, { webhook: true });
+      sidecar.state.putCursor('stripe', 'fees', 'default', { finalized: '2026-10', charged: {} }, clock.now());
+      expect((await sidecar.runStream('stripe', 'fees')).ok).toBe(true);
+      const polls = stripe.calls.length;
+      clock.advance(10_000);
+      spool(sidecar, 'evt_lone1', clock.now());
+      await sidecar.drainEvents();
+      expect(stripe.calls.length).toBe(polls);
+      expect(sidecar.state.pendingNudges().map((n) => [n.connector, n.stream])).toEqual([['stripe', 'fees']]);
+      expect((sidecar.status().events as { pendingNudges: unknown[] }).pendingNudges).toHaveLength(1);
+      // No new event arrives; the next pass of the worker loop runs the nudge.
+      clock.advance(51_000);
+      await sidecar.drainEvents();
+      expect(stripe.calls.length).toBeGreaterThan(polls);
+      expect(sidecar.state.pendingNudges()).toEqual([]);
+      await sidecar.close();
+    });
+
+    it('the nudge is recorded with the event, and survives a shutdown before it was dispatched', async () => {
+      const clock = new ManualClock('2026-11-20T10:00:00Z');
+      stripe.txs.push(tx('2026-11-20T09:00:00Z', 250));
+      const first = await open(clock, { webhook: true });
+      first.sidecar.state.putCursor('stripe', 'fees', 'default', { finalized: '2026-10', charged: {} }, clock.now());
+      expect((await first.sidecar.runStream('stripe', 'fees')).ok).toBe(true);
+      spool(first.sidecar, 'evt_shut1', clock.now());
+      await first.sidecar.drainEvents();
+      expect(first.sidecar.state.eventCounts()).toMatchObject({ processed: 1, pending: 0 });
+      await first.sidecar.close();
+      const polls = stripe.calls.length;
+      // A fresh process, after the cooldown: the nudge is still there and runs.
+      clock.advance(120_000);
+      const second = await open(clock, { webhook: true });
+      expect(second.sidecar.state.pendingNudges()).toHaveLength(1);
+      await second.sidecar.drainEvents();
+      expect(stripe.calls.length).toBeGreaterThan(polls);
+      expect(second.sidecar.state.pendingNudges()).toEqual([]);
+      await second.sidecar.close();
+    });
+
+    it('a nudge claimed by another worker (CLI replay vs daemon) is neither run twice nor dropped', async () => {
+      const clock = new ManualClock('2026-11-20T10:00:00Z');
+      stripe.txs.push(tx('2026-11-20T09:00:00Z', 250));
+      const { sidecar } = await open(clock, { webhook: true });
+      sidecar.state.putCursor('stripe', 'fees', 'default', { finalized: '2026-10', charged: {} }, clock.now());
+      // The other process, on the same state.db.
+      const other = new StateStore({ dataDir: tmp.dir, workspaceId: 'ws_test', redactor: new Redactor() });
+      try {
+        other.requestNudge('stripe', 'fees', clock.now());
+        expect(other.claimNudge('stripe', 'fees', 'cli:1', clock.now(), 60_000)).not.toBeNull();
+        await sidecar.drainEvents();
+        expect(stripe.calls).toHaveLength(0);
+        // A second claim fails while the first holds; a new request during the run is kept.
+        expect(sidecar.state.claimNudge('stripe', 'fees', 'daemon', clock.now())).toBeNull();
+        const firstAsk = other.pendingNudges()[0]!.requestedAt;
+        clock.advance(1_000);
+        other.requestNudge('stripe', 'fees', clock.now());
+        other.finishNudge('stripe', 'fees', 'cli:1', firstAsk);
+        expect(other.pendingNudges()).toHaveLength(1);
+        expect(other.pendingNudges()[0]!.claimedBy).toBeNull();
+        // Now the daemon runs it, once, and clears it.
+        await sidecar.drainEvents();
+        expect(stripe.calls.length).toBeGreaterThan(0);
+        expect(sidecar.state.pendingNudges()).toEqual([]);
+        // A claim whose holder died expires with its lease.
+        other.requestNudge('stripe', 'fees', clock.now());
+        expect(other.claimNudge('stripe', 'fees', 'cli:dead', clock.now(), 60_000)).not.toBeNull();
+        clock.advance(61_000);
+        const polls = stripe.calls.length;
+        await sidecar.drainEvents();
+        expect(stripe.calls.length).toBeGreaterThan(polls);
+        expect(sidecar.state.pendingNudges()).toEqual([]);
+      } finally {
+        other.close();
+        await sidecar.close();
+      }
+    });
+
+    it('a failed nudged run keeps the nudge for the next pass', async () => {
+      const clock = new ManualClock('2026-11-20T10:00:00Z');
+      const { sidecar } = await open(clock, { webhook: true });
+      sidecar.state.putCursor('stripe', 'fees', 'default', { finalized: '2026-10', charged: {} }, clock.now());
+      stripe.handle = (call) => (stripe.calls.push(call), new Response('{}', { status: 500 }));
+      spool(sidecar, 'evt_fail1', clock.now());
+      await sidecar.drainEvents();
+      expect(stripe.calls.length).toBeGreaterThan(0);
+      expect(sidecar.state.pendingNudges()).toHaveLength(1);
+      expect(sidecar.state.pendingNudges()[0]!.claimedBy).toBeNull();
+      await sidecar.close();
+    });
   });
 });

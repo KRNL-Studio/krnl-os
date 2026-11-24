@@ -3,7 +3,7 @@
   "from": "Hetzner Online GmbH <billing@hetzner.com>",
   "subject": "Hetzner Online GmbH - Invoice R0021234567",
   "date": "2026-11-03",
-  "plain": "Dear Client,\nplease find your invoice attached. Monthly server CX22.\nTotal amount 12,50 €",
+  "plain": "Dear Client,\nplease find your invoice attached. Monthly server CX22.\nTotal amount 12,50 €\nThe amount has been charged to your credit card.",
   "expect": {
     "tier": "B",
     "vendor": "Hetzner Online GmbH",

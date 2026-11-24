@@ -97,6 +97,16 @@ export async function startMockKrnl(opts: { workspaceKey?: string } = {}): Promi
         }
         return ok({ ids, batchId: `b_${seq}`, added, updated: rows.length - added });
       }
+      case 'db_rows_update': {
+        const db = databases.get(String(a.database));
+        if (!db) return fail(404, 'not_found', 'No such database');
+        const edits = a.edits as Array<{ id: string; values: Record<string, unknown> }>;
+        if (!Array.isArray(edits) || edits.length === 0 || edits.length > 50) return fail(400, 'invalid', 'Edit 1 to 50 rows');
+        const rows = edits.map((e) => db.rows.find((r) => r.id === e.id));
+        if (rows.some((r) => !r)) return fail(404, 'not_found', 'A row is unavailable in this database');
+        edits.forEach((e, i) => Object.assign(rows[i]!.values, e.values));
+        return ok({ updated: edits.length, totalMatched: edits.length, cursor: null, batchId: `b_${++seq}` });
+      }
       case 'db_query': {
         const db = databases.get(String(a.database));
         if (!db) return fail(404, 'not_found', 'No such database');

@@ -77,8 +77,12 @@ hooks:
 - `payload(req)` chooses what is spooled (by default, the parsed JSON body). A sender whose events
   carry personal data keeps only the fields it needs, so the rest never reaches `state.db`.
 - `nudge: '<stream>'` runs that stream of the same connector once the event was handled — for a
-  webhook that only says "something changed". It shares the stream's lock, is skipped while the
-  stream backs off after failures, and never reruns a stream attempted less than a minute ago.
+  webhook that only says "something changed". The nudge is durable: it is recorded in `state.db`
+  (`pending_nudges`) in the same transaction that marks the event processed, so neither a crash nor
+  a shutdown loses it. It waits while the stream backs off after failures, or was attempted less
+  than a minute ago, and runs on a later pass of the event loop. It is claimed atomically, so the
+  daemon and `events replay` never both run it, and it is cleared only by a successful run that
+  started after it was requested.
 
 ## Built-in connectors
 
@@ -86,9 +90,9 @@ hooks:
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `github`      | GitHub's enhanced billing usage, every 6h: a daily ledger in `expenses` and a monthly row in `metered` with the MTD spend and the EOM projection. During the first 3 days of a month it also fetches the previous month, for usage that arrives late, and so does a sidecar that was offline past day 3. A charge corrected back to $0 is written as 0. Secret: `pat`. |
 | `webhooks`    | Spend webhooks into `metered`. The `vercel-spend` preset handles Vercel spend management: the signed body's `id` identifies a delivery, its `createdAt` orders it, and a budget scope (`budgetId`, `projectId`, `scope`) gets a row of its own. The `generic` preset takes a configured signature header, algorithm, encoding and prefix, and dot-paths into the payload. One secret per endpoint. |
-| `gmail`       | Receipts and invoices from billing senders, read-only (`gmail.readonly`), every 30m and on wake. Incremental from Gmail's `historyId`, falling back to a search when it expires. Parsed with no model: a parser per known vendor (Vercel, GitHub, Stripe-hosted receipts, Anthropic, OpenAI, Supabase, Cloudflare, AWS), then a scored generic parser. A receipt that matches a Fixed Subscriptions row lands in `expenses` and updates that row. Anything else becomes an alert. See [Gmail](#gmail). Secrets: `client_id`, `client_secret`, `refresh_token`. |
-| `calendar`    | Renewals from Fixed Subscriptions as all-day events in a calendar of their own ("KRNL Renewals"), every 6h and on wake. It syncs one way and never writes to KRNL OS. Its scope is `calendar.app.created`, so it can only see calendars it made. See [Google Calendar](#google-calendar). Secrets: `client_id`, `client_secret`, `refresh_token`. |
-| `stripe`      | Stripe's own fees, from your balance transactions, every 6h and on wake: a daily ledger in `expenses` and a monthly row in `metered` with the MTD spend and the EOM projection. It handles zero- and three-decimal currencies and converts them into one base currency. It uses GitHub's late-window, rollover and $0-correction rules. An optional signed webhook nudges a poll. See [Stripe](#stripe). Secrets: `api_key`, plus `webhook_secret` when a webhook is configured. |
+| `gmail`       | Receipts and invoices from billing senders, read-only (`gmail.readonly`), every 30m and on wake. Incremental from Gmail's `historyId`, falling back to a search when it expires, with a resumable backlog. Parsed with no model: a parser per known vendor (Vercel, GitHub, Stripe-hosted receipts, Anthropic, OpenAI, Supabase, Cloudflare, AWS), then a scored generic parser. Only paid receipts and issued refunds count. A receipt from a trusted vendor (its own verified domain, or a sender you bind) that matches a Fixed Subscriptions row lands in `expenses` and updates that row by its id. Anything else becomes an alert. See [Gmail](#gmail). Secrets: `client_id`, `client_secret`, `refresh_token`. |
+| `calendar`    | Renewals from Fixed Subscriptions as all-day events in a calendar of their own ("KRNL Renewals"), every 6h and on wake. It syncs one way and never writes KRNL OS databases (check-ins and health alerts still go through the sidecar's standard channel). Its scope is `calendar.app.created`, so it can only see calendars it made. See [Google Calendar](#google-calendar). Secrets: `client_id`, `client_secret`, `refresh_token`. |
+| `stripe`      | Stripe's own fees, from your balance transactions, every 6h and on wake: a daily ledger in `expenses` and a monthly row in `metered` with the MTD spend and the EOM projection. It handles zero- and three-decimal currencies (UGX is two-decimal in Stripe's API) and converts them into one base currency, rounded to that currency's precision. A malformed transaction fails the run before anything is written. It uses GitHub's late-window, rollover and $0-correction rules. An optional signed webhook nudges a poll. See [Stripe](#stripe). Secrets: `api_key` (a restricted `rk_…` key), plus `webhook_secret` when a webhook is configured. |
 | `burn-alerts` | A daily run, and again on wake. It warns about renewals due within 3 days and about spend spikes on completed days (more than twice the trailing 7-day mean, and above a floor). It also checks each metered row's MTD and projected spend against that row's own `Hard cap`, and all spend against the total monthly cap (default ₹3,00,000), alerting at 80% and 100%. Amounts are converted to one currency (`usdToInrRate`, `rates`) before they are summed. |
 
 ## Running it
@@ -97,7 +101,7 @@ hooks:
 export KRNL_CONNECTORS_KEY_FILE=/etc/krnl/connectors.key   # or CREDENTIALS_DIRECTORY, or KRNL_CONNECTORS_KEY_HEX
 krnl-connectors link --workspace ws_123 --url https://os.example.com --owner rohit < workspace-key.txt
 krnl-connectors secret set github pat --workspace ws_123     # the value is read from stdin, never argv
-krnl-connectors oauth google --scopes gmail,calendar --client-file client_secret.json --workspace ws_123
+krnl-connectors oauth google --scopes gmail,calendar --client-file client_secret.json --workspace ws_123   # one sign-in per connector
 krnl-connectors sync --once --workspace ws_123
 krnl-connectors run --workspace ws_123
 ```
@@ -168,16 +172,23 @@ to your mailbox.
    krnl-connectors oauth google --scopes gmail,calendar --client-file ~/Downloads/client_secret_XXXX.json --workspace ws_123
    ```
 
-   This prints a Google consent URL. Open it, allow access, and the browser comes back to a
-   one-time listener on `127.0.0.1`. The CLI stores `client_id`, `client_secret` and
-   `refresh_token` in the vault for each connector named. Without `--client-file`, it uses a client
-   already stored with `secret set gmail client_id` (and `client_secret`).
+   This runs one sign-in per connector named, each asking for that connector's scope alone
+   (`gmail.readonly` for gmail, `calendar.app.created` for calendar), so neither token can do the
+   other's job. For each, it prints a Google consent URL. Open it, allow access, and the browser
+   comes back to a one-time listener on `127.0.0.1`. The CLI stores `client_id`, `client_secret`
+   and `refresh_token` for that connector in one vault write. Relinking with a client that has no
+   secret removes the stale `client_secret`. Without `--client-file`, it uses a client already
+   stored with `secret set gmail client_id` (and `client_secret`).
 
 The sign-in uses PKCE (S256) and a random `state`, which is compared in constant time. The listener
-binds `127.0.0.1` on a random port. It accepts only `GET /callback` with a loopback `Host`, has
-header and request timeouts, answers with fixed HTML that never echoes the query, and is closed
-however the flow ends. The code is exchanged at `oauth2.googleapis.com` through the same
-egress-checked fetch connectors use.
+binds `127.0.0.1` on a random port. It accepts only `GET /callback` (the raw path exactly, plus a
+query) with a single `Host: 127.0.0.1:<port>` header. It refuses a request with too many headers
+(431), enforces header and request timeouts, and answers with fixed HTML that never echoes the
+query. It closes as soon as the callback's response is flushed, before the code is exchanged, and
+however the flow ends. A browser opener that hangs cannot keep it open: the timeout and the abort
+race it. The code is exchanged at `oauth2.googleapis.com` through the same egress-checked fetch
+connectors use. The scope Google granted is checked then, and on every refresh. A narrower grant,
+or one that includes any scope not asked for, fails closed.
 
 During syncs, access tokens are refreshed through `ctx.fetch`, so they get the allowlist, address
 pinning, byte cap and scrubbing. They are cached in memory only, per connector, scope set and
@@ -189,43 +200,74 @@ secret.
 ### Gmail
 
 ```json
-{ "gmail": { "config": { "senders": ["hetzner.com", "billing@zoho.com"], "aliases": { "aws": ["Amazon Web Services"] }, "threshold": 0.7 } } }
+{
+  "gmail": {
+    "config": {
+      "senders": ["billing@zoho.com"],
+      "vendors": {
+        "hetzner": { "name": "Hetzner", "domains": ["hetzner.com"] },
+        "linear": { "name": "Linear", "senders": ["invoice+statements+acct_1abc@stripe.com"] }
+      },
+      "aliases": { "aws": ["Amazon Web Services"] },
+      "minConfidence": 0.7
+    }
+  }
+}
 ```
 
-- **What it reads.** It reads mail from `senders` (added to the built-in list of Tier A domains;
-  `replaceSenders: true` replaces that list), and only when Gmail's own Authentication-Results say
-  DKIM or DMARC passed for the sender's domain. A spoofed `billing@vercel.com` counts for nothing,
-  and so does a header the sender wrote. Spam, trash, drafts and sent mail are skipped. Other mail
-  is read as headers only, never in full.
-- **Incremental sync.** The cursor keeps Gmail's `historyId`. History is paged in bounded runs
-  (`maxPages`, `maxMessages`), and a large backlog continues next run. On a cold start, or once the
-  history id has expired (404), it searches
-  `from:(<senders>) (receipt OR invoice OR renewal OR overage) after:<last sync − 2 days>`.
-- **Parsing.** It is deterministic and linear-time: HTML is stripped in one forward scan, input is
-  capped, and no regex can backtrack badly. Tier A vendors give confidence 1. Anything else gets a
-  0–1 score, built from an amount, a labelled total, billing words, an invoice number, a cycle and
-  a billing sender, minus points for marketing.
-  - Refunds and credit notes are written as negative amounts.
+- **What it reads.** It reads mail from `senders` (added to the built-in list of Tier A domains,
+  together with every sender bound in `vendors`; `replaceSenders: true` replaces the built-in
+  list). It reads a message only when the topmost Authentication-Results header is Gmail's own:
+  its authserv-id must be exactly `mx.google.com`, never a prefix such as
+  `mx.google.com.evil.com`. The header is parsed structurally, with comments stripped, and must say
+  DMARC passed, or DKIM passed for a domain aligned with the sender's. Headers below it may have
+  come with the message, so they count for nothing. Spam, trash, drafts and sent mail are skipped.
+  Other mail is read as headers only, never in full.
+- **Incremental sync.** The cursor keeps Gmail's `historyId` as a watermark. On a cold start, or
+  once the history id has expired (404), it searches
+  `from:(<senders>) (receipt OR invoice OR renewal OR overage) after:<last sync − 2 days>`. Each run
+  is bounded (`maxPages`, `maxMessages`). A backlog left over is kept in the cursor, apart from the
+  dedupe window: the search or history position, the next page token and the ids of the current
+  page not yet read. The next run resumes exactly there, across pages and within a page. The
+  watermark moves only once the backlog is exhausted.
+- **Parsing.** It is deterministic and uses a bounded scan per message: HTML is stripped in one
+  forward pass, input is capped, and every regex has bounded repetition. Tier A vendors give
+  confidence 1. Anything else gets a 0–1 score, built from an amount, a labelled total, billing
+  words, an invoice number, a cycle and a billing sender, minus points for marketing.
+  - A message counts only with positive evidence that money moved. That is either a completed
+    payment ("amount paid", "payment received", "thank you for your payment", "receipt",
+    "charged", "invoice paid") or an issued refund or credit ("refund issued", "amount refunded",
+    "credit memo"). An invoice that only says "Amount due" is ignored, and so is "you will be
+    charged". Boilerplate such as "refund policy" or "non-refundable" does not make a receipt a
+    refund.
+  - Refunds and credits are written as negative amounts.
   - Failed-payment notices are ignored.
-  - A Stripe-hosted receipt names its merchant. If that name claims to be a vendor that sends its
-    own receipts (for example "Vercel" via stripe.com), it is scored 0.5, which means an alert at
-    most.
+  - Indian amounts in lakh (×100,000) and crore (×10,000,000) are read, as is Indian digit grouping.
+- **Trusted vendors.** Only two kinds of receipt can write. One is from a Tier A vendor mailing from
+  its own verified domain. The other is from a sender bound in `vendors`, by domain or by exact
+  address. A display name never targets a roster row, and neither does a merchant named by a shared
+  billing host (stripe.com, paddle.com, …). Those receipts are alert-only, whatever `minConfidence`
+  says. A shared billing host can only be bound by an exact sender address, never by its domain.
 - **Writes.**
-  - A receipt at or above `threshold` that matches one Fixed Subscriptions row lands in `expenses`
-    as `led:gmail:<vendor>:<day>:<sha256(id)[:12]>`. A row matches by `Sync key` `sub:<vendor>`,
-    by name or `aliases`, or by the first word of its name.
+  - A trusted receipt at or above `minConfidence` (alias `threshold`) that matches exactly one Fixed
+    Subscriptions row lands in `expenses` as `led:gmail:<vendor>:<day>:<sha256(id)[:12]>`. A row
+    matches by `Sync key` `sub:<vendor>`, by name or `aliases`, or by the first word of its name.
+    Rows that share a canonical `Sync key` are ambiguous: alert only.
   - The matched row's `Last charged`, `Amount` and `Currency` are updated. So is `Renews on`, when
-    the receipt names a cycle, and `Billing`, when the row has none. `Last charged` is never moved
-    back by an older receipt, and `Owner`, `Decision`, `Hard cap` and `Notes` are never written.
-  - A matching row without a `Sync key` is not written, since writing it would create a second row.
-    You get one alert asking you to set its `Sync key` to `sub:<vendor>`.
-  - Unmatched, ambiguous, amount-less or low-confidence receipts (at or above `alertFloor`, 0.4)
-    become `untracked:<sha256(id)[:16]>` alerts naming only the vendor, its domain, the amount and
-    the day. A subscription row is never created.
+    the receipt names a cycle, and `Billing`, when the row has none. The write is update-only, by the
+    row's immutable id (`db_rows_update`), and applies to rows without a `Sync key` too. Just before
+    writing, the row is read again. It must still exist, still match, and its `Last charged` must
+    not be newer than the receipt. So a row deleted or rekeyed meanwhile is never recreated or
+    overwritten. `Last charged` never moves back, and `Owner`, `Decision`, `Hard cap` and `Notes`
+    are never written.
+  - Unmatched, ambiguous, unbound, amount-less or low-confidence receipts (at or above
+    `alertFloor`, 0.4) become `untracked:<sha256(id)[:16]>` alerts. They name only the vendor, its
+    domain, the amount and the day. A subscription row is never created.
   - A charge on a cancelled row raises a warning.
-- **What it stores.** `state.db` holds the history id and truncated SHA-256 hashes of handled
-  message ids, kept in a rolling window (`dedupeWindow`). It never holds an address, a subject or
-  any body text. KRNL OS receives only the vendor, amount, currency, day, cycle and invoice number.
+- **What it stores.** `state.db` holds the history id, the backlog position (page tokens and Gmail
+  message ids of the page in progress), and truncated SHA-256 hashes of handled message ids, kept in
+  a rolling window (`dedupeWindow`). It never holds an address, a subject or any body text. KRNL OS
+  receives only the vendor, amount, currency, day, cycle and invoice number.
 - **Overlap with other connectors.** If a vendor is already tracked by another connector (GitHub
   billing, say), put it in `exclude` so its receipts are not counted twice.
 
@@ -235,8 +277,17 @@ secret.
 { "calendar": { "config": { "calendarName": "KRNL Renewals", "timeZone": "Asia/Kolkata", "reminderDays": 3 } } }
 ```
 
-The calendar is created once. Its id is checkpointed the moment it exists, so a failed run never
-creates a second one, and if it is deleted it is created again. Each active row with a `Renews on`
+Calendar never writes KRNL OS databases: it only reads Fixed Subscriptions, and makes no row,
+template or post writes of its own. Check-ins and health alerts still go through the sidecar's
+standard channel, as for every connector.
+
+The calendar is created once. The intent to create it is checkpointed before `POST /calendars`,
+and its id the moment it exists. Before creating, the connector searches the app's own calendars
+(`calendarList`; the scope shows only those) for one with this name, and adopts it. So a create
+whose response was lost never makes a second calendar. If the calendar is deleted, it is created
+again. Every 24h, and after a calendar is created or adopted, the app's events are listed and
+reconciled. An event deleted in Google Calendar is recreated even though its content did not
+change, and an app event no renewal wants is removed. Each active row with a `Renews on`
 between yesterday and `horizonDays` ahead becomes an all-day event. The event id is base32hex
 (`[a-v0-9]{32}`) of SHA-256 over the row's `Sync key` (else its row id) and the renewal day.
 
@@ -251,9 +302,17 @@ by a failed run is still cleaned up later.
 { "stripe": { "config": { "account": "acme", "usdToInrRate": 85, "rates": { "EUR": 92 }, "webhook": { "endpoint": "stripe", "toleranceSec": 300 } } } }
 ```
 
-`api_key` should be a restricted key with read access to balance transactions. A month that needs
+`api_key` must be a restricted key (`rk_live_…` or `rk_test_…`) with read access to balance
+transactions. A secret key (`sk_…`) is refused, and the error never echoes it. A month that needs
 more than `maxPages` pages (default 50, of 100 transactions each) fails the run rather than writing
 a partial sum, and so does a fee in a currency with no rate.
+
+Every month is fetched and checked before anything is written. The run fails, writing no rows and
+no $0 corrections, on any of these: an unknown currency, an invalid `created`, a fee or amount that
+is not a whole number of minor units, a repeated transaction, or pagination that does not advance.
+Fees are summed in minor units: UGX is two-decimal in Stripe's API (500 is 5 UGX), and KWD, BHD,
+JOD, OMR and TND are three-decimal. Rows, projections and the $0 comparison are rounded to the base
+currency's own precision (0, 2 or 3 decimals), so 0.004 KWD stays 0.004.
 
 With `webhook`, `POST /hooks/stripe` takes Stripe events signed with `webhook_secret`. The
 `Stripe-Signature` header (`t=…,v1=…`) is checked in constant time, and its `t` must be within

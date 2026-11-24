@@ -42,29 +42,55 @@ const clientFile = (content: unknown) => {
 };
 
 describe('oauth google', () => {
-  it('signs in with the downloaded client file and stores the token for each connector', async () => {
+  it('Round 1 #8: signs each connector in separately, with only its own scope, and stores each token', async () => {
     const seen: PkceFlowOptions[] = [];
     const t = io({
       flow: async (o) => {
         seen.push(o);
         await o.openUrl('https://accounts.google.com/o/oauth2/v2/auth?client_id=x');
-        return { refreshToken: REFRESH, scope: `${GOOGLE_SCOPES.gmail} ${GOOGLE_SCOPES.calendar}` };
+        return { refreshToken: `${REFRESH}-${seen.length}`, scope: o.scopes.join(' ') };
       },
     });
     const file = clientFile({ installed: { client_id: 'client-9.apps.googleusercontent.com', client_secret: CLIENT_SECRET, redirect_uris: ['http://localhost'] } });
     expect(await main(['oauth', 'google', '--client-file', file], t.io)).toBe(0);
-    expect(seen[0]).toMatchObject({ clientId: 'client-9.apps.googleusercontent.com', clientSecret: CLIENT_SECRET, scopes: [GOOGLE_SCOPES.gmail, GOOGLE_SCOPES.calendar] });
+    expect(seen.map((o) => o.scopes)).toEqual([[GOOGLE_SCOPES.gmail], [GOOGLE_SCOPES.calendar]]);
+    expect(seen[0]).toMatchObject({ clientId: 'client-9.apps.googleusercontent.com', clientSecret: CLIENT_SECRET });
     expect(t.errors()).toContain('https://accounts.google.com/o/oauth2/v2/auth?client_id=x');
-    expect(t.text()).toContain('Stored the Google refresh token for gmail and calendar');
+    expect(t.text()).toContain('Stored the Google refresh token for gmail.');
+    expect(t.text()).toContain('Stored the Google refresh token for calendar.');
     expect(t.text()).toContain('In production');
     expect(t.text() + t.errors()).not.toContain(REFRESH);
     expect(t.text() + t.errors()).not.toContain(CLIENT_SECRET);
     const v = await vault();
-    for (const c of ['gmail', 'calendar']) {
-      expect(await v.get(c, 'refresh_token')).toBe(REFRESH);
+    for (const [i, c] of ['gmail', 'calendar'].entries()) {
+      expect(await v.get(c, 'refresh_token')).toBe(`${REFRESH}-${i + 1}`);
       expect(await v.get(c, 'client_secret')).toBe(CLIENT_SECRET);
       expect(await v.get(c, 'client_id')).toBe('client-9.apps.googleusercontent.com');
     }
+  });
+
+  it('Round 1 #8: relinking with a client that has no secret replaces the whole credential, dropping the stale secret', async () => {
+    const v = await vault();
+    await v.setMany('gmail', { client_id: 'client-old.apps.googleusercontent.com', client_secret: 'GOCSPX-stale-secret-0001', refresh_token: '1//old-refresh-token' });
+    v.close();
+    const t = io({ flow: async (o) => ({ refreshToken: REFRESH, scope: o.scopes.join(' ') }) });
+    const file = clientFile({ installed: { client_id: 'client-new.apps.googleusercontent.com' } });
+    expect(await main(['oauth', 'google', '--scopes', 'gmail', '--client-file', file], t.io)).toBe(0);
+    const after = await vault();
+    expect(await after.get('gmail', 'client_id')).toBe('client-new.apps.googleusercontent.com');
+    expect(after.has('gmail', 'client_secret')).toBe(false);
+    expect(await after.get('gmail', 'refresh_token')).toBe(REFRESH);
+    // A failed sign-in for one connector leaves its stored credential exactly as it was.
+    after.close();
+    const failing = io({
+      flow: async () => {
+        throw new GoogleOAuthError('Google did not grant every scope asked for during sign-in');
+      },
+    });
+    expect(await main(['oauth', 'google', '--scopes', 'gmail', '--client-file', clientFile({ installed: { client_id: 'client-x.apps.googleusercontent.com', client_secret: CLIENT_SECRET } })], failing.io)).toBe(1);
+    const last = await vault();
+    expect(await last.get('gmail', 'client_id')).toBe('client-new.apps.googleusercontent.com');
+    expect(last.has('gmail', 'client_secret')).toBe(false);
   });
 
   it('uses a client already in the vault, and only the connectors asked for', async () => {

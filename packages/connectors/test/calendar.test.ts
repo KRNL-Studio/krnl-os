@@ -91,7 +91,7 @@ describe('calendar renewals stream', () => {
 
     // Strictly one way: the connector never wrote a KRNL OS row.
     expect(krnl.calls.filter((c) => c.action === 'db_rows_add')).toEqual([]);
-    expect(sidecar.state.getCursor('calendar', 'renewals', 'default')).toEqual({ calendarId: calId, events: { [moved]: expect.stringMatching(/^[0-9a-f]{16}$/) } });
+    expect(sidecar.state.getCursor('calendar', 'renewals', 'default')).toEqual({ calendarId: calId, events: { [moved]: expect.stringMatching(/^[0-9a-f]{16}$/) }, lastReconciledAt: '2026-11-20T06:00:00.000Z' });
     await sidecar.close();
   });
 
@@ -109,6 +109,13 @@ describe('calendar renewals stream', () => {
     // The cursor is lost (state.db deleted): the event exists already and is updated, not duplicated.
     const calId = [...cal.calendars.keys()][0]!;
     sidecar.state.putCursor('calendar', 'renewals', 'default', { calendarId: calId, events: {} }, clock.now());
+    cal.calls.length = 0;
+    expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
+    // Reconciling lists it first, so it is a plain update.
+    expect(writes(cal)).toEqual([`PUT /events/${renewalEventId('sub:vercel', '2026-12-03')}`]);
+    expect(liveEvents(cal).size).toBe(1);
+    // Without a reconcile due, a forgotten event still ends up updated (POST answers 409, then PUT).
+    sidecar.state.putCursor('calendar', 'renewals', 'default', { calendarId: calId, events: {}, lastReconciledAt: clock.now().toISOString() }, clock.now());
     cal.calls.length = 0;
     expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
     expect(writes(cal)).toEqual(['POST /events', `PUT /events/${renewalEventId('sub:vercel', '2026-12-03')}`]);
@@ -137,6 +144,89 @@ describe('calendar renewals stream', () => {
     expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
     expect(cal.created).toBe(1);
     expect([...liveEvents(cal).keys()]).toEqual([renewalEventId('sub:b', '2026-12-02')]);
+    await sidecar.close();
+  });
+
+  it('Round 1 #7: a create whose response was lost adopts the calendar it made — one calendar, not two', async () => {
+    krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel', 'Renews on': '2026-12-03' });
+    const clock = new ManualClock('2026-11-20T06:00:00Z');
+    const { sidecar } = await open(clock);
+    const handle = cal.handle;
+    // Google creates the calendar, but the answer never arrives.
+    cal.handle = (call) => {
+      const res = handle(call);
+      return call.method === 'POST' && call.url.pathname === '/calendar/v3/calendars' ? new Response('{"error":"lost"}', { status: 503 }) : res;
+    };
+    const r = await sidecar.runStream('calendar', 'renewals');
+    expect(r.ok).toBe(false);
+    expect(cal.created).toBe(1);
+    // The intent was durable before the POST.
+    expect(sidecar.state.getCursor('calendar', 'renewals', 'default')).toMatchObject({ creatingCalendar: { summary: 'KRNL Renewals', startedAt: '2026-11-20T06:00:00.000Z' } });
+    cal.handle = handle;
+    clock.advance(3600_000);
+    expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
+    expect(cal.created).toBe(1);
+    expect(cal.calendars.size).toBe(1);
+    expect(liveEvents(cal).size).toBe(1);
+    const cursor = sidecar.state.getCursor<Record<string, unknown>>('calendar', 'renewals', 'default')!;
+    expect(cursor.calendarId).toBe([...cal.calendars.keys()][0]);
+    expect(cursor.creatingCalendar).toBeUndefined();
+    await sidecar.close();
+  });
+
+  it('Round 1 #7: an event deleted in Calendar is recreated on the daily reconcile, though its content never changed', async () => {
+    krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel', 'Renews on': '2026-12-03' });
+    const clock = new ManualClock('2026-11-20T06:00:00Z');
+    const { sidecar } = await open(clock);
+    expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
+    const id = renewalEventId('sub:vercel', '2026-12-03');
+    const calendar = [...cal.calendars.values()][0]!;
+    // Someone deletes the event in Google Calendar, and adds an app-tagged stray (an orphan).
+    calendar.events.get(id)!.status = 'cancelled';
+    const stray = renewalEventId('sub:gone', '2026-12-05');
+    calendar.events.set(stray, { id: stray, status: 'confirmed', body: { id: stray, extendedProperties: { private: { krnlSource: 'krnl-renewals' } } } });
+    // Within the day nothing is listed, so nothing is noticed.
+    clock.advance(6 * 3600_000);
+    cal.calls.length = 0;
+    expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
+    expect(writes(cal)).toEqual([]);
+    // A day after the last reconcile: listed, the deleted one recreated, the orphan removed.
+    clock.advance(18 * 3600_000);
+    cal.calls.length = 0;
+    expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
+    expect(cal.calls.some((c) => c.method === 'GET' && c.url.searchParams.get('privateExtendedProperty') === 'krnlSource=krnl-renewals')).toBe(true);
+    expect(writes(cal).sort()).toEqual([`DELETE /events/${stray}`, `PUT /events/${id}`].sort());
+    expect([...liveEvents(cal).keys()]).toEqual([id]);
+    expect(sidecar.state.getCursor<Record<string, unknown>>('calendar', 'renewals', 'default')!.lastReconciledAt).toBe(clock.now().toISOString());
+    await sidecar.close();
+  });
+
+  it('Round 1 #14: with explicit targets, never writes to KRNL OS — no rows, no template, no post', async () => {
+    krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel', 'Renews on': '2026-12-03', Amount: 20, Currency: 'USD' });
+    const clock = new ManualClock('2026-11-20T06:00:00Z');
+    const up = upstreamFetch({ token: fakeToken(), calendar: cal });
+    const { sidecar } = await openSidecar({
+      dataDir: tmp.dir,
+      krnl,
+      clock,
+      connectors: { calendar: { config: { timeZone: 'UTC' } } },
+      egressFetch: up.fetch,
+      config: { targets: { expenses: 'db_expenses', metered: 'db_metered', subscriptions: 'db_subscriptions' } },
+    });
+    const before = { ...krnl.rows('subscriptions')[0]!.values };
+    for (let i = 0; i < 3; i++) {
+      expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
+      clock.advance(25 * 3600_000);
+    }
+    krnl.rows('subscriptions')[0]!.values['Renews on'] = '2026-12-20';
+    expect((await sidecar.runStream('calendar', 'renewals')).ok).toBe(true);
+    const actions = new Set(krnl.calls.map((c) => c.action));
+    for (const a of ['db_rows_add', 'db_rows_update', 'template_install', 'post']) expect(actions.has(a), a).toBe(false);
+    expect(krnl.messages).toEqual([]);
+    expect([...actions].every((a) => a === 'db_query' || a === 'db_schema' || a === 'checkin')).toBe(true);
+    expect({ ...krnl.rows('subscriptions')[0]!.values, 'Renews on': before['Renews on'] }).toEqual(before);
+    expect(krnl.rows('expenses')).toEqual([]);
+    expect(krnl.rows('metered')).toEqual([]);
     await sidecar.close();
   });
 });

@@ -122,7 +122,7 @@ describe('link, status and sync', () => {
     const e = io();
     expect(await main(['events', 'replay'], e.io)).toBe(0);
     expect(e.text()).toBe('Replayed 0 failed events; 0 still failed, 0 pending\n');
-    expect(JSON.parse(s.text()).events).toEqual({ pending: 0, failed: 0, processed: 0, failedEvents: [] });
+    expect(JSON.parse(s.text()).events).toEqual({ pending: 0, failed: 0, processed: 0, pendingNudges: [], failedEvents: [] });
   });
 
   it('refuses a link without a URL, a key on argv, and plain HTTP to a remote host', async () => {

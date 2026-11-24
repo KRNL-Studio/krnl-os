@@ -4,9 +4,5 @@
   "subject": "Your subscription renewal tips - 30% off annual plans",
   "date": "2026-11-01",
   "plain": "Save 30% when you switch to annual billing. Plans from $8/month. Unsubscribe here.",
-  "expect": {
-    "tier": "B",
-    "vendor": "SaaSCo",
-    "confidence": 0.25
-  }
+  "expect": null
 }

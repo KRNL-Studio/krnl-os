@@ -3,7 +3,7 @@
   "from": "Acme Cloud India <invoices@acmecloud.in>",
   "subject": "Invoice INV-88412 from Acme Cloud",
   "date": "2026-11-11",
-  "html": "<p>Dedicated cluster (quarterly)</p><p><b>Grand Total</b> &#8377;1,23,456.50</p>",
+  "html": "<p>Dedicated cluster (quarterly)</p><p><b>Grand Total</b> &#8377;1,23,456.50</p><p>Payment received &mdash; thank you for your payment.</p>",
   "expect": {
     "tier": "B",
     "vendor": "Acme Cloud India",

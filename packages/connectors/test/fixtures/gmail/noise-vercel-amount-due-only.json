@@ -1,0 +1,8 @@
+{
+  "name": "noise-vercel-amount-due-only",
+  "from": "Vercel <invoice@vercel.com>",
+  "subject": "Your Vercel invoice INV-2026-1101",
+  "date": "2026-11-01",
+  "plain": "Invoice INV-2026-1101\nPro plan - monthly\nAmount due $20.00\nDue date: November 15, 2026\nPay this invoice: https://vercel.com/account/invoices",
+  "expect": null
+}

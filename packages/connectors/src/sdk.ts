@@ -81,6 +81,12 @@ export interface CursorStore {
 
 export interface IdempotentUpsert {
   upsert(rows: Array<{ key: string } & Record<string, Cell>>): Promise<{ created: number; updated: number }>;
+  /**
+   * Update-only writes to existing rows, by their row id (never by key): a row that was deleted or
+   * archived meanwhile is reported in `missing`, never recreated. The `Sync key` and user-owned
+   * columns are dropped, exactly as for `upsert`.
+   */
+  update(rows: Array<{ id: string; values: Record<string, Cell> }>): Promise<{ updated: number; missing: string[] }>;
 }
 
 export type Severity = 'info' | 'warn' | 'critical';

@@ -430,26 +430,26 @@ async function oauth(rest: string[], flags: Map<string, string | true>, io: CliI
       );
     }
     const flow = io.oauth?.flow ?? startGooglePkceFlow;
-    const result = await flow({
-      clientId: client.clientId,
-      clientSecret: client.clientSecret,
-      scopes: targets.map((t) => GOOGLE_SCOPES[t]),
-      fetchImpl: io.oauth?.fetchImpl,
-      resolve: io.oauth?.resolve,
-      timeoutMs: io.oauth?.timeoutMs,
-      openUrl: (url) => void io.stderr.write(`Open this URL in your browser and allow access (waiting up to 5 minutes):\n\n  ${url}\n\n`),
-    });
+    // One sign-in per connector, each for that connector's scope alone: a Gmail token can never
+    // touch Calendar, nor the other way round.
     for (const c of targets) {
-      await vault.set(c, 'client_id', client.clientId);
-      if (client.clientSecret) await vault.set(c, 'client_secret', client.clientSecret);
-      await vault.set(c, 'refresh_token', result.refreshToken);
+      const result = await flow({
+        clientId: client.clientId,
+        clientSecret: client.clientSecret,
+        scopes: [GOOGLE_SCOPES[c]],
+        fetchImpl: io.oauth?.fetchImpl,
+        resolve: io.oauth?.resolve,
+        timeoutMs: io.oauth?.timeoutMs,
+        openUrl: (url) => void io.stderr.write(`Open this URL in your browser and allow ${c} access (waiting up to 5 minutes):\n\n  ${url}\n\n`),
+      });
+      // One write for the whole credential: never a new token with an old client, and a stale
+      // client_secret is removed when relinking with a client that has none.
+      await vault.setMany(c, { client_id: client.clientId, client_secret: client.clientSecret ?? null, refresh_token: result.refreshToken });
+      io.stdout.write(`Stored the Google refresh token for ${c}.\n`);
     }
   } finally {
     vault.close();
   }
-  io.stdout.write(
-    `Stored the Google refresh token for ${targets.join(' and ')}.\n` +
-      'If your OAuth consent screen is still in "Testing", Google expires this token after 7 days: set it to "In production".\n',
-  );
+  io.stdout.write('If your OAuth consent screen is still in "Testing", Google expires these tokens after 7 days: set it to "In production".\n');
   return 0;
 }

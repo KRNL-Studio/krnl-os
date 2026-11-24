@@ -9,6 +9,8 @@ export interface Call {
   body: string;
 }
 
+import { GOOGLE_SCOPES } from '../../src/runtime/google-oauth.js';
+
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
 const b64url = (s: string) => Buffer.from(s, 'utf8').toString('base64url');
 
@@ -20,6 +22,11 @@ export interface FakeToken {
   /** Answer the next refreshes with this instead. */
   fail?: { status: number; body: unknown };
   expiresIn: number;
+  /**
+   * The scope a refresh token was granted, as Google echoes it on every refresh. Default: the
+   * calendar scope for a token whose name says "cal", the Gmail scope otherwise.
+   */
+  scopeOf: (refreshToken: string) => string;
   handle(call: Call): Response;
 }
 
@@ -29,6 +36,7 @@ export function fakeToken(): FakeToken {
     issued: [],
     forms: [],
     expiresIn: 3600,
+    scopeOf: (r) => (/cal/i.test(r) ? GOOGLE_SCOPES.calendar : GOOGLE_SCOPES.gmail),
     handle(call) {
       const form = new URLSearchParams(call.body);
       t.forms.push(form);
@@ -36,7 +44,7 @@ export function fakeToken(): FakeToken {
       if (form.get('grant_type') !== 'refresh_token' || !form.get('refresh_token')) return json({ error: 'unsupported_grant_type' }, 400);
       const token = `ya29.fake-access-token-${++n}`;
       t.issued.push(token);
-      return json({ access_token: token, expires_in: t.expiresIn, token_type: 'Bearer', scope: 'x' });
+      return json({ access_token: token, expires_in: t.expiresIn, token_type: 'Bearer', scope: t.scopeOf(form.get('refresh_token')!) });
     },
   };
   return t;
@@ -53,8 +61,11 @@ export interface Mail {
   plain?: string;
   html?: string;
   labels?: string[];
-  /** The Authentication-Results header Gmail adds; default: DKIM and DMARC pass for the From domain. */
-  auth?: string | null;
+  /**
+   * The Authentication-Results headers, topmost first; default: Gmail's own, with DKIM and DMARC
+   * passing for the From domain.
+   */
+  auth?: string | string[] | null;
 }
 
 export interface FakeGmail {
@@ -76,7 +87,7 @@ function messageJson(m: Mail, format: string | null) {
   const headers = [
     { name: 'From', value: m.from },
     { name: 'Subject', value: m.subject },
-    ...(auth ? [{ name: 'Authentication-Results', value: auth }] : []),
+    ...(auth ? [auth].flat().map((value) => ({ name: 'Authentication-Results', value })) : []),
   ];
   const base = { id: m.id, threadId: m.id, labelIds: m.labels ?? ['INBOX'], internalDate: String(m.at), sizeEstimate: 4000 };
   if (format === 'metadata') return { ...base, payload: { mimeType: 'multipart/alternative', headers } };
@@ -163,6 +174,26 @@ export function fakeCalendar(): FakeCalendar {
     handle(call) {
       c.calls.push(call);
       const path = call.url.pathname.replace('/calendar/v3', '');
+      // With calendar.app.created, the list holds only the calendars this app created.
+      if (path === '/users/me/calendarList' && call.method === 'GET') {
+        return json({ kind: 'calendar#calendarList', items: [...c.calendars].map(([id, v]) => ({ id, summary: v.summary, accessRole: 'owner' })) });
+      }
+      if (/^\/calendars\/[^/]+\/events$/.test(path) && call.method === 'GET') {
+        const calendar = c.calendars.get(decodeURIComponent(path.split('/')[2]!));
+        if (!calendar) return json({ error: { code: 404 } }, 404);
+        const prop = call.url.searchParams.get('privateExtendedProperty');
+        const showDeleted = call.url.searchParams.get('showDeleted') === 'true';
+        const all = [...calendar.events.values()].filter((e) => showDeleted || e.status !== 'cancelled');
+        const items = all.filter((e) => {
+          if (!prop) return true;
+          const [k, v] = prop.split('=') as [string, string];
+          return (e.body.extendedProperties as { private?: Record<string, string> } | undefined)?.private?.[k] === v;
+        });
+        // Two items a page, so paging is exercised.
+        const from = Number(call.url.searchParams.get('pageToken') ?? 0);
+        const page = items.slice(from, from + 2);
+        return json({ items: page.map((e) => ({ id: e.id, status: e.status, ...e.body })), ...(from + 2 < items.length ? { nextPageToken: String(from + 2) } : {}) });
+      }
       if (path === '/calendars' && call.method === 'POST') {
         const body = JSON.parse(call.body) as { summary: string };
         const id = `cal${++c.created}xyz@group.calendar.google.com`;

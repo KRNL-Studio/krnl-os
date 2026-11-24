@@ -178,6 +178,30 @@ export class Vault {
     });
   }
 
+  /**
+   * Sets (or, for null, deletes) several secrets of one connector in one locked write, so a set of
+   * credentials that belong together (an OAuth client and its refresh token) is never half replaced.
+   */
+  async setMany(connector: string, entries: Record<string, string | null>): Promise<void> {
+    const staged: Array<[string, Entry | null]> = [];
+    for (const [name, value] of Object.entries(entries)) {
+      const ref = refOf(connector, name);
+      if (value === null) {
+        staged.push([ref, null]);
+        continue;
+      }
+      if (typeof value !== 'string' || value.length < MIN_SECRET_LENGTH) throw new VaultError(`A secret must be at least ${MIN_SECRET_LENGTH} characters`);
+      this.redactor?.add(value);
+      staged.push([ref, this.encrypt(ref, value)]);
+    }
+    await this.mutate((file) => {
+      for (const [ref, entry] of staged) {
+        if (entry) file.entries[ref] = entry;
+        else delete file.entries[ref];
+      }
+    });
+  }
+
   async delete(connector: string, name: string): Promise<boolean> {
     const ref = refOf(connector, name);
     return this.mutate((file) => {

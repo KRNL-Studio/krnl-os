@@ -1,12 +1,27 @@
 import { createHash } from 'node:crypto';
 import { request } from 'node:http';
+import { connect } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { createEgressFetch } from '../src/runtime/egress.js';
-import { GOOGLE_SCOPES, GoogleOAuthError, GoogleTokenSource, googleFetch, pkcePair, REFRESH_EARLY_MS, sameString, startGooglePkceFlow } from '../src/runtime/google-oauth.js';
+import { checkGrantedScopes, GOOGLE_SCOPES, GoogleOAuthError, GoogleTokenSource, googleFetch, pkcePair, REFRESH_EARLY_MS, sameString, startGooglePkceFlow } from '../src/runtime/google-oauth.js';
 import { Redactor } from '../src/runtime/redact.js';
 import { fakeToken, upstreamFetch } from './helpers/fake-apis.js';
 
 const publicDns = async () => [{ address: '142.250.0.1', family: 4 }];
+
+/** Raw bytes to the loopback listener (repeated headers and all); the status of its answer. */
+function rawLines(port: number, text: string): Promise<{ status: number; body: string; headers: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const sock = connect(port, '127.0.0.1', () => sock.write(text));
+    let got = '';
+    sock.on('data', (c) => (got += c.toString('latin1')));
+    sock.on('end', () => {
+      const m = /^HTTP\/1\.1 (\d{3})/.exec(got);
+      resolve({ status: m ? Number(m[1]) : 0, body: got.slice(got.indexOf('\r\n\r\n') + 4), headers: {} });
+    });
+    sock.on('error', reject);
+  });
+}
 
 /** A raw GET to the loopback listener, with any Host header. */
 function rawGet(port: number, path: string, host = `127.0.0.1:${port}`, method = 'GET'): Promise<{ status: number; body: string; headers: Record<string, unknown> }> {
@@ -50,6 +65,7 @@ describe('the loopback sign-in', () => {
     let authUrl!: URL;
     let port = 0;
     const probes: Array<{ status: number; body: string }> = [];
+    let opened!: Promise<void>;
     const result = await startGooglePkceFlow({
       clientId: 'client-123.apps.googleusercontent.com',
       clientSecret: 'GOCSPX-client-secret-value',
@@ -57,20 +73,33 @@ describe('the loopback sign-in', () => {
       fetchImpl,
       resolve: publicDns,
       onListening: (p) => (port = p),
-      openUrl: async (url) => {
-        authUrl = new URL(url);
-        const state = authUrl.searchParams.get('state')!;
-        probes.push(await rawGet(port, `/callback?state=wrong&code=4/abc`));
-        probes.push(await rawGet(port, `/other?state=${state}&code=4/abc`));
-        probes.push(await rawGet(port, `/callback?state=${state}&code=4/abc`, `127.0.0.1:${port}`, 'POST'));
-        probes.push(await rawGet(port, `/callback?state=${state}&code=4/abc`, 'evil.example'));
-        probes.push(await rawGet(port, `/callback?state=${state}&error=access_denied`, `attacker.test:${port}`));
-        // Finally the real redirect, with a code that tries to inject markup.
-        probes.push(await rawGet(port, `/callback?state=${state}&code=${encodeURIComponent('4/0Ab<script>alert(1)</script>')}&scope=x`));
+      openUrl: (url) => {
+        opened = (async () => {
+          authUrl = new URL(url);
+          const state = authUrl.searchParams.get('state')!;
+          probes.push(await rawGet(port, `/callback?state=wrong&code=4/abc`));
+          probes.push(await rawGet(port, `/other?state=${state}&code=4/abc`));
+          probes.push(await rawGet(port, `/callback?state=${state}&code=4/abc`, `127.0.0.1:${port}`, 'POST'));
+          probes.push(await rawGet(port, `/callback?state=${state}&code=4/abc`, 'evil.example'));
+          probes.push(await rawGet(port, `/callback?state=${state}&error=access_denied`, `attacker.test:${port}`));
+          // Round 1 #9: only 127.0.0.1 (not localhost), the raw path exactly, one Host header, few headers.
+          probes.push(await rawGet(port, `/callback?state=${state}&code=4/abc`, `localhost:${port}`));
+          probes.push(await rawGet(port, `/callback/?state=${state}&code=4/abc`));
+          probes.push(await rawGet(port, `//callback?state=${state}&code=4/abc`));
+          probes.push(await rawGet(port, `/%63allback?state=${state}&code=4/abc`));
+          probes.push(await rawGet(port, `/x/../callback?state=${state}&code=4/abc`));
+          probes.push(await rawLines(port, `GET /callback?state=${state}&code=4/abc HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nHost: evil.example\r\nConnection: close\r\n\r\n`));
+          probes.push(
+            await rawLines(port, `GET /callback?state=${state}&code=4/abc HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${Array.from({ length: 70 }, (_, i) => `X-H${i}: v\r\n`).join('')}Connection: close\r\n\r\n`),
+          );
+          // Finally the real redirect, with a code that tries to inject markup.
+          probes.push(await rawGet(port, `/callback?state=${state}&code=${encodeURIComponent('4/0Ab<script>alert(1)</script>')}&scope=x`));
+        })();
       },
     });
+    await opened;
     expect(result).toEqual({ refreshToken: '1//fake-refresh-token-0001', scope: GOOGLE_SCOPES.gmail });
-    expect(probes.map((p) => p.status)).toEqual([400, 404, 405, 400, 400, 200]);
+    expect(probes.map((p) => p.status)).toEqual([400, 404, 405, 400, 400, 400, 404, 404, 404, 404, 400, 431, 200]);
     for (const p of probes) expect(p.body).not.toMatch(/script|4\/0Ab|access_denied|wrong/);
     expect(probes.at(-1)!.body).toContain('Signed in');
 
@@ -176,9 +205,10 @@ describe('GoogleTokenSource', () => {
     now += 2;
     expect(await src.accessToken(ctx, req)).toBe('ya29.fake-access-token-2');
     // A different scope set, or connector, is a different token.
+    token.scopeOf = () => GOOGLE_SCOPES.calendar;
     expect(await src.accessToken(ctx, { connector: 'calendar', scopes: [GOOGLE_SCOPES.calendar] })).toBe('ya29.fake-access-token-3');
     // Without the client secret when asked.
-    await src.accessToken(ctx, { connector: 'x', scopes: ['s'], useClientSecret: false });
+    await src.accessToken(ctx, { connector: 'x', scopes: [GOOGLE_SCOPES.calendar], useClientSecret: false });
     expect(token.forms.at(-1)!.has('client_secret')).toBe(false);
   });
 
@@ -213,7 +243,7 @@ describe('GoogleTokenSource', () => {
     const gate = new Promise<void>((r) => (release = r));
     const slow = (async () => {
       await gate;
-      return new Response(JSON.stringify({ access_token: 'ya29.slow-token-value', expires_in: 3600 }), { status: 200 });
+      return new Response(JSON.stringify({ access_token: 'ya29.slow-token-value', expires_in: 3600, scope: 's' }), { status: 200 });
     }) as unknown as typeof fetch;
     const src = new GoogleTokenSource();
     const first = src.accessToken(ctxWith(slow), { connector: 'g', scopes: ['s'] });
@@ -234,8 +264,106 @@ describe('GoogleTokenSource', () => {
       override: (call) => (call.url.hostname === 'gmail.googleapis.com' ? new Response('{}', { status: n++ === 0 ? 401 : 200 }) : undefined),
     });
     const src = new GoogleTokenSource();
-    const res = await googleFetch(ctxWith(fetch), src, { connector: 'gmail', scopes: ['s'] }, 'https://gmail.googleapis.com/gmail/v1/users/me/profile');
+    const res = await googleFetch(ctxWith(fetch), src, { connector: 'gmail', scopes: [GOOGLE_SCOPES.gmail] }, 'https://gmail.googleapis.com/gmail/v1/users/me/profile');
     expect(res.status).toBe(200);
     expect(token.issued).toEqual(['ya29.fake-access-token-1', 'ya29.fake-access-token-2']);
+  });
+});
+
+describe('Round 1 #8/#9: least privilege and a listener that never lingers', () => {
+  const secrets: Record<string, string> = { client_id: 'client-abc.apps', client_secret: 'GOCSPX-secret-xyz', refresh_token: '1//refresh-token-abc' };
+  const ctxWith = (fetchImpl: typeof fetch) => ({
+    fetch: createEgressFetch({ hosts: ['oauth2.googleapis.com'], redactor: new Redactor(), fetchImpl, resolve: publicDns, sleep: async () => {} }),
+    secret: async (n: string) => secrets[n]!,
+    signal: new AbortController().signal,
+  });
+  const answering = (body: Record<string, unknown>) => (async () => new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof fetch;
+
+  it('checks the granted scope on every refresh, failing closed on a narrower, missing or broader grant', async () => {
+    const req = { connector: 'gmail', scopes: [GOOGLE_SCOPES.gmail] };
+    const ok = { access_token: 'ya29.scoped-token-1', expires_in: 3600 };
+    expect(await new GoogleTokenSource().accessToken(ctxWith(answering({ ...ok, scope: GOOGLE_SCOPES.gmail })), req)).toBe('ya29.scoped-token-1');
+    for (const [scope, want] of [
+      [undefined, 'did not say which scopes'],
+      ['', 'did not grant every scope'],
+      [GOOGLE_SCOPES.calendar, 'did not grant every scope'],
+      [`${GOOGLE_SCOPES.gmail} ${GOOGLE_SCOPES.calendar}`, 'granted more than this connector needs'],
+      [`${GOOGLE_SCOPES.gmail} https://mail.google.com/`, 'granted more than this connector needs'],
+    ] as const) {
+      const e = (await new GoogleTokenSource().accessToken(ctxWith(answering({ ...ok, scope })), req).catch((x) => x)) as Error;
+      expect(e, String(scope)).toBeInstanceOf(GoogleOAuthError);
+      expect(e.message).toContain(want);
+      expect(e.message).not.toContain('scoped-token');
+    }
+    expect(() => checkGrantedScopes(`${GOOGLE_SCOPES.calendar}`, [GOOGLE_SCOPES.calendar], 'x')).not.toThrow();
+  });
+
+  it('refuses a sign-in that grants more than asked for', async () => {
+    let port = 0;
+    const fetchImpl = (async () => new Response(JSON.stringify({ refresh_token: '1//broad-refresh', scope: `${GOOGLE_SCOPES.gmail} ${GOOGLE_SCOPES.calendar}` }), { status: 200 })) as unknown as typeof fetch;
+    const flow = startGooglePkceFlow({
+      clientId: 'client-123.apps.googleusercontent.com',
+      scopes: [GOOGLE_SCOPES.gmail],
+      fetchImpl,
+      resolve: publicDns,
+      onListening: (p) => (port = p),
+      openUrl: (url) => void rawGet(port, `/callback?state=${new URL(url).searchParams.get('state')}&code=4/ok`),
+    });
+    await expect(flow).rejects.toThrow('granted more than this connector needs');
+  });
+
+  it('a hanging browser opener never keeps the listener open past the timeout or an abort', async () => {
+    let port = 0;
+    const started = Date.now();
+    await expect(
+      startGooglePkceFlow({ clientId: 'client-123.apps.googleusercontent.com', scopes: [GOOGLE_SCOPES.gmail], timeoutMs: 50, resolve: publicDns, onListening: (p) => (port = p), openUrl: () => new Promise(() => {}) }),
+    ).rejects.toThrow('Timed out');
+    expect(Date.now() - started).toBeLessThan(2_000);
+    await expect(rawGet(port, '/callback')).rejects.toThrow();
+    const ac = new AbortController();
+    const flow = startGooglePkceFlow({
+      clientId: 'client-123.apps.googleusercontent.com',
+      scopes: [GOOGLE_SCOPES.gmail],
+      resolve: publicDns,
+      signal: ac.signal,
+      onListening: (p) => (port = p),
+      openUrl: () => new Promise(() => {}),
+    });
+    setTimeout(() => ac.abort(), 20);
+    await expect(flow).rejects.toThrow('cancelled');
+    await expect(rawGet(port, '/callback')).rejects.toThrow();
+    // An opener that throws ends the flow without quoting what it threw.
+    await expect(
+      startGooglePkceFlow({
+        clientId: 'client-123.apps.googleusercontent.com',
+        scopes: [GOOGLE_SCOPES.gmail],
+        resolve: publicDns,
+        openUrl: () => {
+          throw new Error('CANARY_opener_detail');
+        },
+      }),
+    ).rejects.toThrow(/^Could not show the Google sign-in URL$/);
+  });
+
+  it('closes the listener once the callback is answered, before the code exchange', async () => {
+    let port = 0;
+    let listenerUpDuringExchange: boolean | undefined;
+    const fetchImpl = (async () => {
+      listenerUpDuringExchange = await rawGet(port, '/callback').then(
+        () => true,
+        () => false,
+      );
+      return new Response(JSON.stringify({ refresh_token: '1//closed-first', scope: GOOGLE_SCOPES.gmail }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const r = await startGooglePkceFlow({
+      clientId: 'client-123.apps.googleusercontent.com',
+      scopes: [GOOGLE_SCOPES.gmail],
+      fetchImpl,
+      resolve: publicDns,
+      onListening: (p) => (port = p),
+      openUrl: (url) => void rawGet(port, `/callback?state=${new URL(url).searchParams.get('state')}&code=4/ok`),
+    });
+    expect(r.refreshToken).toBe('1//closed-first');
+    expect(listenerUpDuringExchange).toBe(false);
   });
 });

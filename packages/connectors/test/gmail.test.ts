@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { authenticated, fallbackQuery, hashId, matchSubscription, nextRenewal, parseGmailConfig, planWrites } from '../src/connectors/gmail.js';
+import { authenticated, fallbackQuery, hashId, matchSubscription, nextRenewal, parseGmailConfig, planWrites, type GmailCursor } from '../src/connectors/gmail.js';
 import type { ParsedReceipt } from '../src/connectors/gmail-parsers.js';
 import { fakeGmail, fakeToken, upstreamFetch, type FakeGmail, type Mail } from './helpers/fake-apis.js';
 import { startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
@@ -69,7 +69,7 @@ describe('gmail receipts stream', () => {
       Amount: 20,
       Currency: 'USD',
     });
-    krnl.seed('subscriptions', { Name: 'GitHub Team', Owner: 'rohit', Notes: 'manual row' });
+    const manual = krnl.seed('subscriptions', { Name: 'GitHub Team', Owner: 'rohit', Notes: 'manual row' });
     for (const m of [vercelNov, githubNov, linearNov, spoofed, forgedHeader, marketing, flyCredit, spam]) gmail.add(m);
     const clock = new ManualClock('2026-11-20T06:00:00Z');
     const { sidecar, calls, token } = await open(clock);
@@ -106,16 +106,20 @@ describe('gmail receipts stream', () => {
       'Renews on': '2026-12-03',
       Billing: 'Monthly',
     });
-    expect(subs()['GitHub Team']).toEqual({ Name: 'GitHub Team', Owner: 'rohit', Notes: 'manual row' });
-    for (const c of krnl.calls.filter((c) => c.action === 'db_rows_add')) {
-      for (const row of c.args.rows as Record<string, unknown>[]) for (const col of ['Owner', 'Decision', 'Hard cap', 'Notes', 'Name']) if (c.args.database === 'db_subscriptions') expect(row).not.toHaveProperty(col);
+    // Round 1 #5: a manual row without a Sync key is updated in place, by its row id.
+    expect(subs()['GitHub Team']).toEqual({ Name: 'GitHub Team', Owner: 'rohit', Notes: 'manual row', 'Last charged': '2026-11-04', Amount: 20, Currency: 'USD', 'Renews on': '2026-12-04', Billing: 'Monthly' });
+    expect(krnl.calls.filter((c) => c.action === 'db_rows_add' && c.args.database === 'db_subscriptions')).toEqual([]);
+    const updates = krnl.calls.filter((c) => c.action === 'db_rows_update');
+    expect(updates.map((c) => (c.args.edits as Array<{ id: string }>)[0]!.id).sort()).toEqual([krnl.rows('subscriptions')[0]!.id, manual.id].sort());
+    for (const c of updates) {
+      for (const e of c.args.edits as Array<{ values: Record<string, unknown> }>) for (const col of ['Owner', 'Decision', 'Hard cap', 'Notes', 'Name', 'Sync key']) expect(e.values).not.toHaveProperty(col);
     }
 
     const alerts = Object.fromEntries(krnl.messages.map((m) => [m.dedupe_key, m.text]));
-    expect(Object.keys(alerts).sort()).toEqual(['adopt:gmail:github', `untracked:${hashId('m3linear', 16)}`, `untracked:${hashId('m7fly', 16)}`].sort());
-    expect(alerts[`untracked:${hashId('m3linear', 16)}`]).toContain('Linear Orbit (stripe.com) on 2026-11-05 for $10.00 is not in Fixed Subscriptions');
-    expect(alerts[`untracked:${hashId('m7fly', 16)}`]).toContain('low confidence');
-    expect(alerts['adopt:gmail:github']).toContain('Set its Sync key to sub:github');
+    expect(Object.keys(alerts).sort()).toEqual([`untracked:${hashId('m3linear', 16)}`, `untracked:${hashId('m7fly', 16)}`].sort());
+    // Round 1 #2: neither a Stripe-hosted merchant name nor an unbound sender can target the roster.
+    expect(alerts[`untracked:${hashId('m3linear', 16)}`]).toContain('Linear Orbit (stripe.com) on 2026-11-05 for $10.00 comes from a sender (stripe.com) that is not bound to a vendor');
+    expect(alerts[`untracked:${hashId('m7fly', 16)}`]).toContain('not bound to a vendor');
 
     // state.db holds hashes and a history id: no address, subject, or body text.
     const cursor = sidecar.state.getCursor<{ historyId: string; seen: string[]; lastSyncedAt: string }>('gmail', 'receipts', 'default')!;
@@ -170,13 +174,15 @@ describe('gmail receipts stream', () => {
     const clock = new ManualClock('2026-11-20T06:00:00Z');
     const { sidecar, calls } = await open(clock, { maxPages: 1 });
     expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
+    const start = String(gmail.historyId);
     for (let i = 0; i < 150; i++) gmail.add({ id: `n${i}`, from: 'Someone <a@unlisted.example>', subject: 'hi', at: at('2026-11-20T06:10:00Z'), plain: 'hello' });
     expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
-    const c1 = sidecar.state.getCursor<{ historyId: string; pageToken: string | null }>('gmail', 'receipts', 'default')!;
-    expect(c1.pageToken).toBe('100');
+    const c1 = sidecar.state.getCursor<GmailCursor>('gmail', 'receipts', 'default')!;
+    expect(c1.pendingHistory).toMatchObject({ startHistoryId: start, pageToken: '100', pendingIds: [] });
+    expect(c1.historyId).toBe(start);
     expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
-    const c2 = sidecar.state.getCursor<{ historyId: string; pageToken: string | null; seen: string[] }>('gmail', 'receipts', 'default')!;
-    expect(c2.pageToken).toBeNull();
+    const c2 = sidecar.state.getCursor<GmailCursor>('gmail', 'receipts', 'default')!;
+    expect(c2.pendingHistory).toBeUndefined();
     expect(c2.historyId).toBe(String(gmail.historyId));
     expect(c2.seen).toHaveLength(150);
     // Unlisted senders are only ever read as metadata.
@@ -217,6 +223,7 @@ describe('gmail pieces', () => {
     currency: 'USD',
     date: '2026-11-03',
     confidence: 1,
+    verifiedVendor: true,
     ...over,
   });
 
@@ -260,7 +267,9 @@ describe('gmail pieces', () => {
       [`led:gmail:supabase:2026-11-03:${hashId('d', 12)}`, 20],
       [`led:gmail:vercel:2026-11-05:${hashId('c', 12)}`, -5],
     ]);
-    expect(plan.subscriptions).toEqual([{ key: 'sub:vercel', 'Last charged': '2026-11-03', Amount: 20, Currency: 'USD', 'Renews on': '2027-11-03', Billing: 'Yearly' }]);
+    expect(plan.subscriptions).toEqual([
+      { id: 'r1', values: { 'Last charged': '2026-11-03', Amount: 20, Currency: 'USD', 'Renews on': '2027-11-03', Billing: 'Yearly' }, day: '2026-11-03', vendor: 'Vercel', vendorSlug: 'vercel' },
+    ]);
     expect(plan.alerts.map((a) => a.key)).toEqual([`charged-after-cancel:${hashId('d', 16)}`, `untracked:${hashId('g', 16)}`]);
   });
 

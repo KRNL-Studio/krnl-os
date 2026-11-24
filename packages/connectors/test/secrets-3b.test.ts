@@ -16,7 +16,7 @@ const C = {
   gmailRefresh: canary('1//gm'),
   calSecret: canary('GOCSPX'),
   calRefresh: canary('1//cal'),
-  stripeKey: canary('sk_live'),
+  stripeKey: canary('rk_live'),
   stripeHook: canary('whsec'),
 };
 const variants = (s: string) => [s, encodeURIComponent(s), Buffer.from(s).toString('base64'), Buffer.from(s).toString('base64url'), Buffer.from(s).toString('hex'), Buffer.from(`user:${s}`).toString('base64').slice(8, -4)];

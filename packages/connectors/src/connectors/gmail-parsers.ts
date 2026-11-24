@@ -6,10 +6,18 @@
 // Tier B: anything else from an allowed sender. It reads the sender, a currency and amount, the
 //         date and a billing-cycle hint, and scores what it found from 0 to 1.
 //
-// Everything here is linear in its input: HTML is stripped by a single forward scan (no regex over
-// markup), input is capped before it is read, and every regex has bounded repetition with no
-// nesting that could backtrack. Nothing parsed here is written anywhere verbatim except the vendor
-// name (sanitized), the amount, the currency, the date, the cycle and a sanitized invoice number.
+// A message counts only with positive evidence that money moved: a completed payment ("amount
+// paid", "payment received", "thank you for your payment", "receipt", "charged", "invoice paid") or
+// an issued refund or credit ("refund issued", "amount refunded", "credit memo"). An invoice that
+// only says "Amount due" is not a charge; boilerplate such as "refund policy" or "non-refundable"
+// is not a refund.
+//
+// Every scan here is bounded: HTML is stripped by a single forward pass (no regex over markup),
+// input is capped before it is read, and every regex has bounded repetition with no nesting that
+// could backtrack — a bounded scan per message, not a promise of strictly linear time.
+//
+// Nothing parsed here is written anywhere verbatim except the vendor name (sanitized), the amount,
+// the currency, the date, the cycle and a sanitized invoice number.
 
 import { slug } from './util.js';
 
@@ -43,6 +51,12 @@ export interface ParsedReceipt {
   invoiceId?: string;
   /** 1 for a Tier A match; a deterministic score in [0, 1] otherwise. */
   confidence: number;
+  /**
+   * True only when the vendor is the sender's own verified domain (a Tier A vendor mailing from its
+   * domain). A display name, a merchant named by a shared billing host (Stripe) or a Tier B guess
+   * is never verified: writing those needs an explicit vendor binding in the gmail config.
+   */
+  verifiedVendor: boolean;
 }
 
 // ---- text ----
@@ -250,15 +264,27 @@ export function parseNumber(raw: string): number | null {
   return Number.isFinite(n) && n >= 0 && n < 1e9 ? n : null;
 }
 
+/** Indian receipts write large amounts in lakh (100,000) and crore (10,000,000). */
+const INDIAN_UNIT = /^\s{0,2}(lakhs?|lacs?|crores?|cr\.?)(?![A-Za-z])/i;
+
+function indianScale(text: string, end: number): { factor: number; length: number } {
+  const m = INDIAN_UNIT.exec(text.slice(end, end + 12));
+  if (!m) return { factor: 1, length: 0 };
+  return { factor: /^l/i.test(m[1]!) ? 100_000 : 10_000_000, length: m[0].length };
+}
+
 /** Every currency amount in `text`, in order. A prefixed and a suffixed reading of one amount count once. */
 export function findAmounts(text: string): FoundAmount[] {
   const found: Array<FoundAmount & { end: number }> = [];
   for (const m of text.matchAll(PREFIXED)) {
-    const amount = parseNumber(m[4]!);
+    const n = parseNumber(m[4]!);
     const currency = CURRENCY_OF[m[2]!.toLowerCase()];
-    if (amount === null || !currency) continue;
+    if (n === null || !currency) continue;
     const lead = m[0].length - m[0].trimStart().length;
-    found.push({ amount, currency, index: m.index! + lead, end: m.index! + m[0].length, negative: !!(m[1] || m[3]) });
+    const scale = indianScale(text, m.index! + m[0].length);
+    const amount = Math.round(n * scale.factor * 100) / 100;
+    if (!(amount < 1e12)) continue;
+    found.push({ amount, currency, index: m.index! + lead, end: m.index! + m[0].length + scale.length, negative: !!(m[1] || m[3]) });
   }
   for (const m of text.matchAll(SUFFIXED)) {
     const amount = parseNumber(m[2]!);
@@ -277,9 +303,6 @@ export const TOTAL_LABELS = Object.freeze([
   'amount charged',
   'total charged',
   'payment amount',
-  'total due',
-  'amount due',
-  'balance due',
   'grand total',
   'invoice total',
   'total amount',
@@ -344,7 +367,12 @@ export function invoiceIdOf(text: string): string | undefined {
   return h && /\d/.test(h[1]!) ? h[1]!.toUpperCase() : undefined;
 }
 
-const REFUND = /\b(refund(ed|s)?|credit note|credited|reversal|reversed)\b/i;
+/** Positive evidence of a completed payment. "will be charged" (a statement) is not one. */
+export const PAID =
+  /\b(amount paid|total paid|paid on|paid with|paid via|paid by|you paid|invoice paid|paid in full|status:?\s{0,3}paid|payment (received|successful|succeeded|complete|completed|confirmed|processed)|payment confirmation|successful payment|thanks? (you )?for your (payment|purchase|order)|receipt|amount charged|total charged|(?<!\b(?:will|to|would|shall|may|not|never) be )(?<!\bnot )charged)\b/i;
+/** Positive evidence of an issued refund or credit — never "refund policy" or "non-refundable". */
+export const ISSUED_CREDIT =
+  /\b(refunds? (has been |have been |was |were )?(issued|processed|initiated|completed|sent)|we('ve| have)? (issued (a|your) refund|refunded)|amount refunded|total refunded|refunded (to|amount)|(has|have) been refunded|(was|were) refunded|refund of [^.\n]{0,60}(issued|processed|initiated|completed|on its way)|refund amount|credit (memo|note)|credited (to|back)|(has|have) been credited)\b/i;
 const FAILED = /\b(payment (failed|declined|unsuccessful)|failed payment|card (was )?declined|could ?n[o']t (be )?(charge|process)|unable to (charge|process)|past due|overdue)\b/i;
 const RECEIPT_WORDS = /\b(receipts?|invoices?|payment|paid|charged?|billing|statement|renew(al|ed|s)?|subscription|order|refund(ed)?)\b/i;
 const MARKETING = /\b(\d{1,2}% off|webinar|newsletter|sale ends|limited time|register now|join us|save \d|promo code)\b/i;
@@ -368,19 +396,19 @@ export interface VendorParser {
 const STRIPE_MERCHANT = /\b(?:receipt|invoice)\s+from\s+([^#[\]\n]{2,60}?)(?:\s+#|\s+\[|\s+-\s|\s*$)/i;
 
 export const VENDOR_PARSERS: readonly VendorParser[] = Object.freeze([
-  { slug: 'vercel', name: 'Vercel', domains: ['vercel.com'], labels: ['amount paid', 'total due', 'total'] },
+  { slug: 'vercel', name: 'Vercel', domains: ['vercel.com'], labels: ['amount paid', 'total'] },
   { slug: 'github', name: 'GitHub', domains: ['github.com'], labels: ['total', 'amount'] },
-  { slug: 'anthropic', name: 'Anthropic', domains: ['anthropic.com'], labels: ['amount paid', 'total', 'amount due'] },
-  { slug: 'openai', name: 'OpenAI', domains: ['openai.com'], labels: ['amount paid', 'total', 'amount due'] },
-  { slug: 'supabase', name: 'Supabase', domains: ['supabase.com', 'supabase.io'], labels: ['amount paid', 'total due', 'amount due', 'total'] },
-  { slug: 'cloudflare', name: 'Cloudflare', domains: ['cloudflare.com'], labels: ['amount paid', 'total due', 'total'] },
+  { slug: 'anthropic', name: 'Anthropic', domains: ['anthropic.com'], labels: ['amount paid', 'total'] },
+  { slug: 'openai', name: 'OpenAI', domains: ['openai.com'], labels: ['amount paid', 'total'] },
+  { slug: 'supabase', name: 'Supabase', domains: ['supabase.com', 'supabase.io'], labels: ['amount paid', 'total'] },
+  { slug: 'cloudflare', name: 'Cloudflare', domains: ['cloudflare.com'], labels: ['amount paid', 'total'] },
   {
     slug: 'aws',
     name: 'AWS',
     aka: ['Amazon Web Services'],
     domains: ['amazonaws.com', 'aws.amazon.com', 'amazon.com'],
     requires: /\b(amazon web services|aws)\b/i,
-    labels: ['total amount', 'amount due', 'total'],
+    labels: ['amount paid', 'total amount', 'total'],
     cycle: 'monthly',
   },
   {
@@ -388,7 +416,7 @@ export const VENDOR_PARSERS: readonly VendorParser[] = Object.freeze([
     slug: 'stripe',
     name: 'Stripe',
     domains: ['stripe.com'],
-    labels: ['amount paid', 'amount due', 'total'],
+    labels: ['amount paid', 'total'],
     vendorOf: (e) => {
       const m = STRIPE_MERCHANT.exec(e.subject.slice(0, 300));
       return m ? cleanVendor(m[1]!.replace(/,?\s+(inc|llc|ltd|pbc)\.?$/i, '')) || null : null;
@@ -439,6 +467,8 @@ function tierA(e: EmailInput, sender: Sender, kind: 'charge' | 'refund'): Parsed
       currency: hit.currency,
       date: e.date,
       confidence,
+      // Only the sender's own (DKIM/DMARC-checked) domain names a vendor; a merchant a shared host names does not.
+      verifiedVendor: !v.vendorOf,
     };
     if (confidence < 1) out.tier = 'B';
     const cycle = cycleHint(e.text) ?? v.cycle;
@@ -498,6 +528,7 @@ function tierB(e: EmailInput, sender: Sender, kind: 'charge' | 'refund'): Parsed
     currency: hit ? hit.currency : null,
     date: e.date,
     confidence,
+    verifiedVendor: false,
   };
   if (cycle) out.billingCycle = cycle;
   if (invoiceId) out.invoiceId = invoiceId;
@@ -505,8 +536,8 @@ function tierB(e: EmailInput, sender: Sender, kind: 'charge' | 'refund'): Parsed
 }
 
 /**
- * A receipt, a refund, or null (a failed payment, or anything that is not billing). Tier A answers
- * first; Tier B covers whatever Tier A does not recognise.
+ * A receipt, a refund, or null (a failed payment, an invoice that is only due, or anything that is
+ * not billing). Tier A answers first; Tier B covers whatever Tier A does not recognise.
  */
 export function parseReceipt(e: EmailInput): ParsedReceipt | null {
   const sender = parseFrom(e.from);
@@ -515,7 +546,10 @@ export function parseReceipt(e: EmailInput): ParsedReceipt | null {
   const email = { ...e, subject, text: e.text.length > MAX_TEXT_CHARS ? e.text.slice(0, MAX_TEXT_CHARS) : e.text };
   const head = `${subject}\n${email.text.slice(0, 2000)}`;
   if (FAILED.test(head)) return null;
-  const kind = REFUND.test(head) ? 'refund' : 'charge';
+  const evidence = `${subject}\n${email.text.slice(0, 8000)}`;
+  // Money moved, or it did not count: "Amount due" alone is a bill, not a charge.
+  const kind = ISSUED_CREDIT.test(evidence) ? 'refund' : PAID.test(evidence) ? 'charge' : null;
+  if (!kind) return null;
   const a = tierA(email, sender, kind);
   return a === undefined ? tierB(email, sender, kind) : a;
 }
