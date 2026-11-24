@@ -3042,6 +3042,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
     );
     assert_eq!(code16, "conflict");
     assert!(msg16.contains("is no longer whole"), "got: {msg16}");
+    assert!(msg16.ends_with(&format!("(install {bi16_page})")), "expected install id tag in conflict: {msg16}");
     let pages16 =
         f16.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }));
     let bi_summary = pages16["pages"].as_array().unwrap().iter().find(|p| p["_id"] == bi16_page).unwrap();
@@ -3065,6 +3066,104 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
         (&cu_db_row["templateInstallKey"], &cu_db_row["templateInstallId"]),
         (&json!("burn-tracker"), &json!(custom16_page))
     );
+
+    // 17. Round 25 P1-1: A Phase 2B custom copy of `burn-tracker@v1` created WITHOUT `icon`, and
+    //     edited LATER to add `icon: "🔥"`, MUST NOT qualify as built-in on `burn-tracker@v2`.
+    let f17 = Fixture::new("ui-template-p2b-later-icon-edit");
+    let t17 = f17.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let t17_orig = t17["pages"][0]["id"].as_str().unwrap().to_owned();
+    let t17_wid = t17["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let t17_spec = f17.agent("ui_page_get", json!({ "page": t17_orig }))["spec"].clone();
+    f17.w.app.store.write(|w| w.delete(Table::UiPages, &t17_orig)).unwrap();
+    // Create the custom page with matching title/pinned/spec/slug, but NO `icon` at creation.
+    let t17_page = f17.agent(
+        "ui_page_create",
+        json!({ "project": "KOB", "slug": "burn-tracker", "title": "Burn & Runway", "pinned": true, "spec": t17_spec }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Add `icon: "🔥"` in a later update (writes to `ops` after the creation window).
+    f17.agent("ui_page_update", json!({ "page": t17_page, "expected_version": 1, "icon": "🔥" }));
+    let p2b_t17_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-tracker",
+        "databases": t17["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": t17_wid, "version": 1 }]
+    });
+    f17.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_t17_record.to_string(), &t17_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err17 = f17
+        .w
+        .call(&f17.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+        .unwrap_err();
+    assert_eq!(code_and_message(err17).0, "conflict");
+    assert_eq!(f17.agent("ui_page_get", json!({ "page": t17_page }))["spec"], t17_spec);
+
+    // 18. Round 25 P2-3: A whole renamed Phase 2B built-in `burn-tracker@v1` colliding with an
+    //     indexed custom page at `installKey = "burn-tracker"` upgrades in place AND replays
+    //     cleanly on subsequent `burn-tracker@v2` calls (never blocked by the custom page).
+    let f18 = Fixture::new("ui-template-p2b-colliding-custom-replay");
+    let custom18_page = f18.agent(
+        "ui_page_create",
+        json!({
+            "project": "KOB", "slug": "burn-tracker", "title": "Custom Older Page",
+            "spec": { "specVersion": 1, "id": "custom18", "title": "Custom Older Page", "root": { "type": "stack", "id": "root", "children": [] } }
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f18.agent(
+        "ui_page_update",
+        json!({ "page": custom18_page, "expected_version": 1, "slug": "custom-older-renamed" }),
+    );
+    let bi18 = f18.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let bi18_page = bi18["pages"][0]["id"].as_str().unwrap().to_owned();
+    let bi18_wid = bi18["widgets"][0]["id"].as_str().unwrap().to_owned();
+    f18.agent("ui_page_update", json!({ "page": bi18_page, "expected_version": 1, "slug": "burn-renamed" }));
+    let p2b_custom18 = json!({
+        "id": "custom-metrics@v1",
+        "installKey": "burn-tracker",
+        "databases": [],
+        "widgets": []
+    });
+    let p2b_bi18 = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "burn-renamed",
+        "databases": bi18["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": bi18_wid, "version": 1 }]
+    });
+    f18.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_custom18.to_string(), &custom18_page),
+            )?;
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-renamed', '$.template', json(?1)) where id = ?2",
+                (p2b_bi18.to_string(), &bi18_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let up18 = f18.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!((&up18["installed"], &up18["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
+    assert_eq!(up18["pages"][0]["id"], bi18_page);
+    let rep18 = f18.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(rep18["installed"], false);
+    assert_eq!(rep18["pages"][0]["id"], bi18_page);
 }
 
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
@@ -3307,8 +3406,36 @@ fn legacy_install_key_never_leaks_unviewable_or_cross_workspace_first_page_slug(
         let priya_dbs = f.w.ok(&priya_key, "priya-reader", "db_list", json!({ "project": "KOB" }));
         let priya_deal = priya_dbs.as_array().unwrap().iter().find(|d| d["id"] == deals).unwrap();
         assert_ne!(priya_deal.get("templateInstallKey"), Some(&json!("secret-sales")));
+        assert_ne!(priya_deal.get("templateInstallKey"), Some(&json!(p0)));
+        assert_ne!(priya_deal.get("templateInstallId"), Some(&json!(p0)));
         assert!(priya_deal.get("templateInstallKey").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
     }
+    // Round 25 P2-4: when ALL owning pages of an install are restricted from Priya (while the
+    // database remains viewable in KOB), `db_list` MUST NOT expose the restricted page's raw ID
+    // in either `templateInstallId` or `templateInstallKey`.
+    f.w.app
+        .store
+        .write(|w| {
+            w.patch(Table::UiPages, &p1, super::fields(json!({ "folderId": secret_folder })))?;
+            Ok(())
+        })
+        .unwrap();
+    let priya_dbs_all_secret = f.w.ok(&priya_key, "priya-reader", "db_list", json!({ "project": "KOB" }));
+    let priya_deal_secret = priya_dbs_all_secret.as_array().unwrap().iter().find(|d| d["id"] == deals).unwrap();
+    assert!(
+        priya_deal_secret.get("templateInstallId").is_none(),
+        "must omit templateInstallId when viewer cannot view any owning page: {priya_deal_secret}"
+    );
+    assert_ne!(priya_deal_secret.get("templateInstallKey"), Some(&json!(p0)));
+    assert_ne!(priya_deal_secret.get("templateInstallKey"), Some(&json!(p1)));
+    assert_ne!(priya_deal_secret.get("templateInstallKey"), Some(&json!("secret-sales")));
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute("update uiPages set doc = json_remove(doc, '$.folderId') where id = ?1", [&p1])?;
+            Ok(())
+        })
+        .unwrap();
 
     // Round 15 P2-1: archiving a keyless custom install's first page (in a project the viewer CAN see)
     // still lets that authorized viewer find it via `ui_page_list(include_archived: true, install_key: "secret-sales")`.

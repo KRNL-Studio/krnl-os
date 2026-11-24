@@ -754,6 +754,7 @@ export async function resolveBindings(
  * refusal that merely names a database called "No Longer Whole" is never taken for it.
  */
 const NOT_WHOLE = /^(?:template_install: )?The install of (\S+) at (\S+) is no longer whole:/;
+const INSTALL_ID_TAG = /\(install ([^\s)]+)\)\s*$/;
 
 type InstallPage = {
   _id?: unknown;
@@ -762,6 +763,14 @@ type InstallPage = {
   projectId?: unknown;
   template?: { id?: unknown; source?: unknown; installKey?: unknown; installId?: unknown; pages?: unknown; databases?: unknown };
 };
+
+function pageInstallId(p: InstallPage | undefined): string | null {
+  if (typeof p?.template?.installId === 'string' && p.template.installId.trim()) return p.template.installId.trim();
+  if (Array.isArray(p?.template?.pages) && typeof p.template.pages[0] === 'string' && p.template.pages[0].trim()) {
+    return p.template.pages[0].trim();
+  }
+  return typeof p?._id === 'string' && p._id.trim() ? p._id.trim() : null;
+}
 
 /** Lists visible pages in the project (including archived template installs; optionally filtered by `install_key` via index with no 500-page cap). */
 async function listInstallPages(client: KrnlClient, project: string | undefined, signal?: AbortSignal, installKey?: string): Promise<InstallPage[]> {
@@ -810,6 +819,7 @@ async function survivorsOf(
   wantedKey: string,
   project: string | undefined,
   signal?: AbortSignal,
+  conflictInstallId?: string | null,
 ): Promise<{ databases: unknown[]; templateDbIds: Set<string>; installId: string | null }> {
   // Query directly by `install_key` via krnl-serve's `by_workspaceId_and_installKey` index so even
   // past 500 newer pages, this install's surviving databases AND `adoptedProperties` are always recovered.
@@ -820,19 +830,15 @@ async function survivorsOf(
     if (!t || t.id !== wantedId || !Array.isArray(t.databases)) return false;
     // Never recover a custom install's page when recovering a built-in template install.
     if (typeof t.source === 'string' && t.source !== 'builtin') return false;
+    // When krnl-serve names the exact incomplete install (`(install <id>)`), bind ONLY that install
+    // even if another built-in install shares the same `installKey` and appears first in `ui_page_list`.
+    if (conflictInstallId && pageInstallId(p) !== conflictInstallId) return false;
     // Prefer immutable installKey; only fall back to editable slug when installKey is absent.
     return typeof t.installKey === 'string' ? t.installKey === wantedKey : p.slug === wantedKey;
   };
   const matches = pages.filter(match);
   const exact = matches.find((p) => !p.archived) ?? matches[0];
-  const installId =
-    typeof exact?.template?.installId === 'string' && exact.template.installId.trim()
-      ? exact.template.installId.trim()
-      : Array.isArray(exact?.template?.pages) && typeof exact.template.pages[0] === 'string' && exact.template.pages[0].trim()
-        ? exact.template.pages[0].trim()
-        : typeof exact?._id === 'string' && exact._id.trim()
-          ? exact._id.trim()
-          : null;
+  const installId = conflictInstallId ?? pageInstallId(exact);
   return { databases: exact ? (exact.template!.databases as unknown[]) : [], templateDbIds: templateOwnedIds(pages), installId };
 }
 
@@ -855,6 +861,7 @@ export async function resolveInstall(
   if (opts.project) args.project = opts.project;
   let templateDbIds: Set<string> | null = null;
   let wantedKey: string | null = null;
+  let conflictInstallId: string | null = null;
   let wantedInstallId: string | null = null;
   const install = async (): Promise<{ databases?: unknown }> => {
     try {
@@ -866,9 +873,10 @@ export async function resolveInstall(
       const notWhole = e instanceof KrnlError && e.code === 'conflict' ? NOT_WHOLE.exec(e.message) : null;
       if (notWhole) {
         wantedKey = notWhole[2]!;
-        const recovered = await survivorsOf(client, notWhole[1]!, wantedKey, opts.project, signal);
+        conflictInstallId = INSTALL_ID_TAG.exec((e as KrnlError).message)?.[1] ?? null;
+        const recovered = await survivorsOf(client, notWhole[1]!, wantedKey, opts.project, signal, conflictInstallId);
         templateDbIds = recovered.templateDbIds;
-        wantedInstallId = recovered.installId;
+        wantedInstallId = conflictInstallId ?? recovered.installId;
         return { databases: recovered.databases };
       }
       throw e;
@@ -945,10 +953,14 @@ export async function resolveInstall(
         const ownerInstallId = typeof d.templateInstallId === 'string' ? d.templateInstallId.trim() : '';
         const ref = typeof d.templateRef === 'string' ? d.templateRef : '';
         if (ownerKey !== wantedKey || !ref) continue;
-        // When krnl-serve reports a per-install identity (`templateInstallId`), require it to match
-        // the recovering install's `wantedInstallId` so a different install that happened to share
-        // the same `installKey` (e.g. a Phase 2B custom bundle installed at a freed slug) is never bound.
-        if (ownerInstallId && ownerInstallId !== wantedInstallId) continue;
+        // When krnl-serve reports a per-install identity (`(install <id>)` or `templateInstallId`),
+        // require it to match the recovering install so a different install sharing the same
+        // `installKey` (custom or another built-in copy, or a restricted page's DB) is never bound.
+        if (conflictInstallId) {
+          if (ownerInstallId !== conflictInstallId) continue;
+        } else if (ownerInstallId && ownerInstallId !== wantedInstallId) {
+          continue;
+        }
         const target = refTarget.get(ref);
         if (target && lacking.includes(target) && !bound[target]) {
           bound[target] = id;

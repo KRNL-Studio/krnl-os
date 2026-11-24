@@ -336,16 +336,15 @@ fn phase2b_builtin_install(
         if *have_props != want_props {
             return Ok(None);
         }
-        let recorded_props =
-            match r.original_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
-                Some(v) => Some(v),
-                None if db_ws.is_some() => {
-                    r.get_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?
-                }
-                None => None,
-            };
+        let recorded_props = match r.initial_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
+            Some(v) => Some(v),
+            None if db_ws.is_some() => {
+                Some(r.get_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?)
+            }
+            None => None,
+        };
         if let Some(props) = recorded_props {
-            if Some(&props) != w.get("properties") {
+            if props.as_ref() != w.get("properties") {
                 return Ok(None);
             }
         }
@@ -404,9 +403,10 @@ fn phase2b_builtin_install(
         }
         let widget_exists = widget_ws.is_some();
         // Always verify widget manifest, title, and description against creation/retained baseline
-        // history (`original_field`), or against the stored widget when live (never bypassed by `version > 1`).
-        let manifest_ok = match r.original_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)? {
-            Some(orig) => orig == expected_manifest,
+        // history (`initial_field`, ignoring post-creation/post-baseline edits), or against the
+        // stored widget when live and history-less (never bypassed by `version > 1`).
+        let manifest_ok = match r.initial_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)? {
+            Some(orig) => orig.as_ref() == Some(&expected_manifest),
             None => {
                 !widget_exists
                     || r.get_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)?.as_ref()
@@ -428,8 +428,8 @@ fn phase2b_builtin_install(
             .or_else(|| ww.pointer("/manifest/description").and_then(Value::as_str))
             .unwrap_or_default()
             .trim();
-        let title_ok = match r.original_field(Table::UiWidgets, wid, "title").map_err(AppError::Internal)? {
-            Some(orig) => orig.as_str() == Some(want_title),
+        let title_ok = match r.initial_field(Table::UiWidgets, wid, "title").map_err(AppError::Internal)? {
+            Some(orig) => orig.as_ref().and_then(Value::as_str) == Some(want_title),
             None => {
                 !widget_exists
                     || r.get_field(Table::UiWidgets, wid, "title")
@@ -438,8 +438,8 @@ fn phase2b_builtin_install(
                         .unwrap_or(false)
             }
         };
-        let desc_ok = match r.original_field(Table::UiWidgets, wid, "description").map_err(AppError::Internal)? {
-            Some(orig) => orig.as_str() == Some(want_desc),
+        let desc_ok = match r.initial_field(Table::UiWidgets, wid, "description").map_err(AppError::Internal)? {
+            Some(orig) => orig.as_ref().and_then(Value::as_str) == Some(want_desc),
             None => {
                 !widget_exists
                     || r.get_field(Table::UiWidgets, wid, "description")
@@ -451,24 +451,25 @@ fn phase2b_builtin_install(
         if !title_ok || !desc_ok {
             return Ok(None);
         }
-        // Verify widget HTML against true creation history (`created_field`, never a post-edit v2
-        // `Baseline` snapshot). When `strict` (authorizing an upgrade), also check any retained
-        // baseline history (even if deleted) or live HTML — never letting an unverified baseline-only
-        // HTML edit qualify a custom bundle for upgrade. When `!strict` (install-key resolution only),
-        // allow an edited widget's HTML while its manifest, title, and description match the built-in.
-        let html_ok = match r.created_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
-            Some(orig) => orig.as_str() == Some(want_html),
+        // Verify widget HTML against true creation history (`created_initial_field`, never a
+        // post-edit v2 `Baseline` snapshot). When `strict` (authorizing an upgrade), also check any
+        // retained baseline history (even if deleted) or live HTML — never letting an unverified
+        // baseline-only HTML edit qualify a custom bundle for upgrade. When `!strict` (install-key
+        // resolution only), allow an edited widget's HTML while its manifest, title, and description
+        // match the built-in.
+        let html_ok = match r.created_initial_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
+            Some(orig) => orig.as_ref().and_then(Value::as_str) == Some(want_html),
             None => {
                 if strict {
                     let retained_or_live =
-                        match r.original_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
+                        match r.initial_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
                             Some(v) => Some(v),
                             None if widget_exists => {
-                                r.get_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)?
+                                Some(r.get_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)?)
                             }
                             None => None,
                         };
-                    retained_or_live.is_none_or(|v| v.as_str() == Some(want_html))
+                    retained_or_live.is_none_or(|v| v.as_ref().and_then(Value::as_str) == Some(want_html))
                 } else if !widget_exists
                     || r.get_field(Table::UiWidgets, wid, "htmlBundle")
                         .map_err(AppError::Internal)?
@@ -507,23 +508,23 @@ fn phase2b_builtin_install(
     }
     let key = bundle.get("key").and_then(Value::as_str).unwrap_or_default();
     let inferred_install = prefix.as_ref().and_then(|p| p.as_deref());
-    let orig_or_live = |field: &str| -> AppResult<Option<Value>> {
-        match r.original_field(Table::UiPages, page_id, field).map_err(AppError::Internal)? {
-            Some(v) => Ok(Some(v)),
+    let init_or_live = |field: &str| -> AppResult<Option<Value>> {
+        match r.initial_field(Table::UiPages, page_id, field).map_err(AppError::Internal)? {
+            Some(v) => Ok(v),
             None => r.get_field(Table::UiPages, page_id, field).map_err(AppError::Internal),
         }
     };
     // Check creation/retained-baseline spec and persisted page metadata (`title`, `icon`, `pinned`)
-    // via `original_field` first so editing a baseline-only custom page's live fields can never make
-    // it qualify as built-in, and a Phase 2B custom bundle that changed only page metadata is rejected.
-    let Some(actual_spec) = orig_or_live("spec")? else {
+    // via `initial_field` first so editing a custom page's live fields (including adding an omitted
+    // `icon` later) can never make it qualify as built-in.
+    let Some(actual_spec) = init_or_live("spec")? else {
         return Ok(None);
     };
-    let actual_title = orig_or_live("title")?;
-    let actual_icon = orig_or_live("icon")?;
-    let actual_pinned = orig_or_live("pinned")?;
-    let created_slug = r.created_field(Table::UiPages, page_id, "slug").map_err(AppError::Internal)?;
-    let fallback_slug = if created_slug.is_none() { orig_or_live("slug")? } else { None };
+    let actual_title = init_or_live("title")?;
+    let actual_icon = init_or_live("icon")?;
+    let actual_pinned = init_or_live("pinned")?;
+    let created_slug = r.created_initial_field(Table::UiPages, page_id, "slug").map_err(AppError::Internal)?;
+    let fallback_slug = if created_slug.is_none() { init_or_live("slug")? } else { None };
     let page_matches = want_pages.iter().enumerate().any(|(i, wp)| {
         let mut expected = wp.get("spec").cloned().unwrap_or(Value::Null);
         rebind(&mut expected, &refs);
@@ -550,7 +551,7 @@ fn phase2b_builtin_install(
             return false;
         };
         if let Some(orig_slug) = &created_slug {
-            orig_slug.as_str() == Some(expected_slug.as_str())
+            orig_slug.as_ref().and_then(Value::as_str) == Some(expected_slug.as_str())
         } else if strict || inferred_install.is_none() {
             fallback_slug.as_ref().and_then(Value::as_str) == Some(expected_slug.as_str())
         } else {
@@ -993,6 +994,11 @@ fn install_pages_with_gate(
             pages.push(doc);
         }
     }
+    pages.sort_by(|a, b| {
+        let ca = a.get("_creationTime").and_then(Value::as_f64).unwrap_or(0.0).to_bits();
+        let cb = b.get("_creationTime").and_then(Value::as_f64).unwrap_or(0.0).to_bits();
+        ca.cmp(&cb).then_with(|| str_of(a, "_id").cmp(str_of(b, "_id")))
+    });
     Ok(pages)
 }
 
@@ -1060,6 +1066,11 @@ fn legacy_default_install_pages(
             pages.push(doc);
         }
     }
+    pages.sort_by(|a, b| {
+        let ca = a.get("_creationTime").and_then(Value::as_f64).unwrap_or(0.0).to_bits();
+        let cb = b.get("_creationTime").and_then(Value::as_f64).unwrap_or(0.0).to_bits();
+        ca.cmp(&cb).then_with(|| str_of(a, "_id").cmp(str_of(b, "_id")))
+    });
     Ok(pages)
 }
 
@@ -1067,16 +1078,17 @@ fn legacy_default_install_pages(
 pub(crate) struct TemplateDbOwner {
     pub install_key: String,
     pub template_ref: String,
-    /// Stable per-install identity (the install's canonical first page ID, viewer-gated).
-    pub install_id: String,
+    /// Stable per-install identity (the install's canonical first page ID, `None` when the viewer
+    /// cannot view any owning page of this install).
+    pub install_id: Option<String>,
 }
 
 /// Every database owned by any template install in this workspace (live or archived), read atomically from
 /// `uiPages` via the indexed `ix_hasTemplate_t = 1` predicate (skipping non-template pages in SQLite before
 /// reading any document, with no 500-page cap): `database_id -> TemplateDbOwner`.
 ///
-/// Viewer-gated for legacy custom installs: never reads or exposes the slug or unviewable first-page ID
-/// of a page the caller `me` cannot view (falling back to the opaque `page_id`).
+/// Viewer-gated: never exposes the raw ID of a page the caller `me` cannot view (returning
+/// `install_id: None` and a constant sentinel key if no key could be resolved without an unviewable page).
 pub(crate) fn template_database_owners(
     ctx: &Ctx,
     r: &Read,
@@ -1126,23 +1138,32 @@ pub(crate) fn template_database_owners(
             &|target_id| can_view_page(ctx, r, me, target_id, true),
             &mut cache,
         )?
-        .unwrap_or_else(|| page_id.clone());
+        .unwrap_or_else(|| "__restricted__".to_owned());
         let first_id = tpl.pointer("/pages/0").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&page_id);
-        let install_id = if first_id == page_id || can_view_page(ctx, r, me, first_id, true)? {
-            first_id.to_owned()
+        let install_id = if can_view_page(ctx, r, me, first_id, true)? {
+            Some(first_id.to_owned())
+        } else if first_id != page_id && can_view_page(ctx, r, me, &page_id, true)? {
+            Some(page_id.clone())
         } else {
-            page_id.clone()
+            None
         };
         for d in dbs {
             let (Some(id), Some(r)) = (d.get("id").and_then(Value::as_str), d.get("ref").and_then(Value::as_str))
             else {
                 continue;
             };
-            owners.entry(id.to_owned()).or_insert_with(|| TemplateDbOwner {
-                install_key: key.clone(),
-                template_ref: r.to_owned(),
-                install_id: install_id.clone(),
-            });
+            owners
+                .entry(id.to_owned())
+                .and_modify(|existing: &mut TemplateDbOwner| {
+                    if existing.install_id.is_none() && install_id.is_some() {
+                        existing.install_id = install_id.clone();
+                    }
+                })
+                .or_insert_with(|| TemplateDbOwner {
+                    install_key: key.clone(),
+                    template_ref: r.to_owned(),
+                    install_id: install_id.clone(),
+                });
         }
     }
     Ok(owners)
@@ -1182,53 +1203,77 @@ fn replay(
     first_slug: &str,
     legacy_default_custom: bool,
 ) -> AppResult<Value> {
-    let seen = pages.iter().any(|p| page_for(ctx, w, me, str_of(p, "_id"), Level::View).is_ok());
-    let carrier = pages.iter().find_map(|p| p.get("template").filter(|t| t.is_object()).map(|t| (p, t)));
-    let (Some((page, record)), true) = (carrier, seen) else { return Err(taken(first_slug)) };
-    if record.get("id") != wanted.get("id") {
-        return Err(taken(first_slug));
-    }
-    let key_matches = legacy_default_custom
-        || page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
-    let workspace = str_of(page, "workspaceId");
-    let (src, inst) = record_provenance(w, workspace, str_of(page, "_id"), record, true)?;
-    let legacy_p2b = record.get("source").is_none() && src == "builtin";
-    let source_ok = Some(src) == wanted.get("source").and_then(Value::as_str);
-    let digest_ok = (legacy_p2b && record.get("digest").is_none())
-        || record.get("digest").unwrap_or(&Value::Null) == wanted.get("digest").unwrap_or(&Value::Null);
-    let place_val = |k: &str| {
-        if legacy_p2b {
-            page.get(k).unwrap_or(&Value::Null)
+    let mut any_seen = false;
+    let mut saw_same_id = false;
+    for page in pages {
+        let Some(record) = page.get("template").filter(|t| t.is_object()) else {
+            continue;
+        };
+        let workspace = str_of(page, "workspaceId");
+        let (src, inst) = record_provenance(w, workspace, str_of(page, "_id"), record, true)?;
+        let legacy_p2b = record.get("source").is_none() && src == "builtin";
+        let normalized =
+            if legacy_p2b { normalize_p2b_builtin_record(record, page, inst.as_deref()) } else { record.clone() };
+        let page_ids: Vec<&str> = ids(&normalized, "pages").filter_map(Value::as_str).collect();
+        let visible = if page_ids.is_empty() {
+            page_for(ctx, w, me, str_of(page, "_id"), Level::View).is_ok()
         } else {
-            record.get(k).unwrap_or(&Value::Null)
+            page_ids.iter().any(|id| page_for(ctx, w, me, id, Level::View).is_ok())
+        };
+        if !visible {
+            continue;
         }
-    };
-    let same_place =
-        ["projectId", "folderId"].into_iter().all(|k| place_val(k) == wanted.get(k).unwrap_or(&Value::Null));
-    let same_install = inst.as_deref() == wanted.get("install").and_then(Value::as_str);
-    if !key_matches || !source_ok || !digest_ok || !same_place || !same_install {
+        any_seen = true;
+        if record.get("id") != wanted.get("id") {
+            continue;
+        }
+        let key_matches = legacy_default_custom
+            || page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
+        let source_ok = Some(src) == wanted.get("source").and_then(Value::as_str);
+        let digest_ok = (legacy_p2b && record.get("digest").is_none())
+            || record.get("digest").unwrap_or(&Value::Null) == wanted.get("digest").unwrap_or(&Value::Null);
+        let place_val = |k: &str| {
+            if legacy_p2b {
+                page.get(k).unwrap_or(&Value::Null)
+            } else {
+                record.get(k).unwrap_or(&Value::Null)
+            }
+        };
+        let same_place =
+            ["projectId", "folderId"].into_iter().all(|k| place_val(k) == wanted.get(k).unwrap_or(&Value::Null));
+        let same_install = inst.as_deref() == wanted.get("install").and_then(Value::as_str);
+        if !key_matches || !source_ok || !digest_ok || !same_place || !same_install {
+            saw_same_id = true;
+            continue;
+        }
+        // Whole: every page it made is still here and live (the first among them), and every database and widget.
+        let view = template_view(ctx, w, me, &normalized)?;
+        let whole = ["databases", "widgets", "pages"]
+            .iter()
+            .all(|k| view[k].as_array().map_or(0, Vec::len) == ids(&normalized, k).count());
+        if !whole || ids(&normalized, "pages").count() == 0 {
+            let install_tag = ids(&normalized, "pages")
+                .filter_map(Value::as_str)
+                .find(|id| can_view_page(ctx, w, me, id, true).unwrap_or(false))
+                .map(|id| format!(" (install {id})"))
+                .unwrap_or_default();
+            return Err(conflict(format!(
+                "The install of {} at {first_slug} is no longer whole: something it made was removed or moved out of reach. Give this install a slug of its own to install it again.{install_tag}",
+                wanted["id"].as_str().unwrap_or_default()
+            )));
+        }
+        return Ok(
+            json!({ "installed": false, "template": normalized["id"], "source": normalized["source"], "pages": view["pages"],
+                   "databases": view["databases"], "widgets": view["widgets"] }),
+        );
+    }
+    if any_seen && saw_same_id {
         return Err(conflict(format!(
             "{first_slug} is another install of {}: it came from a different bundle or was installed somewhere else. Give this install a slug of its own to install it beside it.",
             wanted["id"].as_str().unwrap_or_default()
         )));
     }
-    let normalized =
-        if legacy_p2b { normalize_p2b_builtin_record(record, page, inst.as_deref()) } else { record.clone() };
-    // Whole: every page it made is still here and live (the first among them), and every database and widget.
-    let view = template_view(ctx, w, me, &normalized)?;
-    let whole = ["databases", "widgets", "pages"]
-        .iter()
-        .all(|k| view[k].as_array().map_or(0, Vec::len) == ids(&normalized, k).count());
-    if !whole || ids(&normalized, "pages").count() == 0 {
-        return Err(conflict(format!(
-            "The install of {} at {first_slug} is no longer whole: something it made was removed or moved out of reach. Give this install a slug of its own to install it again.",
-            wanted["id"].as_str().unwrap_or_default()
-        )));
-    }
-    Ok(
-        json!({ "installed": false, "template": normalized["id"], "source": normalized["source"], "pages": view["pages"],
-               "databases": view["databases"], "widgets": view["widgets"] }),
-    )
+    Err(taken(first_slug))
 }
 
 /// Installs a template for the member: every database, widget and page, or nothing.
@@ -1592,8 +1637,14 @@ fn upgrade(
 ) -> AppResult<Value> {
     let template_id = record["id"].as_str().unwrap_or_default().to_owned();
     let from_id = from["id"].as_str().unwrap_or_default().to_owned();
-    // As a replay: only who can see a page of the install hears of it, and only a whole one is upgraded.
-    if !pages.iter().any(|p| page_for(ctx, w, me, str_of(p, "_id"), Level::View).is_ok()) {
+    // As a replay: only who can see a page of this install hears of it, and only a whole one is upgraded.
+    let from_page_ids: Vec<&str> = ids(from, "pages").filter_map(Value::as_str).collect();
+    let visible = if from_page_ids.is_empty() {
+        pages.iter().any(|p| page_for(ctx, w, me, str_of(p, "_id"), Level::View).is_ok())
+    } else {
+        from_page_ids.iter().any(|id| page_for(ctx, w, me, id, Level::View).is_ok())
+    };
+    if !visible {
         return Err(taken(first_slug));
     }
     let view = template_view(ctx, w, me, from)?;
@@ -1601,8 +1652,14 @@ fn upgrade(
         .iter()
         .all(|k| view[k].as_array().map_or(0, Vec::len) == ids(from, k).count());
     if !whole || ids(from, "pages").count() == 0 {
+        let install_tag = from_page_ids
+            .iter()
+            .copied()
+            .find(|id| can_view_page(ctx, w, me, id, true).unwrap_or(false))
+            .map(|id| format!(" (install {id})"))
+            .unwrap_or_default();
         return Err(conflict(format!(
-            "The install of {from_id} at {first_slug} is no longer whole: something it made was removed or moved out of reach, so it cannot be upgraded to {template_id}. Give this install a slug of its own to install {template_id} beside it."
+            "The install of {from_id} at {first_slug} is no longer whole: something it made was removed or moved out of reach, so it cannot be upgraded to {template_id}. Give this install a slug of its own to install {template_id} beside it.{install_tag}"
         )));
     }
     let key = bundle["key"].as_str().unwrap_or_default();

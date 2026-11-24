@@ -832,4 +832,90 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
       await fresh.close();
     }
   });
+
+  it('recovery binds ONLY the specific built-in install named by `(install <id>)`, even when another built-in install appears first in ui_page_list', async () => {
+    // Round 25 P1-2: Two built-in `burn-tracker@v1` installs share `installKey: "burn-tracker"`.
+    // The server rejects `page_bi_2` as "is no longer whole ... (install page_bi_2)", while
+    // `ui_page_list` returns `page_bi_1` first (reversed order). Recovery MUST bind `page_bi_2`'s
+    // surviving databases and NEVER bind `page_bi_1`'s databases.
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      fresh.intercept = (action) => {
+        if (action === 'template_install') {
+          return {
+            status: 409,
+            body: {
+              error: {
+                code: 'conflict',
+                message:
+                  'The install of burn-tracker@v1 at burn-tracker is no longer whole: something it made was removed or moved out of reach, so it cannot be upgraded to burn-tracker@v2. Give this install a slug of its own to install burn-tracker@v2 beside it. (install page_bi_2)',
+              },
+            },
+          };
+        }
+        if (action === 'ui_page_list') {
+          return {
+            status: 200,
+            body: {
+              result: {
+                pages: [
+                  {
+                    _id: 'page_bi_1',
+                    slug: 'burn-renamed',
+                    archived: false,
+                    template: {
+                      id: 'burn-tracker@v1',
+                      source: 'builtin',
+                      installKey: 'burn-tracker',
+                      installId: 'page_bi_1',
+                      databases: [
+                        { ref: 'db_burn_expenses', id: 'db_bi1_ex' },
+                        { ref: 'db_burn_subscriptions', id: 'db_bi1_sub' },
+                      ],
+                    },
+                  },
+                  {
+                    _id: 'page_bi_2',
+                    slug: 'burn-tracker',
+                    archived: false,
+                    template: {
+                      id: 'burn-tracker@v1',
+                      source: 'builtin',
+                      installKey: 'burn-tracker',
+                      installId: 'page_bi_2',
+                      databases: [
+                        { ref: 'db_burn_expenses', id: 'db_bi2_ex' },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        if (action === 'db_list') {
+          return {
+            status: 200,
+            body: {
+              result: [
+                { id: 'db_bi1_ex', name: 'Expenses', templateInstallKey: 'burn-tracker', templateInstallId: 'page_bi_1', templateRef: 'db_burn_expenses' },
+                { id: 'db_bi1_sub', name: 'Subscriptions', templateInstallKey: 'burn-tracker', templateInstallId: 'page_bi_1', templateRef: 'db_burn_subscriptions' },
+                { id: 'db_bi2_ex', name: 'Expenses', templateInstallKey: 'burn-tracker', templateInstallId: 'page_bi_2', templateRef: 'db_burn_expenses' },
+                // Restricted install DB (no templateInstallId): must also NOT be bound when conflictInstallId is known.
+                { id: 'db_restricted_sub', name: 'Subscriptions', templateInstallKey: 'burn-tracker', templateRef: 'db_burn_subscriptions' },
+              ],
+            },
+          };
+        }
+        return undefined;
+      };
+      const { bindings } = await resolveInstall(clientOf(fresh), { template: 'burn-tracker@v2', project: 'Finance' });
+      expect(bindings.expenses).toBe('db_bi2_ex');
+      expect(bindings.subscriptions).not.toBe('db_bi1_sub');
+      expect(bindings.subscriptions).not.toBe('db_restricted_sub');
+      expect(fresh.calls.filter((c) => c.action === 'db_create')).toHaveLength(2);
+    } finally {
+      await fresh.close();
+    }
+  });
 });

@@ -317,43 +317,129 @@ impl Read<'_> {
         Ok(history)
     }
 
-    /// The creation-time value of a top-level column when true creation history exists locally
-    /// (native v2 `RowOrigin::Created` earliest `WriteKind::User` op, or legacy v1 `ops` earliest op).
-    /// Unlike [`Self::original_field`], returns `None` when only a v2 `Baseline` snapshot is present
-    /// (which may have been captured after post-install edits on another replica).
-    pub fn created_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Value>> {
+    /// Creation-time state of a top-level column when true creation history exists locally:
+    /// - `Some(Some(v))`: true creation history exists and set `field` to `v` at creation;
+    /// - `Some(None)`: true creation history exists and proves `field` was ABSENT at creation
+    ///   (ignoring any later edit that added the field);
+    /// - `None`: no true creation history exists locally (e.g., only a v2 `Baseline` snapshot or
+    ///   history-less row).
+    pub fn created_initial_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Option<Value>>> {
         if let Ok(typed) = TypedRowId::new(table, id.to_owned()) {
             let history = self.column_operations_v2(&typed, field)?;
-            if let V2Creation::Established { origin, .. } = v2_creation(&history) {
-                if matches!(origin, RowOrigin::Created { .. }) {
-                    let earliest_user = history
+            if let V2Creation::Established {
+                origin: origin @ RowOrigin::Created { transaction: creation_tx, .. },
+                created: Some(_),
+            } = v2_creation(&history)
+            {
+                let value = history
+                    .iter()
+                    .filter(|entry| {
+                        entry.origin == *origin
+                            && entry.transaction == *creation_tx
+                            && entry.operation.kind == WriteKind::User
+                    })
+                    .filter_map(|entry| match &entry.operation.change {
+                        Change::Set { field: Field::Column(k), value } if k == field => Some((v2_rank(entry), value)),
+                        _ => None,
+                    })
+                    .min_by(|(a, _), (b, _)| a.cmp(b))
+                    .map(|(_, value)| value.clone());
+                return Ok(Some(value));
+            }
+        }
+        // `log_new_row` writes `_creationTime` first and then `body` (`BTreeMap`) keys in strict
+        // ascending lexicographical order. For every field `<= "workspaceId"`, any value present at
+        // creation lies in `[min(hlc of '_creationTime'), min(hlc of 'workspaceId')]`, whereas any
+        // later patch has a strictly greater HLC.
+        if field <= "workspaceId" {
+            let create_hlc: Option<String> = self
+                .conn()
+                .prepare_cached("select min(hlc) from ops where tbl = ?1 and id = ?2 and field = '_creationTime'")?
+                .query_row(params![table.number(), id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            if let Some(create_hlc) = create_hlc {
+                let end_hlc: Option<String> = self
+                    .conn()
+                    .prepare_cached(
+                        "select min(hlc) from ops where tbl = ?1 and id = ?2 and field = 'workspaceId' and hlc >= ?3",
+                    )?
+                    .query_row(params![table.number(), id, &create_hlc], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                if let Some(end_hlc) = end_hlc {
+                    let encoded: Option<String> = self
+                        .conn()
+                        .prepare_cached(
+                            "select o.value from ops o \
+                             where o.tbl = ?1 and o.id = ?2 and o.field = ?3 and o.value is not null \
+                               and o.hlc >= ?4 and o.hlc <= ?5 \
+                             order by o.hlc asc limit 1",
+                        )?
+                        .query_row(params![table.number(), id, field, &create_hlc, &end_hlc], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    return Ok(Some(parse_op_value(encoded.as_deref())?));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Initial state of a top-level column from true creation history (preferred) or a live v2
+    /// `Baseline` snapshot (ignoring post-creation / post-baseline user edits):
+    /// - `Some(Some(v))`: initial/baseline history exists and set `field` to `v`;
+    /// - `Some(None)`: initial/baseline history exists and proves `field` was ABSENT initially;
+    /// - `None`: no creation or live baseline history exists locally.
+    pub fn initial_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Option<Value>>> {
+        if let Some(v) = self.created_initial_field(table, id, field)? {
+            return Ok(Some(v));
+        }
+        if let Ok(typed) = TypedRowId::new(table, id.to_owned()) {
+            let history = self.column_operations_v2(&typed, field)?;
+            if let V2Creation::Established { origin, created: Some(_) } = v2_creation(&history) {
+                if !matches!(origin, RowOrigin::Created { .. }) {
+                    let value = history
                         .iter()
-                        .filter(|entry| entry.origin == *origin && entry.operation.kind == WriteKind::User)
+                        .filter(|entry| entry.origin == *origin && entry.operation.kind == WriteKind::Baseline)
                         .filter_map(|entry| match &entry.operation.change {
                             Change::Set { field: Field::Column(k), value } if k == field => {
                                 Some((v2_rank(entry), value))
                             }
                             _ => None,
                         })
-                        .min_by(|(a, _), (b, _)| a.cmp(b));
-                    if let Some((_, value)) = earliest_user {
-                        return Ok(Some(value.clone()));
-                    }
+                        .min_by(|(a, _), (b, _)| a.cmp(b))
+                        .map(|(_, value)| value.clone());
+                    return Ok(Some(value));
                 }
             }
         }
-        let encoded: Option<String> = self
-            .conn()
-            .prepare_cached(
-                "select o.value from ops o \
-                 where o.tbl = ?1 and o.id = ?2 and o.field = ?3 and o.value is not null \
-                   and exists (select 1 from ops c where c.tbl = ?1 and c.id = ?2 and c.field = '_creationTime') \
-                 order by o.hlc asc limit 1",
-            )?
-            .query_row(params![table.number(), id, field], |r| r.get(0))
-            .optional()?
-            .flatten();
-        Ok(parse_op_value(encoded.as_deref())?)
+        Ok(None)
+    }
+
+    /// The creation-time value of a top-level column when true creation history exists locally
+    /// (native v2 `RowOrigin::Created` creation transaction, or legacy v1 `ops` creation window).
+    /// Unlike [`Self::original_field`], returns `None` when only a v2 `Baseline` snapshot is present
+    /// (which may have been captured after post-install edits on another replica).
+    pub fn created_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Value>> {
+        if let Some(initial) = self.created_initial_field(table, id, field)? {
+            return Ok(initial);
+        }
+        if field > "workspaceId" {
+            let encoded: Option<String> = self
+                .conn()
+                .prepare_cached(
+                    "select o.value from ops o \
+                     where o.tbl = ?1 and o.id = ?2 and o.field = ?3 and o.value is not null \
+                       and exists (select 1 from ops c where c.tbl = ?1 and c.id = ?2 and c.field = '_creationTime') \
+                     order by o.hlc asc limit 1",
+                )?
+                .query_row(params![table.number(), id, field], |r| r.get(0))
+                .optional()?
+                .flatten();
+            return Ok(parse_op_value(encoded.as_deref())?);
+        }
+        Ok(None)
     }
 
     /// The earliest recorded value of a top-level column in this row's sync journal, or `None` when
