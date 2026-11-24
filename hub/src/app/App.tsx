@@ -1,5 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
+import { profileHint } from '@/homes/localOnly';
+import { LocalHomeOnly } from '@/homes/LocalHomeOnly';
 import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
@@ -81,9 +83,11 @@ function SignedOut() {
       <Route
         path="/connect/mcp"
         element={
-          <Suspense fallback={<Loading />}>
-            <McpSignIn />
-          </Suspense>
+          <LocalHomeOnly>
+            <Suspense fallback={<Loading />}>
+              <McpSignIn />
+            </Suspense>
+          </LocalHomeOnly>
         }
       />
       <Route
@@ -131,8 +135,8 @@ function SignedIn() {
   }, [backend]);
   useEffect(() => {
     if (!isAuthenticated) return;
-    const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ') || undefined;
-    ensure({ name, email: user?.email ?? undefined, avatarUrl: user?.profilePictureUrl ?? undefined }).then(
+    // The profile is this device's Local sign-in: a remote home is told nothing of it (src/homes/localOnly.ts).
+    ensure(profileHint(backend.homeId, user)).then(
       () => setReady(true),
       () => setReady(true),
     );
@@ -161,7 +165,15 @@ function SignedIn() {
           <Route path="/signin" element={<AlreadySignedIn />} />
           <Route path="/welcome" element={<Welcome />} />
           <Route path="/join/:code?" element={<Join />} />
-          <Route path="/connect/mcp" element={<ConnectMcp />} />
+          {/* The review of a request waiting on this device's core: never a remote home's (src/homes/localOnly.ts). */}
+          <Route
+            path="/connect/mcp"
+            element={
+              <LocalHomeOnly>
+                <ConnectMcp />
+              </LocalHomeOnly>
+            }
+          />
           <Route path="/connect/devmode" element={<ConnectDevmode />} />
           <Route path="/connections" element={<McpConnectionsPage />} />
           <Route path="/w/:workspaceId" element={<Shell />}>

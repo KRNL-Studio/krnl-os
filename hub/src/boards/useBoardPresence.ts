@@ -198,7 +198,7 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
     const bye = () => say('bye');
     const leaving = () => {
       bye();
-      if (pass.current) postBye(rt, channel, { memberId, name, tab: TAB, pass: pass.current });
+      if (pass.current) postBye(rt, channel, { memberId, name, tab: TAB, pass: pass.current }, client.transport);
     };
     window.addEventListener('pagehide', leaving);
     return () => {

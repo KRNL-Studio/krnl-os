@@ -470,6 +470,53 @@ impl GitHubEntry {
     }
 }
 
+/// What a keychain entry of the app's own (GitHub's sign-in, a remote home's token) can fail with.
+pub type KeychainEntryError = GitHubKeychainError;
+
+/// The sign-in for one remote home (a VPS or KRNL Cloud core) in the OS keychain: a record the desktop
+/// app writes (krnl-desktop `remote_homes`). Its account is scoped to the keychain profile and the
+/// home's `auth_ref`, so two profiles never share a home's token. Like `GitHubEntry`, it never falls
+/// back to a file.
+pub struct RemoteHomeEntry {
+    account: String,
+}
+
+impl RemoteHomeEntry {
+    pub fn new(profile: &str, auth_ref: &str) -> Self {
+        let mut scope = Sha256::new();
+        scope.update((profile.len() as u64).to_be_bytes());
+        scope.update(profile);
+        scope.update(auth_ref);
+        Self { account: format!("remote-home:{}", hex::encode(scope.finalize())) }
+    }
+
+    fn entry(&self) -> std::result::Result<keyring::Entry, KeychainEntryError> {
+        if !cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows")) || no_session_bus().is_some() {
+            return Err(GitHubKeychainError::Unavailable);
+        }
+        keyring::Entry::new(SERVICE, &self.account).map_err(github_keychain_error)
+    }
+
+    pub fn load(&self) -> std::result::Result<Option<String>, KeychainEntryError> {
+        match self.entry()?.get_password() {
+            Ok(record) => Ok(Some(record)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(github_keychain_error(error)),
+        }
+    }
+
+    pub fn save(&self, record: &str) -> std::result::Result<(), KeychainEntryError> {
+        self.entry()?.set_password(record).map_err(github_keychain_error)
+    }
+
+    pub fn remove(&self) -> std::result::Result<(), KeychainEntryError> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(github_keychain_error(error)),
+        }
+    }
+}
+
 fn github_keychain_error(error: keyring::Error) -> GitHubKeychainError {
     if no_secret_service(&error) {
         GitHubKeychainError::Unavailable
@@ -488,6 +535,19 @@ fn github_keychain_entries_are_scoped_and_distinct_from_device_keys() {
     assert_ne!(entry.account, GitHubEntry::new("Work", Path::new("/another/krnl.db")).account);
     assert_ne!(entry.account, Secret::DeviceRoot.account("Work"));
     assert_ne!(entry.account, Secret::DatabaseKey.account("Work"));
+}
+
+#[cfg(test)]
+#[test]
+fn remote_home_entries_are_scoped_to_profile_and_home() {
+    let entry = RemoteHomeEntry::new("default", "ref_0123456789abcdef");
+    assert!(entry.account.starts_with("remote-home:"));
+    assert_eq!(entry.account, RemoteHomeEntry::new("default", "ref_0123456789abcdef").account);
+    assert_ne!(entry.account, RemoteHomeEntry::new("Default", "ref_0123456789abcdef").account);
+    assert_ne!(entry.account, RemoteHomeEntry::new("default", "ref_0123456789abcdeF").account);
+    // The profile's length is part of the scope, so moving characters between the two never collides.
+    assert_ne!(RemoteHomeEntry::new("ab", "cdefghij").account, RemoteHomeEntry::new("abc", "defghij").account);
+    assert_ne!(entry.account, GitHubEntry::new("default", Path::new("ref_0123456789abcdef")).account);
 }
 
 /// Whether a keychain error, from a session bus that was there, means there is no Secret Service on

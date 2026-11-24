@@ -2,26 +2,17 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } 
 import { BlockNoteEditor, createExtension, docToBlocks } from '@blocknote/core';
 import type { Transaction } from '@tiptap/pm/state';
 import { useConvex, useMutation, useQuery } from 'convex/react';
-import { sendableSteps } from 'prosemirror-collab';
 import { toast } from 'sonner';
 import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from './databaseBlock';
 import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
 import { fileId, useDocumentAttachments } from '@/knowledge/attachments';
+import { homeScopedKey } from '@/homes/scope';
 import { filePaste } from './filePaste';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import {
-  clearBackup,
-  readBackup,
-  retryDelay,
-  saveStatus,
-  SLOW_SAVE_MS,
-  untilSaved,
-  writeBackup,
-  type PageBackup,
-  type SaveStatus,
-} from './saveState';
+import { retryDelay, untilSaved, type SaveStatus } from './saveState';
+import { hasUnsaved, useSaveGuard } from './saveGuard';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { glideIntoView } from '@/lib/motion';
@@ -105,6 +96,9 @@ function useAttachmentPaste(docId: Id<'docs'>) {
 function StandaloneDocEditor(props: DocEditorProps) {
   const { docId, editable } = props;
   const failed = useRef(false);
+  // The home this editor opened in (its own client's), fixed for its life: see useSaveGuard.
+  const client = useConvex();
+  const [homeId] = useState(client.homeId);
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
   const paste = useAttachmentPaste(docId);
   const sync = useBlockNoteSync<DocumentEditor>(api.prosemirror, docId, {
@@ -124,7 +118,7 @@ function StandaloneDocEditor(props: DocEditorProps) {
     },
   });
   const editor = sync.editor;
-  const { status, retry, backup, restore, discard } = useSaveGuard(editable ? editor : null, docId, failed);
+  const { status, retry, backup, restore, discard } = useSaveGuard(editable ? editor : null, docId, failed, homeId);
   const flush = useMemo(() => (editor ? () => settled(editor) : undefined), [editor]);
   if (sync.isLoading || !editor || !flush) return <Opening preparing={!sync.isLoading} />;
   return (
@@ -168,25 +162,28 @@ function showNativeContent(editor: DocumentEditor, draft: NativeDocDraft) {
   );
 }
 
-function browserDraftKey(user: string, key: string) {
-  return `${user}.${key}`;
+/** A draft's key in this browser, in the home the editor was opened in (src/homes/scope.ts): Local keeps the
+ *  key it always had. The home comes from the editor's own client, never the open home read later, so an
+ *  editor closing on a switch keeps its typing in its own home. */
+function browserDraftKey(homeId: string, user: string, key: string) {
+  return homeScopedKey(`${user}.${key}`, homeId);
 }
 
 const LEGACY_DRAFT = 'previous-browser-draft';
 
-function savedDraftKey(user: string, docId: string, session: string) {
-  if (session === LEGACY_DRAFT) return NativeDocDraft.keyFor(docId, '').slice(0, -1);
-  return browserDraftKey(user, NativeDocDraft.keyFor(docId, session));
+function savedDraftKey(homeId: string, user: string, docId: string, session: string) {
+  if (session === LEGACY_DRAFT) return homeScopedKey(NativeDocDraft.keyFor(docId, '').slice(0, -1), homeId);
+  return browserDraftKey(homeId, user, NativeDocDraft.keyFor(docId, session));
 }
 
-function browserDraftSessions(user: string, docId: string) {
+function browserDraftSessions(homeId: string, user: string, docId: string) {
   try {
-    const prefix = browserDraftKey(user, NativeDocDraft.keyFor(docId, ''));
+    const prefix = browserDraftKey(homeId, user, NativeDocDraft.keyFor(docId, ''));
     const storage = window.localStorage;
     const sessions = Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? '')
       .filter((key) => key.startsWith(prefix))
       .map((key) => key.slice(prefix.length));
-    if (storage.getItem(savedDraftKey(user, docId, LEGACY_DRAFT))) sessions.push(LEGACY_DRAFT);
+    if (storage.getItem(savedDraftKey(homeId, user, docId, LEGACY_DRAFT))) sessions.push(LEGACY_DRAFT);
     return sessions;
   } catch {
     return [];
@@ -206,13 +203,13 @@ function NativeSharedEditor({ snapshot, updateToken, ...props }: NativeEditorPro
   if (snapshot?.content && !initial) setInitial(snapshot);
   if (!profile) return <Opening preparing />;
 
-  const sessions = [...new Set([...profile.sessions, ...browserDraftSessions(profile.user, props.docId)])]
+  const sessions = [...new Set([...profile.sessions, ...browserDraftSessions(client.homeId, profile.user, props.docId)])]
     .filter((saved) => saved !== session && !handled.includes(saved));
   const recover = async (session: string) => {
     try {
       let value: string | null = null;
       try {
-        value = window.localStorage.getItem(savedDraftKey(profile.user, props.docId, session));
+        value = window.localStorage.getItem(savedDraftKey(client.homeId, profile.user, props.docId, session));
       } catch {
         // The profile journal is independent of the browser's origin or storage settings.
       }
@@ -271,11 +268,13 @@ function NativeDocEditor({
   const client = useConvex();
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
   const paste = useAttachmentPaste(docId);
+  // The home this editor opened in, fixed for its life: its drafts stay there even when it closes on a switch.
+  const [homeId] = useState(() => client.homeId);
   const [{ editor, draft, backup }] = useState(() => {
     const storage = {
-      getItem: (key: string) => window.localStorage.getItem(browserDraftKey(user, key)),
-      setItem: (key: string, value: string) => window.localStorage.setItem(browserDraftKey(user, key), value),
-      removeItem: (key: string) => window.localStorage.removeItem(browserDraftKey(user, key)),
+      getItem: (key: string) => window.localStorage.getItem(browserDraftKey(homeId, user, key)),
+      setItem: (key: string, value: string) => window.localStorage.setItem(browserDraftKey(homeId, user, key), value),
+      removeItem: (key: string) => window.localStorage.removeItem(browserDraftKey(homeId, user, key)),
     };
     const backup = new ProfileDraftBackup(storage, (draft) => client.mutation(nativeSaveDraft, { id: docId, session, draft }));
     if (recovered) backup.seed(NativeDocDraft.keyFor(docId, session), recovered.value);
@@ -422,14 +421,14 @@ function NativeDocEditor({
         });
       }
       try {
-        const key = savedDraftKey(user, docId, recovered.session);
+        const key = savedDraftKey(homeId, user, docId, recovered.session);
         if (window.localStorage.getItem(key) === recovered.value) window.localStorage.removeItem(key);
       } catch {
         // The recovered copy is already durable in the profile.
       }
     }).catch(() => undefined);
     return () => { active = false; };
-  }, [backup, client, docId, draft, onPendingChange, recovered, user]);
+  }, [backup, client, docId, draft, homeId, onPendingChange, recovered, user]);
 
   useEffect(() => wake.current(), [updateToken]);
 
@@ -573,108 +572,6 @@ function SaveStatusLine({ status, onRetry }: { status: SaveStatus; onRetry: () =
       )}
     </div>
   );
-}
-
-function hasUnsaved(editor: DocumentEditor) {
-  const view = editor.prosemirrorView;
-  if (!view) return false;
-  try {
-    return !!sendableSteps(view.state);
-  } catch {
-    // An editor without the sync plugin (the design preview) has nothing to send.
-    return false;
-  }
-}
-
-/**
- * Keeps typing safe until the server has it. The sync extension only sends again on the next
- * local change or server update, so a failed send would otherwise wait for more typing. This
- * resends with backoff, says when typing is unsaved, and keeps a copy on this device that is
- * offered back if the page closes before it saves.
- */
-function useSaveGuard(editor: DocumentEditor | null, docId: string, failed: { current: boolean }) {
-  const [status, setStatus] = useState<SaveStatus>('saved');
-  // What this device kept of the page when it last closed unsaved, read once the editor opens.
-  const kept = useMemo(() => (editor ? readBackup(docId, editor.document) : null), [editor, docId]);
-  const [handled, setHandled] = useState<PageBackup | null>(null);
-  const backup = kept && kept !== handled ? kept : null;
-  const resend = useRef<() => void>(() => {});
-  useEffect(() => {
-    if (!editor) return;
-    let pendingSince: number | null = null;
-    let attempt = 0;
-    let nextTry = 0;
-    let backupTimer: ReturnType<typeof setTimeout> | undefined;
-    const keep = () => {
-      clearTimeout(backupTimer);
-      backupTimer = undefined;
-      try {
-        if (hasUnsaved(editor)) writeBackup(docId, editor.document);
-      } catch {
-        // The editor is already gone; the backup from the last change stands.
-      }
-    };
-    const nudge = () => {
-      // An empty update makes the sync extension send whatever is still unsent.
-      const tiptap = editor._tiptapEditor;
-      tiptap.emit('update', { editor: tiptap, transaction: tiptap.state.tr, appendedTransactions: [] });
-    };
-    const check = () => {
-      const now = Date.now();
-      if (!hasUnsaved(editor)) {
-        if (pendingSince !== null) clearBackup(docId);
-        pendingSince = null;
-        attempt = 0;
-        nextTry = 0;
-        failed.current = false;
-        setStatus('saved');
-        return;
-      }
-      pendingSince ??= now;
-      const online = navigator.onLine !== false;
-      if (online && (failed.current || now - pendingSince > SLOW_SAVE_MS) && now >= nextTry) {
-        nextTry = now + retryDelay(attempt++);
-        nudge();
-      }
-      setStatus(saveStatus({ pendingSince, failed: failed.current, online, now }));
-    };
-    resend.current = () => {
-      nextTry = 0;
-      failed.current = true;
-      check();
-    };
-    const stopChange = editor.onChange(() => {
-      if (!backupTimer) backupTimer = setTimeout(keep, 500);
-    });
-    const timer = setInterval(check, 1_000);
-    const reconnect = () => resend.current();
-    window.addEventListener('online', reconnect);
-    window.addEventListener('offline', check);
-    window.addEventListener('pagehide', keep);
-    return () => {
-      // Leaving the page with unsaved typing: keep it here before the editor goes.
-      keep();
-      stopChange?.();
-      clearInterval(timer);
-      window.removeEventListener('online', reconnect);
-      window.removeEventListener('offline', check);
-      window.removeEventListener('pagehide', keep);
-    };
-  }, [editor, docId, failed]);
-  return {
-    status,
-    backup,
-    retry: () => resend.current(),
-    restore: () => {
-      if (!editor || !backup) return;
-      editor.replaceBlocks(editor.document, backup.blocks as DocumentEditor['document']);
-      setHandled(backup);
-    },
-    discard: () => {
-      clearBackup(docId);
-      setHandled(backup);
-    },
-  };
 }
 
 /**

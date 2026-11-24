@@ -1,0 +1,73 @@
+/* Where a remote home's bearer token is kept: the OS keychain, through the desktop app's native side, bound to
+   the home's address. Never in localStorage, and it never comes back to the page: the native side adds it to
+   requests for that address only (krnl-desktop src/remote_homes.rs). A page script that misbehaves can use a
+   saved home, but cannot read its token or send it anywhere else. Remote homes are a desktop feature, so a page
+   without the native side has no vault. */
+import { nativeError, type NativeBridge } from './native';
+import type { WorkspaceHome } from './types';
+
+export interface HomeVault {
+  /** Keep `token` for `home` (its authRef and address). Throws an Error whose message can be shown. */
+  save: (home: WorkspaceHome, token: string) => Promise<void>;
+  /** Forget `home`'s token. The address is checked too: a token kept for another address is left alone. */
+  forget: (home: WorkspaceHome) => Promise<void>;
+  /** Whether a token is kept for this home at this address. */
+  has: (home: WorkspaceHome) => Promise<boolean>;
+}
+
+const TOKEN = /^[A-Za-z0-9\-._~+/]+=*$/;
+
+export function checkToken(token: string): string {
+  const t = token.trim();
+  if (!t) throw new Error('Paste the bearer token for this server.');
+  if (t.length < 16) throw new Error('This token is too short to be a KRNL OS server token.');
+  if (t.length > 4096 || !TOKEN.test(t)) throw new Error('This token has characters a bearer token cannot have.');
+  return t;
+}
+
+function refOf(home: WorkspaceHome): string {
+  if (!home.authRef) throw new Error('This home keeps no secret.');
+  return home.authRef;
+}
+
+export function keychainVault(bridge: NativeBridge): HomeVault {
+  return {
+    save: async (home, token) => {
+      try {
+        await bridge.invoke('remote_home_save', {
+          authRef: refOf(home),
+          endpoint: home.endpointUrl,
+          token: checkToken(token),
+        });
+      } catch (e) {
+        throw new Error(nativeError(e));
+      }
+    },
+    forget: async (home) => {
+      if (!home.authRef) return;
+      try {
+        await bridge.invoke('remote_home_forget', { authRef: home.authRef, endpoint: home.endpointUrl });
+      } catch (e) {
+        throw new Error(nativeError(e));
+      }
+    },
+    has: async (home) => {
+      if (!home.authRef) return false;
+      try {
+        const status = await bridge.invoke<{ saved?: boolean }>('remote_home_status', {
+          authRef: home.authRef,
+          endpoint: home.endpointUrl,
+        });
+        return status?.saved === true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+/** For a page without the native side: there is nowhere to keep a token. */
+export function noVault(): HomeVault {
+  const refuse = () => Promise.reject(new Error('Remote homes need the KRNL OS desktop app.'));
+  return { save: refuse, forget: () => Promise.resolve(), has: () => Promise.resolve(false) };
+}

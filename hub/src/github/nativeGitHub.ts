@@ -1,5 +1,6 @@
 import { ConvexError } from 'convex/values';
 import type { Id } from '../../convex/_generated/dataModel';
+import { activeHomeIsRemote } from '@/homes/active';
 
 export type GitHubDeviceCommand =
   | { operation: 'status' | 'start' | 'disconnect' | 'install' }
@@ -14,8 +15,10 @@ export type GitHubDeviceState =
   | { state: 'confirm'; flowId: string; login: string }
   | { state: 'failed'; flowId: string; message: string };
 
+/** The desktop app's launch token, for the Local core's GitHub device flow. None while a remote home is open:
+ *  that home's projects are not the Local core's, and the launch token is for this machine's core alone. */
 export function nativeGitHubToken() {
-  if (typeof window === 'undefined') return undefined;
+  if (typeof window === 'undefined' || activeHomeIsRemote()) return undefined;
   return (window as { __KRNL_LOCAL__?: { token: string } }).__KRNL_LOCAL__?.token;
 }
 

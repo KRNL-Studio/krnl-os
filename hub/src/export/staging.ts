@@ -58,6 +58,8 @@ export interface Staging {
   has(run: Run, path: string): Promise<boolean>;
   /** Forgets a run and everything it fetched. */
   clear(key: string): Promise<void>;
+  /** Forgets every run whose key starts with `prefix` (a removed home's, src/homes/scope.ts), and what they fetched. */
+  clearPrefix(prefix: string): Promise<void>;
 }
 
 /** Staging in memory, for tests and for a browser that has no IndexedDB. */
@@ -97,6 +99,10 @@ export function memoryStaging(): Staging & { runs: Map<string, Run>; chunks: Map
     async clear(key) {
       runs.delete(key);
       for (const k of [...chunks.keys()]) if (k.startsWith(`${key}\n`)) chunks.delete(k);
+    },
+    async clearPrefix(prefix) {
+      for (const k of [...runs.keys()]) if (k.startsWith(prefix)) runs.delete(k);
+      for (const k of [...chunks.keys()]) if (k.startsWith(prefix)) chunks.delete(k);
     },
   };
 }
@@ -216,5 +222,23 @@ export function indexedDbStaging(): Staging {
       tx.objectStore(CHUNKS).delete(IDBKeyRange.bound([key, '', 0], [key, '￿', Number.MAX_SAFE_INTEGER]));
       await finished(tx);
     },
+    async clearPrefix(prefix) {
+      if (!prefix) throw new Error('A prefix names whose exports to forget.');
+      const db = await open();
+      const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
+      // Every key that starts with the prefix sorts between it and the prefix followed by the last character.
+      tx.objectStore(RUNS).delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+      tx.objectStore(CHUNKS).delete(IDBKeyRange.bound([prefix], [`${prefix}\uffff`]));
+      await finished(tx);
+    },
   };
+}
+
+/** Forget the exports a removed home left staged in this browser. */
+export async function forgetStagedExports(prefix: string, staging: Staging | null = canStage() ? indexedDbStaging() : null) {
+  try {
+    await staging?.clearPrefix(prefix);
+  } catch {
+    /* storage blocked: nothing was kept */
+  }
 }

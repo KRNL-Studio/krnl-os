@@ -115,18 +115,30 @@ function sheetCss(win: CanvasWin) {
 const xmlText = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 const xmlAttr = (s: string) => xmlText(s).replace(/"/g, '&quot;');
 
-/** A picture cannot load files, so each image in the copy is written into it. One from another site cannot be
- *  read from here (a link's preview picture), and is left out. */
-async function inlineImages(copy: HTMLElement, base: string) {
+/** The remote home a board is open in (src/homes): its files are read through its own transport, signed for
+ *  it, as the page cannot read them directly. */
+export type ImageHome = { origin: string; fetch: (path: string) => Promise<Response> };
+
+/** Where an image in the copy is read from: this page's own files, the open remote home's (through its
+ *  transport), or nowhere (another site, which cannot be read from here: a link's preview picture). */
+export function imageSource(src: string, base: string, home?: ImageHome | null): (() => Promise<Response>) | null {
+  const url = new URL(src, base);
+  if (url.origin === location.origin) return () => fetch(url, { credentials: 'same-origin' });
+  if (home && url.origin === new URL(home.origin).origin) return () => home.fetch(`${url.pathname}${url.search}`);
+  return null;
+}
+
+/** A picture cannot load files, so each image in the copy is written into it. One from another site is left out. */
+export async function inlineImages(copy: HTMLElement, base: string, home?: ImageHome | null) {
   const known = new Map<string, Promise<string | null>>();
   const read = (src: string) => {
     let hit = known.get(src);
     if (!hit) {
       hit = (async () => {
         if (src.startsWith('data:')) return src;
-        const url = new URL(src, base);
-        if (url.origin !== location.origin) return null;
-        const res = await fetch(url, { credentials: 'same-origin' });
+        const source = imageSource(src, base, home);
+        if (!source) return null;
+        const res = await source();
         return res.ok ? blobUrl(await res.blob()) : null;
       })().catch(() => null);
       known.set(src, hit);
@@ -145,7 +157,7 @@ async function inlineImages(copy: HTMLElement, base: string) {
 const nextFrame = (win: Window) => new Promise((resolve) => win.requestAnimationFrame(resolve));
 
 /** Draw the board, or the selected cards, from the canvas in `win`. Nothing to draw gives null. */
-export async function drawBoard(win: CanvasWin, which: ExportWhich) {
+export async function drawBoard(win: CanvasWin, which: ExportWhich, home?: ImageHome | null) {
   const canvas = win.Atlas;
   if (!canvas?.exportScene || !canvas.exportDone) throw new Error('The board is still opening');
   const fonts = await fontsCss();
@@ -180,7 +192,7 @@ export async function drawBoard(win: CanvasWin, which: ExportWhich) {
     stand.textContent = 'Live widget';
     frame.replaceWith(stand);
   }
-  await inlineImages(copy, doc.baseURI);
+  await inlineImages(copy, doc.baseURI, home);
 
   const { width: w, height: h } = scene;
   const scale = exportScale(w, h);

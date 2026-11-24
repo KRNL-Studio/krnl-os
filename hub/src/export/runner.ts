@@ -4,6 +4,8 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { attachmentPath, messageBlock, messageThreadKey, readme, slug, type ExportPlan } from '../../shared/exportFormat';
 import type { Chunk, Run, StagedMessage, Staging, ThreadRef } from './staging';
+import { activeHomeId } from '@/homes/active';
+import { homeScopedKey } from '@/homes/scope';
 
 /*
  * Taking an export, in the browser. The server answers one page of one table at a time (convex/exports.ts);
@@ -50,7 +52,9 @@ export type Progress = {
 export type Finished = { blob: Blob; name: string; counts: Record<string, number>; warnings: string[] };
 
 export type Target = { scope: 'workspace'; workspaceId: Id<'workspaces'> } | { scope: 'personal'; userId: string };
-export const keyOf = (t: Target) => (t.scope === 'workspace' ? `workspace:${t.workspaceId}` : `me:${t.userId}`);
+/** An export's key in staging and on the page: one home's export is never resumed in another (src/homes/scope.ts). */
+export const keyOf = (t: Target, homeId: string = activeHomeId()) =>
+  homeScopedKey(t.scope === 'workspace' ? `workspace:${t.workspaceId}` : `me:${t.userId}`, homeId);
 
 /** Warnings kept in full; the rest are counted. */
 const WARNINGS_KEPT = 200;

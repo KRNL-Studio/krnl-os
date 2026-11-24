@@ -1,5 +1,8 @@
 import { describeError, isCancel, keyOf, runExport, type Progress, type Target } from './runner';
 import { indexedDbStaging, memoryStaging, type Run, type Staging } from './staging';
+import type { ConvexReactClient } from '../backend/client';
+import { activeHomeClient } from '@/homes/active';
+import { pathOn } from '@/homes/transport';
 
 /*
  * The exports this tab is taking, kept outside any screen so that one carries on when the person moves round
@@ -84,15 +87,35 @@ export function saveBlob(blob: Blob, name: string) {
 
 type Query = (ref: never, args: Record<string, unknown>) => Promise<unknown>;
 
+/** How an export fetches its files: a remote home's through that home's own transport, signed for it alone
+ *  and stopped if it closes; the Local home's from the page's own address, as always. */
+export function fileFetcher(client: ConvexReactClient | null) {
+  return async (url: string, signal: AbortSignal): Promise<Blob> => {
+    let response: Response;
+    if (client?.transport.remote) {
+      response = await client.fetch(pathOn(client.transport.origin, url), { signal });
+    } else {
+      // The link names the server's public address. The page's own address reaches the same server.
+      const link = new URL(url, location.origin);
+      response = await fetch(`${location.origin}${link.pathname}${link.search}`, { signal });
+    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.blob();
+  };
+}
+
 /**
  * Starts an export, or with `fresh` false carries on from the staged one. The ZIP downloads when it is
  * built, and the staged pages are then dropped.
  */
 export async function start(target: Target, query: Query, { fresh }: { fresh: boolean }) {
-  const key = keyOf(target);
+  // The home this export is from, taken before anything is awaited: a home switched mid-way stops it.
+  const client = activeHomeClient();
+  const key = keyOf(target, client?.homeId);
   if (viewOf(key).kind === 'running') return;
   const controller = new AbortController();
   controllers.set(key, controller);
+  const stopWithHome = client?.onClose(() => controller.abort());
   set(key, {
     kind: 'running',
     progress: {
@@ -114,13 +137,7 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
       {
         query: query as never,
         staging,
-        fetchFile: async (url, signal) => {
-          // The link names the server's public address. The page's own address reaches the same server.
-          const link = new URL(url, location.origin);
-          const response = await fetch(`${location.origin}${link.pathname}${link.search}`, { signal });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          return await response.blob();
-        },
+        fetchFile: fileFetcher(client),
       },
       controller.signal,
       (progress) => {
@@ -146,6 +163,7 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
       set(key, { kind: 'error', message: describeError(e), saved: savedOf(run) });
     }
   } finally {
+    stopWithHome?.();
     controllers.delete(key);
   }
 }
