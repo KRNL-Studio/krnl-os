@@ -156,7 +156,7 @@ export const pinnedFetch = (async (input: string | URL | Request, init: RequestI
       },
     );
     req.on('error', reject);
-    req.end(body);
+    req.end(method === 'GET' || method === 'HEAD' ? undefined : body);
   });
 }) as typeof fetch;
 
@@ -286,8 +286,8 @@ export function createEgressFetch(opts: EgressOptions): typeof fetch {
         await discardBody(res);
         if (++redirects > maxRedirects) throw new EgressError('Too many redirects');
         const next = checkUrl(new URL(res.headers.get('location')!, url), opts.hosts, opts.allowLoopbackHttp);
-        // Judged on the request as sent, before any 301/302/303 turns it into a GET.
-        const hadBody = body !== undefined && method !== 'GET' && method !== 'HEAD';
+        // Judged on the request as sent, before any 301/302/303 turns it into a GET (including any explicit body on GET/HEAD).
+        const hadBody = body !== undefined;
         if (next.origin !== url.origin && (hasCredentials(headers) || hadBody)) {
           throw new EgressError(`Refusing a redirect to ${next.host} with credentials or a body`);
         }
@@ -299,6 +299,12 @@ export function createEgressFetch(opts: EgressOptions): typeof fetch {
         url = next;
         attempt = -1;
         continue;
+      }
+      // Enforce declared Content-Length before deciding to retry (an oversized 503 is never retried).
+      const declared = Number(res.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await discardBody(res);
+        throw new BodyTooLargeError(maxBytes);
       }
       if (RETRY_STATUS.has(res.status) && attempt < maxRetries && (res.status === 429 || retryable())) {
         const asked = retryAfterMs(res.headers.get('retry-after'));

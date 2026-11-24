@@ -169,8 +169,9 @@ function capAlert(scope: string, label: string, month: string, mtd: number, eom:
 /** Each metered row against its own Hard cap, and the total monthly cap. */
 export function capAlerts(metered: Row[], subscriptions: Row[], month: string, cfg: BurnAlertsConfig): Alert[] {
   const out: Alert[] = [];
-  let totalMtd = 0;
-  let totalEom = 0;
+  // Track spend per (provider, base account) so scoped sub-budgets (e.g. `team/project`,
+  // `team/product`) are checked against their own Hard cap without double-counting into totalCap.
+  const totals = new Map<string, { base?: { mtd: number; eom: number }; scopedMtd: number; scopedEom: number }>();
   for (const r of metered.filter((r) => text(r.Month) === month)) {
     const conv = (v: unknown) => {
       const n = num(v);
@@ -179,14 +180,30 @@ export function capAlerts(metered: Row[], subscriptions: Row[], month: string, c
     const mtd = conv(r['MTD spend']);
     if (mtd === null) continue; // no spend, or no rate for its currency
     const eom = Math.max(mtd, conv(r['EOM projection']) ?? mtd);
-    totalMtd += mtd;
-    totalEom += eom;
-    const cap = conv(r['Hard cap']);
-    if (cap === null || cap <= 0) continue;
     const provider = text(r.Provider) || 'unknown';
     const account = text(r.Account) || 'default';
+    const slash = account.indexOf('/');
+    const baseAccount = slash === -1 ? account : account.slice(0, slash);
+    const groupKey = `${slug(provider)}\0${slug(baseAccount)}`;
+    const group = totals.get(groupKey) ?? { scopedMtd: 0, scopedEom: 0 };
+    if (slash === -1) {
+      group.base = { mtd: (group.base?.mtd ?? 0) + mtd, eom: (group.base?.eom ?? 0) + eom };
+    } else {
+      // Sub-budgets of the same account can overlap (project vs product); take the floor (max), never sum.
+      group.scopedMtd = Math.max(group.scopedMtd, mtd);
+      group.scopedEom = Math.max(group.scopedEom, eom);
+    }
+    totals.set(groupKey, group);
+    const cap = conv(r['Hard cap']);
+    if (cap === null || cap <= 0) continue;
     const a = capAlert(`${slug(provider)}:${slug(account)}`, `${provider} (${account})`, month, mtd, eom, cap, cfg.currency);
     if (a) out.push(a);
+  }
+  let totalMtd = 0;
+  let totalEom = 0;
+  for (const g of totals.values()) {
+    totalMtd += g.base ? g.base.mtd : g.scopedMtd;
+    totalEom += g.base ? g.base.eom : g.scopedEom;
   }
   const fixed = subscriptions.filter((r) => !cancelled(r)).reduce((s, r) => s + monthlyCost(r, cfg), 0);
   const total = capAlert('total', 'Total monthly spend', month, totalMtd + fixed, totalEom + fixed, cfg.totalCap, cfg.currency);

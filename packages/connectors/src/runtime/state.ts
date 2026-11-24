@@ -90,6 +90,13 @@ export class StateStore {
     for (const side of ['-wal', '-shm']) if (existsSync(this.path + side)) ensurePrivateFile(this.path + side);
     ensurePrivateFile(this.path);
     this.db = new DatabaseSync(this.path);
+    // Refuse a newer file before touching its journal mode or anything else on disk.
+    const existingVersion = Number((this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+    if (existingVersion > SCHEMA_VERSION) {
+      this.db.close();
+      this.closed = true;
+      throw new Error('state.db was written by a newer version of krnl-connectors');
+    }
     // secure_delete: freed pages are zeroed, so nothing removed (or migrated away) lingers on disk.
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;');
     this.migrate();
@@ -121,6 +128,13 @@ export class StateStore {
           'INSERT OR IGNORE INTO webhook_events (endpoint_id, event_key, received_at, processed_at, attempts, last_error, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
         );
         for (const r of db.prepare('SELECT * FROM webhook_events_v1 ORDER BY rowid').all() as Record<string, unknown>[]) {
+          let payloadJson: string;
+          try {
+            // Scrub field by field so numbers inside JSON payloads are never corrupted.
+            payloadJson = this.redactor.stringify(JSON.parse(String(r.payload_json)));
+          } catch {
+            payloadJson = JSON.stringify(this.redactor.scrub(String(r.payload_json)));
+          }
           put.run(
             r.endpoint_id as string,
             sha256(String(r.event_id)),
@@ -128,7 +142,7 @@ export class StateStore {
             (r.processed_at as string | null) ?? null,
             Number(r.attempts ?? 0),
             r.last_error == null ? null : this.redactor.scrub(String(r.last_error)).slice(0, 2000),
-            this.redactor.scrub(String(r.payload_json)),
+            payloadJson,
           );
         }
         db.exec('DROP TABLE webhook_events_v1');
@@ -214,8 +228,17 @@ export class StateStore {
       'INSERT INTO cursors (connector, stream, key, value_json, updated_at) VALUES (?, ?, ?, ?, ?) ' +
         'ON CONFLICT (connector, stream, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
     );
+    const putMonotonic = this.db.prepare(
+      'INSERT INTO cursors (connector, stream, key, value_json, updated_at) VALUES (?, ?, ?, ?, ?) ' +
+        'ON CONFLICT (connector, stream, key) DO UPDATE SET ' +
+        'value_json = CASE WHEN excluded.value_json > cursors.value_json THEN excluded.value_json ELSE cursors.value_json END, ' +
+        'updated_at = CASE WHEN excluded.value_json > cursors.value_json THEN excluded.updated_at ELSE cursors.updated_at END',
+    );
     this.tx(() => {
-      for (const [key, value] of cursors) put.run(connector, cursorScope, this.cursorKey(key), this.redactor.stringify(value), iso(at));
+      for (const [key, value] of cursors) {
+        const stmt = cursorScope === 'webhook' && key.startsWith('last:') ? putMonotonic : put;
+        stmt.run(connector, cursorScope, this.cursorKey(key), this.redactor.stringify(value), iso(at));
+      }
       this.db
         .prepare(
           'INSERT INTO stream_runs (connector, stream, last_success_at, last_attempt_at, consecutive_failures, next_retry_at, last_error) ' +
@@ -312,18 +335,30 @@ export class StateStore {
 
   /**
    * Claims one event for `owner` until `now + leaseMs`, atomically: only if it is still unprocessed,
-   * not failed, due, and unclaimed (or its claim expired). Returns the claimed event, or null when
-   * another worker — this process or another — has it. A crashed worker's claim simply expires.
+   * not failed, due, unclaimed (or its claim expired), and no other event currently holds an active
+   * unexpired claim (serializing webhook cursor reads/writes across processes). Returns the claimed
+   * event, or null when another worker — this process or another — has an active claim. A crashed
+   * worker's claim simply expires.
    */
   claimEvent(rowid: number, owner: string, now: Date, leaseMs = EVENT_LEASE_MS): SpooledEvent | null {
     const n = iso(now);
     const r = this.db
       .prepare(
         'UPDATE webhook_events SET claimed_by = ?, claimed_until = ? WHERE rowid = ? AND processed_at IS NULL AND failed_at IS NULL ' +
-          'AND (next_retry_at IS NULL OR next_retry_at <= ?) AND (claimed_until IS NULL OR claimed_until <= ?) RETURNING rowid, *',
+          'AND (next_retry_at IS NULL OR next_retry_at <= ?) AND (claimed_until IS NULL OR claimed_until <= ?) ' +
+          'AND NOT EXISTS (SELECT 1 FROM webhook_events w2 WHERE w2.processed_at IS NULL AND w2.failed_at IS NULL AND w2.claimed_until IS NOT NULL AND w2.claimed_until > ?) ' +
+          'RETURNING rowid, *',
       )
-      .get(owner, iso(new Date(now.getTime() + leaseMs)), rowid, n, n) as Record<string, unknown> | undefined;
+      .get(owner, iso(new Date(now.getTime() + leaseMs)), rowid, n, n, n) as Record<string, unknown> | undefined;
     return r ? this.event(r) : null;
+  }
+
+  /** Releases a claim held by `owner` without counting a failed attempt (used on orderly shutdown). */
+  releaseEventClaim(rowid: number, owner: string): boolean {
+    const r = this.db
+      .prepare('UPDATE webhook_events SET claimed_by = NULL, claimed_until = NULL WHERE rowid = ? AND claimed_by = ? AND processed_at IS NULL')
+      .run(rowid, owner);
+    return Number(r.changes) === 1;
   }
 
   /** Every event still waiting (due or backing off), oldest first. */

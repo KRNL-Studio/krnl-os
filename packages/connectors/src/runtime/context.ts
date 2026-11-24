@@ -91,10 +91,10 @@ export class Runner {
    * is recorded per endpoint, but every endpoint of a connector shares one cursor namespace
    * (`webhook`), so ordering state is per target row, whichever endpoint the event came through.
    */
-  async runWebhookEvent(lc: LoadedConnector, endpointId: string, event: unknown, receivedAt: Date): Promise<RunResult> {
+  async runWebhookEvent(lc: LoadedConnector, endpointId: string, event: unknown, receivedAt: Date, timeoutMs?: number): Promise<RunResult> {
     const handler = lc.connector.webhooks?.[endpointId];
     if (!handler) throw new Error(`Connector ${lc.connector.id} has no webhook "${endpointId}"`);
-    return this.execute(lc, `webhook:${endpointId}`, (ctx) => handler.handle(event, ctx), receivedAt, WEBHOOK_CURSORS);
+    return this.execute(lc, `webhook:${endpointId}`, (ctx) => handler.handle(event, ctx), receivedAt, WEBHOOK_CURSORS, timeoutMs);
   }
 
   /** Records a failed run (with backoff), and raises a health alert after repeated failures. */
@@ -115,13 +115,15 @@ export class Runner {
     body: (ctx: SyncContext<unknown>) => Promise<void>,
     ctxNow?: Date,
     cursorScope = stream,
+    timeoutOverrideMs?: number,
   ): Promise<RunResult> {
     const { state, sinks, redactor, clock } = this.deps;
     const c = lc.connector;
     const now = clock.now();
     const log = this.deps.logger.child({ connector: c.id, stream });
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('The run took too long')), this.deps.runTimeoutMs ?? 10 * 60_000);
+    const timeoutMs = timeoutOverrideMs ?? this.deps.runTimeoutMs ?? 10 * 60_000;
+    const timer = setTimeout(() => controller.abort(new Error('The run took too long')), timeoutMs);
     timer.unref?.();
     const shutdown = this.deps.signal;
     const onShutdown = () => controller.abort(new Error('The sidecar is shutting down'));

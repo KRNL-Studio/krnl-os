@@ -132,9 +132,10 @@ export class KrnlSinks {
    * or renamed later is protected within a minute; any failed write drops the cache too.
    */
   private protectedIds(target: string, database: string, signal?: AbortSignal): Promise<Set<string>> {
-    const now = (this.opts.now ?? Date.now)();
+    const now = (this.opts.now ?? (() => performance.now()))();
     const hit = this.ownedIds.get(target);
-    if (hit && now - hit.at < (this.opts.schemaTtlMs ?? 60_000)) return hit.ids;
+    // Reject negative elapsed time too so a backward clock jump invalidates the cache instead of extending it.
+    if (hit && now >= hit.at && now - hit.at < (this.opts.schemaTtlMs ?? 60_000)) return hit.ids;
     const ids = this.client.call('db_schema', { database }, signal).then(ownedPropertyIds);
     const entry = { ids, at: now };
     this.ownedIds.set(target, entry);
@@ -238,8 +239,8 @@ export class KrnlSinks {
 /** The targets every binding must have: the databases burn-tracker@v1 makes. */
 export const REQUIRED_TARGETS = Object.freeze(Object.keys(BURN_TRACKER_TARGETS));
 
-/** The required targets missing (or not a database id) from `b`. */
-export const missingTargets = (b: Bindings): string[] => REQUIRED_TARGETS.filter((t) => typeof b[t] !== 'string' || !b[t]);
+/** The required targets missing (or not a non-blank database id) from `b`. */
+export const missingTargets = (b: Bindings): string[] => REQUIRED_TARGETS.filter((t) => typeof b[t] !== 'string' || !b[t].trim());
 
 /**
  * The database ids for each target: explicit ones from configuration, otherwise from installing
@@ -252,7 +253,10 @@ export async function resolveBindings(
   signal?: AbortSignal,
 ): Promise<Bindings> {
   const wanted = Object.keys(BURN_TRACKER_TARGETS);
-  const explicit = { ...(opts.targets ?? {}) };
+  const explicit: Bindings = {};
+  for (const [k, v] of Object.entries(opts.targets ?? {})) {
+    if (typeof v === 'string' && v.trim()) explicit[k] = v.trim();
+  }
   if (wanted.every((t) => explicit[t])) return complete(explicit);
   const args: Record<string, unknown> = { template: opts.template ?? BURN_TRACKER_TEMPLATE };
   if (opts.project) args.project = opts.project;
@@ -260,8 +264,9 @@ export async function resolveBindings(
   const found: Bindings = {};
   const consider = (key: string, id: unknown) => {
     const k = key.toLowerCase().trim();
+    if (typeof id !== 'string' || !id.trim()) return;
     for (const [target, names] of Object.entries(BURN_TRACKER_TARGETS)) {
-      if ((k === target || names.includes(k)) && typeof id === 'string') found[target] = id;
+      if (k === target || names.includes(k)) found[target] = id.trim();
     }
   };
   const dbs = r?.databases;

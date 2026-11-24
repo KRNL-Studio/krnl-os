@@ -219,7 +219,10 @@ export const githubConnector = defineConnector<GithubConfig>({
         const charged: Record<string, string[]> = {};
         const mtd: Record<string, number> = {};
         let finalized = prior.finalized ?? null;
-        for (const month of monthsToFetch(ctx.now, finalized)) {
+        // Include any month with unconfirmed write-ahead rows so a month rollover never drops a pending $0 correction.
+        const pendingMonths = Object.keys(pending).filter((m) => /^\d{4}-\d{2}$/.test(m) && (pending[m]?.length ?? 0) > 0);
+        const months = [...new Set([...pendingMonths, ...monthsToFetch(ctx.now, finalized)])].sort();
+        for (const month of months) {
           const groups = groupUsage(await fetchUsage(ctx, month, pat), month);
           const before = [...new Set([...(prior.charged?.[month] ?? []), ...(pending[month] ?? [])])].sort();
           const ledger = ledgerRows(ctx.config, groups, before);

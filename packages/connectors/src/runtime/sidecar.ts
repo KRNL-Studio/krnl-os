@@ -25,7 +25,7 @@ import { createLogger, Redactor, type LogSink, type Logger } from './redact.js';
 import { backoffMs, realSleep, type Sleep } from './retry.js';
 import { Scheduler, type ScheduledStream } from './scheduler.js';
 import { KrnlSinks, resolveBindings, type Bindings } from './sinks.js';
-import { StateStore } from './state.js';
+import { EVENT_LEASE_MS, StateStore } from './state.js';
 import { Vault } from './vault.js';
 import { createAdminServer, createWebhookServer, type WebhookEndpoint } from './webhook-server.js';
 
@@ -104,7 +104,8 @@ export class Sidecar {
       project: cfg.project,
       channel: cfg.alertsChannel,
       logger: this.logger,
-      now: () => this.clock.now().getTime(),
+      // Use a custom clock only when injected (tests); otherwise KrnlSinks uses performance.now().
+      now: opts.clock ? () => this.clock.now().getTime() : undefined,
     });
     this.runner = new Runner({
       state: this.state,
@@ -264,6 +265,7 @@ export class Sidecar {
 
   private async processDue(): Promise<void> {
     const now = this.clock.now();
+    const maxRunMs = Math.max(1_000, EVENT_LEASE_MS - 60_000);
     // Keyset pagination: rows that cannot run now (unknown endpoint) never hide the ones behind them.
     for (let after = 0; !this.shutdown.signal.aborted; ) {
       const page = this.state.dueEvents(now, after, EVENT_PAGE);
@@ -274,22 +276,38 @@ export class Sidecar {
         const endpoint = this.endpoints.get(ev.endpointId);
         const lc = endpoint && this.connectors.get(endpoint.connectorId);
         if (!lc) continue;
-        // An atomic claim: another worker (the daemon, `events replay`) never runs the same delivery.
+        // Bind before claiming so slow template binding never consumes the delivery's lease.
+        let bootError: unknown = null;
+        try {
+          await this.boot();
+        } catch (e) {
+          if (this.shutdown.signal.aborted) return;
+          bootError = e;
+        }
+        // An atomic claim: another worker (the daemon, `events replay`) never runs concurrently.
         const claimed = this.state.claimEvent(ev.rowid, this.workerId, this.clock.now());
         if (!claimed) continue;
         let r: RunResult;
-        try {
-          await this.boot();
-          r = await this.withLock(`${lc.connector.id}/webhook:${ev.endpointId}`, () =>
-            this.runner.runWebhookEvent(lc, ev.endpointId, claimed.payload, claimed.receivedAt),
-          );
-        } catch (e) {
-          r = { connector: lc.connector.id, stream: `webhook:${ev.endpointId}`, ok: false, error: this.redactor.message(e), consecutiveFailures: 0 };
+        if (bootError !== null) {
+          r = { connector: lc.connector.id, stream: `webhook:${ev.endpointId}`, ok: false, error: this.redactor.message(bootError), consecutiveFailures: 0 };
+        } else {
+          try {
+            r = await this.withLock(`${lc.connector.id}/webhook:${ev.endpointId}`, () =>
+              this.runner.runWebhookEvent(lc, ev.endpointId, claimed.payload, claimed.receivedAt, Math.min(10 * 60_000, maxRunMs)),
+            );
+          } catch (e) {
+            r = { connector: lc.connector.id, stream: `webhook:${ev.endpointId}`, ok: false, error: this.redactor.message(e), consecutiveFailures: 0 };
+          }
         }
         const at = this.clock.now();
         if (r.ok) {
           if (!this.state.markEventProcessed(ev.rowid, this.workerId, at)) this.logger.log('warn', 'Lost the claim on a webhook event before finishing it', { endpoint: ev.endpointId });
           continue;
+        }
+        // Orderly shutdown releases the claim without burning a delivery's retry budget.
+        if (this.shutdown.signal.aborted) {
+          this.state.releaseEventClaim(ev.rowid, this.workerId);
+          return;
         }
         const retryAt = new Date(at.getTime() + backoffMs(claimed.attempts, EVENT_RETRY_BASE_MS, RETRY_CAP_MS, this.opts.random));
         const outcome = this.state.recordEventFailure(ev.rowid, this.workerId, r.error ?? 'failed', at, retryAt, MAX_EVENT_ATTEMPTS);

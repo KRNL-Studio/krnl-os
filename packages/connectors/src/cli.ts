@@ -45,6 +45,10 @@ class UsageError extends Error {}
  * other message has every argument value removed — a secret pasted into the wrong place, or a path
  * typed on the command line, is never printed back.
  */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function safeErrorMessage(e: unknown, argv: readonly string[]): string {
   if (e instanceof UsageError) return e.message;
   const code = (e as NodeJS.ErrnoException)?.code;
@@ -52,11 +56,37 @@ export function safeErrorMessage(e: unknown, argv: readonly string[]): string {
   if (e instanceof SyntaxError) return 'A file is not valid JSON';
   let message = e instanceof Error ? e.message : 'Unknown error';
   const values = new Set<string>();
-  for (const a of argv) {
-    const v = a.startsWith('--') ? a.split(/=(.*)/s, 2)[1] : a;
-    if (v && v.length >= 3 && !COMMAND_WORDS.has(v)) values.add(v);
+  let positionalIndex = 0;
+  let afterDoubleDash = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (!afterDoubleDash && a === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && a.startsWith('--')) {
+      const [name, inline] = a.slice(2).split(/=(.*)/s, 2) as [string, string | undefined];
+      if (inline !== undefined) {
+        if (inline.length > 0) values.add(inline);
+      } else if (VALUE_FLAGS.has(name) && i + 1 < argv.length) {
+        const next = argv[++i]!;
+        if (next.length > 0) values.add(next);
+      }
+      continue;
+    }
+    // Skip only command words in command position; every flag value and extra argument is scrubbed.
+    const isCommandSlot = !afterDoubleDash && positionalIndex < 2 && COMMAND_WORDS.has(a);
+    positionalIndex++;
+    if (!isCommandSlot && a.length > 0) values.add(a);
   }
-  for (const v of [...values].sort((a, b) => b.length - a.length)) message = message.split(v).join('[argument]');
+  for (const v of [...values].sort((a, b) => b.length - a.length)) {
+    if (v.length >= 3 && !COMMAND_WORDS.has(v)) {
+      message = message.split(v).join('[argument]');
+    } else {
+      // Short or command-word values: replace on identifier boundaries so unrelated words stay intact.
+      message = message.replace(new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(v)}(?![A-Za-z0-9_])`, 'g'), '[argument]');
+    }
+  }
   return message;
 }
 
