@@ -473,7 +473,7 @@ fn the_built_in_burn_tracker_is_the_hubs_template() {
     assert_eq!(t["pages"][0]["spec"]["templateKey"], "burn_tracker");
     assert_eq!(t["pages"][0]["spec"]["root"]["children"][0]["children"][0]["databaseId"], "db_burn_expenses");
     let refs: Vec<&str> = t["databases"].as_array().unwrap().iter().map(|d| d["ref"].as_str().unwrap()).collect();
-    assert_eq!(refs, ["db_burn_expenses", "db_burn_subscriptions", "db_burn_metered"]);
+    assert_eq!(refs, ["db_burn_expenses", "db_burn_subscriptions"]);
 }
 
 /// Every databaseId a value names, anywhere in it.
@@ -499,31 +499,13 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     let installed = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     assert_eq!((&installed["installed"], &installed["template"]), (&json!(true), &json!("burn-tracker@v1")));
     let dbs = installed["databases"].as_array().unwrap();
-    assert_eq!(dbs.len(), 3);
+    assert_eq!(dbs.len(), 2);
     let expenses = dbs[0]["id"].as_str().unwrap().to_owned();
     let subscriptions = dbs[1]["id"].as_str().unwrap().to_owned();
-    let metered = dbs[2]["id"].as_str().unwrap().to_owned();
     assert_eq!((&dbs[0]["ref"], &dbs[0]["name"]), (&json!("db_burn_expenses"), &json!("Expenses")));
     // The template's property ids are the databases' own.
     let props: Vec<&str> = dbs[0]["properties"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(
-        props,
-        [
-            "p_item",
-            "p_vendor",
-            "p_category",
-            "p_date",
-            "p_amount",
-            "p_recurring",
-            "p_sync_key",
-            "p_account",
-            "p_product",
-            "p_currency",
-            "p_amount_usd",
-            "p_source",
-            "p_invoice"
-        ]
-    );
+    assert_eq!(props, ["p_item", "p_vendor", "p_category", "p_date", "p_amount", "p_recurring"]);
     assert_eq!(installed["widgets"][0]["slug"], "burn-runway-gauge");
     let widget_id = installed["widgets"][0]["id"].as_str().unwrap().to_owned();
     assert_eq!(installed["pages"][0]["slug"], "burn-tracker");
@@ -534,7 +516,7 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     let mut ids = vec![];
     database_ids(&page["spec"], &mut ids);
     assert!(ids.len() > 10);
-    assert!(ids.iter().all(|id| *id == expenses || *id == subscriptions || *id == metered), "{ids:?}");
+    assert!(ids.iter().all(|id| *id == expenses || *id == subscriptions), "{ids:?}");
     let widget_block = &page["spec"]["root"]["children"][1]["children"][0];
     assert_eq!(
         (&widget_block["widgetId"], &widget_block["widgetSlug"]),
@@ -562,7 +544,7 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     assert!(amount.iter().all(|p| p["name"] == "Cost (₹)" && p["status"] == "ok"));
     assert!(page["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"));
     // A column deleted: the bindings that named it say so, and the rest still read.
-    f.agent("db_property_remove", json!({ "database": expenses, "property": "Provider" }));
+    f.agent("db_property_remove", json!({ "database": expenses, "property": "Vendor" }));
     let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
     let broken: Vec<&str> = page["bindings"]
         .as_array()
@@ -577,7 +559,7 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     // Installing again under the same name returns the first install; a named install is a second copy.
     let again = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     assert_eq!((&again["installed"], &again["pages"][0]["id"]), (&json!(false), &installed["pages"][0]["id"]));
-    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 3);
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 2);
     let second =
         f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-ops" }));
     assert_eq!(second["installed"], true);
@@ -621,7 +603,7 @@ fn an_install_lands_whole_or_not_at_all() {
     assert_eq!(page["template"]["id"], "crm@v1");
     assert_eq!(page["title"], "CRM");
     let (_, message) = refused(&w, "templates:install", json!({ "workspaceId": s.ws, "template": "nope@v1" }));
-    assert_eq!(message, "No template nope@v1. Built in: burn-tracker@v1");
+    assert_eq!(message, "No template nope@v1. Built in: burn-tracker@v1, burn-tracker@v2");
 }
 
 #[test]
@@ -920,12 +902,12 @@ fn a_page_tells_of_its_template_only_what_the_reader_can_see_now() {
     let template =
         || f.w.ui_as(&f.priya, "uiPages:list", json!({ "workspaceId": f.s.ws })).unwrap()[0]["template"].clone();
     let names = |t: &Value| t["databases"].as_array().unwrap().iter().map(|d| d["name"].clone()).collect::<Vec<_>>();
-    assert_eq!(names(&template()), [json!("Expenses"), json!("Fixed Subscriptions"), json!("Metered Infra")]);
+    assert_eq!(names(&template()), [json!("Expenses"), json!("Subscriptions")]);
     let folder = owners_folder(&f, "Finance only");
     f.w.patch(Table::Databases, &expenses, json!({ "folderId": folder }));
     f.agent("db_update", json!({ "database": subscriptions, "name": "Renewals" }));
     let t = template();
-    assert_eq!(names(&t), [json!("Renewals"), json!("Metered Infra")]);
+    assert_eq!(names(&t), [json!("Renewals")]);
     assert!(!t.to_string().contains(&expenses) && !t.to_string().contains("Expenses"), "{t}");
 }
 
@@ -1327,7 +1309,7 @@ const CONNECTOR_TARGETS: &[(&str, &[&str], &[&str])] = &[
 #[test]
 fn the_burn_tracker_binds_every_connector_target_with_the_columns_they_write() {
     let f = Fixture::new("ui-template-connectors");
-    let installed = f.agent("template_install", json!({ "template": "burn-tracker@v1" }));
+    let installed = f.agent("template_install", json!({ "template": "burn-tracker@v2" }));
     let dbs = installed["databases"].as_array().unwrap();
     let mut bound = std::collections::BTreeMap::new();
     for (target, names, columns) in CONNECTOR_TARGETS {
@@ -1378,7 +1360,7 @@ fn the_burn_tracker_binds_every_connector_target_with_the_columns_they_write() {
 
 /// A subscription row as the Gmail connector reads it (db_query), and the precondition it sends with its update.
 fn subscription(f: &Fixture) -> (String, String, Value) {
-    let installed = f.agent("template_install", json!({ "template": "burn-tracker@v1" }));
+    let installed = f.agent("template_install", json!({ "template": "burn-tracker@v2" }));
     let db = installed["databases"][1]["id"].as_str().unwrap().to_owned();
     f.agent(
         "db_rows_add",
@@ -1402,10 +1384,15 @@ fn db_rows_update_writes_when_its_expect_still_holds() {
     assert_eq!(r["updated"], json!(1));
     let now = &f.agent("db_query", json!({ "database": db }))["rows"][0]["values"];
     assert_eq!(now["Amount"], json!(3900));
-    // The values as an agent would write them hold too, and empty is null or blank, text trimmed.
+    // The values as db_query shows them hold, and empty is null or blank, text trimmed, as `same_cell` has it.
+    assert_eq!(now["Last charged"], json!({ "start": "2026-11-01" }));
     let edit = json!({ "id": id, "values": { "Notes": "checked" },
-                       "expect": { "Last charged": "2026-11-01", "Sync key": " figma ", "Notes": "", "Decision": null } });
+                       "expect": { "Last charged": { "start": "2026-11-01" }, "Sync key": " figma ", "Notes": "", "Decision": null } });
     assert_eq!(f.agent("db_rows_update", json!({ "database": db, "edits": [edit] }))["updated"], json!(1));
+    // A date as it was typed is not the date stored: no parsing, so it no longer holds.
+    let typed = json!({ "id": id, "values": { "Notes": "x" }, "expect": { "Last charged": "2026-11-01" } });
+    let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "edits": [typed] })).unwrap_err();
+    assert_eq!(code_and_message(e).0, "conflict");
 }
 
 #[test]
@@ -1436,4 +1423,419 @@ fn db_rows_update_refuses_and_writes_nothing_when_its_expect_no_longer_holds() {
         )
         .unwrap_err();
     assert_eq!(code_and_message(e).0, "bad_request");
+}
+
+/// An `expect` refused (never `conflict`, never compared): `bad_request` or `forbidden`, with its message.
+fn expect_refused(f: &Fixture, db: &str, id: &str, expect: Value) -> (String, String) {
+    let edit = json!({ "id": id, "values": { "Notes": "x" }, "expect": expect });
+    code_and_message(f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "edits": [edit] })).unwrap_err())
+}
+
+fn notes(f: &Fixture, db: &str) -> Value {
+    f.agent("db_query", json!({ "database": db }))["rows"][0]["values"]["Notes"].clone()
+}
+
+// P1-5: a property `expect` names that the database does not have (renamed, mistyped, removed) is refused by
+// name, never read as an empty cell; the names and ids db_schema gives both stay accepted.
+#[test]
+fn an_expect_naming_no_property_is_refused_by_name() {
+    let f = Fixture::new("rows-update-expect-unresolved");
+    let (db, id, _) = subscription(&f);
+    for name in ["Last chargd", "s_nope"] {
+        let (code, message) = expect_refused(&f, &db, &id, json!({ name: null }));
+        assert_eq!(code, "bad_request", "{message}");
+        assert!(message.contains(name) && message.contains("no property"), "{message}");
+    }
+    f.agent("db_property_update", json!({ "database": db, "property": "Last charged", "name": "Charged on" }));
+    let (code, message) = expect_refused(&f, &db, &id, json!({ "Last charged": { "start": "2026-10-01" } }));
+    assert_eq!((code.as_str(), message.contains("Last charged")), ("bad_request", true), "{message}");
+    // By its id, or by its name now, it is the same property.
+    for name in ["s_last_charged", "Charged on", "charged ON"] {
+        let edit = json!({ "id": id, "values": { "Notes": name }, "expect": { name: { "start": "2026-10-01" } } });
+        assert_eq!(f.agent("db_rows_update", json!({ "database": db, "edits": [edit] }))["updated"], 1, "{name}");
+    }
+    f.agent("db_property_remove", json!({ "database": db, "property": "Charged on" }));
+    let (code, _) = expect_refused(&f, &db, &id, json!({ "s_last_charged": null }));
+    assert_eq!(code, "bad_request");
+    assert_eq!(notes(&f, &db), "charged ON");
+}
+
+// P1-6: choices compare by their stable id. A label stands for its choice only when exactly one choice has it;
+// a label two choices share, or none has, is refused. A list of choices is compared in order.
+#[test]
+fn an_expect_compares_choices_by_id() {
+    let f = Fixture::new("rows-update-expect-choices");
+    let (db, id, values) = subscription(&f);
+    assert_eq!(values["Status"], "Active");
+    let holds = |expect: Value| {
+        let edit = json!({ "id": id, "values": { "Notes": "ok" }, "expect": expect });
+        f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "edits": [edit] }))
+    };
+    for want in [json!("Active"), json!("st_active"), json!(" active ")] {
+        assert_eq!(holds(json!({ "Status": want })).unwrap()["updated"], json!(1), "{want}");
+    }
+    assert_eq!(code_and_message(holds(json!({ "Status": "Trial" })).unwrap_err()).0, "conflict");
+    let (code, message) = expect_refused(&f, &db, &id, json!({ "Status": "Paused" }));
+    assert_eq!(code, "bad_request", "{message}");
+    assert!(message.contains("Paused"), "{message}");
+    // Two choices with one label: the label is refused, either id still compares.
+    let schema = f.w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().unwrap();
+    let mut properties = schema["properties"].clone();
+    for p in properties.as_array_mut().unwrap() {
+        if p["id"] == "s_status" {
+            p["settings"]["options"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "id": "st_active_2", "name": "Active", "color": "red" }));
+        }
+    }
+    properties.as_array_mut().unwrap().push(json!({ "id": "s_tags", "name": "Tags", "type": "multi_select", "settings": {
+        "options": [{ "id": "t_a", "name": "Ops", "color": "red" }, { "id": "t_b", "name": "Infra", "color": "blue" }] } }));
+    f.w.patch(Table::Databases, &db, json!({ "properties": properties }));
+    let (code, message) = expect_refused(&f, &db, &id, json!({ "Status": "Active" }));
+    assert_eq!(code, "bad_request", "{message}");
+    assert_eq!(holds(json!({ "Status": "st_active" })).unwrap()["updated"], json!(1));
+    assert_eq!(code_and_message(holds(json!({ "Status": "st_active_2" })).unwrap_err()).0, "conflict");
+    // A multi-select by ids or labels, in order; empty is null or [].
+    for empty in [json!(null), json!([])] {
+        assert_eq!(holds(json!({ "Tags": empty })).unwrap()["updated"], json!(1));
+    }
+    f.agent(
+        "db_rows_update",
+        json!({ "database": db, "edits": [{ "id": id, "values": { "Tags": ["Ops", "Infra"] } }] }),
+    );
+    assert_eq!(holds(json!({ "Tags": ["t_a", "Infra"] })).unwrap()["updated"], json!(1));
+    for stale in [json!(["Infra", "Ops"]), json!(["Ops"]), json!(null)] {
+        assert_eq!(code_and_message(holds(json!({ "Tags": stale })).unwrap_err()).0, "conflict", "{stale}");
+    }
+    assert_eq!(code_and_message(holds(json!({ "Tags": "Ops" })).unwrap_err()).0, "bad_request");
+}
+
+// P1-6: numbers and dates compare as db_query shows them, exactly as `same_cell`: no parsing ("100%" is not 1,
+// "3800" is not 3800), and a number is its value (3800 and 3800.0 alike).
+#[test]
+fn an_expect_compares_numbers_and_dates_as_stored() {
+    let f = Fixture::new("rows-update-expect-typed");
+    let (db, id, values) = subscription(&f);
+    assert_eq!((&values["Amount"], &values["Last charged"]), (&json!(3800), &json!({ "start": "2026-10-01" })));
+    let holds = |expect: Value| {
+        let edit = json!({ "id": id, "values": { "Notes": "ok" }, "expect": expect });
+        f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "edits": [edit] }))
+    };
+    for want in [json!(3800), json!(3800.0)] {
+        assert_eq!(holds(json!({ "Amount": want })).unwrap()["updated"], json!(1), "{want}");
+    }
+    for want in [json!("3800"), json!("380000%"), json!(3800.5), json!(null)] {
+        assert_eq!(code_and_message(holds(json!({ "Amount": want })).unwrap_err()).0, "conflict", "{want}");
+    }
+    assert_eq!(holds(json!({ "Last charged": { "start": "2026-10-01" } })).unwrap()["updated"], json!(1));
+    for want in [json!("2026-10-01"), json!({ "start": "2026-10-02" }), json!({ "start": " 2026-10-01" })] {
+        assert_eq!(code_and_message(holds(json!({ "Last charged": want })).unwrap_err()).0, "conflict", "{want}");
+    }
+    // Percent is a number's format, not its value: 1 is 1, "100%" is text.
+    f.agent(
+        "db_property_add",
+        json!({ "database": db, "property": { "id": "s_share", "name": "Share", "type": "number",
+        "settings": { "format": "percent" } } }),
+    );
+    f.agent("db_rows_update", json!({ "database": db, "edits": [{ "id": id, "values": { "Share": 1 } }] }));
+    assert_eq!(holds(json!({ "Share": 1 })).unwrap()["updated"], json!(1));
+    assert_eq!(code_and_message(holds(json!({ "Share": "100%" })).unwrap_err()).0, "conflict");
+}
+
+// P1-6: a property worked out rather than stored is refused as a precondition, whatever it holds.
+#[test]
+fn an_expect_on_a_computed_property_is_refused() {
+    let f = Fixture::new("rows-update-expect-computed");
+    let (db, id, _) = subscription(&f);
+    f.agent(
+        "db_property_add",
+        json!({ "database": db, "property": { "id": "s_twice", "name": "Twice", "type": "formula",
+        "settings": { "formula": { "expression": "prop(\"Amount\") * 2", "resultType": "number" } } } }),
+    );
+    for (name, value) in [("Twice", json!(7600)), ("s_twice", json!(null))] {
+        let (code, message) = expect_refused(&f, &db, &id, json!({ name: value }));
+        assert_eq!(code, "bad_request", "{message}");
+        assert!(message.contains("formula") && message.contains("cannot be a precondition"), "{message}");
+    }
+}
+
+// P0-1: `expect` sees what db_query sees. A relation into a database the caller cannot see is refused, forbidden,
+// before any cell is read, so whether it holds or not tells nothing; under its real name it is no property at all.
+#[test]
+fn an_expect_on_a_relation_the_caller_cannot_see_is_refused_without_comparing() {
+    let f = Fixture::new("rows-update-expect-hidden");
+    let (db, id, _) = subscription(&f);
+    let vendors =
+        f.agent("db_create", json!({ "name": "Vendors", "project": "KOB" }))["id"].as_str().unwrap().to_owned();
+    let acme = f.agent("db_rows_add", json!({ "database": vendors, "rows": [{ "Name": "Acme" }] }))["ids"][0].clone();
+    f.agent(
+        "db_property_add",
+        json!({ "database": db, "property": { "id": "s_vendor", "name": "Vendor", "type": "relation",
+        "settings": { "relation": { "databaseId": vendors } } } }),
+    );
+    f.agent("db_rows_update", json!({ "database": db, "edits": [{ "id": id, "values": { "Vendor": [acme] } }] }));
+    let edit = json!({ "id": id, "values": { "Notes": "seen" }, "expect": { "Vendor": [acme] } });
+    assert_eq!(f.agent("db_rows_update", json!({ "database": db, "edits": [edit] }))["updated"], 1);
+    // The vendors go where the agent cannot see them.
+    let folder = owners_folder(&f, "Finance only");
+    f.w.patch(Table::Databases, &vendors, json!({ "folderId": folder }));
+    let shown = f.agent("db_query", json!({ "database": db }))["rows"][0]["values"].clone();
+    assert!(shown.get("Vendor").is_none(), "{shown}");
+    for want in [json!([acme]), json!([]), json!(null), json!(["nope"])] {
+        for name in ["s_vendor", "Restricted relation"] {
+            let (code, message) = expect_refused(&f, &db, &id, json!({ name: want.clone() }));
+            assert_eq!(code, "forbidden", "{name} {want}: {message}");
+            assert!(!message.contains("Vendor") && !message.contains("Vendors"), "{message}");
+        }
+        assert_eq!(expect_refused(&f, &db, &id, json!({ "Vendor": want })).0, "bad_request");
+    }
+    assert_eq!(notes(&f, &db), "seen");
+}
+
+// P1-6: every row's `expect` is checked before any row is written: one stale row refuses the whole update.
+#[test]
+fn a_multi_row_update_with_one_stale_row_writes_nothing() {
+    let f = Fixture::new("rows-update-expect-many");
+    let (db, _, _) = subscription(&f);
+    f.agent(
+        "db_rows_add",
+        json!({ "database": db, "key_property": "Sync key", "rows": [
+        { "Sync key": "notion", "Name": "Notion", "Amount": 800, "Status": "Active" },
+        { "Sync key": "linear", "Name": "Linear", "Amount": 600, "Status": "Trial" }] }),
+    );
+    let rows = f.agent("db_query", json!({ "database": db }))["rows"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 3);
+    let before: Vec<Value> = rows.iter().map(|r| r["values"].clone()).collect();
+    let edits = |stale: Option<usize>| -> Vec<Value> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let status = if stale == Some(i) { json!("Cancelled") } else { r["values"]["Status"].clone() };
+                json!({ "id": r["id"], "values": { "Notes": format!("pass {i}") }, "expect": { "Status": status, "Amount": r["values"]["Amount"] } })
+            })
+            .collect()
+    };
+    for stale in [Some(0), Some(2)] {
+        for confirm in [false, true] {
+            let mut a = json!({ "database": db, "edits": edits(stale) });
+            if confirm {
+                // Previewed while it held, applied once it no longer does.
+                let ok = json!({ "database": db, "edits": edits(None), "dry_run": true });
+                let preview = f.agent("db_rows_update", ok);
+                a = json!({ "database": db, "edits": edits(None), "confirmation": preview["confirmation"] });
+                let target = rows[stale.unwrap()]["id"].clone();
+                f.agent(
+                    "db_rows_update",
+                    json!({ "database": db, "edits": [{ "id": target, "values": { "Status": "Cancelled" } }] }),
+                );
+            }
+            let e = f.w.call(&f.key, BOT, "db_rows_update", a).unwrap_err();
+            let (code, message) = code_and_message(e);
+            assert!(code == "conflict", "{code}: {message}");
+            if confirm {
+                let target = rows[stale.unwrap()]["id"].clone();
+                let back = before[stale.unwrap()]["Status"].clone();
+                f.agent(
+                    "db_rows_update",
+                    json!({ "database": db, "edits": [{ "id": target, "values": { "Status": back } }] }),
+                );
+            }
+            let now: Vec<Value> = f.agent("db_query", json!({ "database": db }))["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["values"].clone())
+                .collect();
+            assert_eq!(now, before, "stale row {stale:?}, confirmed {confirm}");
+        }
+    }
+    assert_eq!(f.agent("db_rows_update", json!({ "database": db, "edits": edits(None) }))["updated"], 3);
+}
+
+/// The database a template install made for `r`, as the install answers it.
+fn by_ref<'v>(installed: &'v Value, r: &str) -> &'v Value {
+    installed["databases"].as_array().unwrap().iter().find(|d| d["ref"] == r).unwrap_or_else(|| panic!("no {r}"))
+}
+
+fn property_ids(d: &Value) -> Vec<String> {
+    d["properties"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_owned()).collect()
+}
+
+// P1-3: v1 is as first shipped (two databases, Item/Vendor/Service/Monthly cost), so its installs replay; v2 is the
+// hub's three-database template, and every v1 property is in v2 under the same id and type.
+#[test]
+fn burn_tracker_v1_is_as_shipped_and_v2_is_the_hubs_three_database_template() {
+    let v1 = super::ui_templates::built_in("burn-tracker@v1").unwrap();
+    let v2 = super::ui_templates::built_in("burn-tracker@v2").unwrap();
+    assert_eq!(super::ui_templates::built_in("burn-tracker").unwrap(), v2);
+    assert_eq!((&v1["version"], &v2["version"]), (&json!(1), &json!(2)));
+    let refs = |t: &Value| t["databases"].as_array().unwrap().iter().map(|d| d["ref"].clone()).collect::<Vec<_>>();
+    assert_eq!(refs(&v1), [json!("db_burn_expenses"), json!("db_burn_subscriptions")]);
+    assert_eq!(refs(&v2), [json!("db_burn_expenses"), json!("db_burn_subscriptions"), json!("db_burn_metered")]);
+    assert_eq!(v1["databases"][0]["properties"][0]["name"], "Item");
+    assert_eq!(v2["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+    for (old, new) in v1["databases"].as_array().unwrap().iter().zip(v2["databases"].as_array().unwrap()) {
+        for p in old["properties"].as_array().unwrap() {
+            let q = new["properties"].as_array().unwrap().iter().find(|q| q["id"] == p["id"]).expect("kept in v2");
+            assert_eq!(q["type"], p["type"], "{}", p["id"]);
+        }
+    }
+    // The hub's preview names the same databases and properties as v2.
+    let ts = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../hub/src/components/intelligent-ui/templates/burnTracker.ts"
+    ))
+    .unwrap();
+    for d in v2["databases"].as_array().unwrap() {
+        assert!(ts.contains(&format!("'{}'", d["ref"].as_str().unwrap())), "{}", d["ref"]);
+        for p in d["properties"].as_array().unwrap() {
+            assert!(ts.contains(&format!("'{}'", p["id"].as_str().unwrap())), "{}", p["id"]);
+        }
+    }
+}
+
+// P1-3: burn-tracker@v2 over a burn-tracker@v1 install upgrades it in place: every database, property and page
+// keeps its id, rows and names (a person's renames and the template's v1 names alike); the missing columns, Metered
+// Infra and its tab are added, and a column of the same name and type a person (or an older connector) added is
+// taken as the template's. Installing v2 again is a replay; v1 now conflicts.
+#[test]
+fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
+    let f = Fixture::new("ui-template-upgrade");
+    let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    assert_eq!(v1["databases"].as_array().unwrap().len(), 2);
+    let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    let subscriptions = by_ref(&v1, "db_burn_subscriptions")["id"].as_str().unwrap().to_owned();
+    let page = v1["pages"][0]["id"].clone();
+    let widget = v1["widgets"][0]["id"].clone();
+    // People's work in it: rows, a renamed column, a renamed database, and a column of their own that v2 also has.
+    f.agent(
+        "db_rows_add",
+        json!({ "database": expenses, "rows": [{ "Item": "AWS", "Vendor": "Amazon", "Amount": 1200,
+        "Date": "2026-11-03", "Category": "Infrastructure" }] }),
+    );
+    f.agent("db_property_update", json!({ "database": expenses, "property": "Vendor", "name": "Merchant" }));
+    f.agent("db_update", json!({ "database": subscriptions, "name": "Renewals" }));
+    let own = f.agent(
+        "db_property_add",
+        json!({ "database": subscriptions, "property": { "name": "Sync key", "type": "text" } }),
+    );
+    let own = own["id"].as_str().unwrap().to_owned();
+    f.agent(
+        "db_rows_add",
+        json!({ "database": subscriptions, "rows": [{ "Service": "Figma", "Monthly cost": 3800,
+        "Status": "Active", "Sync key": "figma" }] }),
+    );
+    let rows_before = |db: &str| f.agent("db_query", json!({ "database": db }))["rows"].clone();
+    let (ex_rows, sub_rows) = (rows_before(&expenses), rows_before(&subscriptions));
+    let v1_ids = (property_ids(by_ref(&v1, "db_burn_expenses")), property_ids(by_ref(&v1, "db_burn_subscriptions")));
+
+    let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(
+        (&up["installed"], &up["upgradedFrom"], &up["template"], &up["source"]),
+        (&json!(true), &json!("burn-tracker@v1"), &json!("burn-tracker@v2"), &json!("builtin"))
+    );
+    let ex = by_ref(&up, "db_burn_expenses");
+    let sub = by_ref(&up, "db_burn_subscriptions");
+    let metered = by_ref(&up, "db_burn_metered");
+    assert_eq!((ex["id"].as_str().unwrap(), sub["id"].as_str().unwrap()), (expenses.as_str(), subscriptions.as_str()));
+    assert_eq!(
+        (&ex["name"], &sub["name"], &metered["name"]),
+        (&json!("Expenses"), &json!("Renewals"), &json!("Metered Infra"))
+    );
+    let v2 = super::ui_templates::built_in("burn-tracker@v2").unwrap();
+    assert_eq!(property_ids(metered), property_ids(&v2["databases"][2]));
+    // Every v1 id kept, in place, and every v2 column there by its id (bar the one taken by name).
+    assert!(property_ids(ex).starts_with(&v1_ids.0) && property_ids(sub).starts_with(&v1_ids.1));
+    for (d, t) in [(ex, &v2["databases"][0]), (sub, &v2["databases"][1])] {
+        for p in t["properties"].as_array().unwrap() {
+            let id = p["id"].as_str().unwrap();
+            assert!(id == "s_sync_key" || property_ids(d).iter().any(|x| x == id), "{id}");
+        }
+    }
+    let name_of = |d: &Value, id: &str| {
+        d["properties"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap()["name"].clone()
+    };
+    assert_eq!((name_of(ex, "p_item"), name_of(ex, "p_vendor")), (json!("Item"), json!("Merchant")));
+    assert_eq!((name_of(sub, "s_service"), name_of(sub, "s_cost")), (json!("Service"), json!("Monthly cost")));
+    assert_eq!(name_of(sub, &own), "Sync key");
+    assert!(!property_ids(sub).iter().any(|x| x == "s_sync_key"), "no second Sync key");
+    // The rows are as they were (new columns empty).
+    for (db, before) in [(&expenses, &ex_rows), (&subscriptions, &sub_rows)] {
+        let now = rows_before(db);
+        assert_eq!(now.as_array().unwrap().len(), before.as_array().unwrap().len());
+        for (n, b) in now.as_array().unwrap().iter().zip(before.as_array().unwrap()) {
+            assert_eq!(n["id"], b["id"]);
+            for (k, v) in b["values"].as_object().unwrap() {
+                assert_eq!(&n["values"][k], v, "{k}");
+            }
+        }
+    }
+    // The same page and widget, the page's spec now v2's, with its Metered tab bound to the new database.
+    assert_eq!((&up["pages"][0]["id"], &up["widgets"][0]["id"]), (&page, &widget));
+    let got = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    assert_eq!((&got["_id"], &got["version"]), (&page, &json!(2)));
+    assert!(got["spec"].to_string().contains(metered["id"].as_str().unwrap()));
+    assert!(got["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"), "{}", got["bindings"]);
+    assert_eq!(got["template"]["id"], "burn-tracker@v2");
+
+    // v2 again, twice: a replay, nothing new.
+    for _ in 0..2 {
+        let again = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+        assert_eq!(again["installed"], false);
+        assert!(again.get("upgradedFrom").is_none());
+        assert_eq!(again["databases"], up["databases"]);
+        assert_eq!(again["pages"][0]["id"], page);
+    }
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 3);
+    assert_eq!(f.agent("ui_page_get", json!({ "page": "burn-tracker" }))["version"], 2);
+    let e =
+        f.w.call(&f.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
+            .unwrap_err();
+    assert_eq!(code_and_message(e).0, "conflict");
+}
+
+// P1-3: an upgrade never retypes a column: a type the template's version disagrees with is a conflict naming it,
+// and nothing at all is written.
+#[test]
+fn a_burn_tracker_upgrade_refuses_a_retyped_column_and_writes_nothing() {
+    let f = Fixture::new("ui-template-upgrade-conflict");
+    let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let subscriptions = by_ref(&v1, "db_burn_subscriptions")["id"].as_str().unwrap().to_owned();
+    // A column of their own called Last charged, but text: v2's is a date.
+    f.agent(
+        "db_property_add",
+        json!({ "database": subscriptions, "property": { "name": "Last charged", "type": "text" } }),
+    );
+    let snapshot = |t: Table| f.w.app.store.read(|r| r.count(t, &[])).unwrap();
+    let before = (snapshot(Table::Databases), f.w.app.store.read(|r| r.get(Table::Databases, &subscriptions)).unwrap());
+    let page_before = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let e =
+        f.w.call(&f.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+    let (code, message) = code_and_message(e);
+    assert_eq!(code, "conflict");
+    assert!(
+        message.contains("Last charged") && message.contains("date") && message.contains("Nothing was changed"),
+        "{message}"
+    );
+    assert_eq!(
+        (snapshot(Table::Databases), f.w.app.store.read(|r| r.get(Table::Databases, &subscriptions)).unwrap()),
+        before
+    );
+    let page_after = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    assert_eq!((&page_after["version"], &page_after["template"]), (&page_before["version"], &page_before["template"]));
+}
+
+// P1-3: v2 into a workspace without v1 is a fresh install of its three databases; again, a replay.
+#[test]
+fn burn_tracker_v2_installs_fresh_and_replays() {
+    let f = Fixture::new("ui-template-v2-fresh");
+    let first = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!((&first["installed"], &first["template"]), (&json!(true), &json!("burn-tracker@v2")));
+    assert!(first.get("upgradedFrom").is_none());
+    let names: Vec<&Value> = first["databases"].as_array().unwrap().iter().map(|d| &d["name"]).collect();
+    assert_eq!(names, [&json!("Expenses"), &json!("Fixed Subscriptions"), &json!("Metered Infra")]);
+    let again = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!((&again["installed"], &again["databases"]), (&json!(false), &first["databases"]));
 }

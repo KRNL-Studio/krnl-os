@@ -79,15 +79,15 @@
      - `krnlWidget` `postMessage` bridge: manifest-checked data reads, core-validated typed actions (with user confirmation gates for sensitive mutations), automatic Kernel CSS variable injection (light + dark mode).
 - **Exit Gate:** From a single agent prompt via `krnl-mcp`, an agent creates a typed Database + Tier 1 dashboard + 1 Tier 2 custom widget that looks 100% native in light/dark mode and survives renaming or deleting a column cleanly.
 
-### Phase 3 — Connectors + Dogfood #1 (`burn-tracker@v1`)
+### Phase 3 — Connectors + Dogfood #1 (`burn-tracker@v2`)
 - **Deliverables:**
   1. **MIT Node/TS Connector Sidecar (`packages/connectors`, per §1's locked decision):**
      - A separate, crash-isolated Node/TS process that talks to `krnl-serve` only over its public HTTP / One MCP agent API (`db_rows_add`, `db_rows_update`, `db_query`, `post`, `checkin`, `template_install`); no connector code runs inside `krnl-serve`.
      - Scheduled job & webhook runner for always-on hosts (catch-up polling on Local laptop).
      - Encrypted per-workspace connector credential storage in the sidecar (secrets never exposed to MCP/LLM context).
      - **Top 5 Built-in Connectors:** `GitHub` (Actions billing + PRs), `Gmail` (read-only receipt/invoice/overage scanner), `Calendar`, `Stripe`, `Webhooks` — plus **MIT Connector SDK** for external/community connectors.
-     - What `krnl-serve` gives the sidecar: rows keyed by `Sync key` (`db_rows_add` with `key_property`, so a replay updates instead of duplicating), idempotent alerts (`post` with a `dedupe_key`, answered `{ id, deduped: true }` on a retry, one per workspace and key), and optimistic updates (`db_rows_update` edits with an `expect` precondition, refused with `conflict` and nothing written when a row changed).
-  2. **Dogfood Template #1 — `burn-tracker@v1`:**
+     - What `krnl-serve` gives the sidecar: rows keyed by `Sync key` (`db_rows_add` with `key_property`, so a replay updates instead of duplicating), idempotent alerts (`post` with a `dedupe_key`, answered `{ id, deduped: true }` on a retry, one per workspace, caller, channel and key), and optimistic updates (`db_rows_update` edits with an `expect` precondition, refused with `conflict` and nothing written when a row changed; an `expect` naming no property, a computed one or a hidden relation is refused with `bad_request`/`forbidden`).
+  2. **Dogfood Template #1 — `burn-tracker@v2`** (over a `burn-tracker@v1` install it upgrades in place, keeping every id, row and rename):
      - Databases: `Expenses` (the ledger every connector writes), `Fixed Subscriptions` (Work/Personal, `₹`/`$`, amortized monthly, renewal date, Keep/Audit/Cancel) + `Metered Infra` (GitHub, Vercel, Supabase, etc., MTD spend, EOM projection, Hard Cap status) — named so the sidecar binds all three on first boot from `template_install`.
      - Tier 1 Views: Burn Summary KPIs, Renewal Calendar, Audit Board, Master Table.
      - Tier 2 Widget: Monthly Burn Breakdown & Hard-Cap Runway Gauge.

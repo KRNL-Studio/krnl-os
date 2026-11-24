@@ -88,6 +88,38 @@ fn purging_a_shared_database_deletes_local_edges_and_tracks_the_invalidation() {
         .any(|op| op.table == Table::DatabaseRelationEdges.number()));
 }
 
+// P1-4: a dedupe key `post` wrote before the workspace joined v2 sync is the device's own (`Table::is_local`):
+// it has no sync history, so purging the workspace afterwards takes it like any other row.
+#[test]
+fn a_dedupe_key_from_before_v2_sync_goes_with_its_workspace() {
+    use crate::functions::doc_content::tests::activate_shared_baseline;
+
+    let w = World::new("purge-alert-keys-v2");
+    let channel = w.put(Table::Channels, json!({ "workspaceId": w.ws, "name": "burn-alerts" }));
+    let message = w.put(Table::Messages, json!({ "workspaceId": w.ws, "channelId": channel, "body": "Over the cap" }));
+    let key = w.put(
+        Table::AlertKeys,
+        json!({ "workspaceId": w.ws, "memberId": w.me, "channelId": channel, "key": "cap:aws:2026-11",
+                "messageId": message, "createdAt": now_ms() }),
+    );
+    // Nothing of the key's is logged for sync, before or after the workspace joins it.
+    let logged = |w: &World| {
+        w.app.store.ops_since(0, 1000).unwrap().0.iter().filter(|op| op.table == Table::AlertKeys.number()).count()
+    };
+    assert_eq!(logged(&w), 0);
+    w.app.store.write(|tx| activate_shared_baseline(tx, &w.ws, None, [], [5; 32])).unwrap();
+    w.app
+        .store
+        .write(|tx| {
+            let mut counts = Counts::default();
+            while !pass(tx, &root(RootKind::Workspace, &w.ws), &mut counts, 500, None, None)? {}
+            assert!(tx.get(Table::AlertKeys, &key)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(logged(&w), 0);
+}
+
 /// Every row, without the scheduler's own.
 fn snapshot(w: &World) -> Rows {
     w.app

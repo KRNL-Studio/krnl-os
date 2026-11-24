@@ -7,6 +7,8 @@
  * `burnTrackerSampleData(today)` builds matching databases with six months of expenses dated relative
  * to `today`, so previews and tests always have a current month.
  *
+ * This is `burn-tracker@v2` (krnl-serve's ui_templates/burn_tracker_v2.json; `burn-tracker@v1`, the first
+ * two-database layout, stays as shipped, and v2 over a v1 install upgrades it in place, keeping every id).
  * The three databases carry the columns packages/connectors writes and reads (runtime/sinks.ts): every row
  * a connector makes is keyed by `Sync key`, and `Decision`, `Owner` and `Hard cap` are people's alone. Their
  * names are the ones `resolveBindings()` binds by: Expenses, Fixed Subscriptions and Metered Infra.

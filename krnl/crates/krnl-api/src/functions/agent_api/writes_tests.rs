@@ -441,9 +441,10 @@ fn done_marks_the_agents_own_inbox_items_one_or_many_and_puts_them_back() {
 }
 
 // Phase 3A: a connector's alert carries a dedupe_key, so a retry never posts twice (packages/connectors
-// runtime/sinks.ts `emitAlert`, whose `checkPostAck` reads `{ id, deduped }`).
+// runtime/sinks.ts `emitAlert`, whose `checkPostAck` reads `{ id, deduped }`). A key is the caller's own, in
+// one channel: (workspace, caller's member, channel, key).
 #[test]
-fn a_dedupe_key_posts_once_per_workspace() {
+fn a_dedupe_key_posts_once_per_caller_and_channel() {
     let w = World::new("post-dedupe");
     let s = w.studio("KRNL");
     let (_, key) = w.key(&s, "MacBook");
@@ -463,13 +464,31 @@ fn a_dedupe_key_posts_once_per_workspace() {
     let id = first["id"].as_str().unwrap().to_owned();
     let again = w.ok(&key, AS, "post", alert.clone());
     assert_eq!(again, json!({ "id": id, "deduped": true }));
-    // Another agent's retry with the key is the same alert.
-    let other =
-        w.ok(&key, "codex@macbook", "post", json!({ "text": "Different words", "dedupe_key": "cap:aws:2026-11" }));
-    assert_eq!(other, json!({ "id": id, "deduped": true }));
     assert_eq!((messages(&s.ws), told(&s.owner)), (before + 1, told_before + 1));
     let keys = w.app.store.read(|r| r.count(Table::AlertKeys, &[("workspaceId", json!(s.ws))])).unwrap();
     assert_eq!(keys, 1);
+    let stored = w.first(Table::AlertKeys, &[("workspaceId", json!(s.ws))]).unwrap();
+    assert_eq!(
+        (&stored["memberId"], &stored["channelId"], &stored["key"], &stored["messageId"]),
+        (&json!(w.member(&s, AS)), &json!(w.channel(&s, None)), &json!("cap:aws:2026-11"), &json!(id))
+    );
+
+    // Reversed from the first cut (one key per workspace): another caller with the same key posts its own
+    // alert, so nobody can reserve a key first and silence a connector's.
+    let other =
+        w.ok(&key, "codex@macbook", "post", json!({ "text": "Different words", "dedupe_key": "cap:aws:2026-11" }));
+    assert_eq!(other["deduped"], json!(false));
+    assert_ne!(other["id"], json!(id));
+    // The same caller in another channel is another alert too.
+    let vale = w.project(&s, "Vale");
+    let elsewhere = w.ok(&key, AS, "post", json!({ "text": "x", "project": "Vale", "dedupe_key": "cap:aws:2026-11" }));
+    assert_eq!(elsewhere["deduped"], json!(false));
+    let at = |id: &Value| w.app.store.read(|r| r.get(Table::Messages, id.as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(at(&elsewhere["id"])["channelId"], json!(w.channel(&s, Some(&vale))));
+    // A reply's key is its channel's: replying under a key already used there is the same alert.
+    let reply = w.ok(&key, AS, "post", json!({ "text": "Reply", "reply_to": id, "dedupe_key": "cap:aws:2026-11" }));
+    assert_eq!(reply, json!({ "id": id, "deduped": true }));
+    assert_eq!(messages(&s.ws), before + 3);
 
     // Without a key, every post is its own; the answer is as it was, without `deduped`.
     let plain = w.ok(&key, AS, "post", json!({ "text": "No key" }));
@@ -483,6 +502,73 @@ fn a_dedupe_key_posts_once_per_workspace() {
     assert_ne!(there["id"], json!(id));
     assert_eq!(w.ok(&theirs, AS, "post", alert)["id"], there["id"]);
     assert_eq!(messages(&t.ws), 1);
+}
+
+/// A replay is refused exactly as the post would be when the caller may no longer post there: the
+/// acknowledgement never tells a caller about a channel it cannot write.
+#[test]
+fn a_dedupe_key_replay_is_refused_where_the_caller_may_no_longer_post() {
+    let w = World::new("post-dedupe-access");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let (_, key) = w.key(&s, "MacBook");
+    w.ok(&key, AS, "checkin", json!({}));
+    let agent = w.member(&s, AS);
+    let folder = w.ui("folders:create", json!({ "projectId": vale, "name": "Admin" })).as_str().unwrap().to_owned();
+    w.ui("folders:setAccess", json!({ "folderId": folder, "members": [agent] }));
+    let admin = w
+        .ui("channels:create", json!({ "workspaceId": s.ws, "projectId": vale, "folderId": folder, "name": "admin" }))
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alert = json!({ "text": "Payroll ran", "project": "Vale", "channel": "admin", "dedupe_key": "payroll:11" });
+    let first = w.ok(&key, AS, "post", alert.clone());
+    assert_eq!(first["deduped"], json!(false));
+    assert_eq!(w.ok(&key, AS, "post", alert.clone())["deduped"], json!(true));
+
+    // The folder is shut to the agent: the replay is refused as a fresh post there is.
+    w.ui("folders:setAccess", json!({ "folderId": folder, "members": [s.owner] }));
+    // The channel is resolved before the key is looked at: no such channel is not_found, key or not.
+    let nowhere = json!({ "text": "x", "project": "Vale", "channel": "nowhere", "dedupe_key": "payroll:11" });
+    assert_eq!(refused(&w, &key, "post", nowhere), ("not_found".into(), "No channel #nowhere here".into()));
+    let fresh = json!({ "text": "Payroll ran", "project": "Vale", "channel": "admin" });
+    let expected = refused(&w, &key, "post", fresh);
+    assert_eq!(refused(&w, &key, "post", alert.clone()), expected);
+    assert_eq!(
+        refused(&w, &key, "post", json!({ "text": "x", "reply_to": first["id"], "dedupe_key": "payroll:11" })).0,
+        "not_found"
+    );
+
+    // Open again, then archived: still refused as a post would be, never `deduped`.
+    w.ui("folders:setAccess", json!({ "folderId": folder, "members": [agent] }));
+    assert_eq!(w.ok(&key, AS, "post", alert.clone())["deduped"], json!(true));
+    w.patch(Table::Channels, &admin, json!({ "archivedAt": 1 }));
+    let (code, text) = refused(&w, &key, "post", alert);
+    assert_eq!(
+        (code.as_str(), text.as_str()),
+        ("bad_request", "#admin is archived. An owner or admin can restore it.")
+    );
+}
+
+/// Two posts with one key at the same moment make one message: the check and the key's row are one write.
+#[test]
+fn two_posts_with_one_key_at_once_make_one_message() {
+    let w = World::new("post-dedupe-race");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "MacBook");
+    w.ok(&key, AS, "checkin", json!({}));
+    let before = w.app.store.read(|r| r.count(Table::Messages, &[("workspaceId", json!(s.ws))])).unwrap();
+    let alert = json!({ "text": "Spike", "dedupe_key": "spike:vercel:2026-11-24" });
+    let answers: Vec<Value> = std::thread::scope(|t| {
+        let racers: Vec<_> = (0..2).map(|_| t.spawn(|| w.ok(&key, AS, "post", alert.clone()))).collect();
+        racers.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    let mut deduped: Vec<bool> = answers.iter().map(|a| a["deduped"].as_bool().unwrap()).collect();
+    deduped.sort();
+    assert_eq!(deduped, [false, true]);
+    assert_eq!(answers[0]["id"], answers[1]["id"]);
+    assert_eq!(w.app.store.read(|r| r.count(Table::Messages, &[("workspaceId", json!(s.ws))])).unwrap(), before + 1);
+    assert_eq!(w.app.store.read(|r| r.count(Table::AlertKeys, &[("workspaceId", json!(s.ws))])).unwrap(), 1);
 }
 
 #[test]

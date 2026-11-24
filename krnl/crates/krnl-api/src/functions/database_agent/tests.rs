@@ -917,7 +917,7 @@ fn edits_keep_id_order_and_refuse_unknown_fields_and_mixed_confirmation() {
     d.refuses(
         "db_rows_update",
         json!({"edits":[{"id":ids[1],"archive":true}]}),
-        "An edit takes id, values, order, archived, archive_children; not archive",
+        "An edit takes id, values, order, archived, archive_children, expect; not archive",
     );
     d.refuses(
         "db_form_save",

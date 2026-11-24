@@ -1445,36 +1445,89 @@ fn row_page(
     result["pageId"] = json!(page);
     Ok(result)
 }
-/// An edit's `expect`: the values, by property name or id, its row must still hold for the edit to be made.
-/// A name no property has is expected empty, as packages/connectors (sinks.ts `sameCell`) reads a column
-/// a row does not have.
-fn expect_for(p: &[Value], v: &Value) -> AppResult<Value> {
+/// An edit's `expect`: the values, by property name or id, its row must still hold for the edit to be made, each
+/// resolved now to the property it names and the value as the row stores it. What `db_query` hides stays hidden:
+/// names are those `db_query` shows (`relation_properties`), and a relation into a database the caller cannot
+/// see is refused (`forbidden`) without reading a cell, as is a name the database has no property for, a
+/// property worked out rather than stored (formula, rollup, created or edited time or by, unique id), and a
+/// choice no option, or more than one, answers to (`bad_request`). The value is the one `db_query` showed:
+/// a choice's label (when exactly one choice has it) or id, a date as `{ "start": … }`, a number as a number.
+fn expect_for(visible: &[Value], hidden: &HashSet<String>, v: &Value) -> AppResult<Value> {
     let o = v.as_object().ok_or_else(|| bad("expect is an object of property names to the values they hold"))?;
     if o.len() > 50 {
         return Err(bad("expect names up to 50 properties"));
     }
     let mut out = Vec::with_capacity(o.len());
     for (name, value) in o {
-        let property = find_ref(p, name, "id", "property", "db_schema", "")?;
-        out.push(json!({ "name": name, "property": property.map(|p| p["id"].clone()), "value": value }));
+        let property = find_ref(visible, name, "id", "property", "db_schema", "")?.ok_or_else(|| {
+            bad(format!(
+                "expect names {name}, which is no property of this database (renamed or removed?). Read db_schema and send what it names; nothing was updated."
+            ))
+        })?;
+        let id = property["id"].as_str().unwrap_or_default();
+        let ty = property["type"].as_str().unwrap_or_default();
+        if hidden.contains(id) {
+            return Err(fail(
+                "forbidden",
+                format!("expect names {name}, a relation to a database you cannot see, so it cannot be a precondition"),
+            ));
+        }
+        if automatic(&property["type"]) {
+            return Err(bad(format!(
+                "expect names {name}, which is worked out ({ty}), not stored, so it cannot be a precondition"
+            )));
+        }
+        let choice = |v: &Value| -> AppResult<Value> {
+            let Some(s) = v.as_str() else {
+                return Err(bad(format!(
+                    "expect gives {name} {}, which is not one of its choices",
+                    stable_serialize(v)
+                )));
+            };
+            if js_trim(s).is_empty() {
+                return Ok(Value::Null);
+            }
+            option_ref(property, js_trim(s))?
+                .map(Value::String)
+                .ok_or_else(|| bad(format!("expect gives {name} {s}, which is not one of its choices; see db_schema")))
+        };
+        let value = match ty {
+            "select" | "status" if !value.is_null() => choice(value)?,
+            "multi_select" if !value.is_null() => {
+                let list = value.as_array().ok_or_else(|| bad(format!("expect gives {name} a list of its choices")))?;
+                json!(list.iter().map(choice).collect::<AppResult<Vec<_>>>()?)
+            }
+            _ => value.clone(),
+        };
+        out.push(json!({ "name": name, "property": id, "type": ty, "value": value }));
     }
     Ok(json!(out))
 }
 
-/// Two cells as the same for a precondition, as packages/connectors' `sameCell` has them: empty (null, or
-/// blank text) is empty, text is trimmed, and a number is its value however it is written.
-fn same_cell(a: &Value, b: &Value) -> bool {
-    fn norm(v: &Value) -> Value {
+/// Two cells as the same for a precondition: the server's one comparison for `expect`. Empty (null, or blank
+/// text) is empty, and text is trimmed, at the top only; anything else is the same JSON, with a number its
+/// value as JavaScript has it (1 and 1.0 alike). Nothing is parsed: "100%" is not 1, and a list's blank text is
+/// not empty. For a list property (choices, people, relations, files) an empty list is empty too.
+fn same_cell(a: &Value, b: &Value, list: bool) -> bool {
+    fn top(v: &Value, list: bool) -> Value {
         match v {
             Value::String(s) if s.trim().is_empty() => Value::Null,
             Value::String(s) => json!(s.trim()),
-            Value::Number(n) => n.as_f64().map_or_else(|| v.clone(), |f| json!(f)),
-            Value::Array(a) => Value::Array(a.iter().map(norm).collect()),
-            Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), norm(x))).collect()),
+            Value::Array(a) if list && a.is_empty() => Value::Null,
             other => other.clone(),
         }
     }
-    norm(a) == norm(b)
+    fn json_eq(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| json_eq(x, y)),
+            (Value::Object(x), Value::Object(y)) => {
+                x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+            }
+            _ => a == b,
+        }
+    }
+    json_eq(&top(a, list), &top(b, list))
 }
 
 fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, members: &[Value]) -> AppResult<Value> {
@@ -1501,6 +1554,12 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         return Err(bad("Each edit has its own values; give values only with row_ids or filters"));
     }
     let p = properties(database);
+    // What `db_query` shows: relations into databases the caller cannot see are hidden and renamed. Read only
+    // when an edit has a precondition to resolve against it.
+    let expects =
+        a.get("edits").and_then(Value::as_array).is_some_and(|es| es.iter().any(|e| e.get("expect").is_some()));
+    let hidden = if expects { restricted_relations(ctx, w, me, p)? } else { HashSet::new() };
+    let visible = relation_properties(p, &hidden);
     let mut per_row = a
         .get("edits")
         .map(|v| -> AppResult<Vec<Value>> {
@@ -1538,7 +1597,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                         out["archiveChildren"] = json!(v);
                     }
                     if let Some(v) = e.get("expect") {
-                        out["expect"] = expect_for(p, v)?;
+                        out["expect"] = expect_for(&visible, &hidden, v)?;
                     }
                     Ok(out)
                 })
@@ -1625,13 +1684,10 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                 continue;
             };
             for x in expect {
-                let property = x["property"].as_str().and_then(|id| p.iter().find(|p| p["id"] == id));
-                let raw = property.and_then(|p| row["values"].get(p["id"].as_str().unwrap_or_default()));
-                let want = &x["value"];
-                let holds = same_cell(&shown(property, raw), want)
-                    || property
-                        .and_then(|p| value_for(p, want, members).ok())
-                        .is_some_and(|v| same_cell(&v, raw.unwrap_or(&Value::Null)));
+                let raw = row["values"].get(x["property"].as_str().unwrap_or_default()).unwrap_or(&Value::Null);
+                let list =
+                    ["multi_select", "person", "relation", "files"].contains(&x["type"].as_str().unwrap_or_default());
+                let holds = same_cell(raw, &x["value"], list);
                 if !holds {
                     return Err(fail(
                         "conflict",

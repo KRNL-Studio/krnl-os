@@ -158,11 +158,17 @@ impl Table {
     /// Whether its rows stay on this device: never in the change log, so never sent to another
     /// device, and never taken from one. The functions this device has scheduled are its own to run:
     /// a copy on a second device would run each of them twice. Who this device signs in as is its
-    /// own choice too: a row from another device must never change it.
+    /// own choice too: a row from another device must never change it. So are the dedupe keys `post`
+    /// has seen: they belong to the krnl-serve a connector posts to, and the messages they made travel
+    /// as messages.
     pub fn is_local(self) -> bool {
         matches!(
             self,
-            Table::ScheduledFunctions | Table::DatabaseImportChunks | Table::DatabaseImports | Table::DeviceSignIns
+            Table::ScheduledFunctions
+                | Table::DatabaseImportChunks
+                | Table::DatabaseImports
+                | Table::DeviceSignIns
+                | Table::AlertKeys
         )
     }
 

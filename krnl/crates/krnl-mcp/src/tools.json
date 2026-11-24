@@ -1257,7 +1257,7 @@
         },
         "expect": {
          "type": "object",
-         "description": "A precondition: property names (or ids) to the values the row must still hold, as db_query shows them (null or blank is empty). If any no longer holds, the whole update is refused with conflict and nothing is written."
+         "description": "A precondition: property names (or ids) to the values the row must still hold, as db_query shows them (null or blank is empty; a choice by its id, or a label only one choice has). If any no longer holds, the whole update is refused with conflict and nothing is written. A name no property has, a formula, rollup or other worked-out property, or an ambiguous choice is refused with bad_request; a relation to a database you cannot see with forbidden."
         }
        },
        "required": [
@@ -2029,7 +2029,7 @@
   },
   {
    "name": "template_install",
-   "description": "Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false). Built in: burn-tracker@v1. Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.",
+   "description": "Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false); a later built-in version over an earlier install upgrades it in place, keeping every id, row and rename (installed true, upgradedFrom). Built in: burn-tracker@v1, burn-tracker@v2 (burn-tracker is the latest). Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.",
    "action": "template_install",
    "aliases": [
     "atlas_template_install"
@@ -2039,7 +2039,7 @@
     "properties": {
      "template": {
       "type": "string",
-      "description": "A built-in template, e.g. burn-tracker@v1."
+      "description": "A built-in template, e.g. burn-tracker@v2."
      },
      "bundle": {
       "type": "object",
@@ -2195,7 +2195,7 @@
      "dedupe_key": {
       "type": "string",
       "maxLength": 200,
-      "description": "Posts once per workspace under this key: a retry with the same key posts nothing and answers { id, deduped: true } with the first message. Up to 200 characters."
+      "description": "Posts once per caller, channel and key: your retry into the same channel with the same key posts nothing and answers { id, deduped: true } with the first message (id null if it is gone). A key another caller used, or one used in another channel, never dedupes. Refused as a post would be where you can no longer post. Up to 200 characters."
      },
      "agent": {
       "type": "string",

@@ -86,7 +86,7 @@ macro_rules! search {
 mod access;
 mod agent_api;
 mod agent_sessions;
-mod alert_keys;
+pub(crate) mod alert_keys;
 mod board_comments;
 mod boards;
 mod chat;

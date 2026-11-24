@@ -787,6 +787,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             match m.name {
                 schema::normalize_text::NAME => schema::normalize_text::run(conn)?,
                 schema::normalize_text::SKIP_KEYS => ops::ignore_legacy_nul_keys(conn)?,
+                schema::alert_keys::SCOPED => schema::alert_keys::forget_journal(conn)?,
                 _ => {}
             }
             conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
