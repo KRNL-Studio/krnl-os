@@ -129,7 +129,7 @@ pub(super) fn ui_page_list(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult
     };
     let mut pages = vec![];
     for p in list_pages(ctx, r, me, &filter)? {
-        pages.push(page_summary(ctx, r, me, p.get())?);
+        pages.push(page_summary(ctx, r, me, p.get(), filter.include_archived)?);
     }
     Ok(plain(json!({ "pages": pages })))
 }

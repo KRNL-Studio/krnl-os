@@ -1996,22 +1996,40 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
     assert_eq!(replay["installed"], false);
 }
 
-// Round 15 P1-2: a pre-002 `burn-tracker@v1` install whose page was renamed to `renamed-burn` before
-// migration `002` backfilled `installKey = "renamed-burn"` still upgrades in place to `burn-tracker@v2`
-// (and replays on retry) without colliding with `burn-runway-gauge`.
+// Round 15/16 P1-1 & P1-2: a genuine Phase 2B (`907d129a`) `burn-tracker@v1` install whose template
+// record contains ONLY `{ id, databases, widgets }` (no `source`, `pages`, `digest`, `projectId`,
+// `folderId`) and whose page was renamed to `renamed-burn` before migration `002` backfilled
+// `installKey = "renamed-burn"` still:
+// 1. upgrades in place to `burn-tracker@v2` (and replays cleanly),
+// 2. reports canonical `installKey: "burn-tracker"` in `ui_page_list(install_key: "burn-tracker")` and
+//    `templateInstallKey: "burn-tracker"` on all 3 databases in `db_list` (so connector recovery never
+//    creates duplicate databases even if the widget is later archived).
 #[test]
 fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
     let f = Fixture::new("ui-template-renamed-pre002-burn");
     let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let page = v1["pages"][0]["id"].as_str().unwrap().to_owned();
     let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    let subscriptions = by_ref(&v1, "db_burn_subscriptions")["id"].as_str().unwrap().to_owned();
+    let widget = v1["widgets"][0]["id"].as_str().unwrap().to_owned();
     f.agent("ui_page_update", json!({ "page": page, "expected_version": 1, "slug": "renamed-burn" }));
+    // Rewrite `template` to the exact Phase 2B (`907d129a`) shape (`{ id, databases, widgets }` only)
+    // plus migration `002`'s backfill of `renamed-burn` into `installKey` and `template.installKey`.
+    let p2b_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "renamed-burn",
+        "databases": [
+            { "ref": "db_burn_expenses", "id": expenses },
+            { "ref": "db_burn_subscriptions", "id": subscriptions }
+        ],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": widget }]
+    });
     f.w.app
         .store
         .write(|w| {
             w.conn().execute(
-                "update uiPages set doc = json_set(doc, '$.installKey', 'renamed-burn', '$.template.installKey', 'renamed-burn') where id = ?1",
-                [&page],
+                "update uiPages set doc = json_set(doc, '$.installKey', 'renamed-burn', '$.template', json(?1)) where id = ?2",
+                (p2b_record.to_string(), &page),
             )?;
             Ok(())
         })
@@ -2020,9 +2038,21 @@ fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
     assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
     assert_eq!(up["pages"][0]["id"], page);
     assert_eq!(by_ref(&up, "db_burn_expenses")["id"], expenses);
+    let metered = by_ref(&up, "db_burn_metered")["id"].as_str().unwrap().to_owned();
     let replay = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(replay["installed"], false);
     assert_eq!(replay["pages"][0]["id"], page);
+    // Canonical `"burn-tracker"` key is returned by both `ui_page_list` and `db_list` on all 3 DBs.
+    let listed_pages =
+        f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }));
+    assert_eq!(listed_pages["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_pages["pages"][0]["_id"], page);
+    assert_eq!(listed_pages["pages"][0]["template"]["installKey"], "burn-tracker");
+    let listed_dbs = f.agent("db_list", json!({ "project": "KOB" }));
+    for db_id in [&expenses, &subscriptions, &metered] {
+        let entry = listed_dbs.as_array().unwrap().iter().find(|d| d["id"] == *db_id).unwrap();
+        assert_eq!(entry["templateInstallKey"], "burn-tracker");
+    }
 }
 
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
@@ -2280,7 +2310,12 @@ fn legacy_install_key_never_leaks_unviewable_or_cross_workspace_first_page_slug(
     f.w.ui("uiPages:remove", json!({ "pageId": p0 }));
     let owner_archived =
         f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "secret-sales" }));
-    assert_eq!(owner_archived["pages"].as_array().unwrap().len(), 2);
+    let archived_pages = owner_archived["pages"].as_array().unwrap();
+    assert_eq!(archived_pages.len(), 2);
+    // Round 16 P2: both the archived first page AND the live sibling keep `template.installKey: "secret-sales"`.
+    for p in archived_pages {
+        assert_eq!(p["template"]["installKey"], "secret-sales", "missing installKey on sibling: {p}");
+    }
     // Cross-workspace `template.pages[0]` forgery is never followed even for the owner.
     let other_ws = f.w.studio("Other");
     let other_page = f

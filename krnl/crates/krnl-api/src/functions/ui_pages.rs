@@ -872,7 +872,7 @@ pub(crate) fn find_page(ctx: &Ctx, r: &Read, me: &Doc, id_or_slug: &str, need: L
 /// A page's fields without its spec, for a listing. An embedded page is given its host doc's project and
 /// folder as they are now. Which template it came from is told only as far as the reader may see what that
 /// install made (ui_templates.rs `template_view`).
-pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResult<Value> {
+pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc, include_archived: bool) -> AppResult<Value> {
     let mut out = json!({});
     for k in [
         "_id",
@@ -908,7 +908,13 @@ pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResu
     }
     if let Some(t) = page.get("template").filter(|t| t.is_object()) {
         let mut view = super::ui_templates::template_view(ctx, r, me, t)?;
-        match super::ui_templates::page_install_key_for_viewer(ctx, r, me, page, truthy(page.get("archived")))? {
+        match super::ui_templates::page_install_key_for_viewer(
+            ctx,
+            r,
+            me,
+            page,
+            include_archived || truthy(page.get("archived")),
+        )? {
             Some(key) => view["installKey"] = json!(key),
             None => {
                 if let Some(obj) = view.as_object_mut() {
@@ -927,7 +933,7 @@ pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResu
 pub(crate) fn page_out(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResult<Value> {
     let ac = access(ctx, r, me);
     let spec = &page["spec"];
-    let mut out = page_summary(ctx, r, me, page)?;
+    let mut out = page_summary(ctx, r, me, page, false)?;
     out["spec"] = spec.clone();
     // Only the stored ones the spec's own widgets do not already answer, as the renderer looks them up.
     // Every one it names, so those past the cap are said to be left out, not dropped unsaid.
@@ -1227,7 +1233,7 @@ fn list_rpc(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let rows = list_pages(ctx, r, &me, &filter)?;
     let mut out = vec![];
     for p in rows {
-        let summary = page_summary(ctx, r, &me, p.get())?;
+        let summary = page_summary(ctx, r, &me, p.get(), filter.include_archived)?;
         out.push(p.map(|_| summary));
     }
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
