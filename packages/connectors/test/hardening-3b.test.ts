@@ -474,3 +474,27 @@ describe('sign-off R2: an ambiguous choice label', () => {
     }
   });
 });
+
+// Sign-off Round 3 P2-1: choice labels are keyed as krnl-serve's `option_ref` reads a label (trimmed at the
+// ends, any case), their inner spacing kept: "In progress" and "In  progress" are two choices, never one
+// ambiguous label; "Active" and " active " trim to one, so that label is left to krnl-serve, never guessed.
+describe('sign-off R3: choice labels keep their inner spacing', () => {
+  it('parseSchema and expectByIds resolve "In progress" exactly, and keep "Active" / " active " ambiguous', () => {
+    const schema = parseSchema(
+      {
+        properties: [
+          { id: 'title', name: 'Name', type: 'title' },
+          { id: 'stage', name: 'Stage', type: 'select', settings: { options: [{ id: 'o_one', name: 'In progress' }, { id: 'o_two', name: 'In  progress' }] } },
+          { id: 'phase', name: 'Phase', type: 'status', settings: { options: [{ id: 'o_a', name: 'Active' }, { id: 'o_b', name: ' active ' }] } },
+        ],
+        schemaHash: 'h1',
+      },
+      'subscriptions',
+    );
+    expect(schema.hash).toBe('h1');
+    expect([...schema.byId.get('stage')!.choices]).toEqual([['in progress', 'o_one'], ['in  progress', 'o_two']]);
+    expect(schema.byId.get('phase')!.choices.get('active')).toBeNull();
+    expect(expectByIds(schema, { Stage: ' In progress ', Phase: 'Active' })).toEqual({ stage: 'o_one', phase: 'Active' });
+    expect(expectByIds(schema, { Stage: 'IN  PROGRESS' })).toEqual({ stage: 'o_two' });
+  });
+});

@@ -288,7 +288,7 @@ describe('Round 3 #9, #10, #12, #14: whitespace binding, rollover zero-correctio
 
   it('invalidates cached db_schema immediately when the clock jumps backward (#12)', async () => {
     let capId = 'p_v1';
-    krnl.intercept = (action) => (action === 'db_schema' ? { status: 200, body: { result: { properties: [{ id: 'prop_sync_key', name: 'Sync key' }, { id: capId, name: 'Hard cap' }] } } } : undefined);
+    krnl.intercept = (action) => (action === 'db_schema' ? { status: 200, body: { result: { properties: [{ id: 'prop_sync_key', name: 'Sync key' }, { id: 'prop_mtd_spend', name: 'MTD spend' }, { id: capId, name: 'Hard cap' }] } } } : undefined);
     const writer = defineConnector<{}>({
       id: 'w',
       secrets: [],

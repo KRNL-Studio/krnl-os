@@ -228,9 +228,21 @@ fn once(values: &Args, p: &Value, key: &str) -> AppResult<()> {
     Ok(())
 }
 fn values_for(p: &[Value], input: Option<&Value>, members: &[Value], presets: bool) -> AppResult<Value> {
+    values_by(p, input, members, presets, false)
+}
+/// A property by its exact ID alone, never by a name: what `by_id: true` asks for, so a property renamed to
+/// another's (deleted) ID is never written in its place.
+fn by_exact_id<'a>(p: &'a [Value], id: &str) -> AppResult<&'a Value> {
+    p.iter().find(|x| field(x, "id") == id).ok_or_else(|| fail("not_found", format!("No property with the ID {id}")))
+}
+/// The `by_id` flag of a write: keys are property IDs only (default false: an ID or a name).
+fn by_id_flag(a: &Args) -> AppResult<bool> {
+    Ok(a.get("by_id").map(|v| yes_no(v, "by_id")).transpose()?.unwrap_or(false))
+}
+fn values_by(p: &[Value], input: Option<&Value>, members: &[Value], presets: bool, by_id: bool) -> AppResult<Value> {
     let mut values = Map::new();
     for (name, value) in object(input)? {
-        let property = property_for(p, Some(&json!(name)))?;
+        let property = if by_id { by_exact_id(p, name)? } else { property_for(p, Some(&json!(name)))? };
         once(&values, property, name)?;
         if automatic(&property["type"]) {
             return Err(bad(if presets {
@@ -994,8 +1006,9 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
                 view_shown(&view)
             })
             .collect();
-        let mut out =
-            json!({"id":id,"name":database["name"],"properties":props,"rowCount":database["rowCount"],"views":views});
+        // What db_rows_update's schema_hash is checked against: any property added, removed or changed since
+        // this read changes it.
+        let mut out = json!({"id":id,"name":database["name"],"properties":props,"rowCount":database["rowCount"],"views":views,"schemaHash":schema_hash(&database)});
         if let Some(c) = database.get("conversion").filter(|v| truthy(Some(v))) {
             let mut conversion = json!({"type":c["target"]["type"],"batch_id":c["batchId"],"cursor":c["cursor"]});
             if let Some(prop) = props.iter().find(|p| p["id"] == c["propertyId"]) {
@@ -1069,11 +1082,15 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
         } else {
             reference.map(str::to_owned)
         };
+        let by_id = by_id_flag(a)?;
         let rows =
-            json!(rows.iter().map(|v| values_for(p, Some(v), &members, false)).collect::<AppResult<Vec<_>>>()?);
+            json!(rows.iter().map(|v| values_by(p, Some(v), &members, false, by_id)).collect::<AppResult<Vec<_>>>()?);
         let key_property = a
             .get("key_property")
-            .map(|v| property_for(p, Some(v)).map(|p| p["id"].as_str().unwrap_or_default()))
+            .map(|v| {
+                let found = if by_id { by_exact_id(p, text(Some(v), "Property")?) } else { property_for(p, Some(v)) };
+                found.map(|p| p["id"].as_str().unwrap_or_default())
+            })
             .transpose()?;
         let batch_id = a.get("batch_id").map(|v| text(Some(v), "Batch ID").map(str::to_owned)).transpose()?;
         let added = add_for(
@@ -1340,6 +1357,10 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
     }
     rows_update(ctx, writing(w)?, me, &database, a, &members)
 }
+/// A database's schema as `db_schema` answers it (`schemaHash`) and `db_rows_update` checks it (`schema_hash`).
+fn schema_hash(database: &Value) -> String {
+    sha256(&stable_serialize(&database["properties"]))
+}
 fn writing<'a, 'c>(w: Option<&'a Write<'c>>) -> AppResult<&'a Write<'c>> {
     w.ok_or_else(|| AppError::Internal(anyhow::anyhow!("a database write needs a write transaction")))
 }
@@ -1452,14 +1473,22 @@ fn row_page(
 /// property worked out rather than stored (formula, rollup, created or edited time or by, unique id), and a
 /// choice no option, or more than one, answers to (`bad_request`). The value is the one `db_query` showed:
 /// a choice's label (when exactly one choice has it) or id, a date as `{ "start": … }`, a number as a number.
-fn expect_for(visible: &[Value], hidden: &HashSet<String>, v: &Value) -> AppResult<Value> {
+///
+/// With `by_id`, each key is a property ID and only that: never a name, so a property renamed to another's
+/// (deleted) ID is never the one checked.
+fn expect_for(visible: &[Value], hidden: &HashSet<String>, v: &Value, by_id: bool) -> AppResult<Value> {
     let o = v.as_object().ok_or_else(|| bad("expect is an object of property names to the values they hold"))?;
     if o.len() > 50 {
         return Err(bad("expect names up to 50 properties"));
     }
     let mut out = Vec::with_capacity(o.len());
     for (name, value) in o {
-        let property = find_ref(visible, name, "id", "property", "db_schema", "")?.ok_or_else(|| {
+        let found = if by_id {
+            visible.iter().find(|x| field(x, "id") == name.as_str())
+        } else {
+            find_ref(visible, name, "id", "property", "db_schema", "")?
+        };
+        let property = found.ok_or_else(|| {
             bad(format!(
                 "expect names {name}, which is no property of this database (renamed or removed?). Read db_schema and send what it names; nothing was updated."
             ))
@@ -1532,6 +1561,8 @@ fn same_cell(a: &Value, b: &Value, list: bool) -> bool {
 
 fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, members: &[Value]) -> AppResult<Value> {
     let dry_run = a.get("dry_run").map(|v| yes_no(v, "dry_run")).transpose()?.unwrap_or(false);
+    let by_id = by_id_flag(a)?;
+    let wanted_schema = a.get("schema_hash").map(|v| text(Some(v), "schema_hash")).transpose()?;
     if dry_run && a.contains_key("confirmation") {
         return Err(bad("dry_run previews and confirmation applies; give one of them"));
     }
@@ -1581,7 +1612,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                         return Err(bad("archive_children goes with archived: true. Restore each sub-item by its ID."));
                     }
                     let values = if e.contains_key("values") {
-                        values_for(p, e.get("values"), members, false)?
+                        values_by(p, e.get("values"), members, false, by_id)?
                     } else {
                         json!({})
                     };
@@ -1597,7 +1628,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                         out["archiveChildren"] = json!(v);
                     }
                     if let Some(v) = e.get("expect") {
-                        out["expect"] = expect_for(&visible, &hidden, v)?;
+                        out["expect"] = expect_for(&visible, &hidden, v, by_id)?;
                     }
                     Ok(out)
                 })
@@ -1612,7 +1643,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         }
     }
     let common =
-        if per_row.is_some() { None } else { Some(resolve(&values_for(p, a.get("values"), members, false)?)?) };
+        if per_row.is_some() { None } else { Some(resolve(&values_by(p, a.get("values"), members, false, by_id)?)?) };
     let ids = if let Some(edits) = &per_row {
         Some(edits.iter().map(|e| e["id"].clone()).collect::<Vec<_>>())
     } else {
@@ -1730,7 +1761,21 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
     if let Some(v) = a.get("batch_id") {
         signature.insert("batchId".into(), v.clone());
     }
+    if let Some(v) = wanted_schema {
+        signature.insert("schemaHash".into(), json!(v));
+    }
     let signature = sha256(&stable_serialize(&json!(signature)));
+    // The schema the caller read (db_schema's schemaHash), checked in this write before any row is: a property
+    // added, removed or changed since — one an `expect` could not name when it was read — refuses the update.
+    if let Some(wanted) = wanted_schema {
+        let now = w.get(Table::Databases, database_id)?.map(Value::Object).unwrap_or_else(|| database.clone());
+        if schema_hash(&now) != wanted {
+            return Err(fail(
+                "conflict",
+                "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry.",
+            ));
+        }
+    }
     let lookup = |ids: &[Value]| {
         database_rows_for(
             w,

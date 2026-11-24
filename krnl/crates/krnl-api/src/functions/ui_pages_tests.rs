@@ -1906,3 +1906,113 @@ fn a_burn_tracker_upgrade_keeps_and_answers_the_properties_it_adopted() {
     let gone = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert!(by_ref(&gone, "db_burn_subscriptions").get("adoptedProperties").is_none(), "{gone}");
 }
+
+// Round 3 P1-1: `by_id: true` names every property by its exact ID, never by a name. A property deleted and
+// another renamed to its ID (while a caller's schema is stale) is not found, never written in its place.
+#[test]
+fn by_id_writes_never_fall_back_to_a_property_renamed_to_a_deleted_id() {
+    let f = Fixture::new("rows-by-id");
+    let (db, id, _) = subscription(&f);
+    f.agent("db_rows_update", json!({ "database": db, "edits": [{ "id": id, "values": { "s_owner": "rohit" } }] }));
+    // The person removes Notes, then renames Owner to Notes' old ID.
+    f.agent("db_property_remove", json!({ "database": db, "property_id": "s_notes" }));
+    f.agent("db_property_update", json!({ "database": db, "property_id": "s_owner", "name": "s_notes" }));
+    let call = |action: &str, a: Value| f.w.call(&f.key, BOT, action, a).map_err(code_and_message);
+    let gone = ("not_found".to_owned(), "No property with the ID s_notes".to_owned());
+    let add = json!({ "database": db, "by_id": true, "key_property": "s_sync_key",
+                      "rows": [{ "s_sync_key": "figma", "s_notes": "from the sidecar" }] });
+    assert_eq!(call("db_rows_add", add).unwrap_err(), gone);
+    let keyed = json!({ "database": db, "by_id": true, "key_property": "s_notes", "rows": [{ "s_sync_key": "x" }] });
+    assert_eq!(call("db_rows_add", keyed).unwrap_err(), gone);
+    let edit =
+        json!({ "database": db, "by_id": true, "edits": [{ "id": id, "values": { "s_notes": "from the sidecar" } }] });
+    assert_eq!(call("db_rows_update", edit).unwrap_err(), gone);
+    let expect = json!({ "database": db, "by_id": true,
+                         "edits": [{ "id": id, "values": { "s_cost": 1 }, "expect": { "s_notes": null } }] });
+    let (code, message) = call("db_rows_update", expect).unwrap_err();
+    assert_eq!(code, "bad_request", "{message}");
+    // Owner, now called s_notes, is untouched; without by_id the name would have been found.
+    let row = &f.agent("db_query", json!({ "database": db }))["rows"][0]["values"];
+    assert_eq!(row["s_notes"], json!("rohit"));
+    // By exact IDs that exist, the same calls land; by_id must be true or false.
+    let ok = json!({ "database": db, "by_id": true, "key_property": "s_sync_key", "rows": [{ "s_sync_key": "figma", "s_cost": 3900 }] });
+    assert_eq!(call("db_rows_add", ok).unwrap()["updated"], json!(1));
+    let ok = json!({ "database": db, "by_id": true, "edits": [{ "id": id, "values": { "s_cost": 4000 }, "expect": { "s_cost": 3900 } }] });
+    assert_eq!(call("db_rows_update", ok).unwrap()["updated"], json!(1));
+    let odd = json!({ "database": db, "by_id": "yes", "rows": [{ "s_sync_key": "y" }] });
+    assert_eq!(call("db_rows_add", odd).unwrap_err().0, "bad_request");
+    assert_eq!(f.agent("db_query", json!({ "database": db }))["rows"][0]["values"]["s_notes"], json!("rohit"));
+}
+
+// Round 3 P1-1: a hidden relation's ID under by_id is still refused forbidden, before any cell is read.
+#[test]
+fn by_id_expect_on_a_hidden_relation_is_forbidden() {
+    let f = Fixture::new("rows-by-id-hidden");
+    let (db, id, _) = subscription(&f);
+    let vendors =
+        f.agent("db_create", json!({ "name": "Vendors", "project": "KOB" }))["id"].as_str().unwrap().to_owned();
+    f.agent(
+        "db_property_add",
+        json!({ "database": db, "property": { "id": "s_vendor", "name": "Vendor", "type": "relation",
+        "settings": { "relation": { "databaseId": vendors } } } }),
+    );
+    let folder = owners_folder(&f, "Finance only");
+    f.w.patch(Table::Databases, &vendors, json!({ "folderId": folder }));
+    let edit = json!({ "id": id, "values": { "s_cost": 1 }, "expect": { "s_vendor": null } });
+    let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "by_id": true, "edits": [edit] }));
+    assert_eq!(code_and_message(e.unwrap_err()).0, "forbidden");
+}
+
+// Round 3 P1-3: db_schema's schemaHash, given back as schema_hash, refuses an update (409, nothing written) once
+// the schema changed since the read — a column added meanwhile that an `expect` could not name.
+#[test]
+fn a_stale_schema_hash_refuses_the_update_and_writes_nothing() {
+    let f = Fixture::new("rows-schema-hash");
+    let (db, id, _) = subscription(&f);
+    let read = f.agent("db_schema", json!({ "database": db }));
+    let hash = read["schemaHash"].as_str().unwrap().to_owned();
+    assert_eq!(hash.len(), 64);
+    // Reading again changes nothing; a row written changes nothing either.
+    f.agent("db_rows_update", json!({ "database": db, "edits": [{ "id": id, "values": { "s_cost": 3850 } }] }));
+    assert_eq!(f.agent("db_schema", json!({ "database": db }))["schemaHash"], json!(hash));
+    f.agent("db_property_add", json!({ "database": db, "property": { "name": "Flag", "type": "text" } }));
+    let before = f.agent("db_query", json!({ "database": db }))["rows"][0]["values"].clone();
+    let edit = json!({ "id": id, "values": { "s_cost": 3900 }, "expect": { "s_status": "Active" } });
+    let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "schema_hash": hash, "edits": [edit] }));
+    let (code, message) = code_and_message(e.unwrap_err());
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        (
+            "conflict",
+            "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry."
+        )
+    );
+    assert_eq!(f.agent("db_query", json!({ "database": db }))["rows"][0]["values"], before);
+    let fresh = f.agent("db_schema", json!({ "database": db }))["schemaHash"].clone();
+    assert_ne!(fresh, json!(hash));
+    let edit = json!({ "id": id, "values": { "s_cost": 3900 }, "expect": { "s_status": "Active" } });
+    let r = f.agent("db_rows_update", json!({ "database": db, "schema_hash": fresh, "edits": [edit] }));
+    assert_eq!(r["updated"], json!(1));
+    let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "schema_hash": 1, "edits": [] }));
+    assert_eq!(code_and_message(e.unwrap_err()).0, "bad_request");
+}
+
+// Round 3 P2-1: a choice label is matched trimmed and in any case, its spacing inside kept: "In progress" is
+// not "In  progress", and "Active" is not " active " (option names are compared as they are stored).
+#[test]
+fn choice_labels_keep_their_inner_spacing() {
+    let f = Fixture::new("rows-choice-spacing");
+    let (db, id, _) = subscription(&f);
+    f.agent(
+        "db_property_add",
+        json!({ "database": db, "property": { "id": "s_stage", "name": "Stage", "type": "select", "settings": { "options": [
+        { "id": "o_one", "name": "In progress", "color": "#3b82f6" }, { "id": "o_two", "name": "In  progress", "color": "#3b82f6" },
+        { "id": "o_a", "name": "Active", "color": "#3b82f6" }, { "id": "o_b", "name": "ACTIVE", "color": "#3b82f6" }] } } }),
+    );
+    f.agent("db_rows_update", json!({ "database": db, "edits": [{ "id": id, "values": { "s_stage": "o_one" } }] }));
+    let edit = json!({ "id": id, "values": { "s_cost": 1 }, "expect": { "s_stage": " in progress " } });
+    assert_eq!(f.agent("db_rows_update", json!({ "database": db, "edits": [edit] }))["updated"], json!(1));
+    let edit = json!({ "id": id, "values": { "s_cost": 2 }, "expect": { "s_stage": "Active" } });
+    let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "edits": [edit] }));
+    assert_eq!(code_and_message(e.unwrap_err()).0, "bad_request");
+}

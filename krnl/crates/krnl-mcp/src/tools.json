@@ -1079,6 +1079,10 @@
      "batch_id": {
       "type": "string"
      },
+     "by_id": {
+      "type": "boolean",
+      "description": "true: every row key and key_property is a property ID from db_schema, and only that (never a name); one no property has is refused with not_found."
+     },
      "agent": {
       "type": "string",
       "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
@@ -1097,6 +1101,7 @@
     "template",
     "key_property",
     "batch_id",
+    "by_id",
     "agent"
    ]
   },
@@ -1274,6 +1279,14 @@
      "batch_id": {
       "type": "string"
      },
+     "by_id": {
+      "type": "boolean",
+      "description": "true: every values and expect key is a property ID from db_schema, and only that (never a name). A values key no property has is refused with not_found, an expect key with bad_request."
+     },
+     "schema_hash": {
+      "type": "string",
+      "description": "The schemaHash db_schema gave: if the properties changed since (one added, removed or changed), the update is refused with conflict and nothing is written."
+     },
      "agent": {
       "type": "string",
       "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
@@ -1299,6 +1312,8 @@
     "dry_run",
     "confirmation",
     "batch_id",
+    "by_id",
+    "schema_hash",
     "agent"
    ]
   },

@@ -14,9 +14,14 @@
 //   burn-tracker@v1 as it first shipped (Expenses "Item" and Subscriptions "Service" only), and v2
 //   over v1 in place (ids and a person's names kept).
 //
+// Writes take `by_id: true` (keys are property ids only, never names), `db_schema` answers a
+// `schemaHash` that `db_rows_update` checks as `schema_hash`, and `ui_page_list` tells an install's
+// surviving databases on its page (`template`), as krnl-serve does.
+//
 // `post` dedupes per caller, channel and key: krnl-serve's target contract, narrower than what it
 // shipped in ad98eced (per workspace and key), so the sidecar is never shown more dedupe than it gets.
 
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -218,6 +223,8 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
   let seq = 0;
   /** Template slug → installed. */
   const installed = new Set<string>(fresh ? [] : ['burn-tracker@v1', 'burn-tracker@v2']);
+  /** Where the burn tracker's install (its page) is, and the template its record names now. */
+  let install: { project?: string; template: string } | null = fresh ? null : { project: 'Finance', template: 'burn-tracker@v2' };
   const databases = fresh ? new Map<string, MockDatabase>() : squaredDatabases();
   const projects = new Set<string>(['Finance']);
   const channels = new Set<string>(fresh ? ['/#general', 'Finance/#general'] : ['/#general', 'Finance/#general', 'Finance/#burn-alerts']);
@@ -225,6 +232,18 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
   const idOf = (t: Target) => live().find(([, d]) => d.ref === REF_OF[t])?.[0] ?? live().find(([, d]) => TARGET_NAMES[t].includes(d.name.toLowerCase()))?.[0];
   /** krnl-serve's `property_for`: by id first, else by name (any case). */
   const propertyIn = (db: MockDatabase, n: string) => db.properties.find((x) => x.id === n) ?? db.properties.find((x) => x.name.toLowerCase() === n.toLowerCase());
+  /** With `by_id: true`, krnl-serve's `by_exact_id`: the property of that id, never one of that name. */
+  const propertyBy = (db: MockDatabase, n: string, byId: boolean) => (byId ? db.properties.find((x) => x.id === n) : propertyIn(db, n));
+  /** krnl-serve's `schema_hash`: any property added, removed or changed changes it. */
+  const schemaHash = (db: MockDatabase) => createHash('sha256').update(JSON.stringify(db.properties)).digest('hex');
+  /** What template_install answers of `template`'s databases still here, as krnl-serve's `template_view`. */
+  const surviving = (template: TemplateDb[]) =>
+    template.flatMap((d) => {
+      const have = live().find(([, x]) => x.ref === d.ref);
+      if (!have) return [];
+      const adopted = Object.fromEntries(Object.entries(have[1].adopted ?? {}).filter(([, id]) => have[1].properties.some((x) => x.id === id)));
+      return [{ ref: d.ref, id: have[0], name: have[1].name, properties: have[1].properties.map((x) => ({ id: x.id, name: x.name, type: x.type })), ...(Object.keys(adopted).length ? { adoptedProperties: adopted } : {}) }];
+    });
 
   const addProperty = (db: MockDatabase, name: string, type: string): MockProperty | null => {
     if (!name.trim() || db.properties.some((x) => x.name.toLowerCase() === name.toLowerCase())) return null;
@@ -301,7 +320,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
     switch (action) {
       case 'db_schema': {
         if (!db) return needDb();
-        return ok({ id: a.database, name: db.name, properties: db.properties.map((x) => ({ ...x })), rowCount: db.rows.length, views: [] });
+        return ok({ id: a.database, name: db.name, properties: db.properties.map((x) => ({ ...x })), rowCount: db.rows.length, views: [], schemaHash: schemaHash(db) });
       }
       case 'template_install': {
         const slug = String(a.template ?? '');
@@ -353,14 +372,18 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
           }
           for (const plan of plans) plan();
           installed.add(slug);
+          install = { project: (a.project as string | undefined) ?? install?.project, template: slug };
         }
-        const listed = template.flatMap((d) => {
-          const have = live().find(([, x]) => x.ref === d.ref);
-          if (!have) return [];
-          const adopted = Object.fromEntries(Object.entries(have[1].adopted ?? {}).filter(([, id]) => have[1].properties.some((x) => x.id === id)));
-          return [{ ref: d.ref, id: have[0], name: have[1].name, properties: have[1].properties.map((x) => ({ ...x })), ...(Object.keys(adopted).length ? { adoptedProperties: adopted } : {}) }];
-        });
-        return ok({ installed: !was, template: slug, source: 'built-in', pages: [], databases: listed, widgets: [] });
+        return ok({ installed: !was, template: slug, source: 'built-in', pages: [], databases: surviving(template), widgets: [] });
+      }
+      case 'ui_page_list': {
+        const bad = only('ui_page_list', a, ['project', 'pinned', 'doc']);
+        if (bad) return bad;
+        if (!projectOk(a)) return fail(404, 'not_found', `No project "${String(a.project)}"`);
+        // The install's page, with what it made that is still here (krnl-serve's `page_summary`).
+        if (!install || (a.project !== undefined && a.project !== install.project)) return ok({ pages: [] });
+        const page = { _id: 'page_burn', slug: 'burn-tracker', title: 'Burn tracker', ...(install.project ? { projectId: `prj_${install.project}` } : {}) };
+        return ok({ pages: [{ ...page, template: { id: install.template, source: 'built-in', databases: surviving(TEMPLATES[install.template]!), widgets: [], pages: [] } }] });
       }
       case 'project_add': {
         const name = String(a.name ?? '').trim();
@@ -381,12 +404,24 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         databases.set(id, { name: String(a.name), project: a.project as string | undefined, properties: props.map((x, i) => p(i === 0 ? 'title' : `p_${++seq}`, x.name, x.type)), rows: [] });
         return ok({ id });
       }
+      case 'db_update': {
+        if (!db) return needDb();
+        const bad = only('db_update', a, ['database', 'name', 'icon', 'description']);
+        if (bad) return bad;
+        if (typeof a.name === 'string') {
+          if (!a.name.trim()) return fail(400, 'bad_request', 'Name must be text');
+          db.name = a.name;
+        }
+        return ok({ id: a.database, name: db.name, icon: null });
+      }
       case 'db_property_add': {
         if (!db) return needDb();
-        const prop = a.property as { name?: unknown; type?: unknown } | undefined;
+        const prop = a.property as { name?: unknown; type?: unknown; settings?: MockProperty['settings'] } | undefined;
         if (!prop || typeof prop.name !== 'string' || typeof prop.type !== 'string') return fail(400, 'bad_request', 'Invalid or duplicate property');
         const made = addProperty(db, prop.name, prop.type);
         if (!made) return fail(400, 'bad_request', 'Invalid or duplicate property');
+        // A select's options as given ({ id, name, color }), as krnl-serve keeps them.
+        if (Array.isArray(prop.settings?.options)) made.settings = { options: prop.settings.options.map((o) => ({ ...o })) };
         return ok({ ...made });
       }
       case 'db_property_update':
@@ -417,9 +452,12 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         if (!db) return needDb();
         const rows = a.rows as Record<string, unknown>[];
         if (!Array.isArray(rows) || rows.length > 500) return fail(400, 'bad_request', 'Add up to 500 rows');
-        const byName = (n: string) => propertyIn(db, n);
-        for (const values of rows) for (const n of Object.keys(values)) if (!byName(n)) return fail(404, 'not_found', `No property ${n}`);
+        if (a.by_id !== undefined && typeof a.by_id !== 'boolean') return fail(400, 'bad_request', 'by_id must be true or false');
+        const byId = a.by_id === true;
+        const byName = (n: string) => propertyBy(db, n, byId);
+        for (const values of rows) for (const n of Object.keys(values)) if (!byName(n)) return fail(404, 'not_found', byId ? `No property with the ID ${n}` : `No property ${n}`);
         const keyProp = a.key_property === undefined ? undefined : byName(String(a.key_property));
+        if (byId && a.key_property !== undefined && !keyProp) return fail(404, 'not_found', `No property with the ID ${String(a.key_property)}`);
         if (a.key_property !== undefined && (!keyProp || keyProp.type !== 'text')) return fail(400, 'bad_request', 'Invalid key property');
         let added = 0;
         const ids: string[] = [];
@@ -449,14 +487,26 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
           if (e.expect !== undefined && (!e.expect || typeof e.expect !== 'object' || Array.isArray(e.expect))) return fail(400, 'bad_request', 'expect is an object of property names to the values they hold');
           if (e.expect && Object.keys(e.expect).length > 50) return fail(400, 'bad_request', 'expect names up to 50 properties');
         }
+        if (a.by_id !== undefined && typeof a.by_id !== 'boolean') return fail(400, 'bad_request', 'by_id must be true or false');
+        if (a.schema_hash !== undefined && typeof a.schema_hash !== 'string') return fail(400, 'bad_request', 'schema_hash must be text');
+        const byId = a.by_id === true;
+        // Values by property id or name, as krnl-serve's `values_for` takes them (by id only with by_id).
+        for (const e of edits) for (const n of Object.keys(e.values ?? {})) if (!propertyBy(db, n, byId)) return fail(404, 'not_found', byId ? `No property with the ID ${n}` : `No property ${n}`);
+        for (const e of edits) {
+          for (const name of Object.keys((e.expect ?? {}) as Record<string, unknown>)) {
+            if (!propertyBy(db, name, byId)) return fail(400, 'bad_request', `expect names ${name}, which is no property of this database (renamed or removed?). Read db_schema and send what it names; nothing was updated.`);
+          }
+        }
+        // The schema the caller read, checked before any row is written.
+        if (a.schema_hash !== undefined && a.schema_hash !== schemaHash(db)) {
+          return fail(409, 'conflict', "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry.");
+        }
         const rows = edits.map((e) => db.rows.find((r) => r.id === e.id));
         if (rows.some((r) => !r)) return fail(404, 'not_found', 'A row is unavailable in this database');
-        // Values by property id or name, as krnl-serve's `values_for` takes them.
-        for (const e of edits) for (const n of Object.keys(e.values ?? {})) if (!propertyIn(db, n)) return fail(404, 'not_found', `No property ${n}`);
         // Every expect is checked before anything is written; one that no longer holds refuses the whole update.
         for (const [i, e] of edits.entries()) {
           for (const [name, want] of Object.entries((e.expect ?? {}) as Record<string, unknown>)) {
-            const prop = propertyIn(db, name);
+            const prop = propertyBy(db, name, byId);
             // krnl-serve's target contract: a precondition on a property it cannot resolve is refused, not read as empty.
             if (!prop) return fail(400, 'bad_request', `expect names ${name}, which is not a property of this database. db_schema lists them.`);
             // A choice by a label several choices have is refused (krnl-serve's `option_ref`), never read as one of them.
@@ -480,7 +530,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         }
         edits.forEach((e, i) => {
           for (const [n, v] of Object.entries(e.values ?? {})) {
-            const prop = propertyIn(db, n)!;
+            const prop = propertyBy(db, n, byId)!;
             rows[i]!.values[prop.name] = stored(prop, v);
           }
         });

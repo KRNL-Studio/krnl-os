@@ -317,3 +317,39 @@ describe('#11 lakh and crore before a suffix currency', () => {
     expect(findAmounts('Total 500 INR')).toMatchObject([{ amount: 500, currency: 'INR' }]);
   });
 });
+
+// Sign-off Round 3 P1-3: Decision absent at Gmail's final read (so expected empty and left out of `expect`),
+// then added and set to Cancel before the write. The update carries the schema's hash: krnl-serve refuses it
+// (409, nothing written), the schema is read again, and the read again drops the subscription as cancelled.
+describe('sign-off R3: Decision added and set to Cancel after the final read', () => {
+  it('schema_hash refuses the update, nothing written; read again, the cancelled row is skipped', async () => {
+    gmail.add(vercel);
+    const db = krnl.databases.get(krnl.idOf('subscriptions')!)!;
+    db.properties = db.properties.filter((x) => x.name !== 'Decision');
+    const row = krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel', Status: 'Active', Amount: 18 });
+    let cancelled = false;
+    krnl.intercept = (action) => {
+      if (action === 'db_rows_update' && !cancelled) {
+        cancelled = true;
+        db.properties.push({ id: 'p_decision_again', name: 'Decision', type: 'text' });
+        row.values.Decision = 'Cancel';
+      }
+      return undefined;
+    };
+    const { sidecar, logs } = await open(new ManualClock('2026-11-20T06:00:00Z'));
+    expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
+    expect(updates()).toHaveLength(1);
+    const sent = updates()[0]!.args;
+    expect(sent).toMatchObject({ by_id: true, schema_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect((sent.edits as Array<{ expect: Record<string, unknown> }>)[0]!.expect).not.toHaveProperty('Decision');
+    expect(row.values).toMatchObject({ Amount: 18, Decision: 'Cancel' });
+    expect(row.values).not.toHaveProperty('Last charged');
+    expect(row.values).not.toHaveProperty('Renews on');
+    // The schema was read again after the conflict: the read again saw Decision.
+    const schemaReads = krnl.calls.map((c) => c.action).lastIndexOf('db_schema');
+    expect(schemaReads).toBeGreaterThan(krnl.calls.findIndex((c) => c.action === 'db_rows_update'));
+    expect(logs.join('\n')).toContain('Skipped subscription updates that no longer hold');
+    expect(logs.join('\n')).toContain('cancelled');
+    await sidecar.close();
+  });
+});

@@ -633,8 +633,10 @@ describe('#12 user-owned column protection fails closed and refreshes', () => {
   });
 
   it('reads the schema again after 60s, and after a failed write', async () => {
+    // The schema lists every column the stand-in has that is written (MTD spend): one it left out would be added,
+    // found there already, and — still missing from a schema read again — fail the write closed (Round 3 P1-2).
     let capId = 'p_cap_v1';
-    krnl.intercept = (action) => (action === 'db_schema' ? { status: 200, body: { result: { properties: [{ id: 'prop_sync_key', name: 'Sync key' }, { id: capId, name: 'Hard cap' }] } } } : undefined);
+    krnl.intercept = (action) => (action === 'db_schema' ? { status: 200, body: { result: { properties: [{ id: 'prop_sync_key', name: 'Sync key' }, { id: 'prop_mtd_spend', name: 'MTD spend' }, { id: capId, name: 'Hard cap' }] } } } : undefined);
     const clock = new ManualClock(T0);
     const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock, connectors: { writer: {} }, registry: custom(writer({ p_cap_v2: 1, 'MTD spend': 2 })) });
     // Columns are sent by property id where known: named here as the database calls them.
