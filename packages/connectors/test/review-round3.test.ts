@@ -265,7 +265,7 @@ describe('Round 3 #9, #10, #12, #14: whitespace binding, rollover zero-correctio
     krnl.intercept = (action, args) =>
       action === 'db_rows_add' &&
       args.database === 'db_metered' &&
-      String((args.rows as Record<string, unknown>[])[0]?.['Sync key']).endsWith('2026-11') &&
+      String((args.rows as Record<string, unknown>[])[0]?.prop_sync_key).endsWith('2026-11') &&
       failNovSummary
         ? { status: 400, body: { error: { code: 'invalid', message: 'fail' } } }
         : undefined;
@@ -288,7 +288,7 @@ describe('Round 3 #9, #10, #12, #14: whitespace binding, rollover zero-correctio
 
   it('invalidates cached db_schema immediately when the clock jumps backward (#12)', async () => {
     let capId = 'p_v1';
-    krnl.intercept = (action) => (action === 'db_schema' ? { status: 200, body: { result: { properties: [{ id: 'p_key', name: 'Sync key' }, { id: capId, name: 'Hard cap' }] } } } : undefined);
+    krnl.intercept = (action) => (action === 'db_schema' ? { status: 200, body: { result: { properties: [{ id: 'prop_sync_key', name: 'Sync key' }, { id: capId, name: 'Hard cap' }] } } } : undefined);
     const writer = defineConnector<{}>({
       id: 'w',
       secrets: [],

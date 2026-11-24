@@ -29,7 +29,7 @@
 //   (`untracked:<sha256(id)[:16]>`); a subscription row is never created.
 
 import { createHash } from 'node:crypto';
-import { defineConnector, type Cell, type Connector, type Row, type SyncContext } from '../sdk.js';
+import { defineConnector, type Cell, type Connector, type ExpectValue, type Row, type SyncContext } from '../sdk.js';
 import { addDays, dayOfCell, daysInMonth, isDay } from '../runtime/dates.js';
 import { GOOGLE_SCOPES, GOOGLE_SECRETS, GOOGLE_TOKEN_HOST, GoogleTokenSource, googleFetch, jsonOf, type TokenRequest } from '../runtime/google-oauth.js';
 import { bodyText, domainMatches, parseFrom, parseReceipt, type BillingCycle, type ParsedReceipt } from './gmail-parsers.js';
@@ -667,6 +667,25 @@ export function confirmLinks(links: readonly LedgerLink[], fresh: readonly Row[]
   return { ok, lost };
 }
 
+/**
+ * A cell as `query` read it, as a precondition: a value or a date (`{ start, end }`) as it is,
+ * anything else (a shape no column the sidecar expects on holds) as null, which cannot match it,
+ * so the write is a conflict and nothing is written.
+ */
+export function asExpected(v: unknown): ExpectValue {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) return v;
+  if (Array.isArray(v)) return v.every((x) => typeof x === 'string') ? (v as string[]) : null;
+  if (typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    const end = o.end;
+    if (typeof o.start === 'string' && Object.keys(o).every((k) => k === 'start' || k === 'end') && (end === undefined || end === null || typeof end === 'string')) {
+      return end === undefined ? { start: o.start } : { start: o.start, end };
+    }
+  }
+  return null;
+}
+
 /** Attempts at a subscription update whose row changed under it, the first included. */
 const UPDATE_ATTEMPTS = 2;
 
@@ -689,7 +708,15 @@ async function updateSubscriptions(ctx: SyncContext<GmailConfig>, planned: Subsc
         const values = { ...u.values };
         // Billing is filled only while it is empty: one a person set meanwhile stays theirs.
         if ('Billing' in values && text(row.Billing)) delete values.Billing;
-        const expect: Record<string, Cell> = { Name: (row.Name ?? null) as Cell, 'Sync key': (row['Sync key'] ?? null) as Cell, 'Last charged': (row['Last charged'] ?? null) as Cell };
+        // Status and Decision too: a person cancelling it after the read refuses the write
+        // (`conflict`), and the read again drops it (`stillValid`: cancelled).
+        const expect: Record<string, ExpectValue> = {
+          Name: asExpected(row.Name),
+          'Sync key': asExpected(row['Sync key']),
+          'Last charged': asExpected(row['Last charged']),
+          Status: asExpected(row.Status),
+          Decision: asExpected(row.Decision),
+        };
         if ('Billing' in values) expect.Billing = null;
         return { id: u.id, values, expect };
       }),

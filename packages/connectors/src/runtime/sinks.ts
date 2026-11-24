@@ -9,6 +9,8 @@
 // a person has edited may lack some: a column a connector writes that the database lacks is added
 // again (`db_property_add`, typed from its values), and a target database that is gone is found
 // (`db_list`) or made (`db_create`). Updates carry `expect` (by property id), checked by krnl-serve.
+// Writes name every column by its property id too, so a rename between reading the schema and
+// writing (another column now going by the name a connector writes) never redirects a value.
 
 import type { Alert, Cell, Row, RowQuery } from '../sdk.js';
 import { KrnlError, type KrnlClient } from './krnl-client.js';
@@ -66,6 +68,14 @@ const QUERY_MAX = 10_000;
 /** Target name (`expenses`, `metered`, `subscriptions`) → database id. */
 export type Bindings = Record<string, string>;
 
+/**
+ * By target, the template's property ids that an upgrade found as other properties of the database
+ * (same name and type, e.g. a `Sync key` a person added to burn-tracker@v1), to the ids those have:
+ * `template_install` answers with them (`adoptedProperties`), so a column found that way is still
+ * found by id after a person renames it.
+ */
+export type AdoptedProperties = Record<string, Record<string, string>>;
+
 /** The template the sidecar installs and binds: the one place its slug is named. */
 export const BURN_TRACKER_TEMPLATE = 'burn-tracker@v2';
 /** The databases the burn tracker makes, by target, with the names they may go by (a fallback: they are bound by `ref`). */
@@ -107,6 +117,8 @@ export interface SinkOptions {
   now?: () => number;
   /** How long a target's schema is trusted before it is read again. Default 60s. */
   schemaTtlMs?: number;
+  /** Template property ids an upgrade adopted, by target (see `resolveInstall`). */
+  adoptedProperties?: AdoptedProperties;
 }
 
 export class SchemaError extends Error {
@@ -121,8 +133,11 @@ export interface SchemaProperty {
   id: string;
   name: string;
   type: string;
-  /** A select's (or multi-select's) choices: normalized name → choice id. */
-  choices: Map<string, string>;
+  /**
+   * A select's (or multi-select's) choices: normalized name → choice id, or null when several
+   * choices have that name (ambiguous: never resolved here, so krnl-serve refuses it).
+   */
+  choices: Map<string, string | null>;
 }
 
 /** What the sinks need of a db_schema answer. */
@@ -137,30 +152,40 @@ export interface TargetSchema {
   byId: Map<string, SchemaProperty>;
   /** The target it was read for (its template property ids apply), if any. */
   target?: string;
+  /** Template property id → the database's own id for it, where an upgrade adopted one. */
+  adopted?: Readonly<Record<string, string>>;
 }
 
 /** The template property ids of user-owned columns. */
 const OWNED_TEMPLATE_IDS = new Set(Object.values(TEMPLATE_PROPERTY_IDS).flatMap((cols) => Object.entries(cols).filter(([n]) => OWNED.has(normalize(n))).map(([, id]) => id)));
 
-/** A db_schema answer as a TargetSchema (for `target`'s database, if given), or SchemaError if it is not a usable schema. */
-export function parseSchema(r: unknown, target?: string): TargetSchema {
+/**
+ * A db_schema answer as a TargetSchema (for `target`'s database, if given, with the template
+ * property ids an upgrade adopted there), or SchemaError if it is not a usable schema.
+ */
+export function parseSchema(r: unknown, target?: string, adopted?: Readonly<Record<string, string>>): TargetSchema {
   const o = r && typeof r === 'object' && !Array.isArray(r) ? (r as Record<string, unknown>) : {};
   const nested = o.schema && typeof o.schema === 'object' ? (o.schema as Record<string, unknown>).properties : undefined;
   const props = Array.isArray(o.properties) ? o.properties : Array.isArray(nested) ? nested : null;
   if (!props || props.length === 0) throw new SchemaError('db_schema returned no properties');
-  const out: TargetSchema = { ownedIds: new Set(), names: new Map(), title: null, byId: new Map(), target };
+  const out: TargetSchema = { ownedIds: new Set(), names: new Map(), title: null, byId: new Map(), target, ...(adopted ? { adopted } : {}) };
   const templateIds = target ? new Set(Object.values(TEMPLATE_PROPERTY_IDS[target] ?? {})) : new Set<string>();
+  // An owned template column the upgrade found under another id is owned by that id too.
+  const ownedAdopted = new Set(Object.entries(adopted ?? {}).filter(([tid]) => templateIds.has(tid) && OWNED_TEMPLATE_IDS.has(tid)).map(([, id]) => id));
   for (const p of props) {
     const x = p as Record<string, unknown> | null;
     if (!x || typeof x !== 'object' || typeof x.id !== 'string' || !x.id || typeof x.name !== 'string') throw new SchemaError('db_schema returned a malformed property');
-    if (OWNED.has(normalize(x.name)) || (templateIds.has(x.id) && OWNED_TEMPLATE_IDS.has(x.id))) out.ownedIds.add(x.id);
+    if (OWNED.has(normalize(x.name)) || (templateIds.has(x.id) && OWNED_TEMPLATE_IDS.has(x.id)) || ownedAdopted.has(x.id)) out.ownedIds.add(x.id);
     if (!out.names.has(normalize(x.name))) out.names.set(normalize(x.name), x.name);
     if (x.type === 'title' && out.title === null) out.title = x.name;
-    const choices = new Map<string, string>();
+    const choices = new Map<string, string | null>();
     const settings = x.settings && typeof x.settings === 'object' ? (x.settings as Record<string, unknown>) : {};
     for (const c of Array.isArray(settings.options) ? settings.options : []) {
       const co = c as Record<string, unknown> | null;
-      if (co && typeof co.id === 'string' && typeof co.name === 'string' && !choices.has(normalize(co.name))) choices.set(normalize(co.name), co.id);
+      if (!co || typeof co.id !== 'string' || typeof co.name !== 'string') continue;
+      const key = normalize(co.name);
+      // A name two choices share is ambiguous: kept as null, never resolved to the first of them.
+      choices.set(key, choices.has(key) ? null : co.id);
     }
     out.byId.set(x.id, { id: x.id, name: x.name, type: typeof x.type === 'string' ? x.type : 'text', choices });
   }
@@ -209,16 +234,26 @@ function matches(row: Row, filter: Record<string, unknown> | undefined): boolean
 
 /**
  * The property `col` stands for: the template's property of that id when the database has it
- * (whatever it is called now), else the one of that name (any case), else the title for "Name".
+ * (whatever it is called now; or the property an upgrade adopted for it), else the one of that name
+ * (any case), else the title for "Name".
  */
 export function propertyOf(schema: TargetSchema, col: string): SchemaProperty | null {
   const templateId = schema.target ? TEMPLATE_PROPERTY_IDS[schema.target]?.[col] : undefined;
-  const byTemplate = templateId ? schema.byId.get(templateId) : undefined;
+  const adoptedId = templateId ? schema.adopted?.[templateId] : undefined;
+  const byTemplate = (adoptedId ? schema.byId.get(adoptedId) : undefined) ?? (templateId ? schema.byId.get(templateId) : undefined);
   if (byTemplate) return byTemplate;
   const named = schema.names.get(normalize(col)) ?? (normalize(col) === 'name' ? schema.title : null);
   if (!named) return null;
   for (const prop of schema.byId.values()) if (prop.name === named) return prop;
   return null;
+}
+
+/**
+ * The key `col` is sent under: its property's id when the schema has one (so a rename since the
+ * schema was read can never send the value to another column), else its name, or null.
+ */
+export function keyOf(schema: TargetSchema, col: string): string | null {
+  return propertyOf(schema, col)?.id ?? columnOf(schema, col);
 }
 
 /** The column `col` is written to, as the schema spells it now, or null if it is not there. */
@@ -230,6 +265,8 @@ export function columnOf(schema: TargetSchema, col: string): string | null {
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : 'unknown error');
+/** A db_rows_update not_found about a property or the database, not the row. */
+const NOT_A_ROW = /\bno (such )?(property|database)\b/i;
 const isCode = (e: unknown, code: string, text?: RegExp) => e instanceof KrnlError && e.code === code && (!text || text.test(e.message));
 
 /**
@@ -246,6 +283,7 @@ export function expectByIds(schema: TargetSchema, expect: Record<string, unknown
       if (empty(v)) continue;
       return null;
     }
+    // A label two choices share stays a label: krnl-serve refuses it as ambiguous (bad_request).
     const choice = (x: unknown) => (typeof x === 'string' ? (prop.choices.get(normalize(x)) ?? x) : x);
     out[prop.id] = empty(v) ? null : prop.type === 'select' || prop.type === 'status' ? choice(v) : prop.type === 'multi_select' && Array.isArray(v) ? v.map(choice) : v;
   }
@@ -259,11 +297,15 @@ export class KrnlSinks {
     private readonly client: KrnlClient,
     private bindings: Bindings,
     private readonly state: StateStore,
-    private readonly opts: SinkOptions,
-  ) {}
+    private opts: SinkOptions,
+  ) {
+    this.opts = { ...opts };
+  }
 
-  setBindings(b: Bindings): void {
+  /** New bindings (and, from `resolveInstall`, the property ids an upgrade adopted for them). */
+  setBindings(b: Bindings, adoptedProperties?: AdoptedProperties): void {
     this.bindings = { ...b };
+    if (adoptedProperties) this.opts.adoptedProperties = adoptedProperties;
     this.schemas.clear();
   }
 
@@ -277,7 +319,7 @@ export class KrnlSinks {
     const hit = this.schemas.get(target);
     // Reject negative elapsed time too so a backward clock jump invalidates the cache instead of extending it.
     if (hit && now >= hit.at && now - hit.at < (this.opts.schemaTtlMs ?? 60_000)) return hit.schema;
-    const schema = this.client.call('db_schema', { database }, signal).then((r) => parseSchema(r, target));
+    const schema = this.client.call('db_schema', { database }, signal).then((r) => parseSchema(r, target, this.opts.adoptedProperties?.[target]));
     const entry = { schema, at: now };
     this.schemas.set(target, entry);
     schema.catch(() => {
@@ -303,13 +345,22 @@ export class KrnlSinks {
     for (const [col, values] of wanted) {
       if (columnOf(schema, col)) continue;
       const type = normalize(col) === normalize(SYNC_KEY) ? 'text' : columnType(values);
+      let made: unknown = null;
       try {
-        await this.client.call('db_property_add', { database, property: { name: col, type } }, signal);
+        made = await this.client.call('db_property_add', { database, property: { name: col, type } }, signal);
       } catch (e) {
         if (!isCode(e, 'bad_request', /duplicate/i) && !isCode(e, 'conflict')) {
           this.schemas.delete(target);
           throw new SchemaError(`Could not add the column "${col}" to ${target} (${errText(e)})`);
         }
+        // Another writer added it meanwhile: its id is not known yet, so it goes by name until the
+        // schema is read again.
+      }
+      // krnl-serve answers with the property it made ({ id, name, type }): written by that id.
+      const m = made && typeof made === 'object' ? (made as Record<string, unknown>) : null;
+      if (m && typeof m.id === 'string' && m.id && typeof m.name === 'string') {
+        schema.byId.set(m.id, { id: m.id, name: m.name, type: typeof m.type === 'string' ? m.type : type, choices: new Map() });
+        schema.names.set(normalize(m.name), m.name);
       }
       schema.names.set(normalize(col), col);
       this.opts.logger.log('info', 'Added a column the connectors write', { target, column: col, type });
@@ -322,7 +373,10 @@ export class KrnlSinks {
     return id;
   }
 
-  /** Rows (or edit values) with owned columns dropped, every column the schema needs added, and names in the schema's spelling. */
+  /**
+   * Rows (or edit values) with owned columns dropped, every column the schema needs added, and each
+   * keyed by its property id (by name only for a column whose id is not known).
+   */
   private async shape(
     target: string,
     database: string,
@@ -353,7 +407,7 @@ export class KrnlSinks {
     if (wanted.size) await this.provision(target, database, schema, wanted, signal);
     return kept.map((row) => {
       const o: Record<string, Cell> = {};
-      for (const [col, v] of row) o[columnOf(schema, col) ?? col] = v;
+      for (const [col, v] of row) o[keyOf(schema, col) ?? col] = v;
       return o;
     });
   }
@@ -372,7 +426,7 @@ export class KrnlSinks {
       signal,
     );
     const schema = await this.writableSchema(target, database, signal);
-    const keyProperty = columnOf(schema, SYNC_KEY) ?? SYNC_KEY;
+    const keyProperty = keyOf(schema, SYNC_KEY) ?? SYNC_KEY;
     let created = 0;
     let updated = 0;
     for (let i = 0; i < shaped.length; i += ROWS_PER_CALL) {
@@ -443,7 +497,9 @@ export class KrnlSinks {
         if (!res || res.updated !== 1) throw new AckError('db_rows_update did not acknowledge the row');
         updated++;
       } catch (e) {
-        if (isCode(e, 'not_found')) {
+        // Only a row that is gone is missing. A property (renamed away or removed) or the database
+        // not found is the schema changing under us: read it again, and fail the write.
+        if (isCode(e, 'not_found') && !NOT_A_ROW.test((e as KrnlError).message)) {
           missing.push(r.id);
           continue;
         }
@@ -582,24 +638,51 @@ export const MADE_DATABASES: Record<string, string> = { expenses: 'Expenses', me
  * template `ref`. A fresh install binds every target this way, with no schema change. A target the
  * answer lacks (a database a person deleted) is found by name in the same project (`db_list`) or
  * else made there (`db_create`) — found first, so a create whose answer was lost is never made
- * twice. Throws unless every required target is bound, so an incomplete binding is never cached.
+ * twice. An install that is no longer whole (krnl-serve's `conflict`: a database it made was deleted
+ * or moved out of reach) binds the same way, every target by `db_list` or `db_create`. Throws unless every
+ * required target is bound, so an incomplete binding is never cached.
  */
 export async function resolveBindings(
   client: KrnlClient,
   opts: { targets?: Bindings; template?: string; project?: string },
   signal?: AbortSignal,
 ): Promise<Bindings> {
+  return (await resolveInstall(client, opts, signal)).bindings;
+}
+
+/** krnl-serve's answer to reinstalling a template one of whose databases (or pages) is gone. */
+const NOT_WHOLE = /no longer whole/i;
+
+/**
+ * `resolveBindings`, with the template property ids the install's upgrade adopted for each bound
+ * target (`template_install`'s `adoptedProperties`), for `KrnlSinks` to find those columns by.
+ */
+export async function resolveInstall(
+  client: KrnlClient,
+  opts: { targets?: Bindings; template?: string; project?: string },
+  signal?: AbortSignal,
+): Promise<{ bindings: Bindings; adoptedProperties: AdoptedProperties }> {
   const wanted = Object.keys(BURN_TRACKER_TARGETS);
   const explicit: Bindings = {};
   for (const [k, v] of Object.entries(opts.targets ?? {})) {
     if (typeof v === 'string' && v.trim()) explicit[k] = v.trim();
   }
-  if (wanted.every((t) => explicit[t])) return complete(explicit);
+  if (wanted.every((t) => explicit[t])) return { bindings: complete(explicit), adoptedProperties: {} };
   const args: Record<string, unknown> = { template: opts.template ?? BURN_TRACKER_TEMPLATE };
   if (opts.project) args.project = opts.project;
+  const install = async (): Promise<{ databases?: unknown }> => {
+    try {
+      return await client.call<{ databases?: unknown }>('template_install', args, signal);
+    } catch (e) {
+      // Not whole (something it made is gone): what survives is found by name, the rest made. Any
+      // other conflict (an upgrade krnl-serve refused, a name taken) is not swallowed.
+      if (isCode(e, 'conflict', NOT_WHOLE)) return {};
+      throw e;
+    }
+  };
   let r: { databases?: unknown };
   try {
-    r = await client.call<{ databases?: unknown }>('template_install', args, signal);
+    r = await install();
   } catch (e) {
     // krnl-serve installs only into a project that exists.
     if (!opts.project || !isCode(e, 'not_found', /no project/i)) throw e;
@@ -608,14 +691,14 @@ export async function resolveBindings(
     } catch (pe) {
       if (!isCode(pe, 'conflict')) throw pe;
     }
-    r = await client.call<{ databases?: unknown }>('template_install', args, signal);
+    r = await install();
   }
   // By the template's ref first: a database a person renamed is still the template's. By name
   // only for an answer without refs.
   const found: Bindings = {};
   const dbs = r?.databases;
-  const listed: Array<{ id: unknown; keys: unknown[] }> = Array.isArray(dbs)
-    ? (dbs as Array<Record<string, unknown>>).map((d) => ({ id: d?.id ?? d?.databaseId, keys: [d?.ref, d?.key, d?.name] }))
+  const listed: Array<{ id: unknown; keys: unknown[]; adopted?: unknown }> = Array.isArray(dbs)
+    ? (dbs as Array<Record<string, unknown>>).map((d) => ({ id: d?.id ?? d?.databaseId, keys: [d?.ref, d?.key, d?.name], adopted: d?.adoptedProperties }))
     : dbs && typeof dbs === 'object'
       ? Object.entries(dbs).map(([k, v]) => ({ id: typeof v === 'string' ? v : (v as Record<string, unknown>)?.id, keys: [k] }))
       : [];
@@ -633,6 +716,15 @@ export async function resolveBindings(
       }
     }
   }
+  // What the upgrade adopted, for each target bound to the database it was adopted in.
+  const adoptedProperties: AdoptedProperties = {};
+  for (const [target, id] of Object.entries(found)) {
+    if (explicit[target] && explicit[target] !== id) continue;
+    const a = listed.find((d) => typeof d.id === 'string' && d.id.trim() === id)?.adopted;
+    if (!a || typeof a !== 'object' || Array.isArray(a)) continue;
+    const map = Object.fromEntries(Object.entries(a as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === 'string' && e[1].length > 0));
+    if (Object.keys(map).length) adoptedProperties[target] = map;
+  }
   const bound = { ...found, ...explicit };
   const lacking = missingTargets(bound);
   if (lacking.length) {
@@ -644,15 +736,18 @@ export async function resolveBindings(
       if (target && lacking.includes(target) && !bound[target] && typeof d.id === 'string' && d.id.trim()) bound[target] = d.id.trim();
     }
     for (const target of missingTargets(bound)) {
+      // Never resent: a create whose answer was lost may have landed, and a second would be a
+      // second database of that name. The next boot finds the one it made by name instead.
       const made = await client.call<{ id?: unknown }>(
         'db_create',
         { name: MADE_DATABASES[target], ...(opts.project ? { project: opts.project } : {}), properties: [{ name: 'Name', type: 'title' }, { name: SYNC_KEY, type: 'text' }] },
         signal,
+        { idempotent: false },
       );
       if (typeof made?.id === 'string' && made.id.trim()) bound[target] = made.id.trim();
     }
   }
-  return complete(bound);
+  return { bindings: complete(bound), adoptedProperties };
 }
 
 function complete(b: Bindings): Bindings {

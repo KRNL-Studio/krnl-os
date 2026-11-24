@@ -529,7 +529,7 @@ describe('#10 github: a charge written by a failed run is still corrected', () =
     await seedVault(tmp.dir, 'ws_test', { 'github/pat': 'ghp_round2_tests_token_00000' });
     const gh = fakeGithub({ '2026-11': [item('2026-11-05', 'actions', 10)] });
     let failSummary = true;
-    const novemberSummary = (args: Record<string, unknown>) => args.database === 'db_metered' && String((args.rows as Record<string, unknown>[])[0]?.['Sync key']).endsWith('2026-11');
+    const novemberSummary = (args: Record<string, unknown>) => args.database === 'db_metered' && String((args.rows as Record<string, unknown>[])[0]?.prop_sync_key).endsWith('2026-11');
     krnl.intercept = (action, args) => (action === 'db_rows_add' && novemberSummary(args) && failSummary ? { status: 400, body: { error: { code: 'invalid', message: 'nope' } } } : undefined);
     const clock = new ManualClock('2026-11-20T00:00:00Z');
     const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock, connectors: { github: { config: { owner: 'acme', usdToInrRate: 85 } } }, egressFetch: gh.fetch });
@@ -634,10 +634,12 @@ describe('#12 user-owned column protection fails closed and refreshes', () => {
 
   it('reads the schema again after 60s, and after a failed write', async () => {
     let capId = 'p_cap_v1';
-    krnl.intercept = (action) => (action === 'db_schema' ? { status: 200, body: { result: { properties: [{ id: 'p_key', name: 'Sync key' }, { id: capId, name: 'Hard cap' }] } } } : undefined);
+    krnl.intercept = (action) => (action === 'db_schema' ? { status: 200, body: { result: { properties: [{ id: 'prop_sync_key', name: 'Sync key' }, { id: capId, name: 'Hard cap' }] } } } : undefined);
     const clock = new ManualClock(T0);
     const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock, connectors: { writer: {} }, registry: custom(writer({ p_cap_v2: 1, 'MTD spend': 2 })) });
-    const sent = () => krnl.calls.filter((c) => c.action === 'db_rows_add').map((c) => Object.keys((c.args.rows as Record<string, unknown>[])[0]!).sort());
+    // Columns are sent by property id where known: named here as the database calls them.
+    const nameOf = (k: string) => krnl.databases.get('db_metered')!.properties.find((p) => p.id === k)?.name ?? k;
+    const sent = () => krnl.calls.filter((c) => c.action === 'db_rows_add').map((c) => Object.keys((c.args.rows as Record<string, unknown>[])[0]!).map(nameOf).sort());
     const schemaReads = () => krnl.calls.filter((c) => c.action === 'db_schema').length;
     expect((await sidecar.runStream('writer', 's')).ok).toBe(true);
     capId = 'p_cap_v2'; // the column was recreated: a new property id

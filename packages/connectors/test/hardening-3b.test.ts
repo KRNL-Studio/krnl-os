@@ -13,7 +13,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { KrnlClient } from '../src/runtime/krnl-client.js';
 import { Redactor } from '../src/runtime/redact.js';
-import { columnType, defuseMentions, KrnlSinks, resolveBindings, SYNC_KEY, targetOf } from '../src/runtime/sinks.js';
+import { columnType, defuseMentions, expectByIds, KrnlSinks, parseSchema, resolveBindings, SYNC_KEY, targetOf } from '../src/runtime/sinks.js';
 import { StateStore } from '../src/runtime/state.js';
 import { fakeCalendar, fakeGmail, fakeToken, upstreamFetch, type Mail } from './helpers/fake-apis.js';
 import { DB_IDS, dedupeScope, messageFor, startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
@@ -225,7 +225,8 @@ describe('#4 a fresh burn tracker workspace', () => {
     // The person's own Owner column is a template column: never written, even by its exact name.
     // `expect` goes by property id: Name is the renamed title, still the template's s_service.
     expect(await sinks.update('subscriptions', [{ id: row!.id, values: { Owner: 'bot', Amount: 9 }, expect: { Name: 'Linear' } }])).toEqual({ updated: 1, missing: [], conflicts: [], refused: [] });
-    expect(fresh.calls.at(-1)!.args.edits).toEqual([{ id: row!.id, values: { Amount: 9 }, expect: { s_service: 'Linear' } }]);
+    // Values go by property id too: Amount is the template's s_cost.
+    expect(fresh.calls.at(-1)!.args.edits).toEqual([{ id: row!.id, values: { s_cost: 9 }, expect: { s_service: 'Linear' } }]);
     expect(row!.values).not.toHaveProperty('Owner');
     expect(row!.values.Amount).toBe(9);
     expect((await sinks.query('subscriptions'))[0]).toMatchObject({ Name: 'Linear', Service: 'Linear' });
@@ -305,7 +306,7 @@ describe('#4b bound by template ids, not display names', () => {
     const after = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
     const r = await after.update('subscriptions', [{ id: row!.id, values: { Amount: 9 }, expect: { Name: 'Linear', Billing: 'Monthly', 'Last charged': row!['Last charged'], Notes: null } }]);
     expect(r).toEqual({ updated: 1, missing: [], conflicts: [], refused: [] });
-    expect(fresh.calls.at(-1)!.args.edits).toEqual([{ id: row!.id, values: { Amount: 9 }, expect: { s_service: 'Linear', s_billing: 'bill_monthly', s_last_charged: { start: '2026-10-03' } } }]);
+    expect(fresh.calls.at(-1)!.args.edits).toEqual([{ id: row!.id, values: { s_cost: 9 }, expect: { s_service: 'Linear', s_billing: 'bill_monthly', s_last_charged: { start: '2026-10-03' } } }]);
     const sent = fresh.calls.length;
     expect(await after.update('subscriptions', [{ id: row!.id, values: { Amount: 10 }, expect: { Notes: 'was here' } }])).toEqual({ updated: 0, missing: [], conflicts: [row!.id], refused: [] });
     expect(fresh.calls.length).toBe(sent);
@@ -393,6 +394,83 @@ describe('#6 exactly one From header', () => {
       expect(krnl.rows('expenses')).toHaveLength(1);
     } finally {
       await sidecar.close();
+    }
+  });
+});
+
+// Sign-off Round 2 P1-3: a template database a person deleted makes krnl-serve's replay a 409
+// ("no longer whole"); the sidecar still boots: survivors by name (db_list), the missing one made once.
+describe('sign-off R2: an install that is no longer whole', () => {
+  let fresh: MockKrnl;
+  beforeEach(async () => {
+    fresh = await startMockKrnl({ fresh: true });
+  });
+  afterEach(() => fresh.close());
+  const creates = () => fresh.calls.filter((c) => c.action === 'db_create');
+
+  it('binds the survivors by name and makes only the missing target, once across restarts', async () => {
+    await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    await clientOf(fresh).call('delete_forever', { kind: 'database', id: DB_IDS.metered, confirm: 'Metered Infra' });
+    await expect(clientOf(fresh).call('template_install', { template: 'burn-tracker@v2', project: 'Finance' })).rejects.toMatchObject({ code: 'conflict', message: expect.stringContaining('no longer whole') });
+    const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    expect([b.expenses, b.subscriptions]).toEqual([DB_IDS.expenses, DB_IDS.subscriptions]);
+    expect(b.metered).toMatch(/^db_made_/);
+    expect(await resolveBindings(clientOf(fresh), { project: 'Finance' })).toEqual(b);
+    expect(creates()).toHaveLength(1);
+  });
+
+  it('never resends a db_create whose answer was lost (a 5xx or a dropped connection)', async () => {
+    await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    fresh.databases.delete(DB_IDS.metered);
+    // The create lands, but its answer is a 503: retried, it would make a second Metered Infra.
+    fresh.intercept = (action, args) => {
+      if (action !== 'db_create') return undefined;
+      fresh.databases.set('db_made_lost', { name: String(args.name), project: args.project as string, properties: [{ id: 'title', name: 'Name', type: 'title' }], rows: [] });
+      return { status: 503, body: { error: { code: 'unavailable', message: 'try later' } } };
+    };
+    await expect(resolveBindings(clientOf(fresh), { project: 'Finance' })).rejects.toMatchObject({ status: 503 });
+    expect(creates()).toHaveLength(1);
+    fresh.intercept = undefined;
+    // The next boot finds what it made, by name: never a second create.
+    const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    expect(b.metered).toBe('db_made_lost');
+    expect(creates()).toHaveLength(1);
+    expect([...fresh.databases.values()].filter((d) => d.name === 'Metered Infra')).toHaveLength(1);
+  });
+
+  it('does not swallow any other conflict: an upgrade krnl-serve refuses still fails the boot', async () => {
+    fresh.intercept = (action) => (action === 'template_install' ? { status: 409, body: { error: { code: 'conflict', message: 'Upgrading burn-tracker to burn-tracker@v2 needs Last charged in Subscriptions to be a date property' } } } : undefined);
+    await expect(resolveBindings(clientOf(fresh), { project: 'Finance' })).rejects.toMatchObject({ code: 'conflict' });
+    expect(fresh.calls.map((c) => c.action)).toEqual(['template_install']);
+  });
+});
+
+// Sign-off Round 2 P2-1: a label two choices share is never resolved to the first of them.
+describe('sign-off R2: an ambiguous choice label', () => {
+  it('parseSchema keeps it ambiguous, expectByIds sends the label, krnl-serve refuses it: refused, nothing written', async () => {
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+      const sinks = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
+      await sinks.upsert('subscriptions', [{ key: 'sub:x', Name: 'Linear', Amount: 8 }]);
+      const db = fresh.databases.get(b.subscriptions!)!;
+      const status = db.properties.find((p) => p.id === 's_status')!;
+      // A person added a second "Active" choice.
+      status.settings = { options: [...(status.settings?.options ?? []), { id: 'st_active_2', name: 'active' }] };
+      const [row] = fresh.rows('subscriptions');
+      row!.values.Status = status.settings.options!.find((o) => o.name === 'Active')!.id;
+      const schema = parseSchema(await clientOf(fresh).call('db_schema', { database: b.subscriptions }), 'subscriptions');
+      expect(schema.byId.get('s_status')!.choices.get('active')).toBeNull();
+      expect(schema.byId.get('s_status')!.choices.get('trial')).toEqual(expect.any(String));
+      expect(expectByIds(schema, { Status: 'Active', Billing: 'Monthly' })).toEqual({ s_status: 'Active', s_billing: expect.stringMatching(/^(?!Monthly$)/) });
+      logs.length = 0;
+      const after = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
+      expect(await after.update('subscriptions', [{ id: row!.id, values: { Amount: 9 }, expect: { Status: 'Active' } }])).toEqual({ updated: 0, missing: [], conflicts: [], refused: [row!.id] });
+      expect(fresh.calls.at(-1)!.args.edits).toEqual([{ id: row!.id, values: { s_cost: 9 }, expect: { s_status: 'Active' } }]);
+      expect(logs.some((l) => l.level === 'error' && /precondition/.test(l.msg))).toBe(true);
+      expect(row!.values.Amount).toBe(8);
+    } finally {
+      await fresh.close();
     }
   });
 });

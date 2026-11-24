@@ -122,7 +122,8 @@ describe('idempotent replay and crash recovery', () => {
     expect((await sidecar.runStream('github', 'billing')).ok).toBe(true);
     const adds = krnl.calls.filter((c) => c.action === 'db_rows_add' && c.args.database === 'db_expenses');
     expect(adds.map((c) => (c.args.rows as unknown[]).length)).toEqual([500, 130]);
-    expect(adds.every((c) => c.args.key_property === 'Sync key')).toBe(true);
+    // By the Sync key's property id, as every write names its columns.
+    expect(adds.every((c) => c.args.key_property === 'prop_sync_key')).toBe(true);
     expect(krnl.rows('expenses')).toHaveLength(630);
     await sidecar.close();
   });

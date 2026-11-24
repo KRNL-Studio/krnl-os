@@ -11,6 +11,15 @@ export type Duration = number | `${number}${'s' | 'm' | 'h' | 'd'}`;
 /** A value a connector can write into a database column. */
 export type Cell = string | number | boolean | null | string[];
 
+/** A date cell as `query` reads it (krnl-serve keeps dates as `{ start, end }`). */
+export type DateCell = { start: string; end?: string | null };
+
+/**
+ * A value an update may `expect` a column to hold: anything a connector writes, or a date exactly
+ * as `query` read it.
+ */
+export type ExpectValue = Cell | DateCell;
+
 /** A database row as a connector reads it: its id, and its values by column name. */
 export type Row = { id: string; [prop: string]: unknown };
 
@@ -102,7 +111,7 @@ export interface IdempotentUpsert {
    * A precondition krnl-serve cannot check (a hidden or computed property) is refused, not raced:
    * nothing is written and the row is reported in `refused` (and logged as an error).
    */
-  update(rows: Array<{ id: string; values: Record<string, Cell>; expect?: Record<string, Cell | null> }>): Promise<{ updated: number; missing: string[]; conflicts: string[]; refused: string[] }>;
+  update(rows: Array<{ id: string; values: Record<string, Cell>; expect?: Record<string, ExpectValue> }>): Promise<{ updated: number; missing: string[]; conflicts: string[]; refused: string[] }>;
 }
 
 export type Severity = 'info' | 'warn' | 'critical';

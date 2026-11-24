@@ -528,7 +528,8 @@ describe('#13 user-owned columns by any case, and by property id', () => {
     const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock: new ManualClock(T0), connectors: { sneaky: {} }, registry: custom(c) });
     expect((await sidecar.runStream('sneaky', 's')).ok).toBe(true);
     const sent = krnl.calls.find((x) => x.action === 'db_rows_add')!.args.rows as Record<string, unknown>[];
-    expect(Object.keys(sent[0]!).sort()).toEqual(['MTD spend', 'Sync key']);
+    // By property id: only MTD spend and the Sync key.
+    expect(Object.keys(sent[0]!).sort()).toEqual(['prop_mtd_spend', 'prop_sync_key']);
     expect(krnl.rows('metered')[0]!.values).toMatchObject({ 'Hard cap': 5000, Owner: 'rohit', Decision: 'Keep', 'MTD spend': 10 });
     await sidecar.close();
   });

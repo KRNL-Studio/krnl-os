@@ -213,7 +213,7 @@ describe('#5 Gmail re-read identity and write ordering', () => {
     expect(expenses).toBeLessThan(subQueries[2]!);
     expect(krnl.rows('expenses')).toHaveLength(1);
     expect(updates()).toHaveLength(1);
-    expect(updates()[0]!.args.edits).toEqual([expect.objectContaining({ expect: { prop_sync_key: 'sub:vercel', title: 'Vercel', prop_last_charged: null, prop_billing: null } })]);
+    expect(updates()[0]!.args.edits).toEqual([expect.objectContaining({ expect: { prop_sync_key: 'sub:vercel', title: 'Vercel', prop_last_charged: null, prop_status: null, prop_decision: null, prop_billing: null } })]);
     expect(row.values['Last charged']).toBe('2026-11-10');
     expect(logs.join('\n')).toContain('Skipped subscription updates that no longer hold');
     await sidecar.close();
@@ -255,6 +255,39 @@ describe('#5 Gmail re-read identity and write ordering', () => {
     expect(logs.join('\n')).toContain('kept changing while syncing');
     await sidecar.close();
   });
+});
+
+// Sign-off Round 2 P1-2: Status and Decision are part of the precondition, so a person cancelling the
+// subscription after Gmail's last read refuses the write; read again, the cancelled row is dropped.
+describe('sign-off R2: a cancellation after the final read', () => {
+  for (const [column, value] of [
+    ['Status', 'Cancelled'],
+    ['Decision', 'Cancel'],
+  ] as const) {
+    it(`${column} set to ${value} between the read and db_rows_update: conflict, nothing written, then dropped as cancelled`, async () => {
+      gmail.add(vercel);
+      const row = krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel', Status: 'Active', Amount: 18 });
+      let cancelled = false;
+      krnl.intercept = (action) => {
+        if (action === 'db_rows_update' && !cancelled) {
+          cancelled = true;
+          row.values[column] = value;
+        }
+        return undefined;
+      };
+      const { sidecar, logs } = await open(new ManualClock('2026-11-20T06:00:00Z'));
+      expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
+      // One update, refused: its precondition held Status and Decision as read.
+      expect(updates()).toHaveLength(1);
+      expect((updates()[0]!.args.edits as Array<{ expect: Record<string, unknown> }>)[0]!.expect).toMatchObject({ prop_status: 'Active', prop_decision: null });
+      expect(row.values).toMatchObject({ Amount: 18, [column]: value });
+      expect(row.values).not.toHaveProperty('Last charged');
+      expect(row.values).not.toHaveProperty('Renews on');
+      expect(logs.join('\n')).toContain('Skipped subscription updates that no longer hold');
+      expect(logs.join('\n')).toContain('cancelled');
+      await sidecar.close();
+    });
+  }
 });
 
 describe('#6 Authentication-Results tokenizer', () => {

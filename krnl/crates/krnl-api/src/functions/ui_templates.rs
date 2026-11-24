@@ -29,7 +29,7 @@
 //! (ui_templates/burn_tracker_v2.json, hub/src/components/intelligent-ui/templates/burnTracker.ts as JSON; the
 //! tests check its markup is still the hub's). `burn-tracker` alone is the latest.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
@@ -195,8 +195,22 @@ fn ids<'v>(record: &'v Value, key: &str) -> impl Iterator<Item = &'v Value> {
     record.get(key).and_then(Value::as_array).into_iter().flatten()
 }
 
+/// A database record's `adoptedProperties` (the template's property ids an upgrade found as other properties of
+/// the database, to the ids those have), only those whose property the database still has.
+fn adopted_in(d: &Value, db: &Doc) -> BTreeMap<String, String> {
+    let has = |id: &str| db["properties"].as_array().into_iter().flatten().any(|p| text_of(p, "id") == id);
+    d.get("adoptedProperties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(tid, id)| id.as_str().filter(|id| has(id)).map(|id| (tid.clone(), id.to_owned())))
+        .collect()
+}
+
 /// An install's record as a reader may be told it: what it is, and only the databases, widgets and pages it
-/// made that the reader can see now, with their names and properties as they are now, never as they were.
+/// made that the reader can see now, with their names and properties as they are now, never as they were. A
+/// database whose template properties an upgrade found under other ids says so (`adoptedProperties`), so a
+/// column found that way is still known by the template's id after it is renamed.
 pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> AppResult<Value> {
     let ac = access(ctx, r, me);
     let mut databases = vec![];
@@ -209,7 +223,12 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
                 .flatten()
                 .map(|p| json!({ "id": p["id"], "name": p["name"], "type": p["type"] }))
                 .collect();
-            databases.push(json!({ "ref": d["ref"], "id": id, "name": db["name"], "properties": props }));
+            let mut view = json!({ "ref": d["ref"], "id": id, "name": db["name"], "properties": props });
+            let adopted = adopted_in(d, &db);
+            if !adopted.is_empty() {
+                view["adoptedProperties"] = json!(adopted);
+            }
+            databases.push(view);
         }
     }
     let mut widgets = vec![];
@@ -581,6 +600,12 @@ fn upgradable(pages: &[Doc], wanted: &Value, key: &str, version: f64) -> Option<
 /// Every database, property, widget and page keeps its id, its rows and its name; what the new version adds is
 /// added; the pages take the new specs; the record on every page becomes the new version's. A property the new
 /// version has with another type than the database's is a conflict, and nothing is written.
+///
+/// Properties are matched in two passes, each property of the database taken at most once: first by the
+/// template's id (or the one an earlier upgrade adopted for it), then, for the rest, by name. A name that is a
+/// property already taken by another of the template's (a person renamed v1's Vendor to Source, and v2 has both
+/// Provider, by Vendor's id, and Source) is a conflict, never two logical columns made one; nothing is written.
+/// What was found by name is kept in the record (`adoptedProperties`) and shown by `template_view`.
 #[allow(clippy::too_many_arguments)]
 fn upgrade(
     ctx: &Ctx,
@@ -651,12 +676,38 @@ fn upgrade(
         let name = db["name"].as_str().unwrap_or_default().to_owned();
         let have = db["properties"].as_array().cloned().unwrap_or_default();
         let mut next = have.clone();
-        let mut found = BTreeMap::new();
+        // What an earlier upgrade adopted, still there: kept, and matched as the template's id is.
+        let earlier_adopted =
+            ids(from, "databases").find(|d| d["ref"] == r).map(|d| adopted_in(d, &db)).unwrap_or_default();
+        let mut found: BTreeMap<String, String> = earlier_adopted.clone();
+        let by_id = |id: &str| have.iter().find(|p| text_of(p, "id") == id);
+        // Pass 1: by id. Pass 2: the rest by name, never a property pass 1 (or another of pass 2) took.
+        let mut claimed: HashSet<String> = HashSet::new();
+        let mut matched: Vec<(&Value, Option<&Value>)> = Vec::with_capacity(wanted.len());
         for tp in wanted {
-            let (tid, tname, ty) = (text_of(tp, "id"), text_of(tp, "name"), text_of(tp, "type"));
-            let by_id = have.iter().find(|p| text_of(p, "id") == tid);
-            let by_name = || have.iter().find(|p| text_of(p, "name").to_lowercase() == tname.to_lowercase());
-            let Some(existing) = by_id.or_else(by_name) else {
+            let tid = text_of(tp, "id");
+            let existing = by_id(tid).or_else(|| earlier_adopted.get(tid).and_then(|id| by_id(id)));
+            if let Some(p) = existing {
+                claimed.insert(text_of(p, "id").to_owned());
+            }
+            matched.push((tp, existing));
+        }
+        for (tp, existing) in matched.iter_mut().filter(|(_, e)| e.is_none()) {
+            let tname = text_of(tp, "name");
+            let Some(p) = have.iter().find(|p| text_of(p, "name").to_lowercase() == tname.to_lowercase()) else {
+                continue;
+            };
+            if !claimed.insert(text_of(p, "id").to_owned()) {
+                return Err(conflict(format!(
+                    "Upgrading {first_slug} to {template_id} needs {tname} in {name} as a property of its own, but {} there is already another of {template_id}'s properties (renamed?). Rename it, then install {template_id} again. Nothing was changed.",
+                    text_of(p, "name")
+                )));
+            }
+            *existing = Some(p);
+        }
+        for (tp, existing) in matched {
+            let (tid, ty) = (text_of(tp, "id"), text_of(tp, "type"));
+            let Some(existing) = existing else {
                 next.push(tp.clone());
                 continue;
             };
@@ -693,11 +744,13 @@ fn upgrade(
         if next != have {
             adding.push((id.clone(), next));
         }
-        if !found.is_empty() {
+        refs.insert(r.to_owned(), id.clone());
+        if found.is_empty() {
+            made.push(json!({ "ref": r, "id": id }));
+        } else {
+            made.push(json!({ "ref": r, "id": id, "adoptedProperties": found }));
             props.insert(r.to_owned(), found);
         }
-        refs.insert(r.to_owned(), id.clone());
-        made.push(json!({ "ref": r, "id": id }));
     }
     // Added once every database is checked. A refusal anywhere refuses the whole write: nothing is changed.
     for (id, next) in adding {

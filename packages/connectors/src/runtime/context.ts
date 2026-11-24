@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 // started has been acknowledged are they committed — with the success — in one transaction. Any
 // failure leaves the old cursors in place, so the next run replays the same work idempotently.
 
-import type { Alert, Cell, Connector, CursorStore, Row, RowQuery, SyncContext } from '../sdk.js';
+import type { Alert, Cell, Connector, CursorStore, ExpectValue, Row, RowQuery, SyncContext } from '../sdk.js';
 import type { Clock } from './clock.js';
 import { dayIn } from './dates.js';
 import { createEgressFetch, type Resolver } from './egress.js';
@@ -192,7 +192,7 @@ export class Runner {
       cursor,
       rows: (target: string) => ({
         upsert: (rows: Array<{ key: string } & Record<string, Cell>>) => track(sinks.upsert(target, rows, controller.signal)),
-        update: (rows: Array<{ id: string; values: Record<string, Cell>; expect?: Record<string, Cell | null> }>) => track(sinks.update(target, rows, controller.signal)),
+        update: (rows: Array<{ id: string; values: Record<string, Cell>; expect?: Record<string, ExpectValue> }>) => track(sinks.update(target, rows, controller.signal)),
       }),
       query: (target: string, q?: RowQuery): Promise<Row[]> => track(sinks.query(target, q, controller.signal)),
       alert: { emit: (a: Alert) => track(sinks.emitAlert(a, now, controller.signal)) },

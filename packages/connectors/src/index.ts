@@ -20,6 +20,8 @@ export { KrnlClient, KrnlError } from './runtime/krnl-client.js';
 export {
   KrnlSinks,
   resolveBindings,
+  resolveInstall,
+  keyOf,
   missingTargets,
   REQUIRED_TARGETS,
   checkRowsAck,
@@ -40,6 +42,7 @@ export {
   USER_OWNED,
   BURN_TRACKER_TEMPLATE,
   type Bindings,
+  type AdoptedProperties,
 } from './runtime/sinks.js';
 export { Runner, SecretAccessError, type RunResult, type LoadedConnector, type Faults } from './runtime/context.js';
 export { Scheduler, type ScheduledStream, type SchedulerOptions } from './runtime/scheduler.js';

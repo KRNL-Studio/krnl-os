@@ -1839,3 +1839,70 @@ fn burn_tracker_v2_installs_fresh_and_replays() {
     let again = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!((&again["installed"], &again["databases"]), (&json!(false), &first["databases"]));
 }
+
+// Round 2 P1-4: an upgrade never makes two of the template's columns one. A person renamed v1's Vendor (p_vendor) to
+// Source; v2 keeps p_vendor as Provider and also has a Source of its own (p_source). Taking the renamed Vendor for
+// Source as well would collapse them: a conflict naming it, and nothing is written.
+#[test]
+fn a_burn_tracker_upgrade_refuses_two_template_columns_made_one() {
+    let f = Fixture::new("ui-template-upgrade-collapse");
+    let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    f.agent("db_property_update", json!({ "database": expenses, "property": "Vendor", "name": "Source" }));
+    let snapshot = |t: Table| f.w.app.store.read(|r| r.count(t, &[])).unwrap();
+    let db = |id: &str| f.w.app.store.read(|r| r.get(Table::Databases, id)).unwrap();
+    let before = (snapshot(Table::Databases), db(&expenses));
+    let page_before = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let e =
+        f.w.call(&f.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+    let (code, message) = code_and_message(e);
+    assert_eq!(code, "conflict");
+    assert!(message.contains("Source") && message.contains("Nothing was changed"), "{message}");
+    assert_eq!((snapshot(Table::Databases), db(&expenses)), before);
+    let page_after = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    assert_eq!((&page_after["version"], &page_after["template"]), (&page_before["version"], &page_before["template"]));
+    // Renamed out of the way, the upgrade goes through: Provider is still p_vendor, Source a column of its own.
+    f.agent("db_property_update", json!({ "database": expenses, "property": "Source", "name": "Merchant" }));
+    let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    let ex = by_ref(&up, "db_burn_expenses");
+    let ids = property_ids(ex);
+    assert!(ids.iter().any(|x| x == "p_vendor") && ids.iter().any(|x| x == "p_source"), "{ids:?}");
+    assert!(ex.get("adoptedProperties").is_none(), "{ex}");
+}
+
+// Round 2 P1-4: what an upgrade adopted by name (a Sync key a person added to v1, taken as v2's s_sync_key) is kept
+// in the install's record and answered by every install after it, upgrade and replay alike, so a reader still finds
+// that column by the template's id once it is renamed.
+#[test]
+fn a_burn_tracker_upgrade_keeps_and_answers_the_properties_it_adopted() {
+    let f = Fixture::new("ui-template-upgrade-adopted");
+    let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let subscriptions = by_ref(&v1, "db_burn_subscriptions")["id"].as_str().unwrap().to_owned();
+    assert!(by_ref(&v1, "db_burn_subscriptions").get("adoptedProperties").is_none());
+    let own = f.agent(
+        "db_property_add",
+        json!({ "database": subscriptions, "property": { "name": "Sync key", "type": "text" } }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(by_ref(&up, "db_burn_subscriptions")["adoptedProperties"], json!({ "s_sync_key": own }));
+    for r in ["db_burn_expenses", "db_burn_metered"] {
+        assert!(by_ref(&up, r).get("adoptedProperties").is_none(), "{r}");
+    }
+    // Kept in the record: on every page of the install.
+    let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let record = page["template"]["databases"].as_array().unwrap().iter().find(|d| d["ref"] == "db_burn_subscriptions");
+    assert_eq!(record.unwrap()["adoptedProperties"], json!({ "s_sync_key": own }));
+    // A person renames it: a replay still answers it, by the same id.
+    f.agent("db_property_update", json!({ "database": subscriptions, "property": "Sync key", "name": "Key" }));
+    let again = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(again["installed"], false);
+    assert_eq!(by_ref(&again, "db_burn_subscriptions")["adoptedProperties"], json!({ "s_sync_key": own }));
+    // Removed, it is answered no longer.
+    f.agent("db_property_remove", json!({ "database": subscriptions, "property": "Key" }));
+    let gone = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert!(by_ref(&gone, "db_burn_subscriptions").get("adoptedProperties").is_none(), "{gone}");
+}

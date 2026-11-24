@@ -24,7 +24,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { KrnlClient, KrnlError } from '../src/runtime/krnl-client.js';
 import { Redactor } from '../src/runtime/redact.js';
-import { BURN_TRACKER_TEMPLATE, KrnlSinks, checkPostAck, checkRowsAck, parseSchema, resolveBindings, SYNC_KEY, TEMPLATE_PROPERTY_IDS, TEMPLATE_REFS } from '../src/runtime/sinks.js';
+import { BURN_TRACKER_TEMPLATE, KrnlSinks, checkPostAck, checkRowsAck, parseSchema, resolveBindings, resolveInstall, SYNC_KEY, TEMPLATE_PROPERTY_IDS, TEMPLATE_REFS } from '../src/runtime/sinks.js';
 import { StateStore } from '../src/runtime/state.js';
 import { CANARIES, runBurnScenario, type Backend, type ScenarioResult } from './helpers/burn-scenario.js';
 import { startMockKrnl } from './helpers/mock-krnl.js';
@@ -289,6 +289,119 @@ function contractCases(fresh: () => Promise<Backend & { close(): Promise<void> }
     // Read again, the precondition holds.
     expect(await sinks.update('subscriptions', [{ id: now!.id, values: { Amount: 21 }, expect: precondition(now) }])).toEqual({ updated: 1, missing: [], conflicts: [], refused: [] });
     expect((await sinks.query('subscriptions'))[0]).toMatchObject({ Amount: 21, 'Last charged': { start: '2026-11-10' } });
+  });
+
+  // Round 2 P1-1: columns go by property id, so a rename while the schema is cached never redirects a write.
+  it('[target] renames while the schema is cached: a write lands in the column it means, never in a user-owned one renamed to its name', async () => {
+    const b = await resolveBindings(client, { project: 'Finance', template: TEMPLATE });
+    const M = TEMPLATE_PROPERTY_IDS.metered!;
+    const sinks = new KrnlSinks(client, b, state, { project: 'Finance', logger: silent as never, schemaTtlMs: 3_600_000 });
+    await sinks.upsert('metered', [{ key: 'metered:1', Name: 'GitHub · acme · 2026-11', Provider: 'GitHub', 'MTD spend': 1 }]);
+    const [row] = await sinks.query('metered');
+    // The person owns Owner.
+    await client.call('db_rows_update', { database: b.metered, edits: [{ id: row!.id, values: { [M.Owner!]: 'rohit' } }] });
+    // Then renames Provider to Merchant, and Owner to Provider — while the sinks' schema is still warm.
+    await client.call('db_property_update', { database: b.metered, property_id: M.Provider, name: 'Merchant' });
+    await client.call('db_property_update', { database: b.metered, property_id: M.Owner, name: 'Provider' });
+    await sinks.upsert('metered', [{ key: 'metered:1', Name: 'GitHub · acme · 2026-11', Provider: 'AWS', 'MTD spend': 2 }]);
+    const raw = async () => (await client.call<{ rows: Array<{ id: string; values: Record<string, unknown> }> }>('db_query', { database: b.metered, limit: 10 })).rows;
+    expect((await raw()).map((r) => r.values)).toEqual([expect.objectContaining({ Merchant: 'AWS', Provider: 'rohit', 'MTD spend': 2 })]);
+    expect(await sinks.update('metered', [{ id: row!.id, values: { Provider: 'GCP', 'MTD spend': 3 } }])).toEqual({ updated: 1, missing: [], conflicts: [], refused: [] });
+    expect((await raw())[0]!.values).toMatchObject({ Merchant: 'GCP', Provider: 'rohit', 'MTD spend': 3 });
+  });
+
+  it('[target] a property not_found from db_rows_update is not a missing row: the write fails and the schema is read again', async () => {
+    const b = await resolveBindings(client, { project: 'Finance', template: TEMPLATE });
+    const { client: rec, bodies } = recording(backend);
+    const sinks = new KrnlSinks(rec, b, state, { project: 'Finance', logger: silent as never, schemaTtlMs: 3_600_000 });
+    await sinks.upsert('metered', [{ key: 'metered:1', Name: 'GitHub', Account: 'acme' }]);
+    const [row] = await sinks.query('metered');
+    // The person removes Account while the sinks' schema still lists it.
+    await client.call('db_property_remove', { database: b.metered, property_id: TEMPLATE_PROPERTY_IDS.metered!.Account });
+    const reads = () => actionsIn(bodies).filter((a) => a === 'db_schema').length;
+    const before = reads();
+    await expect(sinks.update('metered', [{ id: row!.id, values: { Account: 'other' } }])).rejects.toMatchObject({ code: 'not_found', message: expect.stringMatching(/no property/i) });
+    // Read again on the next write, which puts the column back and lands.
+    expect(await sinks.update('metered', [{ id: row!.id, values: { Account: 'other' } }])).toEqual({ updated: 1, missing: [], conflicts: [], refused: [] });
+    expect(reads()).toBe(before + 1);
+    expect((await sinks.query('metered'))[0]).toMatchObject({ Account: 'other' });
+  });
+
+  // Round 2 P1-2: Gmail expects Status and Decision as it read them: a cancellation after its read refuses the write.
+  it('an expect on Status (a select, by its label as read) is a conflict once a person cancels the row', async () => {
+    const b = await resolveBindings(client, { project: 'Finance', template: TEMPLATE });
+    const sinks = new KrnlSinks(client, b, state, { project: 'Finance', logger: silent as never });
+    await sinks.upsert('subscriptions', [{ key: 'sub:v', Name: 'Vercel', Amount: 20, Status: 'Active' }]);
+    const [read] = await sinks.query('subscriptions');
+    expect(read).toMatchObject({ Status: 'Active', Decision: null });
+    await client.call('db_rows_update', { database: b.subscriptions, edits: [{ id: read!.id, values: { Status: 'Cancelled' } }] });
+    const expectation = { Name: read!.Name as string, 'Sync key': read!['Sync key'] as string, Status: read!.Status as string, Decision: null };
+    expect(await sinks.update('subscriptions', [{ id: read!.id, values: { Amount: 21 }, expect: expectation }])).toEqual({ updated: 0, missing: [], conflicts: [read!.id], refused: [] });
+    expect((await sinks.query('subscriptions'))[0]).toMatchObject({ Amount: 20, Status: 'Cancelled' });
+    // The same with Decision, a person's text column.
+    await client.call('db_rows_update', { database: b.subscriptions, edits: [{ id: read!.id, values: { Status: 'Active', Decision: 'Cancel' } }] });
+    expect(await sinks.update('subscriptions', [{ id: read!.id, values: { Amount: 22 }, expect: expectation }])).toEqual({ updated: 0, missing: [], conflicts: [read!.id], refused: [] });
+    expect((await sinks.query('subscriptions'))[0]).toMatchObject({ Amount: 20, Decision: 'Cancel' });
+  });
+
+  // Round 2 P1-3: a template database a person deleted makes the install no longer whole (409): the sidecar still boots.
+  it('[target] a deleted template database: the install conflicts as no longer whole, survivors bind by name, the missing one is made once and never re-sent', async () => {
+    const first = await install();
+    const id = (ref: string) => first.databases.find((d) => d.ref === ref)!.id;
+    await client.call('delete_forever', { kind: 'database', id: id(TEMPLATE_REFS.metered!), confirm: 'Metered Infra' });
+    await expect(install()).rejects.toMatchObject({ code: 'conflict', status: 409, message: expect.stringMatching(/no longer whole/i) });
+    const { client: rec, bodies } = recording(backend);
+    const b = await resolveBindings(rec, { project: 'Finance', template: TEMPLATE });
+    expect([b.expenses, b.subscriptions]).toEqual([id(TEMPLATE_REFS.expenses!), id(TEMPLATE_REFS.subscriptions!)]);
+    expect(b.metered).not.toBe(id(TEMPLATE_REFS.metered!));
+    expect(await resolveBindings(rec, { project: 'Finance', template: TEMPLATE })).toEqual(b);
+    expect(actionsIn(bodies).filter((a) => a === 'db_create')).toHaveLength(1);
+    // The made one deleted too, and the answer to its replacement's create lost: never sent twice.
+    await client.call('delete_forever', { kind: 'database', id: b.metered, confirm: 'Metered Infra' });
+    const sent: string[] = [];
+    const lossy = new KrnlClient({
+      url: backend.url,
+      workspaceKey: backend.workspaceKey,
+      agent: 'Connectors',
+      redactor: new Redactor(),
+      sleep: async () => {},
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const action = typeof init?.body === 'string' ? (JSON.parse(init.body) as { action: string }).action : '';
+        sent.push(action);
+        const res = await fetch(input, init);
+        if (action === 'db_create') {
+          await res.arrayBuffer();
+          throw new TypeError('fetch failed: connection reset');
+        }
+        return res;
+      }) as typeof fetch,
+    });
+    await expect(resolveBindings(lossy, { project: 'Finance', template: TEMPLATE })).rejects.toMatchObject({ code: 'network' });
+    expect(sent.filter((a) => a === 'db_create')).toHaveLength(1);
+    // The next boot finds what that create made, by name: one Metered Infra, never two.
+    const again = await resolveBindings(rec, { project: 'Finance', template: TEMPLATE });
+    expect(actionsIn(bodies).filter((a) => a === 'db_create')).toHaveLength(1);
+    const listed = await client.call<Array<{ id: string; name: string }>>('db_list', { project: 'Finance' });
+    expect(listed.filter((d) => d.name === 'Metered Infra').map((d) => d.id)).toEqual([again.metered]);
+  });
+
+  // Round 2 P1-4: a column an upgrade adopted by name (a Sync key a person added to v1) is found by its id after a rename.
+  it('[target] an adopted Sync key renamed after the v1 → v2 upgrade still keys the upsert: no duplicate rows', async () => {
+    const v1 = await client.call<Installed>('template_install', { template: 'burn-tracker@v1', project: 'Finance' });
+    const subs = v1.databases.find((d) => d.ref === TEMPLATE_REFS.subscriptions)!.id;
+    const own = await client.call<{ id: string }>('db_property_add', { database: subs, property: { name: SYNC_KEY, type: 'text' } });
+    const { bindings, adoptedProperties } = await resolveInstall(client, { project: 'Finance', template: 'burn-tracker@v2' });
+    expect(adoptedProperties).toEqual({ subscriptions: { [TEMPLATE_PROPERTY_IDS.subscriptions![SYNC_KEY]!]: own.id } });
+    const sinks = () => new KrnlSinks(client, bindings, state, { project: 'Finance', logger: silent as never, adoptedProperties });
+    expect(await sinks().upsert('subscriptions', [{ key: 'sub:figma', Name: 'Figma', Amount: 3800 }])).toEqual({ created: 1, updated: 0 });
+    await client.call('db_property_update', { database: subs, property_id: own.id, name: 'Key' });
+    // A replay of the install still answers what it adopted.
+    expect((await resolveInstall(client, { project: 'Finance', template: 'burn-tracker@v2' })).adoptedProperties).toEqual(adoptedProperties);
+    expect(await sinks().upsert('subscriptions', [{ key: 'sub:figma', Name: 'Figma', Amount: 3900 }])).toEqual({ created: 0, updated: 1 });
+    const rows = (await client.call<{ rows: Array<{ values: Record<string, unknown> }> }>('db_query', { database: subs, limit: 10 })).rows;
+    expect(rows.map((r) => [r.values.Key, r.values['Monthly cost']])).toEqual([['sub:figma', 3900]]);
+    const schema = parseSchema(await client.call('db_schema', { database: subs }), 'subscriptions');
+    expect([...schema.byId.values()].filter((p) => p.type === 'text' && /sync key|^key$/i.test(p.name)).map((p) => p.name)).toEqual(['Key']);
   });
 }
 

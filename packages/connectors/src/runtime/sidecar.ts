@@ -24,7 +24,7 @@ import { KrnlClient } from './krnl-client.js';
 import { createLogger, Redactor, type LogSink, type Logger } from './redact.js';
 import { backoffMs, realSleep, type Sleep } from './retry.js';
 import { Scheduler, type ScheduledStream } from './scheduler.js';
-import { KrnlSinks, resolveBindings, type Bindings } from './sinks.js';
+import { KrnlSinks, resolveInstall, type Bindings } from './sinks.js';
 import { EVENT_LEASE_MS, StateStore } from './state.js';
 import { Vault } from './vault.js';
 import { createAdminServer, createWebhookServer, type WebhookEndpoint } from './webhook-server.js';
@@ -204,10 +204,10 @@ export class Sidecar {
     if (this.bindings) return Promise.resolve(this.bindings);
     if (!this.booting) {
       const cfg = this.opts.config;
-      this.booting = resolveBindings(this.client, { targets: cfg.targets, template: cfg.template, project: cfg.project }, this.shutdown.signal)
-        .then((b) => {
+      this.booting = resolveInstall(this.client, { targets: cfg.targets, template: cfg.template, project: cfg.project }, this.shutdown.signal)
+        .then(({ bindings: b, adoptedProperties }) => {
           this.bindings = b;
-          this.sinks.setBindings(b);
+          this.sinks.setBindings(b, adoptedProperties);
           return b;
         })
         .finally(() => {
