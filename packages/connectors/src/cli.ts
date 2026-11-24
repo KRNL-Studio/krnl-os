@@ -7,6 +7,10 @@
 //   sync --once                     Every stream once, now; exit 1 if any failed.
 //   status                          Health, the webhook spool and which secrets are set (never values).
 //   events replay [--endpoint <id>] Requeue webhook events that failed for good.
+//   oauth google [--scopes gmail,calendar] [--client-file <client_secret.json>]
+//        Signs in to Google (loopback PKCE) with your own OAuth client and stores the refresh token
+//        for each connector named. The client comes from the downloaded client JSON file, or from
+//        `<connector>/client_id` (and client_secret) already in the vault.
 //
 // Errors never repeat what was typed: a secret pasted in the wrong place is never printed back.
 //
@@ -18,6 +22,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { builtinConnectors, type ConnectorFactory } from './connectors/index.js';
+import type { Resolver } from './runtime/egress.js';
+import { GOOGLE_SCOPES, startGooglePkceFlow, type GoogleConnectorId, type PkceFlowOptions, type PkceFlowResult } from './runtime/google-oauth.js';
 import { configPath, loadConfig, saveConfig, parseConfig, WORKSPACE_KEY_REF, type SidecarConfig } from './runtime/config.js';
 import { resolveKeyProvider, type KeyProvider } from './runtime/keys.js';
 import { agentEndpoint } from './runtime/krnl-client.js';
@@ -35,6 +41,8 @@ export interface CliIO {
   sidecar?: Partial<SidecarOptions>;
   /** Resolves when `run` should stop. Defaults to SIGINT/SIGTERM. */
   untilStopped?: () => Promise<void>;
+  /** Overrides for `oauth google` (tests): the flow itself, or its transport. */
+  oauth?: { flow?: (opts: PkceFlowOptions) => Promise<PkceFlowResult>; fetchImpl?: typeof fetch; resolve?: Resolver; timeoutMs?: number };
 }
 
 class UsageError extends Error {}
@@ -90,11 +98,11 @@ export function safeErrorMessage(e: unknown, argv: readonly string[]): string {
   return message;
 }
 
-const COMMAND_WORDS = new Set(['link', 'secret', 'set', 'run', 'sync', 'status', 'events', 'replay']);
+const COMMAND_WORDS = new Set(['link', 'secret', 'set', 'run', 'sync', 'status', 'events', 'replay', 'oauth', 'google']);
 
 const MAX_SECRET = 16 * 1024;
 const BOOLEAN_FLAGS = new Set(['once', 'help']);
-const VALUE_FLAGS = new Set(['data-dir', 'workspace', 'url', 'owner', 'project', 'config', 'endpoint']);
+const VALUE_FLAGS = new Set(['data-dir', 'workspace', 'url', 'owner', 'project', 'config', 'endpoint', 'scopes', 'client-file']);
 
 function parseArgs(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
   const positional: string[] = [];
@@ -197,6 +205,7 @@ const USAGE = `Usage: krnl-connectors <command> [--data-dir <dir>] [--workspace 
   sync --once
   status
   events replay [--endpoint <id>]
+  oauth google [--scopes gmail,calendar] [--client-file <client_secret.json>]
 `;
 
 export async function main(argv: string[], io: CliIO): Promise<number> {
@@ -220,6 +229,8 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
         return await status(rest, flags, io);
       case 'events':
         return await events(rest, flags, io);
+      case 'oauth':
+        return await oauth(rest, flags, io);
       default:
         throw new UsageError('Unknown command');
     }
@@ -372,4 +383,73 @@ async function events(rest: string[], flags: Map<string, string | true>, io: Cli
   } finally {
     await sidecar.close();
   }
+}
+
+/** Google's downloaded OAuth client file (`{"installed": {...}}`), with fixed errors that never quote it. */
+function readClientFile(path: string): { clientId: string; clientSecret?: string } {
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (e) {
+    throw new UsageError(`Failed to read the --client-file (${(e as NodeJS.ErrnoException)?.code ?? 'error'})`);
+  }
+  let v: unknown;
+  try {
+    v = JSON.parse(raw);
+  } catch {
+    throw new UsageError('The --client-file is not valid JSON');
+  }
+  const root = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  const c = (root.installed ?? root.web ?? root) as Record<string, unknown>;
+  if (!c || typeof c !== 'object' || typeof c.client_id !== 'string' || !c.client_id) throw new UsageError('The --client-file has no client_id (download it from Google Cloud → Credentials → your Desktop OAuth client)');
+  return { clientId: c.client_id, clientSecret: typeof c.client_secret === 'string' && c.client_secret ? c.client_secret : undefined };
+}
+
+async function oauth(rest: string[], flags: Map<string, string | true>, io: CliIO): Promise<number> {
+  if (rest.length !== 1 || rest[0] !== 'google') throw new UsageError('Usage: oauth google [--scopes gmail,calendar] [--client-file <client_secret.json>]');
+  const { dataDir, workspaceId } = where(flags, io.env);
+  const asked = ((flags.get('scopes') as string | undefined) ?? 'gmail,calendar').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (asked.length === 0 || !asked.every((s) => s in GOOGLE_SCOPES)) throw new UsageError('--scopes takes gmail, calendar, or both (gmail,calendar)');
+  const targets = [...new Set(asked)] as GoogleConnectorId[];
+  const vault = await Vault.open({ dataDir, workspaceId, keyProvider: keyOf(io), redactor: new Redactor() });
+  try {
+    let client: { clientId: string; clientSecret?: string } | undefined;
+    if (flags.get('client-file')) client = readClientFile(flags.get('client-file') as string);
+    else {
+      for (const c of targets) {
+        const clientId = await vault.get(c, 'client_id');
+        if (clientId) {
+          client = { clientId, clientSecret: await vault.get(c, 'client_secret') };
+          break;
+        }
+      }
+    }
+    if (!client) {
+      throw new UsageError(
+        'No Google OAuth client: pass --client-file <client_secret.json> (Google Cloud → Credentials → OAuth client → Desktop app), or store it first with `secret set gmail client_id` and `secret set gmail client_secret`',
+      );
+    }
+    const flow = io.oauth?.flow ?? startGooglePkceFlow;
+    const result = await flow({
+      clientId: client.clientId,
+      clientSecret: client.clientSecret,
+      scopes: targets.map((t) => GOOGLE_SCOPES[t]),
+      fetchImpl: io.oauth?.fetchImpl,
+      resolve: io.oauth?.resolve,
+      timeoutMs: io.oauth?.timeoutMs,
+      openUrl: (url) => void io.stderr.write(`Open this URL in your browser and allow access (waiting up to 5 minutes):\n\n  ${url}\n\n`),
+    });
+    for (const c of targets) {
+      await vault.set(c, 'client_id', client.clientId);
+      if (client.clientSecret) await vault.set(c, 'client_secret', client.clientSecret);
+      await vault.set(c, 'refresh_token', result.refreshToken);
+    }
+  } finally {
+    vault.close();
+  }
+  io.stdout.write(
+    `Stored the Google refresh token for ${targets.join(' and ')}.\n` +
+      'If your OAuth consent screen is still in "Testing", Google expires this token after 7 days: set it to "In production".\n',
+  );
+  return 0;
 }

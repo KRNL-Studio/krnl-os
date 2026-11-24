@@ -1,0 +1,17 @@
+{
+  "name": "tier-a-openai-plus",
+  "from": "OpenAI <noreply@tm.openai.com>",
+  "subject": "Your ChatGPT Plus subscription receipt",
+  "date": "2026-11-07",
+  "html": "<h2>Thanks for your payment</h2><table><tr><td>ChatGPT Plus Subscription (per month)</td><td>$20.00</td></tr>\n<tr><td>Tax</td><td>$0.00</td></tr><tr><td>Total</td><td>$20.00</td></tr></table><p>Invoice number 7C1D2E3F-0012</p>",
+  "expect": {
+    "tier": "A",
+    "vendor": "OpenAI",
+    "vendorSlug": "openai",
+    "amount": 20,
+    "currency": "USD",
+    "billingCycle": "monthly",
+    "invoiceId": "7C1D2E3F-0012",
+    "confidence": 1
+  }
+}

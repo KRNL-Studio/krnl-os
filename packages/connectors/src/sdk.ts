@@ -103,6 +103,17 @@ export interface WebhookHandler<Cfg> {
   /** A stable id for the delivery, so a redelivery is recognised and ignored. Prefer the sender's own delivery id. */
   eventId(req: RawRequest): string;
   handle(event: unknown, ctx: SyncContext<Cfg>): Promise<void>;
+  /**
+   * What to spool for a verified delivery (and later pass to `handle`). Defaults to the parsed JSON
+   * body; a handler whose sender puts personal data in its events keeps only the fields it needs.
+   * Throw to answer 400.
+   */
+  payload?(req: RawRequest): unknown;
+  /**
+   * A stream of the same connector to run once an event was handled — a webhook that only says
+   * "something changed" — debounced, and never while that stream is backing off after failures.
+   */
+  nudge?: string;
 }
 
 export const defineConnector = <C>(c: Connector<C>): Connector<C> => c;

@@ -37,5 +37,29 @@ export { Scheduler, type ScheduledStream, type SchedulerOptions } from './runtim
 export { ManualClock, systemClock, type Clock } from './runtime/clock.js';
 export { createWebhookServer, createAdminServer, bearerMatches, isLoopbackRequest, MAX_WEBHOOK_BODY } from './runtime/webhook-server.js';
 export { durationMs } from './runtime/duration.js';
-export { builtinConnectors, githubConnector, burnAlertsConnector, createWebhooksConnector, type ConnectorFactory } from './connectors/index.js';
+export {
+  builtinConnectors,
+  githubConnector,
+  burnAlertsConnector,
+  createWebhooksConnector,
+  gmailConnector,
+  createGmailConnector,
+  calendarConnector,
+  createCalendarConnector,
+  createStripeConnector,
+  type ConnectorFactory,
+} from './connectors/index.js';
+export { parseGmailConfig, planWrites, matchSubscription, type GmailConfig } from './connectors/gmail.js';
+export { parseReceipt, stripHtml, type ParsedReceipt, type EmailInput } from './connectors/gmail-parsers.js';
+export { parseCalendarConfig, renewalEventId, type CalendarConfig } from './connectors/calendar.js';
+export { parseStripeConfig, verifyStripeSignature, toMajor, type StripeConfig } from './connectors/stripe.js';
+export {
+  startGooglePkceFlow,
+  GoogleTokenSource,
+  GoogleOAuthError,
+  GOOGLE_SCOPES,
+  GOOGLE_SECRETS,
+  type PkceFlowOptions,
+  type PkceFlowResult,
+} from './runtime/google-oauth.js';
 export { main as cli } from './cli.js';

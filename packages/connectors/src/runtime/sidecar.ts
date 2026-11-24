@@ -54,6 +54,8 @@ export interface SidecarOptions {
 }
 
 export const MAX_EVENT_ATTEMPTS = 10;
+/** A webhook nudge never reruns a stream attempted less than this long ago. */
+export const NUDGE_MIN_INTERVAL_MS = 60_000;
 const EVENT_RETRY_BASE_MS = 30_000;
 const EVENT_PAGE = 100;
 
@@ -264,6 +266,36 @@ export class Sidecar {
   }
 
   private async processDue(): Promise<void> {
+    const nudges = new Set<string>();
+    try {
+      await this.processPages(nudges);
+    } finally {
+      await this.runNudges(nudges);
+    }
+  }
+
+  /**
+   * Runs the streams handled webhook events asked for (`WebhookHandler.nudge`), each once: through
+   * the stream's own lock, never while it backs off after failures, and at most once a minute.
+   */
+  private async runNudges(nudges: Set<string>): Promise<void> {
+    for (const key of nudges) {
+      if (this.shutdown.signal.aborted) return;
+      const [connector, stream] = key.split('\0') as [string, string];
+      if (!this.connectors.get(connector)?.connector.streams?.[stream]) continue;
+      const now = this.clock.now();
+      const run = this.state.getRun(connector, stream);
+      if (run.nextRetryAt && run.nextRetryAt.getTime() > now.getTime()) continue;
+      if (run.lastAttemptAt && now.getTime() - run.lastAttemptAt.getTime() < NUDGE_MIN_INTERVAL_MS) continue;
+      try {
+        await this.runStream(connector, stream);
+      } catch (e) {
+        this.logger.log('warn', 'A webhook nudge could not run its stream', { connector, stream, error: this.redactor.message(e) });
+      }
+    }
+  }
+
+  private async processPages(nudges: Set<string>): Promise<void> {
     const now = this.clock.now();
     const maxRunMs = Math.max(1_000, EVENT_LEASE_MS - 60_000);
     // Keyset pagination: rows that cannot run now (unknown endpoint) never hide the ones behind them.
@@ -302,6 +334,8 @@ export class Sidecar {
         const at = this.clock.now();
         if (r.ok) {
           if (!this.state.markEventProcessed(ev.rowid, this.workerId, at)) this.logger.log('warn', 'Lost the claim on a webhook event before finishing it', { endpoint: ev.endpointId });
+          const nudge = endpoint?.handler.nudge;
+          if (typeof nudge === 'string' && nudge) nudges.add(`${lc.connector.id}\0${nudge}`);
           continue;
         }
         // Orderly shutdown releases the claim without burning a delivery's retry budget.

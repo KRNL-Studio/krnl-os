@@ -154,7 +154,7 @@ export function createWebhookServer(opts: WebhookServerOptions): Server {
     let payload: unknown;
     try {
       eventId = endpoint.handler.eventId(raw);
-      payload = JSON.parse(rawBody.toString('utf8'));
+      payload = endpoint.handler.payload ? endpoint.handler.payload(raw) : JSON.parse(rawBody.toString('utf8'));
     } catch {
       return send(res, 400, { error: 'bad_payload' });
     }

@@ -1,0 +1,16 @@
+{
+  "name": "tier-b-acme-india-lakh",
+  "from": "Acme Cloud India <invoices@acmecloud.in>",
+  "subject": "Invoice INV-88412 from Acme Cloud",
+  "date": "2026-11-11",
+  "html": "<p>Dedicated cluster (quarterly)</p><p><b>Grand Total</b> &#8377;1,23,456.50</p>",
+  "expect": {
+    "tier": "B",
+    "vendor": "Acme Cloud India",
+    "amount": 123456.5,
+    "currency": "INR",
+    "billingCycle": "quarterly",
+    "invoiceId": "INV-88412",
+    "confidence": 1
+  }
+}

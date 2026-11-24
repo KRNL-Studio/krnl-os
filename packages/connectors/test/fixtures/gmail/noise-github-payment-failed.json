@@ -1,0 +1,8 @@
+{
+  "name": "noise-github-payment-failed",
+  "from": "GitHub <noreply@github.com>",
+  "subject": "[GitHub] Payment failed for acme-org",
+  "date": "2026-11-03",
+  "plain": "We were unable to charge your card for $20.00. Please update your payment method.",
+  "expect": null
+}

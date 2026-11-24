@@ -1,0 +1,406 @@
+// Google OAuth 2.0 for the Google connectors (gmail, calendar), with a client you bring yourself: a
+// "Desktop app" OAuth client from your own Google Cloud project. Its client_id, client_secret and
+// the refresh token live in the vault under each connector's name; nothing here writes them anywhere
+// else, and no error ever quotes them or what Google answered.
+//
+// - `startGooglePkceFlow` is the one-time sign-in: an ephemeral listener on 127.0.0.1 (port 0), an
+//   S256 PKCE challenge, a random `state` compared in constant time, and the code exchanged at
+//   oauth2.googleapis.com over the egress-checked fetch. The listener takes `GET /callback` with a
+//   loopback Host only, answers with fixed HTML (never echoing the query), and is torn down however
+//   the flow ends.
+// - `GoogleTokenSource` turns the refresh token into short-lived access tokens through `ctx.fetch`
+//   (so the allowlist, DNS pinning, byte cap, timeout and scrubbing all apply). Tokens are cached in
+//   memory only, per (connector, scopes, credential), against the monotonic clock, refreshed 60s
+//   early; concurrent callers share one refresh, and each caller's own signal still aborts its wait.
+
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { SyncContext } from '../sdk.js';
+import { createEgressFetch } from './egress.js';
+import { discardBody, readBodyCapped } from './http-body.js';
+import { Redactor } from './redact.js';
+
+export const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+export const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+export const GOOGLE_TOKEN_HOST = 'oauth2.googleapis.com';
+/** The narrowest scope each Google connector needs. */
+export const GOOGLE_SCOPES = Object.freeze({
+  gmail: 'https://www.googleapis.com/auth/gmail.readonly',
+  calendar: 'https://www.googleapis.com/auth/calendar.app.created',
+} as const);
+export type GoogleConnectorId = keyof typeof GOOGLE_SCOPES;
+/** The vault names every Google connector declares. `client_secret` is read only when `useClientSecret`. */
+export const GOOGLE_SECRETS = Object.freeze(['client_id', 'client_secret', 'refresh_token'] as const);
+/** Refresh this long before Google says a token expires. */
+export const REFRESH_EARLY_MS = 60_000;
+const MAX_TOKEN_BODY = 64 * 1024;
+const TOKEN = /^[\x21-\x7e]{10,4096}$/;
+const ERROR_CODE = /^[a-z_]{1,64}$/;
+
+export class GoogleOAuthError extends Error {
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message);
+    this.name = 'GoogleOAuthError';
+  }
+}
+
+/** A PKCE pair: a 43-character base64url verifier and its S256 challenge. */
+export function pkcePair(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(32).toString('base64url');
+  return { verifier, challenge: createHash('sha256').update(verifier, 'ascii').digest('base64url') };
+}
+
+/** Constant-time equality of two strings, false on any length difference. */
+export function sameString(a: string, b: string): boolean {
+  const x = Buffer.from(a, 'utf8');
+  const y = Buffer.from(b, 'utf8');
+  return x.length === y.length && x.length > 0 && timingSafeEqual(x, y);
+}
+
+export const INVALID_GRANT_HINT =
+  'Google refused the refresh token (invalid_grant): it was revoked, it expired, or the OAuth app is still in "Testing" mode, ' +
+  'where Google expires refresh tokens after 7 days. Set the app to "In production" on the OAuth consent screen, then run ' +
+  '`krnl-connectors oauth google` again.';
+
+/** The token endpoint's answer, parsed by hand into the fields we use. Never quotes the body. */
+async function tokenResponse(res: Response, what: string): Promise<Record<string, unknown>> {
+  if (!res.ok) {
+    let code: string | undefined;
+    if (res.status === 400 || res.status === 401) {
+      // Only Google's error code is kept, and only if it is plainly a code; its description is dropped.
+      try {
+        const body = JSON.parse((await readBodyCapped(res, MAX_TOKEN_BODY)).toString('utf8')) as { error?: unknown };
+        if (typeof body?.error === 'string' && ERROR_CODE.test(body.error)) code = body.error;
+      } catch {
+        // Not JSON: the status alone.
+      }
+    } else {
+      await discardBody(res);
+    }
+    if (code === 'invalid_grant') throw new GoogleOAuthError(INVALID_GRANT_HINT, code);
+    if (code === 'invalid_client' || code === 'unauthorized_client') {
+      throw new GoogleOAuthError(`Google refused the OAuth client during ${what} (${code}): check client_id and client_secret, and useClientSecret`, code);
+    }
+    throw new GoogleOAuthError(`Google's token endpoint answered ${res.status} during ${what}${code ? ` (${code})` : ''}`, code);
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse((await readBodyCapped(res, MAX_TOKEN_BODY)).toString('utf8'));
+  } catch {
+    throw new GoogleOAuthError(`Google's token endpoint did not answer valid JSON during ${what}`);
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new GoogleOAuthError(`Google's token endpoint answered something unexpected during ${what}`);
+  return body as Record<string, unknown>;
+}
+
+const form = (fields: Record<string, string | undefined>) => {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(fields)) if (v !== undefined) p.set(k, v);
+  return p.toString();
+};
+
+// ---- the one-time sign-in ----
+
+export interface PkceFlowOptions {
+  clientId: string;
+  /** Google's Desktop clients have one (it is not confidential there); leave it out for clients that do not. */
+  clientSecret?: string;
+  scopes: readonly string[];
+  /** Shows the consent URL (the CLI prints it). The flow waits for the browser to come back. */
+  openUrl(url: string): void | Promise<void>;
+  /** The transport for the code exchange; it is wrapped in the egress checks either way. */
+  fetchImpl?: typeof fetch;
+  resolve?: Parameters<typeof createEgressFetch>[0]['resolve'];
+  /** How long to wait for the browser. Default 5 minutes. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Called once the listener is up (tests). */
+  onListening?(port: number): void;
+}
+
+export interface PkceFlowResult {
+  refreshToken: string;
+  /** The scopes Google granted, space separated. */
+  scope: string;
+}
+
+const CALLBACK_HTML =
+  '<!doctype html><meta charset="utf-8"><title>KRNL connectors</title>' +
+  '<body style="font-family:system-ui;margin:3rem"><h1>Signed in</h1><p>You can close this window and return to the terminal.</p></body>';
+const REFUSED_HTML = '<!doctype html><meta charset="utf-8"><title>KRNL connectors</title><body style="font-family:system-ui;margin:3rem"><h1>Not accepted</h1></body>';
+
+function reply(res: ServerResponse, status: number, html: string): void {
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': Buffer.byteLength(html),
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'",
+    connection: 'close',
+  });
+  res.end(html);
+}
+
+/**
+ * Runs the loopback PKCE sign-in and exchanges the code for a refresh token. Every secret it
+ * touches (the code, the verifier, the client secret, the tokens) is known to its scrubber, so even
+ * a transport error cannot carry one out.
+ */
+export async function startGooglePkceFlow(opts: PkceFlowOptions): Promise<PkceFlowResult> {
+  if (!opts.clientId || !/^[\x21-\x7e]{6,512}$/.test(opts.clientId)) throw new GoogleOAuthError('The OAuth client_id is not valid');
+  if (opts.scopes.length === 0) throw new GoogleOAuthError('No scopes were asked for');
+  const redactor = new Redactor().add(opts.clientSecret);
+  const { verifier, challenge } = pkcePair();
+  const state = randomBytes(32).toString('base64url');
+  redactor.add(verifier).add(state);
+
+  let server: Server | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    let settle!: { ok(code: string): void; fail(e: Error): void };
+    const codePromise = new Promise<string>((resolve, reject) => (settle = { ok: resolve, fail: reject }));
+    codePromise.catch(() => {});
+    let port = 0;
+    let done = false;
+
+    const onRequest = (req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      const host = req.headers.host ?? '';
+      // DNS rebinding and stray local requests: only this exact loopback origin, only GET /callback.
+      if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return reply(res, 400, REFUSED_HTML);
+      if (req.method !== 'GET') return reply(res, 405, REFUSED_HTML);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+      } catch {
+        return reply(res, 400, REFUSED_HTML);
+      }
+      if (url.pathname !== '/callback') return reply(res, 404, REFUSED_HTML);
+      if (done) return reply(res, 410, REFUSED_HTML);
+      // Without the right state nothing counts — not even an error — so a stray request cannot end the flow.
+      const got = url.searchParams.get('state') ?? '';
+      if (!sameString(got, state)) return reply(res, 400, REFUSED_HTML);
+      const error = url.searchParams.get('error');
+      if (error !== null) {
+        done = true;
+        reply(res, 200, REFUSED_HTML);
+        const code = ERROR_CODE.test(error) ? error : 'error';
+        return settle.fail(new GoogleOAuthError(`Google sign-in did not complete (${code})`, code));
+      }
+      const code = url.searchParams.get('code');
+      if (!code || code.length > 2048 || !/^[\x21-\x7e]+$/.test(code)) return reply(res, 400, REFUSED_HTML);
+      done = true;
+      redactor.add(code);
+      reply(res, 200, CALLBACK_HTML);
+      settle.ok(code);
+    };
+
+    server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000, keepAliveTimeout: 1_000, maxHeaderSize: 16 * 1024 }, onRequest);
+    server.maxConnections = 16;
+    server.maxHeadersCount = 64;
+    await new Promise<void>((resolve, reject) => {
+      server!.once('error', reject);
+      server!.listen(0, '127.0.0.1', () => {
+        server!.off('error', reject);
+        resolve();
+      });
+    });
+    port = (server.address() as AddressInfo).port;
+    opts.onListening?.(port);
+    const redirectUri = `http://127.0.0.1:${port}/callback`;
+
+    const timeoutMs = opts.timeoutMs ?? 5 * 60_000;
+    timer = setTimeout(() => settle.fail(new GoogleOAuthError('Timed out waiting for the Google sign-in to finish')), timeoutMs);
+    timer.unref?.();
+    if (opts.signal) {
+      onAbort = () => settle.fail(new GoogleOAuthError('The Google sign-in was cancelled'));
+      if (opts.signal.aborted) onAbort();
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const auth = new URL(GOOGLE_AUTH_URL);
+    auth.search = form({
+      client_id: opts.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: opts.scopes.join(' '),
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state,
+      // A refresh token, every time: without prompt=consent a repeat sign-in returns none.
+      access_type: 'offline',
+      prompt: 'consent',
+    });
+    await opts.openUrl(auth.toString());
+    const code = await codePromise;
+
+    const fetchToken = createEgressFetch({ hosts: [GOOGLE_TOKEN_HOST], redactor, fetchImpl: opts.fetchImpl, resolve: opts.resolve, signal: opts.signal, maxRetries: 1 });
+    let res: Response;
+    try {
+      res = await fetchToken(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: form({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: opts.clientId, client_secret: opts.clientSecret, redirect_uri: redirectUri }),
+      });
+    } catch (e) {
+      throw new GoogleOAuthError(`Could not reach Google's token endpoint: ${redactor.message(e)}`);
+    }
+    const body = await tokenResponse(res, 'sign-in');
+    const refreshToken = body.refresh_token;
+    if (typeof refreshToken !== 'string' || !TOKEN.test(refreshToken)) {
+      throw new GoogleOAuthError('Google did not return a refresh token: remove the app at https://myaccount.google.com/permissions and sign in again');
+    }
+    const scope = typeof body.scope === 'string' ? body.scope : '';
+    const granted = new Set(scope.split(/\s+/).filter(Boolean));
+    const missing = opts.scopes.filter((s) => !granted.has(s));
+    if (missing.length) throw new GoogleOAuthError(`Google did not grant every scope asked for (missing: ${missing.join(', ')}): sign in again and allow them all`);
+    return { refreshToken, scope };
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) opts.signal?.removeEventListener('abort', onAbort);
+    if (server) {
+      const s = server;
+      await new Promise<void>((r) => {
+        s.close(() => r());
+        s.closeAllConnections();
+      });
+    }
+  }
+}
+
+// ---- access tokens for a sync ----
+
+export interface TokenRequest {
+  connector: string;
+  scopes: readonly string[];
+  /** Send client_secret too (Google's Desktop and Web clients need it; default true). */
+  useClientSecret?: boolean;
+}
+
+type TokenCtx = Pick<SyncContext<unknown>, 'fetch' | 'secret' | 'signal'>;
+
+interface Cached {
+  token: string;
+  expiresAt: number;
+}
+
+/** Resolves with `p`, or rejects as soon as `signal` aborts (the shared refresh itself keeps going). */
+function raced<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new GoogleOAuthError('The token request was aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new GoogleOAuthError('The token request was aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+export class GoogleTokenSource {
+  private readonly cache = new Map<string, Cached>();
+  private readonly inflight = new Map<string, Promise<Cached>>();
+  private readonly now: () => number;
+  /** Token endpoint calls made (tests and diagnostics). */
+  refreshes = 0;
+
+  constructor(opts: { now?: () => number } = {}) {
+    this.now = opts.now ?? (() => performance.now());
+  }
+
+  /** A valid access token for `req`, from the cache or a refresh. */
+  async accessToken(ctx: TokenCtx, req: TokenRequest): Promise<string> {
+    const clientId = await ctx.secret('client_id');
+    const refreshToken = await ctx.secret('refresh_token');
+    const clientSecret = req.useClientSecret === false ? undefined : await ctx.secret('client_secret');
+    // The credential is part of the key (hashed), so a rotated refresh token never reuses an old access token.
+    const cred = createHash('sha256').update(`${clientId}\0${refreshToken}\0${clientSecret ?? ''}`).digest('hex').slice(0, 32);
+    const key = `${req.connector}\0${[...req.scopes].sort().join(' ')}\0${cred}`;
+    for (let attempt = 0; ; attempt++) {
+      const hit = this.cache.get(key);
+      const t = this.now();
+      if (hit && t < hit.expiresAt) return hit.token;
+      if (hit) this.cache.delete(key);
+      let p = this.inflight.get(key);
+      if (!p) {
+        p = this.refresh(ctx, { clientId, clientSecret, refreshToken }).then((c) => {
+          this.cache.set(key, c);
+          return c;
+        });
+        const mine = p;
+        mine.finally(() => this.inflight.get(key) === mine && this.inflight.delete(key)).catch(() => {});
+        this.inflight.set(key, p);
+      }
+      try {
+        return (await raced(p, ctx.signal)).token;
+      } catch (e) {
+        // Another caller's refresh may have been aborted by that caller's run: try once on our own.
+        if (attempt === 0 && !ctx.signal.aborted && e instanceof GoogleOAuthError && /aborted/.test(e.message) && this.inflight.get(key) !== p) continue;
+        throw e;
+      }
+    }
+  }
+
+  /** Forgets cached tokens (after a 401 from an API, say), for one connector or all. */
+  invalidate(connector?: string): void {
+    for (const k of [...this.cache.keys()]) if (connector === undefined || k.startsWith(`${connector}\0`)) this.cache.delete(k);
+  }
+
+  private async refresh(ctx: TokenCtx, c: { clientId: string; clientSecret?: string; refreshToken: string }): Promise<Cached> {
+    this.refreshes++;
+    let res: Response;
+    try {
+      res = await ctx.fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: form({ grant_type: 'refresh_token', client_id: c.clientId, client_secret: c.clientSecret, refresh_token: c.refreshToken }),
+      });
+    } catch (e) {
+      if (ctx.signal.aborted) throw new GoogleOAuthError('The token request was aborted');
+      throw e;
+    }
+    const started = this.now();
+    const body = await tokenResponse(res, 'token refresh');
+    const token = body.access_token;
+    if (typeof token !== 'string' || !TOKEN.test(token)) throw new GoogleOAuthError("Google's token endpoint returned no usable access token");
+    const expiresIn = typeof body.expires_in === 'number' && Number.isFinite(body.expires_in) && body.expires_in > 0 ? Math.min(body.expires_in, 86_400) : 3600;
+    return { token, expiresAt: started + Math.max(0, expiresIn * 1000 - REFRESH_EARLY_MS) };
+  }
+}
+
+/**
+ * `GET`/`PUT`/`POST`/`DELETE` to a Google API with a bearer token. A 401 drops the cached token and
+ * tries once more with a fresh one (a token revoked early, or a clock that lied).
+ */
+export async function googleFetch(
+  ctx: TokenCtx,
+  tokens: GoogleTokenSource,
+  req: TokenRequest,
+  url: string,
+  init: { method?: string; body?: unknown } = {},
+): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const token = await tokens.accessToken(ctx, req);
+    const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json' };
+    if (init.body !== undefined) headers['content-type'] = 'application/json';
+    const res = await ctx.fetch(url, { method: init.method ?? 'GET', headers, body: init.body === undefined ? undefined : JSON.stringify(init.body) });
+    if (res.status === 401 && attempt === 0) {
+      await discardBody(res);
+      tokens.invalidate(req.connector);
+      continue;
+    }
+    return res;
+  }
+}
+
+/** A response body as JSON, parsed by hand: a SyntaxError would quote upstream's text. */
+export async function jsonOf(res: Response, what: string): Promise<unknown> {
+  try {
+    return JSON.parse(await res.text());
+  } catch {
+    throw new Error(`${what} was not valid JSON`);
+  }
+}
