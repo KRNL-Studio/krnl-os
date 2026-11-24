@@ -544,6 +544,27 @@ function contractCases(fresh: () => Promise<Backend & { close(): Promise<void> }
     expect(await sinks.update('subscriptions', [{ id: row!.id, values: { Amount: 23 }, expect: { Phase: 'Active' } }])).toEqual({ updated: 0, missing: [], conflicts: [], refused: [row!.id] });
     expect((await rawRows(b.subscriptions))[0]!.values).toMatchObject({ Amount: 21 });
   });
+
+  it('[target] workspace-root recovery ignores project databases when recreating a missing database', async () => {
+    // Round 22 P1-3: when the connector runs at workspace root (no `project`) and the root install
+    // loses Expenses, an unrelated project's standalone `Expenses` database must never be bound or
+    // written to; recovery must create a fresh workspace-root Expenses database instead.
+    const first = await resolveInstall(client, { template: TEMPLATE });
+    const projDb = await client.call<{ id: string }>('db_create', {
+      name: 'Expenses',
+      project: 'Finance',
+      properties: [{ name: 'Item', type: 'title' }, { name: 'Amount', type: 'number' }],
+    });
+    await client.call('delete_forever', { kind: 'database', id: first.bindings.expenses, confirm: 'Expenses' });
+    const second = await resolveInstall(client, { template: TEMPLATE });
+    expect(second.bindings.expenses).not.toBe(projDb.id);
+    expect(second.bindings.expenses).not.toBe(first.bindings.expenses);
+    expect(second.bindings.subscriptions).toBe(first.bindings.subscriptions);
+    expect(second.bindings.metered).toBe(first.bindings.metered);
+    const allDbs = await client.call<Array<{ id: string; projectId?: string | null }>>('db_list', {});
+    const recreated = allDbs.find((d: { id: string; projectId?: string | null }) => d.id === second.bindings.expenses);
+    expect(recreated?.projectId ?? null).toBeNull();
+  });
 }
 
 describe('contract parity: the stand-in answers as krnl-serve does', () => {

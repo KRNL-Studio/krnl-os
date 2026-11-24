@@ -416,6 +416,7 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
               id,
               name: d.name,
               rowCount: d.rows.length,
+              ...(d.project ? { projectId: d.project } : {}),
               ...(d.templateInstallKey ? { templateInstallKey: d.templateInstallKey } : {}),
               ...(d.templateInstallKey && d.ref ? { templateRef: d.ref } : {}),
             })),

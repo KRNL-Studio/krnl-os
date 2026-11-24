@@ -2504,27 +2504,99 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             .unwrap_err();
         assert_eq!(code_and_message(err7b).0, "conflict");
         assert_eq!(f7b.agent("ui_page_get", json!({ "page": cc_page }))["spec"], cc_orig_spec);
+
+        // 7c. Round 22 P1-2: Permanently deleting that custom-currency Expenses database on a
+        //     baseline-only replica (where the retained v2 baseline still carries the mismatch) must
+        //     still classify the install as custom — NEVER emitting `"is no longer whole"` for
+        //     connector recovery.
+        let cc_ops: Vec<Operation> = cc_db_doc
+            .iter()
+            .filter(|(k, _)| k.as_str() != "_id")
+            .map(|(k, v)| Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+            })
+            .collect();
+        f7b.w
+            .app
+            .store
+            .write(|w| {
+                crate::functions::doc_content::tests::activate_shared_baseline(w, &f7b.s.ws, None, [], [16; 32])?;
+                for sql in [
+                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                ] {
+                    w.conn().execute(sql, (Table::Databases.number(), &cc_exp))?;
+                }
+                w.seed_v2(&RowMutation {
+                    row: TypedRowId::new(Table::Databases, cc_exp.clone()).unwrap(),
+                    origin: RowOrigin::LegacyBaseline { manifest: [10u8; 32] },
+                    transaction: TransactionId([10u8; 16]),
+                    placement: Placement { before: None, after: None },
+                    operations: cc_ops,
+                })?;
+                w.delete(Table::Databases, &cc_exp)?;
+                Ok(())
+            })
+            .unwrap();
+        let (code7c, msg7c) = code_and_message(
+            f7b.w
+                .call(&f7b.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+                .unwrap_err(),
+        );
+        assert_eq!(code7c, "conflict");
+        assert!(
+            !msg7c.contains("is no longer whole"),
+            "rejected custom install with deleted DB must not emit connector recovery signal: {msg7c}"
+        );
     }
 
-    // 9. Round 21 P2-3: A keyless rematerialized Phase 2B custom `burn-tracker@v1` bundle with
-    //    first-page slug `quarterly-budget` resolves to `"quarterly-budget"` (NEVER `"burn-tracker"`),
-    //    so a default built-in `burn-tracker@v2` install succeeds beside it without conflict.
+    // 9. Round 21 P2-3 + Round 22 P1-1 & P2-4:
+    //    (a) A keyless baseline-only `quarterly-budget` custom copy with matching widget and page spec
+    //        but different DB currency (and archived widget) resolves to `"quarterly-budget"` (NEVER
+    //        `"burn-tracker"`), so a default built-in `burn-tracker@v2` install succeeds beside it.
+    //    (b) A Phase 2B custom `burn-tracker@v1` that copied the built-in DBs, widget, and page spec
+    //        with first-page slug `quarterly-budget` (unprefixed widget) is NEVER claimed or upgraded
+    //        by a default `burn-tracker@v2` request.
     let f9 = Fixture::new("ui-template-p2b-keyless-custom-no-block");
-    let custom_q_spec = json!({
-        "specVersion": 1, "id": "quarterly_budget", "title": "Quarterly Budget",
-        "root": { "type": "stack", "id": "root", "children": [] }
-    });
+    let qb = f9.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let qb_orig_page = qb["pages"][0]["id"].as_str().unwrap().to_owned();
+    let qb_exp = by_ref(&qb, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    let qb_wid = qb["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let qb_spec = f9.agent("ui_page_get", json!({ "page": qb_orig_page }))["spec"].clone();
+    f9.w.app.store.write(|w| w.delete(Table::UiPages, &qb_orig_page)).unwrap();
     let q_page = f9.agent(
         "ui_page_create",
-        json!({ "project": "KOB", "slug": "quarterly-budget", "title": "Quarterly Budget", "spec": custom_q_spec }),
+        json!({ "project": "KOB", "slug": "quarterly-budget", "title": "Quarterly Budget", "spec": qb_spec }),
     )["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let p2b_q_record = json!({ "id": "burn-tracker@v1", "databases": [], "widgets": [] });
+    let p2b_q_record = json!({
+        "id": "burn-tracker@v1",
+        "databases": qb["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": qb_wid, "version": 1 }]
+    });
+    let mut qb_db_doc = f9.w.app.store.read(|r| r.get(Table::Databases, &qb_exp)).unwrap().unwrap();
+    for p in qb_db_doc["properties"].as_array_mut().unwrap() {
+        if p["id"] == "p_amount" {
+            p["settings"]["currency"] = json!("$");
+        }
+    }
     f9.w.app
         .store
         .write(|w| {
+            w.conn().execute("delete from ops where id in (?1, ?2, ?3)", (&qb_exp, &qb_wid, &q_page))?;
+            w.conn().execute(
+                "update databases set doc = json_set(doc, '$.properties', json(?1)) where id = ?2",
+                (qb_db_doc["properties"].to_string(), &qb_exp),
+            )?;
+            w.conn().execute(
+                "update uiWidgets set doc = json_set(doc, '$.archived', json('true')) where id = ?1",
+                [&qb_wid],
+            )?;
             w.conn().execute(
                 "update uiPages set doc = json_remove(json_set(doc, '$.template', json(?1)), '$.installKey') where id = ?2",
                 (p2b_q_record.to_string(), &q_page),
@@ -2541,6 +2613,50 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
     );
     assert_eq!(q_listed["pages"].as_array().unwrap().len(), 1);
     assert_eq!(q_listed["pages"][0]["_id"], q_page);
+
+    let f9b = Fixture::new("ui-template-p2b-custom-slug-unprefixed-widget");
+    let qb2 = f9b.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let qb2_orig = qb2["pages"][0]["id"].as_str().unwrap().to_owned();
+    let qb2_wid = qb2["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let qb2_spec = f9b.agent("ui_page_get", json!({ "page": qb2_orig }))["spec"].clone();
+    f9b.w.app.store.write(|w| w.delete(Table::UiPages, &qb2_orig)).unwrap();
+    let qb2_page = f9b.agent(
+        "ui_page_create",
+        json!({ "project": "KOB", "slug": "quarterly-budget", "title": "Quarterly Budget", "spec": qb2_spec }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2b_qb2_record = json!({
+        "id": "burn-tracker@v1",
+        "installKey": "quarterly-budget",
+        "databases": qb2["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": qb2_wid, "version": 1 }]
+    });
+    f9b.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'quarterly-budget', '$.template', json(?1)) where id = ?2",
+                (p2b_qb2_record.to_string(), &qb2_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err9b = f9b
+        .w
+        .call(&f9b.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+        .unwrap_err();
+    assert_eq!(code_and_message(err9b).0, "conflict");
+    assert_eq!(f9b.agent("ui_page_get", json!({ "page": qb2_page }))["spec"], qb2_spec);
+    assert_eq!(
+        f9b.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }))
+            ["pages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 
     // 8. Round 20 P2-3: Permanently deleting a Phase 2B database must still report `"is no longer whole"`
     //    on `burn-tracker@v2` so `packages/connectors` can recover surviving DBs and recreate the missing one.

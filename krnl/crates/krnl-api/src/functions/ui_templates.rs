@@ -303,12 +303,18 @@ fn phase2b_builtin_install(
             if ws.as_str() != Some(workspace) {
                 return Ok(None);
             }
+        } else if let Some(orig_ws) =
+            r.original_field(Table::Databases, db_id, "workspaceId").map_err(AppError::Internal)?
+        {
+            if orig_ws.as_str() != Some(workspace) {
+                return Ok(None);
+            }
         }
         // Phase 2B (`907d129a`) always recorded each database's creation-time `name` and
         // `properties` (`[{id, name, type}]`) in `template.databases`. Verify that immutable
         // creation-time schema matches the built-in bundle, and also verify full property
-        // definitions (including `settings`) via `created_field` when creation history exists or
-        // against the live database when authorizing an upgrade on a baseline-only replica.
+        // definitions (including `settings`) against true creation history, retained baseline
+        // history (even if the database was permanently deleted), or the live database.
         if h.get("name") != w.get("name") {
             return Ok(None);
         }
@@ -325,19 +331,18 @@ fn phase2b_builtin_install(
         if *have_props != want_props {
             return Ok(None);
         }
-        match r.created_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
-            Some(orig_props) => {
-                if Some(&orig_props) != w.get("properties") {
-                    return Ok(None);
+        let recorded_props =
+            match r.original_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)? {
+                Some(v) => Some(v),
+                None if db_ws.is_some() => {
+                    r.get_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?
                 }
+                None => None,
+            };
+        if let Some(props) = recorded_props {
+            if Some(&props) != w.get("properties") {
+                return Ok(None);
             }
-            None if strict && db_ws.is_some() => {
-                let live_props = r.get_field(Table::Databases, db_id, "properties").map_err(AppError::Internal)?;
-                if live_props.as_ref() != w.get("properties") {
-                    return Ok(None);
-                }
-            }
-            None => {}
         }
         refs.insert(hr.to_owned(), db_id.to_owned());
     }
@@ -382,11 +387,17 @@ fn phase2b_builtin_install(
             if ws.as_str() != Some(workspace) {
                 return Ok(None);
             }
+        } else if let Some(orig_ws) =
+            r.original_field(Table::UiWidgets, wid, "workspaceId").map_err(AppError::Internal)?
+        {
+            if orig_ws.as_str() != Some(workspace) {
+                return Ok(None);
+            }
         }
         let widget_exists = widget_ws.is_some();
-        // Always verify widget manifest against creation history (`created_field`), or against the
-        // stored manifest when only a baseline snapshot exists (never bypassed by `version > 1`).
-        let manifest_ok = match r.created_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)? {
+        // Always verify widget manifest against creation/retained baseline history (`original_field`),
+        // or against the stored manifest when live (never bypassed by `version > 1`).
+        let manifest_ok = match r.original_field(Table::UiWidgets, wid, "manifest").map_err(AppError::Internal)? {
             Some(orig) => orig == expected_manifest,
             None => {
                 !widget_exists
@@ -398,22 +409,30 @@ fn phase2b_builtin_install(
             return Ok(None);
         }
         // Verify widget HTML against true creation history (`created_field`, never a post-edit v2
-        // `Baseline` snapshot). When `strict` (authorizing an upgrade), require positive creation
-        // evidence or an exact live match — never letting an unverified baseline-only HTML edit
-        // qualify a custom bundle for upgrade. When `!strict` (install-key resolution only), allow an
-        // edited widget's HTML while its manifest, title, and description match the built-in widget.
+        // `Baseline` snapshot). When `strict` (authorizing an upgrade), also check any retained
+        // baseline history (even if deleted) or live HTML — never letting an unverified baseline-only
+        // HTML edit qualify a custom bundle for upgrade. When `!strict` (install-key resolution only),
+        // allow an edited widget's HTML while its manifest, title, and description match the built-in.
         let html_ok = match r.created_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
             Some(orig) => orig.as_str() == Some(want_html),
             None => {
-                if !widget_exists
+                if strict {
+                    let retained_or_live =
+                        match r.original_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)? {
+                            Some(v) => Some(v),
+                            None if widget_exists => {
+                                r.get_field(Table::UiWidgets, wid, "htmlBundle").map_err(AppError::Internal)?
+                            }
+                            None => None,
+                        };
+                    retained_or_live.is_none_or(|v| v.as_str() == Some(want_html))
+                } else if !widget_exists
                     || r.get_field(Table::UiWidgets, wid, "htmlBundle")
                         .map_err(AppError::Internal)?
                         .and_then(|v| v.as_str().map(|s| s == want_html))
                         .unwrap_or(false)
                 {
                     true
-                } else if strict {
-                    false
                 } else {
                     let edited = r
                         .get_field(Table::UiWidgets, wid, "version")
@@ -453,6 +472,8 @@ fn phase2b_builtin_install(
     if want_pages.is_empty() {
         return Ok(None);
     }
+    let key = bundle.get("key").and_then(Value::as_str).unwrap_or_default();
+    let inferred_install = prefix.as_ref().and_then(|p| p.as_deref());
     let actual_spec = match r.created_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)? {
         Some(orig) => Some(orig),
         None => r.get_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)?,
@@ -460,13 +481,35 @@ fn phase2b_builtin_install(
     let Some(actual_spec) = actual_spec else {
         return Ok(None);
     };
-    let spec_matches = want_pages.iter().any(|wp| {
+    let created_slug = r.created_field(Table::UiPages, page_id, "slug").map_err(AppError::Internal)?;
+    let fallback_slug = if created_slug.is_none() {
+        match r.original_field(Table::UiPages, page_id, "slug").map_err(AppError::Internal)? {
+            Some(v) => Some(v),
+            None => r.get_field(Table::UiPages, page_id, "slug").map_err(AppError::Internal)?,
+        }
+    } else {
+        None
+    };
+    let page_matches = want_pages.iter().enumerate().any(|(i, wp)| {
         let mut expected = wp.get("spec").cloned().unwrap_or(Value::Null);
         rebind(&mut expected, &refs);
         point_widgets(&mut expected, &slugs);
-        expected == actual_spec
+        if expected != actual_spec {
+            return false;
+        }
+        let base_slug = wp.get("slug").and_then(Value::as_str).unwrap_or(key);
+        let Ok(expected_slug) = named(base_slug, inferred_install, i == 0) else {
+            return false;
+        };
+        if let Some(orig_slug) = &created_slug {
+            orig_slug.as_str() == Some(expected_slug.as_str())
+        } else if strict || inferred_install.is_none() {
+            fallback_slug.as_ref().and_then(Value::as_str) == Some(expected_slug.as_str())
+        } else {
+            true
+        }
     });
-    if !spec_matches {
+    if !page_matches {
         return Ok(None);
     }
     Ok(prefix)

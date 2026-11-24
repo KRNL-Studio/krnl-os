@@ -919,8 +919,13 @@ export async function resolveInstall(
     const rows = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { databases?: unknown }).databases) ? (listed as { databases: unknown[] }).databases : [];
     // Pass 1: recover surviving databases of THIS install (`wantedKey`) by their exact `templateRef`,
     // even if the install's page was hidden past `ui_page_list`'s cap and the database was renamed.
+    // For workspace-root installs (`!opts.project`), restrict candidates to databases with no `projectId`
+    // so recovery never binds or writes into another project's databases.
+    const inTargetScope = (d: Record<string, unknown>): boolean =>
+      Boolean(opts.project) || !(typeof d.projectId === 'string' && d.projectId.trim());
     if (wantedKey) {
       for (const d of rows as Array<Record<string, unknown>>) {
+        if (!inTargetScope(d)) continue;
         const id = typeof d.id === 'string' ? d.id.trim() : '';
         if (!id || knownIds.has(id)) continue;
         const ownerKey = typeof d.templateInstallKey === 'string' ? d.templateInstallKey.trim() : '';
@@ -936,6 +941,7 @@ export async function resolveInstall(
     // Pass 2: match standalone (non-template-owned) databases by name for targets still missing.
     // A database stamped with any `templateInstallKey` is never reassigned to another target by display name.
     for (const d of rows as Array<Record<string, unknown>>) {
+      if (!inTargetScope(d)) continue;
       const id = typeof d.id === 'string' ? d.id.trim() : '';
       if (!id || knownIds.has(id) || Object.values(bound).includes(id)) continue;
       const ownerKey = typeof d.templateInstallKey === 'string' && d.templateInstallKey.trim() ? d.templateInstallKey.trim() : null;
