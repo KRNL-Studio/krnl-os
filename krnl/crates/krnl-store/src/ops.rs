@@ -278,6 +278,43 @@ impl Read<'_> {
         }
         Ok(history)
     }
+
+    /// The earliest recorded value of a top-level column in this row's sync journal (v2 first,
+    /// then legacy v1 `ops`), or `None` when the row has no journaled value for that field.
+    /// Used to recover immutable creation metadata (such as a legacy custom template page's
+    /// original install slug) even after the field is edited or cleared.
+    pub fn original_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Value>> {
+        if let Ok(typed) = TypedRowId::new(table, id.to_owned()) {
+            let history = if self.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)? {
+                self.eligible_operations_v2(&typed)?
+            } else {
+                self.accepted_operations_v2(&typed)?
+            };
+            if let V2Creation::Established { origin, .. } = v2_creation(&history) {
+                let earliest = history
+                    .iter()
+                    .filter(|entry| entry.origin == *origin)
+                    .filter_map(|entry| match &entry.operation.change {
+                        Change::Set { field: Field::Column(k), value } if k == field => Some((v2_rank(entry), value)),
+                        _ => None,
+                    })
+                    .min_by(|(a, _), (b, _)| a.cmp(b));
+                if let Some((_, value)) = earliest {
+                    return Ok(Some(value.clone()));
+                }
+            }
+        }
+        let encoded: Option<String> = self
+            .conn()
+            .prepare_cached(
+                "select value from ops where tbl = ?1 and id = ?2 and field = ?3 and value is not null \
+                 order by hlc asc limit 1",
+            )?
+            .query_row(params![table.number(), id, field], |r| r.get(0))
+            .optional()?
+            .flatten();
+        Ok(parse_op_value(encoded.as_deref())?)
+    }
 }
 
 fn validate_v2_op(table: Table, op: &Operation) -> Result<()> {

@@ -1856,6 +1856,135 @@ fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
         .is_none());
 }
 
+// Round 12 P1-1: upgrading a rematerialized legacy v1 install with native sync enabled preserves the
+// existing page's stored `installKey` and `template.installKey` (both absent) so row admission never
+// rejects the upgrade, while still upgrading the install in place and deriving `installKey` on read.
+#[test]
+fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
+    let f = Fixture::new("ui-template-legacy-v1-sync-upgrade");
+    f.w.app
+        .store
+        .write(|w| crate::functions::doc_content::tests::activate_shared_baseline(w, &f.s.ws, None, [], [11; 32]))
+        .unwrap();
+    let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let page = v1["pages"][0]["id"].as_str().unwrap().to_owned();
+    let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    // Simulate a pre-002 rematerialized v1 page (neither `installKey` nor `template.installKey` stored).
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_remove(doc, '$.installKey', '$.template.installKey') where id = ?1",
+                [&page],
+            )?;
+            w.conn().execute(
+                "update databases set doc = json_remove(doc, '$.templateInstallKey', '$.templateRef') where id = ?1",
+                [&expenses],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let after = f.w.app.store.read(|r| Ok(r.sync_outbox_v2(0, 1000)?.keys().last().copied().unwrap_or(0))).unwrap();
+    let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
+    assert_eq!(up["pages"][0]["id"], page);
+    // Inspect the captured v2 sync mutation for the upgraded page: both `installKey` fields stay
+    // unchanged (`None` -> `None`), satisfying `krnl_sync::row_admission::admit_row`.
+    let outbox = f.w.app.store.read(|r| r.sync_outbox_v2(after, 100)).unwrap();
+    let page_records: Vec<_> = outbox
+        .values()
+        .flatten()
+        .filter(|rec| rec.mutation.row.table() == Table::UiPages && rec.mutation.row.id() == page)
+        .collect();
+    assert!(!page_records.is_empty(), "expected captured v2 sync mutation for upgraded page");
+    for rec in page_records {
+        let before = rec.before.as_ref().expect("existing page has before image");
+        let after_doc = rec.after.as_ref().expect("upgraded page has after image");
+        assert_eq!(before.get("installKey"), after_doc.get("installKey"));
+        assert_eq!(
+            before.get("template").and_then(|t| t.get("installKey")),
+            after_doc.get("template").and_then(|t| t.get("installKey"))
+        );
+        assert!(after_doc.get("installKey").is_none());
+        assert!(after_doc.get("template").and_then(|t| t.get("installKey")).is_none());
+    }
+    let got = f.agent("ui_page_get", json!({ "page": page }));
+    assert_eq!(
+        (&got["template"]["id"], &got["template"]["installKey"]),
+        (&json!("burn-tracker@v2"), &json!("burn-tracker"))
+    );
+    let replay = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(replay["installed"], false);
+}
+
+// Round 12 P1-2: a rematerialized legacy custom install whose bundle `key` differs from its first
+// page's `slug` (e.g. `key: "crm"`, `pages[0].slug: "sales"`, `install: null`) keeps `"sales"` as its
+// install key — before rename (even unsynced) and after renaming/clearing the slug (via sync journal).
+#[test]
+fn a_rematerialized_legacy_custom_install_keeps_its_first_page_slug_key() {
+    let f = Fixture::new("ui-template-legacy-custom-key");
+    f.w.app
+        .store
+        .write(|w| crate::functions::doc_content::tests::activate_shared_baseline(w, &f.s.ws, None, [], [12; 32]))
+        .unwrap();
+    let bundle = json!({
+        "key": "crm",
+        "version": 1,
+        "name": "CRM",
+        "databases": [{ "ref": "deals", "name": "Deals", "properties": [{ "id": "p_name", "name": "Name", "type": "title" }] }],
+        "widgets": [],
+        "pages": [{
+            "slug": "sales",
+            "title": "Sales",
+            "spec": { "specVersion": 1, "id": "sales", "title": "Sales", "root": { "type": "stack", "id": "root", "children": [] } }
+        }]
+    });
+    let first = f.agent("template_install", json!({ "bundle": bundle, "project": "KOB" }));
+    assert_eq!(first["installed"], true);
+    let page = first["pages"][0]["id"].as_str().unwrap().to_owned();
+    let deals = first["databases"][0]["id"].as_str().unwrap().to_owned();
+    // Strip stored keys to simulate pre-002 rematerialization.
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_remove(doc, '$.installKey', '$.template.installKey') where id = ?1",
+                [&page],
+            )?;
+            w.conn().execute(
+                "update databases set doc = json_remove(doc, '$.templateInstallKey', '$.templateRef') where id = ?1",
+                [&deals],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // Before rename: `ui_page_list(install_key: "sales")`, `db_list`, and replay all resolve `"sales"`.
+    let listed = f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "sales" }));
+    assert_eq!(listed["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["pages"][0]["template"]["installKey"], "sales");
+    let wrong = f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "crm" }));
+    assert!(wrong["pages"].as_array().unwrap().is_empty());
+    let dbs = f.agent("db_list", json!({ "project": "KOB" }));
+    let deal_entry = dbs.as_array().unwrap().iter().find(|d| d["id"] == deals).unwrap();
+    assert_eq!((&deal_entry["templateInstallKey"], &deal_entry["templateRef"]), (&json!("sales"), &json!("deals")));
+    let replay = f.agent("template_install", json!({ "bundle": bundle, "project": "KOB" }));
+    assert_eq!(replay["installed"], false);
+    // After renaming and clearing the page's slug, the sync journal still preserves `"sales"` so
+    // `ui_page_list`, `db_list`, and `template_install` never lose the install or create a duplicate.
+    f.agent("ui_page_update", json!({ "page": page, "expected_version": 1, "slug": "revenue" }));
+    f.agent("ui_page_update", json!({ "page": page, "expected_version": 2, "slug": null }));
+    let listed_after =
+        f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "sales" }));
+    assert_eq!(listed_after["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_after["pages"][0]["template"]["installKey"], "sales");
+    let dbs_after = f.agent("db_list", json!({ "project": "KOB" }));
+    let deal_after = dbs_after.as_array().unwrap().iter().find(|d| d["id"] == deals).unwrap();
+    assert_eq!((&deal_after["templateInstallKey"], &deal_after["templateRef"]), (&json!("sales"), &json!("deals")));
+    let replay_after = f.agent("template_install", json!({ "bundle": bundle, "project": "KOB" }));
+    assert_eq!(replay_after["installed"], false);
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 1);
+}
+
 // P1-3: an upgrade never retypes a column: a type the template's version disagrees with is a conflict naming it,
 // and nothing at all is written.
 #[test]

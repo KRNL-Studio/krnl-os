@@ -70,6 +70,19 @@ pub(super) static SCHEMA: Schema = Schema {
         // database template ownership is now derived atomically from `uiPages` on read (`db_list`).
         name: "uiPages/003-database-template-ownership",
         sql: "select 1;",
+    }, Migration {
+        // Indexed template predicate so SQLite skips unrelated pages (and their 1 MiB `spec` docs)
+        // before fetching `doc` when resolving template database ownership (`db_list`) or legacy
+        // rematerialized installs (`install_pages`).
+        name: "uiPages/004-template-index",
+        sql: concat!(
+            "alter table uiPages add column ix_hasTemplate_t as",
+            " (case json_type(doc, '$.template') when 'object' then 1 else 0 end) virtual;\n",
+            "create index uiPages_by_workspaceId_and_hasTemplate on uiPages",
+            " (ix_workspaceId_t, ix_workspaceId_v, ix_hasTemplate_t, created, id);\n",
+            "create index uiPages_by_workspaceId_and_hasTemplate_and_installKey on uiPages",
+            " (ix_workspaceId_t, ix_workspaceId_v, ix_hasTemplate_t, ix_installKey_t, created, id);\n",
+        ),
     }],
     indexes: &[
         Index::new(Table::UiPages, "by_workspaceId", &["workspaceId"]),
@@ -130,7 +143,9 @@ mod tests {
             conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
                 .unwrap();
             conn.pragma_update(None, "user_version", crate::NAMED).unwrap();
-            for m in super::super::migrations().filter(|m| m.name != UPGRADE) {
+            for m in super::super::migrations()
+                .filter(|m| !(m.name.starts_with("uiPages/") && m.name != "uiPages/001-tables"))
+            {
                 conn.execute_batch(m.sql).unwrap();
                 conn.execute("insert into migrations values (?1, 1.0)", [m.name]).unwrap();
             }
@@ -244,6 +259,50 @@ mod tests {
                 let (_, none) = r.get_without(Table::UiWidgets, &id, "title")?.unwrap();
                 assert_eq!(none, 0);
                 assert!(r.get_without(Table::UiWidgets, &new_id(Table::UiWidgets), "htmlBundle")?.is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn template_page_queries_use_the_indexed_template_predicate() {
+        let store = Store::open(&temp_db("ui-pages-template-index-plan"), &[7u8; 32]).unwrap();
+        let ws = new_id(Table::Workspaces);
+        store
+            .read(|r| {
+                let plan = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                    let mut stmt = r.conn().prepare(&format!("explain query plan {sql}"))?;
+                    let rows = stmt.query_map([&ws], |row| row.get::<_, String>(3))?;
+                    rows.collect()
+                };
+                let owners = plan(
+                    "select id, json_extract(doc, '$.installKey'), json_extract(doc, '$.template'), json_extract(doc, '$.slug') \
+                     from uiPages \
+                     where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 and ix_hasTemplate_t = 1 \
+                     order by created asc, id asc",
+                )?;
+                assert!(
+                    owners.iter().any(|l| l.contains("uiPages_by_workspaceId_and_hasTemplate")),
+                    "expected template index in owners plan: {owners:?}"
+                );
+                assert!(
+                    !owners.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "unexpected temp b-tree in owners plan: {owners:?}"
+                );
+                let legacy = plan(
+                    "select id, json_extract(doc, '$.template'), json_extract(doc, '$.slug') \
+                     from uiPages \
+                     where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 and ix_hasTemplate_t = 1 and ix_installKey_t = 0 \
+                     order by created asc, id asc",
+                )?;
+                assert!(
+                    legacy.iter().any(|l| l.contains("uiPages_by_workspaceId_and_hasTemplate_and_installKey")),
+                    "expected legacy template index in plan: {legacy:?}"
+                );
+                assert!(
+                    !legacy.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "unexpected temp b-tree in legacy plan: {legacy:?}"
+                );
                 Ok(())
             })
             .unwrap();
