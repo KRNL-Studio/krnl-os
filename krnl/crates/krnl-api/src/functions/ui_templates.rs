@@ -1238,6 +1238,41 @@ fn taken(first_slug: &str) -> AppError {
     ))
 }
 
+/// Whether `page`'s Phase 2B (`source`-less) record is a matching built-in candidate for `wanted`
+/// under non-strict provenance (`strict = false`) even though strict provenance could not confirm
+/// it (e.g., missing local creation history on a baseline-only replica). Both `upgradable` and
+/// `replay` stop on the oldest such candidate rather than switching to a newer install behind it.
+fn is_indeterminate_p2b_builtin_candidate(
+    r: &Read,
+    page: &Doc,
+    record: &Value,
+    wanted: &Value,
+    wanted_key: &str,
+    legacy_default: bool,
+) -> AppResult<bool> {
+    if record.get("source").is_some() {
+        return Ok(false);
+    }
+    let Some((old_key, _)) = record.get("id").and_then(Value::as_str).and_then(|s| s.split_once("@v")) else {
+        return Ok(false);
+    };
+    if old_key != wanted_key {
+        return Ok(false);
+    }
+    let (loose_src, loose_inst) =
+        record_provenance(r, str_of(page, "workspaceId"), str_of(page, "_id"), record, false)?;
+    if loose_src != "builtin" {
+        return Ok(false);
+    }
+    let same_place = ["projectId", "folderId"]
+        .into_iter()
+        .all(|k| page.get(k).unwrap_or(&Value::Null) == wanted.get(k).unwrap_or(&Value::Null));
+    let same_install = loose_inst.as_deref() == wanted.get("install").and_then(Value::as_str);
+    let key_matches =
+        legacy_default || page_install_key(r, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
+    Ok(key_matches && same_place && same_install)
+}
+
 /// The same install asked for again: what it made, all of it, or a conflict that says why it cannot be. Only
 /// a caller who can see a page of it is told more than that the name is taken.
 fn replay(
@@ -1260,6 +1295,15 @@ fn replay(
         };
         let workspace = str_of(page, "workspaceId");
         let (src, inst) = record_provenance(w, workspace, str_of(page, "_id"), record, true)?;
+        let indeterminate_builtin = if src != "builtin" {
+            if let Some(wk) = wanted_builtin_key {
+                is_indeterminate_p2b_builtin_candidate(w, page, record, wanted, wk, legacy_default_custom)?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let legacy_p2b = record.get("source").is_none() && src == "builtin";
         let normalized =
             if legacy_p2b { normalize_p2b_builtin_record(record, page, inst.as_deref()) } else { record.clone() };
@@ -1293,12 +1337,21 @@ fn replay(
             page_ids.iter().any(|id| page_for(ctx, w, me, id, Level::View).is_ok())
         };
         if !visible {
-            if is_canonical_builtin {
+            if is_canonical_builtin || indeterminate_builtin {
                 return Err(taken(first_slug));
             }
             continue;
         }
         any_seen = true;
+        if indeterminate_builtin {
+            if record.get("id") == wanted.get("id") {
+                return Err(conflict(format!(
+                    "{first_slug} is another install of {}: it came from a different bundle or was installed somewhere else. Give this install a slug of its own to install it beside it.",
+                    wanted["id"].as_str().unwrap_or_default()
+                )));
+            }
+            return Err(taken(first_slug));
+        }
         if record.get("id") != wanted.get("id") {
             if is_canonical_builtin {
                 return Err(taken(first_slug));
@@ -1655,6 +1708,12 @@ fn upgradable(
         let workspace = str_of(page, "workspaceId");
         let (src, inst) = record_provenance(r, workspace, str_of(page, "_id"), record, true)?;
         if src != "builtin" {
+            if is_indeterminate_p2b_builtin_candidate(r, page, record, wanted, key, legacy_default)? {
+                // The oldest matching Phase 2B built-in candidate has indeterminate provenance
+                // (e.g., baseline-only replica without local creation history); stop here so
+                // `replay` returns a conflict instead of switching to a newer install.
+                return Ok(None);
+            }
             continue;
         }
         let legacy_p2b = record.get("source").is_none();

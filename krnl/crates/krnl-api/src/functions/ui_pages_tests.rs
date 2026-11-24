@@ -3385,6 +3385,109 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
     assert_eq!(code_and_message(v1_err20).0, "conflict");
     assert_eq!(f20.agent("ui_page_get", json!({ "page": p20_b }))["spec"], p20_b_spec_before);
     assert_eq!(f20.agent("ui_page_get", json!({ "page": p20_b }))["template"]["id"], "burn-tracker@v1");
+
+    // 21. Round 28 P2: With two Phase 2B built-in `burn-tracker@v1` installs sharing the same key
+    //     and place, if the oldest install has indeterminate baseline-only database history while
+    //     the newer install's local creation history is intact, BOTH `burn-tracker@v2` and
+    //     `burn-tracker@v1` MUST stop on the oldest candidate and return `conflict` instead of
+    //     switching to, upgrading, or returning the newer install.
+    {
+        use krnl_core::sync_types::{
+            Change, Field, Operation, Placement, RowMutation, RowOrigin, TransactionId, TypedRowId, WriteKind,
+        };
+        let f21 = Fixture::new("ui-template-p2b-indeterminate-oldest-no-switch");
+        let first21 = f21.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let p21_1 = first21["pages"][0]["id"].as_str().unwrap().to_owned();
+        let w21_1 = first21["widgets"][0]["id"].as_str().unwrap().to_owned();
+        let exp21_1 = by_ref(&first21, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+        f21.agent("ui_page_update", json!({ "page": p21_1, "expected_version": 1, "slug": "burn-old-21" }));
+        let other_ws21 = f21.w.studio("TempMove21").ws;
+        f21.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute(
+                    "update uiWidgets set doc = json_set(doc, '$.archived', json('true')) where id = ?1",
+                    [&w21_1],
+                )?;
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.workspaceId', ?1) where id = ?2",
+                    (&other_ws21, &p21_1),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let second21 = f21.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let p21_2 = second21["pages"][0]["id"].as_str().unwrap().to_owned();
+        let w21_2 = second21["widgets"][0]["id"].as_str().unwrap().to_owned();
+        let p21_2_spec_before = f21.agent("ui_page_get", json!({ "page": p21_2 }))["spec"].clone();
+        let p2b_21_1 = json!({
+            "id": "burn-tracker@v1",
+            "installKey": "burn-old-21",
+            "databases": first21["databases"],
+            "widgets": [{ "slug": "burn-runway-gauge", "id": w21_1, "version": 1 }]
+        });
+        let p2b_21_2 = json!({
+            "id": "burn-tracker@v1",
+            "installKey": "burn-tracker",
+            "databases": second21["databases"],
+            "widgets": [{ "slug": "burn-runway-gauge", "id": w21_2, "version": 1 }]
+        });
+        let db21_1_doc = f21.w.app.store.read(|r| r.get(Table::Databases, &exp21_1)).unwrap().unwrap();
+        let db21_1_ops: Vec<Operation> = db21_1_doc
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "_id" | "computedRelations"))
+            .map(|(k, v)| Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+            })
+            .collect();
+        f21.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from ops where id = ?1", [&exp21_1])?;
+                crate::functions::doc_content::tests::activate_shared_baseline(w, &f21.s.ws, None, [], [21; 32])?;
+                for sql in [
+                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                ] {
+                    w.conn().execute(sql, (Table::Databases.number(), &exp21_1))?;
+                }
+                w.seed_v2(&RowMutation {
+                    row: TypedRowId::new(Table::Databases, exp21_1.clone()).unwrap(),
+                    origin: RowOrigin::LegacyBaseline { manifest: [21u8; 32] },
+                    transaction: TransactionId([21u8; 16]),
+                    placement: Placement { before: None, after: None },
+                    operations: db21_1_ops,
+                })?;
+                w.conn().execute("update uiWidgets set doc = json_set(doc, '$.archived', json('false')) where id = ?1", [&w21_1])?;
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.workspaceId', ?1, '$.installKey', 'burn-old-21', '$.template', json(?2)) where id = ?3",
+                    (&f21.s.ws, p2b_21_1.to_string(), &p21_1),
+                )?;
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                    (p2b_21_2.to_string(), &p21_2),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err21_v2 = f21
+            .w
+            .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err21_v2).0, "conflict");
+        assert_eq!(f21.agent("ui_page_get", json!({ "page": p21_2 }))["spec"], p21_2_spec_before);
+        assert_eq!(f21.agent("ui_page_get", json!({ "page": p21_2 }))["template"]["id"], "burn-tracker@v1");
+        let err21_v1 = f21
+            .w
+            .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err21_v1).0, "conflict");
+    }
 }
 
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
