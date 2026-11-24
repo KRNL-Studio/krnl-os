@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { authenticated, fallbackQuery, hashId, matchSubscription, nextRenewal, parseGmailConfig, planWrites, type GmailCursor } from '../src/connectors/gmail.js';
 import type { ParsedReceipt } from '../src/connectors/gmail-parsers.js';
 import { fakeGmail, fakeToken, upstreamFetch, type FakeGmail, type Mail } from './helpers/fake-apis.js';
-import { startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
+import { alertKeysIn, messageFor, startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
 import { ManualClock, openSidecar, seedVault, tempDir } from './helpers/setup.js';
 
 const at = (iso: string) => Date.parse(iso);
@@ -115,8 +115,10 @@ describe('gmail receipts stream', () => {
       for (const e of c.args.edits as Array<{ values: Record<string, unknown> }>) for (const col of ['Owner', 'Decision', 'Hard cap', 'Notes', 'Name', 'Sync key']) expect(e.values).not.toHaveProperty(col);
     }
 
-    const alerts = Object.fromEntries(krnl.messages.map((m) => [m.dedupe_key, m.text]));
-    expect(Object.keys(alerts).sort()).toEqual([`untracked:${hashId('m3linear', 16)}`, `untracked:${hashId('m7fly', 16)}`].sort());
+    const keys = [`untracked:${hashId('m3linear', 16)}`, `untracked:${hashId('m7fly', 16)}`].sort();
+    expect(krnl.messages).toHaveLength(2);
+    expect(alertKeysIn(krnl.messages, keys)).toEqual(keys);
+    const alerts = Object.fromEntries(keys.map((k) => [k, messageFor(krnl.messages, k)!.text]));
     // Round 1 #2: neither a Stripe-hosted merchant name nor an unbound sender can target the roster.
     expect(alerts[`untracked:${hashId('m3linear', 16)}`]).toContain('Linear Orbit (stripe.com) on 2026-11-05 for $10.00 comes from a sender (stripe.com) that is not bound to a vendor');
     expect(alerts[`untracked:${hashId('m7fly', 16)}`]).toContain('not bound to a vendor');

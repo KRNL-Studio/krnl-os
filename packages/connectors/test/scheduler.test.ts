@@ -3,7 +3,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Scheduler, type ScheduledStream } from '../src/runtime/scheduler.js';
-import { startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
+import { dayOfCell } from '../src/runtime/dates.js';
+import { alertKeysIn, messageFor, startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
 import { fakeGithub, item, ManualClock, openSidecar, seedVault, tempDir } from './helpers/setup.js';
 
 const HOUR = 3600_000;
@@ -28,7 +29,7 @@ afterEach(async () => {
   tmp.cleanup();
 });
 
-const renewalKeys = (k: MockKrnl) => k.messages.map((m) => m.dedupe_key!).filter((key) => key.startsWith('renewal:')).sort();
+const renewalKeys = (k: MockKrnl) => alertKeysIn(k.messages, k.rows('subscriptions').map((r) => `renewal:${r.id}:${dayOfCell(r.values['Renews on'])}`));
 
 describe('wall-clock catch-up', () => {
   it('runs each overdue stream once after a 3-day jump, and fires each renewal that came due once', async () => {
@@ -83,7 +84,7 @@ describe('wall-clock catch-up', () => {
     expect(renewalKeys(krnl)).toContain(`renewal:${subs.later.id}:2026-11-17`);
     expect(renewalKeys(krnl).some((k) => k.startsWith(`renewal:${subs.gone.id}`))).toBe(false);
     expect(krnl.messages.length).toBe(messagesAfterWake + 1);
-    expect(new Set(krnl.messages.map((m) => m.dedupe_key)).size).toBe(krnl.messages.length);
+    expect(new Set(krnl.messages.map((m) => m.ref)).size).toBe(krnl.messages.length);
     await sidecar.close();
   });
 
@@ -99,7 +100,7 @@ describe('wall-clock catch-up', () => {
     clock.advance(DAY);
     await sidecar.scheduler.tick();
     expect(renewalKeys(krnl)).toEqual([`renewal:${sub.id}:2026-11-15`]);
-    expect(krnl.messages.find((m) => m.dedupe_key === `renewal:${sub.id}:2026-11-15`)!.text).toContain('renewed 2 days ago');
+    expect(messageFor(krnl.messages, `renewal:${sub.id}:2026-11-15`)!.text).toContain('renewed 2 days ago');
     await sidecar.close();
   });
 });
@@ -195,7 +196,7 @@ describe('failure backoff', () => {
     expect(delays.slice(0, 4)).toEqual([22_500, 45_000, 90_000, 180_000]);
     expect(Math.max(...delays)).toBeLessThanOrEqual(HOUR);
     expect(delays.at(-1)).toBe(0.75 * HOUR);
-    const health = krnl.messages.filter((m) => m.dedupe_key?.startsWith('health:github:'));
+    const health = krnl.messages.filter((m) => m.text.includes('Connector github is failing'));
     expect(health).toHaveLength(1);
     expect(sidecar.state.getRun('github', 'billing').consecutiveFailures).toBe(10);
     await sidecar.close();

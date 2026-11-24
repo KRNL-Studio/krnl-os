@@ -71,6 +71,8 @@ export interface Mail {
    * passing for the From domain.
    */
   auth?: string | string[] | null;
+  /** A second From header, after the first. */
+  extraFrom?: string;
 }
 
 export interface FakeGmail {
@@ -91,6 +93,7 @@ function messageJson(m: Mail, format: string | null) {
   const auth = m.auth === undefined ? `mx.google.com; dkim=pass header.i=@${domainOf(m.from)} header.s=s1; spf=pass smtp.mailfrom=${domainOf(m.from)}; dmarc=pass (p=REJECT) header.from=${domainOf(m.from)}` : m.auth;
   const headers = [
     { name: 'From', value: m.from },
+    ...(m.extraFrom ? [{ name: 'From', value: m.extraFrom }] : []),
     { name: 'Subject', value: m.subject },
     ...(auth ? [auth].flat().map((value) => ({ name: 'Authentication-Results', value })) : []),
   ];
@@ -165,7 +168,8 @@ export interface FakeEvent {
 }
 
 export interface FakeCalendar {
-  calendars: Map<string, { summary: string; description?: string; events: Map<string, FakeEvent> }>;
+  /** `hidden`: hidden in the user's calendar list, so listed only with showHidden=true (as Google does). */
+  calendars: Map<string, { summary: string; description?: string; hidden?: boolean; events: Map<string, FakeEvent> }>;
   /**
    * The scopes behind a bearer token (wired by `upstreamFetch` from the token fake). When set, the
    * fake enforces Google's rules: `calendarList.list` needs `calendar.calendarlist.readonly`, and
@@ -193,7 +197,9 @@ export function fakeCalendar(): FakeCalendar {
       }
       // The list holds only the calendars this app created.
       if (isList && call.method === 'GET') {
-        return json({ kind: 'calendar#calendarList', items: [...c.calendars].map(([id, v]) => ({ id, summary: v.summary, description: v.description, accessRole: 'owner' })) });
+        const showHidden = call.url.searchParams.get('showHidden') === 'true';
+        const listed = [...c.calendars].filter(([, v]) => showHidden || !v.hidden);
+        return json({ kind: 'calendar#calendarList', items: listed.map(([id, v]) => ({ id, summary: v.summary, description: v.description, accessRole: 'owner', ...(v.hidden ? { hidden: true } : {}) })) });
       }
       if (/^\/calendars\/[^/]+\/events$/.test(path) && call.method === 'GET') {
         const calendar = c.calendars.get(decodeURIComponent(path.split('/')[2]!));

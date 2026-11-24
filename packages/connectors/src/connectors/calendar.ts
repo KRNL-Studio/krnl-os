@@ -203,7 +203,7 @@ async function listAll(ctx: Ctx, tokens: GoogleTokenSource, req: TokenRequest, p
  */
 async function findOwnCalendar(ctx: Ctx, tokens: GoogleTokenSource, req: TokenRequest, summary: string): Promise<string | null> {
   const marker = workspaceMarker(ctx.workspaceTag);
-  const items = await listAll(ctx, tokens, req, '/users/me/calendarList', [['maxResults', '250'], ['minAccessRole', 'owner']], 'calendar list');
+  const items = await listAll(ctx, tokens, req, '/users/me/calendarList', [['maxResults', '250'], ['minAccessRole', 'owner'], ['showHidden', 'true']], 'calendar list');
   const ids = items
     .filter((c) => c.summary === summary && typeof c.description === 'string' && c.description.split(/\s+/).includes(marker))
     .filter((c) => c.deleted !== true && typeof c.id === 'string' && CAL_ID.test(c.id))

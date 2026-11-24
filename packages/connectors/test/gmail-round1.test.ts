@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { authenticated, hashId, matchSubscription, parseAuthResults, parseGmailConfig, stillValid, type GmailCursor } from '../src/connectors/gmail.js';
 import { findAmounts, parseReceipt } from '../src/connectors/gmail-parsers.js';
 import { fakeGmail, fakeToken, upstreamFetch, type FakeGmail, type Mail } from './helpers/fake-apis.js';
-import { startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
+import { alertKeysIn, messageFor, startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
 import { ManualClock, openSidecar, seedVault, tempDir } from './helpers/setup.js';
 
 const at = (iso: string) => Date.parse(iso);
@@ -109,8 +109,9 @@ describe('#2 trusted vendor bindings', () => {
     expect(krnl.rows('expenses')).toEqual([]);
     expect(krnl.calls.filter((c) => c.action === 'db_rows_update')).toEqual([]);
     expect(krnl.rows('subscriptions').every((r) => !('Last charged' in r.values))).toBe(true);
-    const keys = krnl.messages.map((m) => m.dedupe_key).sort();
-    expect(keys).toEqual([hashId('l1linear', 16), hashId('h1hetzner', 16), hashId('d1display', 16)].map((h) => `untracked:${h}`).sort());
+    const expected = [hashId('l1linear', 16), hashId('h1hetzner', 16), hashId('d1display', 16)].map((h) => `untracked:${h}`).sort();
+    expect(alertKeysIn(krnl.messages, expected)).toEqual(expected);
+    expect(krnl.messages).toHaveLength(3);
     for (const m of krnl.messages) expect(m.text).toContain('not bound to a vendor');
     await sidecar.close();
   });
@@ -126,7 +127,8 @@ describe('#2 trusted vendor bindings', () => {
     );
     expect(roster.map((r) => r.values['Last charged'])).toEqual(['2026-11-05', '2026-11-06']);
     // The display name "Hetzner" on an unbound domain still writes nothing.
-    expect(krnl.messages.map((m) => m.dedupe_key)).toEqual([`untracked:${hashId('d2display', 16)}`]);
+    expect(krnl.messages).toHaveLength(1);
+    expect(messageFor(krnl.messages, `untracked:${hashId('d2display', 16)}`)).toBeDefined();
     await sidecar.close();
   });
 

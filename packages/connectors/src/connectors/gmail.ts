@@ -752,7 +752,10 @@ async function readMessage(ctx: Ctx, tokens: GoogleTokenSource, req: TokenReques
   if (!meta) return { handled: null, reason: 'gone' };
   const labels = Array.isArray(meta.labelIds) ? (meta.labelIds as unknown[]) : [];
   if (labels.some((l) => typeof l === 'string' && SKIP_LABELS.has(l))) return { handled: null, reason: 'label' };
-  const sender = parseFrom(headerValues(meta, 'From')[0] ?? '');
+  // Exactly one From (RFC 5322 §3.6): with two, a mail client may show the other one.
+  const froms = headerValues(meta, 'From');
+  if (froms.length !== 1) return { handled: null, reason: 'sender' };
+  const sender = parseFrom(froms[0]!);
   if (!sender || !senderAllowed(sender, ctx.config.senders)) return { handled: null, reason: 'sender' };
   const authVerified = authenticated(headerValues(meta, 'Authentication-Results'), sender.domain);
   if (ctx.config.requireAuth && !authVerified) return { handled: null, reason: 'unauthenticated' };
@@ -762,9 +765,10 @@ async function readMessage(ctx: Ctx, tokens: GoogleTokenSource, req: TokenReques
   if (!full) return { handled: null, reason: 'gone' };
   const date = receivedDay(full) ?? receivedDay(meta);
   if (!date || !isDay(date)) return { handled: null, reason: 'date' };
-  const from = headerValues(full, 'From')[0] ?? '';
+  const fullFroms = headerValues(full, 'From');
+  const from = fullFroms[0] ?? '';
   // The sender checked above is the one bound: the full fetch must agree with the metadata.
-  const fullSender = parseFrom(from);
+  const fullSender = fullFroms.length === 1 ? parseFrom(from) : null;
   if (!fullSender || fullSender.address !== sender.address) return { handled: null, reason: 'sender' };
   const receipt = parseReceipt({ from, subject: headerValues(full, 'Subject')[0] ?? '', date, text: bodyText(messageParts(full)) });
   if (!receipt) return { handled: null, reason: 'not-a-receipt' };

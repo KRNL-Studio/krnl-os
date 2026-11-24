@@ -61,8 +61,14 @@ export class KrnlClient {
     opts.redactor.add(opts.workspaceKey);
   }
 
-  async call<T = unknown>(action: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
+  /**
+   * One action. `idempotent: false` (for `post`, which krnl-serve cannot deduplicate) never resends
+   * a request that may have landed: only a 429, which krnl-serve answers before doing anything, is
+   * retried; a network failure or a 5xx fails the call at once.
+   */
+  async call<T = unknown>(action: string, args: Record<string, unknown> = {}, signal?: AbortSignal, opts: { idempotent?: boolean } = {}): Promise<T> {
     const { redactor } = this.opts;
+    const replayable = opts.idempotent !== false;
     const doFetch = this.opts.fetchImpl ?? fetch;
     const sleep = this.opts.sleep ?? realSleep;
     const maxRetries = this.opts.maxRetries ?? 5;
@@ -95,14 +101,14 @@ export class KrnlClient {
       } catch (e) {
         if (e instanceof KrnlError) throw e;
         if (e instanceof BodyTooLargeError) throw new KrnlError('too_large', `${action}: ${e.message}`, 0);
-        if (signal?.aborted || attempt >= maxRetries) throw new KrnlError('network', `krnl-serve unreachable: ${redactor.message(e)}`, 0);
+        if (signal?.aborted || attempt >= maxRetries || !replayable) throw new KrnlError('network', `krnl-serve unreachable: ${redactor.message(e)}`, 0);
         await sleep(backoffMs(attempt, 500, 30_000, this.opts.random), signal);
         continue;
       }
       const envelope = parseEnvelope(raw, res.headers.get('content-type'));
       if (!envelope) {
         // Not krnl-serve's envelope: a proxy page or a captive portal. Retried only as a 5xx.
-        if (res.status >= 500 && attempt < maxRetries) {
+        if (res.status >= 500 && attempt < maxRetries && replayable) {
           await sleep(backoffMs(attempt, 500, 30_000, this.opts.random), signal);
           continue;
         }
@@ -119,7 +125,7 @@ export class KrnlClient {
           await sleep(asked ?? backoffMs(attempt, 1000, 60_000, this.opts.random), signal);
           continue;
         }
-      } else if (res.status >= 500 && attempt < maxRetries) {
+      } else if (res.status >= 500 && attempt < maxRetries && replayable) {
         await sleep(backoffMs(attempt, 500, 30_000, this.opts.random), signal);
         continue;
       }
