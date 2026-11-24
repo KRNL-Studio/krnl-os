@@ -189,23 +189,70 @@ describe('#5 Gmail re-read identity and write ordering', () => {
     await sidecar.close();
   });
 
-  it('expenses are written only after validation, and the update carries a precondition', async () => {
+  it('expenses are written only after validation, and the update carries a precondition krnl-serve checks', async () => {
     gmail.add(vercel);
     const row = krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel' });
-    // A concurrent edit after the re-check, just before the write: the precondition refuses it.
-    onQuery(3, () => (row.values['Last charged'] = '2026-11-10'));
-    const { sidecar } = await open(new ManualClock('2026-11-20T06:00:00Z'));
+    // A concurrent edit after the re-check, landing just before the update: krnl-serve refuses it
+    // (conflict), the row is read again, and the newer Last charged wins: nothing is written.
+    let edited = false;
+    krnl.intercept = (action) => {
+      if (action === 'db_rows_update' && !edited) {
+        edited = true;
+        row.values['Last charged'] = '2026-11-10';
+      }
+      return undefined;
+    };
+    const { sidecar, logs } = await open(new ManualClock('2026-11-20T06:00:00Z'));
     expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
     const order = krnl.calls.map((c) => `${c.action}:${c.args.database}`);
     const subQueries = order.flatMap((o, i) => (o === 'db_query:db_subscriptions' ? [i] : []));
-    // Plan (read 1), validate (read 2), then the expenses write, then the precondition read.
+    // Plan (read 1), validate (read 2), the expenses write, the refused update, and the re-read (3).
     expect(subQueries).toHaveLength(3);
     const expenses = order.findIndex((o) => /^db_rows_(add|upsert|update):db_expenses$/.test(o));
     expect(expenses).toBeGreaterThan(subQueries[1]!);
     expect(expenses).toBeLessThan(subQueries[2]!);
     expect(krnl.rows('expenses')).toHaveLength(1);
-    expect(updates()).toEqual([]);
+    expect(updates()).toHaveLength(1);
+    expect(updates()[0]!.args.edits).toEqual([expect.objectContaining({ expect: { prop_sync_key: 'sub:vercel', title: 'Vercel', prop_last_charged: null, prop_billing: null } })]);
     expect(row.values['Last charged']).toBe('2026-11-10');
+    expect(logs.join('\n')).toContain('Skipped subscription updates that no longer hold');
+    await sidecar.close();
+  });
+
+  it('a conflict on an update that still holds is read again and written once more, with the new precondition', async () => {
+    gmail.add(vercel);
+    const row = krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel', Notes: 'x' });
+    let edited = false;
+    krnl.intercept = (action) => {
+      if (action === 'db_rows_update' && !edited) {
+        edited = true;
+        // An older Last charged lands meanwhile: the receipt is still newer.
+        row.values['Last charged'] = '2026-10-01';
+      }
+      return undefined;
+    };
+    const { sidecar } = await open(new ManualClock('2026-11-20T06:00:00Z'));
+    expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
+    expect(updates()).toHaveLength(2);
+    expect((updates()[1]!.args.edits as Array<{ expect: Record<string, unknown> }>)[0]!.expect).toMatchObject({ prop_last_charged: '2026-10-01' });
+    expect(row.values['Last charged']).toBe('2026-11-03');
+    await sidecar.close();
+  });
+
+  it('a row that keeps changing is tried twice in all, then skipped and logged (no endless retry)', async () => {
+    gmail.add(vercel);
+    const row = krnl.seed('subscriptions', { Name: 'Vercel', 'Sync key': 'sub:vercel' });
+    let n = 0;
+    krnl.intercept = (action) => {
+      if (action === 'db_rows_update') row.values['Last charged'] = `2026-10-0${++n}`;
+      return undefined;
+    };
+    const { sidecar, logs } = await open(new ManualClock('2026-11-20T06:00:00Z'));
+    expect((await sidecar.runStream('gmail', 'receipts')).ok).toBe(true);
+    expect(updates()).toHaveLength(2);
+    expect(row.values['Last charged']).toBe('2026-10-02');
+    expect(krnl.rows('expenses')).toHaveLength(1);
+    expect(logs.join('\n')).toContain('kept changing while syncing');
     await sidecar.close();
   });
 });

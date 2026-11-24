@@ -1,5 +1,5 @@
 // One end-to-end sync, run the same way against the stand-in (always) and a real krnl-serve (when
-// KRNL_SERVE_BIN is set): a fresh burn-tracker@v1 workspace; GitHub billing, a signed webhook's
+// KRNL_SERVE_BIN is set): a fresh burn tracker workspace (BURN_TRACKER_TEMPLATE, or `template`); GitHub billing, a signed webhook's
 // spend, burn alerts and a Gmail receipt synced by a real Sidecar; three replays; a person's own
 // columns; and canary secrets that must never reach krnl-serve. It reads krnl-serve back only
 // through /api/agent, so the two backends are checked by the same code.
@@ -31,7 +31,7 @@ export interface Snapshot {
   expenses: number;
   metered: number;
   subscriptions: number;
-  /** Alert messages in #burn-alerts, by their reference. */
+  /** Alert messages in #burn-alerts, by their title, sorted. */
   alerts: string[];
 }
 
@@ -87,17 +87,18 @@ export class Reader {
     const s = await this.client.call<{ properties: Array<{ name: string }> }>('db_schema', { database });
     return s.properties.map((p) => p.name);
   }
+  /** The titles of the alerts in #burn-alerts (krnl-serve does not show a message's dedupe_key). */
   async alerts(): Promise<string[]> {
     const list = await this.client.call<Array<{ text: string; where?: string }>>('messages', { project: 'Finance', limit: 100 });
     return list
       .filter((m) => !m.where || m.where.endsWith('#burn-alerts'))
-      .map((m) => /`alert ([0-9a-f]{16})`/.exec(m.text)?.[1])
+      .map((m) => /^\S+ \*\*(.+?)\*\*/.exec(m.text)?.[1])
       .filter((r): r is string => !!r)
       .sort();
   }
 }
 
-export async function runBurnScenario(backend: Backend, dataDir: string): Promise<ScenarioResult> {
+export async function runBurnScenario(backend: Backend, dataDir: string, opts: { template?: string } = {}): Promise<ScenarioResult> {
   await seedVault(dataDir, 'ws_live', { ...CANARIES });
   const gh = fakeGithub(usage());
   const gmail = fakeGmail();
@@ -124,11 +125,11 @@ export async function runBurnScenario(backend: Backend, dataDir: string): Promis
     egressFetch,
     krnlFetch,
     logs,
-    config: { owner: undefined, project: 'Finance' },
+    config: { owner: undefined, project: 'Finance', ...(opts.template ? { template: opts.template } : {}) },
   });
   const reader = new Reader(backend);
   try {
-    // Bind (template_install, then Metered found or made), and a person's own subscription row.
+    // Bind (template_install: all three databases, no schema change), and a person's own subscription row.
     const b = await sidecar.boot();
     await sidecar.sinks.upsert('subscriptions', [{ key: 'sub:vercel', Name: 'Vercel', 'Renews on': '2026-11-12' }]);
     // The metered GitHub row exists after one billing run; the person sets its Hard cap and Owner.

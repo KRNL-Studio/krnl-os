@@ -667,6 +667,52 @@ export function confirmLinks(links: readonly LedgerLink[], fresh: readonly Row[]
   return { ok, lost };
 }
 
+/** Attempts at a subscription update whose row changed under it, the first included. */
+const UPDATE_ATTEMPTS = 2;
+
+/**
+ * Writes the planned subscription updates by row id, update-only (a row deleted meanwhile is never
+ * recreated), each only if its row still says what `fresh` said: krnl-serve checks `expect` in the
+ * same write and answers `conflict` otherwise, writing nothing. A conflicted row is read again and
+ * decided again (`stillValid`), at most UPDATE_ATTEMPTS times in all; one still conflicting after
+ * that is skipped and logged, and its receipt's ledger row stays as written.
+ */
+async function updateSubscriptions(ctx: SyncContext<GmailConfig>, planned: SubscriptionUpdate[], fresh: readonly Row[], aliases: Record<string, string[]>): Promise<number> {
+  let updated = 0;
+  let todo = planned;
+  let roster = fresh;
+  for (let attempt = 1; todo.length; attempt++) {
+    const byId = new Map(roster.map((r) => [r.id, r]));
+    const r = await ctx.rows('subscriptions').update(
+      todo.map((u) => {
+        const row = byId.get(u.id)!;
+        const values = { ...u.values };
+        // Billing is filled only while it is empty: one a person set meanwhile stays theirs.
+        if ('Billing' in values && text(row.Billing)) delete values.Billing;
+        const expect: Record<string, Cell> = { Name: (row.Name ?? null) as Cell, 'Sync key': (row['Sync key'] ?? null) as Cell, 'Last charged': (row['Last charged'] ?? null) as Cell };
+        if ('Billing' in values) expect.Billing = null;
+        return { id: u.id, values, expect };
+      }),
+    );
+    updated += r.updated;
+    if (r.missing.length) ctx.log('Skipped subscription rows that are gone', { rows: r.missing.length });
+    // A refused precondition is the sidecar's bug, logged by the sink: never retried.
+    if (r.refused.length) ctx.log('Skipped subscription rows whose precondition krnl-serve refused', { rows: r.refused.length });
+    if (!r.conflicts.length) break;
+    if (attempt >= UPDATE_ATTEMPTS) {
+      ctx.log('Skipped subscription rows that kept changing while syncing', { rows: r.conflicts.length });
+      break;
+    }
+    // Read again and decide again: the row may now be newer, cancelled, rekeyed or gone.
+    roster = await ctx.query('subscriptions');
+    const conflicted = new Set(r.conflicts);
+    const again = stillValid(todo.filter((u) => conflicted.has(u.id)), roster, aliases);
+    if (Object.keys(again.dropped).length) ctx.log('Skipped subscription updates that no longer hold', again.dropped);
+    todo = again.ok;
+  }
+  return updated;
+}
+
 // ---- the stream ----
 
 class GmailHttpError extends Error {
@@ -926,21 +972,7 @@ async function syncReceipts(ctx: Ctx, tokens: GoogleTokenSource): Promise<void> 
       );
       if (Object.keys(dropped).length) ctx.log('Skipped subscription updates that no longer hold', dropped);
       if (plan.ledger.length) await ctx.rows('expenses').upsert(plan.ledger);
-      if (ok.length) {
-        // By row id, update-only (a row deleted meanwhile is never recreated), and only if the row
-        // still says what it said at the re-check. krnl-serve has no compare-and-set: the sink
-        // re-reads and compares just before writing, which narrows the window but cannot close it.
-        const byId = new Map(fresh.map((r) => [r.id, r]));
-        const r = await ctx.rows('subscriptions').update(
-          ok.map((u) => {
-            const row = byId.get(u.id)!;
-            return { id: u.id, values: u.values, expect: { Name: (row.Name ?? null) as Cell, 'Sync key': (row['Sync key'] ?? null) as Cell, 'Last charged': (row['Last charged'] ?? null) as Cell } };
-          }),
-        );
-        updated = r.updated;
-        if (r.missing.length) ctx.log('Skipped subscription rows that are gone', { rows: r.missing.length });
-        if (r.conflicts.length) ctx.log('Skipped subscription rows changed while syncing', { rows: r.conflicts.length });
-      }
+      if (ok.length) updated = await updateSubscriptions(ctx, ok, fresh, cfg.aliases);
     }
     for (const a of plan.alerts) await ctx.alert.emit(a);
   }

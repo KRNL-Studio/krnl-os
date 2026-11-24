@@ -1,22 +1,22 @@
 // Phase 3B final hardening: regression tests for what the sign-off audit found against krnl-serve's
 // real /api/agent contract (and two connector edge cases).
 //
-//  1. `post` takes no dedupe_key (krnl-serve refuses it): alerts carry a reference, are looked for
-//     in the channel first, and a post is never resent once it may have landed.
+//  1. Alerts are keyed: `post` carries the alert's key as `dedupe_key`, so krnl-serve posts one message
+//     per workspace and key, however often (or from wherever) it is sent.
 //  2. #burn-alerts does not exist in a fresh workspace: made with channel_add, or #general without a project.
 //  3. Alert text can never mention anyone (a mention can start an agent's run).
-//  4. burn-tracker@v1 has no Metered database, no Sync key and none of the connectors' columns, and
-//     titles "Item" / "Service": Metered is found or made, columns are added, Name is the title.
+//  4. A fresh burn tracker (BURN_TRACKER_TEMPLATE) binds and takes every write with no schema change; a workspace a person
+//     edited (a database or a column deleted, a title renamed) is squared again, once.
 //  5. calendarList without showHidden hid a renewals calendar the user hid: it was made again.
 //  6. Two From headers: the receipt is refused (a client may show the other one).
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { KrnlClient, KrnlError } from '../src/runtime/krnl-client.js';
+import { KrnlClient } from '../src/runtime/krnl-client.js';
 import { Redactor } from '../src/runtime/redact.js';
-import { alertRef, columnType, defuseMentions, KrnlSinks, resolveBindings, SYNC_KEY, targetOf } from '../src/runtime/sinks.js';
+import { columnType, defuseMentions, KrnlSinks, resolveBindings, SYNC_KEY, targetOf } from '../src/runtime/sinks.js';
 import { StateStore } from '../src/runtime/state.js';
 import { fakeCalendar, fakeGmail, fakeToken, upstreamFetch, type Mail } from './helpers/fake-apis.js';
-import { DB_IDS, messageFor, startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
+import { DB_IDS, dedupeScope, messageFor, startMockKrnl, type MockKrnl } from './helpers/mock-krnl.js';
 import { ManualClock, openSidecar, seedVault, tempDir } from './helpers/setup.js';
 
 let tmp: ReturnType<typeof tempDir>;
@@ -39,20 +39,22 @@ afterEach(async () => {
   tmp.cleanup();
 });
 
-describe('#1 alerts without an idempotency key', () => {
+describe('#1 alerts keyed by dedupe_key', () => {
   const alert = { key: 'cap:github:acme:2026-11:100', title: 'GitHub is at its cap', body: 'Over.', severity: 'critical' as const };
 
-  it('sends no dedupe_key; the text carries the reference, never the key', async () => {
+  it('sends the key as dedupe_key; the text carries no reference to it', async () => {
     const sinks = new KrnlSinks(clientOf(krnl), DB_IDS, state, { project: 'Finance', logger });
     expect(await sinks.emitAlert(alert, new Date())).toEqual({ created: true });
     const post = krnl.calls.find((c) => c.action === 'post')!;
-    expect(post.args).not.toHaveProperty('dedupe_key');
-    expect(String(post.args.text)).toContain(`\`alert ${alertRef(alert.key)}\``);
-    expect(String(post.args.text)).not.toContain(alert.key);
-    expect(alertRef(alert.key)).toMatch(/^[0-9a-f]{16}$/);
+    expect(post.args.dedupe_key).toBe(alert.key);
+    expect(String(post.args.text)).toBe('🔴 **GitHub is at its cap**\n\nOver.');
+    expect(state.alertMessageId(alert.key)).toBe(krnl.messages[0]!.id);
+    // Recorded: not sent again from here.
+    expect(await sinks.emitAlert(alert, new Date())).toEqual({ created: false });
+    expect(krnl.calls.filter((c) => c.action === 'post')).toHaveLength(1);
   });
 
-  it('with state.db lost, finds its own message in the channel and does not post again', async () => {
+  it('with state.db lost, krnl-serve answers deduped: no second message, and the earlier id is recorded', async () => {
     await new KrnlSinks(clientOf(krnl), DB_IDS, state, { project: 'Finance', logger }).emitAlert(alert, new Date());
     const t2 = tempDir();
     const fresh = new StateStore({ dataDir: t2.dir, workspaceId: 'ws_test', redactor: new Redactor() });
@@ -60,33 +62,61 @@ describe('#1 alerts without an idempotency key', () => {
       expect(await new KrnlSinks(clientOf(krnl), DB_IDS, fresh, { project: 'Finance', logger }).emitAlert(alert, new Date())).toEqual({ created: false });
       expect(krnl.messages).toHaveLength(1);
       expect(fresh.alertMessageId(alert.key)).toBe(krnl.messages[0]!.id);
+      expect(krnl.calls.some((c) => c.action === 'messages')).toBe(false);
     } finally {
       fresh.close();
       t2.cleanup();
     }
   });
 
-  it("does not take another agent's message carrying the same reference for its own", async () => {
-    krnl.messages.push({ id: 'msg_other', text: `copied \`alert ${alertRef(alert.key)}\``, channel: 'burn-alerts', project: 'Finance', by: 'Someone else' });
-    expect(await new KrnlSinks(clientOf(krnl), DB_IDS, state, { project: 'Finance', logger }).emitAlert(alert, new Date())).toEqual({ created: true });
+  it('takes { id: null, deduped: true } (a message the key cannot see) as posted', async () => {
+    krnl.intercept = (action) => (action === 'post' ? { status: 200, body: { result: { id: null, deduped: true } } } : undefined);
+    expect(await new KrnlSinks(clientOf(krnl), DB_IDS, state, { project: 'Finance', logger }).emitAlert(alert, new Date())).toEqual({ created: false });
+    expect(state.alertPosted(alert.key)).toBe(true);
+    expect(state.alertMessageId(alert.key)).toBeNull();
   });
 
-  it('never resends a post that may have landed (5xx, network), but waits out a 429', async () => {
-    let answers = [{ status: 502, body: { error: { code: 'bad_gateway', message: 'upstream' } } }];
-    krnl.intercept = (action) => (action === 'post' ? answers.shift() : undefined);
-    const sinks = new KrnlSinks(clientOf(krnl), DB_IDS, state, { project: 'Finance', logger });
-    await expect(sinks.emitAlert(alert, new Date())).rejects.toBeInstanceOf(KrnlError);
-    expect(krnl.calls.filter((c) => c.action === 'post')).toHaveLength(1);
-    expect(state.alertPosted(alert.key)).toBe(false);
+  it('refuses an answer that does not say deduped (a krnl-serve that ignored the key), recording the message it made', async () => {
+    krnl.intercept = (action) => (action === 'post' ? { status: 200, body: { result: { id: 'msg_old', thread: 'msg_old' } } } : undefined);
+    await expect(new KrnlSinks(clientOf(krnl), DB_IDS, state, { project: 'Finance', logger }).emitAlert(alert, new Date())).rejects.toThrow(/deduplicated/);
+    expect(state.alertMessageId(alert.key)).toBe('msg_old');
+  });
 
-    answers = [{ status: 429, body: { error: { code: 'rate_limited', message: 'try again in 1s' } } }];
-    expect(await sinks.emitAlert(alert, new Date())).toEqual({ created: true });
-    expect(krnl.calls.filter((c) => c.action === 'post')).toHaveLength(3);
-    // Other actions still retry a 5xx.
-    let fails = 1;
-    krnl.intercept = (action) => (action === 'checkin' && fails-- > 0 ? { status: 503, body: { error: { code: 'unavailable', message: 'x' } } } : undefined);
-    await sinks.checkin('ok');
-    expect(krnl.checkins).toEqual(['ok']);
+  it('refuses a key krnl-serve would refuse, before sending anything', async () => {
+    const sinks = new KrnlSinks(clientOf(krnl), DB_IDS, state, { project: 'Finance', logger });
+    for (const key of ['', '   ', 'k'.repeat(201)]) await expect(sinks.emitAlert({ ...alert, key }, new Date())).rejects.toThrow(/key of 1 to 200/);
+    expect(krnl.calls).toEqual([]);
+    expect(await sinks.emitAlert({ ...alert, key: 'k'.repeat(200) }, new Date())).toEqual({ created: true });
+  });
+
+  it('resends after a 5xx or a 429, and the key keeps it to one message even when the first one landed', async () => {
+    // The first post lands, but its answer is a 502 (a proxy timed out after krnl-serve wrote it).
+    let answers: Array<'land-then-502' | '429'> = ['land-then-502'];
+    let realPost: ((args: Record<string, unknown>) => void) | null = null;
+    krnl.intercept = (action, args) => {
+      if (action !== 'post') return undefined;
+      const a = answers.shift();
+      if (a === 'land-then-502') {
+        realPost?.(args);
+        return { status: 502, body: { error: { code: 'bad_gateway', message: 'upstream' } } };
+      }
+      if (a === '429') return { status: 429, body: { error: { code: 'rate_limited', message: 'try again in 1s' } } };
+      return undefined;
+    };
+    // The mock's own handler, reached by letting one call through first.
+    realPost = (args) => {
+      krnl.messages.push({ id: 'msg_landed', text: String(args.text), channel: 'burn-alerts', project: 'Finance', by: 'Connectors', key: String(args.dedupe_key) });
+      krnl.alertKeys.set(dedupeScope('Connectors', 'Finance', 'burn-alerts', String(args.dedupe_key)), 'msg_landed');
+    };
+    const sinks = new KrnlSinks(clientOf(krnl), DB_IDS, state, { project: 'Finance', logger });
+    expect(await sinks.emitAlert(alert, new Date())).toEqual({ created: false });
+    expect(krnl.calls.filter((c) => c.action === 'post')).toHaveLength(2);
+    expect(krnl.messages).toHaveLength(1);
+    expect(state.alertMessageId(alert.key)).toBe('msg_landed');
+
+    answers = ['429'];
+    expect(await sinks.emitAlert({ ...alert, key: 'other' }, new Date())).toEqual({ created: true });
+    expect(krnl.messages).toHaveLength(2);
   });
 });
 
@@ -126,17 +156,44 @@ describe('#3 alert text never mentions anyone', () => {
   });
 });
 
-describe('#4 a fresh burn-tracker@v1 workspace', () => {
+describe('#4 a fresh burn tracker workspace', () => {
   let fresh: MockKrnl;
   beforeEach(async () => {
-    fresh = await startMockKrnl({ template: 'burn-tracker@v1' });
+    fresh = await startMockKrnl({ fresh: true });
   });
   afterEach(() => fresh.close());
 
-  it('binds by template ref and name, and finds or makes Metered beside it (made once across restarts)', async () => {
+  const MUTATIONS = ['db_create', 'db_property_add', 'db_property_update', 'db_list', 'project_add'];
+  const mutations = (k: MockKrnl) => k.calls.filter((c) => MUTATIONS.includes(c.action)).map((c) => c.action);
+
+  it('binds all three targets from template_install, with no schema change', async () => {
     expect([targetOf('db_burn_expenses'), targetOf('Fixed  Subscriptions'), targetOf('Metered Infra'), targetOf('Payroll')]).toEqual(['expenses', 'subscriptions', 'metered', null]);
     const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
-    expect(b).toMatchObject({ expenses: DB_IDS.expenses, subscriptions: DB_IDS.subscriptions, metered: expect.stringMatching(/^db_made_/) });
+    expect(b).toEqual({ expenses: DB_IDS.expenses, subscriptions: DB_IDS.subscriptions, metered: DB_IDS.metered });
+    expect(await resolveBindings(clientOf(fresh), { project: 'Finance' })).toEqual(b);
+    expect(fresh.calls.map((c) => c.action)).toEqual(['template_install', 'template_install']);
+  });
+
+  it('takes every column a connector writes into the template as it is', async () => {
+    const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    const sinks = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
+    await sinks.upsert('expenses', [{ key: 'led:1', Name: 'GitHub · 2026-11-01', Date: '2026-11-01', Provider: 'GitHub', Account: 'acme', Product: 'actions', Amount: 170, 'Amount (USD)': 2, Currency: 'INR', Source: 'github', Invoice: 'INV-1' }]);
+    await sinks.upsert('metered', [{ key: 'metered:1', Name: 'GitHub · acme · 2026-11', Provider: 'GitHub', Account: 'acme', Month: '2026-11', 'MTD spend': 7140, 'EOM projection': 9000, 'Provider cap': 100, Currency: 'INR', 'Last synced': '2026-11-10T03:30:00.000Z' }]);
+    await sinks.upsert('subscriptions', [{ key: 'sub:x', Name: 'Linear', Amount: 8 }]);
+    const [sub] = fresh.rows('subscriptions');
+    await sinks.update('subscriptions', [{ id: sub!.id, values: { 'Last charged': '2026-11-02', Amount: 8, Currency: 'USD', 'Renews on': '2026-12-02', Billing: 'Monthly' }, expect: { Name: 'Linear', 'Sync key': 'sub:x', 'Last charged': null } }]);
+    expect(mutations(fresh)).toEqual([]);
+    expect(fresh.rows('metered')[0]!.values['Last synced']).toEqual({ start: '2026-11-10T03:30:00.000Z' });
+    expect(sub!.values).toMatchObject({ Name: 'Linear', 'Last charged': { start: '2026-11-02' }, Billing: 'Monthly' });
+  });
+
+  it('a Metered database the person deleted is found by name or made, once across restarts', async () => {
+    await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    fresh.databases.delete(DB_IDS.metered);
+    // An installed template answers with what it made; the one deleted is no longer there.
+    fresh.intercept = (action) => (action === 'template_install' ? { status: 200, body: { result: { installed: false, databases: [{ ref: 'db_burn_expenses', id: DB_IDS.expenses, name: 'Expenses' }, { ref: 'db_burn_subscriptions', id: DB_IDS.subscriptions, name: 'Fixed Subscriptions' }] } } } : undefined);
+    const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    expect(b.metered).toMatch(/^db_made_/);
     expect(fresh.databases.get(b.metered!)).toMatchObject({ name: 'Metered Infra', project: 'Finance' });
     // A create whose answer was lost: the next boot finds it by name.
     expect(await resolveBindings(clientOf(fresh), { project: 'Finance' })).toEqual(b);
@@ -150,25 +207,32 @@ describe('#4 a fresh burn-tracker@v1 workspace', () => {
     expect(fresh.databases.get(b.metered!)!.project).toBe('Ops');
   });
 
-  it('adds the columns a write needs (typed), writes Name into the title, keeps owned columns out, and reads Name back', async () => {
+  it('in a workspace a person edited, adds back the columns a write needs (typed, once), writes Name into a renamed title, keeps owned columns out', async () => {
     const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    const db = fresh.databases.get(b.subscriptions!)!;
+    // The person renamed the title and deleted columns the connectors write.
+    db.properties.find((p) => p.type === 'title')!.name = 'Service';
+    db.properties = db.properties.filter((p) => !['Sync key', 'Last charged', 'Billing'].includes(p.name));
     const sinks = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
     await sinks.upsert('subscriptions', [{ key: 'sub:x', Name: 'Linear', Amount: 8, 'Last charged': '2026-11-02', Billing: 'Monthly', Active: true, 'hard CAP': 1, Decision: 'Keep' }]);
-    const props = Object.fromEntries(fresh.databases.get(b.subscriptions!)!.properties.map((p) => [p.name, p.type]));
+    const props = Object.fromEntries(db.properties.map((p) => [p.name, p.type]));
     expect(props).toMatchObject({ Service: 'title', [SYNC_KEY]: 'text', Amount: 'number', 'Last charged': 'date', Billing: 'text', Active: 'checkbox' });
     expect(props).not.toHaveProperty('Name');
     expect(props).not.toHaveProperty('hard CAP');
-    expect(props).not.toHaveProperty('Decision');
+    expect(fresh.calls.filter((c) => c.action === 'db_property_add').map((c) => (c.args.property as { name: string }).name)).toEqual([SYNC_KEY, 'Last charged', 'Billing', 'Active']);
     const [row] = fresh.rows('subscriptions');
     expect(row!.values).toEqual({ [SYNC_KEY]: 'sub:x', Service: 'Linear', Amount: 8, 'Last charged': { start: '2026-11-02' }, Billing: 'Monthly', Active: true });
     // The person's own Owner column is a template column: never written, even by its exact name.
-    await sinks.update('subscriptions', [{ id: row!.id, values: { Owner: 'bot', Amount: 9 } }]);
+    // `expect` goes by property id: Name is the renamed title, still the template's s_service.
+    expect(await sinks.update('subscriptions', [{ id: row!.id, values: { Owner: 'bot', Amount: 9 }, expect: { Name: 'Linear' } }])).toEqual({ updated: 1, missing: [], conflicts: [], refused: [] });
+    expect(fresh.calls.at(-1)!.args.edits).toEqual([{ id: row!.id, values: { Amount: 9 }, expect: { s_service: 'Linear' } }]);
     expect(row!.values).not.toHaveProperty('Owner');
     expect(row!.values.Amount).toBe(9);
     expect((await sinks.query('subscriptions'))[0]).toMatchObject({ Name: 'Linear', Service: 'Linear' });
-    // A second write adds nothing more.
+    // A second write, and a restart's, add nothing more.
     const adds = fresh.calls.filter((c) => c.action === 'db_property_add').length;
-    await sinks.upsert('subscriptions', [{ key: 'sub:y', Name: 'Figma', Amount: 4 }]);
+    await sinks.upsert('subscriptions', [{ key: 'sub:y', Name: 'Figma', Amount: 4, 'Last charged': '2026-11-03' }]);
+    await new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger }).upsert('subscriptions', [{ key: 'sub:y', Name: 'Figma', Billing: 'Yearly' }]);
     expect(fresh.calls.filter((c) => c.action === 'db_property_add')).toHaveLength(adds);
   });
 
@@ -196,6 +260,83 @@ describe('#4 a fresh burn-tracker@v1 workspace', () => {
     expect(columnType(['2026-11', '2026-11-01'])).toBe('text');
     expect(columnType([null, ''])).toBe('text');
     expect(columnType([1, 'x'])).toBe('text');
+  });
+});
+
+describe('#4b bound by template ids, not display names', () => {
+  let fresh: MockKrnl;
+  beforeEach(async () => {
+    fresh = await startMockKrnl({ fresh: true });
+  });
+  afterEach(() => fresh.close());
+
+  it('burn-tracker@v2 over a v1 workspace a person renamed: bound by ref, written and read by property id', async () => {
+    await clientOf(fresh).call('template_install', { template: 'burn-tracker@v1', project: 'Finance' });
+    // The person renamed the databases and a column the connectors write.
+    const ex = fresh.databases.get(DB_IDS.expenses)!;
+    ex.name = 'Ledger 2026';
+    fresh.databases.get(DB_IDS.subscriptions)!.name = 'My SaaS';
+    ex.properties.find((p) => p.id === 'p_vendor')!.name = 'Merchant';
+    const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    expect(b).toEqual({ expenses: DB_IDS.expenses, subscriptions: DB_IDS.subscriptions, metered: DB_IDS.metered });
+    expect(fresh.calls.map((c) => c.action)).toEqual(['template_install', 'template_install']);
+    expect(fresh.calls[1]!.args.template).toBe('burn-tracker@v2');
+    const sinks = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
+    await sinks.upsert('expenses', [{ key: 'led:1', Name: 'GitHub · 2026-11-01', Provider: 'GitHub', Amount: 170 }]);
+    // Into v1's own columns, under the names they have now: no column added.
+    expect(fresh.rows('expenses')[0]!.values).toEqual({ 'Sync key': 'led:1', Item: 'GitHub · 2026-11-01', Merchant: 'GitHub', Amount: 170 });
+    expect(fresh.calls.filter((c) => c.action === 'db_property_add')).toEqual([]);
+    // Read back under the names connectors use.
+    expect((await sinks.query('expenses'))[0]).toMatchObject({ Name: 'GitHub · 2026-11-01', Provider: 'GitHub', Item: 'GitHub · 2026-11-01', Merchant: 'GitHub' });
+    // v1's "Monthly cost" is the template's Amount (s_cost), and its Owner stays the person's even renamed.
+    fresh.databases.get(DB_IDS.subscriptions)!.properties.find((p) => p.id === 's_owner')!.name = 'Responsible';
+    await sinks.upsert('subscriptions', [{ key: 'sub:x', Name: 'Linear', Amount: 8, Responsible: 'bot' }]);
+    expect(fresh.rows('subscriptions')[0]!.values).toEqual({ 'Sync key': 'sub:x', Service: 'Linear', 'Monthly cost': 8 });
+  });
+
+  it('expect by property id, a select by its choice id; a column the database lacks is dropped when expected empty, a conflict when not', async () => {
+    const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    const sinks = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
+    await sinks.upsert('subscriptions', [{ key: 'sub:x', Name: 'Linear', Billing: 'Monthly', 'Last charged': '2026-10-03' }]);
+    const [row] = await sinks.query('subscriptions');
+    const db = fresh.databases.get(b.subscriptions!)!;
+    db.properties = db.properties.filter((p) => p.name !== 'Notes');
+    // A sink that reads the schema after the person deleted Notes (the cached one still lists it).
+    const after = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
+    const r = await after.update('subscriptions', [{ id: row!.id, values: { Amount: 9 }, expect: { Name: 'Linear', Billing: 'Monthly', 'Last charged': row!['Last charged'], Notes: null } }]);
+    expect(r).toEqual({ updated: 1, missing: [], conflicts: [], refused: [] });
+    expect(fresh.calls.at(-1)!.args.edits).toEqual([{ id: row!.id, values: { Amount: 9 }, expect: { s_service: 'Linear', s_billing: 'bill_monthly', s_last_charged: { start: '2026-10-03' } } }]);
+    const sent = fresh.calls.length;
+    expect(await after.update('subscriptions', [{ id: row!.id, values: { Amount: 10 }, expect: { Notes: 'was here' } }])).toEqual({ updated: 0, missing: [], conflicts: [row!.id], refused: [] });
+    expect(fresh.calls.length).toBe(sent);
+  });
+
+  it('an expect krnl-serve refuses (bad_request, forbidden) is logged as a bug and skipped: not a conflict, not retried, not thrown', async () => {
+    const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+    const sinks = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
+    await sinks.upsert('subscriptions', [{ key: 'sub:x', Name: 'Linear' }, { key: 'sub:y', Name: 'Figma' }]);
+    const [x, y] = await sinks.query('subscriptions');
+    const codes = [
+      { status: 400, code: 'bad_request', message: 'expect names Created, which is computed' },
+      { status: 403, code: 'forbidden', message: 'expect names a hidden property' },
+    ];
+    fresh.intercept = (action) => {
+      if (action !== 'db_rows_update') return undefined;
+      const c = codes.shift()!;
+      return { status: c.status, body: { error: { code: c.code, message: c.message } } };
+    };
+    logs.length = 0;
+    const r = await sinks.update('subscriptions', [
+      { id: x!.id, values: { Amount: 1 }, expect: { Name: 'Linear' } },
+      { id: y!.id, values: { Amount: 2 }, expect: { Name: 'Figma' } },
+    ]);
+    expect(r).toEqual({ updated: 0, missing: [], conflicts: [], refused: [x!.id, y!.id] });
+    expect(fresh.calls.filter((c) => c.action === 'db_rows_update')).toHaveLength(2);
+    expect(logs.filter((l) => l.level === 'error' && /precondition/.test(l.msg))).toHaveLength(2);
+    expect(fresh.rows('subscriptions').every((row) => row.values.Amount === undefined)).toBe(true);
+    // Without an expect, a bad_request is still a failed write.
+    fresh.intercept = (action) => (action === 'db_rows_update' ? { status: 400, body: { error: { code: 'bad_request', message: 'Amount must be a number' } } } : undefined);
+    await expect(sinks.update('subscriptions', [{ id: x!.id, values: { Amount: 1 } }])).rejects.toThrow('Amount must be a number');
   });
 });
 
