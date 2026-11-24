@@ -8,6 +8,8 @@ import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from '
 import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
 import { fileId, useDocumentAttachments } from '@/knowledge/attachments';
+import { activeHomeId } from '@/homes/active';
+import { homeScopedKey } from '@/homes/scope';
 import { filePaste } from './filePaste';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -168,14 +170,15 @@ function showNativeContent(editor: DocumentEditor, draft: NativeDocDraft) {
   );
 }
 
+/** A draft's key in this browser, the open home's own (src/homes/scope.ts): Local keeps the key it always had. */
 function browserDraftKey(user: string, key: string) {
-  return `${user}.${key}`;
+  return homeScopedKey(`${user}.${key}`, activeHomeId());
 }
 
 const LEGACY_DRAFT = 'previous-browser-draft';
 
 function savedDraftKey(user: string, docId: string, session: string) {
-  if (session === LEGACY_DRAFT) return NativeDocDraft.keyFor(docId, '').slice(0, -1);
+  if (session === LEGACY_DRAFT) return homeScopedKey(NativeDocDraft.keyFor(docId, '').slice(0, -1), activeHomeId());
   return browserDraftKey(user, NativeDocDraft.keyFor(docId, session));
 }
 

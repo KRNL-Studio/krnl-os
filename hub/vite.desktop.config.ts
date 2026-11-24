@@ -19,8 +19,6 @@ export default defineConfig((env) => {
       'import.meta.env.VITE_ATLAS_API_URL': JSON.stringify(''),
       'import.meta.env.VITE_SUPABASE_URL': 'window.location.origin',
       'import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY': JSON.stringify('local'),
-      // The sidebar's homes (src/homes): this machine's core beside VPS and KRNL Cloud ones.
-      'import.meta.env.VITE_KRNL_HOMES': JSON.stringify('1'),
     },
     resolve: { ...b.resolve, alias: [signIn, ...((b.resolve?.alias ?? []) as Alias[])] },
     build: { ...b.build, outDir: 'dist-desktop', emptyOutDir: true },

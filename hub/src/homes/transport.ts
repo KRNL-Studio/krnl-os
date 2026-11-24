@@ -1,20 +1,17 @@
 /* How the backend client (src/backend/client.ts) reaches one home. Every request the app makes to a home
-   goes through its transport: /api/rpc, the realtime pass, file uploads, presence's farewell.
+   goes through its transport: /api/rpc, the realtime pass, file uploads and downloads, presence's farewell.
 
    - Local: `fetch` on the page's own origin (or VITE_ATLAS_API_URL), exactly as before homes existed.
-   - Remote on the web: `fetch` to the home's https origin, with the token from memory or the session's
-     access token.
-   - Remote on the desktop: the native side sends the request (krnl-desktop src/remote_homes.rs). The local
+   - Remote: the desktop app's native side sends the request (krnl-desktop src/remote_homes.rs). The local
      core's Content-Security-Policy lets the page connect to its own origin only, and the token stays in the
-     keychain, so the page never holds it.
+     keychain, so the page never holds it. Every call names the home's address as well as its authRef, and the
+     native side refuses one whose address is not the one the token was saved for.
 
-   A remote transport always drops any Authorization or Cookie header it is handed and sets its own, so the
-   local core's launch token can never reach another server. */
+   A remote transport always drops any Authorization or Cookie header it is handed (the native side sets its
+   own), so the local core's launch token can never reach another server. */
 import type { WebSocketLikeConstructor } from '@supabase/realtime-js';
 import { bodyBytes, fromBase64, nativeError, toBase64, type NativeBridge } from './native';
 import { nativeSocketClass } from './nativeSocket';
-import type { HomeSession } from './session';
-import type { MemoryVault } from './vault';
 import type { WorkspaceHome } from './types';
 
 export type RealtimeTarget = { url: string; key: string; transport?: WebSocketLikeConstructor };
@@ -25,21 +22,40 @@ export interface HomeTransport {
   readonly remote: boolean;
   /** The origin relative links (`/api/storage/...`) belong to. Empty for the page's own. */
   readonly origin: string;
-  fetch(path: string, init?: RequestInit): Promise<Response>;
+  fetch: (path: string, init?: RequestInit) => Promise<Response>;
   /** Where Realtime connects, or null to use the build's own settings. */
-  realtime(): RealtimeTarget | null;
+  realtime: () => RealtimeTarget | null;
+  /** Presence's farewell, signed with the Realtime `pass` (src/backend/farewell.ts). Absent on Local, which
+   *  posts it with the browser's own request. */
+  broadcast?: (pass: string, body: string) => Promise<void>;
 }
 
 /** What a client sends as its bearer to a remote home. The transport replaces it with the real one. */
 export const HOME_BEARER = 'krnl-home-bearer';
 
-/** Paths a remote home is asked for. Anything else is refused before it leaves the page. The native side
- *  checks the same list again (remote_homes.rs `api_path`). */
-const REMOTE_PATH = /^\/(api\/[^?#]*|healthz|realtime\/v1\/api\/broadcast)(\?[^#]*)?$/;
+/** The routes the app asks a remote home for, with their methods. The native side checks the same list again
+ *  (remote_homes.rs `Route`), after refusing anything a parser could read two ways. */
+const ROUTES: [RegExp, readonly string[]][] = [
+  [/^\/api\/rpc$/, ['POST']],
+  [/^\/api\/realtime-token$/, ['POST']],
+  [/^\/api\/storage\/upload$/, ['POST']],
+  [/^\/api\/storage\/[^/].*$/, ['GET', 'HEAD']],
+  [/^\/api\/attachments\/[^/].*$/, ['POST', 'PUT']],
+  [/^\/healthz$/, ['GET', 'HEAD']],
+];
 
-export function remotePath(path: string): string {
-  if (path.includes('\\') || /(^|\/)\.\.?(\/|$|\?)/.test(path) || !REMOTE_PATH.test(path))
-    throw new TypeError(`Not a path the app asks a home for: ${path}`);
+/** `path` as a path the app asks a remote home for with `method`, or a TypeError before it leaves the page. */
+export function remotePath(path: string, method = 'GET'): string {
+  const refuse = () => new TypeError(`Not a path the app asks a home for: ${JSON.stringify(path)}`);
+  const [bare, query = ''] = path.split(/\?(.*)/s, 2);
+  // eslint-disable-next-line no-control-regex -- control characters are what this refuses
+  if (/[\u0000-\u001f\u007f#\\]/.test(path) || bare.includes('%') || /%(0|1|7f)/i.test(query)) throw refuse();
+  if (!bare.startsWith('/') || bare.startsWith('//') || bare.split('/').some((p) => p === '.' || p === '..'))
+    throw refuse();
+  const route = ROUTES.find(([pattern]) => pattern.test(bare));
+  if (!route) throw refuse();
+  if (!route[1].includes(method.toUpperCase()))
+    throw new TypeError(`The method ${method} is not sent to this path: ${bare}`);
   return path;
 }
 
@@ -49,13 +65,6 @@ export function pathOn(origin: string, target: string): string {
   const url = new URL(target);
   if (url.origin !== origin) throw new TypeError(`Not a link on this home: ${url.origin}`);
   return url.pathname + url.search;
-}
-
-function headersWithout(init: RequestInit | undefined): Headers {
-  const headers = new Headers(init?.headers);
-  headers.delete('authorization');
-  headers.delete('cookie');
-  return headers;
 }
 
 export function localTransport(base = ''): HomeTransport {
@@ -71,55 +80,34 @@ export function localTransport(base = ''): HomeTransport {
 
 const wsOf = (origin: string) => origin.replace(/^http/, 'ws');
 
-export type DirectAuth = { kind: 'token'; vault: MemoryVault } | { kind: 'session'; session: HomeSession };
-
-/** A remote home reached from a web page, straight over https. */
-export function directTransport(
-  home: WorkspaceHome,
-  auth: DirectAuth,
-  fetcher: typeof fetch = (...a) => fetch(...a),
-): HomeTransport {
-  return {
-    homeId: home.id,
-    remote: true,
-    origin: home.endpointUrl,
-    async fetch(target, init) {
-      const path = remotePath(pathOn(home.endpointUrl, target));
-      const headers = headersWithout(init);
-      const bearer = auth.kind === 'token' ? auth.vault.tokenFor(home) : await auth.session.token(false);
-      if (bearer) headers.set('authorization', `Bearer ${bearer}`);
-      return fetcher(`${home.endpointUrl}${path}`, {
-        ...init,
-        headers,
-        mode: 'cors',
-        // The session's cookie is the server's own; a token home sends nothing ambient.
-        credentials: auth.kind === 'session' ? 'include' : 'omit',
-        redirect: 'error',
-      });
-    },
-    realtime: () => ({ url: wsOf(home.endpointUrl), key: 'local' }),
-  };
-}
-
 type NativeAnswer = { status: number; headers: [string, string][]; body: string };
+
+const aborted = (signal: AbortSignal) =>
+  signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
 
 /** A remote home reached from the desktop app, through its native side. */
 export function nativeTransport(home: WorkspaceHome, bridge: NativeBridge): HomeTransport {
   const authRef = home.authRef;
+  const endpoint = home.endpointUrl;
   return {
     homeId: home.id,
     remote: true,
-    origin: home.endpointUrl,
+    origin: endpoint,
     async fetch(target, init) {
       if (!authRef) throw new TypeError('This home has no saved sign-in.');
-      const path = remotePath(pathOn(home.endpointUrl, target));
-      const headers = headersWithout(init);
-      const bytes = await bodyBytes(init?.body);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const path = remotePath(pathOn(endpoint, target), method);
+      const headers = new Headers(init?.headers);
+      headers.delete('authorization');
+      headers.delete('cookie');
       const signal = init?.signal;
-      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      if (signal?.aborted) throw aborted(signal);
+      const bytes = await bodyBytes(init?.body);
+      if (signal?.aborted) throw aborted(signal);
       const sent = bridge.invoke<NativeAnswer>('remote_home_fetch', {
         authRef,
-        method: (init?.method ?? 'GET').toUpperCase(),
+        endpoint,
+        method,
         path,
         headers: [...headers.entries()],
         body: bytes ? toBase64(bytes) : null,
@@ -130,24 +118,26 @@ export function nativeTransport(home: WorkspaceHome, bridge: NativeBridge): Home
           ? Promise.race([
               sent,
               new Promise<never>((_, reject) =>
-                signal.addEventListener(
-                  'abort',
-                  () =>
-                    reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError')),
-                  { once: true },
-                ),
+                signal.addEventListener('abort', () => reject(aborted(signal)), { once: true }),
               ),
             ])
           : sent);
       } catch (e) {
-        if (e instanceof DOMException) throw e;
+        if (e instanceof DOMException || (signal?.aborted && e === signal.reason)) throw e;
         // As fetch does for a request that never got an answer.
         throw new TypeError(nativeError(e));
       }
-      const empty = answer.status === 204 || answer.status === 304 || (init?.method ?? 'GET').toUpperCase() === 'HEAD';
+      if (signal?.aborted) throw aborted(signal);
+      const empty = answer.status === 204 || answer.status === 304 || method === 'HEAD';
       return new Response(empty ? null : fromBase64(answer.body), { status: answer.status, headers: answer.headers });
     },
     realtime: () =>
-      authRef ? { url: wsOf(home.endpointUrl), key: 'local', transport: nativeSocketClass(bridge, authRef) } : null,
+      authRef
+        ? { url: wsOf(endpoint), key: 'local', transport: nativeSocketClass(bridge, { authRef, endpoint }) }
+        : null,
+    broadcast: async (pass, body) => {
+      if (!authRef) return;
+      await bridge.invoke('remote_home_broadcast', { authRef, endpoint, pass, body });
+    },
   };
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -22,9 +22,10 @@ const HOSTS = [
   { value: 'vps', label: 'VPS (self-hosted)' },
   { value: 'cloud', label: 'KRNL Cloud' },
 ];
+// WorkOS sign-in needs a browser session the desktop app cannot hold yet, so every home connects with a token.
 const AUTHS = [
   { value: 'token', label: 'Bearer token' },
-  { value: 'workos', label: 'WorkOS' },
+  { value: 'workos', label: 'WorkOS (not in the desktop app yet)', disabled: true },
 ];
 
 type Props = {
@@ -59,6 +60,13 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
   const [probe, setProbe] = useState<ProbeResult | null>(null);
   const [testing, setTesting] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Each test is numbered; an answer for an earlier one, or for a form changed since, is dropped.
+  const probeRun = useRef(0);
+  const forgetProbe = () => {
+    probeRun.current++;
+    setProbe(null);
+    setTesting(false);
+  };
 
   const needsToken = authMode === 'token';
   const checkUrl = () => {
@@ -70,15 +78,16 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
   const test = async () => {
     const r = checkUrl();
     if (!r.ok) return;
+    const run = ++probeRun.current;
     setTesting(true);
     setProbe(null);
-    try {
-      setProbe(
-        await testConnection({ endpointUrl: r.url, token: needsToken ? token : undefined }, { bridge: env.bridge }),
-      );
-    } finally {
-      setTesting(false);
-    }
+    const result = await testConnection(
+      { endpointUrl: r.url, token: needsToken ? token : undefined },
+      { bridge: env.bridge },
+    );
+    if (run !== probeRun.current) return;
+    setProbe(result);
+    setTesting(false);
   };
 
   const submit = async (e: React.FormEvent) => {
@@ -87,21 +96,21 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
     if (!checkUrl().ok) return;
     if (needsToken && !token.trim()) return setError('Paste the bearer token for this server.');
     setBusy(true);
-    let home: WorkspaceHome | null = null;
+    // The token is kept before the home is listed, so no window ever opens a home with no token behind it,
+    // and a token whose home could not be listed is forgotten again.
+    let saved: WorkspaceHome | null = null;
     try {
-      home = registry.add({ name, hostType, endpointUrl: endpoint, authMode });
-      if (needsToken) await env.vault.save(home, token);
-      onOpenChange(false);
-      onAdded?.(home);
-    } catch (err) {
-      // A home whose token could not be kept is not left half added.
-      if (home) {
-        try {
-          registry.remove(home.id);
-        } catch {
-          /* already gone */
-        }
+      const home = registry.draft({ name, hostType, endpointUrl: endpoint, authMode });
+      if (needsToken) {
+        await env.vault.save(home, token);
+        saved = home;
       }
+      const added = registry.insert(home);
+      saved = null;
+      onOpenChange(false);
+      onAdded?.(added);
+    } catch (err) {
+      if (saved?.authRef) await env.vault.forget(saved.authRef).catch(() => {});
       setError(err instanceof Error ? err.message : 'The home could not be added.');
     } finally {
       setBusy(false);
@@ -139,8 +148,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
               onChange={(v) => {
                 const next = v as NewHome['hostType'];
                 setHostType(next);
-                setAuthMode(next === 'cloud' ? 'workos' : 'token');
-                setProbe(null);
+                forgetProbe();
               }}
             />
           </div>
@@ -152,7 +160,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
               options={AUTHS}
               onChange={(v) => {
                 setAuthMode(v as NewHome['authMode']);
-                setProbe(null);
+                forgetProbe();
               }}
             />
           </div>
@@ -165,7 +173,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
             onChange={(e) => {
               setEndpoint(e.target.value);
               setUrlError(null);
-              setProbe(null);
+              forgetProbe();
             }}
             onBlur={() => endpoint.trim() && checkUrl()}
             placeholder="https://krnl.example.com"
@@ -191,18 +199,14 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
               value={token}
               onChange={(e) => {
                 setToken(e.target.value);
-                setProbe(null);
+                forgetProbe();
               }}
               placeholder="The server's bearer token"
               autoComplete="off"
               spellCheck={false}
               className="font-mono"
             />
-            <p className="text-sm text-muted-foreground">
-              {env.vault.kind === 'keychain'
-                ? 'Kept in your system keychain, never in the app’s storage.'
-                : 'Kept in this tab’s memory only. You enter it again after a reload.'}
-            </p>
+            <p className="text-sm text-muted-foreground">Kept in your system keychain, never in the app’s storage.</p>
           </div>
         )}
         <div className="flex items-start gap-3">

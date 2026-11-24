@@ -133,7 +133,7 @@ function BoardPage() {
       backend.mutation(api.boards.appendOps, { boardId: boardId as Id<'boards'>, ops }),
     [backend],
   );
-  const box = useMemo(() => outboxFor(String(id), sendOps, queueStorage()), [id, sendOps]);
+  const box = useMemo(() => outboxFor(backend, String(id), sendOps, queueStorage()), [backend, id, sendOps]);
   const [unsaved, setUnsaved] = useState(() => box.pending);
   const [stuck, setStuck] = useState(() => box.stuckIn() === 0);
   const snapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -473,7 +473,8 @@ function BoardPage() {
             const name = `${(await sha256Hex(bytes)).slice(0, 40)}.${ext}`;
             const type = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
             const url = await uploadUrl({ boardId: id });
-            const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: bytes });
+            // Through the board's home: a remote home's upload goes to that home, signed for it alone.
+            const res = await backend.fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: bytes });
             const sent = (await res.json().catch(() => ({}))) as { storageId?: Id<'_storage'>; error?: string };
             // The server's own words (errorText shows a ConvexError's): this workspace is full, or KRNL OS storage is and who to ask.
             if (!res.ok || !sent.storageId)

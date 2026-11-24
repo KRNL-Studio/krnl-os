@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remote-home-broadcast"
+description = "Enables the remote_home_broadcast command without any pre-configured scope."
+commands.allow = ["remote_home_broadcast"]
+
+[[permission]]
+identifier = "deny-remote-home-broadcast"
+description = "Denies the remote_home_broadcast command without any pre-configured scope."
+commands.deny = ["remote_home_broadcast"]

@@ -1,32 +1,30 @@
-/* One home's connection: the backend client for it, and, for a remote home, whether this page may use it
-   (a saved token, or a session with the server). */
+/* One home's connection: the backend client for it, and, for a remote home, whether this page may use it:
+   a token saved for its address that the server still accepts. */
 import { ConvexReactClient } from '../backend/client';
 import { nativeBridge, type NativeBridge } from './native';
 import { createHomeRegistry, type HomeRegistry } from './registry';
-import { homeSession, type HomeSession } from './session';
-import { directTransport, HOME_BEARER, nativeTransport, type HomeTransport } from './transport';
+import { testConnection } from './probe';
+import { HOME_BEARER, nativeTransport, type HomeTransport } from './transport';
 import { isRemote, type WorkspaceHome } from './types';
-import { keychainVault, memoryVault, type HomeVault, type MemoryVault } from './vault';
+import { keychainVault, noVault, type HomeVault } from './vault';
 
 export type HomeEnv = {
   bridge: NativeBridge | null;
   vault: HomeVault;
-  /** This page's sessions with WorkOS homes, by home id. Memory only. */
-  sessions: Map<string, HomeSession>;
   /** The Local home's API base (VITE_ATLAS_API_URL). */
   apiBase: string;
 };
 
-/** Whether this build offers remote homes: the desktop bundle (its window, or a hosted core's pages). */
+/** Whether this page offers remote homes: only the desktop app's own window, which has the native side that
+ *  keeps tokens and reaches other servers. The hosted web app and a hosted core's pages never show them. */
 export function homesEnabled(): boolean {
-  return import.meta.env.VITE_KRNL_HOMES === '1' || (typeof window !== 'undefined' && '__KRNL_LOCAL__' in window);
+  return nativeBridge() !== null;
 }
 
 export function createHomeEnv(bridge: NativeBridge | null = nativeBridge()): HomeEnv {
   return {
     bridge,
-    vault: bridge ? keychainVault(bridge) : memoryVault(),
-    sessions: new Map(),
+    vault: bridge ? keychainVault(bridge) : noVault(),
     apiBase: import.meta.env.VITE_ATLAS_API_URL || '',
   };
 }
@@ -38,17 +36,9 @@ export function pageHomes() {
   return shared;
 }
 
-export function sessionFor(home: WorkspaceHome, env: HomeEnv): HomeSession {
-  let s = env.sessions.get(home.id);
-  if (!s) env.sessions.set(home.id, (s = homeSession(home)));
-  return s;
-}
-
 export function transportFor(home: WorkspaceHome, env: HomeEnv): HomeTransport | null {
-  if (!isRemote(home)) return null;
-  if (env.bridge) return nativeTransport(home, env.bridge);
-  if (home.authMode === 'workos') return directTransport(home, { kind: 'session', session: sessionFor(home, env) });
-  return directTransport(home, { kind: 'token', vault: env.vault as MemoryVault });
+  if (!isRemote(home) || !env.bridge) return null;
+  return nativeTransport(home, env.bridge);
 }
 
 /** A new client for `home`. Local is exactly the client the app always had. */
@@ -62,15 +52,22 @@ export function clientFor(home: WorkspaceHome, env: HomeEnv): ConvexReactClient 
 export type RemoteAuthState =
   | { status: 'checking' }
   | { status: 'ready' }
+  /** No token is saved on this device for this home's address. */
   | { status: 'needs-token' }
-  | { status: 'signed-out'; signInUrl: string }
+  /** A token is saved, and the server refused it: it was revoked or replaced. */
+  | { status: 'auth-invalid'; message: string }
+  /** The server did not answer, so the token could not be checked. */
+  | { status: 'offline'; message: string }
   | { status: 'unsupported'; message: string };
 
 export interface RemoteAuth {
   get: () => RemoteAuthState;
   subscribe: (listener: () => void) => () => void;
+  /** Ask again: is a token saved, and does the server take it? */
   check: () => Promise<RemoteAuthState>;
-  /** For the backend client: a stand-in the transport replaces with the real bearer, or null. */
+  /** For the backend client: a stand-in the transport replaces with the real bearer, or null. A forced
+   *  refresh (the client's answer to a 401) checks the token with the server again, so a revoked one opens
+   *  the gate instead of failing every request. */
   fetchAccessToken: (args: { forceRefreshToken: boolean }) => Promise<string | null>;
 }
 
@@ -83,29 +80,34 @@ export function remoteAuth(home: WorkspaceHome, env: HomeEnv): RemoteAuth {
     for (const l of [...listeners]) l();
     return state;
   };
-  const check = async (force = false): Promise<RemoteAuthState> => {
-    if (home.authMode === 'workos') {
-      if (env.bridge)
-        return set({
-          status: 'unsupported',
-          message: `Signing in to a WorkOS home from the desktop app is not ready yet. Open ${home.endpointUrl} in your browser, or connect with a bearer token.`,
-        });
-      const session = sessionFor(home, env);
-      const token = await session.token(force);
-      return set(token ? { status: 'ready' } : { status: 'signed-out', signInUrl: session.signInUrl() });
-    }
-    const saved = home.authRef ? await env.vault.has(home.authRef) : false;
-    return set(saved ? { status: 'ready' } : { status: 'needs-token' });
-  };
+  let running: Promise<RemoteAuthState> | null = null;
+  const check = (): Promise<RemoteAuthState> =>
+    (running ??= (async () => {
+      try {
+        if (home.authMode === 'workos')
+          return set({
+            status: 'unsupported',
+            message: `Signing in to a WorkOS home from the desktop app is not available yet. Remove this home and add ${home.endpointUrl} again with a bearer token.`,
+          });
+        if (!home.authRef || !(await env.vault.has(home))) return set({ status: 'needs-token' });
+        // The token is saved: does the server still take it? Asked with the saved token, on the native side.
+        const probe = await testConnection({ endpointUrl: home.endpointUrl, authRef: home.authRef }, env);
+        if (probe.ok) return set({ status: 'ready' });
+        if (probe.kind === 'auth') return set({ status: 'auth-invalid', message: probe.message });
+        return set({ status: 'offline', message: probe.message });
+      } finally {
+        running = null;
+      }
+    })());
   return {
     get: () => state,
     subscribe: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    check: () => check(false),
+    check,
     fetchAccessToken: async ({ forceRefreshToken }) => {
-      const next = forceRefreshToken || state.status !== 'ready' ? await check(forceRefreshToken) : state;
+      const next = forceRefreshToken || state.status !== 'ready' ? await check() : state;
       return next.status === 'ready' ? HOME_BEARER : null;
     },
   };

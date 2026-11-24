@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
+import { profileHint } from '@/homes/localOnly';
 import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
@@ -131,8 +132,8 @@ function SignedIn() {
   }, [backend]);
   useEffect(() => {
     if (!isAuthenticated) return;
-    const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ') || undefined;
-    ensure({ name, email: user?.email ?? undefined, avatarUrl: user?.profilePictureUrl ?? undefined }).then(
+    // The profile is this device's Local sign-in: a remote home is told nothing of it (src/homes/localOnly.ts).
+    ensure(profileHint(backend.homeId, user)).then(
       () => setReady(true),
       () => setReady(true),
     );

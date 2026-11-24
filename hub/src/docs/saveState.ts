@@ -1,3 +1,6 @@
+import { activeHomeId } from '@/homes/active';
+import { homeScopedKey } from '@/homes/scope';
+
 /** A blank title saves as "Untitled", so the two are the same title. */
 export function normalizeTitle(value: string) {
   return value.trim() || 'Untitled';
@@ -84,6 +87,8 @@ export function retryDelay(attempt: number) {
 export type PageBackup = { blocks: unknown[]; savedAt: number };
 
 const BACKUP_PREFIX = 'atlas.unsaved.';
+/** One page's backup key, the open home's own (src/homes/scope.ts): Local keeps the key it always had. */
+const backupKey = (docId: string, homeId = activeHomeId()) => homeScopedKey(BACKUP_PREFIX + docId, homeId);
 const BACKUP_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
 
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -98,7 +103,7 @@ function store(): Store | null {
 
 export function writeBackup(docId: string, blocks: unknown[], now = Date.now(), storage = store()) {
   try {
-    storage?.setItem(BACKUP_PREFIX + docId, JSON.stringify({ blocks, savedAt: now } satisfies PageBackup));
+    storage?.setItem(backupKey(docId), JSON.stringify({ blocks, savedAt: now } satisfies PageBackup));
     return true;
   } catch {
     // Full or blocked storage: the status line still says the typing is unsaved.
@@ -108,7 +113,7 @@ export function writeBackup(docId: string, blocks: unknown[], now = Date.now(), 
 
 export function clearBackup(docId: string, storage = store()) {
   try {
-    storage?.removeItem(BACKUP_PREFIX + docId);
+    storage?.removeItem(backupKey(docId));
   } catch {
     // Nothing to clear.
   }
@@ -121,7 +126,7 @@ export function clearBackup(docId: string, storage = store()) {
 export function readBackup(docId: string, current: unknown[], now = Date.now(), storage = store()): PageBackup | null {
   let backup: PageBackup;
   try {
-    const raw = storage?.getItem(BACKUP_PREFIX + docId);
+    const raw = storage?.getItem(backupKey(docId));
     if (!raw) return null;
     backup = JSON.parse(raw) as PageBackup;
   } catch {

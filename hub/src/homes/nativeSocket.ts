@@ -1,9 +1,13 @@
 /* A WebSocket for Realtime that the desktop app's native side holds open to a remote home (krnl-desktop
    src/remote_homes.rs). realtime-js takes it as its `transport`: it behaves as the browser's WebSocket for
    what Phoenix uses (readyState, send, close and the four handlers). Messages are fetched with a long poll,
-   so no event permission is needed, and sends go out one after another, in order. */
+   so no event permission is needed, and sends go out one after another, in order.
+
+   Every call names this page (PAGE_ID): the native side answers only the page that opened a socket, and
+   closes a window's sockets when its page goes. The open names the home's address too, which the native side
+   checks against the one its token was saved for. */
 import type { WebSocketLikeConstructor } from '@supabase/realtime-js';
-import { bodyBytes, fromBase64, toBase64, type NativeBridge } from './native';
+import { bodyBytes, fromBase64, PAGE_ID, toBase64, type NativeBridge } from './native';
 
 type Frame = { text?: string; binary?: string };
 type Next = { messages: Frame[]; closed?: { code: number; reason: string } | null };
@@ -13,7 +17,11 @@ const OPEN = 1;
 const CLOSING = 2;
 const CLOSED = 3;
 
-export function nativeSocketClass(bridge: NativeBridge, authRef: string): WebSocketLikeConstructor {
+export function nativeSocketClass(
+  bridge: NativeBridge,
+  home: { authRef: string; endpoint: string },
+): WebSocketLikeConstructor {
+  const page = PAGE_ID;
   return class NativeSocket {
     static readonly CONNECTING = CONNECTING;
     static readonly OPEN = OPEN;
@@ -40,10 +48,16 @@ export function nativeSocketClass(bridge: NativeBridge, authRef: string): WebSoc
     constructor(address: string | URL) {
       this.url = String(address);
       const target = new URL(this.url);
-      void bridge.invoke<number>('remote_home_socket_open', { authRef, path: target.pathname + target.search }).then(
+      const opening = bridge.invoke<number>('remote_home_socket_open', {
+        page,
+        authRef: home.authRef,
+        endpoint: home.endpoint,
+        path: target.pathname + target.search,
+      });
+      void opening.then(
         (id) => {
           if (this.readyState !== CONNECTING) {
-            void bridge.invoke('remote_home_socket_close', { id }).catch(() => {});
+            void bridge.invoke('remote_home_socket_close', { page, id }).catch(() => {});
             return;
           }
           this.id = id;
@@ -62,7 +76,7 @@ export function nativeSocketClass(bridge: NativeBridge, authRef: string): WebSoc
       while (this.readyState === OPEN && this.id === id) {
         let next: Next;
         try {
-          next = await bridge.invoke<Next>('remote_home_socket_next', { id });
+          next = await bridge.invoke<Next>('remote_home_socket_next', { page, id });
         } catch {
           if (this.readyState === OPEN) this.fire('error', new Event('error'));
           return this.finish(1006, 'Connection lost');
@@ -82,9 +96,9 @@ export function nativeSocketClass(bridge: NativeBridge, authRef: string): WebSoc
       const id = this.id;
       this.sending = this.sending
         .then(async () => {
-          if (typeof data === 'string') return bridge.invoke('remote_home_socket_send', { id, text: data });
+          if (typeof data === 'string') return bridge.invoke('remote_home_socket_send', { page, id, text: data });
           const bytes = await bodyBytes(data);
-          return bridge.invoke('remote_home_socket_send', { id, binary: toBase64(bytes ?? new Uint8Array()) });
+          return bridge.invoke('remote_home_socket_send', { page, id, binary: toBase64(bytes ?? new Uint8Array()) });
         })
         .catch(() => {});
     }
@@ -95,7 +109,7 @@ export function nativeSocketClass(bridge: NativeBridge, authRef: string): WebSoc
       this.readyState = CLOSING;
       if (id === null) return this.finish(code, reason);
       void this.sending
-        .then(() => bridge.invoke('remote_home_socket_close', { id }))
+        .then(() => bridge.invoke('remote_home_socket_close', { page, id }))
         .catch(() => {})
         .finally(() => this.finish(code, reason));
     }

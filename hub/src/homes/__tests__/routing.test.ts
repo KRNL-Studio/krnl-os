@@ -4,12 +4,13 @@
 // that home behind: no cached query, no Realtime channel or socket, no late answer, no listener.
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { convexToJson } from 'convex/values';
-import { ConvexReactClient } from '../../backend/client';
-import type { NativeBridge } from '../native';
-import { directTransport, HOME_BEARER, localTransport } from '../transport';
-import { memoryVault } from '../vault';
+import { CLOSED, CLOSED_UNCERTAIN, ConvexReactClient, HomeClosedError } from '../../backend/client';
+import { postBye } from '../../backend/farewell';
+import { HOME_BEARER, localTransport, nativeTransport, remotePath } from '../transport';
 import type { WorkspaceHome } from '../types';
 import { clientFor, createHomeEnv, remoteAuth } from '../connection';
+import { isLinkKey } from '../links';
+import { fakeNative, type FakeNative } from './fakes';
 
 type Channel = { topic: string; removed: boolean; status?: (s: string) => void };
 const rt = vi.hoisted(() => ({
@@ -87,6 +88,15 @@ function servers(value: (origin: string, call: any) => unknown) {
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
+
+/** The native side with VPS's token saved and accepted, answering RPC with `value`. */
+function nativeWithVps(value: FakeNative['value'] = () => null): FakeNative {
+  const native = fakeNative();
+  native.records.set(VPS.authRef!, { endpoint: VPS.endpointUrl, token: TOKEN });
+  native.accepted.add(TOKEN);
+  native.value = value;
+  return native;
+}
 async function until(check: () => boolean) {
   for (let i = 0; i < 50 && !check(); i++) await settle();
   expect(check()).toBe(true);
@@ -122,122 +132,106 @@ describe('routing', () => {
     await based.close();
   });
 
-  test('a remote home on the web: its https origin, its own token, never the local one', async () => {
-    const { seen } = servers((origin) => `value from ${origin}`);
-    const vault = memoryVault();
-    await vault.save(VPS, TOKEN);
-    const client = new ConvexReactClient('', { transport: directTransport(VPS, { kind: 'token', vault }) });
-    // Whatever the app passes as its bearer, the transport sets the home's own.
-    client.setAuth(async () => LOCAL_TOKEN);
-    expect(await client.query('items:list', {})).toBe('value from https://vps.example.com');
-    const rpc = seen.find((s) => s.url.endsWith('/api/rpc'))!;
-    expect(rpc.url).toBe('https://vps.example.com/api/rpc');
-    expect(rpc.auth).toBe(`Bearer ${TOKEN}`);
-    expect(rpc.credentials).toBe('omit');
-    expect(seen.every((s) => s.auth !== `Bearer ${LOCAL_TOKEN}`)).toBe(true);
-    // Realtime connects to the home, not to the build's own Realtime.
-    expect(rt.clients.slice(-1)[0].url).toBe('wss://vps.example.com/realtime/v1');
-    // Paths the app never asks a home for do not leave the page.
-    await expect(client.fetch('/auth/sign-in')).rejects.toThrow(/Not a path/);
-    await expect(client.fetch('https://evil.example.com/api/rpc')).rejects.toThrow(/Not a link on this home/);
-    await client.close();
-  });
-
-  test('a WorkOS home on the web trades its session cookie and sends credentials to its own origin', async () => {
-    const seen: Seen[] = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-        seen.push({
-          url,
-          auth: new Headers(init.headers).get('authorization'),
-          body: null,
-          credentials: init.credentials,
-        });
-        if (url.endsWith('/api/auth/token'))
-          return Response.json({ accessToken: 'workos-access', expiresAt: Date.now() + 600_000 });
-        return Response.json({ results: [{ status: 'success', value: 'cloud value' }] });
-      }),
-    );
-    const cloud: WorkspaceHome = {
-      ...VPS,
-      id: 'home_cloud',
-      hostType: 'cloud',
-      authMode: 'workos',
-      endpointUrl: 'https://me.krnl.cloud',
-    };
-    const env = createHomeEnv(null);
-    const auth = remoteAuth(cloud, env);
-    expect((await auth.check()).status).toBe('ready');
-    const client = clientFor(cloud, env);
-    client.setAuth(auth.fetchAccessToken);
-    expect(await client.query('items:list', {})).toBe('cloud value');
-    expect(seen[0]).toMatchObject({ url: 'https://me.krnl.cloud/api/auth/token', credentials: 'include' });
-    expect(seen.find((s) => s.url.endsWith('/api/rpc'))).toMatchObject({
-      auth: 'Bearer workos-access',
-      credentials: 'include',
-    });
-    await client.close();
-  });
-
-  test('a remote home on the desktop goes through the native side, which holds the token', async () => {
-    const calls: { command: string; args: any }[] = [];
-    const bridge: NativeBridge = {
-      invoke: async (command, args) => {
-        calls.push({ command, args });
-        if (command === 'remote_home_fetch') {
-          const body = JSON.stringify({ results: [{ status: 'success', value: { file: LINK } }] });
-          return { status: 200, headers: [['content-type', 'application/json']], body: btoa(body) } as any;
-        }
-        if (command === 'remote_home_status') return { saved: true } as any;
-        return null as any;
-      },
-    };
-    const vi_fetch = vi.fn();
-    vi.stubGlobal('fetch', vi_fetch);
-    const env = createHomeEnv(bridge);
+  test('a remote home goes through the native side, which holds the token, naming its address every time', async () => {
+    const native = nativeWithVps(() => ({ url: LINK }));
+    const pageFetch = vi.fn();
+    vi.stubGlobal('fetch', pageFetch);
+    const env = createHomeEnv(native);
     const auth = remoteAuth(VPS, env);
     expect((await auth.check()).status).toBe('ready');
     const client = clientFor(VPS, env);
     client.setAuth(auth.fetchAccessToken);
     const value = await client.query('items:get', {});
-    // The page's own fetch is never used for a remote home on the desktop.
-    expect(vi_fetch).not.toHaveBeenCalled();
-    const sent = calls.find((c) => c.command === 'remote_home_fetch')!;
-    expect(sent.args).toMatchObject({ authRef: VPS.authRef, method: 'POST', path: '/api/rpc' });
+    // The page's own fetch is never used for a remote home.
+    expect(pageFetch).not.toHaveBeenCalled();
+    const sent = native.calls.find((c) => c.command === 'remote_home_fetch')!;
+    expect(sent.args).toMatchObject({ authRef: VPS.authRef, endpoint: VPS.endpointUrl, method: 'POST', path: '/api/rpc' });
     // No bearer crosses IPC: the stand-in is dropped and the native side adds the keychain's.
     expect(sent.args.headers.map(([k]: [string]) => k)).not.toContain('authorization');
     expect(JSON.stringify(sent.args)).not.toContain(HOME_BEARER);
+    // Every native call for the home names its address (#5).
+    for (const call of native.calls.filter((c) => c.args.authRef))
+      expect(call.args.endpoint, call.command).toBe(VPS.endpointUrl);
     // A relative file link from the home is read against the home.
-    expect(value).toEqual({ file: `https://vps.example.com${LINK}` });
-    // Realtime goes through the native socket too.
-    expect(rt.clients.slice(-1)[0].opts.transport).toBeTypeOf('function');
+    expect(value).toEqual({ url: `https://vps.example.com${LINK}` });
+    // Realtime goes through the native socket too, and its open names the page and the address.
+    const Socket = rt.clients.slice(-1)[0].opts.transport as new (url: string) => unknown;
+    expect(Socket).toBeTypeOf('function');
+    new Socket('wss://vps.example.com/realtime/v1/websocket?vsn=2.0.0');
+    await settle();
+    const open = native.calls.find((c) => c.command === 'remote_home_socket_open')!;
+    expect(open.args).toMatchObject({ authRef: VPS.authRef, endpoint: VPS.endpointUrl });
+    expect(open.args.page).toMatch(/^page_[0-9a-f]{32}$/);
     await client.close();
   });
 
-  test("a remote home's file links are absolute on the way in and as the home gave them on the way out", async () => {
-    const { seen } = servers(() => ({
-      url: LINK,
-      nested: [{ href: LINK }],
-      other: '/api/rpc',
-      external: 'https://cdn.example.com/x.png',
-    }));
-    const vault = memoryVault();
-    await vault.save(VPS, TOKEN);
-    const client = new ConvexReactClient('', { transport: directTransport(VPS, { kind: 'token', vault }) });
+  test('a remote home is asked only for the paths and methods the app uses, checked before they leave (#6)', async () => {
+    const native = nativeWithVps();
+    const client = clientFor(VPS, createHomeEnv(native));
+    for (const refused of [
+      '/auth/sign-in',
+      '/realtime/v1/api/broadcast',
+      '/api/mcp',
+      '/api/storage/%2e%2e/rpc',
+      '/api/storage/a%2fb',
+      '/api/storage/a\\b',
+      '/api/storage/a\u0000b',
+      '/api/storage/a?x=%0d%0a',
+      '/api/storage/../rpc',
+      '/api/rpc#x',
+    ])
+      await expect(client.fetch(refused), refused).rejects.toThrow(TypeError);
+    await expect(client.fetch('/api/rpc', { method: 'GET' })).rejects.toThrow(/method GET/);
+    await expect(client.fetch('/api/storage/abc?storageId=x', { method: 'DELETE' })).rejects.toThrow(/method DELETE/);
+    await expect(client.fetch('https://evil.example.com/api/rpc')).rejects.toThrow(/Not a link on this home/);
+    expect(native.calls.filter((c) => c.command === 'remote_home_fetch')).toHaveLength(0);
+    expect(remotePath('/api/storage/upload?token=a', 'POST')).toBe('/api/storage/upload?token=a');
+    expect(remotePath('/api/attachments/u1/chunk/0', 'PUT')).toBe('/api/attachments/u1/chunk/0');
+    await client.close();
+  });
+
+  test("a remote home's file link fields are absolute on the way in and as the home gave them on the way out (#10)", async () => {
+    const native = nativeWithVps((_, call) =>
+      call.path === 'media:url'
+        ? LINK
+        : {
+            url: LINK,
+            nested: [{ href: LINK }],
+            imageUrl: LINK,
+            // Text that happens to look like a link is not a link field.
+            title: LINK,
+            tags: [LINK],
+            other: '/api/rpc',
+            external: 'https://cdn.example.com/x.png',
+          },
+    );
+    const client = clientFor(VPS, createHomeEnv(native));
     client.setAuth(async () => HOME_BEARER);
     const got = await client.query('docs:get', {});
     expect(got).toEqual({
       url: `https://vps.example.com${LINK}`,
       nested: [{ href: `https://vps.example.com${LINK}` }],
+      imageUrl: `https://vps.example.com${LINK}`,
+      title: LINK,
+      tags: [LINK],
       other: '/api/rpc',
       external: 'https://cdn.example.com/x.png',
     });
+    // An answer that is a link, whole, is one.
+    expect(await client.query('media:url', {})).toBe(`https://vps.example.com${LINK}`);
     expect(client.resolveUrl(LINK)).toBe(`https://vps.example.com${LINK}`);
-    await client.mutation('docs:save', { blocks: [{ src: got.url }, { src: 'https://cdn.example.com/x.png' }] });
-    const write = seen.filter((s) => s.url.endsWith('/api/rpc')).slice(-1)[0];
-    expect(write.body.calls[0].args).toEqual({ blocks: [{ src: LINK }, { src: 'https://cdn.example.com/x.png' }] });
+    await client.mutation('docs:save', {
+      blocks: [{ src: got.url }, { src: 'https://cdn.example.com/x.png' }],
+      note: got.url,
+    });
+    const write = native.calls.filter((c) => c.command === 'remote_home_fetch').slice(-1)[0];
+    const args = JSON.parse(decodeURIComponent(escape(atob(write.args.body)))).calls[0].args;
+    expect(args).toEqual({
+      blocks: [{ src: LINK }, { src: 'https://cdn.example.com/x.png' }],
+      note: `https://vps.example.com${LINK}`,
+    });
+    expect(['url', 'src', 'href', 'imageUrl', 'downloadUrl'].every(isLinkKey)).toBe(true);
+    expect(['title', 'body', 'urls', 'name'].some(isLinkKey)).toBe(false);
     await client.close();
 
     // The Local home's values are left exactly as they come.
@@ -247,9 +241,124 @@ describe('routing', () => {
     expect(local.resolveUrl(LINK)).toBe(LINK);
     await local.close();
   });
+
+  test("presence's farewell to a remote home is signed with the Realtime pass, through the native side (#8)", async () => {
+    const native = nativeWithVps();
+    const transport = nativeTransport(VPS, native);
+    const pageFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 202 })));
+    vi.stubGlobal('fetch', pageFetch);
+    const realtime = { accessTokenValue: 'realtime-pass-0123456789', apiKey: 'local' } as any;
+    const channel = { subTopic: 'presence:w1', broadcastEndpointURL: 'https://vps.example.com/realtime/v1/api/broadcast' } as any;
+    postBye(realtime, channel, { userId: 'u1' }, transport);
+    await settle();
+    const sent = native.calls.find((c) => c.command === 'remote_home_broadcast')!;
+    expect(sent.args).toMatchObject({ authRef: VPS.authRef, endpoint: VPS.endpointUrl, pass: 'realtime-pass-0123456789' });
+    expect(JSON.parse(sent.args.body)).toEqual({
+      messages: [{ topic: 'presence:w1', event: 'bye', payload: { userId: 'u1' }, private: true }],
+    });
+    expect(native.calls.some((c) => c.command === 'remote_home_fetch')).toBe(false);
+    expect(pageFetch).not.toHaveBeenCalled();
+
+    // The Local home's is the browser's own request, as it always was.
+    postBye(realtime, { ...channel, broadcastEndpointURL: 'http://127.0.0.1:4321/realtime/v1/api/broadcast' }, {}, localTransport(''));
+    expect(pageFetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:4321/realtime/v1/api/broadcast',
+      expect.objectContaining({ keepalive: true }),
+    );
+  });
+});
+
+describe("a remote home's sign-in (#12)", () => {
+  test('no token, a refused token, an unreachable server and a ready one are told apart', async () => {
+    const native = fakeNative();
+    const env = createHomeEnv(native);
+    expect((await remoteAuth(VPS, env).check()).status).toBe('needs-token');
+
+    native.records.set(VPS.authRef!, { endpoint: VPS.endpointUrl, token: TOKEN });
+    // A token saved for another address is not this home's.
+    expect((await remoteAuth({ ...VPS, endpointUrl: 'https://evil.example.com' }, env).check()).status).toBe(
+      'needs-token',
+    );
+    // Saved, but the server refuses it: the gate asks for a new one, it does not just say "ready".
+    const refused = await remoteAuth(VPS, env).check();
+    expect(refused).toMatchObject({ status: 'auth-invalid' });
+    const probe = native.calls.filter((c) => c.command === 'remote_home_probe').slice(-1)[0];
+    expect(probe.args).toEqual({ endpoint: VPS.endpointUrl, token: null, authRef: VPS.authRef });
+
+    native.health.set(VPS.endpointUrl, { ok: false, kind: 'unreachable', message: 'Could not reach the server.' });
+    expect(await remoteAuth(VPS, env).check()).toEqual({ status: 'offline', message: 'Could not reach the server.' });
+    native.health.clear();
+    native.accepted.add(TOKEN);
+    expect((await remoteAuth(VPS, env).check()).status).toBe('ready');
+
+    const workos = await remoteAuth({ ...VPS, authMode: 'workos' }, env).check();
+    expect(workos.status).toBe('unsupported');
+  });
+
+  test('a token revoked while the home is open opens the gate on the next 401', async () => {
+    const native = nativeWithVps(() => 'ok');
+    const env = createHomeEnv(native);
+    const auth = remoteAuth(VPS, env);
+    await auth.check();
+    const client = clientFor(VPS, env);
+    client.setAuth(auth.fetchAccessToken);
+    expect(await client.query('items:list', {})).toBe('ok');
+    native.accepted.clear();
+    await expect(client.query('items:other', {})).rejects.toThrow(/Unauthenticated/);
+    expect(auth.get().status).toBe('auth-invalid');
+    await client.close();
+  });
 });
 
 describe('switching homes', () => {
+  test('a call to a closed client, or one on its way when it closed, is refused, saying whether it was sent (#9)', async () => {
+    let answer: () => void = () => {};
+    const native = nativeWithVps(() => 'late');
+    const env = createHomeEnv(native);
+    const client = clientFor(VPS, env);
+    client.setAuth(async () => HOME_BEARER);
+    const invoke = native.invoke;
+    // The home's answer to the next request waits.
+    native.invoke = (command, args) =>
+      command === 'remote_home_fetch'
+        ? new Promise((resolve) => (answer = () => resolve(invoke(command, args))))
+        : invoke(command, args);
+    const transport = nativeTransport(VPS, native);
+    (client as any).transport.fetch = transport.fetch;
+    const written = client.mutation('items:add', { name: 'x' });
+    await settle();
+    await settle();
+    let aborted = false;
+    client.signal.addEventListener('abort', () => (aborted = true));
+    await client.close();
+    expect(aborted).toBe(true);
+    answer();
+    const error = await written.catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(HomeClosedError);
+    expect((error as HomeClosedError).code).toBe(CLOSED_UNCERTAIN);
+    expect((error as Error).message).toMatch(/may or may not have been saved/);
+
+    const unsent = await client.mutation('items:add', {}).catch((e: unknown) => e);
+    expect((unsent as HomeClosedError).code).toBe(CLOSED);
+    expect((unsent as Error).message).toMatch(/before this was sent/);
+    await expect(client.fetch('/api/storage/abc')).rejects.toBeInstanceOf(HomeClosedError);
+  });
+
+  test('a request on its way through a remote home stops when that home closes', async () => {
+    const native = nativeWithVps();
+    native.invoke = () => new Promise(() => {});
+    const client = clientFor(VPS, createHomeEnv(native));
+    const download = client.fetch('/api/storage/abc?storageId=x');
+    const closes: string[] = [];
+    client.onClose(() => closes.push('closed'));
+    await client.close();
+    await expect(download).rejects.toBeInstanceOf(HomeClosedError);
+    expect(closes).toEqual(['closed']);
+    // Asking after it closed runs at once.
+    client.onClose(() => closes.push('late'));
+    expect(closes).toEqual(['closed', 'late']);
+  });
+
   test('closing a home lets go of its cache, channels, socket, retries and listeners, and the next home starts empty', async () => {
     let answer: (v: unknown) => void = () => {};
     const { seen } = servers((origin) => (origin === 'local' ? 'local secret' : 'vps value'));
@@ -291,7 +400,7 @@ describe('switching homes', () => {
     const after = vi.fn(() => Promise.resolve(Response.json({ results: [] })));
     vi.stubGlobal('fetch', after);
     expect(local.subscribe('items:list', {}, changes)).toBeTypeOf('function');
-    await expect(local.query('items:list', {})).rejects.toThrow(/closed/);
+    await expect(local.query('items:list', {})).rejects.toBeInstanceOf(HomeClosedError);
     window.dispatchEvent(new Event('online'));
     document.dispatchEvent(new Event('visibilitychange'));
     await settle();
@@ -300,18 +409,17 @@ describe('switching homes', () => {
     off();
 
     // The remote home's client has never seen the local value, and asks its own server.
-    const vps = servers((origin) => (origin === 'local' ? 'local secret' : 'vps value'));
-    const vault = memoryVault();
-    await vault.save(VPS, TOKEN);
-    const remote = new ConvexReactClient('', { transport: directTransport(VPS, { kind: 'token', vault }) });
+    const native = nativeWithVps(() => 'vps value');
+    const pageFetch = vi.fn();
+    vi.stubGlobal('fetch', pageFetch);
+    const remote = clientFor(VPS, createHomeEnv(native));
     remote.setAuth(async () => HOME_BEARER);
     expect(remote.current('items:list', {}).loaded).toBe(false);
     remote.subscribe('items:list', {}, () => {});
     await until(() => remote.current('items:list', {}).loaded);
     expect(remote.current('items:list', {}).value).toBe('vps value');
-    expect(
-      vps.seen.filter((s) => s.url.endsWith('/api/rpc')).every((s) => s.url.startsWith('https://vps.example.com/')),
-    ).toBe(true);
+    expect(pageFetch).not.toHaveBeenCalled();
+    expect(native.calls.filter((c) => c.command === 'remote_home_fetch').every((c) => c.args.endpoint === VPS.endpointUrl)).toBe(true);
     const remoteRt = rt.clients.slice(-1)[0];
     expect(remoteRt).not.toBe(localRt);
     expect(remoteRt.channels.map((c) => c.topic)).toEqual(['atlas-wR-items']);

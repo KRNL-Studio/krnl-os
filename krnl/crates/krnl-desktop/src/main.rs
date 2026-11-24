@@ -178,6 +178,10 @@ fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, sta
             ok
         })
         .on_page_load(move |w, payload| {
+            // The page is going: the remote homes' sockets it opened go with it.
+            if payload.event() == PageLoadEvent::Started {
+                remote_homes::page_gone(w.app_handle(), w.label());
+            }
             if payload.event() == PageLoadEvent::Finished {
                 tracing::info!(target: "krnl::timing", "window {} loaded at {} ms", w.label(), started.elapsed().as_millis());
             }
@@ -392,11 +396,17 @@ fn main() -> Result<()> {
             remote_homes::remote_home_status,
             remote_homes::remote_home_probe,
             remote_homes::remote_home_fetch,
+            remote_homes::remote_home_broadcast,
             remote_homes::remote_home_socket_open,
             remote_homes::remote_home_socket_next,
             remote_homes::remote_home_socket_send,
             remote_homes::remote_home_socket_close,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                remote_homes::page_gone(window.app_handle(), window.label());
+            }
+        })
         .setup(move |tauri_app| {
             // Never an error back to Tauri: it would panic, and the app would vanish without a word.
             if let Err(failure) = start(tauri_app, windows, started) {

@@ -1,18 +1,23 @@
 // @vitest-environment happy-dom
 // The sidebar's homes: the switcher lists Local, VPS and Cloud homes with their badges and status, opens
-// another home, adds one with a tested connection (its token kept out of localStorage), renames and removes
-// one (forgetting its token), and HomesRoot opens each home on a client of its own.
+// another home, adds one with a tested connection (its token kept in the keychain first, never in
+// localStorage), renames and removes one (forgetting its token and what this device kept for it), and
+// HomesRoot opens each home on a client of its own, with the switcher always in reach and Back and Forward
+// kept in the home they belong to. The page is the desktop app's window, with a stand-in native side.
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { useConvex } from '../../backend/react';
 import type { ConvexReactClient } from '../../backend/client';
 import { createHomeEnv, type HomeEnv } from '../connection';
-import { HomesContext } from '../context';
+import { HISTORY_HOME, HomesContext, switchHome } from '../context';
 import { HomesRoot } from '../HomesRoot';
 import { HomeSwitcher } from '../HomeSwitcher';
 import { createHomeRegistry, HOMES_KEY, type HomeRegistry } from '../registry';
+import { homeScopedKey } from '../scope';
 import type { HomeVault } from '../vault';
+import { rememberDesktopPlace } from '@/lib/desktopNavigation';
+import { asDesktopWindow, fakeNative, type FakeNative } from './fakes';
 
 vi.mock('@supabase/realtime-js', () => ({
   REALTIME_SUBSCRIBE_STATES: { SUBSCRIBED: 'SUBSCRIBED' },
@@ -38,6 +43,8 @@ let host: HTMLDivElement;
 let registry: HomeRegistry;
 let env: HomeEnv;
 let forgotten: string[];
+let native: FakeNative;
+let undoWindow: () => void;
 
 const settle = async () => {
   await act(async () => {
@@ -86,28 +93,30 @@ beforeEach(() => {
       disconnect() {}
     },
   );
-  vi.stubEnv('VITE_KRNL_HOMES', '1');
   localStorage.clear();
-  registry = createHomeRegistry(localStorage);
-  env = createHomeEnv(null);
+  sessionStorage.clear();
+  history.replaceState(null, '', '/');
+  native = fakeNative();
+  native.accepted.add(TOKEN);
+  undoWindow = asDesktopWindow(native);
+  registry = createHomeRegistry(localStorage, { session: sessionStorage });
+  env = createHomeEnv(native);
   forgotten = [];
   const vault = env.vault;
   const watched: HomeVault = {
-    kind: vault.kind,
     save: (home, token) => vault.save(home, token),
-    has: (ref) => vault.has(ref),
+    has: (home) => vault.has(home),
     forget: async (ref: string) => {
       forgotten.push(ref);
       await vault.forget(ref);
     },
   };
   env.vault = watched;
-  // Every remote home answers its health check.
+  // The page's own fetch is the Local home's only.
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url.endsWith('/healthz')) return Response.json({ ok: true });
       if (url.endsWith('/api/realtime-token')) return Response.json({ pass: null });
       return Response.json({ results: [] });
     }),
@@ -120,6 +129,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   document.body.innerHTML = '';
+  undoWindow();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -132,6 +142,8 @@ function Switcher({ client }: { client: ConvexReactClient }) {
   );
 }
 
+const probes = () => native.calls.filter((c) => c.command === 'remote_home_probe').map((c) => c.args);
+
 describe('the sidebar switcher', () => {
   test('lists Local, VPS and Cloud homes with badges and status, and opens the one chosen', async () => {
     const vps = registry.add({
@@ -140,7 +152,7 @@ describe('the sidebar switcher', () => {
       endpointUrl: 'https://vps.example.com',
       authMode: 'token',
     });
-    registry.add({ name: 'KRNL Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnl.cloud', authMode: 'workos' });
+    registry.add({ name: 'KRNL Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnl.cloud', authMode: 'token' });
     const client = { close: async () => {} } as unknown as ConvexReactClient;
     render(<Switcher client={client} />);
     await settle();
@@ -157,10 +169,11 @@ describe('the sidebar switcher', () => {
       expect.stringContaining('Work VPS'),
       expect.stringContaining('KRNL Cloud'),
     ]);
-    // Remote homes were asked whether they answer.
-    expect((globalThis.fetch as any).mock.calls.map((c: unknown[]) => String(c[0]))).toEqual(
-      expect.arrayContaining(['https://vps.example.com/healthz', 'https://me.krnl.cloud/healthz']),
+    // Remote homes were asked whether they answer, by the native side.
+    expect(probes().map((p) => p.endpoint)).toEqual(
+      expect.arrayContaining(['https://vps.example.com', 'https://me.krnl.cloud']),
     );
+    expect(globalThis.fetch).not.toHaveBeenCalled();
     await settle();
     expect(document.querySelector('[data-home="' + vps.id + '"] [data-status="online"]')).toBeTruthy();
 
@@ -171,8 +184,9 @@ describe('the sidebar switcher', () => {
     expect(location.pathname).toBe('/');
   });
 
-  test('is not shown in a build without homes', async () => {
-    vi.stubEnv('VITE_KRNL_HOMES', '');
+  test('is shown only in the desktop app, never on a page without its native side (#4)', async () => {
+    undoWindow();
+    vi.stubEnv('VITE_KRNL_HOMES', '1');
     render(<Switcher client={{} as ConvexReactClient} />);
     expect(document.querySelector('[data-testid="home-switcher"]')).toBeNull();
   });
@@ -186,15 +200,16 @@ describe('Add remote home', () => {
     expect(byText('Add remote home', 'h2')).toBeTruthy();
   }
 
-  test('refuses plain http, tests the connection, and keeps the token out of localStorage', async () => {
+  test('refuses plain http, tests the connection, and keeps the token in the keychain only', async () => {
     await openAdd();
+    // A bearer token is the only sign-in offered (#4).
+    expect(document.getElementById('home-token')).toBeTruthy();
+    expect(document.getElementById('home-auth')?.textContent).toContain('Bearer token');
     await type(document.getElementById('home-name'), 'ROG VPS');
     await type(document.getElementById('home-url'), 'http://vps.example.com');
     await click(byText('Test connection', 'button'));
     expect(document.getElementById('home-url-error')?.textContent).toMatch(/https/);
-    expect(
-      (globalThis.fetch as any).mock.calls.filter((c: unknown[]) => String(c[0]).includes('vps.example.com')),
-    ).toHaveLength(0);
+    expect(probes()).toHaveLength(0);
 
     await type(document.getElementById('home-url'), 'https://vps.example.com/');
     await type(document.getElementById('home-token'), TOKEN);
@@ -203,16 +218,7 @@ describe('Add remote home', () => {
     const status = document.querySelector('[data-probe]');
     expect(status?.getAttribute('data-probe')).toBe('ok');
     expect(status?.textContent).toMatch(/accepted this token/);
-    const asked = (globalThis.fetch as any).mock.calls.map((c: [string, RequestInit]) => [
-      String(c[0]),
-      new Headers(c[1]?.headers).get('authorization'),
-    ]);
-    expect(asked).toEqual(
-      expect.arrayContaining([
-        ['https://vps.example.com/healthz', null],
-        ['https://vps.example.com/api/realtime-token', `Bearer ${TOKEN}`],
-      ]),
-    );
+    expect(probes().slice(-1)[0]).toEqual({ endpoint: 'https://vps.example.com', token: TOKEN, authRef: null });
 
     await click(byText('Add home', 'button'));
     await settle();
@@ -224,24 +230,35 @@ describe('Add remote home', () => {
       authMode: 'token',
     });
     expect(registry.active().id).toBe(added.id);
-    expect(await env.vault.has(added.authRef!)).toBe(true);
+    // The keychain was written before the home was listed (#14).
+    const save = native.calls.findIndex((c) => c.command === 'remote_home_save');
+    expect(save).toBeGreaterThanOrEqual(0);
+    expect(native.records.get(added.authRef!)).toEqual({ endpoint: 'https://vps.example.com', token: TOKEN });
+    expect(await env.vault.has(added)).toBe(true);
     for (let i = 0; i < localStorage.length; i++)
       expect(localStorage.getItem(localStorage.key(i)!)).not.toContain(TOKEN);
     expect(localStorage.getItem(HOMES_KEY)).toContain('https://vps.example.com');
   });
 
+  test('a token the keychain would not keep leaves no home behind (#14)', async () => {
+    native.fail.set('remote_home_save', 'The system keychain refused to keep the token.');
+    await openAdd();
+    await type(document.getElementById('home-name'), 'ROG VPS');
+    await type(document.getElementById('home-url'), 'https://vps.example.com');
+    await type(document.getElementById('home-token'), TOKEN);
+    await click(byText('Add home', 'button'));
+    await settle();
+    expect(byText('The system keychain refused to keep the token.', '[role="alert"]')).toBeTruthy();
+    expect(registry.list().map((h) => h.id)).toEqual(['local']);
+    expect(localStorage.getItem(HOMES_KEY)).toBeNull();
+  });
+
   test('says clearly when the server cannot be reached or refuses the token', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-        if (url.startsWith('https://down.example.com')) throw new TypeError('Failed to fetch');
-        if (url.endsWith('/healthz')) return Response.json({ ok: true });
-        if (url.endsWith('/api/realtime-token'))
-          return new Response(JSON.stringify({ error: 'unauthenticated' }), { status: init ? 401 : 401 });
-        return Response.json({});
-      }),
-    );
+    native.health.set('https://down.example.com', {
+      ok: false,
+      kind: 'unreachable',
+      message: 'Could not reach the server. Check the address and that krnl-serve is running.',
+    });
     await openAdd();
     await type(document.getElementById('home-url'), 'https://down.example.com');
     await click(byText('Test connection', 'button'));
@@ -250,16 +267,37 @@ describe('Add remote home', () => {
     expect(document.querySelector('[data-probe]')?.textContent).toMatch(/Could not reach/);
 
     await type(document.getElementById('home-url'), 'https://vps.example.com');
-    await type(document.getElementById('home-token'), TOKEN);
+    await type(document.getElementById('home-token'), 'a-token-the-server-does-not-know');
     await click(byText('Test connection', 'button'));
     await settle();
     expect(document.querySelector('[data-probe]')?.getAttribute('data-probe')).toBe('auth');
     expect(document.querySelector('[data-probe]')?.textContent).toBe('The server refused this token.');
   });
+
+  test("an answer for an earlier test, or for a form changed since, is not shown (#13)", async () => {
+    await openAdd();
+    native.holdProbes = true;
+    await type(document.getElementById('home-url'), 'https://vps.example.com');
+    await type(document.getElementById('home-token'), 'a-token-the-server-does-not-know');
+    await click(byText('Test connection', 'button'));
+    // The person fixes the token while that test is out, and tests again.
+    await type(document.getElementById('home-token'), TOKEN);
+    expect(document.querySelector('[data-probe]')).toBeNull();
+    await click(byText('Test connection', 'button'));
+    const [older, newer] = native.held.splice(0);
+    // The newer test answers first; the older one's answer, arriving last, is dropped.
+    native.health.set('https://vps.example.com', { ok: false, kind: 'starting', message: 'Starting.' });
+    await act(async () => newer());
+    await settle();
+    native.health.set('https://vps.example.com', { ok: true, message: 'Stale.' });
+    await act(async () => older());
+    await settle();
+    expect(document.querySelector('[data-probe]')?.textContent).toBe('Starting.');
+  });
 });
 
 describe('Manage homes', () => {
-  test('renames a remote home, removes it with its token, and never offers to remove Local', async () => {
+  test('renames a remote home, removes it with its token and its data here, and never offers to remove Local', async () => {
     const vps = registry.add({
       name: 'Work VPS',
       hostType: 'vps',
@@ -268,6 +306,10 @@ describe('Manage homes', () => {
     });
     await env.vault.save(vps, TOKEN);
     registry.setActive(vps.id);
+    // Board changes queued for this home, and the Local home's own (#2).
+    const queued = homeScopedKey('atlas.canvas.outbox.b1', vps.id);
+    localStorage.setItem(queued, '[]');
+    localStorage.setItem('atlas.canvas.outbox.b1', '[]');
     render(<Switcher client={{} as ConvexReactClient} />);
     await click(document.querySelector('[data-testid="home-switcher"]'));
     await click(byText(/Manage homes/, '[role="menuitem"]'));
@@ -285,44 +327,49 @@ describe('Manage homes', () => {
     await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
     await settle();
     expect(forgotten).toEqual([vps.authRef]);
-    expect(await env.vault.has(vps.authRef!)).toBe(false);
+    expect(await env.vault.has(vps)).toBe(false);
     expect(registry.list().map((h) => h.id)).toEqual(['local']);
     expect(registry.active().id).toBe('local');
+    expect(localStorage.getItem(queued)).toBeNull();
+    expect(localStorage.getItem('atlas.canvas.outbox.b1')).toBe('[]');
   });
 });
 
 describe('HomesRoot', () => {
-  test('opens each home on a client of its own, closes the last one, and asks for a token it does not have', async () => {
-    const seen: ConvexReactClient[] = [];
-    function Probe() {
-      const client = useConvex();
-      if (!seen.includes(client)) seen.push(client);
-      return <p data-testid="app">{client.homeId}</p>;
-    }
-    // One object, as the app's own sign-in keeps: a new token getter each render would sign in again in a loop.
-    const localAuth = { isLoading: false, user: { id: 'me' }, getAccessToken: async () => 'local-launch-token' };
-    const useLocalAuth = () => localAuth;
+  const seen: ConvexReactClient[] = [];
+  function Probe() {
+    const client = useConvex();
+    if (!seen.includes(client)) seen.push(client);
+    return <p data-testid="app">{client.homeId}</p>;
+  }
+  // One object, as the app's own sign-in keeps: a new token getter each render would sign in again in a loop.
+  const localAuth = { isLoading: false, user: { id: 'me' }, getAccessToken: async () => 'local-launch-token' };
+  const useLocalAuth = () => localAuth;
+  const open = (children: React.ReactNode = <Probe />) =>
     render(
       <HomesRoot useLocalAuth={useLocalAuth} registry={registry} env={env}>
-        <Probe />
+        {children}
       </HomesRoot>,
     );
+  const addVps = () =>
+    registry.add({ name: 'Work VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+
+  test('opens each home on a client of its own, closes the last one, and asks for a token it does not have', async () => {
+    seen.length = 0;
+    open();
     await settle();
     expect(document.querySelector('[data-testid="app"]')?.textContent).toBe('local');
     const local = seen[0];
 
-    const vps = registry.add({
-      name: 'Work VPS',
-      hostType: 'vps',
-      endpointUrl: 'https://vps.example.com',
-      authMode: 'token',
-    });
+    const vps = addVps();
     await act(async () => registry.setActive(vps.id));
     await settle();
-    // No token on this page yet: the gate asks for one, and the app is not shown.
+    // No token on this device yet: the gate asks for one, and the app is not shown.
     expect(document.querySelector('[data-home-gate="needs-token"]')).toBeTruthy();
     expect(document.querySelector('[data-testid="app"]')).toBeNull();
     expect(local.isClosed).toBe(true);
+    // The switcher is in reach on the gate, where no sidebar is (#12).
+    expect(document.querySelector('[data-testid="home-switcher"]')).toBeTruthy();
 
     await type(document.getElementById('gate-token'), TOKEN);
     await click(byText('Connect', 'button'));
@@ -339,5 +386,91 @@ describe('HomesRoot', () => {
     expect(back).not.toBe(local);
     expect(back.homeId).toBe('local');
     expect(back.isClosed).toBe(false);
+  });
+
+  test('a saved token the server refuses asks for a new one, and an unreachable server offers to try again (#12)', async () => {
+    const vps = addVps();
+    native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: 'an-old-revoked-token-0123456789' });
+    registry.setActive(vps.id);
+    open();
+    await settle();
+    await settle();
+    expect(document.querySelector('[data-home-gate="auth-invalid"]')).toBeTruthy();
+    expect(document.querySelector('label[for="gate-token"]')?.textContent).toBe('New bearer token');
+    await type(document.getElementById('gate-token'), TOKEN);
+    await click(byText('Connect', 'button'));
+    await settle();
+    expect(document.querySelector('[data-testid="app"]')?.textContent).toBe(vps.id);
+    expect(native.records.get(vps.authRef!)?.token).toBe(TOKEN);
+
+    await act(async () => registry.setActive('local'));
+    native.health.set(vps.endpointUrl, { ok: false, kind: 'timeout', message: 'The server did not answer in time.' });
+    await act(async () => registry.setActive(vps.id));
+    await settle();
+    await settle();
+    expect(document.querySelector('[data-home-gate="offline"]')).toBeTruthy();
+    native.health.clear();
+    await click(byText('Try again', 'button'));
+    await settle();
+    expect(document.querySelector('[data-testid="app"]')?.textContent).toBe(vps.id);
+  });
+
+  test('the switcher floats wherever the sidebar is not, and an error in a home keeps the way back (#12)', async () => {
+    const vps = addVps();
+    native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: TOKEN });
+    // An app with a sidebar: the docked switcher stands in for the floating one.
+    open(<HomeSwitcher />);
+    await settle();
+    expect(document.querySelectorAll('[data-testid="home-switcher"]')).toHaveLength(1);
+    // Onboarding, an empty home: no sidebar, so one floats.
+    open(<p>Welcome</p>);
+    await settle();
+    expect(document.querySelectorAll('[data-testid="home-switcher"]')).toHaveLength(1);
+
+    registry.setActive(vps.id);
+    function Broken(): React.ReactNode {
+      throw new Error('The workspace list could not be read.');
+    }
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    open(<Broken />);
+    await settle();
+    await settle();
+    quiet.mockRestore();
+    expect(document.querySelector(`[data-home-error="${vps.id}"]`)?.textContent).toContain(
+      'The workspace list could not be read.',
+    );
+    expect(document.querySelector('[data-testid="home-switcher"]')).toBeTruthy();
+    await click(byText('Back to Local', 'button'));
+    expect(registry.active().id).toBe('local');
+  });
+
+  test('Back and Forward stay in the home they belong to, and each home keeps its own last place (#9)', async () => {
+    const vps = addVps();
+    native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: TOKEN });
+    rememberDesktopPlace('/w/local-ws/inbox', 'local');
+    rememberDesktopPlace('/w/vps-ws/docs', vps.id);
+    open();
+    await settle();
+    history.pushState(null, '', '/w/local-ws/inbox');
+    expect((history.state as Record<string, unknown>)[HISTORY_HOME]).toBe('local');
+
+    await act(async () => switchHome(registry, vps.id));
+    await settle();
+    // The VPS opens at its own last place, never at the Local workspace's path.
+    expect(location.pathname).toBe('/w/vps-ws/docs');
+    expect((history.state as Record<string, unknown>)[HISTORY_HOME]).toBe(vps.id);
+
+    // Back reaches an entry of the Local home: Local opens again, at that entry.
+    const routerHeard = vi.fn();
+    addEventListener('popstate', routerHeard);
+    await act(async () => {
+      history.back();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await settle();
+    removeEventListener('popstate', routerHeard);
+    expect(registry.active().id).toBe('local');
+    expect(location.pathname).toBe('/w/local-ws/inbox');
+    expect(routerHeard).not.toHaveBeenCalled();
   });
 });

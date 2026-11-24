@@ -1,47 +1,28 @@
 // The home registry: which addresses a remote home may have, what is kept in localStorage (never a token),
-// and adding, renaming, switching and removing homes with the Local home always there.
+// adding, renaming, switching and removing homes with the Local home always there, and which home each
+// window has open.
 import { beforeEach, describe, expect, test } from 'vitest';
 import { normalizeEndpoint } from '../endpoint';
-import { ACTIVE_HOME_KEY, createHomeRegistry, HOMES_KEY, LOCAL_HOME } from '../registry';
-import { checkToken, memoryVault } from '../vault';
-
-class MemoryStorage implements Storage {
-  private map = new Map<string, string>();
-  get length() {
-    return this.map.size;
-  }
-  clear() {
-    this.map.clear();
-  }
-  getItem(key: string) {
-    return this.map.get(key) ?? null;
-  }
-  key(i: number) {
-    return [...this.map.keys()][i] ?? null;
-  }
-  removeItem(key: string) {
-    this.map.delete(key);
-  }
-  setItem(key: string, value: string) {
-    this.map.set(key, String(value));
-  }
-  dump() {
-    return [...this.map.values()].join('\n');
-  }
-}
+import { ACTIVE_HOME_KEY, createHomeRegistry, HOMES_KEY, LAST_HOME_KEY, LOCAL_HOME } from '../registry';
+import { checkToken, keychainVault } from '../vault';
+import { fakeNative, MemoryStorage } from './fakes';
 
 const TOKEN = 'vps-admin-token-0123456789abcdefghij';
 let storage: MemoryStorage;
+let session: MemoryStorage;
 let ids = 0;
-const registry = () =>
+/** A window: the shared localStorage, and its own sessionStorage (`own`, this window's by default). */
+const registry = (own: Storage = session) =>
   createHomeRegistry(storage, {
     now: () => 1_700_000_000_000,
     newId: () => `home_${++ids}`,
     newAuthRef: () => `ref_${String(ids).padStart(12, '0')}`,
+    session: own,
   });
 
 beforeEach(() => {
   storage = new MemoryStorage();
+  session = new MemoryStorage();
   ids = 0;
 });
 
@@ -105,7 +86,7 @@ describe('the registry', () => {
       endpointUrl: 'https://vps.example.com/',
       authMode: 'token',
     });
-    const cloud = r.add({ name: 'Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnl.cloud', authMode: 'workos' });
+    const cloud = r.add({ name: 'Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnl.cloud', authMode: 'token' });
     expect(vps).toMatchObject({
       name: 'Work VPS',
       hostType: 'vps',
@@ -155,11 +136,13 @@ describe('the registry', () => {
 
   test('no token is ever written to localStorage, and one written there by hand is dropped', async () => {
     const r = registry();
-    const vault = memoryVault();
+    const native = fakeNative();
+    const vault = keychainVault(native);
     const vps = r.add({ name: 'Work', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
     await vault.save(vps, TOKEN);
     r.setActive(vps.id);
     expect(storage.dump()).not.toContain(TOKEN);
+    expect(session.dump()).not.toContain(TOKEN);
     expect(Object.keys(JSON.parse(storage.getItem(HOMES_KEY)!)[0]).sort()).toEqual([
       'addedAt',
       'authMode',
@@ -169,9 +152,10 @@ describe('the registry', () => {
       'id',
       'name',
     ]);
-    expect(vault.tokenFor(vps)).toBe(TOKEN);
-    // The token answers only for the address it was saved with.
-    expect(vault.tokenFor({ ...vps, endpointUrl: 'https://evil.example.com' })).toBeNull();
+    // The keychain has it, for the address it was saved with only (#5).
+    expect(native.records.get(vps.authRef!)).toEqual({ endpoint: 'https://vps.example.com', token: TOKEN });
+    expect(await vault.has(vps)).toBe(true);
+    expect(await vault.has({ ...vps, endpointUrl: 'https://evil.example.com' })).toBe(false);
 
     // An older or tampered list: a token field, a plain-http home, the Local id and junk.
     storage.setItem(
@@ -187,12 +171,71 @@ describe('the registry', () => {
     expect(read.list().map((h) => h.id)).toEqual(['local', vps.id]);
     expect(read.get(vps.id)).not.toHaveProperty('token');
     expect(storage.getItem(HOMES_KEY)).not.toContain(TOKEN);
-    expect(storage.getItem(ACTIVE_HOME_KEY)).toBe(vps.id);
+    expect(session.getItem(ACTIVE_HOME_KEY)).toBe(vps.id);
   });
 
   test('an open home that is gone from storage falls back to Local', () => {
-    storage.setItem(ACTIVE_HOME_KEY, 'home_missing');
+    session.setItem(ACTIVE_HOME_KEY, 'home_missing');
+    storage.setItem(LAST_HOME_KEY, 'home_missing');
     expect(registry().active()).toBe(LOCAL_HOME);
+  });
+
+  test('each window has its own home open, and a new window opens the one last chosen (#12)', () => {
+    const first = registry();
+    const vps = first.add({ name: 'VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    const cloud = first.add({ name: 'Cloud', hostType: 'cloud', endpointUrl: 'https://c.example.com', authMode: 'token' });
+    first.setActive(vps.id);
+    const secondSession = new MemoryStorage();
+    const second = registry(secondSession);
+    // A new window starts where the person last was.
+    expect(second.active().id).toBe(vps.id);
+    second.setActive(cloud.id);
+    // Choosing a home in one window does not move the other, now or on its reload.
+    expect(first.active().id).toBe(vps.id);
+    expect(registry(session).active().id).toBe(vps.id);
+    expect(registry(secondSession).active().id).toBe(cloud.id);
+    // A window that chose Local keeps Local across a reload, whatever another window chose last.
+    first.setActive('local');
+    expect(registry(session).active()).toBe(LOCAL_HOME);
+    expect(registry(secondSession).active().id).toBe(cloud.id);
+    // And a new window opens Local now, the last choice made.
+    expect(registry(new MemoryStorage()).active()).toBe(LOCAL_HOME);
+    expect(storage.getItem(ACTIVE_HOME_KEY)).toBeNull();
+  });
+
+  test('an authRef names one home only: a second is refused, and a stored duplicate is dropped (#5)', () => {
+    const r = registry();
+    const vps = r.add({ name: 'VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    const twin = { ...vps, id: 'home_twin', endpointUrl: 'https://twin.example.com' };
+    expect(() => r.insert(twin)).toThrow(/sign-in is already used/);
+    storage.setItem(HOMES_KEY, JSON.stringify([vps, twin]));
+    expect(registry().list().map((h) => h.id)).toEqual(['local', vps.id]);
+  });
+
+  test('a home is drafted first and listed only when inserted, checked again then (#14)', () => {
+    const r = registry();
+    const draft = r.draft({ name: 'VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    expect(draft.authRef).toMatch(/^ref_/);
+    // Nothing is listed or stored until it is inserted, so a token can be kept first.
+    expect(r.list()).toEqual([LOCAL_HOME]);
+    expect(storage.getItem(HOMES_KEY)).toBeNull();
+    // Another window listed the same server meanwhile: the insert is refused.
+    registry(new MemoryStorage()).add({
+      name: 'Other',
+      hostType: 'vps',
+      endpointUrl: 'https://vps.example.com',
+      authMode: 'token',
+    });
+    const fresh = registry();
+    expect(() => fresh.insert(draft)).toThrow(/already one of your homes/);
+    const ok = r.draft({ name: 'B', hostType: 'vps', endpointUrl: 'https://b.example.com', authMode: 'token' });
+    expect(r.insert({ ...ok, token: 'x' } as never)).not.toHaveProperty('token');
+  });
+
+  test('a WorkOS home is not offered in the desktop app yet (#4)', () => {
+    expect(() =>
+      registry().add({ name: 'Cloud', hostType: 'cloud', endpointUrl: 'https://c.example.com', authMode: 'workos' }),
+    ).toThrow(/bearer token/);
   });
 
   test('tokens are checked before they are kept', () => {

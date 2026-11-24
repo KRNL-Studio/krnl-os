@@ -61,15 +61,17 @@ fn addresses_are_https_origins_or_loopback_http() {
 #[test]
 fn only_the_apps_own_paths_are_asked_for() {
     let origin = endpoint("https://krnl.example.com").unwrap();
-    for ok in [
-        "/api/rpc",
-        "/api/realtime-token",
-        "/api/attachments/u1/chunk/0",
-        "/api/storage/abc?storageId=x&token=y",
-        "/healthz",
-        "/realtime/v1/api/broadcast",
+    for (ok, route) in [
+        ("/api/rpc", Route::Rpc),
+        ("/api/realtime-token", Route::RealtimeToken),
+        ("/api/attachments/u1/chunk/0", Route::Attachments),
+        ("/api/storage/abc?storageId=x&token=y%2Bz", Route::StorageFile),
+        ("/api/storage/upload?token=abc", Route::StorageUpload),
+        ("/healthz", Route::Health),
     ] {
-        assert_eq!(origin_of(&api_url(&origin, ok).unwrap()), "https://krnl.example.com", "{ok}");
+        let (url, got) = api_url(&origin, ok).unwrap();
+        assert_eq!(origin_of(&url), "https://krnl.example.com", "{ok}");
+        assert_eq!(got, route, "{ok}");
     }
     for refused in [
         "api/rpc",
@@ -79,6 +81,10 @@ fn only_the_apps_own_paths_are_asked_for() {
         "/api/./rpc/..",
         "/auth/sign-in",
         "/realtime/v1/websocket",
+        // Presence's farewell has its own command, signed with the Realtime pass.
+        "/realtime/v1/api/broadcast",
+        "/api/mcp",
+        "/api/storage/",
         "/api\\rpc",
         "/api/rpc#x",
         "/healthzz",
@@ -86,6 +92,32 @@ fn only_the_apps_own_paths_are_asked_for() {
     ] {
         assert!(api_url(&origin, refused).is_err(), "{refused} was accepted");
     }
+}
+
+#[test]
+fn a_path_that_could_be_read_two_ways_is_refused_before_it_is_joined() {
+    let origin = endpoint("https://krnl.example.com").unwrap();
+    for refused in [
+        "/api/storage/%2e%2e/rpc",
+        "/api/storage/%2E%2E%2Fadmin",
+        "/api/storage/a%2fb",
+        "/api/storage/a%5cb",
+        "/api/storage/a%00b",
+        "/api/storage/a\0b",
+        "/api/storage/a\nb",
+        "/api/storage/a\tb",
+        "/api/storage/a\u{7f}b",
+        "/api/storage/abc?storageId=x%00",
+        "/api/storage/abc?storageId=x%0d%0aSet-Cookie:a",
+        "/api/storage/abc?storageId=x%7F",
+        "/api/storage/abc?x=1#frag",
+        "/api/attachments/a/../../rpc",
+        "/api/attachments/./x",
+    ] {
+        assert!(api_url(&origin, refused).is_err(), "{refused:?} was accepted");
+    }
+    assert!(socket_url(&origin, "/realtime/v1/websocket?vsn=2.0.0%00").is_err());
+    assert!(socket_url(&origin, "/realtime/v1/websocket/../x").is_err());
     assert_eq!(
         socket_url(&origin, "/realtime/v1/websocket?apikey=local&vsn=2.0.0").unwrap().as_str(),
         "wss://krnl.example.com/realtime/v1/websocket?apikey=local&vsn=2.0.0"
@@ -95,30 +127,111 @@ fn only_the_apps_own_paths_are_asked_for() {
     assert!(socket_url(&origin, "/api/rpc").is_err());
 }
 
+#[test]
+fn each_route_takes_only_its_own_methods() {
+    assert_eq!(Route::Rpc.methods(), ["POST"]);
+    assert_eq!(Route::RealtimeToken.methods(), ["POST"]);
+    assert_eq!(Route::StorageUpload.methods(), ["POST"]);
+    assert_eq!(Route::StorageFile.methods(), ["GET", "HEAD"]);
+    assert_eq!(Route::Health.methods(), ["GET", "HEAD"]);
+    assert_eq!(Route::Attachments.methods(), ["POST", "PUT"]);
+}
+
+const HOME: &str = "https://krnl.example.com";
+const HEALTHY: &str =
+    r#"{"ok":true,"ready":true,"database":"ok","ms":1,"mode":"hosted","readOnly":false,"version":"0.1.0"}"#;
+
 #[tokio::test]
 async fn a_token_is_kept_with_its_address_and_never_handed_back() {
     let (fake, homes) = homes();
-    assert_eq!(homes.status(REF).await.unwrap(), Status { saved: false, endpoint: None });
+    assert_eq!(homes.status(REF, HOME).await.unwrap(), Status { saved: false, endpoint: None });
     assert!(homes.save(REF, "http://krnl.example.com", TOKEN).await.is_err(), "plain http to another host");
-    assert!(homes.save(REF, "https://krnl.example.com", "short").await.is_err());
-    assert!(homes.save(REF, "https://krnl.example.com", "has spaces in it, not a token").await.is_err());
-    assert!(homes.save("../etc", "https://krnl.example.com", TOKEN).await.is_err());
+    assert!(homes.save(REF, HOME, "short").await.is_err());
+    assert!(homes.save(REF, HOME, "has spaces in it, not a token").await.is_err());
+    assert!(homes.save("../etc", HOME, TOKEN).await.is_err());
     homes.save(REF, "https://krnl.example.com/", TOKEN).await.unwrap();
-    let status = homes.status(REF).await.unwrap();
-    assert_eq!(status, Status { saved: true, endpoint: Some("https://krnl.example.com".into()) });
+    let status = homes.status(REF, HOME).await.unwrap();
+    assert_eq!(status, Status { saved: true, endpoint: Some(HOME.into()) });
     // What the page is told names the address, never the token.
     assert!(!serde_json::to_string(&status).unwrap().contains(TOKEN));
     assert!(fake.0.lock().unwrap()[REF].contains(TOKEN));
     homes.forget(REF).await.unwrap();
     assert!(fake.0.lock().unwrap().is_empty());
-    assert!(!homes.status(REF).await.unwrap().saved);
+    assert!(!homes.status(REF, HOME).await.unwrap().saved);
+}
+
+#[tokio::test]
+async fn every_call_names_the_address_it_expects_and_another_is_refused() {
+    let (_, homes) = homes();
+    homes.save(REF, HOME, TOKEN).await.unwrap();
+    // The page's idea of the home's address must be the saved one.
+    assert!(!homes.status(REF, "https://evil.example.com").await.unwrap().saved);
+    let refused = homes.fetch(REF, "https://evil.example.com", "POST", "/api/rpc", &[], None).await.unwrap_err();
+    assert_eq!(refused, "This home's saved token is for another address.");
+    assert!(homes.broadcast(REF, "https://evil.example.com", TOKEN, "{}").await.is_err());
+    let owner = Owner::new("main-1", "page_00000001").unwrap();
+    assert!(homes.socket_open(owner, REF, "https://evil.example.com", "/realtime/v1/websocket").await.is_err());
+    let probe = homes.probe("https://evil.example.com", None, Some(REF)).await;
+    assert_eq!(probe.kind, Some("auth"));
+    // A saved sign-in name cannot be moved to another address, though its token can be replaced.
+    let moved = homes.save(REF, "https://evil.example.com", TOKEN).await.unwrap_err();
+    assert_eq!(moved, "This sign-in name is already used for another address.");
+    homes.save(REF, HOME, "a-replacement-token-0123456789").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_damaged_or_altered_keychain_record_is_never_sent() {
+    let (fake, homes) = homes();
+    for record in [
+        "not json".to_owned(),
+        serde_json::json!({ "endpoint": HOME, "token": "short" }).to_string(),
+        serde_json::json!({ "endpoint": HOME, "token": "has spaces in it, so not a token" }).to_string(),
+        serde_json::json!({ "endpoint": "http://evil.example.com", "token": TOKEN }).to_string(),
+    ] {
+        fake.0.lock().unwrap().insert(REF.into(), record.clone());
+        let refused = homes.fetch(REF, HOME, "POST", "/api/rpc", &[], None).await.unwrap_err();
+        assert_eq!(refused, "This home's saved sign-in is damaged. Add the token again.", "{record}");
+        assert!(!homes.status(REF, HOME).await.unwrap().saved, "{record}");
+    }
+}
+
+#[tokio::test]
+async fn saving_and_forgetting_one_home_run_one_at_a_time() {
+    let (fake, homes) = homes();
+    let homes = Arc::new(homes);
+    // Many saves and forgets of one home at once leave the keychain in a state one of them made, never a mix.
+    let mut tasks = Vec::new();
+    for n in 0..16 {
+        let homes = homes.clone();
+        tasks.push(tokio::spawn(async move {
+            if n % 2 == 0 {
+                homes.save(REF, HOME, &format!("token-number-{n:02}-0123456789")).await.unwrap();
+            } else {
+                homes.forget(REF).await.unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    if let Some(record) = fake.0.lock().unwrap().get(REF) {
+        let record: serde_json::Value = serde_json::from_str(record).unwrap();
+        assert_eq!(record["endpoint"], HOME);
+        assert!(record["token"].as_str().unwrap().starts_with("token-number-"));
+    }
+    // And the lock is one per home.
+    assert!(Arc::ptr_eq(&homes.record_lock(REF), &homes.record_lock(REF)));
+    assert!(!Arc::ptr_eq(&homes.record_lock(REF), &homes.record_lock("ref_another_home")));
 }
 
 /// A one-request HTTP server on loopback: answers `status` with `body` and hands back what it was sent.
 async fn serve_once(status: &str, body: &str) -> (String, tokio::task::JoinHandle<String>) {
+    serve_raw(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\nset-cookie: s=1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())).await
+}
+
+async fn serve_raw(answer: String) -> (String, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let answer = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\nset-cookie: s=1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
     let task = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut seen = Vec::new();
@@ -144,7 +257,7 @@ async fn serve_once(status: &str, body: &str) -> (String, tokio::task::JoinHandl
                 break;
             }
         }
-        socket.write_all(answer.as_bytes()).await.unwrap();
+        let _ = socket.write_all(answer.as_bytes()).await;
         String::from_utf8_lossy(&seen).into_owned()
     });
     (origin, task)
@@ -162,7 +275,8 @@ async fn a_request_goes_to_the_saved_address_with_the_saved_token_only() {
         ("cookie".to_owned(), "session=abc".to_owned()),
         ("x-evil".to_owned(), "1".to_owned()),
     ];
-    let answer = homes.fetch(REF, "POST", "/api/rpc", &headers, Some(&B64.encode(br#"{"calls":[]}"#))).await.unwrap();
+    let answer =
+        homes.fetch(REF, &origin, "POST", "/api/rpc", &headers, Some(&B64.encode(br#"{"calls":[]}"#))).await.unwrap();
     assert_eq!(answer.status, 200);
     assert_eq!(B64.decode(&answer.body).unwrap(), br#"{"results":[]}"#);
     assert!(answer.headers.iter().any(|(k, v)| k == "content-type" && v == "application/json"));
@@ -175,9 +289,38 @@ async fn a_request_goes_to_the_saved_address_with_the_saved_token_only() {
     assert!(!seen.contains("x-evil"), "{seen}");
     assert!(seen.ends_with(r#"{"calls":[]}"#), "{seen}");
 
-    assert!(homes.fetch(REF, "POST", "/auth/sign-in", &[], None).await.is_err());
-    assert!(homes.fetch(REF, "CONNECT", "/api/rpc", &[], None).await.is_err());
-    assert!(homes.fetch("ref_not_saved_here", "GET", "/api/rpc", &[], None).await.is_err());
+    assert!(homes.fetch(REF, &origin, "POST", "/auth/sign-in", &[], None).await.is_err());
+    assert!(homes.fetch(REF, &origin, "CONNECT", "/api/rpc", &[], None).await.is_err());
+    assert!(homes.fetch("ref_not_saved_here", &origin, "GET", "/api/rpc", &[], None).await.is_err());
+    // Each route its own methods: a file is read, never written through its link, and RPC is POST only.
+    let wrong = homes.fetch(REF, &origin, "DELETE", "/api/storage/abc?storageId=x", &[], None).await.unwrap_err();
+    assert_eq!(wrong, "The method DELETE is not sent to this path.");
+    assert!(homes.fetch(REF, &origin, "GET", "/api/rpc", &[], None).await.is_err());
+    assert!(homes.fetch(REF, &origin, "PUT", "/api/storage/upload", &[], None).await.is_err());
+}
+
+#[tokio::test]
+async fn sizes_are_checked_before_anything_is_decoded_or_read() {
+    let (_, homes) = homes();
+    // Never saved, so a body that got past the size check would fail on the record instead.
+    let huge = "A".repeat(b64_len(MAX_REQUEST) + 4);
+    let refused = homes.fetch(REF, HOME, "POST", "/api/rpc", &[], Some(&huge)).await.unwrap_err();
+    assert_eq!(refused, "The request is too large to send.");
+
+    // An answer that declares more than the cap is refused without reading it.
+    let (origin, _server) = serve_raw(format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        MAX_ANSWER + 1
+    ))
+    .await;
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    let refused = homes.fetch(REF, &origin, "GET", "/api/storage/abc", &[], None).await.unwrap_err();
+    assert_eq!(refused, "The answer was too large.");
+
+    // A health answer above 64 KiB is not a KRNL OS core's.
+    let padding = " ".repeat(MAX_HEALTH);
+    let (origin, _server) = serve_once("200 OK", &format!("{HEALTHY}{padding}")).await;
+    assert_eq!(homes.probe(&origin, None, None).await.kind, Some("not-krnl"));
 }
 
 #[tokio::test]
@@ -185,15 +328,39 @@ async fn the_connection_test_says_what_went_wrong() {
     let (_, homes) = homes();
     assert_eq!(homes.probe("http://krnl.example.com", None, None).await.kind, Some("invalid"));
 
-    let (origin, _server) = serve_once("200 OK", r#"{"ok":true}"#).await;
+    let (origin, _server) = serve_once("200 OK", HEALTHY).await;
     let probe = homes.probe(&origin, None, None).await;
     assert!(probe.ok, "{probe:?}");
 
-    let (origin, _server) = serve_once("503 Service Unavailable", r#"{"ok":false}"#).await;
+    let (origin, _server) =
+        serve_once("503 Service Unavailable", r#"{"ok":true,"ready":false,"database":"starting","version":"0.1.0"}"#)
+            .await;
     assert_eq!(homes.probe(&origin, None, None).await.kind, Some("starting"));
+
+    // A proxy's own 503 is not a core starting.
+    let (origin, _server) = serve_once("503 Service Unavailable", "<html>bad gateway</html>").await;
+    assert_eq!(homes.probe(&origin, None, None).await.kind, Some("server"));
 
     let (origin, _server) = serve_once("200 OK", "<html>not a core</html>").await;
     assert_eq!(homes.probe(&origin, None, None).await.kind, Some("not-krnl"));
+
+    // Any JSON object is not enough: the fields and their types are a core's.
+    for body in [
+        r#"{"ok":true}"#,
+        r#"{"ok":"yes","ready":true,"version":"1"}"#,
+        r#"{"ok":true,"ready":true,"version":""}"#,
+        "[]",
+    ] {
+        let (origin, _server) = serve_once("200 OK", body).await;
+        assert_eq!(homes.probe(&origin, None, None).await.kind, Some("not-krnl"), "{body}");
+    }
+
+    // A redirect is not followed.
+    let (origin, _server) = serve_raw(
+        "HTTP/1.1 302 Found\r\nlocation: https://evil.example.com/healthz\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+    )
+    .await;
+    assert_eq!(homes.probe(&origin, None, None).await.kind, Some("server"));
 
     // Nothing listens on a port just let go of.
     let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -202,10 +369,253 @@ async fn the_connection_test_says_what_went_wrong() {
     assert_eq!(homes.probe(&gone, None, None).await.kind, Some("unreachable"));
 
     // A saved token is only used for the address it was saved with.
-    homes.save(REF, "https://krnl.example.com", TOKEN).await.unwrap();
+    homes.save(REF, HOME, TOKEN).await.unwrap();
     let probe = homes.probe(&origin, None, Some(REF)).await;
     assert_eq!(probe.kind, Some("auth"));
-    assert_eq!(probe.message, "The saved token belongs to another address.");
+    assert_eq!(probe.message, "This home's saved token is for another address.");
+}
+
+#[tokio::test]
+async fn the_whole_connection_test_has_one_deadline() {
+    // A server that takes the connection and never answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let _held = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            kept.push(socket);
+        }
+    });
+    let (_, homes) = homes();
+    let began = std::time::Instant::now();
+    let probe = homes.probe(&origin, Some(TOKEN), None).await;
+    assert_eq!(probe.kind, Some("timeout"));
+    assert!(began.elapsed() < PROBE_DEADLINE + Duration::from_secs(2), "{:?}", began.elapsed());
+}
+
+#[tokio::test]
+async fn the_farewell_is_signed_with_the_realtime_pass_not_the_home_token() {
+    let (origin, server) = serve_once("202 Accepted", "").await;
+    let (_, homes) = homes();
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    let pass = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl";
+    let body = r#"{"messages":[{"topic":"presence:w","event":"bye","payload":{},"private":true}]}"#;
+    assert!(homes.broadcast(REF, &origin, "not a pass", body).await.is_err());
+    assert!(homes.broadcast(REF, &origin, pass, "not json").await.is_err());
+    assert_eq!(homes.broadcast(REF, &origin, pass, body).await.unwrap(), 202);
+    let seen = server.await.unwrap();
+    assert!(seen.starts_with("POST /realtime/v1/api/broadcast HTTP/1.1"), "{seen}");
+    assert!(seen.to_ascii_lowercase().contains(&format!("authorization: bearer {}", pass.to_ascii_lowercase())));
+    assert!(!seen.contains(TOKEN), "the home's token stays out of the farewell");
+    assert!(seen.ends_with(body));
+}
+
+// ----- sockets -----
+
+/// A Realtime stand-in: accepts websockets, and for each sends `messages` then holds the connection open.
+/// `gate`, when given, holds each handshake until it is let go.
+async fn serve_socket(
+    messages: Vec<String>,
+    gate: Option<Arc<tokio::sync::Notify>>,
+) -> (String, Arc<StdMutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let heard = Arc::new(StdMutex::new(Vec::new()));
+    let kept = heard.clone();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let messages = messages.clone();
+            let gate = gate.clone();
+            let heard = kept.clone();
+            tokio::spawn(async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                for m in messages {
+                    if ws.send(Message::Text(m.into())).await.is_err() {
+                        return;
+                    }
+                }
+                while let Some(Ok(message)) = ws.next().await {
+                    if let Message::Text(text) = message {
+                        heard.lock().unwrap().push(text.to_string());
+                    }
+                }
+            });
+        }
+    });
+    (origin, heard)
+}
+
+fn owner(window: &str, page: &str) -> Owner {
+    Owner::new(window, page).unwrap()
+}
+
+const WS: &str = "/realtime/v1/websocket?apikey=local&vsn=2.0.0";
+
+#[tokio::test]
+async fn a_socket_answers_only_the_page_that_opened_it() {
+    let (origin, heard) = serve_socket(vec!["hello".into()], None).await;
+    let (_, homes) = homes();
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    let mine = owner("main-1", "page_00000001");
+    let id = homes.socket_open(mine.clone(), REF, &origin, WS).await.unwrap();
+
+    // Another window, or this window's page after a reload, is answered as if the socket were gone.
+    for other in [owner("main-2", "page_00000001"), owner("main-1", "page_00000002")] {
+        assert_eq!(homes.socket_next(&other, id).await.unwrap_err(), "This connection is closed.");
+        assert!(homes.socket_send(&other, id, Some("intruder".into()), None).is_err());
+        homes.socket_close(&other, id);
+    }
+    let next = homes.socket_next(&mine, id).await.unwrap();
+    assert_eq!(next.messages, [Frame { text: Some("hello".into()), binary: None }]);
+    homes.socket_send(&mine, id, Some("mine".into()), None).unwrap();
+    for _ in 0..50 {
+        if !heard.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*heard.lock().unwrap(), ["mine"]);
+    assert!(Owner::new("main-1", "x").is_err(), "a page id is a plain id");
+}
+
+#[tokio::test]
+async fn a_windows_sockets_close_when_its_page_goes() {
+    let (origin, _) = serve_socket(vec![], None).await;
+    let (_, homes) = homes();
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    let first = owner("main-1", "page_00000001");
+    let other = owner("main-2", "page_00000001");
+    let a = homes.socket_open(first.clone(), REF, &origin, WS).await.unwrap();
+    let b = homes.socket_open(other.clone(), REF, &origin, WS).await.unwrap();
+    assert_eq!(homes.open_count(), 2);
+    // Navigation or reload (PageLoadEvent::Started) or the window closing.
+    homes.close_window("main-1");
+    assert!(homes.socket_next(&first, a).await.is_err());
+    assert_eq!(homes.open_count(), 1);
+    assert!(homes.socket_send(&other, b, Some("still here".into()), None).is_ok());
+
+    // A new page in a window closes what an earlier page there left open.
+    let c = homes.socket_open(owner("main-2", "page_00000002"), REF, &origin, WS).await.unwrap();
+    assert!(homes.socket_next(&other, b).await.is_err());
+    assert_eq!(homes.open_count(), 1);
+    homes.socket_close(&owner("main-2", "page_00000002"), c);
+    assert_eq!(homes.open_count(), 0);
+}
+
+#[tokio::test]
+async fn forgetting_a_home_or_closing_a_window_cancels_an_open_still_connecting() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (origin, _) = serve_socket(vec![], Some(gate.clone())).await;
+    let (_, homes) = homes();
+    let homes = Arc::new(homes);
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+
+    for cancel in ["forget", "window"] {
+        if cancel == "window" {
+            homes.save(REF, &origin, TOKEN).await.unwrap();
+        }
+        let opening = {
+            let homes = homes.clone();
+            let origin = origin.clone();
+            tokio::spawn(async move { homes.socket_open(owner("main-1", "page_00000001"), REF, &origin, WS).await })
+        };
+        // The place is taken while the handshake waits.
+        for _ in 0..50 {
+            if homes.open_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(homes.open_count(), 1, "{cancel}");
+        if cancel == "forget" {
+            homes.forget(REF).await.unwrap();
+        } else {
+            homes.close_window("main-1");
+        }
+        gate.notify_one();
+        let refused = opening.await.unwrap().unwrap_err();
+        assert_eq!(refused, "This connection was closed while it opened.", "{cancel}");
+        assert_eq!(homes.open_count(), 0, "{cancel}");
+        assert!(homes.sockets.lock().unwrap().is_empty(), "{cancel}");
+    }
+}
+
+#[tokio::test]
+async fn places_are_taken_before_the_handshake_so_opens_at_once_cannot_pass_the_limit() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (origin, _) = serve_socket(vec![], Some(gate.clone())).await;
+    let (_, homes) = homes();
+    let homes = Arc::new(homes);
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    let mut opening = Vec::new();
+    for _ in 0..MAX_SOCKETS + 4 {
+        let homes = homes.clone();
+        let origin = origin.clone();
+        opening.push(tokio::spawn(async move {
+            homes.socket_open(owner("main-1", "page_00000001"), REF, &origin, WS).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(homes.open_count(), MAX_SOCKETS);
+    for _ in 0..MAX_SOCKETS + 4 {
+        gate.notify_one();
+    }
+    let mut opened = 0;
+    let mut refused = 0;
+    for task in opening {
+        match task.await.unwrap() {
+            Ok(_) => opened += 1,
+            Err(message) => {
+                assert_eq!(message, "Too many connections to remote homes are open.");
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!((opened, refused), (MAX_SOCKETS, 4));
+}
+
+#[tokio::test]
+async fn what_a_socket_carries_is_bounded_by_bytes() {
+    let big = "x".repeat(MAX_MESSAGE / 2 + 1024);
+    let (origin, _) = serve_socket(vec![big.clone(), big.clone(), big.clone(), big.clone(), big.clone()], None).await;
+    let (_, homes) = homes();
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    let me = owner("main-1", "page_00000001");
+    let id = homes.socket_open(me.clone(), REF, &origin, WS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Each answer stays within MAX_BATCH, and nothing is lost between answers.
+    let mut got = 0;
+    while got < 5 {
+        let next = homes.socket_next(&me, id).await.unwrap();
+        let size: usize = next.messages.iter().map(Frame::size).sum();
+        assert!(size <= MAX_BATCH, "{size}");
+        assert!(!next.messages.is_empty());
+        got += next.messages.len();
+    }
+    assert_eq!(got, 5);
+
+    // Sends: one message at most MAX_MESSAGE, checked before it is decoded.
+    assert!(homes.socket_send(&me, id, Some("y".repeat(MAX_MESSAGE + 1)), None).is_err());
+    assert!(homes.socket_send(&me, id, None, Some("A".repeat(b64_len(MAX_MESSAGE) + 4))).is_err());
+    assert!(homes.socket_send(&me, id, Some("small".into()), None).is_ok());
+}
+
+#[tokio::test]
+async fn a_message_above_the_limit_ends_the_connection() {
+    let (origin, _) = serve_socket(vec!["z".repeat(MAX_MESSAGE + 1)], None).await;
+    let (_, homes) = homes();
+    homes.save(REF, &origin, TOKEN).await.unwrap();
+    let me = owner("main-1", "page_00000001");
+    let id = homes.socket_open(me.clone(), REF, &origin, WS).await.unwrap();
+    let next = homes.socket_next(&me, id).await.unwrap();
+    assert!(next.messages.is_empty());
+    assert_eq!(next.closed.map(|c| c.code), Some(1006));
+    assert_eq!(homes.open_count(), 0);
 }
 
 #[test]

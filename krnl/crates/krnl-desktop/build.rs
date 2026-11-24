@@ -13,6 +13,7 @@ fn main() {
         "remote_home_status",
         "remote_home_probe",
         "remote_home_fetch",
+        "remote_home_broadcast",
         "remote_home_socket_open",
         "remote_home_socket_next",
         "remote_home_socket_send",

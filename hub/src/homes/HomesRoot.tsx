@@ -1,8 +1,11 @@
 /* The app, opened on one home. HomesRoot makes the backend client for the open home and closes it when
    another opens, and remounts everything below it, keyed by the home: a new client, a new router, new
    presence. So no query, socket, channel, optimistic value or component state from one home is ever shown
-   in another. With only the Local home, the tree is the one the app always had. */
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+   in another. With only the Local home, the tree is the one the app always had.
+
+   The switcher is always in reach: in the sidebar while a workspace is open, and on its own in a corner
+   anywhere else (a home's gate, onboarding, an error, an empty home). */
+import { Component, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { ConvexProviderWithAuth } from '../backend/react';
 import type { ConvexReactClient } from '../backend/client';
 import { ConvexProviderWithAuthKit } from '../ConvexProviderWithAuthKit';
@@ -10,10 +13,11 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Logo } from '@/shell/Logo';
-import { setActiveHomeClient } from './active';
+import { clearActiveHomeClient, setActiveHomeClient } from './active';
 import { clientFor, homesEnabled, pageHomes, remoteAuth, type HomeEnv, type RemoteAuth } from './connection';
-import { HomesContext, switchHome, useActiveHome } from './context';
+import { bindHistory, HomesContext, switchHome, useActiveHome, useSwitcherDocked } from './context';
 import { HostBadge } from './HomeBadge';
+import { HomeSwitcher } from './HomeSwitcher';
 import { LOCAL_HOME, type HomeRegistry } from './registry';
 import { LOCAL_HOME_ID, isRemote, type WorkspaceHome } from './types';
 
@@ -28,38 +32,109 @@ type Props = {
 };
 
 export function HomesRoot({ children, useLocalAuth, registry: givenRegistry, env: givenEnv }: Props) {
-  const [{ registry, env }] = useState(() => {
+  const [{ registry, env, enabled }] = useState(() => {
     const page = givenRegistry && givenEnv ? null : pageHomes();
-    return { registry: givenRegistry ?? page!.registry, env: givenEnv ?? page!.env };
+    const registry = givenRegistry ?? page!.registry;
+    const enabled = homesEnabled();
+    // Before the router starts, so Back never hands it a path from another home.
+    if (enabled) bindHistory(registry);
+    return { registry, env: givenEnv ?? page!.env, enabled };
   });
   const active = useActiveHome(registry);
-  // A build without homes (the hosted web app) always opens Local, whatever storage says.
-  const home = homesEnabled() ? active : LOCAL_HOME;
+  // A page without the desktop app's native side (the hosted web app) always opens Local, whatever storage says.
+  const home = enabled ? active : LOCAL_HOME;
   // A rename keeps the connection; another address, sign-in or home makes a new one.
   const connection = `${home.id}|${home.endpointUrl}|${home.authMode}|${home.authRef ?? ''}`;
-  const client = useMemo(() => clientFor(home, env), [connection]); // eslint-disable-line react-hooks/exhaustive-deps -- `connection` names what the client depends on
+  const client = useMemo(() => {
+    const made = clientFor(home, env);
+    // Known at once, before any component below runs an effect: what they keep (drafts, queued board changes)
+    // is filed under this home from their first moment (src/homes/active.ts, scope.ts).
+    setActiveHomeClient(made);
+    return made;
+  }, [connection]); // eslint-disable-line react-hooks/exhaustive-deps -- `connection` names what the client depends on
   useEffect(() => {
     setActiveHomeClient(client);
     return () => {
-      setActiveHomeClient(null);
+      clearActiveHomeClient(client);
       void client.close();
     };
   }, [client]);
   const value = useMemo(() => ({ registry, env, home, client }), [registry, env, home, client]);
 
+  const app = isRemote(home) ? (
+    <RemoteHome key={connection} home={home} client={client} env={env} registry={registry}>
+      {children}
+    </RemoteHome>
+  ) : (
+    <ConvexProviderWithAuthKit key={connection} client={client} useAuth={useLocalAuth}>
+      {children}
+    </ConvexProviderWithAuthKit>
+  );
   return (
     <HomesContext.Provider value={value}>
-      {isRemote(home) ? (
-        <RemoteHome key={connection} home={home} client={client} env={env} registry={registry}>
-          {children}
-        </RemoteHome>
+      {enabled ? (
+        <>
+          <HomeErrorBoundary key={connection} home={home} registry={registry}>
+            {app}
+          </HomeErrorBoundary>
+          <FloatingSwitcher />
+        </>
       ) : (
-        <ConvexProviderWithAuthKit key={connection} client={client} useAuth={useLocalAuth}>
-          {children}
-        </ConvexProviderWithAuthKit>
+        app
       )}
     </HomesContext.Provider>
   );
+}
+
+/** The switcher on its own, wherever the sidebar's is not shown. */
+function FloatingSwitcher() {
+  const docked = useSwitcherDocked();
+  if (docked) return null;
+  return (
+    <div className="fixed bottom-3 left-3 z-50 w-56 rounded-lg border border-border bg-background p-1 max-md:bottom-4 max-md:left-4">
+      <HomeSwitcher floating />
+    </div>
+  );
+}
+
+/** An error that escapes the app inside a home: say so, and keep the way to another home open. */
+class HomeErrorBoundary extends Component<
+  { home: WorkspaceHome; registry: HomeRegistry; children: ReactNode },
+  { error: string | null }
+> {
+  state = { error: null as string | null };
+
+  static getDerivedStateFromError(error: unknown) {
+    return { error: error instanceof Error ? error.message : 'Something went wrong in this home.' };
+  }
+
+  render() {
+    if (this.state.error === null) return this.props.children;
+    const { home, registry } = this.props;
+    return (
+      <div className="flex min-h-dvh flex-col bg-sidebar md:p-2">
+        <main
+          className="flex flex-1 flex-col items-center justify-center bg-background px-4 py-16 md:rounded-xl"
+          data-home-error={home.id}
+        >
+          <div className="w-full max-w-sm text-center">
+            <h1 className="text-xl font-semibold">{home.name} stopped working</h1>
+            <p className="mt-2 text-base text-muted-foreground">{this.state.error}</p>
+            <div className="mt-6 flex justify-center gap-2">
+              <Button type="button" variant="outline" onClick={() => this.setState({ error: null })}>
+                Try again
+              </Button>
+              {home.id !== LOCAL_HOME_ID && (
+                <Button type="button" variant="ghost" onClick={() => switchHome(registry, LOCAL_HOME_ID)}>
+                  Back to Local
+                </Button>
+              )}
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
 }
 
 function RemoteHome({
@@ -102,7 +177,8 @@ function RemoteHome({
   );
 }
 
-/** A remote home this page cannot use yet: no token kept, no session, or a sign-in not offered here. */
+/** A remote home this page cannot use yet: no token kept, a token the server refused, a server that does not
+ *  answer, or a sign-in not offered here. */
 export function HomeGate({
   home,
   auth,
@@ -126,13 +202,25 @@ export function HomeGate({
     try {
       await env.vault.save(home, token);
       const next = await auth.check();
-      if (next.status !== 'ready') setError('The token was not kept. Try again.');
+      if (next.status === 'auth-invalid') setError(next.message);
+      else if (next.status !== 'ready') setError('The token was kept, but the server could not be reached.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'The token was not kept.');
     } finally {
       setBusy(false);
     }
   };
+
+  const retry = async () => {
+    setBusy(true);
+    try {
+      await auth.check();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const asksToken = state.status === 'needs-token' || state.status === 'auth-invalid';
 
   return (
     <div className="flex min-h-dvh flex-col bg-sidebar md:p-2">
@@ -151,9 +239,19 @@ export function HomeGate({
               Connecting…
             </p>
           )}
-          {state.status === 'needs-token' && (
+          {state.status === 'offline' && (
+            <div className="mt-6 grid gap-3">
+              <p className="text-base text-muted-foreground" role="status">
+                {state.message}
+              </p>
+              <Button type="button" variant="outline" onClick={() => void retry()} disabled={busy}>
+                {busy ? 'Connecting…' : 'Try again'}
+              </Button>
+            </div>
+          )}
+          {asksToken && (
             <form className="mt-7 grid gap-2 text-left" onSubmit={saveToken}>
-              <Label htmlFor="gate-token">Bearer token</Label>
+              <Label htmlFor="gate-token">{state.status === 'auth-invalid' ? 'New bearer token' : 'Bearer token'}</Label>
               <Input
                 id="gate-token"
                 type="password"
@@ -164,9 +262,9 @@ export function HomeGate({
                 className="font-mono"
               />
               <p className="text-sm text-muted-foreground">
-                {env.vault.kind === 'keychain'
-                  ? 'This home has no token saved on this device.'
-                  : 'Tokens are kept in memory only, so a reload asks again.'}
+                {state.status === 'auth-invalid'
+                  ? 'The server no longer accepts the token saved for it. Paste the new one; it replaces the old one in your keychain.'
+                  : 'This home has no token saved on this device.'}
               </p>
               {error && (
                 <p role="alert" className="text-sm text-destructive">
@@ -177,17 +275,6 @@ export function HomeGate({
                 {busy ? 'Connecting…' : 'Connect'}
               </Button>
             </form>
-          )}
-          {state.status === 'signed-out' && (
-            <div className="mt-7 grid gap-2">
-              <p className="text-base text-muted-foreground">Sign in to this home in a new tab, then come back here.</p>
-              <Button type="button" onClick={() => window.open(state.signInUrl, '_blank', 'noopener,noreferrer')}>
-                Sign in
-              </Button>
-              <Button type="button" variant="outline" onClick={() => void auth.check()}>
-                I have signed in
-              </Button>
-            </div>
           )}
           {state.status === 'unsupported' && <p className="mt-6 text-base text-muted-foreground">{state.message}</p>}
           <Button type="button" variant="ghost" className="mt-6" onClick={() => switchHome(registry, LOCAL_HOME_ID)}>

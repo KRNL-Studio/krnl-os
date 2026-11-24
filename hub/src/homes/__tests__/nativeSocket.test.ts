@@ -2,10 +2,11 @@
 // The Realtime socket a desktop window holds through its native side: it opens, delivers what the native side
 // heard in order, sends in order, and closes once, as the browser's WebSocket does for Phoenix.
 import { expect, test } from 'vitest';
-import type { NativeBridge } from '../native';
+import { PAGE_ID, type NativeBridge } from '../native';
 import { nativeSocketClass } from '../nativeSocket';
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
+const HOME = { authRef: 'ref_000000000001', endpoint: 'https://vps.example.com' };
 
 test('opens, delivers messages in order, sends in order and closes once', async () => {
   const calls: { command: string; args: any }[] = [];
@@ -18,7 +19,7 @@ test('opens, delivers messages in order, sends in order and closes once', async 
       return Promise.resolve(null as any);
     },
   };
-  const Socket = nativeSocketClass(bridge, 'ref_000000000001');
+  const Socket = nativeSocketClass(bridge, HOME);
   const socket = new Socket('wss://vps.example.com/realtime/v1/websocket?apikey=local&vsn=2.0.0');
   const events: string[] = [];
   socket.onopen = () => events.push('open');
@@ -29,7 +30,12 @@ test('opens, delivers messages in order, sends in order and closes once', async 
   await settle();
   expect(calls[0]).toEqual({
     command: 'remote_home_socket_open',
-    args: { authRef: 'ref_000000000001', path: '/realtime/v1/websocket?apikey=local&vsn=2.0.0' },
+    args: {
+      page: PAGE_ID,
+      authRef: 'ref_000000000001',
+      endpoint: 'https://vps.example.com',
+      path: '/realtime/v1/websocket?apikey=local&vsn=2.0.0',
+    },
   });
   expect(socket.readyState).toBe(1);
 
@@ -39,8 +45,8 @@ test('opens, delivers messages in order, sends in order and closes once', async 
   await settle();
   const sends = calls.filter((c) => c.command === 'remote_home_socket_send').map((c) => c.args);
   expect(sends).toEqual([
-    { id: 7, text: 'first' },
-    { id: 7, binary: btoa('second') },
+    { page: PAGE_ID, id: 7, text: 'first' },
+    { page: PAGE_ID, id: 7, binary: btoa('second') },
   ]);
 
   polls.shift()!({ messages: [{ text: 'a' }, { binary: btoa('b') }], closed: null });
@@ -52,6 +58,9 @@ test('opens, delivers messages in order, sends in order and closes once', async 
   socket.close();
   expect(events.filter((e) => e.startsWith('close'))).toHaveLength(1);
   expect(() => socket.send('late')).toThrow();
+  // Every call names this page, so the native side answers no other page with this socket (#7).
+  expect(calls.every((c) => c.args.page === PAGE_ID)).toBe(true);
+  expect(PAGE_ID).toMatch(/^page_[0-9a-f]{32}$/);
 });
 
 test('a socket closed before it opened closes its native side as soon as it opens, and one that fails says so', async () => {
@@ -64,7 +73,7 @@ test('a socket closed before it opened closes its native side as soon as it open
       return Promise.resolve(null as any);
     },
   };
-  const Socket = nativeSocketClass(bridge, 'ref_000000000001');
+  const Socket = nativeSocketClass(bridge, HOME);
   const socket = new Socket('wss://vps.example.com/realtime/v1/websocket');
   const events: string[] = [];
   socket.onclose = () => events.push('close');
@@ -77,7 +86,7 @@ test('a socket closed before it opened closes its native side as soon as it open
   expect(events).toEqual(['close']);
 
   const failing: NativeBridge = { invoke: () => Promise.reject(new Error('refused')) };
-  const Broken = nativeSocketClass(failing, 'ref_000000000001');
+  const Broken = nativeSocketClass(failing, HOME);
   const broken = new Broken('wss://vps.example.com/realtime/v1/websocket');
   const seen: string[] = [];
   broken.onerror = () => seen.push('error');

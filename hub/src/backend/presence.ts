@@ -91,7 +91,7 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
     const leaving = () => {
       bye();
       const p = pass.current?.pass;
-      if (p) postBye(rt, channel, { userId: memberId, tab: TAB, pass: p }, (url, init) => client.fetch(url, init));
+      if (p) postBye(rt, channel, { userId: memberId, tab: TAB, pass: p }, client.transport);
     };
     window.addEventListener('pagehide', leaving);
     return () => {

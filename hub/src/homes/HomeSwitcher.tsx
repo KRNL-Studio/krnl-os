@@ -12,7 +12,7 @@ import {
 import { cn } from '@/lib/utils';
 import { AddHomeDialog } from './AddHomeDialog';
 import { homesEnabled } from './connection';
-import { switchHome, useHomeList, useHomesContext } from './context';
+import { switchHome, useDockSwitcher, useHomeList, useHomesContext } from './context';
 import { HostBadge, StatusDot } from './HomeBadge';
 import { ManageHomesDialog } from './ManageHomesDialog';
 import { useHomeStatuses } from './status';
@@ -20,11 +20,15 @@ import { useHomeStatuses } from './status';
 /**
  * Which home the sidebar shows, above its workspaces: Local, VPS and Cloud homes in one list, each with where
  * it runs and whether it answers. Choosing one opens it in place of the current one; nothing of one home is
- * kept when another opens. Only in builds with homes (the desktop bundle), so the hosted web app is unchanged.
+ * kept when another opens. Only in the desktop app's own window, so the hosted web app is unchanged.
+ *
+ * The sidebar's switcher docks there; HomesRoot shows a `floating` one wherever no sidebar is (useDockSwitcher).
  */
-export function HomeSwitcher({ className }: { className?: string }) {
+export function HomeSwitcher({ className, floating = false }: { className?: string; floating?: boolean }) {
   const ctx = useHomesContext();
-  if (!ctx || !homesEnabled()) return null;
+  const shown = !!ctx && homesEnabled();
+  useDockSwitcher(shown && !floating);
+  if (!shown) return null;
   return <Switcher className={className} ctx={ctx} />;
 }
 

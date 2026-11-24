@@ -33,6 +33,7 @@ export const nameOf = (ref: any): string => (typeof ref === 'string' ? ref : get
 const keyOf = (name: string, args: any) => `${name}|${JSON.stringify(convexToJson((args ?? {}) as Value))}`;
 
 function toError(r: Extract<Result, { status: 'error' }>): Error {
+  if (r.code === CLOSED || r.code === CLOSED_UNCERTAIN) return new HomeClosedError(r.code, r.errorMessage);
   if (r.errorData !== undefined) {
     const e = new ConvexError(jsonToConvex(r.errorData) as any);
     return e;
@@ -75,8 +76,40 @@ const UNCERTAIN =
 const SIGNED_OUT_UNCERTAIN =
   'You were signed out before the server confirmed this change, so it may or may not have been saved. Sign in again and check before trying again.';
 
-/** The answer for every call made to a client that was closed: it was never sent. */
-const CLOSED = 'closed';
+/** The answer for a call made to, or still waiting in, a client that was closed: it was never sent. */
+export const CLOSED = 'closed';
+/** The answer for a write that was on its way when its client closed: it may or may not have been saved. */
+export const CLOSED_UNCERTAIN = 'closed-uncertain';
+const CLOSED_UNSENT_MESSAGE = 'This home was closed before this was sent.';
+const CLOSED_UNCERTAIN_MESSAGE =
+  'This home was closed before the server answered, so this change may or may not have been saved. Open the home again and check.';
+const unsent = (): Result => ({ status: 'error', errorMessage: CLOSED_UNSENT_MESSAGE, code: CLOSED });
+
+/** The error a call to a closed client rejects with: `code` says whether it was sent. */
+export class HomeClosedError extends Error {
+  constructor(
+    readonly code: typeof CLOSED | typeof CLOSED_UNCERTAIN,
+    message = code === CLOSED ? CLOSED_UNSENT_MESSAGE : CLOSED_UNCERTAIN_MESSAGE,
+  ) {
+    super(message);
+    this.name = 'HomeClosedError';
+  }
+}
+
+/** A signal that aborts when any of `signals` does. */
+export function eitherSignal(...signals: (AbortSignal | null | undefined)[]): AbortSignal {
+  const given = signals.filter((s): s is AbortSignal => !!s);
+  if (given.length === 1) return given[0];
+  const out = new AbortController();
+  for (const s of given) {
+    if (s.aborted) {
+      out.abort(s.reason);
+      break;
+    }
+    s.addEventListener('abort', () => out.abort(s.reason), { once: true, signal: out.signal });
+  }
+  return out.signal;
+}
 
 export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string; transport?: HomeTransport };
 
@@ -96,6 +129,9 @@ export class ConvexReactClient {
   private receipts = false;
   private hiddenAt = 0;
   private closed = false;
+  /** Aborted by `close()`: every request this client has on its way stops with it. */
+  private readonly lifetime = new AbortController();
+  private readonly closers = new Set<() => void>();
   readonly realtime: RealtimeClient | null;
   /** How this client reaches its home: the page's own origin unless a remote home's transport is given. */
   readonly transport: HomeTransport;
@@ -133,10 +169,26 @@ export class ConvexReactClient {
     return this.transport.homeId;
   }
 
-  /** A request to this client's home, for what is not an RPC (file uploads, presence's farewell). */
+  /** Aborts when this client closes, so work for its home (an upload, a download) stops with it. */
+  get signal(): AbortSignal {
+    return this.lifetime.signal;
+  }
+
+  /** Run `fn` when this client closes (at once if it has). Returns a function that cancels it. */
+  onClose(fn: () => void): () => void {
+    if (this.closed) {
+      fn();
+      return () => {};
+    }
+    this.closers.add(fn);
+    return () => this.closers.delete(fn);
+  }
+
+  /** A request to this client's home, for what is not an RPC (file uploads and downloads). It is aborted
+   *  when the client closes. */
   fetch(path: string, init?: RequestInit): Promise<Response> {
-    if (this.closed) return Promise.reject(new TypeError('This home was closed.'));
-    return this.transport.fetch(path, init);
+    if (this.closed) return Promise.reject(new HomeClosedError(CLOSED));
+    return this.transport.fetch(path, { ...init, signal: eitherSignal(init?.signal, this.lifetime.signal) });
   }
 
   /** A link from this home's answers as one the page can load (`/api/storage/...` on a remote home). */
@@ -214,7 +266,7 @@ export class ConvexReactClient {
   /* ------------------------------------------------------------ transport */
 
   private call(kind: Kind, name: string, args: any, keepalive = false): Promise<Result> {
-    if (this.closed) return Promise.resolve({ status: 'error', errorMessage: 'This home was closed.', code: CLOSED });
+    if (this.closed) return Promise.resolve(unsent());
     if (kind === 'query') {
       return new Promise((resolve) => {
         this.queue.push({ kind, name, args, resolve });
@@ -260,14 +312,25 @@ export class ConvexReactClient {
     const failed = (message: string): Result[] => calls.map(() => ({ status: 'error', errorMessage: message, code: NETWORK }));
     // A write whose earlier attempt was lost may have been saved, whatever a later attempt is told.
     let lost = false;
+    // Whether any attempt left the page: a write closed after that may have been saved.
+    let dispatched = false;
+    const closedNow = (): Result[] =>
+      calls.map(() =>
+        dispatched && calls.some((c) => c.kind !== 'query')
+          ? { status: 'error', errorMessage: CLOSED_UNCERTAIN_MESSAGE, code: CLOSED_UNCERTAIN }
+          : unsent(),
+      );
     for (let attempt = 0; ; attempt++) {
-      if (this.closed) return calls.map(() => ({ status: 'error', errorMessage: 'This home was closed.', code: CLOSED }));
+      if (this.closed) return closedNow();
       try {
         const token = await this.token(attempt > 0);
+        if (this.closed) return closedNow();
+        dispatched = true;
         const res = await this.transport.fetch('/api/rpc', {
           method: 'POST',
           // A request that never answers would hold up every write behind it, since writes go out one at a time.
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          // Closing the client stops it too.
+          signal: eitherSignal(AbortSignal.timeout(REQUEST_TIMEOUT_MS), this.lifetime.signal),
           headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
           body,
           ...(calls.some((c) => c.keepalive) ? { keepalive: true } : {}),
@@ -281,9 +344,12 @@ export class ConvexReactClient {
         if (res.status === 429) return ((await res.json()) as { results: Result[] }).results;
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const answer = (await res.json()) as { results: Result[]; receipts?: boolean };
+        // Closed while the answer was read: nothing of it reaches a page that has moved on.
+        if (this.closed) return closedNow();
         this.receipts = answer.receipts === true;
         return answer.results;
       } catch (e) {
+        if (this.closed) return closedNow();
         lost = true;
         const again = resend || (identified && this.receipts);
         if (!again) return failed(UNCERTAIN);
@@ -643,9 +709,16 @@ export class ConvexReactClient {
 
   /* ------------------------------------------------------------ the Convex client API */
 
+  /** A closed client's answers are refused, never handed to a page that has moved on to another home:
+   *  `code` says whether the call was sent (`closed`) or may have run (`closed-uncertain`). */
+  private ensureOpen(kind: Kind) {
+    if (this.closed) throw new HomeClosedError(kind === 'query' ? CLOSED : CLOSED_UNCERTAIN);
+  }
+
   async query(ref: any, args?: any): Promise<any> {
     const r = await this.call('query', nameOf(ref), args ?? {});
     if (r.status === 'error') throw toError(r);
+    this.ensureOpen('query');
     return this.decode(r.value);
   }
 
@@ -683,15 +756,18 @@ export class ConvexReactClient {
       drop();
       throw toError(r);
     }
+    this.ensureOpen('mutation');
     // Keep the optimistic value until the real one has arrived.
     await Promise.allSettled(this.applyWrites(r.writes ?? []));
     drop();
+    this.ensureOpen('mutation');
     return this.decode(r.value);
   }
 
   async action(ref: any, args?: any): Promise<any> {
     const r = await this.call('action', nameOf(ref), args ?? {});
     if (r.status === 'error') throw toError(r);
+    this.ensureOpen('action');
     void Promise.allSettled(this.applyWrites(r.writes ?? []));
     return this.decode(r.value);
   }
@@ -745,6 +821,15 @@ export class ConvexReactClient {
       if (have) void this.realtime?.removeChannel(have.channel);
     }
     this.closed = true;
+    this.lifetime.abort(new HomeClosedError(CLOSED));
+    for (const fn of [...this.closers]) {
+      try {
+        fn();
+      } catch {
+        /* one closer's failure does not stop the rest */
+      }
+    }
+    this.closers.clear();
     for (const e of this.entries.values()) {
       if (e.retryTimer) clearTimeout(e.retryTimer);
       e.retryTimer = null;
@@ -753,7 +838,7 @@ export class ConvexReactClient {
     }
     this.entries.clear();
     this.overlays = [];
-    for (const p of this.queue.splice(0)) p.resolve({ status: 'error', errorMessage: 'This home was closed.', code: CLOSED });
+    for (const p of this.queue.splice(0)) p.resolve(unsent());
     this.fetchToken = null;
     this.onAuthChange = null;
     this.pass = null;

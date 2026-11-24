@@ -14,6 +14,7 @@ import type { HomeEnv } from './connection';
 import { switchHome, useHomeList } from './context';
 import { HostBadge, StatusDot } from './HomeBadge';
 import type { HomeRegistry } from './registry';
+import { forgetHomeData } from './scope';
 import type { HomeStatus } from './status';
 import { AUTH_LABEL, isRemote, type WorkspaceHome } from './types';
 
@@ -46,10 +47,10 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
   const remove = async (home: WorkspaceHome) => {
     // The secret goes first: a home left in the list can be removed again, a token left in the keychain cannot be found.
     if (home.authRef) await env.vault.forget(home.authRef);
-    env.sessions.get(home.id)?.forget();
-    env.sessions.delete(home.id);
     if (registry.active().id === home.id) switchHome(registry, 'local');
     registry.remove(home.id);
+    // What this device kept for it (unsent board changes, drafts) goes too: no other home may send it.
+    forgetHomeData(home.id);
   };
 
   return (

@@ -14,6 +14,14 @@ export function nativeBridge(): NativeBridge | null {
   return { invoke: (command, args) => internals.invoke(command, args) };
 }
 
+/** This page load's id. The native side gives a socket only to the page that opened it (its window's label and
+ *  this id), and closes a window's sockets when its page goes, so a reload or another page never reads them. */
+export const PAGE_ID: string = (() => {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return 'page_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+})();
+
 /** What a native command's refusal says, as a message a person can read. */
 export function nativeError(error: unknown): string {
   if (typeof error === 'string' && error.trim()) return error;

@@ -1,26 +1,17 @@
-/* Where a remote home's bearer token is kept. Never in localStorage.
-
-   On the desktop the token goes to the OS keychain through the native side, bound to the home's address,
-   and it never comes back to the page: the native side adds it to requests for that address only
-   (krnl-desktop src/remote_homes.rs). A page script that misbehaves can use a saved home, but cannot read
-   its token or send it anywhere else.
-
-   On the web there is no keychain, so the token stays in this page's memory and is gone on reload; a
-   WorkOS home signs in with the server's own session cookie instead (session.ts). */
+/* Where a remote home's bearer token is kept: the OS keychain, through the desktop app's native side, bound to
+   the home's address. Never in localStorage, and it never comes back to the page: the native side adds it to
+   requests for that address only (krnl-desktop src/remote_homes.rs). A page script that misbehaves can use a
+   saved home, but cannot read its token or send it anywhere else. Remote homes are a desktop feature, so a page
+   without the native side has no vault. */
 import { nativeError, type NativeBridge } from './native';
 import type { WorkspaceHome } from './types';
 
 export interface HomeVault {
-  readonly kind: 'keychain' | 'memory';
-  save(home: WorkspaceHome, token: string): Promise<void>;
-  forget(authRef: string): Promise<void>;
-  has(authRef: string): Promise<boolean>;
-}
-
-/** A memory vault can hand its token to the page's own transport; a keychain vault never can. */
-export interface MemoryVault extends HomeVault {
-  readonly kind: 'memory';
-  tokenFor(home: WorkspaceHome): string | null;
+  /** Keep `token` for `home` (its authRef and address). Throws an Error whose message can be shown. */
+  save: (home: WorkspaceHome, token: string) => Promise<void>;
+  forget: (authRef: string) => Promise<void>;
+  /** Whether a token is kept for this home at this address. */
+  has: (home: WorkspaceHome) => Promise<boolean>;
 }
 
 const TOKEN = /^[A-Za-z0-9\-._~+/]+=*$/;
@@ -40,8 +31,7 @@ function refOf(home: WorkspaceHome): string {
 
 export function keychainVault(bridge: NativeBridge): HomeVault {
   return {
-    kind: 'keychain',
-    async save(home, token) {
+    save: async (home, token) => {
       try {
         await bridge.invoke('remote_home_save', {
           authRef: refOf(home),
@@ -52,16 +42,20 @@ export function keychainVault(bridge: NativeBridge): HomeVault {
         throw new Error(nativeError(e));
       }
     },
-    async forget(authRef) {
+    forget: async (authRef) => {
       try {
         await bridge.invoke('remote_home_forget', { authRef });
       } catch (e) {
         throw new Error(nativeError(e));
       }
     },
-    async has(authRef) {
+    has: async (home) => {
+      if (!home.authRef) return false;
       try {
-        const status = await bridge.invoke<{ saved?: boolean }>('remote_home_status', { authRef });
+        const status = await bridge.invoke<{ saved?: boolean }>('remote_home_status', {
+          authRef: home.authRef,
+          endpoint: home.endpointUrl,
+        });
         return status?.saved === true;
       } catch {
         return false;
@@ -70,23 +64,8 @@ export function keychainVault(bridge: NativeBridge): HomeVault {
   };
 }
 
-export function memoryVault(): MemoryVault {
-  const held = new Map<string, { endpoint: string; token: string }>();
-  return {
-    kind: 'memory',
-    async save(home, token) {
-      held.set(refOf(home), { endpoint: home.endpointUrl, token: checkToken(token) });
-    },
-    async forget(authRef) {
-      held.delete(authRef);
-    },
-    async has(authRef) {
-      return held.has(authRef);
-    },
-    tokenFor(home) {
-      const kept = home.authRef ? held.get(home.authRef) : undefined;
-      // A token is only ever given for the address it was saved with.
-      return kept && kept.endpoint === home.endpointUrl ? kept.token : null;
-    },
-  };
+/** For a page without the native side: there is nowhere to keep a token. */
+export function noVault(): HomeVault {
+  const refuse = () => Promise.reject(new Error('Remote homes need the KRNL OS desktop app.'));
+  return { save: refuse, forget: () => Promise.resolve(), has: () => Promise.resolve(false) };
 }
