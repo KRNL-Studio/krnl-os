@@ -684,7 +684,7 @@ pub(crate) fn database_action(
         };
         let mut failed = None;
         let rows = decide(r.walk(&range, Order::Asc, None)?, 5001);
-        let template_owners = super::ui_templates::template_database_owners(r, str_of(me, "workspaceId"))?;
+        let template_owners = super::ui_templates::template_database_owners(ctx, r, me)?;
         let mut out = Vec::new();
         for (i, d) in rows.iter().enumerate() {
             if i >= 5000 {

@@ -2270,10 +2270,16 @@ mod v2 {
         fn before(&self, mutation: &RowMutation) -> Result<Option<Doc>> {
             match self.read.sync_row_state_v2(&mutation.row)? {
                 SyncRowStateV2::Live(origin) if origin == mutation.origin => {
-                    return Ok(match self.row(&mutation.row)? {
-                        RowState::Live(doc) => Some(doc),
-                        _ => None,
-                    });
+                    // For `uiPages` not yet modified in this batch's overlay, reconstruct `before` from
+                    // the v2 sync journal rather than local `uiPages.doc` so an unjournaled local
+                    // migration-002 `installKey` backfill on the receiver never causes a false
+                    // `installKey is immutable` rejection during admission.
+                    if self.overlay.contains_key(&mutation.row) || mutation.row.table() != Table::UiPages {
+                        return Ok(match self.row(&mutation.row)? {
+                            RowState::Live(doc) => Some(doc),
+                            _ => None,
+                        });
+                    }
                 }
                 SyncRowStateV2::Tombstoned(origin) if origin == mutation.origin => {}
                 _ => return Ok(None),
@@ -3297,6 +3303,80 @@ mod v2_tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    // Round 14 P1-1: a pre-002 template page synced without `installKey`/`template.installKey`
+    // where BOTH sender and receiving peer subsequently ran local migration `002` (unjournaled
+    // backfill in `uiPages.doc`). Sender rematerializes before upgrading to v2 and seals the
+    // outbox; receiving peer's production admission (`View::before` + `admit_row`) reads the
+    // journaled before-state and admits the upgrade cleanly.
+    #[test]
+    fn v2_profile_admits_legacy_ui_page_upgrade_when_both_peers_ran_migration_002() {
+        let f = Fixture::new(true);
+        let scope = Scope { feature: Feature::Docs, ..f.issues.clone() };
+        let address = v2_address(&scope);
+        let grants = f.a.graph().unwrap().0.controls.policies[&v2_address(&f.issues)].grants.clone();
+        f.a.author_control(
+            Control::SetPolicy { policy: ScopePolicy { address, epoch: 1, grants }, cuts: vec![] },
+            now_ms(),
+        )
+        .unwrap();
+        f.a.publish_keys(&scope).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Key(scope.clone(), f.b_profile.device.id())).unwrap();
+        let route = V2HistoryRoute::Batch(V2Stream { scope, author: f.a_profile.device.id() });
+        let ui_page = f
+            .a_profile
+            .store
+            .write(|w| {
+                w.insert(
+                    Table::UiPages,
+                    doc(json!({
+                        "title": "Burn Tracker", "slug": "burn-tracker", "projectId": f.project.id(),
+                        "workspaceId": f.issues.workspace.id(), "specVersion": 1,
+                        "spec": { "version": 1, "blocks": [] },
+                        "template": { "id": "burn-tracker@v1", "source": "builtin", "install": null }
+                    })),
+                )
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route.clone()).unwrap();
+
+        // Simulate unjournaled local migration `002` backfill on BOTH sender (`a`) and receiver (`b`).
+        for store in [&f.a_profile.store, &f.b_profile.store] {
+            store
+                .write(|w| {
+                    w.conn().execute(
+                        "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template.installKey', 'burn-tracker') where id = ?1",
+                        [&ui_page],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // Sender reconciles against its v2 journal before upgrading (as `ui_templates::upgrade` does).
+        f.a_profile
+            .store
+            .write(|w| {
+                assert!(w.rematerialize_if_journaled_v2(Table::UiPages, &ui_page)?);
+                let mut patch = serde_json::Map::new();
+                patch.insert(
+                    "template".into(),
+                    json!({ "id": "burn-tracker@v2", "source": "builtin", "install": null }),
+                );
+                w.patch(Table::UiPages, &ui_page, patch)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        // Production peer admission on `f.b` must succeed despite `f.b`'s unjournaled local `002` backfill.
+        transfer_route(&f.a, &f.b, route).unwrap();
+        let peer_page = f.b_profile.store.read(|r| r.get(Table::UiPages, &ui_page)).unwrap().unwrap();
+        assert_eq!(peer_page["template"]["id"], "burn-tracker@v2");
+        assert!(peer_page.get("installKey").is_none());
+        assert!(peer_page["template"].get("installKey").is_none());
     }
 
     #[tokio::test]

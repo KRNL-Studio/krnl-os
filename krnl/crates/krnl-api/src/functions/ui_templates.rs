@@ -295,6 +295,9 @@ fn resolve_page_install_key(
     // the sync journal first (immutable across renames), else its current slug if unsynced.
     let first_page_id = t.pointer("/pages/0").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(page_id);
     if first_page_id == page_id {
+        if !can_follow_page(page_id)? {
+            return Ok(None);
+        }
         if let Some(cached) = cache.get(page_id) {
             if cached.is_some() {
                 return Ok(cached.clone());
@@ -405,6 +408,23 @@ pub(crate) fn page_install_key_for_viewer(ctx: &Ctx, r: &Read, me: &Doc, p: &Doc
 /// `installKey` via the indexed `ix_hasTemplate_t = 1 and ix_installKey_t = 0` predicate (skipping
 /// non-template pages and modern template pages in SQLite before reading any document).
 pub(crate) fn install_pages(r: &Read, workspace: &str, install_key: &str) -> AppResult<Vec<Doc>> {
+    install_pages_with_gate(r, workspace, install_key, &|_| Ok(true))
+}
+
+/// Viewer-scoped variant of `install_pages` for `ui_page_list(install_key: ...)`: never follows or
+/// confirms a legacy install's `pages[0]` slug unless the caller can view that first page.
+pub(crate) fn install_pages_for_viewer(ctx: &Ctx, r: &Read, me: &Doc, install_key: &str) -> AppResult<Vec<Doc>> {
+    install_pages_with_gate(r, str_of(me, "workspaceId"), install_key, &|first_id| {
+        Ok(page_for(ctx, r, me, first_id, Level::View).is_ok())
+    })
+}
+
+fn install_pages_with_gate(
+    r: &Read,
+    workspace: &str,
+    install_key: &str,
+    can_follow_page: &dyn Fn(&str) -> AppResult<bool>,
+) -> AppResult<Vec<Doc>> {
     let range = Index::get(Table::UiPages, "by_workspaceId_and_installKey")?
         .eq("workspaceId", workspace)
         .eq("installKey", install_key);
@@ -447,7 +467,7 @@ pub(crate) fn install_pages(r: &Read, workspace: &str, install_key: &str) -> App
             continue;
         }
         let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
-        if resolve_page_install_key(r, workspace, &id, None, Some(&tpl), slug.as_deref(), &|_| Ok(true), &mut cache)?
+        if resolve_page_install_key(r, workspace, &id, None, Some(&tpl), slug.as_deref(), can_follow_page, &mut cache)?
             .as_deref()
             == Some(install_key)
         {
@@ -466,10 +486,10 @@ pub(crate) fn install_pages(r: &Read, workspace: &str, install_key: &str) -> App
     Ok(pages)
 }
 
-/// Legacy default custom installs (`install: null`, no stored `installKey`) whose first page was
-/// renamed before a v2 baseline snapshot, so a replica holding only the snapshot has no record of
-/// the original default slug. Matches by exact `(source: "custom", id, digest, install: null)` using
-/// the indexed legacy-template predicate.
+/// Default custom installs (`install: null`) whose first page was renamed before migration `002`
+/// backfilled `installKey` from the renamed slug or before a v2 baseline snapshot, so retrying the
+/// original default slug misses `by_workspaceId_and_installKey`. Matches by exact
+/// `(source: "custom", id, digest, install: null)` using the indexed `ix_hasTemplate_t = 1` predicate.
 fn legacy_default_custom_install_pages(
     r: &Read,
     workspace: &str,
@@ -482,7 +502,7 @@ fn legacy_default_custom_install_pages(
             .prepare_cached(
                 "select id, json_extract(doc, '$.template') from uiPages \
                  where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
-                   and ix_hasTemplate_t = 1 and ix_installKey_t = 0 \
+                   and ix_hasTemplate_t = 1 \
                  order by created asc, id asc",
             )
             .map_err(|e| AppError::Internal(e.into()))?;
@@ -493,8 +513,7 @@ fn legacy_default_custom_install_pages(
         for row in rows {
             let (id, tpl_json) = row.map_err(|e| AppError::Internal(e.into()))?;
             let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
-            if tpl.get("installKey").is_none_or(Value::is_null)
-                && tpl.get("install").is_none_or(Value::is_null)
+            if tpl.get("install").is_none_or(Value::is_null)
                 && tpl.get("source").and_then(Value::as_str) == Some("custom")
                 && tpl.get("id").and_then(Value::as_str) == Some(template_id)
                 && tpl.get("digest").and_then(Value::as_str) == Some(bundle_digest)
@@ -519,10 +538,15 @@ fn legacy_default_custom_install_pages(
 /// Every database owned by any template install in this workspace (live or archived), read atomically from
 /// `uiPages` via the indexed `ix_hasTemplate_t = 1` predicate (skipping non-template pages in SQLite before
 /// reading any document, with no 500-page cap): `database_id -> (installKey, templateRef)`.
+///
+/// Viewer-gated for legacy custom installs: never reads or exposes the slug of a page the caller `me`
+/// cannot view (falling back to the opaque `page_id` so the database still reads as template-owned).
 pub(crate) fn template_database_owners(
+    ctx: &Ctx,
     r: &Read,
-    workspace: &str,
+    me: &Doc,
 ) -> AppResult<std::collections::HashMap<String, (String, String)>> {
+    let workspace = str_of(me, "workspaceId");
     let entries: Vec<(String, Option<String>, String, Option<String>)> = {
         let mut stmt = r
             .conn()
@@ -563,7 +587,7 @@ pub(crate) fn template_database_owners(
             install_key.as_deref(),
             Some(&tpl),
             slug.as_deref(),
-            &|_| Ok(true),
+            &|target_id| Ok(page_for(ctx, r, me, target_id, Level::View).is_ok()),
             &mut cache,
         )?
         .unwrap_or(page_id);
@@ -621,7 +645,7 @@ fn replay(
     let key_matches = legacy_default_custom
         || page_install_key(w, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
     if !key_matches
-        || ["source", "digest", "projectId", "folderId"]
+        || ["source", "digest", "projectId", "folderId", "install"]
             .into_iter()
             .any(|k| record.get(k).unwrap_or(&Value::Null) != wanted.get(k).unwrap_or(&Value::Null))
     {
@@ -939,7 +963,7 @@ fn upgradable(r: &Read, pages: &[Doc], wanted: &Value, key: &str, version: f64) 
         && old_version < version
         && wanted["source"] == "builtin"
         && key_matches
-        && ["source", "projectId", "folderId"].into_iter().all(same))
+        && ["source", "projectId", "folderId", "install"].into_iter().all(same))
     .then(|| record.clone()))
 }
 

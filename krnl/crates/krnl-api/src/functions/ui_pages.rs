@@ -946,8 +946,9 @@ pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppRe
     let workspace = str_of(me, "workspaceId");
     let ac = access(ctx, r, me);
     if let Some(want) = f.install_key {
-        // Targeted lookup (index + legacy template pages only, never loading unrelated 1 MiB page specs).
-        let mut pages = super::ui_templates::install_pages(r, workspace, want)?;
+        // Targeted lookup (index + legacy template pages only, never loading unrelated 1 MiB page specs,
+        // and never confirming an unviewable first page's slug for a viewer).
+        let mut pages = super::ui_templates::install_pages_for_viewer(ctx, r, me, want)?;
         pages.reverse();
         let mut out = Vec::new();
         for p in pages {
