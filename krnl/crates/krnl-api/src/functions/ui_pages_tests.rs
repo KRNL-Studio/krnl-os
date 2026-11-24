@@ -1779,6 +1779,11 @@ fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
     assert!(got["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"), "{}", got["bindings"]);
     assert_eq!(got["template"]["id"], "burn-tracker@v2");
     assert_eq!(got["template"]["installKey"], "burn-tracker");
+    let listed = f.agent("db_list", json!({ "project": "KOB" }));
+    for id in [&expenses, &subscriptions] {
+        let entry = listed.as_array().unwrap().iter().find(|d| d["id"] == *id).unwrap();
+        assert_eq!(entry["templateInstallKey"], "burn-tracker");
+    }
 
     // v2 again, twice: a replay, nothing new.
     for _ in 0..2 {
@@ -1794,6 +1799,16 @@ fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
         f.w.call(&f.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
             .unwrap_err();
     assert_eq!(code_and_message(e).0, "conflict");
+    let standalone = f.agent("db_create", json!({ "name": "Standalone", "project": "KOB" }))["id"].clone();
+    let listed = f.agent("db_list", json!({ "project": "KOB" }));
+    assert!(listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == standalone)
+        .unwrap()
+        .get("templateInstallKey")
+        .is_none());
 }
 
 // P1-3: an upgrade never retypes a column: a type the template's version disagrees with is a conflict naming it,

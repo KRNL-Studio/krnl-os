@@ -64,6 +64,8 @@ export interface MockDatabase {
   name: string;
   /** The template ref it was made for, if a template made it. */
   ref?: string;
+  /** The immutable install key of the template install that created this database, if any. */
+  templateInstallKey?: string;
   project?: string;
   properties: MockProperty[];
   rows: MockRow[];
@@ -338,7 +340,16 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
           for (const d of template) {
             const have = [...databases.entries()].find(([, x]) => x.ref === d.ref);
             if (!have) {
-              plans.push(() => databases.set(d.id, { name: d.name, ref: d.ref, project: a.project as string | undefined, properties: d.properties.map((x) => ({ ...x })), rows: [] }));
+              plans.push(() =>
+                databases.set(d.id, {
+                  name: d.name,
+                  ref: d.ref,
+                  templateInstallKey: 'burn-tracker',
+                  project: a.project as string | undefined,
+                  properties: d.properties.map((x) => ({ ...x })),
+                  rows: [],
+                }),
+              );
               continue;
             }
             // Over an earlier version: in place. Ids kept, a person's names kept, what is new added;
@@ -397,7 +408,11 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
       }
       case 'db_list': {
         if (!projectOk(a)) return fail(404, 'not_found', `No project "${String(a.project)}"`);
-        return ok(live().filter(([, d]) => a.project === undefined || d.project === a.project).map(([id, d]) => ({ id, name: d.name, rowCount: d.rows.length })));
+        return ok(
+          live()
+            .filter(([, d]) => a.project === undefined || d.project === a.project)
+            .map(([id, d]) => ({ id, name: d.name, rowCount: d.rows.length, ...(d.templateInstallKey ? { templateInstallKey: d.templateInstallKey } : {}) })),
+        );
       }
       case 'db_create': {
         if (!projectOk(a)) return fail(404, 'not_found', `No project "${String(a.project)}"`);

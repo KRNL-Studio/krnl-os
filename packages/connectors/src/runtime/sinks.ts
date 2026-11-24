@@ -837,6 +837,7 @@ export async function resolveInstall(
   const args: Record<string, unknown> = { template: opts.template ?? BURN_TRACKER_TEMPLATE };
   if (opts.project) args.project = opts.project;
   let templateDbIds: Set<string> | null = null;
+  let wantedKey: string | null = null;
   const install = async (): Promise<{ databases?: unknown }> => {
     try {
       return await client.call<{ databases?: unknown }>('template_install', args, signal);
@@ -846,7 +847,8 @@ export async function resolveInstall(
       // by name or made. Any other conflict (an upgrade krnl-serve refused, a name taken) is not swallowed.
       const notWhole = e instanceof KrnlError && e.code === 'conflict' ? NOT_WHOLE.exec(e.message) : null;
       if (notWhole) {
-        const recovered = await survivorsOf(client, notWhole[1]!, notWhole[2]!, opts.project, signal);
+        wantedKey = notWhole[2]!;
+        const recovered = await survivorsOf(client, notWhole[1]!, wantedKey, opts.project, signal);
         templateDbIds = recovered.templateDbIds;
         return { databases: recovered.databases };
       }
@@ -901,16 +903,19 @@ export async function resolveInstall(
   const bound = { ...found, ...explicit };
   const lacking = missingTargets(bound);
   if (lacking.length) {
-    // Any database owned by a template install (live or archived) is either already in `bound` for this
-    // install or belongs to another install — never hijack it by name from `db_list`, and never bind one
-    // database to two targets (e.g. a surviving Expenses renamed "Metered Infra").
+    // Any database owned by a template install is either already bound for this install or belongs to
+    // another install: krnl-serve stamps `templateInstallKey` directly on each database row (atomic with
+    // `db_list`, no page-list cap or TOCTOU window), and `excluded` covers legacy rows without that stamp.
     const excluded = templateDbIds ?? templateOwnedIds(await listInstallPages(client, opts.project, signal));
     const listArgs: Record<string, unknown> = opts.project ? { project: opts.project } : {};
     const listed = await client.call<unknown>('db_list', listArgs, signal);
     const rows = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { databases?: unknown }).databases) ? (listed as { databases: unknown[] }).databases : [];
     for (const d of rows as Array<Record<string, unknown>>) {
       const id = typeof d.id === 'string' ? d.id.trim() : '';
-      if (!id || excluded.has(id) || Object.values(bound).includes(id)) continue;
+      if (!id || Object.values(bound).includes(id)) continue;
+      const ownerKey = typeof d.templateInstallKey === 'string' && d.templateInstallKey.trim() ? d.templateInstallKey.trim() : null;
+      if (ownerKey && ownerKey !== wantedKey) continue;
+      if (!ownerKey && excluded.has(id)) continue;
       const target = typeof d?.name === 'string' ? targetOf(d.name) : null;
       if (target && lacking.includes(target) && !bound[target]) bound[target] = id;
     }

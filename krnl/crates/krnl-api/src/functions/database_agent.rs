@@ -717,6 +717,7 @@ pub(crate) fn database_action(
                     ("rowCount", "rowCount"),
                     ("projectId", "projectId"),
                     ("folderId", "folderId"),
+                    ("templateInstallKey", "templateInstallKey"),
                 ]
                 .into_iter()
                 .filter_map(|(from, to)| d.get(from).map(|v| (to.into(), v.clone())))

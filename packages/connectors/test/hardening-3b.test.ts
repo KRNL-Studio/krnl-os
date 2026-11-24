@@ -686,4 +686,45 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
       await fresh.close();
     }
   });
+
+  it('never binds another install’s database stamped with templateInstallKey even when ui_page_list omits it (500-page cap or concurrent install)', async () => {
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      // Another install (created concurrently or hidden past ui_page_list's 500-page cap) owns db_v2_concurrent.
+      fresh.databases.set('db_v2_concurrent', {
+        name: 'Metered Infra',
+        templateInstallKey: 'burn-copy',
+        project: 'Finance',
+        properties: [{ id: 'title', name: 'Name', type: 'title' }],
+        rows: [],
+      });
+      fresh.intercept = (action) => {
+        if (action === 'template_install') {
+          return {
+            status: 200,
+            body: {
+              result: {
+                installed: false,
+                template: 'burn-tracker@v1',
+                databases: [
+                  { ref: 'db_burn_expenses', id: 'db_v1_ex', name: 'Expenses' },
+                  { ref: 'db_burn_subscriptions', id: 'db_v1_sub', name: 'Fixed Subscriptions' },
+                ],
+              },
+            },
+          };
+        }
+        // ui_page_list returns empty (simulating >500 newer pages or concurrent install right after ui_page_list).
+        if (action === 'ui_page_list') return { status: 200, body: { result: { pages: [] } } };
+        return undefined;
+      };
+      const { bindings } = await resolveInstall(clientOf(fresh), { template: 'burn-tracker@v1', project: 'Finance' });
+      expect(bindings.expenses).toBe('db_v1_ex');
+      expect(bindings.subscriptions).toBe('db_v1_sub');
+      expect(bindings.metered).not.toBe('db_v2_concurrent');
+      expect(fresh.calls.filter((c) => c.action === 'db_create')).toHaveLength(1);
+    } finally {
+      await fresh.close();
+    }
+  });
 });
