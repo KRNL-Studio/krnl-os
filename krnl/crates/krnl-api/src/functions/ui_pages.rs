@@ -829,6 +829,20 @@ pub(crate) fn update_page(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: f6
     Ok(w.get(Table::UiPages, id)?.expect("just written"))
 }
 
+/// Whether `me` is authorized to view `id` in their workspace (optionally including archived pages).
+pub(crate) fn can_view_page(ctx: &Ctx, r: &Read, me: &Doc, id: &str, include_archived: bool) -> AppResult<bool> {
+    if !is_id_of(id, Table::UiPages) {
+        return Ok(false);
+    }
+    let Some(page) = r.get(Table::UiPages, id)? else { return Ok(false) };
+    if page.get("workspaceId") != me.get("workspaceId") || (!include_archived && truthy(page.get("archived"))) {
+        return Ok(false);
+    }
+    let ac = access(ctx, r, me);
+    let Some(place) = page_place(&ac, r, me, &page)? else { return Ok(false) };
+    ac.can(&place, Feature::Docs, Level::View)
+}
+
 /// The page, if the member may reach it at `need` where it is now. One in a doc is reached as the doc is.
 pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -> AppResult<Doc> {
     let gone = || AppError::app("not_found", "No such page");
@@ -894,9 +908,12 @@ pub(crate) fn page_summary(ctx: &Ctx, r: &Read, me: &Doc, page: &Doc) -> AppResu
     }
     if let Some(t) = page.get("template").filter(|t| t.is_object()) {
         let mut view = super::ui_templates::template_view(ctx, r, me, t)?;
-        if view.get("installKey").is_none() {
-            if let Some(key) = super::ui_templates::page_install_key_for_viewer(ctx, r, me, page)? {
-                view["installKey"] = json!(key);
+        match super::ui_templates::page_install_key_for_viewer(ctx, r, me, page, truthy(page.get("archived")))? {
+            Some(key) => view["installKey"] = json!(key),
+            None => {
+                if let Some(obj) = view.as_object_mut() {
+                    obj.remove("installKey");
+                }
             }
         }
         out["template"] = view;
@@ -948,7 +965,7 @@ pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppRe
     if let Some(want) = f.install_key {
         // Targeted lookup (index + legacy template pages only, never loading unrelated 1 MiB page specs,
         // and never confirming an unviewable first page's slug for a viewer).
-        let mut pages = super::ui_templates::install_pages_for_viewer(ctx, r, me, want)?;
+        let mut pages = super::ui_templates::install_pages_for_viewer(ctx, r, me, want, f.include_archived)?;
         pages.reverse();
         let mut out = Vec::new();
         for p in pages {

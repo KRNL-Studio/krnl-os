@@ -41,8 +41,8 @@ use sha2::{Digest, Sha256};
 use super::args::{args, id_arg, optional};
 use super::databases::{create_for, NewDatabase};
 use super::ui_pages::{
-    bound_database, by_slug, create_page, page_for, place_for, save_widget, update_page, widget_meta_for, NewPage,
-    PageChange, SaveWidget,
+    bound_database, by_slug, can_view_page, create_page, page_for, place_for, save_widget, update_page,
+    widget_meta_for, NewPage, PageChange, SaveWidget,
 };
 use super::ui_spec::{is_valid_slug, rebind};
 use super::{fields, str_of, Functions, Run};
@@ -274,6 +274,19 @@ fn resolve_page_install_key(
     can_follow_page: &dyn Fn(&str) -> AppResult<bool>,
     cache: &mut std::collections::HashMap<String, Option<String>>,
 ) -> AppResult<Option<String>> {
+    // For default custom installs (`install: null` and not built-in), the install key is the first
+    // page's slug (even when backfilled onto siblings by migration `002`). Enforce `can_follow_page`
+    // before returning any stored or derived key so a restricted first page's slug never leaks.
+    if let Some(t) = template.filter(|t| t.is_object()) {
+        let is_default_custom = t.get("install").is_none_or(Value::is_null)
+            && t.get("id").and_then(Value::as_str).is_none_or(|tid| built_in(tid).is_none());
+        if is_default_custom {
+            let first_id = t.pointer("/pages/0").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(page_id);
+            if !can_follow_page(first_id)? {
+                return Ok(None);
+            }
+        }
+    }
     if let Some(s) = install_key.filter(|s| !s.is_empty()) {
         return Ok(Some(s.to_owned()));
     }
@@ -389,7 +402,13 @@ pub(crate) fn page_install_key(r: &Read, p: &Doc) -> AppResult<Option<String>> {
 
 /// The immutable install key of a `uiPages` document for a specific viewer (`page_summary`),
 /// never reading or exposing a referenced `pages[0]` the viewer cannot view.
-pub(crate) fn page_install_key_for_viewer(ctx: &Ctx, r: &Read, me: &Doc, p: &Doc) -> AppResult<Option<String>> {
+pub(crate) fn page_install_key_for_viewer(
+    ctx: &Ctx,
+    r: &Read,
+    me: &Doc,
+    p: &Doc,
+    include_archived: bool,
+) -> AppResult<Option<String>> {
     let mut cache = std::collections::HashMap::new();
     resolve_page_install_key(
         r,
@@ -398,7 +417,7 @@ pub(crate) fn page_install_key_for_viewer(ctx: &Ctx, r: &Read, me: &Doc, p: &Doc
         p.get("installKey").and_then(Value::as_str),
         p.get("template"),
         p.get("slug").and_then(Value::as_str),
-        &|first_id| Ok(page_for(ctx, r, me, first_id, Level::View).is_ok()),
+        &|first_id| can_view_page(ctx, r, me, first_id, include_archived),
         &mut cache,
     )
 }
@@ -412,10 +431,17 @@ pub(crate) fn install_pages(r: &Read, workspace: &str, install_key: &str) -> App
 }
 
 /// Viewer-scoped variant of `install_pages` for `ui_page_list(install_key: ...)`: never follows or
-/// confirms a legacy install's `pages[0]` slug unless the caller can view that first page.
-pub(crate) fn install_pages_for_viewer(ctx: &Ctx, r: &Read, me: &Doc, install_key: &str) -> AppResult<Vec<Doc>> {
+/// confirms a custom install's `pages[0]` slug unless the caller can view that first page
+/// (honoring `include_archived` so authorized viewers still find archived keyless custom installs).
+pub(crate) fn install_pages_for_viewer(
+    ctx: &Ctx,
+    r: &Read,
+    me: &Doc,
+    install_key: &str,
+    include_archived: bool,
+) -> AppResult<Vec<Doc>> {
     install_pages_with_gate(r, str_of(me, "workspaceId"), install_key, &|first_id| {
-        Ok(page_for(ctx, r, me, first_id, Level::View).is_ok())
+        can_view_page(ctx, r, me, first_id, include_archived)
     })
 }
 
@@ -429,16 +455,37 @@ fn install_pages_with_gate(
         .eq("workspaceId", workspace)
         .eq("installKey", install_key);
     let anyone = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
-    let mut pages: Vec<Doc> = r
+    let indexed: Vec<Doc> = r
         .walk(&range, Order::Asc, None)?
         .visible_take(&anyone, &|_: &krnl_core::access::Viewer, _: &Doc| true, MAX_PAGES + 1)
         .into_iter()
         .map(Visible::into_inner)
         .collect();
+    let mut cache = std::collections::HashMap::new();
+    let mut pages: Vec<Doc> = Vec::with_capacity(indexed.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for p in indexed {
+        let id = str_of(&p, "_id").to_owned();
+        seen.insert(id.clone());
+        if resolve_page_install_key(
+            r,
+            workspace,
+            &id,
+            p.get("installKey").and_then(Value::as_str),
+            p.get("template"),
+            p.get("slug").and_then(Value::as_str),
+            can_follow_page,
+            &mut cache,
+        )?
+        .as_deref()
+            == Some(install_key)
+        {
+            pages.push(p);
+        }
+    }
     if pages.len() > MAX_PAGES {
         return Ok(pages);
     }
-    let mut seen: HashSet<String> = pages.iter().map(|p| str_of(p, "_id").to_owned()).collect();
     let legacy_rows: Vec<(String, String, Option<String>)> = {
         let mut stmt = r
             .conn()
@@ -460,7 +507,6 @@ fn install_pages_with_gate(
         }
         collected
     };
-    let mut cache = std::collections::HashMap::new();
     let mut legacy_ids = Vec::new();
     for (id, tpl_json, slug) in legacy_rows {
         if seen.contains(&id) {
@@ -486,13 +532,15 @@ fn install_pages_with_gate(
     Ok(pages)
 }
 
-/// Default custom installs (`install: null`) whose first page was renamed before migration `002`
-/// backfilled `installKey` from the renamed slug or before a v2 baseline snapshot, so retrying the
-/// original default slug misses `by_workspaceId_and_installKey`. Matches by exact
-/// `(source: "custom", id, digest, install: null)` using the indexed `ix_hasTemplate_t = 1` predicate.
-fn legacy_default_custom_install_pages(
+/// Default installs (`install: null`, both built-in and custom) whose first page was renamed before
+/// migration `002` backfilled `installKey` from the renamed slug or before a v2 baseline snapshot,
+/// so retrying or upgrading the default install misses `by_workspaceId_and_installKey`. Matches via
+/// the indexed `ix_hasTemplate_t = 1` predicate.
+fn legacy_default_install_pages(
     r: &Read,
     workspace: &str,
+    source: &str,
+    template_key: &str,
     template_id: &str,
     bundle_digest: &str,
 ) -> AppResult<Vec<Doc>> {
@@ -513,11 +561,21 @@ fn legacy_default_custom_install_pages(
         for row in rows {
             let (id, tpl_json) = row.map_err(|e| AppError::Internal(e.into()))?;
             let Ok(tpl) = serde_json::from_str::<Value>(&tpl_json) else { continue };
-            if tpl.get("install").is_none_or(Value::is_null)
-                && tpl.get("source").and_then(Value::as_str) == Some("custom")
-                && tpl.get("id").and_then(Value::as_str) == Some(template_id)
-                && tpl.get("digest").and_then(Value::as_str) == Some(bundle_digest)
+            if !tpl.get("install").is_none_or(Value::is_null)
+                || tpl.get("source").and_then(Value::as_str) != Some(source)
             {
+                continue;
+            }
+            let matches = if source == "builtin" {
+                tpl.get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.split_once("@v"))
+                    .is_some_and(|(old_key, _)| old_key == template_key)
+            } else {
+                tpl.get("id").and_then(Value::as_str) == Some(template_id)
+                    && tpl.get("digest").and_then(Value::as_str) == Some(bundle_digest)
+            };
+            if matches {
                 out.push(id);
                 if out.len() > MAX_PAGES {
                     break;
@@ -587,7 +645,7 @@ pub(crate) fn template_database_owners(
             install_key.as_deref(),
             Some(&tpl),
             slug.as_deref(),
-            &|target_id| Ok(page_for(ctx, r, me, target_id, Level::View).is_ok()),
+            &|target_id| can_view_page(ctx, r, me, target_id, true),
             &mut cache,
         )?
         .unwrap_or(page_id);
@@ -724,19 +782,24 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, mut a: Install) -> AppResu
     // install, whole, or a conflict. A page of another kind with the slug is the name taken.
     let earlier = install_pages(w, &workspace, &first_slug)?;
     if !earlier.is_empty() {
-        if let Some(from) = upgradable(w, &earlier, &record, key, version)? {
+        if let Some(from) = upgradable(w, &earlier, &record, key, version, false)? {
             return upgrade(ctx, w, me, &earlier, record, &bundle, &from, &first_slug, &a, install_name);
         }
         return replay(ctx, w, me, &earlier, &record, &first_slug, false);
     }
-    if install_name.is_none() && source == "custom" {
-        let legacy_default = legacy_default_custom_install_pages(
+    if install_name.is_none() {
+        let legacy_default = legacy_default_install_pages(
             w,
             &workspace,
+            source,
+            key,
             &template_id,
             record["digest"].as_str().unwrap_or_default(),
         )?;
         if !legacy_default.is_empty() {
+            if let Some(from) = upgradable(w, &legacy_default, &record, key, version, true)? {
+                return upgrade(ctx, w, me, &legacy_default, record, &bundle, &from, &first_slug, &a, install_name);
+            }
             return replay(ctx, w, me, &legacy_default, &record, &first_slug, true);
         }
     }
@@ -948,7 +1011,14 @@ fn remap_properties(value: &mut Value, database: Option<&str>, props: &PropertyM
 
 /// The template an install was made from, when the one asked for is a later version of it, built in, for the
 /// same place: `(key@vN, the earlier record)`. Anything else is for `replay` to answer.
-fn upgradable(r: &Read, pages: &[Doc], wanted: &Value, key: &str, version: f64) -> AppResult<Option<Value>> {
+fn upgradable(
+    r: &Read,
+    pages: &[Doc],
+    wanted: &Value,
+    key: &str,
+    version: f64,
+    legacy_default: bool,
+) -> AppResult<Option<Value>> {
     let Some((page, record)) = pages.iter().find_map(|p| p.get("template").filter(|t| t.is_object()).map(|t| (p, t)))
     else {
         return Ok(None);
@@ -958,7 +1028,8 @@ fn upgradable(r: &Read, pages: &[Doc], wanted: &Value, key: &str, version: f64) 
     };
     let Ok(old_version) = old_version.parse::<f64>() else { return Ok(None) };
     let same = |k: &str| record.get(k).unwrap_or(&Value::Null) == wanted.get(k).unwrap_or(&Value::Null);
-    let key_matches = page_install_key(r, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
+    let key_matches =
+        legacy_default || page_install_key(r, page)?.as_deref() == wanted.get("installKey").and_then(Value::as_str);
     Ok((old_key == key
         && old_version < version
         && wanted["source"] == "builtin"

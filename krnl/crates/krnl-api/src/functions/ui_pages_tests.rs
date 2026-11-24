@@ -1996,6 +1996,35 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
     assert_eq!(replay["installed"], false);
 }
 
+// Round 15 P1-2: a pre-002 `burn-tracker@v1` install whose page was renamed to `renamed-burn` before
+// migration `002` backfilled `installKey = "renamed-burn"` still upgrades in place to `burn-tracker@v2`
+// (and replays on retry) without colliding with `burn-runway-gauge`.
+#[test]
+fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
+    let f = Fixture::new("ui-template-renamed-pre002-burn");
+    let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let page = v1["pages"][0]["id"].as_str().unwrap().to_owned();
+    let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
+    f.agent("ui_page_update", json!({ "page": page, "expected_version": 1, "slug": "renamed-burn" }));
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'renamed-burn', '$.template.installKey', 'renamed-burn') where id = ?1",
+                [&page],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
+    assert_eq!(up["pages"][0]["id"], page);
+    assert_eq!(by_ref(&up, "db_burn_expenses")["id"], expenses);
+    let replay = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(replay["installed"], false);
+    assert_eq!(replay["pages"][0]["id"], page);
+}
+
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2
 // `Baseline` snapshot (without decoding sibling `spec` ops), and a replica holding ONLY the
 // post-rename baseline snapshot still replays the original custom bundle without duplicating it.
@@ -2159,7 +2188,7 @@ fn legacy_install_key_never_leaks_unviewable_or_cross_workspace_first_page_slug(
     let p0 = first["pages"][0]["id"].as_str().unwrap().to_owned();
     let p1 = first["pages"][1]["id"].as_str().unwrap().to_owned();
     let deals = first["databases"][0]["id"].as_str().unwrap().to_owned();
-    // Move `p0` into a restricted folder only the owner can see, and strip stored install keys on pages and DB.
+    // Move `p0` into a restricted folder only the owner can see.
     let secret_folder =
         f.w.ui("folders:create", json!({ "projectId": f.p, "name": "Executive" })).as_str().unwrap().to_owned();
     f.w.app
@@ -2167,31 +2196,9 @@ fn legacy_install_key_never_leaks_unviewable_or_cross_workspace_first_page_slug(
         .write(|w| {
             w.patch(Table::Folders, &secret_folder, super::fields(json!({ "restrictedTo": [f.s.owner] })))?;
             w.patch(Table::UiPages, &p0, super::fields(json!({ "folderId": secret_folder })))?;
-            w.conn().execute(
-                "update uiPages set doc = json_remove(doc, '$.installKey', '$.template.installKey') where id in (?1, ?2)",
-                (&p0, &p1),
-            )?;
-            w.conn().execute(
-                "update databases set doc = json_remove(doc, '$.templateInstallKey', '$.templateRef') where id = ?1",
-                [&deals],
-            )?;
             Ok(())
         })
         .unwrap();
-    // Owner can view `p0` and sees `installKey: "secret-sales"` on `p1`.
-    let owner_p1 = f.w.ui("uiPages:get", json!({ "pageId": p1 }));
-    assert_eq!(owner_p1["template"]["installKey"], "secret-sales");
-    // Priya can view `p1` (in project KOB) and `deals` DB, but NOT `p0` (in Executive folder):
-    // 1. `uiPages:get` on `p1` MUST NOT leak `"secret-sales"`.
-    let priya_p1 = f.w.ui_as(&f.priya, "uiPages:get", json!({ "pageId": p1 })).unwrap();
-    assert!(
-        priya_p1["template"].get("installKey").is_none(),
-        "must not leak restricted first page slug to Priya: {}",
-        priya_p1["template"]
-    );
-    // 2. Round 14 P1-2: an agent acting for Priya (`createdBy: f.pm`) calling `ui_page_list(install_key: "secret-sales")`
-    // MUST NOT confirm the secret key via sibling `p1`, and `db_list` MUST NOT expose `"secret-sales"` as
-    // `templateInstallKey` on `deals` (while still keeping an opaque non-empty `templateInstallKey`).
     let agent_room = f.w.ui(
         "rooms:createCode",
         json!({
@@ -2213,24 +2220,67 @@ fn legacy_install_key_never_leaks_unviewable_or_cross_workspace_first_page_slug(
             "agent": { "runtime": "local", "keyId": priya_key_id, "createdBy": f.pm }
         }),
     );
-    let priya_list = f.w.ok(
-        &priya_key,
-        "priya-reader",
-        "ui_page_list",
-        json!({ "project": "KOB", "include_archived": true, "install_key": "secret-sales" }),
-    );
-    assert!(
-        priya_list["pages"].as_array().unwrap().is_empty(),
-        "ui_page_list must not confirm restricted first-page slug via sibling: {priya_list}"
-    );
-    // Sanity check: Priya's agent CAN see `p1` when listing without `install_key`.
-    let priya_all = f.w.ok(&priya_key, "priya-reader", "ui_page_list", json!({ "project": "KOB" }));
-    assert_eq!(priya_all["pages"].as_array().unwrap().len(), 1);
-    assert_eq!(priya_all["pages"][0]["_id"], p1);
-    let priya_dbs = f.w.ok(&priya_key, "priya-reader", "db_list", json!({ "project": "KOB" }));
-    let priya_deal = priya_dbs.as_array().unwrap().iter().find(|d| d["id"] == deals).unwrap();
-    assert_ne!(priya_deal.get("templateInstallKey"), Some(&json!("secret-sales")));
-    assert!(priya_deal.get("templateInstallKey").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+
+    // Round 15 P1-1: check BOTH with migration-002 / stored `installKey` + `templateInstallKey` intact
+    // AND after stripping them (keyless rematerialized case): Priya MUST NOT see `"secret-sales"` on
+    // any of `uiPages:get`, `ui_page_list(install_key: "secret-sales")`, or `db_list`.
+    for strip_keys in [false, true] {
+        if strip_keys {
+            f.w.app
+                .store
+                .write(|w| {
+                    w.conn().execute(
+                        "update uiPages set doc = json_remove(doc, '$.installKey', '$.template.installKey') where id in (?1, ?2)",
+                        (&p0, &p1),
+                    )?;
+                    w.conn().execute(
+                        "update databases set doc = json_remove(doc, '$.templateInstallKey', '$.templateRef') where id = ?1",
+                        [&deals],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let owner_p1 = f.w.ui("uiPages:get", json!({ "pageId": p1 }));
+        assert_eq!(owner_p1["template"]["installKey"], "secret-sales");
+        let priya_p1 = f.w.ui_as(&f.priya, "uiPages:get", json!({ "pageId": p1 })).unwrap();
+        assert!(
+            priya_p1["template"].get("installKey").is_none(),
+            "must not leak restricted first page slug to Priya (strip={strip_keys}): {}",
+            priya_p1["template"]
+        );
+        let priya_list = f.w.ok(
+            &priya_key,
+            "priya-reader",
+            "ui_page_list",
+            json!({ "project": "KOB", "include_archived": true, "install_key": "secret-sales" }),
+        );
+        assert!(
+            priya_list["pages"].as_array().unwrap().is_empty(),
+            "ui_page_list must not confirm restricted first-page slug via sibling (strip={strip_keys}): {priya_list}"
+        );
+        let priya_all = f.w.ok(&priya_key, "priya-reader", "ui_page_list", json!({ "project": "KOB" }));
+        assert_eq!(priya_all["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(priya_all["pages"][0]["_id"], p1);
+        let priya_dbs = f.w.ok(&priya_key, "priya-reader", "db_list", json!({ "project": "KOB" }));
+        let priya_deal = priya_dbs.as_array().unwrap().iter().find(|d| d["id"] == deals).unwrap();
+        assert_ne!(priya_deal.get("templateInstallKey"), Some(&json!("secret-sales")));
+        assert!(priya_deal.get("templateInstallKey").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+    }
+
+    // Round 15 P2-1: archiving a keyless custom install's first page (in a project the viewer CAN see)
+    // still lets that authorized viewer find it via `ui_page_list(include_archived: true, install_key: "secret-sales")`.
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute("update uiPages set doc = json_remove(doc, '$.folderId') where id = ?1", [&p0])?;
+            Ok(())
+        })
+        .unwrap();
+    f.w.ui("uiPages:remove", json!({ "pageId": p0 }));
+    let owner_archived =
+        f.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "secret-sales" }));
+    assert_eq!(owner_archived["pages"].as_array().unwrap().len(), 2);
     // Cross-workspace `template.pages[0]` forgery is never followed even for the owner.
     let other_ws = f.w.studio("Other");
     let other_page = f

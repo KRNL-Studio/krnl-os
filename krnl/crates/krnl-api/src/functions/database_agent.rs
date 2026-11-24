@@ -725,7 +725,7 @@ pub(crate) fn database_action(
                 .filter_map(|(from, to)| d.get(from).map(|v| (to.into(), v.clone())))
                 .collect();
                 if let Some((key, r)) = d.get("_id").and_then(Value::as_str).and_then(|id| template_owners.get(id)) {
-                    item.entry("templateInstallKey").or_insert_with(|| json!(key));
+                    item.insert("templateInstallKey".into(), json!(key));
                     item.entry("templateRef").or_insert_with(|| json!(r));
                 }
                 out.push(json!(item));
