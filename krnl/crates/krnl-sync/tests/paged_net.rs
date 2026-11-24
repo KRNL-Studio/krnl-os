@@ -126,8 +126,39 @@ struct Pair {
     a_admission: Arc<Admission>,
 }
 
+fn db_dir(device: &Device) -> std::path::PathBuf {
+    // On Linux CI guests, /tmp lives on ext4-over-qcow2 where hundreds of fsynced SQLCipher
+    // transactions in a single 128-item round can exceed the 30s ROUND deadline. Put the
+    // ephemeral test DB in /dev/shm when available while preserving real file reopen semantics.
+    #[cfg(target_os = "linux")]
+    {
+        let shm = std::path::Path::new("/dev/shm");
+        if shm.is_dir() {
+            if let Some(leaf) = device.dir.file_name() {
+                let dir = shm.join(leaf);
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    return dir;
+                }
+            }
+        }
+    }
+    device.dir.clone()
+}
+
 fn db(device: &Device) -> Arc<SyncDb> {
-    Arc::new(SyncDb::open(&device.dir.join("paged.db"), &device.device.sync_database_key()).unwrap())
+    Arc::new(SyncDb::open(&db_dir(device).join("paged.db"), &device.device.sync_database_key()).unwrap())
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        for device in [&self.a, &self.b] {
+            let dir = db_dir(device);
+            if dir != device.dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
 }
 
 impl Pair {
