@@ -468,4 +468,21 @@ describe('switching homes', () => {
     expect(seen.length).toBeGreaterThan(0);
     await remote.close();
   });
+
+  test('settled native fetches detach abort listeners and send zero late cancels on close (R3 #5)', async () => {
+    const native = nativeWithVps(() => 'ok');
+    const transport = nativeTransport(VPS, native);
+    const controller = new AbortController();
+    for (let i = 0; i < 64; i++) {
+      const res = await transport.fetch('/api/rpc', {
+        method: 'POST',
+        body: JSON.stringify({ calls: [{ kind: 'query', path: 'items:list', args: {} }] }),
+        signal: controller.signal,
+      });
+      expect(res.ok).toBe(true);
+    }
+    controller.abort();
+    await settle();
+    expect(native.calls.filter((c) => c.command === 'remote_home_cancel')).toHaveLength(0);
+  });
 });

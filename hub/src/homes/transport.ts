@@ -118,27 +118,27 @@ export function nativeTransport(home: WorkspaceHome, bridge: NativeBridge): Home
         body: bytes ? toBase64(bytes) : null,
       });
       const cancel = () => void bridge.invoke('remote_home_cancel', { page: PAGE_ID, request }).catch(() => {});
+      let onAbort: (() => void) | null = null;
       let answer: NativeAnswer;
       try {
         answer = await (signal
           ? Promise.race([
               sent,
-              new Promise<never>((_, reject) =>
-                signal.addEventListener(
-                  'abort',
-                  () => {
-                    cancel();
-                    reject(aborted(signal));
-                  },
-                  { once: true },
-                ),
-              ),
+              new Promise<never>((_, reject) => {
+                onAbort = () => {
+                  cancel();
+                  reject(aborted(signal));
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+              }),
             ])
           : sent);
       } catch (e) {
         if (e instanceof DOMException || (signal?.aborted && e === signal.reason)) throw e;
         // As fetch does for a request that never got an answer.
         throw new TypeError(nativeError(e));
+      } finally {
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       }
       if (signal?.aborted) throw aborted(signal);
       const empty = answer.status === 204 || answer.status === 304 || method === 'HEAD';

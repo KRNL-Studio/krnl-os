@@ -432,12 +432,18 @@ struct Socket {
     slot: Mutex<Option<Slot>>,
 }
 
+/// How long an unmatched early cancel is remembered before expiring.
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(10);
+/// Maximum unmatched early cancels retained across all pages (oldest evicted; never blocks active calls).
+const MAX_EARLY_CANCELS: usize = 256;
+
 /// An HTTP call a page has in flight. The page cancels it when its home closes (`remote_home_cancel`), and
 /// forgetting the home or the page going cancels it too: whatever of it has not been sent by then never is.
 struct Flight {
     auth_ref: String,
     /// A cancel that arrived before its call: the call, when it comes, is refused at once.
     early: bool,
+    created_at: std::time::Instant,
     cancelled: AtomicBool,
     wake: Notify,
 }
@@ -447,6 +453,7 @@ impl Flight {
         Arc::new(Flight {
             auth_ref: auth_ref.to_owned(),
             early,
+            created_at: std::time::Instant::now(),
             cancelled: AtomicBool::new(early),
             wake: Notify::new(),
         })
@@ -782,6 +789,7 @@ impl RemoteHomes {
     fn begin(&self, owner: &Owner, request: &str, auth_ref: &str) -> Result<InFlight<'_>, String> {
         let key = (owner.window.clone(), owner.page.clone(), request.to_owned());
         let mut flights = self.flights.lock().unwrap();
+        flights.retain(|_, f| !f.early || f.created_at.elapsed() < EARLY_CANCEL_TTL);
         match flights.get(&key) {
             // The cancel overtook the call: it ends before it starts.
             Some(f) if f.early => {
@@ -789,7 +797,9 @@ impl RemoteHomes {
                 return Err(CANCELLED.into());
             }
             Some(_) => return Err("This request id is already in use.".into()),
-            None if flights.len() >= MAX_FLIGHTS => return Err("Too many requests to remote homes are waiting.".into()),
+            None if flights.values().filter(|f| !f.early).count() >= MAX_FLIGHTS => {
+                return Err("Too many requests to remote homes are waiting.".into());
+            }
             None => {}
         }
         let flight = Flight::new(auth_ref, false);
@@ -797,20 +807,32 @@ impl RemoteHomes {
         Ok(InFlight { flights: &self.flights, key, flight })
     }
 
-    /// Cancel `owner`'s call `request`. A cancel for a call not seen yet is kept, so the call is refused
-    /// when it arrives; one for a call that has ended changes nothing.
+    /// Cancel `owner`'s call `request`. A cancel for a call not seen yet is kept briefly (bounded by
+    /// `EARLY_CANCEL_TTL` and `MAX_EARLY_CANCELS`), so the call is refused when it arrives; unmatched
+    /// cancels expire and never consume active-request admission slots.
     pub fn cancel(&self, owner: &Owner, request: &str) {
         if !plain_id(request) {
             return;
         }
         let key = (owner.window.clone(), owner.page.clone(), request.to_owned());
         let mut flights = self.flights.lock().unwrap();
+        flights.retain(|_, f| !f.early || f.created_at.elapsed() < EARLY_CANCEL_TTL);
         match flights.get(&key) {
             Some(flight) => flight.cancel(),
-            None if flights.len() < MAX_FLIGHTS => {
+            None => {
+                let early_count = flights.values().filter(|f| f.early).count();
+                if early_count >= MAX_EARLY_CANCELS {
+                    if let Some(oldest) = flights
+                        .iter()
+                        .filter(|(_, f)| f.early)
+                        .min_by_key(|(_, f)| f.created_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        flights.remove(&oldest);
+                    }
+                }
                 flights.insert(key, Flight::new("", true));
             }
-            None => {}
         }
     }
 

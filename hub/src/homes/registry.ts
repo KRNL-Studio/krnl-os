@@ -8,7 +8,6 @@
    (sessionStorage): opening a home in one window leaves the others where they are, and a new window opens
    the home last chosen in any window. */
 import { normalizeEndpoint } from './endpoint';
-import { restoreDesktopPlace } from '@/lib/desktopNavigation';
 import { HISTORY_HOME, LOCAL_HOME_ID, type HomeAuthMode, type HostType, type WorkspaceHome } from './types';
 
 export const HOMES_KEY = 'krnl.homes.v1';
@@ -120,7 +119,6 @@ const WORKOS_UNAVAILABLE = 'WorkOS sign-in is not available in the desktop app y
 function leaveRemovedHome() {
   try {
     window.history.replaceState({ ...(window.history.state as object | null), [HISTORY_HOME]: LOCAL_HOME_ID }, '', '/');
-    restoreDesktopPlace(LOCAL_HOME_ID);
   } catch {
     /* a page with no history */
   }

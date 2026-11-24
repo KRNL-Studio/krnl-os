@@ -821,3 +821,16 @@ async fn forgetting_names_the_address_too() {
     homes.forget(REF, HOME).await.unwrap();
     assert!(fake.0.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn unmatched_early_cancels_are_bounded_and_never_exhaust_request_slots() {
+    let (_, homes) = homes();
+    let caller = owner("main-1", "page_00000001");
+    for i in 0..1_500 {
+        homes.cancel(&caller, &format!("req_{i:06}"));
+    }
+    assert!(homes.flight_count() <= MAX_EARLY_CANCELS);
+    // Active request admission still works despite 1,500 unmatched cancels.
+    let guard = homes.begin(&caller, "req_fresh_01", REF).expect("early cancels must not block active calls");
+    drop(guard);
+}
