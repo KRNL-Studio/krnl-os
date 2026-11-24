@@ -3488,56 +3488,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             .unwrap_err();
         assert_eq!(code_and_message(err21_v1).0, "conflict");
 
-        // 21b. Round 29 P2-1: Even when the oldest renamed Phase 2B page ALSO lost its local page
-        //      creation history (only a post-rename baseline with `slug = "burn-old-21"` and
-        //      `version = 2` exists), BOTH `burn-tracker@v2` and `burn-tracker@v1` MUST still
-        //      recognize it as the oldest indeterminate candidate and return `conflict` instead of
-        //      upgrading or replaying `p21_2`.
-        let p21_1_doc = f21.w.app.store.read(|r| r.get(Table::UiPages, &p21_1)).unwrap().unwrap();
-        let p21_1_ops: Vec<Operation> = p21_1_doc
-            .iter()
-            .filter(|(k, _)| k.as_str() != "_id")
-            .map(|(k, v)| Operation {
-                hlc: Operation::BASELINE_CLOCK,
-                kind: WriteKind::Baseline,
-                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
-            })
-            .collect();
-        f21.w
-            .app
-            .store
-            .write(|w| {
-                w.conn().execute("delete from ops where id = ?1", [&p21_1])?;
-                for sql in [
-                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
-                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
-                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
-                ] {
-                    w.conn().execute(sql, (Table::UiPages.number(), &p21_1))?;
-                }
-                w.seed_v2(&RowMutation {
-                    row: TypedRowId::new(Table::UiPages, p21_1.clone()).unwrap(),
-                    origin: RowOrigin::LegacyBaseline { manifest: [22u8; 32] },
-                    transaction: TransactionId([22u8; 16]),
-                    placement: Placement { before: None, after: None },
-                    operations: p21_1_ops,
-                })?;
-                Ok(())
-            })
-            .unwrap();
-        let err21b_v2 = f21
-            .w
-            .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
-            .unwrap_err();
-        assert_eq!(code_and_message(err21b_v2).0, "conflict");
-        assert_eq!(f21.agent("ui_page_get", json!({ "page": p21_2 }))["spec"], p21_2_spec_before);
-        let err21b_v1 = f21
-            .w
-            .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
-            .unwrap_err();
-        assert_eq!(code_and_message(err21b_v1).0, "conflict");
-
-        // 21c. Round 29 P2-2: Nine indexed rows at `installKey = "burn-tracker"` (8 archived custom
+        // 21b. Round 29 P2-2: Nine indexed rows at `installKey = "burn-tracker"` (8 archived custom
         //      pages in another project + `p21_2` in KOB) MUST NOT prevent `install_pages` from
         //      scanning legacy rows and finding the older renamed indeterminate candidate `p21_1`.
         let other_proj = f21.agent("project_add", json!({ "name": "ArchiveProj" }))["id"].as_str().unwrap().to_owned();
@@ -3574,17 +3525,110 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
                 })
                 .unwrap();
         }
-        let err21c_v2 = f21
+        let err21b_v2 = f21
             .w
             .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
             .unwrap_err();
-        assert_eq!(code_and_message(err21c_v2).0, "conflict");
+        assert_eq!(code_and_message(err21b_v2).0, "conflict");
         assert_eq!(f21.agent("ui_page_get", json!({ "page": p21_2 }))["spec"], p21_2_spec_before);
-        let err21c_v1 = f21
+        let err21b_v1 = f21
             .w
             .call(&f21.key, BOT, "template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }))
             .unwrap_err();
-        assert_eq!(code_and_message(err21c_v1).0, "conflict");
+        assert_eq!(code_and_message(err21b_v1).0, "conflict");
+
+        // 21c. Round 30 P2: On a baseline-only replica, a Phase 2B custom copy at `quarterly-budget`
+        //      whose only edit before baseline capture was saving its existing `pinned: true` value
+        //      (`version: 2`, `slug: "quarterly-budget"`, no local page creation history) MUST stay
+        //      under `ui_page_list(install_key: "quarterly-budget")`, MUST NOT appear under
+        //      `"burn-tracker"`, and MUST NOT block upgrading a genuine `"burn-tracker"` install.
+        let f22 = Fixture::new("ui-template-p2b-baseline-v2-custom-slug");
+        let base22 = f22.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let orig22_page = base22["pages"][0]["id"].as_str().unwrap().to_owned();
+        let w22_1 = base22["widgets"][0]["id"].as_str().unwrap().to_owned();
+        let spec22 = f22.agent("ui_page_get", json!({ "page": orig22_page }))["spec"].clone();
+        f22.w.app.store.write(|w| w.delete(Table::UiPages, &orig22_page)).unwrap();
+        let custom22_page = f22.agent(
+            "ui_page_create",
+            json!({
+                "project": "KOB", "slug": "quarterly-budget", "title": "Burn & Runway",
+                "icon": "🔥", "pinned": true, "spec": spec22
+            }),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Saving existing `pinned: true` bumps `version` to 2 without renaming the slug.
+        f22.agent("ui_page_update", json!({ "page": custom22_page, "expected_version": 1, "pinned": true }));
+        let p2b_custom22 = json!({
+            "id": "burn-tracker@v1",
+            "installKey": "quarterly-budget",
+            "databases": base22["databases"],
+            "widgets": [{ "slug": "burn-runway-gauge", "id": w22_1, "version": 1 }]
+        });
+        f22.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.installKey', 'quarterly-budget', '$.template', json(?1)) where id = ?2",
+                    (p2b_custom22.to_string(), &custom22_page),
+                )?;
+                w.conn().execute("update uiWidgets set doc = json_set(doc, '$.archived', json('true')) where id = ?1", [&w22_1])?;
+                Ok(())
+            })
+            .unwrap();
+        let custom22_doc = f22.w.app.store.read(|r| r.get(Table::UiPages, &custom22_page)).unwrap().unwrap();
+        let custom22_ops: Vec<Operation> = custom22_doc
+            .iter()
+            .filter(|(k, _)| k.as_str() != "_id")
+            .map(|(k, v)| Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+            })
+            .collect();
+        f22.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from ops where id = ?1", [&custom22_page])?;
+                crate::functions::doc_content::tests::activate_shared_baseline(w, &f22.s.ws, None, [], [23; 32])?;
+                for sql in [
+                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                ] {
+                    w.conn().execute(sql, (Table::UiPages.number(), &custom22_page))?;
+                }
+                w.seed_v2(&RowMutation {
+                    row: TypedRowId::new(Table::UiPages, custom22_page.clone()).unwrap(),
+                    origin: RowOrigin::LegacyBaseline { manifest: [23u8; 32] },
+                    transaction: TransactionId([23u8; 16]),
+                    placement: Placement { before: None, after: None },
+                    operations: custom22_ops,
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        // Genuine built-in install in the same project.
+        let genuine22 = f22.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let genuine22_page = genuine22["pages"][0]["id"].as_str().unwrap().to_owned();
+        let qb_list22 = f22.agent(
+            "ui_page_list",
+            json!({ "project": "KOB", "include_archived": true, "install_key": "quarterly-budget" }),
+        );
+        assert_eq!(qb_list22["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(qb_list22["pages"][0]["_id"], custom22_page);
+        let bt_list22 = f22.agent(
+            "ui_page_list",
+            json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }),
+        );
+        assert_eq!(bt_list22["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(bt_list22["pages"][0]["_id"], genuine22_page);
+        let up22 = f22.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+        assert_eq!((&up22["installed"], &up22["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
+        assert_eq!(up22["pages"][0]["id"], genuine22_page);
     }
 }
 

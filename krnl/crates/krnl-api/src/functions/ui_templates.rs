@@ -569,7 +569,6 @@ fn phase2b_builtin_install(
     let actual_title = init_or_live("title")?;
     let actual_icon = init_or_live("icon")?;
     let actual_pinned = init_or_live("pinned")?;
-    let page_edited = init_or_live("version")?.and_then(|v| v.as_f64()).is_some_and(|v| v > 1.0);
     let created_slug = r.created_initial_field(Table::UiPages, page_id, "slug").map_err(AppError::Internal)?;
     let fallback_slug = if created_slug.is_none() { init_or_live("slug")? } else { None };
     let page_matches = want_pages.iter().enumerate().any(|(i, wp)| {
@@ -599,7 +598,7 @@ fn phase2b_builtin_install(
         };
         if let Some(orig_slug) = &created_slug {
             orig_slug.as_ref().and_then(Value::as_str) == Some(expected_slug.as_str())
-        } else if strict || (inferred_install.is_none() && !page_edited) {
+        } else if strict || inferred_install.is_none() {
             fallback_slug.as_ref().and_then(Value::as_str) == Some(expected_slug.as_str())
         } else {
             true
