@@ -718,6 +718,7 @@ pub(crate) fn database_action(
                     ("projectId", "projectId"),
                     ("folderId", "folderId"),
                     ("templateInstallKey", "templateInstallKey"),
+                    ("templateRef", "templateRef"),
                 ]
                 .into_iter()
                 .filter_map(|(from, to)| d.get(from).map(|v| (to.into(), v.clone())))

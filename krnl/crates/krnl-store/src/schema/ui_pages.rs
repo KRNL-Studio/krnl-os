@@ -65,6 +65,34 @@ pub(super) static SCHEMA: Schema = Schema {
             " (select json_extract(p.doc, '$.slug') from uiPages p where p.id = json_extract(uiPages.doc, '$.template.pages[0]')),",
             " json_extract(doc, '$.slug')) is not null;\n",
         ),
+    }, Migration {
+        name: "uiPages/003-database-template-ownership",
+        sql: concat!(
+            // Stamp pre-existing template-owned databases directly on `databases` with the install's
+            // immutable `templateInstallKey` and `templateRef` so `db_list` reports ownership atomically
+            // with no page-listing cap.
+            "update databases set doc = json_set(doc,",
+            " '$.templateInstallKey', coalesce(json_extract(doc, '$.templateInstallKey'),",
+            " (select coalesce(json_extract(p.doc, '$.installKey'), json_extract(p.doc, '$.template.installKey'))",
+            " from uiPages p, json_each(p.doc, '$.template.databases') d",
+            " where json_type(p.doc, '$.template.databases') = 'array'",
+            " and json_extract(d.value, '$.id') = databases.id",
+            " and coalesce(json_extract(p.doc, '$.installKey'), json_extract(p.doc, '$.template.installKey')) is not null",
+            " order by p.created asc, p.id asc limit 1)),",
+            " '$.templateRef', coalesce(json_extract(doc, '$.templateRef'),",
+            " (select json_extract(d.value, '$.ref')",
+            " from uiPages p, json_each(p.doc, '$.template.databases') d",
+            " where json_type(p.doc, '$.template.databases') = 'array'",
+            " and json_extract(d.value, '$.id') = databases.id",
+            " and json_type(d.value, '$.ref') = 'text'",
+            " order by p.created asc, p.id asc limit 1)))",
+            " where exists (select 1 from uiPages p, json_each(p.doc, '$.template.databases') d",
+            " where json_type(p.doc, '$.template.databases') = 'array'",
+            " and json_extract(d.value, '$.id') = databases.id",
+            " and coalesce(json_extract(p.doc, '$.installKey'), json_extract(p.doc, '$.template.installKey')) is not null",
+            " and json_type(d.value, '$.ref') = 'text')",
+            " and (json_type(doc, '$.templateInstallKey') is null or json_type(doc, '$.templateRef') is null);\n",
+        ),
     }],
     indexes: &[
         Index::new(Table::UiPages, "by_workspaceId", &["workspaceId"]),
@@ -239,6 +267,59 @@ mod tests {
                 let (_, none) = r.get_without(Table::UiWidgets, &id, "title")?.unwrap();
                 assert_eq!(none, 0);
                 assert!(r.get_without(Table::UiWidgets, &new_id(Table::UiWidgets), "htmlBundle")?.is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn database_template_ownership_backfill_stamps_existing_databases() {
+        let path = temp_db("ui-pages-003-db-ownership");
+        let key = [7u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        let ws = new_id(Table::Workspaces);
+        let (tpl_db, standalone_db) = store
+            .write(|w| {
+                let tpl_db = w.insert(
+                    Table::Databases,
+                    json!({ "workspaceId": ws, "name": "Metered Infra" }).as_object().unwrap().clone(),
+                )?;
+                let standalone_db = w.insert(
+                    Table::Databases,
+                    json!({ "workspaceId": ws, "name": "Standalone" }).as_object().unwrap().clone(),
+                )?;
+                w.insert(
+                    Table::UiPages,
+                    json!({
+                        "workspaceId": ws,
+                        "slug": "burn-copy",
+                        "installKey": "burn-copy",
+                        "template": {
+                            "id": "burn-tracker@v2",
+                            "installKey": "burn-copy",
+                            "databases": [{ "ref": "db_burn_metered", "id": tpl_db }]
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )?;
+                // Simulate a store opened before uiPages/003 ran.
+                w.conn()
+                    .execute("delete from migrations where name = 'uiPages/003-database-template-ownership'", [])?;
+                Ok((tpl_db, standalone_db))
+            })
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(&path, &key).unwrap();
+        reopened
+            .read(|r| {
+                let d = r.get(Table::Databases, &tpl_db)?.unwrap();
+                assert_eq!(d["templateInstallKey"], "burn-copy");
+                assert_eq!(d["templateRef"], "db_burn_metered");
+                let s = r.get(Table::Databases, &standalone_db)?.unwrap();
+                assert!(s.get("templateInstallKey").is_none());
+                assert!(s.get("templateRef").is_none());
                 Ok(())
             })
             .unwrap();

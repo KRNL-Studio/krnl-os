@@ -904,20 +904,41 @@ export async function resolveInstall(
   const lacking = missingTargets(bound);
   if (lacking.length) {
     // Any database owned by a template install is either already bound for this install or belongs to
-    // another install: krnl-serve stamps `templateInstallKey` directly on each database row (atomic with
-    // `db_list`, no page-list cap or TOCTOU window), and `excluded` covers legacy rows without that stamp.
+    // another install: krnl-serve stamps `templateInstallKey` and `templateRef` directly on each database
+    // row (atomic with `db_list`, no page-list cap or TOCTOU window), and `excluded` covers legacy mocks.
     const excluded = templateDbIds ?? templateOwnedIds(await listInstallPages(client, opts.project, signal));
+    const knownIds = new Set([...Object.values(found), ...Object.values(bound)]);
     const listArgs: Record<string, unknown> = opts.project ? { project: opts.project } : {};
     const listed = await client.call<unknown>('db_list', listArgs, signal);
     const rows = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { databases?: unknown }).databases) ? (listed as { databases: unknown[] }).databases : [];
+    // Pass 1: recover surviving databases of THIS install (`wantedKey`) by their exact `templateRef`,
+    // even if the install's page was hidden past `ui_page_list`'s cap and the database was renamed.
+    if (wantedKey) {
+      for (const d of rows as Array<Record<string, unknown>>) {
+        const id = typeof d.id === 'string' ? d.id.trim() : '';
+        if (!id || knownIds.has(id)) continue;
+        const ownerKey = typeof d.templateInstallKey === 'string' ? d.templateInstallKey.trim() : '';
+        const ref = typeof d.templateRef === 'string' ? d.templateRef : '';
+        if (ownerKey !== wantedKey || !ref) continue;
+        const target = refTarget.get(ref);
+        if (target && lacking.includes(target) && !bound[target]) {
+          bound[target] = id;
+          knownIds.add(id);
+        }
+      }
+    }
+    // Pass 2: match standalone (non-template-owned) databases by name for targets still missing.
+    // A database stamped with any `templateInstallKey` is never reassigned to another target by display name.
     for (const d of rows as Array<Record<string, unknown>>) {
       const id = typeof d.id === 'string' ? d.id.trim() : '';
-      if (!id || Object.values(bound).includes(id)) continue;
+      if (!id || knownIds.has(id) || Object.values(bound).includes(id)) continue;
       const ownerKey = typeof d.templateInstallKey === 'string' && d.templateInstallKey.trim() ? d.templateInstallKey.trim() : null;
-      if (ownerKey && ownerKey !== wantedKey) continue;
-      if (!ownerKey && excluded.has(id)) continue;
+      if (ownerKey || excluded.has(id)) continue;
       const target = typeof d?.name === 'string' ? targetOf(d.name) : null;
-      if (target && lacking.includes(target) && !bound[target]) bound[target] = id;
+      if (target && lacking.includes(target) && !bound[target]) {
+        bound[target] = id;
+        knownIds.add(id);
+      }
     }
     for (const target of missingTargets(bound)) {
       // Never resent: a create whose answer was lost may have landed, and a second would be a

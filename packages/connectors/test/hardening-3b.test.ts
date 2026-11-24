@@ -727,4 +727,28 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
       await fresh.close();
     }
   });
+
+  it('recovers renamed surviving databases by templateRef even when ui_page_list hides the page, and never reassigns an explicitly overridden template DB by name', async () => {
+    const fresh = await startMockKrnl({ fresh: true });
+    try {
+      const initial = await resolveBindings(clientOf(fresh), { project: 'Finance' });
+      // Rename Expenses to "Metered Infra" and delete Metered Infra.
+      fresh.databases.get(initial.expenses!)!.name = 'Metered Infra';
+      fresh.databases.delete(initial.metered!);
+      // Case A: ui_page_list omits the page (past 500-page cap). Pass 1 recovers expenses by templateRef, never assigns it to metered.
+      fresh.intercept = (action) => (action === 'ui_page_list' ? { status: 200, body: { result: { pages: [] } } } : undefined);
+      const hidden = await resolveInstall(clientOf(fresh), { project: 'Finance' });
+      expect(hidden.bindings.expenses).toBe(initial.expenses);
+      expect(hidden.bindings.subscriptions).toBe(initial.subscriptions);
+      expect(hidden.bindings.metered).not.toBe(initial.expenses);
+      // Case B: delete the newly created metered DB, explicitly bind expenses elsewhere — original Expenses ("Metered Infra") is still never bound to metered.
+      fresh.databases.delete(hidden.bindings.metered!);
+      fresh.intercept = undefined;
+      const overridden = await resolveInstall(clientOf(fresh), { project: 'Finance', targets: { expenses: 'db_explicit_expenses' } });
+      expect(overridden.bindings.expenses).toBe('db_explicit_expenses');
+      expect(overridden.bindings.metered).not.toBe(initial.expenses);
+    } finally {
+      await fresh.close();
+    }
+  });
 });

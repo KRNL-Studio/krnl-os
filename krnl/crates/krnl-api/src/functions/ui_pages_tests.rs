@@ -1780,9 +1780,10 @@ fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
     assert_eq!(got["template"]["id"], "burn-tracker@v2");
     assert_eq!(got["template"]["installKey"], "burn-tracker");
     let listed = f.agent("db_list", json!({ "project": "KOB" }));
-    for id in [&expenses, &subscriptions] {
+    for (id, expected_ref) in [(&expenses, "db_burn_expenses"), (&subscriptions, "db_burn_subscriptions")] {
         let entry = listed.as_array().unwrap().iter().find(|d| d["id"] == *id).unwrap();
         assert_eq!(entry["templateInstallKey"], "burn-tracker");
+        assert_eq!(entry["templateRef"], expected_ref);
     }
 
     // v2 again, twice: a replay, nothing new.

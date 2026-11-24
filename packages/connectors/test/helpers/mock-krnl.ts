@@ -411,7 +411,13 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         return ok(
           live()
             .filter(([, d]) => a.project === undefined || d.project === a.project)
-            .map(([id, d]) => ({ id, name: d.name, rowCount: d.rows.length, ...(d.templateInstallKey ? { templateInstallKey: d.templateInstallKey } : {}) })),
+            .map(([id, d]) => ({
+              id,
+              name: d.name,
+              rowCount: d.rows.length,
+              ...(d.templateInstallKey ? { templateInstallKey: d.templateInstallKey } : {}),
+              ...(d.templateInstallKey && d.ref ? { templateRef: d.ref } : {}),
+            })),
         );
       }
       case 'db_create': {

@@ -413,7 +413,7 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, mut a: Install) -> AppResu
             me,
             NewDatabase { name, project_id: a.project_id.clone(), folder_id: a.folder_id.clone(), properties },
         )?;
-        w.patch(Table::Databases, &id, fields(json!({ "templateInstallKey": first_slug })))?;
+        w.patch(Table::Databases, &id, fields(json!({ "templateInstallKey": first_slug, "templateRef": r })))?;
         refs.insert(r.to_owned(), id.clone());
         made.push(json!({ "ref": r, "id": id }));
     }
@@ -668,7 +668,7 @@ fn upgrade(
                 me,
                 NewDatabase { name, project_id: a.project_id.clone(), folder_id: a.folder_id.clone(), properties },
             )?;
-            w.patch(Table::Databases, &id, fields(json!({ "templateInstallKey": first_slug })))?;
+            w.patch(Table::Databases, &id, fields(json!({ "templateInstallKey": first_slug, "templateRef": r })))?;
             refs.insert(r.to_owned(), id.clone());
             made.push(json!({ "ref": r, "id": id }));
             continue;
@@ -762,8 +762,8 @@ fn upgrade(
     for (id, next) in adding {
         super::databases::properties_for(ctx, w, me, &id, json!(next))?;
     }
-    for id in refs.values() {
-        w.patch(Table::Databases, id, fields(json!({ "templateInstallKey": first_slug })))?;
+    for (r, id) in &refs {
+        w.patch(Table::Databases, id, fields(json!({ "templateInstallKey": first_slug, "templateRef": r })))?;
     }
 
     // Widgets: the earlier install's, by their template slug, else made.
