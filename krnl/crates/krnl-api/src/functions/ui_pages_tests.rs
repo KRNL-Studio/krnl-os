@@ -473,7 +473,7 @@ fn the_built_in_burn_tracker_is_the_hubs_template() {
     assert_eq!(t["pages"][0]["spec"]["templateKey"], "burn_tracker");
     assert_eq!(t["pages"][0]["spec"]["root"]["children"][0]["children"][0]["databaseId"], "db_burn_expenses");
     let refs: Vec<&str> = t["databases"].as_array().unwrap().iter().map(|d| d["ref"].as_str().unwrap()).collect();
-    assert_eq!(refs, ["db_burn_expenses", "db_burn_subscriptions"]);
+    assert_eq!(refs, ["db_burn_expenses", "db_burn_subscriptions", "db_burn_metered"]);
 }
 
 /// Every databaseId a value names, anywhere in it.
@@ -499,13 +499,31 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     let installed = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     assert_eq!((&installed["installed"], &installed["template"]), (&json!(true), &json!("burn-tracker@v1")));
     let dbs = installed["databases"].as_array().unwrap();
-    assert_eq!(dbs.len(), 2);
+    assert_eq!(dbs.len(), 3);
     let expenses = dbs[0]["id"].as_str().unwrap().to_owned();
     let subscriptions = dbs[1]["id"].as_str().unwrap().to_owned();
+    let metered = dbs[2]["id"].as_str().unwrap().to_owned();
     assert_eq!((&dbs[0]["ref"], &dbs[0]["name"]), (&json!("db_burn_expenses"), &json!("Expenses")));
     // The template's property ids are the databases' own.
     let props: Vec<&str> = dbs[0]["properties"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(props, ["p_item", "p_vendor", "p_category", "p_date", "p_amount", "p_recurring"]);
+    assert_eq!(
+        props,
+        [
+            "p_item",
+            "p_vendor",
+            "p_category",
+            "p_date",
+            "p_amount",
+            "p_recurring",
+            "p_sync_key",
+            "p_account",
+            "p_product",
+            "p_currency",
+            "p_amount_usd",
+            "p_source",
+            "p_invoice"
+        ]
+    );
     assert_eq!(installed["widgets"][0]["slug"], "burn-runway-gauge");
     let widget_id = installed["widgets"][0]["id"].as_str().unwrap().to_owned();
     assert_eq!(installed["pages"][0]["slug"], "burn-tracker");
@@ -516,7 +534,7 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     let mut ids = vec![];
     database_ids(&page["spec"], &mut ids);
     assert!(ids.len() > 10);
-    assert!(ids.iter().all(|id| *id == expenses || *id == subscriptions), "{ids:?}");
+    assert!(ids.iter().all(|id| *id == expenses || *id == subscriptions || *id == metered), "{ids:?}");
     let widget_block = &page["spec"]["root"]["children"][1]["children"][0];
     assert_eq!(
         (&widget_block["widgetId"], &widget_block["widgetSlug"]),
@@ -544,7 +562,7 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     assert!(amount.iter().all(|p| p["name"] == "Cost (₹)" && p["status"] == "ok"));
     assert!(page["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"));
     // A column deleted: the bindings that named it say so, and the rest still read.
-    f.agent("db_property_remove", json!({ "database": expenses, "property": "Vendor" }));
+    f.agent("db_property_remove", json!({ "database": expenses, "property": "Provider" }));
     let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
     let broken: Vec<&str> = page["bindings"]
         .as_array()
@@ -559,7 +577,7 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     // Installing again under the same name returns the first install; a named install is a second copy.
     let again = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     assert_eq!((&again["installed"], &again["pages"][0]["id"]), (&json!(false), &installed["pages"][0]["id"]));
-    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 2);
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 3);
     let second =
         f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "burn-ops" }));
     assert_eq!(second["installed"], true);
@@ -902,12 +920,12 @@ fn a_page_tells_of_its_template_only_what_the_reader_can_see_now() {
     let template =
         || f.w.ui_as(&f.priya, "uiPages:list", json!({ "workspaceId": f.s.ws })).unwrap()[0]["template"].clone();
     let names = |t: &Value| t["databases"].as_array().unwrap().iter().map(|d| d["name"].clone()).collect::<Vec<_>>();
-    assert_eq!(names(&template()), [json!("Expenses"), json!("Subscriptions")]);
+    assert_eq!(names(&template()), [json!("Expenses"), json!("Fixed Subscriptions"), json!("Metered Infra")]);
     let folder = owners_folder(&f, "Finance only");
     f.w.patch(Table::Databases, &expenses, json!({ "folderId": folder }));
     f.agent("db_update", json!({ "database": subscriptions, "name": "Renewals" }));
     let t = template();
-    assert_eq!(names(&t), [json!("Renewals")]);
+    assert_eq!(names(&t), [json!("Renewals"), json!("Metered Infra")]);
     assert!(!t.to_string().contains(&expenses) && !t.to_string().contains("Expenses"), "{t}");
 }
 
@@ -1245,4 +1263,177 @@ fn a_listing_goes_on_past_a_page_whose_doc_cannot_be_placed() {
     );
     assert_eq!(w.ui("uiPages:list", json!({ "workspaceId": s.ws, "embeddedInDocId": host })), json!([]));
     assert_eq!(w.ui("uiPages:get", json!({ "pageId": lost })), Value::Null);
+}
+
+/// What packages/connectors (runtime/sinks.ts) binds and writes: the target each name resolves to, as
+/// `resolveBindings()` reads `template_install`'s `databases` (by name, lower-cased), and the columns each
+/// connector writes or reads in it.
+const CONNECTOR_TARGETS: &[(&str, &[&str], &[&str])] = &[
+    (
+        "expenses",
+        &["expenses", "ledger", "expense ledger"],
+        &[
+            "Sync key",
+            "Name",
+            "Date",
+            "Provider",
+            "Account",
+            "Product",
+            "Amount",
+            "Currency",
+            "Amount (USD)",
+            "Source",
+            "Invoice",
+        ],
+    ),
+    (
+        "subscriptions",
+        &["subscriptions", "fixed subscriptions"],
+        &[
+            "Sync key",
+            "Name",
+            "Amount",
+            "Currency",
+            "Billing",
+            "Renews on",
+            "Last charged",
+            "Status",
+            "Owner",
+            "Decision",
+            "Notes",
+        ],
+    ),
+    (
+        "metered",
+        &["metered", "metered infra"],
+        &[
+            "Sync key",
+            "Name",
+            "Provider",
+            "Account",
+            "Month",
+            "MTD spend",
+            "EOM projection",
+            "Provider cap",
+            "Hard cap",
+            "Currency",
+            "Owner",
+            "Decision",
+            "Last synced",
+        ],
+    ),
+];
+
+#[test]
+fn the_burn_tracker_binds_every_connector_target_with_the_columns_they_write() {
+    let f = Fixture::new("ui-template-connectors");
+    let installed = f.agent("template_install", json!({ "template": "burn-tracker@v1" }));
+    let dbs = installed["databases"].as_array().unwrap();
+    let mut bound = std::collections::BTreeMap::new();
+    for (target, names, columns) in CONNECTOR_TARGETS {
+        let found: Vec<&Value> = dbs
+            .iter()
+            .filter(|d| {
+                let k = d["name"].as_str().unwrap().trim().to_lowercase();
+                k == *target || names.contains(&k.as_str())
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{target} binds one database: {dbs:?}");
+        let have: Vec<&str> =
+            found[0]["properties"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        for c in *columns {
+            assert!(have.contains(c), "{target} has no column {c}: {have:?}");
+        }
+        bound.insert(*target, found[0]["id"].as_str().unwrap().to_owned());
+    }
+
+    // Each connector's rows land, keyed by Sync key, and a replay updates instead of duplicating.
+    let rows = [
+        (
+            "expenses",
+            json!({ "Sync key": "led:github:krnl:2026-11-02:actions", "Name": "GitHub actions · 2026-11-02",
+                    "Date": "2026-11-02", "Provider": "GitHub", "Account": "krnl", "Product": "actions",
+                    "Amount": 840.5, "Currency": "INR", "Amount (USD)": 10.0, "Source": "github" }),
+        ),
+        (
+            "metered",
+            json!({ "Sync key": "metered:github:krnl:2026-11", "Name": "GitHub · krnl · 2026-11", "Provider": "GitHub",
+                    "Account": "krnl", "Month": "2026-11", "MTD spend": 840.5, "EOM projection": 2100.0,
+                    "Currency": "INR", "Last synced": "2026-11-02T10:00:00.000Z", "Provider cap": 5000 }),
+        ),
+        (
+            "subscriptions",
+            json!({ "Sync key": "figma", "Name": "Figma", "Amount": 3800, "Currency": "INR", "Billing": "Monthly",
+                    "Renews on": "2026-12-01", "Last charged": "2026-11-01", "Status": "Active" }),
+        ),
+    ];
+    for (target, row) in &rows {
+        let args = json!({ "database": bound[target], "rows": [row], "key_property": "Sync key" });
+        let first = f.agent("db_rows_add", args.clone());
+        assert_eq!((&first["added"], &first["updated"]), (&json!(1), &json!(0)), "{target}: {first}");
+        let again = f.agent("db_rows_add", args);
+        assert_eq!((&again["added"], &again["updated"]), (&json!(0), &json!(1)), "{target}: {again}");
+    }
+}
+
+/// A subscription row as the Gmail connector reads it (db_query), and the precondition it sends with its update.
+fn subscription(f: &Fixture) -> (String, String, Value) {
+    let installed = f.agent("template_install", json!({ "template": "burn-tracker@v1" }));
+    let db = installed["databases"][1]["id"].as_str().unwrap().to_owned();
+    f.agent(
+        "db_rows_add",
+        json!({ "database": db, "key_property": "Sync key", "rows": [{ "Sync key": "figma", "Name": "Figma",
+                "Amount": 3800, "Currency": "INR", "Last charged": "2026-10-01", "Status": "Active" }] }),
+    );
+    let row = f.agent("db_query", json!({ "database": db }))["rows"][0].clone();
+    (db, row["id"].as_str().unwrap().to_owned(), row["values"].clone())
+}
+
+fn gmail_expect(values: &Value) -> Value {
+    json!({ "Name": values["Name"], "Sync key": values["Sync key"], "Last charged": values["Last charged"] })
+}
+
+#[test]
+fn db_rows_update_writes_when_its_expect_still_holds() {
+    let f = Fixture::new("rows-update-expect");
+    let (db, id, values) = subscription(&f);
+    let edit = json!({ "id": id, "values": { "Last charged": "2026-11-01", "Amount": 3900 }, "expect": gmail_expect(&values) });
+    let r = f.agent("db_rows_update", json!({ "database": db, "edits": [edit] }));
+    assert_eq!(r["updated"], json!(1));
+    let now = &f.agent("db_query", json!({ "database": db }))["rows"][0]["values"];
+    assert_eq!(now["Amount"], json!(3900));
+    // The values as an agent would write them hold too, and empty is null or blank, text trimmed.
+    let edit = json!({ "id": id, "values": { "Notes": "checked" },
+                       "expect": { "Last charged": "2026-11-01", "Sync key": " figma ", "Notes": "", "Decision": null } });
+    assert_eq!(f.agent("db_rows_update", json!({ "database": db, "edits": [edit] }))["updated"], json!(1));
+}
+
+#[test]
+fn db_rows_update_refuses_and_writes_nothing_when_its_expect_no_longer_holds() {
+    let f = Fixture::new("rows-update-expect-conflict");
+    let (db, id, values) = subscription(&f);
+    let mut values = values;
+    // Someone charged it meanwhile, then someone rekeyed it: each after the connector read the row.
+    for (column, changed) in [("Last charged", json!("2026-10-15")), ("Sync key", json!("figma-team"))] {
+        let expect = gmail_expect(&values);
+        f.agent("db_rows_update", json!({ "database": db, "edits": [{ "id": id, "values": { column: changed } }] }));
+        let before = f.agent("db_query", json!({ "database": db }))["rows"][0]["values"].clone();
+        let edit = json!({ "id": id, "values": { "Last charged": "2026-11-01", "Amount": 3900 }, "expect": expect });
+        let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "edits": [edit] })).unwrap_err();
+        let (code, message) = code_and_message(e);
+        assert_eq!(code, "conflict", "{message}");
+        assert!(message.contains(column), "{message}");
+        assert_eq!(f.agent("db_query", json!({ "database": db }))["rows"][0]["values"], before);
+        values = before;
+    }
+    // A malformed expect is refused before anything is read.
+    let e =
+        f.w.call(
+            &f.key,
+            BOT,
+            "db_rows_update",
+            json!({ "database": db, "edits": [{ "id": id, "values": {}, "expect": [1] }] }),
+        )
+        .unwrap_err();
+    assert_eq!(code_and_message(e).0, "bad_request");
 }

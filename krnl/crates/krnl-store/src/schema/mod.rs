@@ -86,6 +86,7 @@ macro_rules! search {
 mod access;
 mod agent_api;
 mod agent_sessions;
+mod alert_keys;
 mod board_comments;
 mod boards;
 mod chat;
@@ -199,6 +200,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &working_rules::SCHEMA,
     &release_boundary::SCHEMA,
     &ui_pages::SCHEMA,
+    &alert_keys::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

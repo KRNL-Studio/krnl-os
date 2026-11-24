@@ -439,3 +439,63 @@ fn done_marks_the_agents_own_inbox_items_one_or_many_and_puts_them_back() {
     let (_, text) = refused(&w, &key, "done", json!({ "id": one, "done": null }));
     assert_eq!(text, "done must be true or false; got null");
 }
+
+// Phase 3A: a connector's alert carries a dedupe_key, so a retry never posts twice (packages/connectors
+// runtime/sinks.ts `emitAlert`, whose `checkPostAck` reads `{ id, deduped }`).
+#[test]
+fn a_dedupe_key_posts_once_per_workspace() {
+    let w = World::new("post-dedupe");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "MacBook");
+    let alert =
+        json!({ "text": "🔴 **Over the cap**", "kind": "status", "to": "Rohit", "dedupe_key": "cap:aws:2026-11" });
+    let messages = |ws: &str| w.app.store.read(|r| r.count(Table::Messages, &[("workspaceId", json!(ws))])).unwrap();
+    let told = |who: &str| {
+        w.app
+            .store
+            .read(|r| r.count(Table::Notifications, &[("recipientId", json!(who)), ("kind", json!("mention"))]))
+            .unwrap()
+    };
+    let (before, told_before) = (messages(&s.ws), told(&s.owner));
+
+    let first = w.ok(&key, AS, "post", alert.clone());
+    assert_eq!(first["deduped"], json!(false));
+    let id = first["id"].as_str().unwrap().to_owned();
+    let again = w.ok(&key, AS, "post", alert.clone());
+    assert_eq!(again, json!({ "id": id, "deduped": true }));
+    // Another agent's retry with the key is the same alert.
+    let other =
+        w.ok(&key, "codex@macbook", "post", json!({ "text": "Different words", "dedupe_key": "cap:aws:2026-11" }));
+    assert_eq!(other, json!({ "id": id, "deduped": true }));
+    assert_eq!((messages(&s.ws), told(&s.owner)), (before + 1, told_before + 1));
+    let keys = w.app.store.read(|r| r.count(Table::AlertKeys, &[("workspaceId", json!(s.ws))])).unwrap();
+    assert_eq!(keys, 1);
+
+    // Without a key, every post is its own; the answer is as it was, without `deduped`.
+    let plain = w.ok(&key, AS, "post", json!({ "text": "No key" }));
+    assert!(plain.get("deduped").is_none(), "{plain}");
+
+    // Another workspace has keys of its own.
+    let t = w.studio("Other");
+    let (_, theirs) = w.key(&t, "Laptop");
+    let there = w.ok(&theirs, AS, "post", alert.clone());
+    assert_eq!(there["deduped"], json!(false));
+    assert_ne!(there["id"], json!(id));
+    assert_eq!(w.ok(&theirs, AS, "post", alert)["id"], there["id"]);
+    assert_eq!(messages(&t.ws), 1);
+}
+
+#[test]
+fn a_dedupe_key_is_text_of_1_to_200() {
+    let w = World::new("post-dedupe-bad");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "MacBook");
+    let before = w.app.store.read(|r| r.count(Table::Messages, &[("workspaceId", json!(s.ws))])).unwrap();
+    for bad in [json!(""), json!("   "), json!("k".repeat(201)), json!(7), json!(["k"])] {
+        let (code, text) = refused(&w, &key, "post", json!({ "text": "x", "dedupe_key": bad }));
+        assert_eq!((code.as_str(), text.as_str()), ("bad_request", "dedupe_key is text of 1 to 200 characters"));
+    }
+    assert_eq!(w.app.store.read(|r| r.count(Table::Messages, &[("workspaceId", json!(s.ws))])).unwrap(), before);
+    let long = w.ok(&key, AS, "post", json!({ "text": "x", "dedupe_key": "k".repeat(200) }));
+    assert_eq!(long["deduped"], json!(false));
+}

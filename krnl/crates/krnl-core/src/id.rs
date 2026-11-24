@@ -36,6 +36,9 @@ tables! {
     Storage = 540 => "_storage",
     AgentSessions = 10102 => "agentSessions",
     AgentStatus = 10001 => "agentStatus",
+    // The dedupe keys `post` has seen (Phase 3A): one per workspace and key, naming the message it made,
+    // so a connector's retried alert never posts twice. The core's own.
+    AlertKeys = 40012 => "alertKeys",
     ApiKeys = 10018 => "apiKeys",
     BoardComments = 10390 => "boardComments",
     BoardMedia = 10019 => "boardMedia",

@@ -1254,6 +1254,10 @@
         "archive_children": {
          "type": "boolean",
          "description": "With archived: true, true archives its sub-items too (the result lists them in archivedSubitems, to restore by ID) and false moves them up a level. Needed when the row has sub-items."
+        },
+        "expect": {
+         "type": "object",
+         "description": "A precondition: property names (or ids) to the values the row must still hold, as db_query shows them (null or blank is empty). If any no longer holds, the whole update is refused with conflict and nothing is written."
         }
        },
        "required": [
@@ -2188,6 +2192,11 @@
       "type": "string",
       "description": "Issue key this is about, e.g. VAL-3."
      },
+     "dedupe_key": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "Posts once per workspace under this key: a retry with the same key posts nothing and answers { id, deduped: true } with the first message. Up to 200 characters."
+     },
      "agent": {
       "type": "string",
       "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
@@ -2207,6 +2216,7 @@
     "kind",
     "needs_reply",
     "issue",
+    "dedupe_key",
     "agent"
    ]
   },

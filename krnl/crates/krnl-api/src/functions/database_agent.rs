@@ -1445,6 +1445,38 @@ fn row_page(
     result["pageId"] = json!(page);
     Ok(result)
 }
+/// An edit's `expect`: the values, by property name or id, its row must still hold for the edit to be made.
+/// A name no property has is expected empty, as packages/connectors (sinks.ts `sameCell`) reads a column
+/// a row does not have.
+fn expect_for(p: &[Value], v: &Value) -> AppResult<Value> {
+    let o = v.as_object().ok_or_else(|| bad("expect is an object of property names to the values they hold"))?;
+    if o.len() > 50 {
+        return Err(bad("expect names up to 50 properties"));
+    }
+    let mut out = Vec::with_capacity(o.len());
+    for (name, value) in o {
+        let property = find_ref(p, name, "id", "property", "db_schema", "")?;
+        out.push(json!({ "name": name, "property": property.map(|p| p["id"].clone()), "value": value }));
+    }
+    Ok(json!(out))
+}
+
+/// Two cells as the same for a precondition, as packages/connectors' `sameCell` has them: empty (null, or
+/// blank text) is empty, text is trimmed, and a number is its value however it is written.
+fn same_cell(a: &Value, b: &Value) -> bool {
+    fn norm(v: &Value) -> Value {
+        match v {
+            Value::String(s) if s.trim().is_empty() => Value::Null,
+            Value::String(s) => json!(s.trim()),
+            Value::Number(n) => n.as_f64().map_or_else(|| v.clone(), |f| json!(f)),
+            Value::Array(a) => Value::Array(a.iter().map(norm).collect()),
+            Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), norm(x))).collect()),
+            other => other.clone(),
+        }
+    }
+    norm(a) == norm(b)
+}
+
 fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, members: &[Value]) -> AppResult<Value> {
     let dry_run = a.get("dry_run").map(|v| yes_no(v, "dry_run")).transpose()?.unwrap_or(false);
     if dry_run && a.contains_key("confirmation") {
@@ -1477,7 +1509,8 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                 .ok_or_else(|| bad("Edit up to 500 rows"))?
                 .iter()
                 .map(|e| {
-                    let e = only_known(e, "An edit", &["id", "values", "order", "archived", "archive_children"])?;
+                    let e =
+                        only_known(e, "An edit", &["id", "values", "order", "archived", "archive_children", "expect"])?;
                     let id = text(e.get("id"), "Row ID")?;
                     if !is_id_of(id, Table::DatabaseRows) {
                         return Err(bad("Invalid row ID"));
@@ -1503,6 +1536,9 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                     }
                     if let Some(v) = children {
                         out["archiveChildren"] = json!(v);
+                    }
+                    if let Some(v) = e.get("expect") {
+                        out["expect"] = expect_for(p, v)?;
                     }
                     Ok(out)
                 })
@@ -1581,6 +1617,35 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         }
         Ok(if children.is_empty() { Map::new() } else { fields(json!({"archivedSubitems":children})) })
     };
+    // An edit's `expect`, checked against every row before any is written: one row no longer as expected
+    // and the whole update is refused, nothing written.
+    let unmet = |found: &[Value]| -> AppResult<()> {
+        for row in found {
+            let Some(expect) = edit(&row["_id"]).and_then(|e| e.get("expect")).and_then(Value::as_array) else {
+                continue;
+            };
+            for x in expect {
+                let property = x["property"].as_str().and_then(|id| p.iter().find(|p| p["id"] == id));
+                let raw = property.and_then(|p| row["values"].get(p["id"].as_str().unwrap_or_default()));
+                let want = &x["value"];
+                let holds = same_cell(&shown(property, raw), want)
+                    || property
+                        .and_then(|p| value_for(p, want, members).ok())
+                        .is_some_and(|v| same_cell(&v, raw.unwrap_or(&Value::Null)));
+                if !holds {
+                    return Err(fail(
+                        "conflict",
+                        format!(
+                            "Row {} changed: {} is no longer what was expected, so nothing was updated. Read it again and retry.",
+                            row["_id"].as_str().unwrap_or_default(),
+                            x["name"].as_str().unwrap_or_default()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
     if ids.is_none() && !a.contains_key("filters") {
         return Err(bad("Choose row_ids, edits, or filters"));
     }
@@ -1642,6 +1707,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         {
             return Err(fail("conflict", "Rows changed after the preview; preview again"));
         }
+        unmet(&current)?;
         let subitems = apply(&current, approval["batchId"].as_str().unwrap_or_default())?;
         w.delete(Table::DatabaseConfirmations, str_of(&approval, "_id"))?;
         let mut out = fields(
@@ -1662,6 +1728,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
     if ids.as_ref().is_some_and(|ids| rows.len() != ids.len()) {
         return Err(fail("not_found", "A row is unavailable in this database"));
     }
+    unmet(rows)?;
     let paired = common
         .as_ref()
         .and_then(Value::as_object)

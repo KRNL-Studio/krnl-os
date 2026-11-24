@@ -28,8 +28,8 @@ const ctx: ResolveContext = { today: TODAY, locale: 'en-IN' };
 const sample = () => burnTrackerSampleData(TODAY);
 const block = <T extends UiBlock['type']>(id: string) => findBlock(burnTrackerTemplateV1, id) as Extract<UiBlock, { type: T }>;
 const withExpenses = (change: (db: UiDatabaseSnapshot) => UiDatabaseSnapshot | undefined) => {
-  const [expenses, subs] = sample();
-  return createStaticDataSource([change(expenses), subs].filter((d): d is UiDatabaseSnapshot => !!d));
+  const [expenses, ...rest] = sample();
+  return createStaticDataSource([change(expenses), ...rest].filter((d): d is UiDatabaseSnapshot => !!d));
 };
 
 describe('formatValue', () => {
@@ -105,7 +105,7 @@ describe('the burn tracker on sample data', () => {
   test('the ledger is this month, newest first, with a total', () => {
     const r = resolveTable(block<'data_table'>('table_expenses'), data, ctx);
     if (r.status !== 'ok') throw new Error('broken');
-    expect(r.data.columns.map((c) => c.name)).toEqual(['Item', 'Vendor', 'Category', 'Date', 'Amount']);
+    expect(r.data.columns.map((c) => c.name)).toEqual(['Name', 'Provider', 'Category', 'Date', 'Amount']);
     expect(r.data.rowCount).toBe(8);
     expect(r.data.groups[0].rows[0].cells[P.item]).toBe('AI subscriptions');
     expect(r.data.groups[0].rows[0].cells[P.date]).toBe('23 Nov 2026');
@@ -194,7 +194,7 @@ describe('schema drift', () => {
   test('a deleted value property is a broken binding with the properties that could replace it', () => {
     const data = withExpenses((db) => ({
       ...db,
-      properties: [...db.properties.filter((p) => p.id !== P.amount), { id: 'p_tax', name: 'Tax', type: 'number' }],
+      properties: [...db.properties.filter((p) => p.id !== P.amount && p.id !== P.amountUsd), { id: 'p_tax', name: 'Tax', type: 'number' }],
     }));
     const r = resolveKpi(block<'kpi_card'>('kpi_month_spend'), data, ctx);
     expect(r.status).toBe('broken');
@@ -297,7 +297,7 @@ describe('repairs never make an invalid spec', () => {
     const r = resolveTable(block<'data_table'>('table_expenses'), noVendor(), ctx);
     const vendor = r.warnings.find((w) => w.path.join('.') === 'propertyIds.1')!;
     for (const taken of [P.item, P.category, P.date, P.amount]) expect(vendor.replacements.map((x) => x.propertyId)).not.toContain(taken);
-    expect(vendor.replacements.map((x) => x.propertyId)).toEqual([P.recurring]);
+    expect(vendor.replacements.map((x) => x.propertyId)).toEqual([P.recurring, P.syncKey, P.account, P.product, P.currency, P.amountUsd, P.source, P.invoice]);
   });
 
   test('a board card repair offers no card field it already shows', () => {

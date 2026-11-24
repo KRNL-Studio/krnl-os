@@ -6,6 +6,10 @@
  *
  * `burnTrackerSampleData(today)` builds matching databases with six months of expenses dated relative
  * to `today`, so previews and tests always have a current month.
+ *
+ * The three databases carry the columns packages/connectors writes and reads (runtime/sinks.ts): every row
+ * a connector makes is keyed by `Sync key`, and `Decision`, `Owner` and `Hard cap` are people's alone. Their
+ * names are the ones `resolveBindings()` binds by: Expenses, Fixed Subscriptions and Metered Infra.
  */
 import { addDays, type UiDatabaseSnapshot, type UiRow } from '../resolve';
 import type { UiPageSpecV1, UiWidgetDefinitionV1 } from '../schema';
@@ -13,6 +17,7 @@ import type { UiPageSpecV1, UiWidgetDefinitionV1 } from '../schema';
 export const BURN_DB = {
   expenses: 'db_burn_expenses',
   subscriptions: 'db_burn_subscriptions',
+  metered: 'db_burn_metered',
 } as const;
 
 export const BURN_PROPS = {
@@ -22,11 +27,37 @@ export const BURN_PROPS = {
   date: 'p_date',
   vendor: 'p_vendor',
   recurring: 'p_recurring',
+  syncKey: 'p_sync_key',
+  account: 'p_account',
+  product: 'p_product',
+  currency: 'p_currency',
+  amountUsd: 'p_amount_usd',
+  source: 'p_source',
+  invoice: 'p_invoice',
   service: 's_service',
   cost: 's_cost',
   renews: 's_renews',
   status: 's_status',
   owner: 's_owner',
+  subSyncKey: 's_sync_key',
+  subCurrency: 's_currency',
+  billing: 's_billing',
+  lastCharged: 's_last_charged',
+  subDecision: 's_decision',
+  notes: 's_notes',
+  meteredName: 'm_name',
+  meteredSyncKey: 'm_sync_key',
+  meteredProvider: 'm_provider',
+  meteredAccount: 'm_account',
+  month: 'm_month',
+  mtdSpend: 'm_mtd',
+  eomProjection: 'm_eom',
+  providerCap: 'm_provider_cap',
+  hardCap: 'm_hard_cap',
+  meteredCurrency: 'm_currency',
+  meteredOwner: 'm_owner',
+  meteredDecision: 'm_decision',
+  lastSynced: 'm_last_synced',
 } as const;
 
 const HARD_CAP = 300_000;
@@ -364,6 +395,20 @@ export const burnTrackerTemplateV1: UiPageSpecV1 = {
                   },
                 ],
               },
+              {
+                id: 'tab_metered',
+                label: 'Metered infra',
+                children: [
+                  {
+                    type: 'data_table',
+                    id: 'table_metered',
+                    databaseId: BURN_DB.metered,
+                    propertyIds: [P.meteredName, P.meteredProvider, P.month, P.mtdSpend, P.eomProjection, P.hardCap],
+                    sort: [{ propertyId: P.month, direction: 'desc' }],
+                    showTotals: true,
+                  },
+                ],
+              },
             ],
           },
           {
@@ -394,6 +439,15 @@ const STATUS_OPTIONS = [
   { id: 'st_trial', name: 'Trial', color: 'progress' },
   { id: 'st_cancelled', name: 'Cancelled', color: 'backlog' },
 ];
+
+const BILLING_OPTIONS = [
+  { id: 'bill_monthly', name: 'Monthly', color: 'info' },
+  { id: 'bill_quarterly', name: 'Quarterly', color: 'review' },
+  { id: 'bill_yearly', name: 'Yearly', color: 'teal' },
+  { id: 'bill_weekly', name: 'Weekly', color: 'orange' },
+];
+
+const inr = { format: 'currency', currency: '₹' } as const;
 
 /** A month's spend, before scaling: item, vendor, category, amount, recurring. */
 const MONTHLY: [string, string, string, number, boolean][] = [
@@ -435,29 +489,58 @@ export function burnTrackerSampleData(today: string): UiDatabaseSnapshot[] {
     id,
     values: { [P.service]: service, [P.cost]: cost, [P.renews]: addDays(today, days), [P.status]: status, [P.owner]: owner },
   });
+  const month = today.slice(0, 7);
+  const metered = (id: string, provider: string, account: string, mtd: number, eom: number, cap: number): UiRow => ({
+    id,
+    values: {
+      [P.meteredName]: `${provider} · ${account} · ${month}`,
+      [P.meteredSyncKey]: `metered:${provider.toLowerCase()}:${account}:${month}`,
+      [P.meteredProvider]: provider,
+      [P.meteredAccount]: account,
+      [P.month]: month,
+      [P.mtdSpend]: mtd,
+      [P.eomProjection]: eom,
+      [P.hardCap]: cap,
+      [P.meteredCurrency]: 'INR',
+      [P.lastSynced]: today,
+    },
+  });
   return [
     {
       id: BURN_DB.expenses,
       name: 'Expenses',
       properties: [
-        { id: P.item, name: 'Item', type: 'title' },
-        { id: P.vendor, name: 'Vendor', type: 'text' },
+        { id: P.item, name: 'Name', type: 'title' },
+        { id: P.vendor, name: 'Provider', type: 'text' },
         { id: P.category, name: 'Category', type: 'select', settings: { options: CATEGORY_OPTIONS } },
         { id: P.date, name: 'Date', type: 'date' },
-        { id: P.amount, name: 'Amount', type: 'number', settings: { format: 'currency', currency: '₹' } },
+        { id: P.amount, name: 'Amount', type: 'number', settings: inr },
         { id: P.recurring, name: 'Recurring', type: 'checkbox' },
+        { id: P.syncKey, name: 'Sync key', type: 'text' },
+        { id: P.account, name: 'Account', type: 'text' },
+        { id: P.product, name: 'Product', type: 'text' },
+        { id: P.currency, name: 'Currency', type: 'text' },
+        { id: P.amountUsd, name: 'Amount (USD)', type: 'number', settings: { format: 'currency', currency: '$' } },
+        { id: P.source, name: 'Source', type: 'text' },
+        { id: P.invoice, name: 'Invoice', type: 'text' },
       ],
       rows: expenses,
     },
     {
       id: BURN_DB.subscriptions,
-      name: 'Subscriptions',
+      name: 'Fixed Subscriptions',
       properties: [
-        { id: P.service, name: 'Service', type: 'title' },
+        { id: P.service, name: 'Name', type: 'title' },
         { id: P.status, name: 'Status', type: 'select', settings: { options: STATUS_OPTIONS } },
         { id: P.owner, name: 'Owner', type: 'text' },
         { id: P.renews, name: 'Renews on', type: 'date' },
-        { id: P.cost, name: 'Monthly cost', type: 'number', settings: { format: 'currency', currency: '₹' } },
+        { id: P.cost, name: 'Amount', type: 'number', settings: inr },
+        { id: P.subSyncKey, name: 'Sync key', type: 'text' },
+        { id: P.subCurrency, name: 'Currency', type: 'text' },
+        { id: P.billing, name: 'Billing', type: 'select', settings: { options: BILLING_OPTIONS } },
+        { id: P.lastCharged, name: 'Last charged', type: 'date' },
+        { id: P.subDecision, name: 'Decision', type: 'text' },
+        { id: P.notes, name: 'Notes', type: 'text' },
       ],
       rows: [
         sub('sub_domain', 'krnl.studio domain', 1_200, -3, 'st_active', 'Rohit'),
@@ -467,6 +550,29 @@ export function burnTrackerSampleData(today: string): UiDatabaseSnapshot[] {
         sub('sub_anthropic', 'Anthropic', 17_000, 14, 'st_active', 'Rohit'),
         sub('sub_wework', 'WeWork', 18_000, 30, 'st_active', 'Office'),
         sub('sub_notion', 'Notion', 1_600, 9, 'st_cancelled', 'Rohit'),
+      ],
+    },
+    {
+      id: BURN_DB.metered,
+      name: 'Metered Infra',
+      properties: [
+        { id: P.meteredName, name: 'Name', type: 'title' },
+        { id: P.meteredSyncKey, name: 'Sync key', type: 'text' },
+        { id: P.meteredProvider, name: 'Provider', type: 'text' },
+        { id: P.meteredAccount, name: 'Account', type: 'text' },
+        { id: P.month, name: 'Month', type: 'text' },
+        { id: P.mtdSpend, name: 'MTD spend', type: 'number', settings: inr },
+        { id: P.eomProjection, name: 'EOM projection', type: 'number', settings: inr },
+        { id: P.providerCap, name: 'Provider cap', type: 'number', settings: inr },
+        { id: P.hardCap, name: 'Hard cap', type: 'number', settings: inr },
+        { id: P.meteredCurrency, name: 'Currency', type: 'text' },
+        { id: P.meteredOwner, name: 'Owner', type: 'text' },
+        { id: P.meteredDecision, name: 'Decision', type: 'text' },
+        { id: P.lastSynced, name: 'Last synced', type: 'date' },
+      ],
+      rows: [
+        metered('met_github', 'GitHub', 'krnl', 4_100, 6_800, 10_000),
+        metered('met_vercel', 'Vercel', 'krnl', 3_200, 5_300, 8_000),
       ],
     },
   ];

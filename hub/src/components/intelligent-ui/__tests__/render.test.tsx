@@ -74,10 +74,10 @@ describe('the burn tracker page, both tiers', () => {
     expect(q('[data-block-id="chart_monthly"] svg path')).not.toBeNull();
     expect(q('[data-block-id="calendar_renewals"] [data-bucket="overdue"]')?.textContent).toContain('krnl.studio domain');
     const headers = [...host.querySelectorAll('[data-block-id="table_expenses"] th')].map((th) => th.textContent);
-    expect(headers).toEqual(['Item', 'Vendor', 'Category', 'Date', 'Amount']);
+    expect(headers).toEqual(['Name', 'Provider', 'Category', 'Date', 'Amount']);
     expect(host.querySelectorAll('[data-block-id="table_expenses"] tbody tr[data-row-id]')).toHaveLength(8);
     expect(text('[data-block-id="table_expenses"] [data-totals]')).toContain('₹2,60,000');
-    expect([...host.querySelectorAll('[role="tab"]')].map((t) => t.textContent)).toEqual(['Expenses', 'By category', 'Subscriptions']);
+    expect([...host.querySelectorAll('[role="tab"]')].map((t) => t.textContent)).toEqual(['Expenses', 'By category', 'Subscriptions', 'Metered infra']);
 
     // Tier 2: the runway gauge, sandboxed.
     const frame = q<HTMLIFrameElement>('iframe[data-widget-slug="burn-runway-gauge"]')!;
@@ -96,14 +96,14 @@ describe('the burn tracker page, both tiers', () => {
   });
 
   test('a deleted property shows a repair card instead of crashing, and offers replacements', async () => {
-    const [expenses, subs] = burnTrackerSampleData(TODAY);
+    const [expenses, ...rest] = burnTrackerSampleData(TODAY);
     const drifted: UiDatabaseSnapshot = {
       ...expenses,
-      properties: [...expenses.properties.filter((p) => p.id !== P.amount), { id: 'p_tax', name: 'Tax', type: 'number' }],
+      properties: [...expenses.properties.filter((p) => p.id !== P.amount && p.id !== P.amountUsd), { id: 'p_tax', name: 'Tax', type: 'number' }],
     };
     const onRepairBinding = vi.fn();
     await render(
-      <IntelligentUiPage spec={burnTrackerTemplateV1} data={createStaticDataSource([drifted, subs])} context={context} onRepairBinding={onRepairBinding} />,
+      <IntelligentUiPage spec={burnTrackerTemplateV1} data={createStaticDataSource([drifted, ...rest])} context={context} onRepairBinding={onRepairBinding} />,
     );
     const repairs = host.querySelectorAll('[data-ui-repair]');
     expect(repairs.length).toBeGreaterThan(0);
@@ -120,9 +120,9 @@ describe('the burn tracker page, both tiers', () => {
   });
 
   test('a renamed property shows its new name', async () => {
-    const [expenses, subs] = burnTrackerSampleData(TODAY);
+    const [expenses, ...rest] = burnTrackerSampleData(TODAY);
     const renamed = { ...expenses, properties: expenses.properties.map((p) => (p.id === P.amount ? { ...p, name: 'Spend' } : p)) };
-    await render(<IntelligentUiPage spec={burnTrackerTemplateV1} data={createStaticDataSource([renamed, subs])} context={context} />);
+    await render(<IntelligentUiPage spec={burnTrackerTemplateV1} data={createStaticDataSource([renamed, ...rest])} context={context} />);
     const headers = [...host.querySelectorAll('[data-block-id="table_expenses"] th')].map((th) => th.textContent);
     expect(headers).toContain('Spend');
     expect(headers).not.toContain('Amount');
