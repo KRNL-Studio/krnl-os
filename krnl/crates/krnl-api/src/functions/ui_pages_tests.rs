@@ -2691,6 +2691,228 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
         msg8.contains("is no longer whole"),
         "expected no-longer-whole conflict for connector recovery, got: {msg8}"
     );
+
+    // 10. Round 23 P1-1: Baseline-only custom install whose retained baseline page spec differs from
+    //     v1 MUST NOT become eligible for a built-in upgrade after its live spec is edited to match v1.
+    {
+        use krnl_core::sync_types::{
+            Change, Field, Operation, Placement, RowMutation, RowOrigin, TransactionId, TypedRowId, WriteKind,
+        };
+
+        let f10 = Fixture::new("ui-template-p2b-retained-spec-baseline");
+        let b10 = f10.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+        let p10 = b10["pages"][0]["id"].as_str().unwrap().to_owned();
+        let w10 = b10["widgets"][0]["id"].as_str().unwrap().to_owned();
+        let v1_live_spec = f10.agent("ui_page_get", json!({ "page": p10 }))["spec"].clone();
+        let mut baseline_doc = f10.w.app.store.read(|r| r.get(Table::UiPages, &p10)).unwrap().unwrap();
+        let p2b_10_record = json!({
+            "id": "burn-tracker@v1",
+            "installKey": "burn-tracker",
+            "databases": b10["databases"],
+            "widgets": [{ "slug": "burn-runway-gauge", "id": w10, "version": 1 }]
+        });
+        baseline_doc.insert(
+            "spec".into(),
+            json!({ "specVersion": 1, "id": "custom_baseline_spec", "title": "Custom Baseline", "root": { "type": "stack", "id": "root", "children": [] } }),
+        );
+        baseline_doc.insert("template".into(), p2b_10_record.clone());
+        baseline_doc.insert("installKey".into(), json!("burn-tracker"));
+        let page_ops: Vec<Operation> = baseline_doc
+            .iter()
+            .filter(|(k, _)| k.as_str() != "_id")
+            .map(|(k, v)| Operation {
+                hlc: Operation::BASELINE_CLOCK,
+                kind: WriteKind::Baseline,
+                change: Change::Set { field: Field::Column(k.clone()), value: v.clone() },
+            })
+            .collect();
+        f10.w
+            .app
+            .store
+            .write(|w| {
+                w.conn().execute("delete from ops where id = ?1", [&p10])?;
+                crate::functions::doc_content::tests::activate_shared_baseline(w, &f10.s.ws, None, [], [17; 32])?;
+                for sql in [
+                    "delete from sync_retained_ops_v2 where op_id in (select op_id from sync_journal_v2 where tbl = ?1 and id = ?2)",
+                    "delete from sync_journal_v2 where tbl = ?1 and id = ?2",
+                    "delete from sync_origins_v2 where tbl = ?1 and id = ?2",
+                ] {
+                    w.conn().execute(sql, (Table::UiPages.number(), &p10))?;
+                }
+                w.seed_v2(&RowMutation {
+                    row: TypedRowId::new(Table::UiPages, p10.clone()).unwrap(),
+                    origin: RowOrigin::LegacyBaseline { manifest: [11u8; 32] },
+                    transaction: TransactionId([11u8; 16]),
+                    placement: Placement { before: None, after: None },
+                    operations: page_ops,
+                })?;
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.spec', json(?1), '$.template', json(?2)) where id = ?3",
+                    (v1_live_spec.to_string(), p2b_10_record.to_string(), &p10),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err10 = f10
+            .w
+            .call(&f10.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+            .unwrap_err();
+        assert_eq!(code_and_message(err10).0, "conflict");
+        assert_eq!(f10.agent("ui_page_get", json!({ "page": p10 }))["spec"], v1_live_spec);
+    }
+
+    // 11. Round 23 P1-2: A multi-page Phase 2B custom bundle that copied the shipped v1 bundle and
+    //     added a second page sharing the same template record MUST NOT upgrade the first page.
+    let f11 = Fixture::new("ui-template-p2b-multipage-custom");
+    let mp = f11.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
+    let mp_p1 = mp["pages"][0]["id"].as_str().unwrap().to_owned();
+    let mp_w = mp["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let mp_p1_spec = f11.agent("ui_page_get", json!({ "page": mp_p1 }))["spec"].clone();
+    let mp_p2 = f11.agent(
+        "ui_page_create",
+        json!({
+            "project": "KOB", "slug": "burn-extra", "title": "Extra",
+            "spec": { "specVersion": 1, "id": "extra", "title": "Extra", "root": { "type": "stack", "id": "root", "children": [] } }
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2b_mp_record = json!({
+        "id": "burn-tracker@v1",
+        "databases": mp["databases"],
+        "widgets": [{ "slug": "burn-runway-gauge", "id": mp_w, "version": 1 }]
+    });
+    f11.w
+        .app
+        .store
+        .write(|w| {
+            for (pid, key) in [(&mp_p1, "burn-tracker"), (&mp_p2, "burn-extra")] {
+                w.conn().execute(
+                    "update uiPages set doc = json_set(doc, '$.installKey', ?1, '$.template', json(?2)) where id = ?3",
+                    (key, p2b_mp_record.to_string(), pid),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let err11 = f11
+        .w
+        .call(&f11.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))
+        .unwrap_err();
+    assert_eq!(code_and_message(err11).0, "conflict");
+    assert_eq!(f11.agent("ui_page_get", json!({ "page": mp_p1 }))["spec"], mp_p1_spec);
+
+    // 12. Round 23 P2-3: A baseline-only `quarterly-budget` custom install whose widget slug is
+    //     `burn-tracker-burn-runway-gauge` (a prefix Phase 2B could never emit for the default
+    //     slug) MUST NOT reserve `"burn-tracker"`.
+    let f12 = Fixture::new("ui-template-p2b-impossible-default-prefix");
+    let ip =
+        f12.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB", "slug": "temp-copy" }));
+    let ip_orig = ip["pages"][0]["id"].as_str().unwrap().to_owned();
+    let ip_wid = ip["widgets"][0]["id"].as_str().unwrap().to_owned();
+    let mut ip_spec = f12.agent("ui_page_get", json!({ "page": ip_orig }))["spec"].clone();
+    fn replace_slug(v: &mut Value) {
+        match v {
+            Value::String(s) if s == "temp-copy-burn-runway-gauge" => *s = "burn-tracker-burn-runway-gauge".into(),
+            Value::Array(a) => a.iter_mut().for_each(replace_slug),
+            Value::Object(m) => m.values_mut().for_each(replace_slug),
+            _ => {}
+        }
+    }
+    replace_slug(&mut ip_spec);
+    f12.w
+        .app
+        .store
+        .write(|w| {
+            w.delete(Table::UiPages, &ip_orig)?;
+            w.conn().execute(
+                "update uiWidgets set doc = json_set(doc, '$.slug', 'burn-tracker-burn-runway-gauge', '$.manifest.slug', 'burn-tracker-burn-runway-gauge') where id = ?1",
+                [&ip_wid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let ip_page = f12.agent(
+        "ui_page_create",
+        json!({ "project": "KOB", "slug": "quarterly-budget", "title": "Quarterly Budget", "spec": ip_spec }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2b_ip_record = json!({
+        "id": "burn-tracker@v1",
+        "databases": ip["databases"],
+        "widgets": [{ "slug": "burn-tracker-burn-runway-gauge", "id": ip_wid, "version": 1 }]
+    });
+    f12.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute("delete from ops where id in (?1, ?2)", (&ip_wid, &ip_page))?;
+            w.conn().execute(
+                "update uiPages set doc = json_remove(json_set(doc, '$.template', json(?1)), '$.installKey') where id = ?2",
+                (p2b_ip_record.to_string(), &ip_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f12.agent("ui_page_list", json!({ "project": "KOB", "include_archived": true, "install_key": "burn-tracker" }))
+            ["pages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let ip_v2 = f12.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(ip_v2["installed"], true);
+    assert_ne!(ip_v2["pages"][0]["id"], ip_page);
+
+    // 13. Round 23 P2-4: A Phase 2B custom page created as `quarterly-budget`, renamed to
+    //     `burn-tracker` before migration `002` (which backfilled `installKey = "burn-tracker"`),
+    //     and later renamed away to `qb-renamed` MUST recover `"quarterly-budget"` from creation
+    //     history so `"burn-tracker"` stays free for a default built-in v2 install.
+    let f13 = Fixture::new("ui-template-p2b-pre002-rename-custom");
+    let c13_spec = json!({
+        "specVersion": 1, "id": "qb_custom", "title": "Quarterly Budget",
+        "root": { "type": "stack", "id": "root", "children": [] }
+    });
+    let c13_page = f13.agent(
+        "ui_page_create",
+        json!({ "project": "KOB", "slug": "quarterly-budget", "title": "Quarterly Budget", "spec": c13_spec }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f13.agent("ui_page_update", json!({ "page": c13_page, "expected_version": 1, "slug": "burn-tracker" }));
+    let p2b_c13_record =
+        json!({ "id": "burn-tracker@v1", "installKey": "burn-tracker", "databases": [], "widgets": [] });
+    f13.w
+        .app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template', json(?1)) where id = ?2",
+                (p2b_c13_record.to_string(), &c13_page),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f13.agent("ui_page_update", json!({ "page": c13_page, "expected_version": 2, "slug": "qb-renamed" }));
+    assert_eq!(
+        f13.agent(
+            "ui_page_list",
+            json!({ "project": "KOB", "include_archived": true, "install_key": "quarterly-budget" })
+        )["pages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let c13_v2 = f13.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    assert_eq!(c13_v2["installed"], true);
+    assert_ne!(c13_v2["pages"][0]["id"], c13_page);
 }
 
 // Round 13 P1-2: `original_field` prefers legacy v1 `ops` creation slug over a post-rename v2

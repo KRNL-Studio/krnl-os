@@ -353,6 +353,7 @@ fn phase2b_builtin_install(
     }
     let mut prefix: Option<Option<String>> = None;
     let mut slugs: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let default_first_slug = bundle.pointer("/pages/0/slug").and_then(Value::as_str);
     for (hw, ww) in have_widgets.iter().zip(want_widgets) {
         let (Some(h_slug), Some(wid), Some(base), Some(want_html)) = (
             hw.get("slug").and_then(Value::as_str),
@@ -364,7 +365,9 @@ fn phase2b_builtin_install(
         };
         let this_prefix = if h_slug == base {
             None
-        } else if let Some(p) = h_slug.strip_suffix(&format!("-{base}")).filter(|p| is_valid_slug(p)) {
+        } else if let Some(p) =
+            h_slug.strip_suffix(&format!("-{base}")).filter(|p| is_valid_slug(p) && Some(*p) != default_first_slug)
+        {
             Some(p.to_owned())
         } else {
             return Ok(None);
@@ -474,7 +477,9 @@ fn phase2b_builtin_install(
     }
     let key = bundle.get("key").and_then(Value::as_str).unwrap_or_default();
     let inferred_install = prefix.as_ref().and_then(|p| p.as_deref());
-    let actual_spec = match r.created_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)? {
+    // Check creation/retained-baseline spec (`original_field`) first so editing a baseline-only
+    // custom page's live spec to match v1 can never turn it into an eligible built-in upgrade.
+    let actual_spec = match r.original_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)? {
         Some(orig) => Some(orig),
         None => r.get_field(Table::UiPages, page_id, "spec").map_err(AppError::Internal)?,
     };
@@ -510,6 +515,40 @@ fn phase2b_builtin_install(
         }
     });
     if !page_matches {
+        return Ok(None);
+    }
+    // A genuine Phase 2B built-in install produced exactly `want_pages.len()` page(s) sharing this
+    // template record. Reject multi-page Phase 2B custom bundles that copied the shipped v1 bundle
+    // and added extra sibling pages.
+    let sibling_count: usize = {
+        let mut stmt = r
+            .conn()
+            .prepare_cached(
+                "select json_extract(doc, '$.template') from uiPages \
+                 where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 \
+                   and ix_legacyTemplate_t = 1",
+            )
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let rows =
+            stmt.query_map([workspace], |row| row.get::<_, String>(0)).map_err(|e| AppError::Internal(e.into()))?;
+        let mut count = 0usize;
+        for row in rows {
+            let other_json = row.map_err(|e| AppError::Internal(e.into()))?;
+            let Ok(ot) = serde_json::from_str::<Value>(&other_json) else { continue };
+            if ot.get("source").is_none()
+                && ot.get("id") == t.get("id")
+                && ot.get("databases") == t.get("databases")
+                && ot.get("widgets") == t.get("widgets")
+            {
+                count += 1;
+                if count > want_pages.len() {
+                    break;
+                }
+            }
+        }
+        count
+    };
+    if sibling_count != want_pages.len() {
         return Ok(None);
     }
     Ok(prefix)
@@ -614,6 +653,20 @@ fn resolve_page_install_key(
             let first_id = t.pointer("/pages/0").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(page_id);
             if !can_follow_page(first_id)? {
                 return Ok(None);
+            }
+            // For a Phase 2B (`source` absent) custom page, any stored `installKey` was backfilled by
+            // migration `002` from the page's slug at migration time (possibly after a rename). Prefer
+            // true creation-time slug history when available so a pre-`002` rename into a built-in
+            // slug (e.g. `quarterly-budget` -> `burn-tracker` -> `qb-renamed`) never reserves the
+            // built-in install key.
+            if t.get("source").is_none() && first_id == page_id {
+                if let Some(Value::String(orig)) =
+                    r.created_field(Table::UiPages, page_id, "slug").map_err(AppError::Internal)?
+                {
+                    if !orig.is_empty() {
+                        return Ok(Some(orig));
+                    }
+                }
             }
         }
     }
