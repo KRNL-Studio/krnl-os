@@ -1778,6 +1778,7 @@ fn burn_tracker_v2_upgrades_a_v1_install_in_place() {
     assert!(got["spec"].to_string().contains(metered["id"].as_str().unwrap()));
     assert!(got["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"), "{}", got["bindings"]);
     assert_eq!(got["template"]["id"], "burn-tracker@v2");
+    assert_eq!(got["template"]["installKey"], "burn-tracker");
 
     // v2 again, twice: a replay, nothing new.
     for _ in 0..2 {

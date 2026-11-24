@@ -200,14 +200,24 @@ export function parseSchema(r: unknown, target?: string, adopted?: Readonly<Reco
     if (x.type === 'title' && out.title === null) out.title = x.name;
     const choices = new Map<string, string | null>();
     const optionIds = new Set<string>();
+    const rawOptions: Array<{ id: string; name: string }> = [];
     const settings = x.settings && typeof x.settings === 'object' ? (x.settings as Record<string, unknown>) : {};
     for (const c of Array.isArray(settings.options) ? settings.options : []) {
       const co = c as Record<string, unknown> | null;
       if (!co || typeof co.id !== 'string' || typeof co.name !== 'string') continue;
       optionIds.add(co.id);
+      rawOptions.push({ id: co.id, name: co.name });
       const key = choiceKey(co.name);
       // A name two choices share is ambiguous: kept as null, never resolved to the first of them.
       choices.set(key, choices.has(key) ? null : co.id);
+    }
+    // If an option's ID equals another option's name (case-insensitively), krnl-serve rejects that ID as
+    // ambiguous while accepting the option's own label — keep the label instead of rewriting it to the ID.
+    for (const opt of rawOptions) {
+      const idLower = opt.id.toLowerCase();
+      if (rawOptions.some((other) => other !== opt && other.name.toLowerCase() === idLower)) {
+        choices.set(choiceKey(opt.name), null);
+      }
     }
     out.byId.set(x.id, { id: x.id, name: x.name, type: typeof x.type === 'string' ? x.type : 'text', choices, optionIds });
   }
@@ -748,32 +758,47 @@ const NOT_WHOLE = /^(?:template_install: )?The install of (\S+) at (\S+) is no l
 /**
  * What survives of an install that is no longer whole, as krnl-serve tells it on the install's pages
  * (`ui_page_list`: each page's `template`, with every database it made that is still there, by ref,
- * as it is called now, with what an upgrade adopted). Matches the exact install (`wantedId` at
- * `wantedSlug`) named by the conflict so a separate copy in the same project is never chosen instead.
+ * as it is called now, with what an upgrade adopted). Matches by the immutable `template.installKey`
+ * (falling back to `slug` only when a minimal stand-in omits `installKey`) and `template.id` named by
+ * the conflict, so renaming the page slug never loses survivors and a separate copy is never chosen.
+ * Also returns the database IDs owned by any other template install so the `db_list` fallback never
+ * binds a database belonging to a separate copy.
  */
-async function survivorsOf(client: KrnlClient, wantedId: string, wantedSlug: string, project: string | undefined, signal?: AbortSignal): Promise<unknown[]> {
+async function survivorsOf(
+  client: KrnlClient,
+  wantedId: string,
+  wantedKey: string,
+  project: string | undefined,
+  signal?: AbortSignal,
+): Promise<{ databases: unknown[]; otherInstallDbIds: Set<string> }> {
   let listed: unknown;
   try {
     listed = await client.call<unknown>('ui_page_list', project ? { project } : {}, signal);
   } catch (e) {
     // Only fall back to name lookup when this krnl-serve does not support ui_page_list; never swallow
     // rate-limit (429), auth, or transient failures, which would risk creating duplicate databases.
-    if (isCode(e, 'not_found') || isCode(e, 'bad_request', /unknown action/i)) return [];
+    if (isCode(e, 'not_found') || isCode(e, 'bad_request', /unknown action/i)) return { databases: [], otherInstallDbIds: new Set() };
     throw e;
   }
   const pages = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { pages?: unknown }).pages) ? (listed as { pages: unknown[] }).pages : [];
-  type Page = { slug?: unknown; projectId?: unknown; template?: { id?: unknown; databases?: unknown } };
-  const exact = (pages as Page[]).find(
-    (p) =>
-      p &&
-      typeof p === 'object' &&
-      p.slug === wantedSlug &&
-      (!project ? !p.projectId : true) &&
-      p.template &&
-      p.template.id === wantedId &&
-      Array.isArray(p.template.databases),
-  );
-  return exact ? (exact.template!.databases as unknown[]) : [];
+  type Page = { slug?: unknown; projectId?: unknown; template?: { id?: unknown; installKey?: unknown; databases?: unknown } };
+  const match = (p: Page): boolean => {
+    if (!p || typeof p !== 'object' || (!project && p.projectId)) return false;
+    const t = p.template;
+    if (!t || t.id !== wantedId || !Array.isArray(t.databases)) return false;
+    // Prefer immutable installKey; only fall back to editable slug when installKey is absent.
+    return typeof t.installKey === 'string' ? t.installKey === wantedKey : p.slug === wantedKey;
+  };
+  const exact = (pages as Page[]).find(match);
+  const otherInstallDbIds = new Set<string>();
+  for (const p of pages as Page[]) {
+    if (p === exact || !p || typeof p !== 'object' || !p.template || !Array.isArray(p.template.databases)) continue;
+    for (const d of p.template.databases as Array<Record<string, unknown>>) {
+      const id = d?.id ?? d?.databaseId;
+      if (typeof id === 'string' && id.trim()) otherInstallDbIds.add(id.trim());
+    }
+  }
+  return { databases: exact ? (exact.template!.databases as unknown[]) : [], otherInstallDbIds };
 }
 
 /**
@@ -793,6 +818,7 @@ export async function resolveInstall(
   if (wanted.every((t) => explicit[t])) return { bindings: complete(explicit), adoptedProperties: {} };
   const args: Record<string, unknown> = { template: opts.template ?? BURN_TRACKER_TEMPLATE };
   if (opts.project) args.project = opts.project;
+  let otherInstallDbIds = new Set<string>();
   const install = async (): Promise<{ databases?: unknown }> => {
     try {
       return await client.call<{ databases?: unknown }>('template_install', args, signal);
@@ -801,7 +827,11 @@ export async function resolveInstall(
       // (by ref, whatever it is called now, with what an upgrade adopted); only what is gone is found
       // by name or made. Any other conflict (an upgrade krnl-serve refused, a name taken) is not swallowed.
       const notWhole = e instanceof KrnlError && e.code === 'conflict' ? NOT_WHOLE.exec(e.message) : null;
-      if (notWhole) return { databases: await survivorsOf(client, notWhole[1]!, notWhole[2]!, opts.project, signal) };
+      if (notWhole) {
+        const recovered = await survivorsOf(client, notWhole[1]!, notWhole[2]!, opts.project, signal);
+        otherInstallDbIds = recovered.otherInstallDbIds;
+        return { databases: recovered.databases };
+      }
       throw e;
     }
   };
@@ -857,8 +887,10 @@ export async function resolveInstall(
     const listed = await client.call<unknown>('db_list', listArgs, signal);
     const rows = Array.isArray(listed) ? listed : listed && typeof listed === 'object' && Array.isArray((listed as { databases?: unknown }).databases) ? (listed as { databases: unknown[] }).databases : [];
     for (const d of rows as Array<Record<string, unknown>>) {
+      const id = typeof d.id === 'string' ? d.id.trim() : '';
+      if (!id || otherInstallDbIds.has(id)) continue;
       const target = typeof d?.name === 'string' ? targetOf(d.name) : null;
-      if (target && lacking.includes(target) && !bound[target] && typeof d.id === 'string' && d.id.trim()) bound[target] = d.id.trim();
+      if (target && lacking.includes(target) && !bound[target]) bound[target] = id;
     }
     for (const target of missingTargets(bound)) {
       // Never resent: a create whose answer was lost may have landed, and a second would be a

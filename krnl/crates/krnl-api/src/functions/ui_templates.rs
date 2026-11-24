@@ -245,8 +245,12 @@ pub(crate) fn template_view(ctx: &Ctx, r: &Read, me: &Doc, record: &Value) -> Ap
             pages.push(page_view(&page));
         }
     }
-    Ok(json!({ "id": record["id"], "source": record["source"], "databases": databases, "widgets": widgets,
-               "pages": pages }))
+    let mut out = json!({ "id": record["id"], "source": record["source"], "databases": databases, "widgets": widgets,
+                          "pages": pages });
+    if let Some(key) = record.get("installKey").filter(|k| k.is_string()) {
+        out["installKey"] = key.clone();
+    }
+    Ok(out)
 }
 
 /// Every page an install made under this name, archived ones included, oldest first.

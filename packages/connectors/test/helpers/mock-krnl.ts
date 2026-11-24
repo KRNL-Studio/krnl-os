@@ -383,7 +383,9 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         // The install's page, with what it made that is still here (krnl-serve's `page_summary`).
         if (!install || (a.project !== undefined && a.project !== install.project)) return ok({ pages: [] });
         const page = { _id: 'page_burn', slug: 'burn-tracker', title: 'Burn tracker', ...(install.project ? { projectId: `prj_${install.project}` } : {}) };
-        return ok({ pages: [{ ...page, template: { id: install.template, source: 'built-in', databases: surviving(TEMPLATES[install.template]!), widgets: [], pages: [] } }] });
+        return ok({
+          pages: [{ ...page, template: { id: install.template, installKey: 'burn-tracker', source: 'built-in', databases: surviving(TEMPLATES[install.template]!), widgets: [], pages: [] } }],
+        });
       }
       case 'project_add': {
         const name = String(a.name ?? '').trim();

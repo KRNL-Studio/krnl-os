@@ -502,9 +502,11 @@ describe('sign-off R3: choice labels keep their inner spacing', () => {
 // Sign-off Round 4: exact conflict install match, never swallow 429 from ui_page_list, canonical template
 // column beats a property whose id equals the column name, and option id never rewritten to another option's name.
 describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, option id-vs-name ambiguity', () => {
-  it('incomplete-install recovery matches the exact install in the conflict, never a separate v2 copy', async () => {
+  it('incomplete-install recovery matches immutable installKey (surviving page slug renames) and skips other copies in db_list', async () => {
     const fresh = await startMockKrnl({ fresh: true });
     try {
+      // A separate v2 copy owns db_v2_met named "Metered Infra" in the same project.
+      fresh.databases.set('db_v2_met', { name: 'Metered Infra', project: 'Finance', properties: [{ id: 'title', name: 'Name', type: 'title' }], rows: [] });
       fresh.intercept = (action) => {
         if (action === 'template_install') {
           return {
@@ -520,10 +522,12 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
                 pages: [
                   {
                     _id: 'page_v2',
-                    slug: 'burn-copy',
+                    // Even if the separate copy took the editable slug "burn-tracker", its installKey differs.
+                    slug: 'burn-tracker',
                     projectId: 'prj_Finance',
                     template: {
                       id: 'burn-tracker@v2',
+                      installKey: 'burn-copy',
                       databases: [
                         { ref: 'db_burn_expenses', id: 'db_v2_ex', name: 'Expenses' },
                         { ref: 'db_burn_subscriptions', id: 'db_v2_sub', name: 'Fixed Subscriptions' },
@@ -533,10 +537,12 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
                   },
                   {
                     _id: 'page_v1',
-                    slug: 'burn-tracker',
+                    // Original page was renamed from slug "burn-tracker" to "my-burn", keeping installKey "burn-tracker".
+                    slug: 'my-burn',
                     projectId: 'prj_Finance',
                     template: {
                       id: 'burn-tracker@v1',
+                      installKey: 'burn-tracker',
                       databases: [
                         { ref: 'db_burn_expenses', id: 'db_v1_ex', name: 'My Expenses' },
                         { ref: 'db_burn_subscriptions', id: 'db_v1_sub', name: 'My Subs' },
@@ -553,7 +559,9 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
       const { bindings } = await resolveInstall(clientOf(fresh), { project: 'Finance' });
       expect(bindings.expenses).toBe('db_v1_ex');
       expect(bindings.subscriptions).toBe('db_v1_sub');
+      // Never binds the separate v2 copy's Metered Infra from db_list; creates its own instead.
       expect(bindings.metered).not.toBe('db_v2_met');
+      expect(fresh.calls.filter((c) => c.action === 'db_create')).toHaveLength(1);
     } finally {
       await fresh.close();
     }
@@ -588,7 +596,7 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
     expect(expectByIds(schema, { Decision: 'Keep' })).toEqual({ s_decision: 'dec_keep' });
   });
 
-  it('expectOf leaves an option id untouched when another option shares its name, so krnl-serve rejects ambiguity', () => {
+  it('expectOf leaves an option id untouched and keeps a valid label when its id collides with another option name', () => {
     const schema = parseSchema(
       {
         properties: [
@@ -599,6 +607,10 @@ describe('sign-off R4: recovery matching, 429 refusal, Decision id collision, op
       },
       'subscriptions',
     );
+    // Sending the colliding ID stays "o_a" so krnl-serve rejects ambiguity; sending "Alpha" stays "Alpha"
+    // so krnl-serve accepts it instead of rewriting it to the ambiguous ID "o_a".
     expect(expectByIds(schema, { Stage: 'o_a' })).toEqual({ stage: 'o_a' });
+    expect(expectByIds(schema, { Stage: 'Alpha' })).toEqual({ stage: 'Alpha' });
+    expect(expectByIds(schema, { Stage: 'O_A' })).toEqual({ stage: 'o_b' });
   });
 });
