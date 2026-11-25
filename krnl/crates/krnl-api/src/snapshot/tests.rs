@@ -481,6 +481,28 @@ fn an_install_that_fails_its_check_puts_the_old_database_back() {
 }
 
 #[test]
+fn a_failed_open_keeps_the_destination_locked_during_rollback() {
+    let dir = scratch("rollback-lock");
+    let target = dir.join("fresh.db");
+    let staged = dir.join("staged.db");
+    drop(Store::open(&staged, &LIVE_KEY).unwrap());
+    // The file passes SQLite's integrity check, but this core cannot open a newer schema.
+    open_keyed(&staged, &LIVE_KEY, read_write()).unwrap().execute_batch("pragma user_version = 2147483647").unwrap();
+    let (target, lock) = lock_destination(&target).unwrap();
+    let installed = install(&target, &staged, &LIVE_KEY, false).unwrap();
+    let (lock, err) = Store::try_open_locked(lock, &target, &LIVE_KEY).err().unwrap();
+    assert!(err.to_string().contains(krnl_store::WRITTEN_BY_NEWER), "{err:#}");
+    assert!(DbLock::take(&target).is_err(), "the open error released the lock");
+    installed.roll_back();
+    assert!(!target.exists());
+    assert!(sibling(&target, ".krnl-lock").is_file(), "rollback removed the lock file");
+    assert!(DbLock::take(&target).is_err(), "another writer can acquire the lock during rollback");
+    drop(lock);
+    assert!(DbLock::take(&target).is_ok());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_rollback_removes_its_sentinel_before_the_copy_it_names() {
     let dir = scratch("rollback-order");
     let target = dir.join("live.db");

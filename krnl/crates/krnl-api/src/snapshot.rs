@@ -186,7 +186,12 @@ fn remove_if_there(path: &Path) -> Result<()> {
 
 /// A file and the SQLite and lock files that go with it.
 fn remove_with_sidecars(path: &Path) {
-    for suffix in ["", "-wal", "-shm", "-journal", ".krnl-lock"] {
+    remove_database_files(path);
+    remove_if_there(&sibling(path, ".krnl-lock")).ok();
+}
+
+fn remove_database_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
         remove_if_there(&sibling(path, suffix)).ok();
     }
 }
@@ -301,6 +306,21 @@ pub fn check_interrupted(db: &Path) -> Result<()> {
         db = db.display(),
         sentinel = sentinel.display()
     )
+}
+
+/// Resolve and lock the destination before startup, restore or import can change it.
+pub fn lock_destination(db: &Path) -> Result<(PathBuf, DbLock)> {
+    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let resolved = krnl_keys::real_path(db)?;
+    let lock = DbLock::take(&resolved)?;
+    // Older builds could leave the marker beside the name given on the command line.
+    if db != resolved {
+        check_interrupted(db)?;
+    }
+    check_interrupted(&resolved)?;
+    Ok((resolved, lock))
 }
 
 /// Write `bytes` to `path` durably: a private file beside it, fsynced, renamed into place, the directory
@@ -1090,7 +1110,8 @@ impl Installed {
                     sentinel.display()
                 ),
             },
-            None => remove_with_sidecars(&self.db),
+            // The lock file must stay at this path while the caller holds it.
+            None => remove_database_files(&self.db),
         }
     }
 }
@@ -1214,7 +1235,7 @@ pub(crate) fn install(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -
 /// Put the snapshot `input` in place as the database at `db`, encrypted with `key` (the module's
 /// documentation). No core may have `db` open. A database with data there already is only replaced with
 /// `force`, and kept beside it as a rollback copy.
-pub fn import(input: &Path, db: &Path, key: &[u8; 32], options: ImportOptions) -> Result<SnapshotInfo> {
+pub fn import(input: &Path, destination: &Path, key: &[u8; 32], options: ImportOptions) -> Result<SnapshotInfo> {
     ensure!(input.is_file(), "there is no snapshot at {}", input.display());
     let size = input.metadata()?.len();
     ensure!(
@@ -1222,11 +1243,8 @@ pub fn import(input: &Path, db: &Path, key: &[u8; 32], options: ImportOptions) -
         "the snapshot is {size} bytes, more than the {} an import takes (--max-import-bytes)",
         options.max_bytes
     );
-    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir)?;
-    }
-    let lock = DbLock::take(db)?;
-    check_interrupted(db)?;
+    let (db, lock) = lock_destination(destination)?;
+    let db = db.as_path();
     let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
     if has_data && !options.force {
         bail!("{} has data already: pass --force to replace it (it is kept beside it)", db.display());
@@ -1262,7 +1280,13 @@ pub fn import(input: &Path, db: &Path, key: &[u8; 32], options: ImportOptions) -
     remove_with_sidecars(&staged);
     let Placed { format, attachments, attachment_bytes, rebound, installed } = placed?;
     // The core's own open, under the lock held all along: its migrations run, and it reads every table.
-    let opened = Store::open_locked(lock, db, key).map(drop).and_then(|()| check(db, key));
+    let (lock, opened) = match Store::try_open_locked(lock, db, key) {
+        Ok(store) => {
+            let lock = store.into_lock();
+            (lock, check(db, key))
+        }
+        Err((lock, e)) => (lock, Err(e)),
+    };
     let mut info = match opened {
         Ok(info) => info,
         Err(e) => {
@@ -1271,7 +1295,8 @@ pub fn import(input: &Path, db: &Path, key: &[u8; 32], options: ImportOptions) -
         }
     };
     let replaced = installed.commit()?;
-    info.path = db.to_owned();
+    drop(lock);
+    info.path = destination.to_owned();
     info.format = format;
     info.attachments = attachments;
     info.attachment_bytes = attachment_bytes;

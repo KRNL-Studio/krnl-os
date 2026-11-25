@@ -493,11 +493,8 @@ pub fn restore_latest(client: &S3Client, db: &Path, key: &[u8; 32], force: bool)
 /// `key`: the one `options.backup` names, or the newest that passes every check (the module's
 /// documentation). A database with data there is replaced only with `force`, and kept beside it.
 pub fn restore(client: &S3Client, db: &Path, key: &[u8; 32], options: &RestoreOptions) -> Result<BackupInfo> {
-    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let lock = krnl_store::DbLock::take(db)?;
-    restore_locked(client, lock, db, key, options).map(|(info, _store)| info)
+    let (db, lock) = snapshot::lock_destination(db)?;
+    restore_locked(client, lock, &db, key, options).map(|(info, _store)| info)
 }
 
 /// Restore while holding the database lock. The open store keeps the lock for the caller.
@@ -557,10 +554,11 @@ pub fn restore_locked(
         remove_staged(&staged);
         match outcome {
             Ok((info, installed)) => {
-                let store = match krnl_store::Store::open_locked(lock, db, key) {
+                let store = match krnl_store::Store::try_open_locked(lock, db, key) {
                     Ok(store) => store,
-                    Err(e) => {
+                    Err((lock, e)) => {
                         installed.roll_back();
+                        drop(lock);
                         return Err(e.context(
                             "the restored database does not open as a workspace; the restore was rolled back",
                         ));

@@ -80,7 +80,7 @@ use krnl_api::snapshot::{ExportOptions, ImportOptions, Rebind};
 use krnl_api::storage_s3::{S3Client, S3Config};
 use krnl_api::{App, Identity};
 use krnl_keys::KeySource;
-use krnl_store::{DbLock, Store};
+use krnl_store::Store;
 
 /// The value after `name`, or the environment's `env`.
 fn arg(args: &[String], name: &str, env: Option<&str>) -> Option<String> {
@@ -325,13 +325,7 @@ fn backups_and_grace(args: &[String], blobs: bool) -> Result<(Option<BackupConfi
 fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Config>) -> Result<(Store, [u8; 32])> {
     let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
     ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
-    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let db = krnl_keys::real_path(db)?;
-    let lock = DbLock::take(&db)?;
-    // An interrupted import must be settled before the core opens or creates its database.
-    krnl_api::snapshot::check_interrupted(&db)?;
+    let (db, lock) = krnl_api::snapshot::lock_destination(db)?;
     let new = krnl_api::hosted::check_new_workspace(&db, hosted, init || restore)?;
     if restore {
         let config = blobs.context("--restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
@@ -603,6 +597,29 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn offline_restore_and_import_through_a_symlink_cannot_replace_an_open_database() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-lock-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("actual.db");
+        let alias = dir.join("workspace.db");
+        let key = hex::encode([4; 32]);
+        let (store, key) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+        std::os::unix::fs::symlink(&db, &alias).unwrap();
+        let client = S3Client::new(restore_config());
+        let options = krnl_api::backup::RestoreOptions { force: true, ..Default::default() };
+        let err = krnl_api::backup::restore(&client, &alias, &key, &options).unwrap_err();
+        assert!(err.to_string().contains(krnl_store::ALREADY_OPEN), "{err:#}");
+        let snapshot = dir.join("snapshot.krnl");
+        std::fs::write(&snapshot, []).unwrap();
+        let options = ImportOptions { snapshot_key: None, force: true, max_bytes: 1, rebind: None };
+        let err = krnl_api::snapshot::import(&snapshot, &alias, &key, options).unwrap_err();
+        assert!(err.to_string().contains(krnl_store::ALREADY_OPEN), "{err:#}");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_core_for_one_person_listens_on_this_machine_only() {
         for addr in ["0.0.0.0:3000", "192.168.1.4:3000", "[::]:3000"] {
@@ -693,9 +710,29 @@ mod tests {
         krnl_api::snapshot::check_interrupted(&db).unwrap();
         std::fs::write(krnl_api::snapshot::import_sentinel(&db), br#"{"rollback":"/data/krnl.db.replaced-1-ab"}"#)
             .unwrap();
-        let err = krnl_api::snapshot::check_interrupted(&db).unwrap_err().to_string();
+        let err = open_workspace(&args(&["--init"]), &db, true, None).err().unwrap().to_string();
         assert!(err.contains("interrupted") && err.contains("/data/krnl.db.replaced-1-ab"), "{err}");
         assert!(!db.exists(), "an empty database was made in its place");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_checks_for_an_interrupted_import_at_both_names_of_a_database() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-interrupted-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("actual.db");
+        let alias = dir.join("workspace.db");
+        std::fs::write(&db, []).unwrap();
+        std::os::unix::fs::symlink(&db, &alias).unwrap();
+        for path in [&db, &alias] {
+            let sentinel = krnl_api::snapshot::import_sentinel(path);
+            std::fs::write(&sentinel, br#"{"rollback":"kept.db"}"#).unwrap();
+            let err = open_workspace(&args(&["--init"]), &alias, true, None).err().unwrap().to_string();
+            assert!(err.contains("interrupted") && err.contains("kept.db"), "{err}");
+            assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
+            std::fs::remove_file(sentinel).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

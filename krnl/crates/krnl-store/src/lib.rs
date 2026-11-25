@@ -514,28 +514,44 @@ impl Store {
 
     /// Open the database whose lock the caller already holds.
     pub fn open_locked(lock: DbLock, path: &Path, key: &[u8; 32]) -> Result<Store> {
-        let writer = connect(path, key)?;
-        migrate(&writer)?;
-        let device = device_id(&writer)?;
-        let device_number = u64::from_str_radix(&device, 16)?;
-        let mut clock = Clock::new(device_number);
-        // Never hand out a clock reading below one already in the log (the wall clock may have gone back).
-        let newest: Option<String> = writer.query_row("select max(hlc) from ops", [], |r| r.get(0))?;
-        if let Some(h) = newest.as_deref().and_then(Hlc::decode) {
-            clock.observe(h);
-        }
-        if let Some(h) = ops::sync_clock_v2(&writer)? {
-            clock.observe(h);
-        }
-        // The newest creation time in any table, so a row made after a restart sorts after every other.
-        let union = Table::ALL
-            .iter()
-            .map(|t| format!("select max(created) c from {}", t.name()))
-            .collect::<Vec<_>>()
-            .join(" union all ");
-        let last_created: f64 = writer
-            .query_row(&format!("select max(c) from ({union})"), [], |r| r.get::<_, Option<f64>>(0))?
-            .unwrap_or(0.0);
+        Self::try_open_locked(lock, path, key).map_err(|(_lock, e)| e)
+    }
+
+    /// Open the database, returning the lock on failure so the caller can roll back under it.
+    pub fn try_open_locked(
+        lock: DbLock,
+        path: &Path,
+        key: &[u8; 32],
+    ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        let open = || -> Result<_> {
+            let writer = connect(path, key)?;
+            migrate(&writer)?;
+            let device = device_id(&writer)?;
+            let device_number = u64::from_str_radix(&device, 16)?;
+            let mut clock = Clock::new(device_number);
+            // Never hand out a clock reading below one already in the log (the wall clock may have gone back).
+            let newest: Option<String> = writer.query_row("select max(hlc) from ops", [], |r| r.get(0))?;
+            if let Some(h) = newest.as_deref().and_then(Hlc::decode) {
+                clock.observe(h);
+            }
+            if let Some(h) = ops::sync_clock_v2(&writer)? {
+                clock.observe(h);
+            }
+            // The newest creation time in any table, so a row made after a restart sorts after every other.
+            let union = Table::ALL
+                .iter()
+                .map(|t| format!("select max(created) c from {}", t.name()))
+                .collect::<Vec<_>>()
+                .join(" union all ");
+            let last_created: f64 = writer
+                .query_row(&format!("select max(c) from ({union})"), [], |r| r.get::<_, Option<f64>>(0))?
+                .unwrap_or(0.0);
+            Ok((writer, device, clock, last_created))
+        };
+        let (writer, device, clock, last_created) = match open() {
+            Ok(opened) => opened,
+            Err(e) => return Err((lock, e)),
+        };
         Ok(Store {
             _lock: lock,
             path: path.to_owned(),
@@ -548,6 +564,11 @@ impl Store {
             readers: Mutex::new(Vec::new()),
             sync_write_check: Mutex::new(None),
         })
+    }
+
+    /// Close the database and return its lock for the caller to hold during further checks.
+    pub fn into_lock(self) -> DbLock {
+        self._lock
     }
 
     pub fn path(&self) -> &Path {
