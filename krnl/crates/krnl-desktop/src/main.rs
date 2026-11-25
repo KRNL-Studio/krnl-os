@@ -31,6 +31,7 @@ use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(target_os = "macos")]
+mod file_downloads;
 mod macos;
 mod menu;
 mod native_auth;
@@ -163,6 +164,7 @@ fn token_script(origin: &str, token: &str, name: &str) -> String {
 fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, started: Instant) -> Result<()> {
     let url: tauri::Url = format!("{origin}/").parse()?;
     let allowed = origin.to_owned();
+    let downloads = file_downloads::Downloads::new(origin);
     WebviewWindowBuilder::new(app, format!("main-{n}"), WebviewUrl::External(url))
         .title("KRNL OS")
         .inner_size(1280.0, 820.0)
@@ -177,6 +179,8 @@ fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, sta
             }
             ok
         })
+        // "Open file" saves the core's own file to Downloads and shows it; any other download is refused.
+        .on_download(move |_, event| downloads.on_event(event))
         .on_page_load(move |w, payload| {
             // The page is going: the remote homes' sockets it opened go with it.
             if payload.event() == PageLoadEvent::Started {
