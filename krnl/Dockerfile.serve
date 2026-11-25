@@ -116,6 +116,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 # The image's toolchain is the one rust-toolchain.toml pins; this keeps rustup from fetching its extras.
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
+# Fly's remote builder has 4 GB and no swap. krnl-api in 4 codegen units peaks at about 3.5 GB and is
+# killed there. 16 units and 2 jobs peak at about 2.6 GB, for a slower build of the same code.
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=2
 WORKDIR /src/krnl
 COPY krnl/ ./
 # The one file outside krnl/ the core compiles in (include_str! in
