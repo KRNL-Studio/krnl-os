@@ -28,6 +28,10 @@ CAP = 37_580_963_840
 # vCPUs per guest, two admitted at once, fill the 8 threads only when the host has nothing else to
 # do; krnl-ci-vm@.service caps each guest and gives way to the desktop under contention.
 GUEST_CPUS = 4
+# A guest admitted to a job grows from about 1.5 GiB idle to its 6.2 GiB cap. Admit one only with
+# 6 GiB available, so even while a guest from the last job is still powering off (see released),
+# the workstation keeps over 1 GiB available. Otherwise the job waits, as it did for the slot.
+ADMIT_MEMORY = 6 * 1024**3
 RUNNER_VERSION = "2.338.2"
 RUNNER_SHA256 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 NETWORK = "version: 2\nethernets:\n  ci:\n    match:\n      macaddress: '52:54:00:72:01:01'\n    dhcp4: true\n"
@@ -45,8 +49,11 @@ umount /run/krnl-ci-seed
 # done; three minutes later (time to report it) the disposable guest is switched off outright.
 umask 022
 install -d -o ci -g ci -m 700 /run/krnl-ci-done
+# It also tells the host's slot broker the job is over (D on the admission port), so the next job
+# need not wait out those three minutes. A failure there must not fail the job.
 cat > /usr/local/lib/krnl-ci/job-done.sh <<'EOF'
 #!/bin/sh
+timeout 5 sh -c 'printf D > /dev/virtio-ports/krnl-ci-admit' 2>/dev/null || true
 exec touch /run/krnl-ci-done/job
 EOF
 chmod 755 /usr/local/lib/krnl-ci/job-done.sh
@@ -82,6 +89,14 @@ def run(*args, **options):
 
 def free_space():
     return shutil.disk_usage(ROOT).free
+
+
+def memory_available():
+    with open("/proc/meminfo") as meminfo:
+        for line in meminfo:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    return 0
 
 
 def require_volume(*, for_job=True):
@@ -222,7 +237,7 @@ def broker(path, ended):
             except TimeoutError:
                 continue
         while not ended.is_set():
-            if free_space() >= RESERVE:
+            if free_space() >= RESERVE and memory_available() >= ADMIT_MEMORY:
                 for number in (1, 2):
                     with (CONTROL / f"slot-{number}.lock").open("a") as slot:
                         try:
@@ -230,9 +245,29 @@ def broker(path, ended):
                         except BlockingIOError:
                             continue
                         client.sendall(b"Y")
-                        ended.wait()
+                        released(client, ended)
                         return
             ended.wait(2)
+
+
+def released(client, ended):
+    # The job-completed hook sends D: the job is over and the guest only waits to power off, so the
+    # slot goes to the next job now rather than when the guest exits up to three minutes later. A
+    # job could send D early, but that only lets the third guest start, and only with the memory
+    # for it (ADMIT_MEMORY).
+    while not ended.is_set():
+        try:
+            data = client.recv(1)
+        except TimeoutError:
+            continue
+        except OSError:
+            data = b""
+        if data == b"D":
+            return
+        if data == b"":
+            # The port's socket is gone, which happens only as QEMU exits: hold the slot until then.
+            ended.wait()
+            return
 
 
 def serve(release):
