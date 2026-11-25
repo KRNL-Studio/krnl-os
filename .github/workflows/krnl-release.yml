@@ -142,6 +142,9 @@ jobs:
           sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config patchelf file
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
+          # limit and evicted main's. This build runs on tags and pull requests, so it saves nothing.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
       - uses: actions/setup-node@v4
         with:

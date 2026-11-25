@@ -110,6 +110,9 @@ jobs:
           targets: ${{ env.TARGET }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
+          # limit and evicted main's. This build runs on tags and pull requests, so it saves nothing.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
           key: ${{ env.TARGET }}
       - name: Build krnld
