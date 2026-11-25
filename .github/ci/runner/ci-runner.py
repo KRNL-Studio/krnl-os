@@ -23,7 +23,12 @@ CONTROL = ROOT / "control"
 RELEASES = ("2204", "2404", "2604")
 REPO = "https://github.com/KRNL-Studio/krnl-os"
 RESERVE = 60 * 1024**3
-CAP = 37_580_963_840
+# 50 GiB, grown from 35 on 26 November 2026 to hold the build caches (CACHE_GIB). Its largest use
+# (three images, two job overlays and the caches, about 45 GiB) still leaves the SSD over RESERVE.
+CAP = 53_687_091_200
+# Each release's build cache disk (sccache, Cargo's registry and git checkouts, npm's cache), in GiB.
+# It outlives the job; a release runs one guest at a time, so it has one writer. 2604 runs most jobs.
+CACHE_GIB = {"2204": 4, "2404": 6, "2604": 6}
 # Two vCPUs per guest, two guests admitted at once. Four were tried on 25 November 2026: with both
 # slots busy the workstation's 4 cores (8 threads) were the limit, so jobs were no faster (a cold
 # side-by-side build 11.5 minutes against 10.6) while the desktop's CPU pressure rose tenfold.
@@ -49,6 +54,7 @@ umask 022
 install -d -o ci -g ci -m 700 /run/krnl-ci-done
 cat > /usr/local/lib/krnl-ci/job-done.sh <<'EOF'
 #!/bin/sh
+sync
 exec touch /run/krnl-ci-done/job
 EOF
 chmod 755 /usr/local/lib/krnl-ci/job-done.sh
@@ -64,8 +70,36 @@ EOF
 cat > /etc/systemd/system/krnl-ci-done.service <<'EOF'
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'sleep 60; exec systemctl poweroff --force --force'
+ExecStart=/bin/sh -c 'sleep 60; rm -f /var/cache/krnl-ci/Runner_*.log; cp /opt/actions-runner/_diag/Runner_*.log /var/cache/krnl-ci/ 2>/dev/null; sync; exec systemctl poweroff --force --force'
 EOF
+# The build cache disk, when the host attached one (CACHE_GIB). The guest is switched off without
+# unmounting it, so check it first, and start it empty if it cannot be repaired: it is only a cache.
+# Jobs get it through the runner's environment. Any failure here leaves them building as before.
+cache_disk() {
+  disk=$(blkid -L KRNLCACHE) || return 0
+  e2fsck -p "$disk" >/dev/null 2>&1 || [ $? -lt 4 ] || mkfs.ext4 -q -F -m 0 -L KRNLCACHE -E root_owner=1000:1000 "$disk"
+  install -d /var/cache/krnl-ci
+  mount -o noatime,nosuid,nodev "$disk" /var/cache/krnl-ci || return 1
+  # npm's cache and Cargo's registry have no size limit of their own: past 85% full, start them over.
+  if [ "$(df --output=pcent /var/cache/krnl-ci | tail -1 | tr -dc 0-9)" -gt 85 ]; then
+    rm -rf /var/cache/krnl-ci/npm /var/cache/krnl-ci/cargo-registry /var/cache/krnl-ci/cargo-git
+  fi
+  for dir in sccache npm cargo-registry cargo-git; do install -d -o ci -g ci "/var/cache/krnl-ci/$dir" || return 1; done
+  install -d -o ci -g ci /home/ci/.cargo /home/ci/.cargo/registry /home/ci/.cargo/git || return 1
+  mount --bind /var/cache/krnl-ci/cargo-registry /home/ci/.cargo/registry || return 1
+  mount --bind /var/cache/krnl-ci/cargo-git /home/ci/.cargo/git || return 1
+  # sccache keeps two thirds of the disk and evicts the oldest past that.
+  size=$(df -BM --output=size /var/cache/krnl-ci | tail -1 | tr -dc 0-9)
+  {
+    printf '[Service]\\n'
+    printf 'Environment=npm_config_cache=/var/cache/krnl-ci/npm\\n'
+    if [ -x /usr/local/bin/sccache ]; then
+      printf 'Environment=RUSTC_WRAPPER=/usr/local/bin/sccache SCCACHE_DIR=/var/cache/krnl-ci/sccache\\n'
+      printf 'Environment=SCCACHE_CACHE_SIZE=%sM SCCACHE_IGNORE_SERVER_IO_ERROR=1\\n' $((size * 2 / 3))
+    fi
+  } > /etc/systemd/system/krnl-actions-runner.service.d/cache.conf
+}
+cache_disk || rm -f /etc/systemd/system/krnl-actions-runner.service.d/cache.conf
 # The image's runner unit says CARGO_BUILD_JOBS=2. Follow the CPUs this guest was given (GUEST_CPUS
 # below) instead, so the image need not be rebuilt if that changes.
 cat > /etc/systemd/system/krnl-actions-runner.service.d/cpus.conf <<EOF
@@ -109,6 +143,7 @@ def paths(release):
         "qmp": CONTROL / f"{stem}-qmp.sock",
         "admit": CONTROL / f"{stem}-admit.sock",
         "known": CONTROL / f"{stem}-hosts",
+        "cache": VOLUME / f"cache/ubuntu-{release}.img",
     }
 
 
@@ -196,6 +231,8 @@ def guest(release, *, listening=False, maintenance=False):
             if listening:
                 seed(p, release)
                 argv.extend(["-drive", f"file={p['seed']},if=virtio,format=raw,readonly=on"])
+                if p["cache"].is_file():
+                    argv.extend(["-drive", f"file={p['cache']},if=virtio,format=raw,cache=writeback"])
             process = subprocess.Popen(argv)
             yield process, p
         finally:
@@ -294,6 +331,30 @@ def refresh(release):
     print(f"krnl-{release}: verified Runner.Listener {version}")
 
 
+def make_cache(release):
+    # A sparse ext4 image: it takes room on the volume only as the guest fills it.
+    p = paths(release)
+    if p["cache"].exists():
+        print(f"krnl-{release}: {p['cache']} is already there")
+        return
+    p["cache"].parent.mkdir(mode=0o700, exist_ok=True)
+    pending = p["cache"].with_suffix(".new")
+    with pending.open("wb") as image:
+        image.truncate(CACHE_GIB[release] * 1024**3)
+    run("mkfs.ext4", "-q", "-F", "-m", "0", "-L", "KRNLCACHE", "-E", "root_owner=1000:1000", pending)
+    pending.replace(p["cache"])
+    print(f"krnl-{release}: made a {CACHE_GIB[release]} GiB build cache")
+
+
+def bake(release, toolchain, targets):
+    # Changes the base image itself, so its guest must be stopped: guest() takes the release's lock.
+    script = Path(__file__).with_name("bake-guest.sh").read_bytes()
+    with guest(release, maintenance=True) as (process, p):
+        command = connect_guest(process, release, p["known"])
+        run(*command, shlex.join(("sudo", "bash", "-s", "--", toolchain, *targets)), input=script)
+    print(f"krnl-{release}: baked Rust {toolchain} and sccache into the image")
+
+
 def register():
     if subprocess.run(("systemctl", "--user", "is-active", "--quiet", "krnl-ci.target")).returncode == 0:
         raise RuntimeError("stop the runners before registering")
@@ -324,8 +385,12 @@ def register():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "start", "stop", "register", "prune", "serve", "wait-volume", "refresh"))
+    parser.add_argument("command", choices=("status", "start", "stop", "register", "prune", "serve", "wait-volume",
+                                            "refresh", "cache", "bake"))
     parser.add_argument("release", nargs="?", choices=RELEASES)
+    # bake: the Rust toolchain (krnl/rust-toolchain.toml's channel), then any extra targets.
+    parser.add_argument("toolchain", nargs="?")
+    parser.add_argument("targets", nargs="*")
     args = parser.parse_args()
     os.umask(0o077)
     CONTROL.mkdir(mode=0o700, exist_ok=True)
@@ -345,6 +410,16 @@ def main():
         if not args.release:
             parser.error("refresh requires an Ubuntu label")
         refresh(args.release)
+    elif args.command == "cache":
+        if not args.release:
+            parser.error("cache requires an Ubuntu label")
+        with (CONTROL / f"{args.release}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            make_cache(args.release)
+    elif args.command == "bake":
+        if not args.release or not args.toolchain:
+            parser.error("bake requires an Ubuntu label and a Rust toolchain")
+        bake(args.release, args.toolchain, args.targets)
     elif args.command == "register":
         register()
     elif args.command == "start":
