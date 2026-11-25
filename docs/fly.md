@@ -1,6 +1,6 @@
 # KRNL OS on Fly.io
 
-The hosted pilot at `next.os.krnl.studio` is `krnl-serve` on Fly.io: one machine in `bom`, its
+The hosted pilot at `next.os.krnl.studio` is `krnl-serve` on Fly.io: one machine in `sin` (Singapore; Fly no longer offers Mumbai), its
 database on a Fly volume, stored files and hourly encrypted backups in Cloudflare R2. The legacy
 Vercel app at `os.krnl.studio` keeps running until the cutover.
 
@@ -19,7 +19,7 @@ first deploy.
 
 | What | Where | Why |
 |---|---|---|
-| One machine, `bom` | `fly.toml` | The database is one SQLite file. It has one writer, on one volume |
+| One machine, `sin` | `fly.toml` | The database is one SQLite file. It has one writer, on one volume |
 | Volume `krnl_data` on `/data` | `[mounts]` | Holds `/data/krnl.db` |
 | `auto_stop_machines = "off"` | `[http_service]` | The machine holds realtime sockets. It never stops for being idle |
 | Health check `GET /healthz` | `[[http_service.checks]]` | 200 once the database is open, 503 while stopping. It answers whatever the Host header says, because Fly checks by the machine's own address |
@@ -100,10 +100,10 @@ From the repository's root, with `flyctl` signed in to the KRNL org.
    fly apps create <app>
    ```
 
-2. Create the volume, in `bom`, once:
+2. Create the volume, in `sin`, once:
 
    ```sh
-   fly volumes create krnl_data --region bom --size 3
+   fly volumes create krnl_data --region sin --size 3
    ```
 
    Fly snapshots volumes daily and keeps them for 5 days by default. That is a second line of
@@ -219,7 +219,7 @@ only reads. Anything else the drill core tries in the bucket is refused and logg
 
    ```sh
    fly apps create <app>-drill
-   fly volumes create krnl_data --app <app>-drill --region bom --size 3
+   fly volumes create krnl_data --app <app>-drill --region sin --size 3
    ```
 
 2. Production's `KRNL_DB_KEY_HEX`, auth secrets, `KRNL_S3_ENDPOINT`, `KRNL_S3_BUCKET` and
@@ -262,7 +262,7 @@ Fence the workspace first if it is still up (`POST /api/admin/fence {"readOnly":
 nothing is written after the backup you restore. Then restore onto a fresh volume, as in the drill,
 on the production app:
 
-1. `fly volumes create krnl_data --region bom --size 3` (the old volume stays, for a look later).
+1. `fly volumes create krnl_data --region sin --size 3` (the old volume stays, for a look later).
 2. `fly machine destroy <old machine id>` (its volume is kept).
 3. `fly secrets set --stage KRNL_RESTORE=1`, and `KRNL_BACKUP_KEY=<key>` for a backup other than
    the newest.

@@ -1,10 +1,10 @@
-# KRNL OS on Fly.io: krnl-serve, one machine in bom, its database on a volume. See docs/fly.md for the
+# KRNL OS on Fly.io: krnl-serve, one machine in sin (Singapore), its database on a volume. See docs/fly.md for the
 # first deploy, backups to R2 and the restore drill.
 #
 # Secrets are set with `fly secrets set`, never here (docs/fly.md lists their names).
 
-app = "krnl-os-next" # a placeholder: the real name once the Fly org exists
-primary_region = "bom"
+app = "krnl-os-next" # in the krnl-studio org
+primary_region = "sin" # Singapore: Fly no longer offers Mumbai (bom)
 # The core folds its WAL in on the way out, after up to KRNL_SHUTDOWN_GRACE_SECS (20) for requests
 # in flight. Give it more than that.
 kill_signal = "SIGTERM"
