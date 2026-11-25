@@ -105,7 +105,9 @@ jobs:
       - name: Build the app, with the smoke feature
         run: cargo build -p krnl-desktop --features smoke --locked
       - name: Smoke test
-        run: node tools/smoke.mjs --bin target/debug/krnl-desktop
+        run: |
+          node --test tools/smoke.test.mjs
+          node tools/smoke.mjs --bin target/debug/krnl-desktop
       # A machine with no Secret Service: the app keeps its database key as a systemd credential
       # (krnl-keys' Linux fallback), then opens the database with it after a restart. Ubuntu 26.04's
       # systemd is new enough (256 or newer), so these run here rather than being skipped.
