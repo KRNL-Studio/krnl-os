@@ -53,6 +53,14 @@ no one's history, and stops on the day it expires, a year at most.
 | [`db_create`](#db_create) | writes | write | yes |
 | [`db_property_add`](#db_property_add) | writes | write | yes |
 | [`db_update`](#db_update) | writes | no | yes |
+| [`ui_page_create`](#ui_page_create) | writes | no | yes |
+| [`ui_page_update`](#ui_page_update) | writes | no | yes |
+| [`ui_page_get`](#ui_page_get) | reads | no | yes |
+| [`ui_page_list`](#ui_page_list) | reads | no | yes |
+| [`ui_widget_save`](#ui_widget_save) | writes | no | yes |
+| [`ui_widget_get`](#ui_widget_get) | reads | no | yes |
+| [`ui_widget_list`](#ui_widget_list) | reads | no | yes |
+| [`template_install`](#template_install) | writes | no | yes |
 | [`checkin`](#checkin) | writes | no | yes |
 | [`done`](#done) | writes | no | yes |
 | [`post`](#post) | writes | no | yes |
@@ -403,6 +411,7 @@ Add up to 500 rows of {propertyName:value}. Optional key_property updates matchi
 | `template` | string | no | Template name; omit for default, empty string for a blank row. Supplied values override presets. |
 | `key_property` | string | no |  |
 | `batch_id` | string | no |  |
+| `by_id` | boolean | no | true: every row key and key_property is a property ID from db_schema, and only that (never a name); one no property has is refused with not_found. |
 
 ## db_import_sheet
 
@@ -440,6 +449,8 @@ Update IDs, individual edits, or a filter page of up to 500 rows (limit asks for
 | `dry_run` | boolean | no |  |
 | `confirmation` | string | no |  |
 | `batch_id` | string | no |  |
+| `by_id` | boolean | no | true: every values and expect key is a property ID from db_schema, and only that (never a name). A values key no property has is refused with not_found, an expect key with bad_request. |
+| `schema_hash` | string | no | The schemaHash db_schema gave: if the properties changed since (one added, removed or changed), the update is refused with conflict and nothing is written. |
 
 ## db_row_page
 
@@ -524,6 +535,97 @@ Rename a database, or set its icon or description. Needs edit access to docs whe
 | `icon` | string | no | An emoji. |
 | `description` | string | no |  |
 
+## ui_page_create
+
+Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/section/tabs of kpi_card, data_table, chart_block, board_view, calendar_view, embedded_widget, action_button blocks). Every databaseId and propertyId must be one in this workspace you can see, of the type its block needs; a button action or a widget grant needs one you can edit; embedded_widget blocks name a widget by widgetSlug or widgetId from ui_widget_save. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `spec` | object | yes | The page spec. Its widgets list may define widgets inline; prefer ui_widget_save so other pages can reuse them. |
+| `slug` | string | no | A unique name in the workspace: lowercase letters, digits and dashes. |
+| `title` | string | no | Defaults to the spec title. |
+| `icon` | string | no | An emoji. |
+| `pinned` | boolean | no | Show it in the sidebar. Default false. |
+| `project` | string | no |  |
+| `folder` | string | no |  |
+| `doc` | string | no | A doc ID to embed the page in, instead of a project or folder; it takes the doc's place. |
+
+## ui_page_update
+
+Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `page` | string | yes | Page ID or slug, from ui_page_list. |
+| `expected_version` | integer | yes | The version ui_page_get returned. |
+| `spec` | object | no | The whole new spec. |
+| `title` | string | no |  |
+| `icon` | string or null | no | An emoji, or null to clear it. |
+| `slug` | string or null | no | A new slug, or null to clear it. An empty string is not a slug and is refused. |
+| `pinned` | boolean | no |  |
+
+## ui_page_get
+
+Read a page: its spec and version, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `page` | string | yes | Page ID or slug, from ui_page_list. |
+
+## ui_page_list
+
+List the Knowledge App Pages you can see, newest first: id, slug, title, version, where each is filed.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | no |  |
+| `pinned` | boolean | no | Only pinned (true) or unpinned (false) pages. |
+| `doc` | string | no | Only pages embedded in this doc. |
+| `include_archived` | boolean | no | Include archived pages as well. Default false. |
+| `install_key` | string | no | Only pages belonging to this template install key. |
+
+## ui_widget_save
+
+Save a sandboxed widget by its manifest slug: a new slug makes it (version 1), an existing one needs expected_version and makes the next version. The html_bundle runs in an iframe with no network, no same-origin access and inline script and style only (at most 512 KB); it gets data through window.krnlWidget.onData and asks for writes with requestAction, which the person confirms. Every manifest allowedActions databaseId and propertyId must be one you can edit. Needs edit access to docs where it is kept.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `manifest` | object | yes | {manifestVersion: 1, slug, name, version, description, reads: [{key, kind, description}], allowedActions: [{type, databaseId, propertyIds}]} |
+| `html_bundle` | string | yes | The widget's markup with its own inline <style> and <script>. |
+| `title` | string | no | Defaults to the manifest name. |
+| `description` | string | no |  |
+| `expected_version` | integer | no | The version ui_widget_get returned, to change a saved widget. |
+| `project` | string | no | Keep it in this project; otherwise in the workspace. |
+| `folder` | string | no | Keep it in this folder of the project, so only who the folder lets in can see it. |
+
+## ui_widget_get
+
+Read a saved widget: its manifest, html_bundle and version.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `widget` | string | yes | Widget ID or slug, from ui_widget_list. |
+
+## ui_widget_list
+
+List the saved widgets you can see: id, slug, title, version (without their html).
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | no |  |
+
+## template_install
+
+Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false); a later built-in version over an earlier install upgrades it in place, keeping every id, row and rename (installed true, upgradedFrom). Built in: burn-tracker@v1, burn-tracker@v2 (burn-tracker is the latest). Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `template` | string | no | A built-in template, e.g. burn-tracker@v2. |
+| `bundle` | object | no | A template of your own, instead of template. |
+| `slug` | string | no | Install it again under another name: its pages and widgets get slugs starting with this. |
+| `project` | string | no |  |
+| `folder` | string | no |  |
+
 ## checkin
 
 Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox, assigned issue summaries and the working rules people set for the workspace and your projects (rules), which you follow. In a Claude Code session, each item says whether it is for this session (a mention such as @claude-code@rog#7f3a, an issue you claimed, or a thread you spoke in last) or for every session of your agent. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.
@@ -557,6 +659,7 @@ Post in chat. With reply_to, answers in that thread (use the thread id from chec
 | `kind` | `note` or `result` or `question` or `status` | no |  |
 | `needs_reply` | boolean | no | Puts it in their inbox as a question. |
 | `issue` | string | no | Issue key this is about, e.g. VAL-3. |
+| `dedupe_key` | string | no | Posts once per caller, channel and key: your retry into the same channel with the same key posts nothing and answers { id, deduped: true } with the first message (id null if it is gone). A key another caller used, or one used in another channel, never dedupes. Refused as a post would be where you can no longer post. Up to 200 characters. |
 
 ## messages
 
