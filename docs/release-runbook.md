@@ -45,6 +45,28 @@ The health commit must match the chosen hosted deployment. The kit signature and
 
 Open **Actions → Desktop release → Run workflow → main** and **Actions → krnld release → Run workflow → main**. These branch runs build and check the packages. The desktop Mac signing job should sign and notarise when its credentials are present. Publication and release-key signing run on the tag push.
 
+### Mac runner
+
+The Mac jobs use the repository runner `krnl-mac` for release tags and manual rehearsals. Keep the Mac awake and Rohit logged in while the jobs run. Intel builds use the x86-64 Rust target and run under Rosetta. Signing and app checks use temporary keychains, and screenshots capture only the test app's window.
+
+From Rohit's Mac account, start, check or stop the LaunchAgent with the matching command.
+
+```sh
+cd ~/actions-runner-krnl
+./svc.sh start
+./svc.sh status
+./svc.sh stop
+```
+
+To remove the runner, stop it first and run these commands from the same directory. Check that `krnl-mac` disappears under **Settings → Actions → Runners** before removing the local directory.
+
+```sh
+./svc.sh uninstall
+./config.sh remove --token "$(gh api -X POST repos/KRNL-Studio/krnl-os/actions/runners/remove-token --jq .token)"
+```
+
+### Check the rehearsal
+
 ```sh
 gh run list --repo "$source_repo" --workflow krnl-release.yml --event workflow_dispatch --commit "$release_sha"
 gh run list --repo "$source_repo" --workflow krnld-release.yml --event workflow_dispatch --commit "$release_sha"

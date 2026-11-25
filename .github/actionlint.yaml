@@ -3,3 +3,4 @@ self-hosted-runner:
     - krnl-2204
     - krnl-2404
     - krnl-2604
+    - krnl-mac

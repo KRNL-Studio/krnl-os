@@ -259,9 +259,26 @@ async function quit(run) {
   if (running === run) running = null;
 }
 
-/** A picture of the screen the app's window is on: on Linux its own virtual display, on a Mac the screen. */
+/** The app's window on the shared Mac runner, or the screen on a dedicated test display. */
 function screenshot(run, file) {
   if (process.platform === 'darwin') {
+    if (process.env.SMOKE_MAC_WINDOW_ONLY === '1') {
+      const window = execFileSync('/usr/bin/swift', ['-e', `
+        import CoreGraphics
+        let pid = Int(CommandLine.arguments.last!)!
+        let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+          as? [[String: Any]] ?? []
+        if let window = windows.first(where: {
+          $0[kCGWindowOwnerPID as String] as? Int == pid &&
+          $0[kCGWindowLayer as String] as? Int == 0
+        }), let id = window[kCGWindowNumber as String] as? Int {
+          print(id)
+        }
+      `, String(run.child.pid)], { encoding: 'utf8' }).trim();
+      if (!/^\d+$/.test(window)) throw new Error('no visible window for the app');
+      execFileSync('/usr/sbin/screencapture', ['-x', '-o', '-l', window, file]);
+      return;
+    }
     execFileSync('screencapture', ['-x', file]);
     return;
   }
