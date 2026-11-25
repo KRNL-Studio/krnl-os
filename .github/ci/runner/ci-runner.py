@@ -24,10 +24,10 @@ RELEASES = ("2204", "2404", "2604")
 REPO = "https://github.com/KRNL-Studio/krnl-os"
 RESERVE = 60 * 1024**3
 CAP = 37_580_963_840
-# The tests are CPU bound: with two CPUs a guest ran flat out while half the host sat idle. Four
-# vCPUs per guest, two admitted at once, fill the 8 threads only when the host has nothing else to
-# do; krnl-ci-vm@.service caps each guest and gives way to the desktop under contention.
-GUEST_CPUS = 4
+# Two vCPUs per guest, two guests admitted at once. Four were tried on 25 November 2026: with both
+# slots busy the workstation's 4 cores (8 threads) were the limit, so jobs were no faster (a cold
+# side-by-side build 11.5 minutes against 10.6) while the desktop's CPU pressure rose tenfold.
+GUEST_CPUS = 2
 # A guest admitted to a job grows from about 1.5 GiB idle to its 6.2 GiB cap. Admit one only with
 # 6 GiB available, so even while a guest from the last job is still powering off (see released),
 # the workstation keeps over 1 GiB available. Otherwise the job waits, as it did for the slot.
@@ -73,8 +73,8 @@ cat > /etc/systemd/system/krnl-ci-done.service <<'EOF'
 Type=oneshot
 ExecStart=/bin/sh -c 'sleep 60; exec systemctl poweroff --force --force'
 EOF
-# The image's runner unit says CARGO_BUILD_JOBS=2, from when guests had two CPUs. Follow the CPUs
-# this guest was given (GUEST_CPUS below), so the image need not be rebuilt when that changes.
+# The image's runner unit says CARGO_BUILD_JOBS=2. Follow the CPUs this guest was given (GUEST_CPUS
+# below) instead, so the image need not be rebuilt if that changes.
 cat > /etc/systemd/system/krnl-actions-runner.service.d/cpus.conf <<EOF
 [Service]
 Environment=CARGO_BUILD_JOBS=$(nproc)
