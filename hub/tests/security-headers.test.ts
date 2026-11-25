@@ -13,8 +13,12 @@ import {
   ruleApplies,
   securityHeadersFor,
   vercelHeaderRules,
+  WIDGET_CSP,
+  WIDGET_SANDBOX_HEADERS,
+  WIDGET_SANDBOX_PATH,
   type HeaderRule,
 } from '../shared/securityHeaders';
+import * as bridge from '../src/components/intelligent-ui/widgetBridge';
 import { PINNED_CACHE_CONTROL, devmodeScripts, securityHeaders } from '../server/vite';
 import { layout } from '../server/devmodeBundle';
 import { latestVersion, readManifest } from '../server/devmodeRelease';
@@ -90,6 +94,23 @@ test('a rule source is a plain regular expression that matches whole paths only'
   expect(ruleApplies(rule, '/api/formsx')).toBe(true);
   expect(ruleApplies(rule, '/api/auth/sso/resume')).toBe(false);
   expect(ruleApplies(rule, '/api/auth/ssox')).toBe(true);
+});
+
+test('the widget sandbox gets its own headers only, the ones the hub renderer names, and no alias gets them', () => {
+  expect(WIDGET_SANDBOX_PATH).toBe(bridge.WIDGET_SANDBOX_PATH);
+  expect(WIDGET_CSP).toBe(bridge.WIDGET_CSP);
+  expect(WIDGET_SANDBOX_HEADERS).toEqual(bridge.WIDGET_SANDBOX_RESPONSE_HEADERS);
+  const lower = Object.fromEntries(Object.entries(WIDGET_SANDBOX_HEADERS).map(([k, v]) => [k.toLowerCase(), v]));
+  expect(securityHeadersFor(WIDGET_SANDBOX_PATH)).toEqual({
+    ...lower,
+    'permissions-policy': BASELINE_HEADERS['permissions-policy'],
+    'strict-transport-security': BASELINE_HEADERS['strict-transport-security'],
+  });
+  expect(securityHeadersFor(WIDGET_SANDBOX_PATH)['content-security-policy']).not.toContain("script-src 'self'");
+  // Anything else by that name is the app shell, under the site's own policy.
+  for (const alias of ['/widget-sandbox.html/', '/WIDGET-SANDBOX.HTML', '//widget-sandbox.html', '/x/widget-sandbox.html']) {
+    expect(securityHeadersFor(alias)['content-security-policy'], alias).toBe(contentSecurityPolicy());
+  }
 });
 
 test('the function-set pages carry the baseline the site-wide rule would have given them', () => {

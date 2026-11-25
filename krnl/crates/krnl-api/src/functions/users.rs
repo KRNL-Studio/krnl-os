@@ -134,6 +134,14 @@ struct RenameArgs {
 
 fn rename(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let RenameArgs { name } = args(a)?;
+    // The account's name is shown in every workspace it is in: a sign-in limited to one workspace
+    // (remote_auth.rs `workspace_scope`) may not change what the others see.
+    if crate::access::workspace_scope(ctx).is_some() {
+        return Err(AppError::app(
+            "forbidden",
+            "This sign-in is limited to one workspace: rename the account from a sign-in of your own",
+        ));
+    }
     let user = require_user(ctx, w)?;
     let clean = js_slice(js_trim(&name), 60);
     if clean.is_empty() {

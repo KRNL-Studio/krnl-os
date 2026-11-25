@@ -3,6 +3,9 @@ import { useAuth } from '@/auth';
 import { useConvex } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { activeHomeClient, activeHomeId, activeHomeOrigin, fetchOn } from '@/homes/active';
+import { HOME_BEARER } from '@/homes/transport';
+import { eitherSignal, type ConvexReactClient } from '../backend/client';
 
 export type DocumentAttachment = {
   storageId: Id<'_storage'>;
@@ -20,9 +23,10 @@ export function fileId(url: string): Id<'_storage'> | undefined {
     const parsed = new URL(url, location.origin);
     const id = parsed.searchParams.get('storageId');
     const apiOrigin = new URL(import.meta.env.VITE_ATLAS_API_URL || location.origin).origin;
-    // Only Atlas's own signed routes are interpreted as private file references.
+    const homeOrigin = activeHomeOrigin();
+    // Only Atlas's own signed routes are interpreted as private file references: the page's API, or the open remote home's.
     if (
-      (parsed.origin === location.origin || parsed.origin === apiOrigin) &&
+      (parsed.origin === location.origin || parsed.origin === apiOrigin || parsed.origin === homeOrigin) &&
       parsed.pathname.startsWith('/api/storage/') &&
       id
     )
@@ -33,11 +37,15 @@ export function fileId(url: string): Id<'_storage'> | undefined {
   return undefined;
 }
 
-async function request(path: string, init: RequestInit, tokenReader: TokenReader) {
-  const token = await tokenReader();
+const cancelled = () => new DOMException('Upload cancelled', 'AbortError');
+
+/** One request of an upload, to `client`'s home (the page's own API with none). */
+async function request(client: ConvexReactClient | null, path: string, init: RequestInit, tokenReader: TokenReader) {
+  // A remote home's transport signs the request itself: this page's own token never goes there.
+  const token = client?.transport.remote ? HOME_BEARER : await tokenReader();
   if (!token) throw new Error('Sign in again to upload a file.');
-  const apiBase = (import.meta.env.VITE_ATLAS_API_URL || '').replace(/\/+$/, '');
-  const response = await fetch(`${apiBase}${path}`, {
+  if (client?.isClosed || init.signal?.aborted) throw cancelled();
+  const response = await fetchOn(client, path, {
     ...init,
     headers: { ...init.headers, Authorization: `Bearer ${token}` },
   });
@@ -60,17 +68,43 @@ export async function uploadDocumentAttachment(
   getAccessToken: TokenReader,
   options: { signal?: AbortSignal; onProgress?: (value: number) => void } = {},
 ): Promise<DocumentAttachment> {
+  // The home this upload is for, taken before anything is awaited: every request goes to it, and the upload
+  // stops if that home closes (another home opened), so no chunk of it reaches another home.
+  const client = activeHomeClient();
+  const signal = eitherSignal(options.signal, client?.signal);
+  try {
+    return await uploadTo(client, client?.homeId ?? activeHomeId(), signal, docId, file, getAccessToken, options);
+  } catch (e) {
+    // However it was stopped (cancelled, or its home closed), it reads as a cancelled upload.
+    if (signal.aborted || client?.isClosed) throw cancelled();
+    throw e;
+  }
+}
+
+async function uploadTo(
+  client: ConvexReactClient | null,
+  homeId: string,
+  signal: AbortSignal,
+  docId: Id<'docs'>,
+  file: File,
+  getAccessToken: TokenReader,
+  options: { onProgress?: (value: number) => void },
+): Promise<DocumentAttachment> {
+  const check = () => {
+    if (signal.aborted || client?.isClosed) throw cancelled();
+  };
   if (!file.size) throw new Error('Choose a file with content.');
   if (file.size > 100 * 1024 * 1024) throw new Error('Files must be 100 MB or smaller.');
   options.onProgress?.(0);
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-  if (options.signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
+  check();
   const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
   const started = await request(
+    client,
     '/api/attachments/start',
     {
       method: 'POST',
-      signal: options.signal,
+      signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         docId,
@@ -83,6 +117,7 @@ export async function uploadDocumentAttachment(
     getAccessToken,
   );
   const session = (await started.json()) as { uploadId: string; uploadKey: string; chunkBytes: number };
+  check();
   if (
     !session.uploadId ||
     !session.uploadKey ||
@@ -94,11 +129,13 @@ export async function uploadDocumentAttachment(
   const root = `/api/attachments/${encodeURIComponent(session.uploadId)}`;
   for (let offset = 0, index = 0; offset < file.size; offset += session.chunkBytes, index++) {
     const end = Math.min(offset + session.chunkBytes, file.size);
+    check();
     await request(
+      client,
       `${root}/chunk/${index}`,
       {
         method: 'PUT',
-        signal: options.signal,
+        signal,
         headers: { 'Content-Type': 'application/octet-stream', 'x-atlas-upload-key': session.uploadKey },
         body: file.slice(offset, end),
       },
@@ -106,15 +143,19 @@ export async function uploadDocumentAttachment(
     );
     options.onProgress?.(Math.round((end / file.size) * 95));
   }
+  check();
   const finished = await request(
+    client,
     `${root}/finish`,
-    { method: 'POST', signal: options.signal, headers: { 'x-atlas-upload-key': session.uploadKey } },
+    { method: 'POST', signal, headers: { 'x-atlas-upload-key': session.uploadKey } },
     getAccessToken,
   );
   const result = (await finished.json()) as DocumentAttachment;
+  check();
   if (!result.storageId || !result.url) throw new Error('The upload service returned an invalid file.');
   options.onProgress?.(100);
-  window.dispatchEvent(new CustomEvent('atlas:attachment-uploaded', { detail: { docId } }));
+  // Named by home as well as page: a page with this id in another home has nothing new.
+  window.dispatchEvent(new CustomEvent('atlas:attachment-uploaded', { detail: { docId, homeId } }));
   return result;
 }
 

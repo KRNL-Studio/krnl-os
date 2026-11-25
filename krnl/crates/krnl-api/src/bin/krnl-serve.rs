@@ -1,60 +1,560 @@
-//! The core without a window: for the side-by-side check, the measurements, and a browser.
+//! The core without a window: for the side-by-side check, the measurements, a browser, and a hosted
+//! workspace server (a VPS, Fly, Hetzner, KRNL Cloud).
 //!
-//!   krnl-serve --db PATH [--keychain PROFILE | --key-hex HEX] [--port N] [--ui DIR] [--token T]
+//!   krnl-serve [serve] --db PATH [--keychain PROFILE | --key-hex HEX] [--listen HOST:PORT | --port N]
+//!              [--ui DIR] [--token T] [--name N] [--email E]
+//!              [--auth-mode local|token|workos] [--tokens-file FILE] [--public-origin ORIGIN]
+//!              [--jwks-url URL --issuer ISS [--audience AUD] (--workos-org-id ORG | --workos-subject SUB)
+//!               [--admin-role ROLE]...]
+//!              [--cors-origin ORIGIN]... [--allowed-host HOST]... [--trust-proxy]
+//!              [--workos-allowed-origin ORIGIN]
+//!              [--backup-interval-secs N [--backup-retain N]] [--blob-delete-grace-secs N]
+//!   krnl-serve snapshot export --db PATH (--keychain PROFILE | --key-hex HEX) --out FILE
+//!              [--snapshot-key-hex HEX] [--force]
+//!   krnl-serve snapshot import --in FILE --db PATH (--keychain PROFILE | --key-hex HEX)
+//!              [--snapshot-key-hex HEX] [--force] [--max-import-bytes N] [--rebind-owner FROM:TO]
+//!   krnl-serve backup restore --db PATH (--keychain PROFILE | --key-hex HEX) [--force] [--backup-key KEY]
+//!              [--max-import-bytes N]
+//!   krnl-serve backup list
+//!   krnl-serve auth sign-ins --db PATH (--keychain PROFILE | --key-hex HEX)
+//!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
 //!
-//! Prints one line of JSON, `{"url": ..., "token": ...}`, once it is listening.
+//! (`snapshot-export` and `snapshot-import` are the same as `snapshot export` and `snapshot import`.)
+//!
+//! `serve` prints one line of JSON, `{"url": ..., "token": ..., "mode": ...}`, once it is listening. With
+//! no flags beyond today's it listens on 127.0.0.1 at a free port with the launch token, as it always has.
+//! `--auth-mode local` (the default) listens on a loopback address only: it refuses to start on any
+//! other, since its one token is the whole of its sign-in. A hosted core (`--auth-mode token | workos`)
+//! prints no token: its callers bring their own, and browsers sign in at `/auth/sign-in`. Put a TLS proxy
+//! in front of it (Caddy, a load balancer): bearer tokens must never cross a network in clear.
+//!
+//! Each flag can come from the environment instead: KRNL_DB, KRNL_DB_KEY_HEX, KRNL_KEYCHAIN_PROFILE,
+//! KRNL_LISTEN, KRNL_UI_DIR, KRNL_AUTH_MODE, KRNL_AUTH_TOKENS (a JSON array), KRNL_TOKENS_FILE,
+//! KRNL_PUBLIC_ORIGIN, KRNL_WORKOS_JWKS_URL, KRNL_WORKOS_ISSUER, KRNL_WORKOS_AUDIENCE, KRNL_WORKOS_ORG_ID,
+//! KRNL_WORKOS_SUBJECT, KRNL_WORKOS_ADMIN_ROLES (comma separated), KRNL_ADMIN_TOKEN, KRNL_CORS_ORIGINS and
+//! KRNL_ALLOWED_HOSTS (comma separated), KRNL_BACKUP_INTERVAL_SECS, KRNL_BACKUP_RETAIN,
+//! KRNL_BLOB_DELETE_GRACE_SECS, KRNL_MAX_IMPORT_BYTES, KRNL_SHUTDOWN_GRACE_SECS, KRNL_TRUST_PROXY (1),
+//! KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
+//! (storage_s3.rs).
+//!
+//! `--trust-proxy` takes a loopback peer (a TLS proxy such as Caddy on this machine) at its word about the
+//! caller's address (`X-Forwarded-For`, `X-Real-IP`), so the per-address limits count each caller.
+//! `--workos-allowed-origin` names the one KRNL Cloud dashboard origin that may hand a browser a session
+//! (`POST /auth/session`) across origins; it must be on the same site as this core for the cookie to
+//! stick.
+//!
+//! `backup restore` restores `--backup-key` (one `backup list` names), or else the newest verified backup
+//! that passes every check, passing over a damaged one for the next older.
+//!
+//! An import that was cut short (`{db}.importing` is there) stops the core from starting: it says where
+//! the database it replaced is kept, and how to keep the import or go back.
+//!
+//! A workspace fenced before it stopped (`POST /api/admin/fence`) comes back fenced: read-only, its
+//! scheduler and offloader held, until an admin takes the fence down. Backups go on: they only read.
+//!
+//! SIGTERM or Ctrl-C stops taking connections, tells the realtime sockets, the scheduler, the offloader
+//! and the backup job to stop, waits for them and for the requests in flight within one deadline of
+//! KRNL_SHUTDOWN_GRACE_SECS (10), and only then folds the WAL into the database file.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use krnl_api::backup::BackupConfig;
+use krnl_api::hosted::Cors;
+use krnl_api::remote_auth::{AuthMode, RemoteAuth, WorkosConfig};
+use krnl_api::snapshot::{ExportOptions, ImportOptions, Rebind};
+use krnl_api::storage_s3::{S3Client, S3Config};
 use krnl_api::{App, Identity};
 use krnl_keys::KeySource;
 use krnl_store::{DbLock, Store};
 
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+/// The value after `name`, or the environment's `env`.
+fn arg(args: &[String], name: &str, env: Option<&str>) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| env.and_then(|e| std::env::var(e).ok()).filter(|v| !v.trim().is_empty()))
+}
+
+/// Every value after `name`, and the environment's `env`, comma separated.
+fn args_all(args: &[String], name: &str, env: &str) -> Vec<String> {
+    let mut out: Vec<String> = args.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect();
+    if let Ok(v) = std::env::var(env) {
+        out.extend(v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+    }
+    out
+}
+
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn number(args: &[String], name: &str, env: &str) -> Result<Option<u64>> {
+    arg(args, name, Some(env))
+        .map(|v| v.trim().parse().with_context(|| format!("{name} {v:?} is not a number")))
+        .transpose()
 }
 
 fn main() -> Result<()> {
     krnl_api::limit_heaps();
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve())
-}
-
-async fn serve() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
         .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().collect();
-    let db = PathBuf::from(arg(&args, "--db").context("--db PATH is required")?);
-    let port: u16 = arg(&args, "--port").map(|p| p.parse()).transpose()?.unwrap_or(0);
-    if let Some(dir) = db.parent() {
+    let sub = |i: usize| args.get(i).map(String::as_str);
+    match (sub(1), sub(2)) {
+        (Some("snapshot-export"), _) | (Some("snapshot"), Some("export")) => snapshot_export(&args),
+        (Some("snapshot-import"), _) | (Some("snapshot"), Some("import")) => snapshot_import(&args),
+        (Some("snapshot"), other) => bail!("snapshot takes export or import, not {other:?}"),
+        (Some("backup"), Some("restore")) => backup_restore(&args),
+        (Some("backup"), Some("list")) => backup_list(),
+        (Some("backup"), other) => bail!("backup takes restore or list, not {other:?}"),
+        (Some("auth"), Some("rebind-owner")) => auth_rebind(&args),
+        (Some("auth"), Some("sign-ins")) => auth_sign_ins(&args),
+        (Some("auth"), other) => bail!("auth takes rebind-owner or sign-ins, not {other:?}"),
+        _ => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(&args)),
+    }
+}
+
+fn db_path(args: &[String]) -> Result<PathBuf> {
+    Ok(PathBuf::from(arg(args, "--db", Some("KRNL_DB")).context("--db PATH is required")?))
+}
+
+/// The database key: `--key-hex`, `--keychain`, or KRNL_DB_KEY_HEX / KRNL_KEYCHAIN_PROFILE. A keychain
+/// key is made only for a database with no data yet (`may_create`).
+fn database_key(args: &[String], may_create: bool) -> Result<[u8; 32]> {
+    let hex = args.iter().position(|a| a == "--key-hex").and_then(|i| args.get(i + 1).cloned());
+    let profile = args.iter().position(|a| a == "--keychain").and_then(|i| args.get(i + 1).cloned());
+    match (hex, profile) {
+        (Some(hex), _) => krnl_keys::database_key(&KeySource::Hex(hex), may_create),
+        (None, Some(profile)) => krnl_keys::database_key(&KeySource::Keychain { profile }, may_create),
+        (None, None) => match (std::env::var("KRNL_DB_KEY_HEX").ok(), std::env::var("KRNL_KEYCHAIN_PROFILE").ok()) {
+            (Some(hex), _) if !hex.trim().is_empty() => {
+                krnl_keys::database_key(&KeySource::Hex(hex.trim().into()), may_create)
+            }
+            (_, Some(profile)) if !profile.trim().is_empty() => {
+                krnl_keys::database_key(&KeySource::Keychain { profile: profile.trim().into() }, may_create)
+            }
+            _ => bail!("--keychain PROFILE or --key-hex HEX (or KRNL_DB_KEY_HEX) is required"),
+        },
+    }
+}
+
+fn snapshot_key(args: &[String]) -> Result<Option<[u8; 32]>> {
+    arg(args, "--snapshot-key-hex", Some("KRNL_SNAPSHOT_KEY_HEX"))
+        .map(|hex| krnl_keys::database_key(&KeySource::Hex(hex), false))
+        .transpose()
+}
+
+fn blob_client() -> Result<Option<S3Client>> {
+    Ok(S3Config::from_env(|name| std::env::var(name).ok())?.map(S3Client::new))
+}
+
+fn snapshot_export(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let out = PathBuf::from(arg(args, "--out", None).context("--out FILE is required")?);
+    let key = database_key(args, false)?;
+    let snapshot_key = snapshot_key(args)?;
+    let blobs = blob_client()?;
+    let options =
+        ExportOptions { snapshot_key: snapshot_key.as_ref(), blobs: blobs.as_ref(), force: flag(args, "--force") };
+    let info = krnl_api::snapshot::export(&db, &key, &out, options)?;
+    println!("{}", serde_json::to_string(&info)?);
+    Ok(())
+}
+
+fn snapshot_import(args: &[String]) -> Result<()> {
+    let input = PathBuf::from(arg(args, "--in", None).context("--in FILE is required")?);
+    let db = db_path(args)?;
+    let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
+    let key = database_key(args, !has_data)?;
+    let snapshot_key = snapshot_key(args)?;
+    let rebind = arg(args, "--rebind-owner", Some("KRNL_REBIND_OWNER")).map(|r| r.parse::<Rebind>()).transpose()?;
+    let max_bytes = number(args, "--max-import-bytes", "KRNL_MAX_IMPORT_BYTES")?
+        .unwrap_or(krnl_api::snapshot::DEFAULT_MAX_IMPORT_BYTES);
+    let options =
+        ImportOptions { snapshot_key: snapshot_key.as_ref(), force: flag(args, "--force"), max_bytes, rebind };
+    let info = krnl_api::snapshot::import(&input, &db, &key, options)?;
+    println!("{}", serde_json::to_string(&info)?);
+    Ok(())
+}
+
+fn backup_restore(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
+    let key = database_key(args, false).or_else(|e| if has_data { Err(e) } else { database_key(args, true) })?;
+    let client = blob_client()?.context("backup restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
+    let options = krnl_api::backup::RestoreOptions {
+        force: flag(args, "--force"),
+        backup: arg(args, "--backup-key", Some("KRNL_BACKUP_KEY")).map(|k| k.trim().to_owned()),
+        max_bytes: number(args, "--max-import-bytes", "KRNL_MAX_IMPORT_BYTES")?
+            .unwrap_or(krnl_api::snapshot::DEFAULT_MAX_IMPORT_BYTES),
+    };
+    let info = krnl_api::backup::restore(&client, &db, &key, &options)?;
+    println!("{}", serde_json::to_string(&info)?);
+    Ok(())
+}
+
+fn backup_list() -> Result<()> {
+    let client = blob_client()?.context("backup list needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
+    println!("{}", serde_json::to_string(&krnl_api::backup::verified(&client)?)?);
+    Ok(())
+}
+
+fn auth_rebind(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let key = database_key(args, false)?;
+    let from = arg(args, "--from", None).unwrap_or_else(|| "auto".into());
+    let to = arg(args, "--to", None).context("--to SIGN-IN is required (token|ID, workos|ID or local)")?;
+    let rebind: Rebind = format!("{from}:{to}").parse()?;
+    let store = Store::open(&db, &key)?;
+    let done = krnl_api::snapshot::rebind_owner(&store, &rebind)?;
+    println!("{}", serde_json::to_string(&done)?);
+    Ok(())
+}
+
+fn auth_sign_ins(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let key = database_key(args, false)?;
+    println!("{}", serde_json::to_string(&krnl_api::snapshot::sign_ins(&db, &key)?)?);
+    Ok(())
+}
+
+/// Where to listen: `--listen HOST:PORT`, else 127.0.0.1 at `--port` (0, a free one, by default).
+fn listen_addr(args: &[String]) -> Result<SocketAddr> {
+    if let Some(listen) = arg(args, "--listen", Some("KRNL_LISTEN")) {
+        return listen.parse().with_context(|| format!("--listen {listen:?} is not HOST:PORT"));
+    }
+    let port: u16 = arg(args, "--port", None).map(|p| p.parse()).transpose()?.unwrap_or(0);
+    Ok(SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+/// A core for one person (`--auth-mode local`) answers this machine only: it signs every caller in as
+/// its person, so it never listens where another machine could reach it.
+fn check_listen(mode: AuthMode, listen: SocketAddr) -> Result<()> {
+    ensure!(
+        mode != AuthMode::Local || listen.ip().is_loopback(),
+        "--auth-mode local serves this machine only: --listen {listen} is not a loopback address. Use --auth-mode token or workos (behind TLS) to serve other machines"
+    );
+    Ok(())
+}
+
+fn remote_auth(args: &[String], mode: AuthMode) -> Result<RemoteAuth> {
+    let admin = std::env::var("KRNL_ADMIN_TOKEN").ok();
+    match mode {
+        AuthMode::Local => RemoteAuth::local(admin.as_deref()),
+        AuthMode::Token => {
+            let json = match arg(args, "--tokens-file", Some("KRNL_TOKENS_FILE")) {
+                Some(file) => std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?,
+                None => std::env::var("KRNL_AUTH_TOKENS")
+                    .context("--auth-mode token needs KRNL_AUTH_TOKENS or --tokens-file")?,
+            };
+            RemoteAuth::tokens(&json, admin.as_deref())
+        }
+        AuthMode::Workos => {
+            let jwks =
+                arg(args, "--jwks-url", Some("KRNL_WORKOS_JWKS_URL")).context("--auth-mode workos needs --jwks-url")?;
+            let mut config = WorkosConfig::new(
+                url::Url::parse(&jwks).context("--jwks-url is not a URL")?,
+                arg(args, "--issuer", Some("KRNL_WORKOS_ISSUER"))
+                    .context("--auth-mode workos needs KRNL_WORKOS_ISSUER")?,
+            );
+            config.audience = arg(args, "--audience", Some("KRNL_WORKOS_AUDIENCE"));
+            config.admin_roles = args_all(args, "--admin-role", "KRNL_WORKOS_ADMIN_ROLES");
+            config.org_id = arg(args, "--workos-org-id", Some("KRNL_WORKOS_ORG_ID"));
+            config.subject = arg(args, "--workos-subject", Some("KRNL_WORKOS_SUBJECT"));
+            RemoteAuth::workos(config, admin.as_deref())
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(term) => term,
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM: {e}");
+                tokio::signal::ctrl_c().await.ok();
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.ok();
+}
+
+/// The backup job's settings, and the grace the offloader keeps unreferenced objects for. A grace
+/// shorter than the backups kept reach back is refused: an old backup could name objects already gone.
+fn backups_and_grace(args: &[String], blobs: bool) -> Result<(Option<BackupConfig>, Duration)> {
+    let interval = number(args, "--backup-interval-secs", "KRNL_BACKUP_INTERVAL_SECS")?;
+    let retain = number(args, "--backup-retain", "KRNL_BACKUP_RETAIN")?.unwrap_or(24);
+    let grace = number(args, "--blob-delete-grace-secs", "KRNL_BLOB_DELETE_GRACE_SECS")?
+        .map_or(krnl_api::storage::DEFAULT_DELETE_GRACE, Duration::from_secs);
+    let Some(interval) = interval.filter(|n| *n > 0) else { return Ok((None, grace)) };
+    ensure!(blobs, "--backup-interval-secs needs the object store (KRNL_BLOB_BACKEND=s3 and KRNL_S3_*)");
+    let config = BackupConfig::new(Duration::from_secs(interval), usize::try_from(retain)?)?;
+    ensure!(
+        grace >= config.window(),
+        "--blob-delete-grace-secs ({}s) must be at least --backup-interval-secs × (--backup-retain + 1) ({}s), so every backup kept can be restored whole",
+        grace.as_secs(),
+        config.window().as_secs()
+    );
+    Ok((Some(config), grace))
+}
+
+async fn serve(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let listen = listen_addr(args)?;
+    let mode: AuthMode = arg(args, "--auth-mode", Some("KRNL_AUTH_MODE")).as_deref().unwrap_or("local").parse()?;
+    check_listen(mode, listen)?;
+    let auth = remote_auth(args, mode)?;
+    let cors = Cors::new(args_all(args, "--cors-origin", "KRNL_CORS_ORIGINS"))?;
+    let blobs = S3Config::from_env(|name| std::env::var(name).ok())?;
+    let public_origin = arg(args, "--public-origin", Some("KRNL_PUBLIC_ORIGIN"))
+        .map(|o| krnl_api::storage::parse_public_origin(&o))
+        .transpose()?;
+    let (backups, grace) = backups_and_grace(args, blobs.is_some())?;
+    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
     let lock = DbLock::take(&db)?;
+    // An import cut short leaves the database it replaced beside this one: nothing is opened (or made
+    // empty) until the operator settles which one stays.
+    krnl_api::snapshot::check_interrupted(&db)?;
     let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
-    let key = match (arg(&args, "--key-hex"), arg(&args, "--keychain")) {
-        (Some(hex), _) => krnl_keys::database_key(&KeySource::Hex(hex), !has_data)?,
-        (None, Some(profile)) => krnl_keys::database_key(&KeySource::Keychain { profile }, !has_data)?,
-        (None, None) => bail!("--keychain PROFILE or --key-hex HEX is required"),
-    };
+    let key = database_key(args, !has_data)?;
     let store = Store::open_locked(lock, &db, &key)?;
     let identity = Identity {
         token_identifier: format!("local|{}", store.device()),
-        name: arg(&args, "--name").unwrap_or_default(),
-        email: arg(&args, "--email").unwrap_or_default(),
+        name: arg(args, "--name", None).unwrap_or_default(),
+        email: arg(args, "--email", None).unwrap_or_default(),
     };
-    let mut app = App::new(store, identity, arg(&args, "--ui").map(PathBuf::from));
-    if let Some(t) = arg(&args, "--token") {
+    // A fence kept from before a restart is back in force here, before anything is served or runs.
+    let mut app = App::new(store, identity, arg(args, "--ui", Some("KRNL_UI_DIR")).map(PathBuf::from));
+    if let Some(t) = arg(args, "--token", None) {
         app.token = t;
     }
-    let app = Arc::new(app);
-    let (port, task) = krnl_api::serve(app.clone(), port).await?;
-    println!("{}", serde_json::json!({ "url": format!("http://127.0.0.1:{port}"), "token": app.token }));
-    tokio::select! {
-        _ = task => {}
-        _ = tokio::signal::ctrl_c() => {}
+    app.install_remote_auth(auth);
+    app.set_cors(cors);
+    app.set_allowed_hosts(args_all(args, "--allowed-host", "KRNL_ALLOWED_HOSTS"));
+    app.set_trust_proxy(trust_proxy(args));
+    if let Some(origin) = arg(args, "--workos-allowed-origin", Some("KRNL_WORKOS_ALLOWED_ORIGIN")) {
+        ensure!(app.remote_auth.is_remote(), "--workos-allowed-origin needs --auth-mode token or workos");
+        app.set_session_origin(krnl_api::remote_auth::parse_allowed_origin(&origin)?);
     }
-    Ok(())
+    app.install_maintenance(key)?;
+    if let Some(origin) = public_origin {
+        app.set_public_origin(origin);
+    }
+    app.set_blob_delete_grace(grace);
+    if let Some(blobs) = blobs {
+        tracing::info!("stored files' bytes move to {blobs:?}");
+        app.install_blob_store(blobs);
+    }
+    if let Some(backups) = backups {
+        tracing::info!("encrypted backups every {}s, the newest {} kept", backups.interval.as_secs(), backups.retain);
+        app.install_backups(backups)?;
+    }
+    if app.read_only() {
+        tracing::warn!(
+            "serving read-only: this workspace is fenced (POST /api/admin/fence {{\"readOnly\": false}} lifts it)"
+        );
+    }
+    let app = Arc::new(app);
+    let listener = krnl_api::bind_addr(listen).await?;
+    let bound = listener.local_addr()?;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (port, mut task) = krnl_api::serve_on_until(app.clone(), listener, async {
+        stopped.await.ok();
+    })?;
+    let url = match app.public_origin_text() {
+        Some(origin) => origin,
+        None => {
+            let host = if bound.ip().is_unspecified() || bound.ip().is_loopback() {
+                "127.0.0.1".to_owned()
+            } else {
+                bound.ip().to_string()
+            };
+            format!("http://{host}:{port}")
+        }
+    };
+    let token = (!app.remote_auth.is_remote()).then(|| app.token.clone());
+    println!(
+        "{}",
+        serde_json::json!({ "url": url, "token": token, "mode": app.mode(), "listen": bound.to_string(), "readOnly": app.read_only() })
+    );
+    let grace = std::env::var("KRNL_SHUTDOWN_GRACE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10u64);
+    tokio::select! {
+        _ = &mut task => {}
+        _ = shutdown_signal() => {
+            tracing::info!("stopping: answering the requests in flight and stopping the background work (up to {grace}s)");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(grace);
+            app.begin_shutdown();
+            stop.send(()).ok();
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                tracing::warn!("requests still open after {grace}s were cut off");
+                task.abort();
+            }
+            let left = app.finish_shutdown(deadline).await;
+            if !left.is_empty() {
+                tracing::warn!("stopped with work unfinished at the deadline: {left:?}");
+            }
+        }
+    }
+    // Every writer has stopped: no write on any path may start from here (one still running at the
+    // deadline is waited for, then refused), and the WAL is folded into the database file.
+    let worker = app.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        worker.close_writes();
+        worker.checkpoint()
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
+    final_checkpoint(&db, &done)
+}
+
+/// The final checkpoint as the process's outcome: a blocked or partial one, or one that failed, makes
+/// krnl-serve exit non-zero, so a supervisor never takes an unfolded WAL for a clean stop.
+fn final_checkpoint(db: &std::path::Path, done: &Result<Option<krnl_api::hosted::Checkpoint>>) -> Result<()> {
+    match checkpoint_report(db, done) {
+        (true, line) => {
+            tracing::info!("{line}");
+            Ok(())
+        }
+        (false, line) => {
+            tracing::error!("{line}");
+            bail!("{line}")
+        }
+    }
+}
+
+/// What the final checkpoint did, and whether that is all right: a checkpoint SQLite says was blocked
+/// (`busy`), or that left frames in the WAL, is not.
+fn checkpoint_report(db: &std::path::Path, done: &Result<Option<krnl_api::hosted::Checkpoint>>) -> (bool, String) {
+    match done {
+        Ok(Some(c)) if c.busy => (
+            false,
+            format!(
+                "the WAL of {} could not be folded in on the way out: the checkpoint was blocked (busy), {} of {} frames folded in; it stays in the WAL and is read on the next start",
+                db.display(),
+                c.checkpointed_frames,
+                c.log_frames
+            ),
+        ),
+        Ok(Some(c)) if c.checkpointed_frames < c.log_frames => (
+            false,
+            format!(
+                "the WAL of {} was folded in only in part: {} of {} frames",
+                db.display(),
+                c.checkpointed_frames,
+                c.log_frames
+            ),
+        ),
+        Ok(Some(c)) => (true, format!("folded the WAL into {}: {c:?}", db.display())),
+        Ok(None) => (true, format!("{} needed no checkpoint on the way out", db.display())),
+        Err(e) => (false, format!("could not fold the WAL of {} in on the way out: {e:#}", db.display())),
+    }
+}
+
+/// `--trust-proxy`, or KRNL_TRUST_PROXY=1 / true.
+fn trust_proxy(args: &[String]) -> bool {
+    flag(args, "--trust-proxy")
+        || std::env::var("KRNL_TRUST_PROXY")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_core_for_one_person_listens_on_this_machine_only() {
+        for addr in ["0.0.0.0:3000", "192.168.1.4:3000", "[::]:3000"] {
+            let err = check_listen(AuthMode::Local, addr.parse().unwrap()).unwrap_err();
+            assert!(err.to_string().contains("not a loopback address"), "{addr}: {err}");
+            check_listen(AuthMode::Token, addr.parse().unwrap()).unwrap();
+            check_listen(AuthMode::Workos, addr.parse().unwrap()).unwrap();
+        }
+        for addr in ["127.0.0.1:3000", "[::1]:3000"] {
+            check_listen(AuthMode::Local, addr.parse().unwrap()).unwrap();
+        }
+        assert_eq!(listen_addr(&args(&[])).unwrap(), "127.0.0.1:0".parse().unwrap());
+    }
+
+    #[test]
+    fn backups_need_the_object_store_and_a_grace_that_covers_them() {
+        let (none, grace) = backups_and_grace(&args(&[]), false).unwrap();
+        assert!(none.is_none());
+        assert_eq!(grace, krnl_api::storage::DEFAULT_DELETE_GRACE);
+        let hourly = args(&["--backup-interval-secs", "3600", "--backup-retain", "24"]);
+        let err = backups_and_grace(&hourly, false).unwrap_err();
+        assert!(err.to_string().contains("object store"), "{err}");
+        let (config, _) = backups_and_grace(&hourly, true).unwrap();
+        assert_eq!(config.unwrap().retain, 24);
+        // A grace shorter than the backups reach back is refused: an old backup could name deleted objects.
+        let short =
+            args(&["--backup-interval-secs", "3600", "--backup-retain", "24", "--blob-delete-grace-secs", "3600"]);
+        let err = backups_and_grace(&short, true).unwrap_err();
+        assert!(err.to_string().contains("--blob-delete-grace-secs"), "{err}");
+        let enough =
+            args(&["--backup-interval-secs", "3600", "--backup-retain", "24", "--blob-delete-grace-secs", "90000"]);
+        assert_eq!(backups_and_grace(&enough, true).unwrap().1, Duration::from_secs(90_000));
+        assert!(backups_and_grace(&args(&["--backup-interval-secs", "10"]), true).is_err());
+    }
+
+    #[test]
+    fn a_blocked_or_partial_final_checkpoint_is_reported_as_a_failure() {
+        use krnl_api::hosted::Checkpoint;
+        let db = std::path::Path::new("/data/krnl.db");
+        let ok = Checkpoint { busy: false, log_frames: 10, checkpointed_frames: 10 };
+        assert!(checkpoint_report(db, &Ok(Some(ok))).0);
+        assert!(checkpoint_report(db, &Ok(None)).0);
+        let busy = Checkpoint { busy: true, log_frames: 10, checkpointed_frames: 4 };
+        let (fine, line) = checkpoint_report(db, &Ok(Some(busy)));
+        assert!(!fine && line.contains("busy") && line.contains("4 of 10"), "{line}");
+        let partial = Checkpoint { busy: false, log_frames: 10, checkpointed_frames: 9 };
+        assert!(!checkpoint_report(db, &Ok(Some(partial))).0);
+        assert!(!checkpoint_report(db, &Err(anyhow::anyhow!("disk gone"))).0);
+        // And the process says so by its exit code.
+        assert!(final_checkpoint(db, &Ok(Some(ok))).is_ok());
+        assert!(final_checkpoint(db, &Ok(None)).is_ok());
+        let err = final_checkpoint(db, &Ok(Some(busy))).unwrap_err().to_string();
+        assert!(err.contains("busy"), "{err}");
+        assert!(final_checkpoint(db, &Ok(Some(partial))).is_err());
+        assert!(final_checkpoint(db, &Err(anyhow::anyhow!("disk gone"))).is_err());
+    }
+
+    #[test]
+    fn a_proxy_is_trusted_only_when_told_so() {
+        assert!(!trust_proxy(&args(&[])) || std::env::var("KRNL_TRUST_PROXY").is_ok());
+        assert!(trust_proxy(&args(&["--trust-proxy"])));
+    }
+
+    #[test]
+    fn a_core_whose_import_was_cut_short_does_not_open_its_database() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-interrupted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("krnl.db");
+        krnl_api::snapshot::check_interrupted(&db).unwrap();
+        std::fs::write(krnl_api::snapshot::import_sentinel(&db), br#"{"rollback":"/data/krnl.db.replaced-1-ab"}"#)
+            .unwrap();
+        let err = krnl_api::snapshot::check_interrupted(&db).unwrap_err().to_string();
+        assert!(err.contains("interrupted") && err.contains("/data/krnl.db.replaced-1-ab"), "{err}");
+        assert!(!db.exists(), "an empty database was made in its place");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

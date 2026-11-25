@@ -1,0 +1,17 @@
+{
+  "name": "tier-a-supabase-invoice",
+  "from": "Supabase <billing@supabase.io>",
+  "subject": "Your Supabase invoice INV-2026-1142",
+  "date": "2026-11-01",
+  "html": "<p>Hi there,</p><p>Here is your invoice for the Pro Plan (monthly).</p>\n<table><tr><td>Pro Plan</td><td>$25.00</td></tr><tr><td>Compute Hours (Micro)</td><td>$0.00</td></tr>\n<tr><td>Amount paid</td><td>$25.00</td></tr></table>",
+  "expect": {
+    "tier": "A",
+    "vendor": "Supabase",
+    "vendorSlug": "supabase",
+    "amount": 25,
+    "currency": "USD",
+    "invoiceId": "INV-2026-1142",
+    "billingCycle": "monthly",
+    "confidence": 1
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "tier-b-render-malformed-html",
+  "from": "Render <billing@render.com>",
+  "subject": "Your Render invoice",
+  "date": "2026-11-06",
+  "html": "<html><!-- Total due: $1000.00 --><script>var t = \"Amount paid $999.99\";</script>\n<style>td { content: \"$5\" }</style><table><tr><td>Invoice INV-77120<td>Starter instance<tr>\n<td>Amount&nbsp;paid:&nbsp;&#36;19.00</td></table><div class=\"footer\"",
+  "expect": {
+    "tier": "B",
+    "vendor": "Render",
+    "amount": 19,
+    "currency": "USD",
+    "invoiceId": "INV-77120",
+    "confidence": 0.95
+  }
+}

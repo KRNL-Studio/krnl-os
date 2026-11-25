@@ -105,6 +105,11 @@ pub(crate) fn field(name: &str) -> String {
 }
 
 /// A JSON document with only the named fields. IDs and creation times are separate columns.
+/// A top-level field as an SQLite JSON path, quoted so any key is one key.
+fn json_path(field: &str) -> String {
+    format!("$.\"{}\"", field.replace('"', "\\\""))
+}
+
 pub(crate) fn projection(fields: &[&str]) -> String {
     let keys = fields.iter().map(|key| format!("'{}'", key.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
     format!("(select json_group_object(key, doc -> fullkey) from json_each(doc) where key in ({keys}))")
@@ -493,6 +498,44 @@ impl<'c> Read<'c> {
             track::note_doc_read(self, table, doc)?;
         }
         Ok(doc)
+    }
+
+    /// One row by id without one of its fields, and that field's size in bytes (0 when it is absent): for a
+    /// large field a caller decides about before it wants it (a widget's markup), which SQLite leaves where
+    /// it is, so it is never read out, parsed or held here.
+    pub fn get_without(&self, table: Table, id: &str, field: &str) -> Result<Option<(Doc, usize)>> {
+        if !krnl_core::id::is_id_of(id, table) {
+            return Ok(None);
+        }
+        let path = json_path(field);
+        let row = self
+            .conn
+            .prepare_cached(&format!(
+                "select created, json_remove(doc, ?2), coalesce(length(cast(json_extract(doc, ?2) as blob)), 0) \
+                 from {} where id = ?1",
+                table.name()
+            ))?
+            .query_row(rusqlite::params![id, path], |r| {
+                Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()?;
+        let Some((created, body, bytes)) = row else { return Ok(None) };
+        let doc = row_to_doc(id.to_owned(), created, &body)?;
+        track::note_doc_read(self, table, &doc)?;
+        Ok(Some((doc, bytes.max(0) as usize)))
+    }
+
+    /// One field of a row by id, read on its own: the rest of the row stays where it is.
+    pub fn get_field(&self, table: Table, id: &str, field: &str) -> Result<Option<Value>> {
+        if !krnl_core::id::is_id_of(id, table) {
+            return Ok(None);
+        }
+        let text: Option<Option<String>> = self
+            .conn
+            .prepare_cached(&format!("select doc -> ?2 from {} where id = ?1", table.name()))?
+            .query_row(rusqlite::params![id, json_path(field)], |r| r.get(0))
+            .optional()?;
+        text.flatten().map(|t| Ok(serde_json::from_str(&t)?)).transpose()
     }
 
     /// A lookup for an access check. The caller adds an ID-free dependency when needed.

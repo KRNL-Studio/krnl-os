@@ -4,9 +4,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 // @ts-expect-error portable node CLI
-import { prepare, importFiles, makeArchive, validateArchive, exportArchive, restoreArchive, uploadAttachment, filesIn, allowedDirectory, stateNamespace, parseArgs, sha256, createAgentCall, main } from '../public/agent/atlas-knowledge.mjs';
+import { prepare, importFiles, makeArchive, validateArchive, exportArchive, restoreArchive, uploadAttachment, filesIn, allowedDirectory, stateNamespace, parseArgs, sha256, createAgentCall, main, serverUrl } from '../public/agent/atlas-knowledge.mjs';
 // @ts-expect-error portable node CLI
 import { clean, TEXT_MAX } from '../public/agent/atlas-history.mjs';
+
+test('relative links a hosted core answers are made absolute against its address', () => {
+  expect(serverUrl('/api/storage/abc?storageId=s&token=t', 'https://ws.example.com')).toBe('https://ws.example.com/api/storage/abc?storageId=s&token=t');
+  expect(serverUrl('/api/storage/upload?sig=x', 'http://127.0.0.1:3000')).toBe('http://127.0.0.1:3000/api/storage/upload?sig=x');
+  // A link that names its origin (--public-origin) is kept as it is.
+  expect(serverUrl('https://files.example.com/api/storage/a', 'https://ws.example.com')).toBe('https://files.example.com/api/storage/a');
+  expect(() => serverUrl('', 'https://ws.example.com')).toThrow(/no link/);
+  expect(() => serverUrl('/api/storage/a', '')).toThrow(/No server address/);
+});
 
 test('long history is retained; oversized messages fail instead of truncating', () => {
   const text = 'ordinary words and spaces\n'.repeat(1000);

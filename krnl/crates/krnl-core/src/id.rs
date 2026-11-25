@@ -36,6 +36,9 @@ tables! {
     Storage = 540 => "_storage",
     AgentSessions = 10102 => "agentSessions",
     AgentStatus = 10001 => "agentStatus",
+    // The dedupe keys `post` has seen (Phase 3A): one per workspace and key, naming the message it made,
+    // so a connector's retried alert never posts twice. The core's own.
+    AlertKeys = 40012 => "alertKeys",
     ApiKeys = 10018 => "apiKeys",
     BoardComments = 10390 => "boardComments",
     BoardMedia = 10019 => "boardMedia",
@@ -110,6 +113,10 @@ tables! {
     SiteConnections = 10191 => "siteConnections",
     Sites = 10190 => "sites",
     StaleDigests = 10340 => "staleDigests",
+    // Knowledge App Pages and their sandboxed widgets (Intelligent UI, Phase 2). The core's own, so
+    // numbered from 40000 like docUpdates.
+    UiPages = 40010 => "uiPages",
+    UiWidgets = 40011 => "uiWidgets",
     Users = 10016 => "users",
     WhatsTrueEvents = 10370 => "whatsTrueEvents",
     WhatsTrueLinks = 10360 => "whatsTrueLinks",
@@ -151,11 +158,17 @@ impl Table {
     /// Whether its rows stay on this device: never in the change log, so never sent to another
     /// device, and never taken from one. The functions this device has scheduled are its own to run:
     /// a copy on a second device would run each of them twice. Who this device signs in as is its
-    /// own choice too: a row from another device must never change it.
+    /// own choice too: a row from another device must never change it. So are the dedupe keys `post`
+    /// has seen: they belong to the krnl-serve a connector posts to, and the messages they made travel
+    /// as messages.
     pub fn is_local(self) -> bool {
         matches!(
             self,
-            Table::ScheduledFunctions | Table::DatabaseImportChunks | Table::DatabaseImports | Table::DeviceSignIns
+            Table::ScheduledFunctions
+                | Table::DatabaseImportChunks
+                | Table::DatabaseImports
+                | Table::DeviceSignIns
+                | Table::AlertKeys
         )
     }
 

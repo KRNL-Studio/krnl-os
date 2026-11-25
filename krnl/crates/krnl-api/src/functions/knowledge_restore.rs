@@ -387,8 +387,17 @@ fn verify_attachment(w: &Write, meta: &Doc, digest: [u8; 32]) -> AppResult<()> {
         remaining -= length;
         expected_number += 1;
     }
+    if expected_number == 0 {
+        // Offloaded to the object store: the offloader hashed the bytes it moved.
+        return match storage::remote_digest(w, key)? {
+            Some((stored, sha256)) if stored == size && hex::decode(&sha256).ok().as_deref() == Some(&digest[..]) => {
+                Ok(())
+            }
+            _ => Err(bad_checksum()),
+        };
+    }
     let actual: [u8; 32] = hash.finalize().into();
-    if expected_number == 0 || remaining != 0 || actual != digest {
+    if remaining != 0 || actual != digest {
         return Err(bad_checksum());
     }
     Ok(())

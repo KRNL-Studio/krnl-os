@@ -7,7 +7,12 @@
  * board is gone. The queue is mirrored to localStorage, so a page unload does not lose
  * it either. The server ignores an op it has already stored (by its id), so resending
  * after a lost reply is safe.
+ *
+ * A queue is one home's (src/homes): its storage key names the home (the Local home keeps the key it
+ * always had), and the queues of a client are dropped when that client closes, so ops queued in one home are
+ * never sent to another.
  */
+import { homeScopedKey } from '@/homes/scope';
 
 export type QueuedOp = { hid: string; label: string; op: string; inv: string };
 
@@ -24,7 +29,7 @@ const RETRY_MAX_MS = 60_000;
    board jumped down and back on every edit, and a click aimed at a card hit the canvas. */
 export const STUCK_MS = 3_000;
 
-export const outboxKey = (boardId: string) => `atlas.canvas.outbox.${boardId}`;
+export const outboxKey = (boardId: string, homeId?: string) => homeScopedKey(`atlas.canvas.outbox.${boardId}`, homeId);
 
 /** Shape a value the canvas handed over: its op and inverse are objects there, strings on the wire. */
 export function toQueued(entry: { hid?: unknown; label?: unknown; op?: unknown; inv?: unknown }): QueuedOp | null {
@@ -47,14 +52,26 @@ export class BoardOutbox {
   private since: number | null = null;
   lastError: string | null = null;
   private listeners = new Set<() => void>();
+  private disposed = false;
+  private readonly key: string;
 
   constructor(
     readonly boardId: string,
     private send: SendBatch,
     private storage: OutboxStorage | null = null,
+    readonly homeId?: string,
   ) {
+    this.key = outboxKey(boardId, homeId);
     this.restore();
     if (this.queue.length) void this.drain();
+  }
+
+  /** Stop: its home closed. What is still queued stays in storage for when that home opens again. */
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.listeners.clear();
   }
 
   /** Ops not yet stored on the server. */
@@ -81,6 +98,7 @@ export class BoardOutbox {
 
   /** Add ops and start sending. An op already queued is not queued twice. */
   add(entries: QueuedOp[]): void {
+    if (this.disposed) return;
     let added = 0;
     if (!this.queue.length) this.since = Date.now();
     for (const e of entries) {
@@ -106,7 +124,7 @@ export class BoardOutbox {
   private restore(): void {
     if (!this.storage) return;
     try {
-      const raw = this.storage.getItem(outboxKey(this.boardId));
+      const raw = this.storage.getItem(this.key);
       if (!raw) return;
       const list = JSON.parse(raw) as unknown;
       if (!Array.isArray(list)) return;
@@ -126,22 +144,23 @@ export class BoardOutbox {
   private persist(): void {
     if (!this.storage) return;
     try {
-      if (this.queue.length) this.storage.setItem(outboxKey(this.boardId), JSON.stringify(this.queue));
-      else this.storage.removeItem(outboxKey(this.boardId));
+      if (this.queue.length) this.storage.setItem(this.key, JSON.stringify(this.queue));
+      else this.storage.removeItem(this.key);
     } catch {
       // Full storage: the queue still lives in memory for this page.
     }
   }
 
   private async drain(): Promise<void> {
-    if (this.running || !this.queue.length) return;
+    if (this.running || this.disposed || !this.queue.length) return;
     this.running = true;
     try {
-      while (this.queue.length) {
+      while (this.queue.length && !this.disposed) {
         const batch = this.queue.slice(0, BATCH);
         try {
           await this.send(this.boardId, batch);
         } catch (err) {
+          if (this.disposed) return;
           this.lastError = err instanceof Error ? err.message : String(err);
           this.schedule();
           return;
@@ -161,7 +180,7 @@ export class BoardOutbox {
   }
 
   private schedule(): void {
-    if (this.timer) return;
+    if (this.timer || this.disposed) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.drain();
@@ -170,14 +189,32 @@ export class BoardOutbox {
   }
 }
 
-const boxes = new Map<string, BoardOutbox>();
+/** What a queue belongs to: one home's backend client (src/backend/client.ts). */
+export type OutboxOwner = { readonly homeId: string; onClose: (fn: () => void) => () => void };
 
-/** The one queue for a board in this page. Created on first use, kept until the page ends. */
-export function outboxFor(boardId: string, send: SendBatch, storage: OutboxStorage | null): BoardOutbox {
-  let box = boxes.get(boardId);
+const boxes = new WeakMap<OutboxOwner, Map<string, BoardOutbox>>();
+
+/** The one queue for a board on `owner`'s home. Created on first use, kept until that home's client closes. */
+export function outboxFor(
+  owner: OutboxOwner,
+  boardId: string,
+  send: SendBatch,
+  storage: OutboxStorage | null,
+): BoardOutbox {
+  let mine = boxes.get(owner);
+  if (!mine) {
+    const made = new Map<string, BoardOutbox>();
+    boxes.set(owner, made);
+    owner.onClose(() => {
+      for (const box of made.values()) box.dispose();
+      made.clear();
+    });
+    mine = made;
+  }
+  let box = mine.get(boardId);
   if (!box) {
-    box = new BoardOutbox(boardId, send, storage);
-    boxes.set(boardId, box);
+    box = new BoardOutbox(boardId, send, storage, owner.homeId);
+    mine.set(boardId, box);
   }
   return box;
 }

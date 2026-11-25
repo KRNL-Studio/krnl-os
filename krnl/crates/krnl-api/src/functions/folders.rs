@@ -578,7 +578,10 @@ fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
     let folder = up.map_or(Value::Null, |p| json!(p));
     let mut more = false;
     let mut waiting = false;
-    for table in [Table::Issues, Table::Channels, Table::Docs, Table::Boards, Table::Databases] {
+    // Knowledge App Pages and their widgets are filed like a database, so they move up with it.
+    for table in
+        [Table::Issues, Table::Channels, Table::Docs, Table::Boards, Table::Databases, Table::UiPages, Table::UiWidgets]
+    {
         let rows = filed_in(w, table, id(f), FOLDER_CONTENTS + 1)?;
         more |= rows.len() > FOLDER_CONTENTS;
         for row in rows.iter().take(FOLDER_CONTENTS) {

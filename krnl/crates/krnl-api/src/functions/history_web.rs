@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::args::{args, no_args, optional};
 use super::history::{cut, index, ingest, map_item, owner, validate, walk_own, MessageIn, SessionIn, MESSAGES, V};
 use super::{str_of, Functions, Run};
-use crate::access::require_user;
+use crate::access::require_account_user;
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -30,7 +30,7 @@ const ITEMS_PER_SESSION: usize = 200;
 /// two windows agree. TS: historyWeb.ts:21 mapItemsAll
 fn map_items_all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     no_args(a)?;
-    let user = require_user(ctx, r)?;
+    let user = require_account_user(ctx, r)?;
     let viewer = owner(str_of(&user, "_id"));
     let nodes = index(Table::HistoryNodes, "by_userId_and_endedAt")?.eq("userId", viewer.user_id.as_str());
     let sessions = walk_own(r, &viewer, &nodes, Order::Desc, MAP_SESSIONS)?;
@@ -64,7 +64,7 @@ struct CountsArgs {
 /// TS: historyWeb.ts:40 importedCounts
 fn imported_counts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let CountsArgs { source } = args(a)?;
-    let user = require_user(ctx, r)?;
+    let user = require_account_user(ctx, r)?;
     let viewer = owner(str_of(&user, "_id"));
     let range = index(Table::HistorySessions, "by_userId_and_source_and_sourceId")?
         .eq("userId", viewer.user_id.as_str())
@@ -125,7 +125,7 @@ const INGEST_MINE: V = V::Object(&[(
 fn ingest_mine(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     validate(&INGEST_MINE, &a, "")?;
     let IngestArgs { sessions } = args(a)?;
-    let user = require_user(ctx, w)?;
+    let user = require_account_user(ctx, w)?;
     let sessions = sessions
         .into_iter()
         .map(|s| SessionIn {

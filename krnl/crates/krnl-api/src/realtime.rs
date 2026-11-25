@@ -55,10 +55,11 @@ fn sign(secret: &[u8], msg: &str) -> String {
 
 /// A pass for `user` in `workspaces`: an HS256 JWT in today's shape (wire notes, section 8). An
 /// agent key's pass has no user (`atlas_user` is left out), so it hears no person's own topics.
-/// TS: hub/server/realtime.ts:17 realtimePass
-pub fn pass(secret: &[u8], user: Option<&str>, workspaces: &[String]) -> Value {
+/// TS: hub/server/realtime.ts:17 realtimePass. A pass never outlives the sign-in it was given for
+/// (`until`, a hosted caller's token or session end, unix seconds).
+pub fn pass(secret: &[u8], user: Option<&str>, workspaces: &[String], until: Option<u64>) -> Value {
     let iat = now();
-    let exp = iat + PASS_SECONDS;
+    let exp = until.map_or(iat + PASS_SECONDS, |until| until.min(iat + PASS_SECONDS));
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
     let ws: serde_json::Map<String, Value> = workspaces.iter().map(|w| (w.clone(), Value::Bool(true))).collect();
     let mut claims = json!({ "role": "anon", "atlas": "1", "atlas_workspaces": ws, "iat": iat, "exp": exp });
@@ -173,15 +174,45 @@ fn catch_up<'a>(
 }
 
 /// One window's socket, or an agent kit's.
-pub async fn socket(app: Arc<App>, mut ws: WebSocket, vsn: Vsn) {
+pub async fn socket(app: Arc<App>, ws: WebSocket, vsn: Vsn) {
+    socket_until(app, ws, vsn, None).await
+}
+
+/// The longest one frame may take to go out. A peer that stops reading fills its socket's buffers and
+/// then holds every send; past this (or past the socket's sign-in deadline, if sooner) it is dropped, so
+/// it cannot keep its place under the socket limits.
+pub(crate) const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Send `m` within `SEND_TIMEOUT`, and before `by` when given. False when it did not go out in time.
+async fn send_within(ws: &mut WebSocket, m: Message, by: Option<tokio::time::Instant>) -> bool {
+    let limit = tokio::time::Instant::now() + SEND_TIMEOUT;
+    let limit = by.map_or(limit, |by| by.min(limit));
+    matches!(tokio::time::timeout_at(limit, ws.send(m)).await, Ok(Ok(())))
+}
+
+/// `socket`, closed if it has joined with no good pass within `auth_deadline` (a hosted core's sockets),
+/// and closed when the core shuts down. Every send is bounded (`send_within`).
+pub async fn socket_until(app: Arc<App>, mut ws: WebSocket, vsn: Vsn, auth_deadline: Option<std::time::Duration>) {
+    let _counted = app.shutdown.socket();
     let me = SOCKETS.fetch_add(1, Ordering::Relaxed);
+    let deadline = auth_deadline.map(|d| tokio::time::Instant::now() + d);
     let mut rx = app.hub.subscribe();
     let mut claims: Option<Claims> = None;
     // Joined topics (without "realtime:") and their join refs.
     let mut joined: HashMap<String, Option<String>> = HashMap::new();
 
     loop {
+        let unauthenticated = deadline.filter(|_| claims.is_none());
         tokio::select! {
+            _ = app.shutdown.signaled() => {
+                send_within(&mut ws, Message::Close(Some(axum::extract::ws::CloseFrame { code: 1001, reason: "the server is stopping".into() })), None).await;
+                return;
+            }
+            _ = async { tokio::time::sleep_until(unauthenticated.unwrap_or_else(tokio::time::Instant::now)).await }, if unauthenticated.is_some() => {
+                let soon = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                send_within(&mut ws, Message::Close(Some(axum::extract::ws::CloseFrame { code: 1008, reason: "no realtime pass".into() })), Some(soon)).await;
+                return;
+            }
             incoming = ws.recv() => {
                 let Some(Ok(msg)) = incoming else { break };
                 let out = match msg {
@@ -190,8 +221,9 @@ pub async fn socket(app: Arc<App>, mut ws: WebSocket, vsn: Vsn) {
                     Message::Close(_) => break,
                     _ => Vec::new(),
                 };
+                let by = deadline.filter(|_| claims.is_none());
                 for m in out {
-                    if ws.send(m).await.is_err() {
+                    if !send_within(&mut ws, m, by).await {
                         return;
                     }
                 }
@@ -207,13 +239,14 @@ pub async fn socket(app: Arc<App>, mut ws: WebSocket, vsn: Vsn) {
                             continue;
                         }
                         let m = frame(vsn, join_ref.as_deref(), None, &format!("realtime:{}", n.topic), "broadcast", json!({ "type": "broadcast", "event": n.event, "payload": n.payload }));
-                        if ws.send(m).await.is_err() {
+                        if !send_within(&mut ws, m, None).await {
                             return;
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        for m in catch_up(vsn, claims.as_ref(), &joined) {
-                            if ws.send(m).await.is_err() {
+                        let frames: Vec<Message> = catch_up(vsn, claims.as_ref(), &joined).collect();
+                        for m in frames {
+                            if !send_within(&mut ws, m, None).await {
                                 return;
                             }
                         }
@@ -365,9 +398,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pass_never_outlives_the_sign_in_it_was_given_for() {
+        let secret = [3u8; 32];
+        let until = now() + 42;
+        let p = pass(&secret, Some("me"), &[], Some(until));
+        assert_eq!(p["pass"]["expiresAt"], json!(until * 1000));
+        assert_eq!(verify(&secret, p["pass"]["token"].as_str().unwrap()).unwrap().exp, until);
+        // A sign-in that lasts longer than a pass leaves the pass its usual length.
+        let p = pass(&secret, Some("me"), &[], Some(now() + 10 * PASS_SECONDS));
+        assert!(verify(&secret, p["pass"]["token"].as_str().unwrap()).unwrap().exp <= now() + PASS_SECONDS);
+        // One already over makes a pass that is no good.
+        let p = pass(&secret, Some("me"), &[], Some(now() - 1));
+        assert!(verify(&secret, p["pass"]["token"].as_str().unwrap()).is_none());
+    }
+
+    #[test]
     fn a_pass_verifies_and_a_forged_one_does_not() {
         let secret = [3u8; 32];
-        let p = pass(&secret, Some("me"), &["w1".to_string()]);
+        let p = pass(&secret, Some("me"), &["w1".to_string()], None);
         let token = p["pass"]["token"].as_str().unwrap();
         let c = verify(&secret, token).unwrap();
         assert_eq!(c.user.as_deref(), Some("me"));

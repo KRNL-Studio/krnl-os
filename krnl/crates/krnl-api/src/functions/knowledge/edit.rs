@@ -973,6 +973,8 @@ fn copy_across_scopes(
             if !metadata.is_empty() {
                 w.patch(Table::Docs, &id, metadata)?;
             }
+            // Knowledge App Pages embedded in it go with it, and are reached where the copy now is.
+            crate::functions::ui_pages::follow_doc(w, original, &id)?;
             copies.insert(original.to_owned(), id);
         }
         for row in &pages {
@@ -1089,6 +1091,103 @@ mod sync_writer_tests {
         assert!(outbox.values().flatten().all(|record| record.mutation.operations.iter().all(|op| {
             matches!(&op.change, Change::Set { field: Field::Column(name), .. } if name.starts_with(METADATA_INTENT))
         })));
+    }
+
+    // A move to another audience on a shared workspace copies the doc to a new id and deletes the old one; the
+    // Knowledge App Pages embedded in it go the same way (a fresh row under the copy, the old row deleted), so
+    // sync admits every row and the move commits, here and on a peer.
+    #[test]
+    fn a_signed_move_across_audiences_takes_its_embedded_pages_as_fresh_rows() {
+        let world = World::new("placement-embedded-pages");
+        let project = world.ok(&world.owner, "projects:create", json!({"workspaceId":world.ws,"name":"Project"}));
+        let project = project.as_str().unwrap();
+        let restricted = world.ok(&world.owner, "folders:create", json!({"projectId":project,"name":"Private"}));
+        let restricted = restricted.as_str().unwrap();
+        world.patch(Table::Folders, restricted, json!({"restrictedTo":[world.me]}));
+        let a = page(&world, Some(project), "Host");
+        let spec =
+            json!({"specVersion":1,"id":"notes","title":"Notes","root":{"type":"stack","id":"root","children":[]}});
+        let made = world.ok(
+            &world.owner,
+            "uiPages:create",
+            json!({"workspaceId":world.ws,"embeddedInDocId":a,"slug":"host-notes","title":"Host notes","spec":spec}),
+        );
+        let old_page = made["id"].as_str().unwrap().to_owned();
+        let peer = pair(&world);
+        world
+            .app
+            .store
+            .write(|w| {
+                let pin = AuthorityPin { workspace: [31; 32], device: AUTHORITY_DEVICE, epoch: 1 };
+                w.activate_authority(pin, pin.device)
+            })
+            .unwrap();
+        let scope_for = |place: &Place| {
+            Ok(Scope {
+                workspace: typed(Table::Workspaces, &world.ws)?,
+                place: match &place.folder_id {
+                    Some(folder) if folder == restricted => SyncPlace::RestrictedFolder(typed(Table::Folders, folder)?),
+                    _ => SyncPlace::Project(typed(Table::Projects, project)?),
+                },
+                feature: SyncFeature::Docs,
+                epoch: 1,
+            })
+        };
+        let after =
+            world.app.store.read(|r| Ok(r.sync_outbox_v2(0, 1000)?.keys().last().copied().unwrap_or(0))).unwrap();
+        let result = world
+            .app
+            .store
+            .write(|w| {
+                let ctx = Ctx::new(&world.app, &world.owner);
+                let me = doc_human(&ctx, w, &a)?;
+                Ok(move_with_scopes(
+                    &ctx,
+                    w,
+                    &me,
+                    MoveArgs { doc_id: a.clone(), parent_id: None, folder_id: Some(Some(restricted.to_owned())) },
+                    Some(&scope_for),
+                )?)
+            })
+            .unwrap();
+        let host = result["docId"].as_str().unwrap().to_owned();
+        assert_ne!(host, a);
+        let outbox = world.app.store.read(|r| r.sync_outbox_v2(after, 10)).unwrap();
+        let (sequence, change) = outbox.last_key_value().unwrap();
+        let pages: Vec<_> = change.iter().filter(|record| record.mutation.row.table() == Table::UiPages).collect();
+        assert_eq!(pages.len(), 2, "one page deleted, one made");
+        let gone = pages.iter().find(|record| record.mutation.row.id() == old_page).unwrap();
+        assert!(gone.after.is_none());
+        let fresh = pages.iter().find(|record| record.mutation.row.id() != old_page).unwrap();
+        assert!(fresh.before.is_none());
+        let new_page = fresh.mutation.row.id().to_owned();
+        assert_eq!(fresh.after.as_ref().unwrap()["embeddedInDocId"], host);
+
+        let (source, destination): (Vec<_>, Vec<_>) = change.iter().partition(|record| record.after.is_none());
+        let mutations = |rows: Vec<&krnl_store::CapturedV2Mutation>| {
+            rows.into_iter().map(|record| record.mutation.clone()).collect::<Vec<_>>()
+        };
+        let source_scope = scope_for(&Place::default()).unwrap();
+        let dest_scope = scope_for(&Place { folder_id: Some(restricted.into()), ..Place::default() }).unwrap();
+        apply_docs(&peer, dest_scope, *sequence as u64, &mutations(destination));
+        apply_docs(&peer, source_scope, *sequence as u64, &mutations(source));
+        for replica in [&world, &peer] {
+            let (old, new) = replica
+                .app
+                .store
+                .read(|r| Ok((r.get(Table::UiPages, &old_page)?, r.get(Table::UiPages, &new_page)?)))
+                .unwrap();
+            assert!(old.is_none());
+            let new = new.unwrap();
+            assert_eq!(
+                (&new["embeddedInDocId"], &new["slug"], &new["title"]),
+                (&json!(host), &json!("host-notes"), &json!("Host notes"))
+            );
+            assert!(new.get("projectId").is_none() && new.get("folderId").is_none());
+        }
+        let got = world.ok(&world.owner, "uiPages:get", json!({"pageId": new_page}));
+        assert_eq!((&got["folderId"], &got["embeddedInDocId"]), (&json!(restricted), &json!(host)));
+        assert_eq!(world.ok(&world.owner, "uiPages:get", json!({"pageId": old_page})), Value::Null);
     }
 
     #[test]

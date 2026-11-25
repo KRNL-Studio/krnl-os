@@ -21,7 +21,7 @@ use super::shapes::{after_merge, issue_out, key_text};
 use super::{shown_to, Verified};
 use crate::access::{access, current_members, in_workspace, sealed_run, unique, Feature, Level, Place};
 use crate::functions::branch_name::branch_name;
-use crate::functions::chat::{post_message, Kind, PostArgs};
+use crate::functions::chat::{may_post, post_message, Kind, PostArgs};
 use crate::functions::claims::{assert_may_move, holds, CLAIM_LAPSE_MS};
 use crate::functions::doc_content::shared_workspace;
 use crate::functions::folders::channel_within;
@@ -243,11 +243,57 @@ pub fn done(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> Ap
 
 /* ------------------------------------------------------------------ post */
 
+/// The most a `dedupe_key` may be, in UTF-16 units as the connectors count it (packages/connectors sinks.ts).
+pub(crate) const DEDUPE_KEY_MAX: usize = 200;
+
+/// `post`'s optional `dedupe_key`: text, not blank, at most 200 long. Null is no key.
+fn dedupe_key_arg(a: &Args) -> AppResult<Option<&str>> {
+    match a.get("dedupe_key") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() && js_len(s) <= DEDUPE_KEY_MAX => Ok(Some(s)),
+        Some(_) => Err(bad(format!("dedupe_key is text of 1 to {DEDUPE_KEY_MAX} characters"))),
+    }
+}
+
+/// The record of the message `me` posted under `key` in `channel`, if it has. A key is the caller's own
+/// (its member: the agent a device key or run speaks as, the same across its keys and runs) in one
+/// channel, so another caller's key is never met: nobody learns of, or squats on, another's alert.
+fn alert_key(r: &Read, me: &Doc, channel: &str, key: &str) -> AppResult<Option<Doc>> {
+    let range = Index::get(Table::AlertKeys, "by_workspaceId_and_memberId_and_channelId_and_key")?
+        .eq("workspaceId", str_of(me, "workspaceId"))
+        .eq("memberId", id(me))
+        .eq("channelId", channel)
+        .eq("key", key);
+    let anyone = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
+    Ok(r.walk(&range, Order::Asc, None)?
+        .visible_take(&anyone, &|_: &krnl_core::access::Viewer, _: &Doc| true, 1)
+        .into_iter()
+        .map(Visible::into_inner)
+        .next())
+}
+
+/// A post answered by the message its key made before, once the caller has been found free to post there
+/// now (`may_post`): its id while that message is still there, else no id. Either way `deduped: true`, and
+/// nothing new is written.
+fn deduped(r: &Read, me: &Doc, earlier: &Doc) -> AppResult<Visible<Value>> {
+    let message_id = str_of(earlier, "messageId");
+    let message = if is_id_of(message_id, Table::Messages) { r.get(Table::Messages, message_id)? } else { None };
+    let (viewer, _) = shown_to(me)?;
+    let seen = message
+        .filter(|m| str_of(m, "channelId") == str_of(earlier, "channelId"))
+        .and_then(|m| check(&viewer, m, &in_workspace));
+    Ok(match seen {
+        Some(shown) => shown.map(|m| json!({ "id": m["_id"], "deduped": true })),
+        None => plain(json!({ "id": Value::Null, "deduped": true })),
+    })
+}
+
 /// A message in a channel, or a reply in a thread. About an issue, it goes nowhere wider than the
 /// issue's folder. TS: agentApi.ts:1479
 pub fn post(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> AppResult<Visible<Value>> {
     let r: &Read = w;
     let text = need(a, "text")?;
+    let dedupe_key = dedupe_key_arg(a)?;
     let reply_to = str(a, "reply_to", TEXT_MAX)?;
     let ac = access(ctx, r, me);
     let issue = match str(a, "issue", TEXT_MAX)? {
@@ -323,27 +369,40 @@ pub fn post(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> Ap
         Some("status") => Kind::Status,
         _ => Kind::Note,
     };
-    let posted = post_message(
-        ctx,
-        w,
-        me,
-        PostArgs {
-            channel_id,
-            body,
-            parent_id: parent_id.clone(),
-            kind: Some(kind),
-            needs_reply: Some(a.get("needs_reply") == Some(&Value::Bool(true)) || kind == Kind::Question),
-            issue_id: issue.as_ref().map(|i| id(i).to_owned()),
-            run_id: verified.run.clone(),
-            session_id: verified.session.clone(),
-        },
-    )?;
+    let args = PostArgs {
+        channel_id: channel_id.clone(),
+        body,
+        parent_id: parent_id.clone(),
+        kind: Some(kind),
+        needs_reply: Some(a.get("needs_reply") == Some(&Value::Bool(true)) || kind == Kind::Question),
+        issue_id: issue.as_ref().map(|i| id(i).to_owned()),
+        run_id: verified.run.clone(),
+        session_id: verified.session.clone(),
+    };
+    // A key the caller has posted under in this channel already: that message, and nothing is posted again.
+    // Only once the caller may post here now, refused as a post would be, so a replay says no more than one.
+    if let Some(key) = dedupe_key {
+        may_post(ctx, w, me, &args)?;
+        if let Some(earlier) = alert_key(r, me, &channel_id, key)? {
+            return deduped(r, me, &earlier);
+        }
+    }
+    let posted = post_message(ctx, w, me, args)?;
     // A result is the end of the work, so its claim goes (KOB-14).
     if let Some(i) = &issue {
         let held = i.get("claim").is_some_and(|c| holds(c, me, verified.run.as_deref(), verified.session.as_deref()));
         if kind == Kind::Result && held {
             w.patch(Table::Issues, id(i), fields(json!({ "claim": null })))?;
         }
+    }
+    if let Some(key) = dedupe_key {
+        w.insert(
+            Table::AlertKeys,
+            fields(json!({
+                "workspaceId": workspace, "memberId": id(me), "channelId": &channel_id, "key": key,
+                "messageId": &posted.id, "createdAt": now_ms(),
+            })),
+        )?;
     }
     let (viewer, _) = shown_to(me)?;
     let message = w.get(Table::Messages, &posted.id)?.ok_or_else(|| fail("not_found", "That message is gone"))?;
@@ -353,6 +412,9 @@ pub fn post(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> Ap
         let mut o = Map::new();
         o.insert("id".into(), m["_id"].clone());
         o.insert("thread".into(), json!(parent_id.as_deref().unwrap_or(id(&m))));
+        if dedupe_key.is_some() {
+            o.insert("deduped".into(), json!(false));
+        }
         // Say who it missed, so the agent can ask someone who can see the channel instead.
         if !reach.not_told.is_empty() {
             let names: Vec<Value> = reach.not_told.iter().map(|x| x.get("name").cloned().unwrap_or(Value::Null)).collect();

@@ -491,9 +491,14 @@ pub struct Store {
     clock: Mutex<Clock>,
     last_created: Mutex<f64>,
     writer: Mutex<Connection>,
+    /// Set by `close_writes`, under the writer's lock: no write starts after.
+    writes_closed: std::sync::atomic::AtomicBool,
     readers: Mutex<Vec<Connection>>,
     sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
 }
+
+/// How a write refused after `Store::close_writes` fails.
+pub const WRITES_CLOSED: &str = "the store takes no more writes: it is stopping";
 
 const MAX_IDLE_READERS: usize = 4;
 
@@ -539,6 +544,7 @@ impl Store {
             clock: Mutex::new(clock),
             last_created: Mutex::new(last_created),
             writer: Mutex::new(writer),
+            writes_closed: std::sync::atomic::AtomicBool::new(false),
             readers: Mutex::new(Vec::new()),
             sync_write_check: Mutex::new(None),
         })
@@ -546,6 +552,20 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Take no more writes, after the one in progress (if any) has committed or rolled back: it takes
+    /// the writer's lock, so it waits for that write, and every write after it is refused
+    /// (`WRITES_CLOSED`). Blocks. A process calls it right before its final checkpoint, so nothing
+    /// commits to the WAL once the checkpoint has begun, whichever path the write came from.
+    pub fn close_writes(&self) {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.writes_closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether `close_writes` has run.
+    pub fn writes_closed(&self) -> bool {
+        self.writes_closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// This device's id in the change log (64 random bits, hex).
@@ -604,6 +624,9 @@ impl Store {
     /// a key, say). TS: a failed query throws and the mutation rolls back.
     pub fn write_tracked<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
         let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.writes_closed() {
+            bail!(WRITES_CLOSED);
+        }
         // A write that panicked or failed to commit can leave its transaction open: end it first.
         if !conn.is_autocommit() {
             conn.execute_batch("rollback").ok();
@@ -767,6 +790,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             match m.name {
                 schema::normalize_text::NAME => schema::normalize_text::run(conn)?,
                 schema::normalize_text::SKIP_KEYS => ops::ignore_legacy_nul_keys(conn)?,
+                schema::alert_keys::SCOPED => schema::alert_keys::forget_journal(conn)?,
                 _ => {}
             }
             conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
@@ -811,6 +835,40 @@ pub(crate) fn temp_db(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_writes_waits_for_the_write_in_progress_and_refuses_every_later_one() {
+        let path = temp_db("close-writes");
+        let store = std::sync::Arc::new(Store::open(&path, &[3u8; 32]).unwrap());
+        store.write(|w| Ok(w.conn().execute("create table t (n integer)", [])?)).unwrap();
+        let (entered, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let (s, tx, rx) = (store.clone(), entered.0, release.1);
+        let writer = std::thread::spawn(move || {
+            s.write(|w| {
+                w.conn().execute("insert into t values (1)", [])?;
+                tx.send(()).unwrap();
+                rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        entered.1.recv().unwrap();
+        let (s, closed) = (store.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let flag = closed.clone();
+        let closer = std::thread::spawn(move || {
+            s.close_writes();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!closed.load(std::sync::atomic::Ordering::SeqCst), "closed while a write was still open");
+        release.0.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        closer.join().unwrap();
+        assert!(store.writes_closed());
+        let refused = store.write(|w| Ok(w.conn().execute("insert into t values (2)", [])?)).unwrap_err();
+        assert!(refused.to_string().contains(WRITES_CLOSED), "{refused}");
+        let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
+        assert_eq!(n, 1, "the write in progress committed, and nothing after it");
+    }
 
     #[test]
     fn the_file_is_unreadable_without_the_key() {

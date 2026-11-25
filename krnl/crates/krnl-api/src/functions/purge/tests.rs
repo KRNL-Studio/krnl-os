@@ -88,6 +88,38 @@ fn purging_a_shared_database_deletes_local_edges_and_tracks_the_invalidation() {
         .any(|op| op.table == Table::DatabaseRelationEdges.number()));
 }
 
+// P1-4: a dedupe key `post` wrote before the workspace joined v2 sync is the device's own (`Table::is_local`):
+// it has no sync history, so purging the workspace afterwards takes it like any other row.
+#[test]
+fn a_dedupe_key_from_before_v2_sync_goes_with_its_workspace() {
+    use crate::functions::doc_content::tests::activate_shared_baseline;
+
+    let w = World::new("purge-alert-keys-v2");
+    let channel = w.put(Table::Channels, json!({ "workspaceId": w.ws, "name": "burn-alerts" }));
+    let message = w.put(Table::Messages, json!({ "workspaceId": w.ws, "channelId": channel, "body": "Over the cap" }));
+    let key = w.put(
+        Table::AlertKeys,
+        json!({ "workspaceId": w.ws, "memberId": w.me, "channelId": channel, "key": "cap:aws:2026-11",
+                "messageId": message, "createdAt": now_ms() }),
+    );
+    // Nothing of the key's is logged for sync, before or after the workspace joins it.
+    let logged = |w: &World| {
+        w.app.store.ops_since(0, 1000).unwrap().0.iter().filter(|op| op.table == Table::AlertKeys.number()).count()
+    };
+    assert_eq!(logged(&w), 0);
+    w.app.store.write(|tx| activate_shared_baseline(tx, &w.ws, None, [], [5; 32])).unwrap();
+    w.app
+        .store
+        .write(|tx| {
+            let mut counts = Counts::default();
+            while !pass(tx, &root(RootKind::Workspace, &w.ws), &mut counts, 500, None, None)? {}
+            assert!(tx.get(Table::AlertKeys, &key)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(logged(&w), 0);
+}
+
 /// Every row, without the scheduler's own.
 fn snapshot(w: &World) -> Rows {
     w.app
@@ -1383,7 +1415,7 @@ fn purging_a_databases_project_takes_its_templates() {
 
 // TS: hub/convex/lib/purge.ts:108 `cascade`, its keys in order (copied from :108 to :527). ORDER is the whole list,
 // as a census meets the tables, kept ones among them; the map is the list without the tables the core does not have,
-// with deviceSignIns, the core's own, after users. So at the census's limit the same rows are met first, and equal
+// with deviceSignIns, the core's own, after users, uiPages and uiWidgets after databaseConfirmations, and alertKeys after messages. So at the census's limit the same rows are met first, and equal
 // counts come out in the same order.
 #[test]
 fn the_map_is_in_todays_order() {
@@ -1473,6 +1505,10 @@ fn the_map_is_in_todays_order() {
         todays.iter().copied().filter(|name| Table::ALL.iter().any(|t| t.name() == *name)).collect();
     let users = core.iter().position(|t| *t == "users").unwrap();
     core.insert(users + 1, "deviceSignIns");
+    let confirmations = core.iter().position(|t| *t == "databaseConfirmations").unwrap();
+    core.splice(confirmations + 1..confirmations + 1, ["uiPages", "uiWidgets"]);
+    let messages = core.iter().position(|t| *t == "messages").unwrap();
+    core.insert(messages + 1, "alertKeys");
     let ours: Vec<&str> = CASCADE.iter().map(|e| e.table.name()).collect();
     assert_eq!(ours, core);
     // Every table krnl-import keeps rows of under a parent is in the order, so a census meets them where today's does.

@@ -228,9 +228,21 @@ fn once(values: &Args, p: &Value, key: &str) -> AppResult<()> {
     Ok(())
 }
 fn values_for(p: &[Value], input: Option<&Value>, members: &[Value], presets: bool) -> AppResult<Value> {
+    values_by(p, input, members, presets, false)
+}
+/// A property by its exact ID alone, never by a name: what `by_id: true` asks for, so a property renamed to
+/// another's (deleted) ID is never written in its place.
+fn by_exact_id<'a>(p: &'a [Value], id: &str) -> AppResult<&'a Value> {
+    p.iter().find(|x| field(x, "id") == id).ok_or_else(|| fail("not_found", format!("No property with the ID {id}")))
+}
+/// The `by_id` flag of a write: keys are property IDs only (default false: an ID or a name).
+fn by_id_flag(a: &Args) -> AppResult<bool> {
+    Ok(a.get("by_id").map(|v| yes_no(v, "by_id")).transpose()?.unwrap_or(false))
+}
+fn values_by(p: &[Value], input: Option<&Value>, members: &[Value], presets: bool, by_id: bool) -> AppResult<Value> {
     let mut values = Map::new();
     for (name, value) in object(input)? {
-        let property = property_for(p, Some(&json!(name)))?;
+        let property = if by_id { by_exact_id(p, name)? } else { property_for(p, Some(&json!(name)))? };
         once(&values, property, name)?;
         if automatic(&property["type"]) {
             return Err(bad(if presets {
@@ -672,6 +684,7 @@ pub(crate) fn database_action(
         };
         let mut failed = None;
         let rows = decide(r.walk(&range, Order::Asc, None)?, 5001);
+        let template_owners = super::ui_templates::template_database_owners(ctx, r, me)?;
         let mut out = Vec::new();
         for (i, d) in rows.iter().enumerate() {
             if i >= 5000 {
@@ -699,16 +712,25 @@ pub(crate) fn database_action(
                         "There are too many databases here to list them all at once. Give a project to list its own.",
                     ));
                 }
-                let item: Args = [
+                let mut item: Args = [
                     ("_id", "id"),
                     ("name", "name"),
                     ("rowCount", "rowCount"),
                     ("projectId", "projectId"),
                     ("folderId", "folderId"),
+                    ("templateInstallKey", "templateInstallKey"),
+                    ("templateRef", "templateRef"),
                 ]
                 .into_iter()
                 .filter_map(|(from, to)| d.get(from).map(|v| (to.into(), v.clone())))
                 .collect();
+                if let Some(owner) = d.get("_id").and_then(Value::as_str).and_then(|id| template_owners.get(id)) {
+                    item.insert("templateInstallKey".into(), json!(owner.install_key));
+                    item.entry("templateRef").or_insert_with(|| json!(owner.template_ref));
+                    if let Some(install_id) = &owner.install_id {
+                        item.insert("templateInstallId".into(), json!(install_id));
+                    }
+                }
                 out.push(json!(item));
             }
         }
@@ -994,8 +1016,9 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
                 view_shown(&view)
             })
             .collect();
-        let mut out =
-            json!({"id":id,"name":database["name"],"properties":props,"rowCount":database["rowCount"],"views":views});
+        // What db_rows_update's schema_hash is checked against: any property added, removed or changed since
+        // this read changes it.
+        let mut out = json!({"id":id,"name":database["name"],"properties":props,"rowCount":database["rowCount"],"views":views,"schemaHash":schema_hash(&database)});
         if let Some(c) = database.get("conversion").filter(|v| truthy(Some(v))) {
             let mut conversion = json!({"type":c["target"]["type"],"batch_id":c["batchId"],"cursor":c["cursor"]});
             if let Some(prop) = props.iter().find(|p| p["id"] == c["propertyId"]) {
@@ -1069,11 +1092,15 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
         } else {
             reference.map(str::to_owned)
         };
+        let by_id = by_id_flag(a)?;
         let rows =
-            json!(rows.iter().map(|v| values_for(p, Some(v), &members, false)).collect::<AppResult<Vec<_>>>()?);
+            json!(rows.iter().map(|v| values_by(p, Some(v), &members, false, by_id)).collect::<AppResult<Vec<_>>>()?);
         let key_property = a
             .get("key_property")
-            .map(|v| property_for(p, Some(v)).map(|p| p["id"].as_str().unwrap_or_default()))
+            .map(|v| {
+                let found = if by_id { by_exact_id(p, text(Some(v), "Property")?) } else { property_for(p, Some(v)) };
+                found.map(|p| p["id"].as_str().unwrap_or_default())
+            })
             .transpose()?;
         let batch_id = a.get("batch_id").map(|v| text(Some(v), "Batch ID").map(str::to_owned)).transpose()?;
         let added = add_for(
@@ -1340,6 +1367,10 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
     }
     rows_update(ctx, writing(w)?, me, &database, a, &members)
 }
+/// A database's schema as `db_schema` answers it (`schemaHash`) and `db_rows_update` checks it (`schema_hash`).
+fn schema_hash(database: &Value) -> String {
+    sha256(&stable_serialize(&database["properties"]))
+}
 fn writing<'a, 'c>(w: Option<&'a Write<'c>>) -> AppResult<&'a Write<'c>> {
     w.ok_or_else(|| AppError::Internal(anyhow::anyhow!("a database write needs a write transaction")))
 }
@@ -1445,8 +1476,103 @@ fn row_page(
     result["pageId"] = json!(page);
     Ok(result)
 }
+/// An edit's `expect`: the values, by property name or id, its row must still hold for the edit to be made, each
+/// resolved now to the property it names and the value as the row stores it. What `db_query` hides stays hidden:
+/// names are those `db_query` shows (`relation_properties`), and a relation into a database the caller cannot
+/// see is refused (`forbidden`) without reading a cell, as is a name the database has no property for, a
+/// property worked out rather than stored (formula, rollup, created or edited time or by, unique id), and a
+/// choice no option, or more than one, answers to (`bad_request`). The value is the one `db_query` showed:
+/// a choice's label (when exactly one choice has it) or id, a date as `{ "start": … }`, a number as a number.
+///
+/// With `by_id`, each key is a property ID and only that: never a name, so a property renamed to another's
+/// (deleted) ID is never the one checked.
+fn expect_for(visible: &[Value], hidden: &HashSet<String>, v: &Value, by_id: bool) -> AppResult<Value> {
+    let o = v.as_object().ok_or_else(|| bad("expect is an object of property names to the values they hold"))?;
+    if o.len() > 50 {
+        return Err(bad("expect names up to 50 properties"));
+    }
+    let mut out = Vec::with_capacity(o.len());
+    for (name, value) in o {
+        let found = if by_id {
+            visible.iter().find(|x| field(x, "id") == name.as_str())
+        } else {
+            find_ref(visible, name, "id", "property", "db_schema", "")?
+        };
+        let property = found.ok_or_else(|| {
+            bad(format!(
+                "expect names {name}, which is no property of this database (renamed or removed?). Read db_schema and send what it names; nothing was updated."
+            ))
+        })?;
+        let id = property["id"].as_str().unwrap_or_default();
+        let ty = property["type"].as_str().unwrap_or_default();
+        if hidden.contains(id) {
+            return Err(fail(
+                "forbidden",
+                format!("expect names {name}, a relation to a database you cannot see, so it cannot be a precondition"),
+            ));
+        }
+        if automatic(&property["type"]) {
+            return Err(bad(format!(
+                "expect names {name}, which is worked out ({ty}), not stored, so it cannot be a precondition"
+            )));
+        }
+        let choice = |v: &Value| -> AppResult<Value> {
+            let Some(s) = v.as_str() else {
+                return Err(bad(format!(
+                    "expect gives {name} {}, which is not one of its choices",
+                    stable_serialize(v)
+                )));
+            };
+            if js_trim(s).is_empty() {
+                return Ok(Value::Null);
+            }
+            option_ref(property, js_trim(s))?
+                .map(Value::String)
+                .ok_or_else(|| bad(format!("expect gives {name} {s}, which is not one of its choices; see db_schema")))
+        };
+        let value = match ty {
+            "select" | "status" if !value.is_null() => choice(value)?,
+            "multi_select" if !value.is_null() => {
+                let list = value.as_array().ok_or_else(|| bad(format!("expect gives {name} a list of its choices")))?;
+                json!(list.iter().map(choice).collect::<AppResult<Vec<_>>>()?)
+            }
+            _ => value.clone(),
+        };
+        out.push(json!({ "name": name, "property": id, "type": ty, "value": value }));
+    }
+    Ok(json!(out))
+}
+
+/// Two cells as the same for a precondition: the server's one comparison for `expect`. Empty (null, or blank
+/// text) is empty, and text is trimmed, at the top only; anything else is the same JSON, with a number its
+/// value as JavaScript has it (1 and 1.0 alike). Nothing is parsed: "100%" is not 1, and a list's blank text is
+/// not empty. For a list property (choices, people, relations, files) an empty list is empty too.
+fn same_cell(a: &Value, b: &Value, list: bool) -> bool {
+    fn top(v: &Value, list: bool) -> Value {
+        match v {
+            Value::String(s) if s.trim().is_empty() => Value::Null,
+            Value::String(s) => json!(s.trim()),
+            Value::Array(a) if list && a.is_empty() => Value::Null,
+            other => other.clone(),
+        }
+    }
+    fn json_eq(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| json_eq(x, y)),
+            (Value::Object(x), Value::Object(y)) => {
+                x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+            }
+            _ => a == b,
+        }
+    }
+    json_eq(&top(a, list), &top(b, list))
+}
+
 fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, members: &[Value]) -> AppResult<Value> {
     let dry_run = a.get("dry_run").map(|v| yes_no(v, "dry_run")).transpose()?.unwrap_or(false);
+    let by_id = by_id_flag(a)?;
+    let wanted_schema = a.get("schema_hash").map(|v| text(Some(v), "schema_hash")).transpose()?;
     if dry_run && a.contains_key("confirmation") {
         return Err(bad("dry_run previews and confirmation applies; give one of them"));
     }
@@ -1468,7 +1594,23 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
     if a.contains_key("edits") && a.contains_key("values") {
         return Err(bad("Each edit has its own values; give values only with row_ids or filters"));
     }
+    // The schema the caller read (db_schema's schemaHash), checked before schema-dependent validation of values,
+    // expect, or filters so a column removed since the read reports `conflict` (409) rather than `not_found`.
+    if let Some(wanted) = wanted_schema {
+        if schema_hash(database) != wanted {
+            return Err(fail(
+                "conflict",
+                "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry.",
+            ));
+        }
+    }
     let p = properties(database);
+    // What `db_query` shows: relations into databases the caller cannot see are hidden and renamed. Read only
+    // when an edit has a precondition to resolve against it.
+    let expects =
+        a.get("edits").and_then(Value::as_array).is_some_and(|es| es.iter().any(|e| e.get("expect").is_some()));
+    let hidden = if expects { restricted_relations(ctx, w, me, p)? } else { HashSet::new() };
+    let visible = relation_properties(p, &hidden);
     let mut per_row = a
         .get("edits")
         .map(|v| -> AppResult<Vec<Value>> {
@@ -1477,7 +1619,8 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                 .ok_or_else(|| bad("Edit up to 500 rows"))?
                 .iter()
                 .map(|e| {
-                    let e = only_known(e, "An edit", &["id", "values", "order", "archived", "archive_children"])?;
+                    let e =
+                        only_known(e, "An edit", &["id", "values", "order", "archived", "archive_children", "expect"])?;
                     let id = text(e.get("id"), "Row ID")?;
                     if !is_id_of(id, Table::DatabaseRows) {
                         return Err(bad("Invalid row ID"));
@@ -1489,7 +1632,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                         return Err(bad("archive_children goes with archived: true. Restore each sub-item by its ID."));
                     }
                     let values = if e.contains_key("values") {
-                        values_for(p, e.get("values"), members, false)?
+                        values_by(p, e.get("values"), members, false, by_id)?
                     } else {
                         json!({})
                     };
@@ -1504,6 +1647,9 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
                     if let Some(v) = children {
                         out["archiveChildren"] = json!(v);
                     }
+                    if let Some(v) = e.get("expect") {
+                        out["expect"] = expect_for(&visible, &hidden, v, by_id)?;
+                    }
                     Ok(out)
                 })
                 .collect()
@@ -1517,7 +1663,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         }
     }
     let common =
-        if per_row.is_some() { None } else { Some(resolve(&values_for(p, a.get("values"), members, false)?)?) };
+        if per_row.is_some() { None } else { Some(resolve(&values_by(p, a.get("values"), members, false, by_id)?)?) };
     let ids = if let Some(edits) = &per_row {
         Some(edits.iter().map(|e| e["id"].clone()).collect::<Vec<_>>())
     } else {
@@ -1581,6 +1727,32 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         }
         Ok(if children.is_empty() { Map::new() } else { fields(json!({"archivedSubitems":children})) })
     };
+    // An edit's `expect`, checked against every row before any is written: one row no longer as expected
+    // and the whole update is refused, nothing written.
+    let unmet = |found: &[Value]| -> AppResult<()> {
+        for row in found {
+            let Some(expect) = edit(&row["_id"]).and_then(|e| e.get("expect")).and_then(Value::as_array) else {
+                continue;
+            };
+            for x in expect {
+                let raw = row["values"].get(x["property"].as_str().unwrap_or_default()).unwrap_or(&Value::Null);
+                let list =
+                    ["multi_select", "person", "relation", "files"].contains(&x["type"].as_str().unwrap_or_default());
+                let holds = same_cell(raw, &x["value"], list);
+                if !holds {
+                    return Err(fail(
+                        "conflict",
+                        format!(
+                            "Row {} changed: {} is no longer what was expected, so nothing was updated. Read it again and retry.",
+                            row["_id"].as_str().unwrap_or_default(),
+                            x["name"].as_str().unwrap_or_default()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
     if ids.is_none() && !a.contains_key("filters") {
         return Err(bad("Choose row_ids, edits, or filters"));
     }
@@ -1608,6 +1780,9 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
     }
     if let Some(v) = a.get("batch_id") {
         signature.insert("batchId".into(), v.clone());
+    }
+    if let Some(v) = wanted_schema {
+        signature.insert("schemaHash".into(), json!(v));
     }
     let signature = sha256(&stable_serialize(&json!(signature)));
     let lookup = |ids: &[Value]| {
@@ -1642,6 +1817,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         {
             return Err(fail("conflict", "Rows changed after the preview; preview again"));
         }
+        unmet(&current)?;
         let subitems = apply(&current, approval["batchId"].as_str().unwrap_or_default())?;
         w.delete(Table::DatabaseConfirmations, str_of(&approval, "_id"))?;
         let mut out = fields(
@@ -1662,6 +1838,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
     if ids.as_ref().is_some_and(|ids| rows.len() != ids.len()) {
         return Err(fail("not_found", "A row is unavailable in this database"));
     }
+    unmet(rows)?;
     let paired = common
         .as_ref()
         .and_then(Value::as_object)

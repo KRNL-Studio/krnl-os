@@ -58,7 +58,7 @@ impl<'a> Ctx<'a> {
     /// The caller with their memberships. Fails for a caller with no `users` row.
     pub fn viewer(&self, r: &Read) -> AppResult<Viewer> {
         let user = self.user(r)?.ok_or(AppError::Unauthenticated)?;
-        crate::access::viewer_of(r, &user)
+        crate::access::scoped_viewer_of(self, r, &user)
     }
 }
 
@@ -91,6 +91,7 @@ impl<'a> ActionCtx<'a> {
     /// `ctx.runMutation` of an internal mutation, which runs as no one. Open windows hear of what
     /// it wrote as soon as it commits, as with any mutation, whatever the action does next.
     pub fn write<T>(&self, f: impl FnOnce(&Write) -> AppResult<T>) -> AppResult<T> {
+        let Some(_permit) = self.app.shutdown.try_write_permit() else { return Err(stopping()) };
         let (v, writes) = self.app.store.write_tracked(|w| f(w).map_err(anyhow::Error::from)).map_err(app_error)?;
         crate::scheduler::announce(self.app, &writes);
         self.writes.borrow_mut().merge(writes);
@@ -104,6 +105,11 @@ impl<'a> ActionCtx<'a> {
 }
 
 const BAD_CALL: &str = "Bad call";
+
+/// How a write refused once the core has closed its writes (shutdown.rs) fails.
+pub(crate) fn stopping() -> AppError {
+    AppError::app("unavailable", "The core is stopping: try again once it is back")
+}
 
 /// Only the app's own errors reach the caller. Anything else, arguments a validator refuses
 /// included, is a plain "Server Error" with no `errorData`, as today's backend answers over HTTP.
@@ -184,6 +190,10 @@ fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
                 }
             }
             let owner = &caller.token_identifier;
+            // Held until it commits: the final checkpoint waits for it, and no mutation starts after.
+            let Some(_permit) = app.shutdown.try_write_permit() else {
+                return failed(app, false, path, &stopping());
+            };
             let ran = app.store.write_tracked(|w| {
                 if let Some(op) = op_id {
                     if let Some((v, scopes)) = replay(w, owner, op, path).map_err(anyhow::Error::from)? {
@@ -300,7 +310,7 @@ impl TopicAccess {
 /// with no `users` row yet. TS: runtime.ts:399 topicAccess
 pub(crate) fn topic_access(ctx: &Ctx, r: &Read) -> AppResult<Option<TopicAccess>> {
     let Some(user) = ctx.user(r)? else { return Ok(None) };
-    let viewer = crate::access::viewer_of(r, &user)?;
+    let viewer = crate::access::scoped_viewer_of(ctx, r, &user)?;
     Ok(Some(TopicAccess {
         user: Some(viewer.user_id.clone()),
         workspaces: viewer.memberships.keys().map(|w| (w.clone(), true)).collect(),
@@ -514,6 +524,36 @@ mod tests {
 
     fn user(app: &App) -> Option<krnl_store::Doc> {
         app.store.read(|r| Ok(Ctx::new(app, &app.identity).user(r).unwrap())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_mutation_after_the_writes_close_is_refused_before_it_runs() {
+        let app = Arc::new(app("closed-writes"));
+        let me = app.identity.clone();
+        let call = |path: &str| json!({ "calls": [{ "kind": "mutation", "path": path, "args": {} }] });
+        let ok = handle_as(app.clone(), me.clone(), call("users:ensure")).await;
+        assert_eq!(ok["results"][0]["status"], "success", "{ok}");
+        // Draining (the signal raised, writes still open): a request in flight still writes.
+        app.begin_shutdown();
+        let ok = handle_as(app.clone(), me.clone(), call("users:ensure")).await;
+        assert_eq!(ok["results"][0]["status"], "success", "{ok}");
+        let users = |app: &App| {
+            app.store.read(|r| Ok(r.conn().query_row("select count(*) from users", [], |row| row.get::<_, i64>(0))?))
+        };
+        let before = users(&app).unwrap();
+        let worker = app.clone();
+        tokio::task::spawn_blocking(move || worker.close_writes()).await.unwrap();
+        let refused = handle_as(app.clone(), me.clone(), call("users:ensure")).await;
+        assert_eq!(refused["results"][0]["status"], "error", "{refused}");
+        assert!(refused.to_string().contains("stopping"), "{refused}");
+        assert_eq!(users(&app).unwrap(), before);
+        // An action's own writes are refused too.
+        let actx = ActionCtx::new(&app, None);
+        let late = actx.write(|w| {
+            w.insert(Table::Users, crate::functions::fields(json!({ "name": "late" }))).map_err(AppError::Internal)
+        });
+        assert!(late.is_err());
+        assert_eq!(users(&app).unwrap(), before);
     }
 
     #[test]

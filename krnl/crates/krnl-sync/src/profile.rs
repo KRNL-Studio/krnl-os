@@ -2055,8 +2055,35 @@ mod v2 {
                         return Ok(true);
                     }
                     let mut view = View::new(tx, &past, self.policy.as_ref())?;
+                    let is_delete = |mutation: &RowMutation| {
+                        mutation.operations.iter().any(|op| matches!(op.change, Change::Delete))
+                    };
                     let mut pending =
                         opened.mutations.iter().map(|mutation| (&mutation.row, mutation)).collect::<BTreeMap<_, _>>();
+                    // Admit deletions against the pre-delete snapshot first so child rows deleted
+                    // alongside their host (e.g. embedded uiPages with their host doc) still
+                    // resolve their prior scope, then overlay all tombstones before creates/updates.
+                    let mut admitted_deletes = Vec::new();
+                    for mutation in opened.mutations.iter().filter(|row| is_delete(row)) {
+                        let Some(before) = view.before_candidate(mutation)? else {
+                            return Ok(false);
+                        };
+                        match admit_row(&view, mutation, before.as_ref(), &stream.scope) {
+                            Ok(_) => {
+                                admitted_deletes.push((mutation, before));
+                                pending.remove(&mutation.row);
+                            }
+                            Err(AdmissionError::MissingRow(_)) => return Ok(false),
+                            Err(AdmissionError::Store(error)) => return Err(error),
+                            Err(error) => {
+                                self.db().refuse(&link.hash, &format!("row admission: {error:?}"))?;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    for (mutation, before) in admitted_deletes {
+                        view.overlay_mutation(mutation, before);
+                    }
                     while !pending.is_empty() {
                         let count = pending.len();
                         for mutation in
@@ -2183,16 +2210,25 @@ mod v2 {
             if mutation.operations.is_empty() {
                 continue;
             }
+            let mut before = captured.before;
+            if table == Table::UiPages {
+                if let Some(doc) = before.as_mut() {
+                    if doc.get("embeddedInDocId").and_then(serde_json::Value::as_str).is_some() {
+                        doc.remove("projectId");
+                        doc.remove("folderId");
+                    }
+                }
+            }
             let mut admitted = None;
             for scope in &current_scopes {
                 if state.scope_right(&local, &v2_address(scope), scope.epoch) != Some(ScopeRight::Edit) {
                     continue;
                 }
                 mutation.placement = Placement {
-                    before: captured.before.as_ref().map(|_| scope.clone()),
+                    before: before.as_ref().map(|_| scope.clone()),
                     after: captured.after.as_ref().map(|_| scope.clone()),
                 };
-                match admit_row(&view, &mutation, captured.before.as_ref(), scope) {
+                match admit_row(&view, &mutation, before.as_ref(), scope) {
                     Ok(_) => {
                         admitted = Some(scope.clone());
                         break;
@@ -2243,10 +2279,16 @@ mod v2 {
         fn before(&self, mutation: &RowMutation) -> Result<Option<Doc>> {
             match self.read.sync_row_state_v2(&mutation.row)? {
                 SyncRowStateV2::Live(origin) if origin == mutation.origin => {
-                    return Ok(match self.row(&mutation.row)? {
-                        RowState::Live(doc) => Some(doc),
-                        _ => None,
-                    });
+                    // For `uiPages` not yet modified in this batch's overlay, reconstruct `before` from
+                    // the v2 sync journal rather than local `uiPages.doc` so an unjournaled local
+                    // migration-002 `installKey` backfill on the receiver never causes a false
+                    // `installKey is immutable` rejection during admission.
+                    if self.overlay.contains_key(&mutation.row) || mutation.row.table() != Table::UiPages {
+                        return Ok(match self.row(&mutation.row)? {
+                            RowState::Live(doc) => Some(doc),
+                            _ => None,
+                        });
+                    }
                 }
                 SyncRowStateV2::Tombstoned(origin) if origin == mutation.origin => {}
                 _ => return Ok(None),
@@ -2270,6 +2312,15 @@ mod v2 {
                     }
                     _ => {}
                 }
+            }
+            if mutation.row.table() == Table::UiPages
+                && doc.get("embeddedInDocId").and_then(serde_json::Value::as_str).is_some()
+            {
+                // Mirror migration `uiPages/002`'s cleanup of legacy `projectId`/`folderId` on
+                // pre-002 embedded pages so peers admit edits and deletions of previously synced
+                // Phase 2B embedded pages while still rejecting any new mutation that sets `folderId`.
+                doc.remove("projectId");
+                doc.remove("folderId");
             }
             Ok(Some(doc))
         }
@@ -3208,6 +3259,311 @@ mod v2_tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn v2_profile_admits_same_batch_host_doc_and_embedded_ui_page_delete() {
+        let f = Fixture::new(true);
+        let scope = Scope { feature: Feature::Docs, ..f.issues.clone() };
+        let address = v2_address(&scope);
+        let grants = f.a.graph().unwrap().0.controls.policies[&v2_address(&f.issues)].grants.clone();
+        f.a.author_control(
+            Control::SetPolicy { policy: ScopePolicy { address, epoch: 1, grants }, cuts: vec![] },
+            now_ms(),
+        )
+        .unwrap();
+        f.a.publish_keys(&scope).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Key(scope.clone(), f.b_profile.device.id())).unwrap();
+        let route = V2HistoryRoute::Batch(V2Stream { scope, author: f.a_profile.device.id() });
+        let (host, ui_page) = f
+            .a_profile
+            .store
+            .write(|w| {
+                let host = w.insert(
+                    Table::Docs,
+                    doc(json!({
+                        "title": "Host doc", "projectId": f.project.id(), "workspaceId": f.issues.workspace.id()
+                    })),
+                )?;
+                let ui_page = w.insert(
+                    Table::UiPages,
+                    doc(json!({
+                        "title": "Embedded", "embeddedInDocId": host, "workspaceId": f.issues.workspace.id(),
+                        "specVersion": 1, "spec": { "version": 1, "blocks": [] }
+                    })),
+                )?;
+                Ok((host, ui_page))
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route.clone()).unwrap();
+        assert!(f.b_profile.store.read(|r| r.get(Table::UiPages, &ui_page)).unwrap().is_some());
+
+        // Delete both the host doc and its embedded uiPage in one transaction (the source half
+        // of a cross-audience move or doc purge). Outbox orders Docs before UiPages; peer
+        // admission must accept the batch and tombstone both rows.
+        f.a_profile
+            .store
+            .write(|w| {
+                w.delete(Table::Docs, &host)?;
+                w.delete(Table::UiPages, &ui_page)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route).unwrap();
+        f.b_profile
+            .store
+            .read(|r| {
+                assert!(r.get(Table::Docs, &host)?.is_none());
+                assert!(r.get(Table::UiPages, &ui_page)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // Round 14 P1-1: a pre-002 template page synced without `installKey`/`template.installKey`
+    // where BOTH sender and receiving peer subsequently ran local migration `002` (unjournaled
+    // backfill in `uiPages.doc`). Sender rematerializes before upgrading to v2 and seals the
+    // outbox; receiving peer's production admission (`View::before` + `admit_row`) reads the
+    // journaled before-state and admits the upgrade cleanly.
+    #[test]
+    fn v2_profile_admits_legacy_ui_page_upgrade_when_both_peers_ran_migration_002() {
+        let f = Fixture::new(true);
+        let scope = Scope { feature: Feature::Docs, ..f.issues.clone() };
+        let address = v2_address(&scope);
+        let grants = f.a.graph().unwrap().0.controls.policies[&v2_address(&f.issues)].grants.clone();
+        f.a.author_control(
+            Control::SetPolicy { policy: ScopePolicy { address, epoch: 1, grants }, cuts: vec![] },
+            now_ms(),
+        )
+        .unwrap();
+        f.a.publish_keys(&scope).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Key(scope.clone(), f.b_profile.device.id())).unwrap();
+        let route = V2HistoryRoute::Batch(V2Stream { scope, author: f.a_profile.device.id() });
+        let ui_page = f
+            .a_profile
+            .store
+            .write(|w| {
+                w.insert(
+                    Table::UiPages,
+                    doc(json!({
+                        "title": "Burn Tracker", "slug": "burn-tracker", "projectId": f.project.id(),
+                        "workspaceId": f.issues.workspace.id(), "specVersion": 1,
+                        "spec": { "version": 1, "blocks": [] },
+                        "template": { "id": "burn-tracker@v1", "source": "builtin", "install": null }
+                    })),
+                )
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route.clone()).unwrap();
+
+        // Simulate unjournaled local migration `002` backfill on BOTH sender (`a`) and receiver (`b`).
+        for store in [&f.a_profile.store, &f.b_profile.store] {
+            store
+                .write(|w| {
+                    w.conn().execute(
+                        "update uiPages set doc = json_set(doc, '$.installKey', 'burn-tracker', '$.template.installKey', 'burn-tracker') where id = ?1",
+                        [&ui_page],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // Sender reconciles against its v2 journal before upgrading (as `ui_templates::upgrade` does).
+        f.a_profile
+            .store
+            .write(|w| {
+                assert!(w.rematerialize_if_journaled_v2(Table::UiPages, &ui_page)?);
+                let mut patch = serde_json::Map::new();
+                patch.insert(
+                    "template".into(),
+                    json!({ "id": "burn-tracker@v2", "source": "builtin", "install": null }),
+                );
+                w.patch(Table::UiPages, &ui_page, patch)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        // Production peer admission on `f.b` must succeed despite `f.b`'s unjournaled local `002` backfill.
+        transfer_route(&f.a, &f.b, route).unwrap();
+        let peer_page = f.b_profile.store.read(|r| r.get(Table::UiPages, &ui_page)).unwrap().unwrap();
+        assert_eq!(peer_page["template"]["id"], "burn-tracker@v2");
+        assert!(peer_page.get("installKey").is_none());
+        assert!(peer_page["template"].get("installKey").is_none());
+    }
+
+    // Round 18 P2-4: a previously synced Phase 2B `uiPages` row embedded in a foldered doc whose v2
+    // journal still carries legacy `projectId`/`folderId` alongside `embeddedInDocId` (stripped from
+    // `uiPages.doc` by migration `002`) must still admit subsequent edits and deletions across peers
+    // while continuing to reject any new mutation that sets `folderId` on an embedded page.
+    #[test]
+    fn v2_profile_admits_edit_and_delete_of_phase2b_embedded_page_in_foldered_doc() {
+        use krnl_core::sync_types::{Change, Field, Operation, Placement, RowMutation};
+
+        let f = Fixture::new(true);
+        let ws_project_scope = Scope { feature: Feature::Workspace, ..f.issues.clone() };
+        let docs_scope = Scope { feature: Feature::Docs, ..f.issues.clone() };
+        let grants = f.a.graph().unwrap().0.controls.policies[&v2_address(&f.issues)].grants.clone();
+        for scope in [&ws_project_scope, &docs_scope] {
+            f.a.author_control(
+                Control::SetPolicy {
+                    policy: ScopePolicy { address: v2_address(scope), epoch: 1, grants: grants.clone() },
+                    cuts: vec![],
+                },
+                now_ms(),
+            )
+            .unwrap();
+            f.a.publish_keys(scope).unwrap();
+        }
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Control).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Key(ws_project_scope.clone(), f.b_profile.device.id())).unwrap();
+        transfer_route(&f.a, &f.b, V2HistoryRoute::Key(docs_scope.clone(), f.b_profile.device.id())).unwrap();
+        let route_ws_a = V2HistoryRoute::Batch(V2Stream { scope: ws_project_scope, author: f.a_profile.device.id() });
+        let route_a = V2HistoryRoute::Batch(V2Stream { scope: docs_scope.clone(), author: f.a_profile.device.id() });
+        let route_b = V2HistoryRoute::Batch(V2Stream { scope: docs_scope.clone(), author: f.b_profile.device.id() });
+
+        let folder_id = f
+            .a_profile
+            .store
+            .write(|w| {
+                w.insert(
+                    Table::Folders,
+                    doc(json!({
+                        "workspaceId": f.issues.workspace.id(),
+                        "projectId": f.project.id(),
+                        "name": "Finance",
+                        "visibility": "inherited"
+                    })),
+                )
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route_ws_a).unwrap();
+
+        let doc_id = f
+            .a_profile
+            .store
+            .write(|w| {
+                w.insert(
+                    Table::Docs,
+                    doc(json!({
+                        "workspaceId": f.issues.workspace.id(),
+                        "projectId": f.project.id(),
+                        "folderId": folder_id,
+                        "title": "Monthly Burn"
+                    })),
+                )
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route_a.clone()).unwrap();
+
+        // Seed BOTH peers with a previously synced Phase 2B embedded page whose v2 journal contains
+        // `embeddedInDocId` + legacy `projectId` + legacy `folderId`.
+        let page_id = krnl_core::new_id(Table::UiPages);
+        let page_row = TypedRowId::new(Table::UiPages, page_id.clone()).unwrap();
+        let baseline_hlc = krnl_core::Hlc { millis: 0, counter: 0, device: 0 };
+        let seed_ops = vec![
+            Operation {
+                hlc: baseline_hlc,
+                kind: krnl_core::sync_types::WriteKind::Baseline,
+                change: Change::Set { field: Field::Column("_creationTime".into()), value: json!(100.0) },
+            },
+            Operation {
+                hlc: baseline_hlc,
+                kind: krnl_core::sync_types::WriteKind::Baseline,
+                change: Change::Set {
+                    field: Field::Column("workspaceId".into()),
+                    value: json!(f.issues.workspace.id()),
+                },
+            },
+            Operation {
+                hlc: baseline_hlc,
+                kind: krnl_core::sync_types::WriteKind::Baseline,
+                change: Change::Set { field: Field::Column("projectId".into()), value: json!(f.project.id()) },
+            },
+            Operation {
+                hlc: baseline_hlc,
+                kind: krnl_core::sync_types::WriteKind::Baseline,
+                change: Change::Set { field: Field::Column("folderId".into()), value: json!(folder_id) },
+            },
+            Operation {
+                hlc: baseline_hlc,
+                kind: krnl_core::sync_types::WriteKind::Baseline,
+                change: Change::Set { field: Field::Column("embeddedInDocId".into()), value: json!(doc_id) },
+            },
+            Operation {
+                hlc: baseline_hlc,
+                kind: krnl_core::sync_types::WriteKind::Baseline,
+                change: Change::Set { field: Field::Column("title".into()), value: json!("Embedded v1") },
+            },
+        ];
+        let seed_mutation = RowMutation {
+            row: page_row,
+            origin: krnl_core::sync_types::RowOrigin::LegacyBaseline { manifest: [9u8; 32] },
+            transaction: krnl_core::sync_types::TransactionId([9u8; 16]),
+            placement: Placement { before: None, after: Some(docs_scope.clone()) },
+            operations: seed_ops,
+        };
+        for store in [&f.a_profile.store, &f.b_profile.store] {
+            store
+                .write(|w| {
+                    w.seed_v2(&seed_mutation)?;
+                    // Simulate migration `uiPages/002`'s cleanup on local `uiPages.doc`.
+                    w.conn().execute(
+                        "update uiPages set doc = json_remove(doc, '$.projectId', '$.folderId') where id = ?1",
+                        [&page_id],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // 1. Peer A edits title -> Peer B admits cleanly despite legacy `folderId` in its journal.
+        f.a_profile
+            .store
+            .write(|w| {
+                w.patch(Table::UiPages, &page_id, doc(json!({ "title": "Embedded v2" })))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route_a.clone()).unwrap();
+        assert_eq!(
+            f.b_profile.store.read(|r| r.get(Table::UiPages, &page_id)).unwrap().unwrap()["title"],
+            "Embedded v2"
+        );
+
+        // 2. Peer B (whose materialized doc was just reconciled from the journal) edits & deletes cleanly.
+        f.b_profile
+            .store
+            .write(|w| {
+                w.patch(Table::UiPages, &page_id, doc(json!({ "title": "Embedded v3" })))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.b.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.b, &f.a, route_b).unwrap();
+        assert_eq!(
+            f.a_profile.store.read(|r| r.get(Table::UiPages, &page_id)).unwrap().unwrap()["title"],
+            "Embedded v3"
+        );
+
+        f.a_profile
+            .store
+            .write(|w| {
+                w.delete(Table::UiPages, &page_id)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.a.seal_outbox().unwrap(), Some(1));
+        transfer_route(&f.a, &f.b, route_a).unwrap();
+        assert!(f.b_profile.store.read(|r| r.get(Table::UiPages, &page_id)).unwrap().is_none());
     }
 
     #[tokio::test]

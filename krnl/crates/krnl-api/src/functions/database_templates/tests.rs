@@ -437,3 +437,56 @@ fn copying_a_template_to_a_page_without_revision_metadata_uses_its_live_version(
         .unwrap();
     assert!(d.markdown(&page).contains("Copied body"));
 }
+
+#[test]
+fn a_hosted_templates_public_and_relative_file_links_are_rewritten_to_its_copy() {
+    let d = fixture("template-files-hosted");
+    d.w.app.set_public_origin(url::Url::parse("https://ws.example.com").unwrap());
+    let id = d.save("Hosted image", json!({}));
+    let source = d.templates()[0]["pageId"].clone();
+    let storage_id =
+        d.w.app
+            .store
+            .write(|w| {
+                storage::put_bytes(w, "hosted-image", b"img")?;
+                storage::record_upload(
+                    w,
+                    &UploadRecord {
+                        path: "hosted-image".into(),
+                        store: "postgres".into(),
+                        key: "hosted-image".into(),
+                        workspace_id: d.w.ws.clone(),
+                        owner: d.w.me.clone(),
+                        size: 3,
+                        sha256: "test".into(),
+                        content_type: Some("image/png".into()),
+                        grant: None,
+                    },
+                )
+            })
+            .unwrap();
+    d.w.put(Table::DocMedia,json!({"workspaceId":d.w.ws,"docId":source,"storageId":storage_id,"name":"Image","size":3,"contentType":"image/png","createdBy":d.w.me}));
+    let foreign = format!("https://evil.example/api/storage/hosted-image?storageId={storage_id}");
+    d.body(
+        &source,
+        json!([
+            {"type":"image","props":{"url":format!("https://ws.example.com/api/storage/hosted-image?storageId={storage_id}&token=old-token")}},
+            {"type":"image","props":{"url":format!("/api/storage/hosted-image?storageId={storage_id}&token=old-token")}},
+            {"type":"image","props":{"url":foreign}}
+        ]),
+    );
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"Hosted image","values":{}}));
+    let added = d.call("databases:rowsAdd", json!({"template":"Hosted image","rows":[{}]}));
+    let row = d.row(&added["ids"][0]);
+    let attachment =
+        d.w.app
+            .store
+            .read(|r| Ok(crate::access::unique(r, Table::DocMedia, &[("docId", row["pageId"].clone())])?.unwrap()))
+            .unwrap();
+    let copied = str_of(&attachment, "storageId");
+    assert_ne!(copied, storage_id);
+    let markdown = d.markdown(&row["pageId"]);
+    assert_eq!(markdown.matches(&format!("atlas://file/{copied}")).count(), 2, "{markdown}");
+    assert!(!markdown.contains("old-token"), "{markdown}");
+    assert!(markdown.contains(&foreign), "{markdown}");
+}

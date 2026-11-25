@@ -228,6 +228,17 @@ fn resolve_at(
             }
             Ok(Route { feature, ..route })
         }
+        V2Routing::InheritWhen(field, parent_table) => match link(doc, field, parent_table)? {
+            Some(parent) => {
+                // Filed where its parent is, live: a folder of its own would say otherwise.
+                if link(doc, "folderId", Table::Folders)?.is_some() {
+                    return Err(AdmissionError::Refused("row names a folder and a parent to inherit from"));
+                }
+                let (route, _) = inherited(view, &parent, doc, depth, ancestry_root)?;
+                Ok(Route { feature, ..route })
+            }
+            None => choose_direct(),
+        },
         V2Routing::Doc => {
             let parent = link(doc, "parentId", Table::Docs)?;
             let database_row = link(doc, "databaseRowId", Table::DatabaseRows)?;
@@ -440,6 +451,19 @@ pub(crate) fn reciprocal_page(left: (&TypedRowId, &Doc), right: (&TypedRowId, &D
         && link(holder_doc, "pageId", Table::Docs).ok().flatten().as_ref() == Some(page)
 }
 
+/// A Knowledge App Page made or changed inside a doc needs that doc live, as the API does: one archived
+/// has no pages that change. Its deletion still goes through (a purge of the doc takes its pages with it).
+fn embedded_host_live(view: &impl AdmissionView, row: &TypedRowId, doc: &Doc) -> Decision<()> {
+    if row.table() != Table::UiPages {
+        return Ok(());
+    }
+    let Some(host) = link(doc, "embeddedInDocId", Table::Docs)? else { return Ok(()) };
+    if read(view, &host)?.get("archived").and_then(Value::as_bool) == Some(true) {
+        return Err(AdmissionError::Refused("embedded page names an archived doc"));
+    }
+    Ok(())
+}
+
 /// Compare both independently resolved images to the claims and envelope. A cross-audience
 /// move has to be represented as a destination creation with a fresh ID and a source deletion.
 pub fn admit_row(
@@ -457,6 +481,16 @@ pub fn admit_row(
         workspace_ok(view, workspace, &read(view, workspace)?)?;
     }
     let after = candidate_row(view, mutation, before)?;
+    if row.table() == Table::UiPages {
+        if let (Some(prev), Some(next_doc)) = (before, after.as_ref()) {
+            if prev.get("installKey") != next_doc.get("installKey")
+                || prev.get("template").and_then(|t| t.get("installKey"))
+                    != next_doc.get("template").and_then(|t| t.get("installKey"))
+            {
+                return Err(AdmissionError::Refused("installKey is immutable"));
+            }
+        }
+    }
     if row.table() == Table::DatabaseViews
         && before
             .into_iter()
@@ -467,6 +501,9 @@ pub fn admit_row(
     }
     let prior = before.map(|doc| resolve(view, row, doc)?.scope(view)).transpose()?;
     let next = after.as_ref().map(|doc| resolve(view, row, doc)).transpose()?;
+    if let Some(doc) = &after {
+        embedded_host_live(view, row, doc)?;
+    }
     let next_scope = next.as_ref().map(|route| route.scope(view)).transpose()?;
     if prior.as_ref().zip(next_scope.as_ref()).is_some_and(|(a, b)| a != b) {
         return Err(AdmissionError::CrossAudience);
@@ -633,6 +670,79 @@ mod tests {
     }
 
     #[test]
+    fn an_embedded_page_routes_with_its_host_doc_and_a_standalone_page_by_its_own_place() {
+        let mut view = View::new();
+        let project = view.project();
+        let folder = id(Table::Folders);
+        view.rows.insert(folder.clone(), doc(json!({"workspaceId": view.workspace.id(), "projectId": project.id()})));
+        view.restricted.insert(folder.clone());
+        let host = id(Table::Docs);
+        view.rows.insert(
+            host.clone(),
+            doc(json!({"workspaceId": view.workspace.id(), "projectId": project.id(), "folderId": folder.id()})),
+        );
+        let restricted = view.scope(Place::RestrictedFolder(folder.clone()), Feature::Docs);
+        let open = view.scope(Place::Project(project.clone()), Feature::Docs);
+        // Inside the doc: wherever the doc is, here a restricted folder, never the project the page might claim.
+        let embedded = json!({"workspaceId": view.workspace.id(), "embeddedInDocId": host.id()});
+        assert_eq!(
+            admit_row(&view, &create(id(Table::UiPages), restricted.clone(), embedded.clone()), None, &restricted)
+                .unwrap()
+                .scope,
+            restricted
+        );
+        assert!(matches!(
+            admit_row(&view, &create(id(Table::UiPages), open.clone(), embedded.clone()), None, &open),
+            Err(AdmissionError::Refused(_))
+        ));
+        // A page names its doc or a folder, not both.
+        let mut both = embedded;
+        both["folderId"] = json!(folder.id());
+        assert!(matches!(
+            admit_row(&view, &create(id(Table::UiPages), restricted.clone(), both), None, &restricted),
+            Err(AdmissionError::Refused(_))
+        ));
+        // On its own, a page is where its project says.
+        let standalone = json!({"workspaceId": view.workspace.id(), "projectId": project.id()});
+        assert_eq!(
+            admit_row(&view, &create(id(Table::UiPages), open.clone(), standalone), None, &open).unwrap().scope,
+            open
+        );
+    }
+
+    #[test]
+    fn an_embedded_page_cannot_change_inside_an_archived_doc_but_can_go_with_it() {
+        let mut view = View::new();
+        let project = view.project();
+        let host = id(Table::Docs);
+        let live = json!({"workspaceId": view.workspace.id(), "projectId": project.id(), "archived": false});
+        view.rows.insert(host.clone(), doc(live.clone()));
+        let open = view.scope(Place::Project(project.clone()), Feature::Docs);
+        let page = json!({"workspaceId": view.workspace.id(), "embeddedInDocId": host.id(), "title": "Notes"});
+        assert!(admit_row(&view, &create(id(Table::UiPages), open.clone(), page.clone()), None, &open).is_ok());
+        let mut archived = live;
+        archived["archived"] = json!(true);
+        view.rows.insert(host.clone(), doc(archived));
+        assert!(matches!(
+            admit_row(&view, &create(id(Table::UiPages), open.clone(), page.clone()), None, &open),
+            Err(AdmissionError::Refused("embedded page names an archived doc"))
+        ));
+        // A change to one already there is refused too; its deletion is not.
+        let row = id(Table::UiPages);
+        let mut change = create(row.clone(), open.clone(), json!({}));
+        change.origin = RowOrigin::Created { device: [2; 32], transaction: TransactionId([2; 16]) };
+        change.placement.before = Some(open.clone());
+        change.operations = vec![set("title", json!("Renamed"))];
+        assert!(matches!(
+            admit_row(&view, &change, Some(&doc(page.clone())), &open),
+            Err(AdmissionError::Refused("embedded page names an archived doc"))
+        ));
+        change.placement.after = None;
+        change.operations = vec![Operation { change: Change::Delete, ..set("title", Value::Null) }];
+        assert!(admit_row(&view, &change, Some(&doc(page)), &open).is_ok());
+    }
+
+    #[test]
     fn pin_waits_for_parent_then_refuses_foreign_wrong_table_or_deleted_parents() {
         let mut view = View::new();
         let project = view.project();
@@ -747,5 +857,89 @@ mod tests {
             ..mutation.operations[0].clone()
         });
         assert!(matches!(admit_row(&view, &mutation, None, &scope), Err(AdmissionError::Refused(_))));
+    }
+
+    #[test]
+    fn ui_page_install_key_is_immutable_on_update() {
+        let mut view = View::new();
+        let project = view.project();
+        let scope = view.scope(Place::Project(project.clone()), Feature::Docs);
+        let page_id = id(Table::UiPages);
+        let before = doc(json!({
+            "workspaceId": view.workspace.id(),
+            "projectId": project.id(),
+            "installKey": "burn-tracker",
+            "template": { "id": "burn-tracker@v1", "installKey": "burn-tracker" }
+        }));
+        view.rows.insert(page_id.clone(), before.clone());
+        let placement = Placement { before: Some(scope.clone()), after: Some(scope.clone()) };
+        let transaction = TransactionId([1; 16]);
+        let origin = RowOrigin::Created { device: [1; 32], transaction };
+        let change_top = RowMutation {
+            row: page_id.clone(),
+            transaction,
+            origin: origin.clone(),
+            placement: placement.clone(),
+            operations: vec![set("installKey", json!("hijacked"))],
+        };
+        assert!(matches!(admit_row(&view, &change_top, Some(&before), &scope), Err(AdmissionError::Refused(_))));
+        let clear_top = RowMutation {
+            row: page_id.clone(),
+            transaction,
+            origin: origin.clone(),
+            placement: placement.clone(),
+            operations: vec![Operation {
+                change: Change::Clear { field: Field::Column("installKey".into()) },
+                ..set("installKey", json!(null))
+            }],
+        };
+        assert!(matches!(admit_row(&view, &clear_top, Some(&before), &scope), Err(AdmissionError::Refused(_))));
+        let change_nested = RowMutation {
+            row: page_id.clone(),
+            transaction,
+            origin: origin.clone(),
+            placement: placement.clone(),
+            operations: vec![set("template", json!({ "id": "burn-tracker@v1", "installKey": "other" }))],
+        };
+        assert!(matches!(admit_row(&view, &change_nested, Some(&before), &scope), Err(AdmissionError::Refused(_))));
+        let benign = RowMutation {
+            row: page_id,
+            transaction,
+            origin,
+            placement,
+            operations: vec![set("title", json!("Renamed"))],
+        };
+        assert!(admit_row(&view, &benign, Some(&before), &scope).is_ok());
+
+        // Upgrading a pre-002 legacy page whose `before` lacks both `installKey` fields:
+        // preserving `None -> None` is admitted on the peer; injecting `template.installKey` is refused.
+        let legacy_id = id(Table::UiPages);
+        let legacy_before = doc(json!({
+            "workspaceId": view.workspace.id(),
+            "projectId": project.id(),
+            "template": { "id": "burn-tracker@v1" }
+        }));
+        view.rows.insert(legacy_id.clone(), legacy_before.clone());
+        let legacy_placement = Placement { before: Some(scope.clone()), after: Some(scope.clone()) };
+        let legacy_origin = RowOrigin::Created { device: [2; 32], transaction };
+        let legacy_upgrade_ok = RowMutation {
+            row: legacy_id.clone(),
+            transaction,
+            origin: legacy_origin.clone(),
+            placement: legacy_placement.clone(),
+            operations: vec![set("template", json!({ "id": "burn-tracker@v2" }))],
+        };
+        assert!(admit_row(&view, &legacy_upgrade_ok, Some(&legacy_before), &scope).is_ok());
+        let legacy_upgrade_inject = RowMutation {
+            row: legacy_id,
+            transaction,
+            origin: legacy_origin,
+            placement: legacy_placement,
+            operations: vec![set("template", json!({ "id": "burn-tracker@v2", "installKey": "burn-tracker" }))],
+        };
+        assert!(matches!(
+            admit_row(&view, &legacy_upgrade_inject, Some(&legacy_before), &scope),
+            Err(AdmissionError::Refused(_))
+        ));
     }
 }

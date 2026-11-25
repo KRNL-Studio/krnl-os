@@ -26,6 +26,7 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
+import { homeMediaLinks } from '@/homes/links';
 import { canvasFonts } from '@/boards/canvasLook';
 import { BoardPreview } from '@/boards/BoardPreview';
 import { useTheme } from '@/lib/theme';
@@ -88,7 +89,10 @@ function BoardPage() {
   const load = useQuery(api.boards.load, { boardId: id });
   const media = useQuery(api.boards.media, { boardId: id });
   const [renewedMedia, setRenewedMedia] = useState<{ source: typeof media; value: typeof media }>();
-  const currentMedia = renewedMedia && renewedMedia.source === media ? renewedMedia.value : media;
+  const renewed = renewedMedia && renewedMedia.source === media ? renewedMedia.value : media;
+  // A remote home's pictures as the canvas loads them: against that home's address (src/homes/links.ts).
+  const homeOrigin = backend.transport.remote ? backend.transport.origin : '';
+  const currentMedia = useMemo(() => renewed && homeMediaLinks(renewed, homeOrigin), [renewed, homeOrigin]);
   const list = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
   const people = useMentionables();
   const saveSnapshot = useMutation(api.boards.saveSnapshot);
@@ -133,7 +137,7 @@ function BoardPage() {
       backend.mutation(api.boards.appendOps, { boardId: boardId as Id<'boards'>, ops }),
     [backend],
   );
-  const box = useMemo(() => outboxFor(String(id), sendOps, queueStorage()), [id, sendOps]);
+  const box = useMemo(() => outboxFor(backend, String(id), sendOps, queueStorage()), [backend, id, sendOps]);
   const [unsaved, setUnsaved] = useState(() => box.pending);
   const [stuck, setStuck] = useState(() => box.stuckIn() === 0);
   const snapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -473,7 +477,8 @@ function BoardPage() {
             const name = `${(await sha256Hex(bytes)).slice(0, 40)}.${ext}`;
             const type = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
             const url = await uploadUrl({ boardId: id });
-            const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: bytes });
+            // Through the board's home: a remote home's upload goes to that home, signed for it alone.
+            const res = await backend.fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: bytes });
             const sent = (await res.json().catch(() => ({}))) as { storageId?: Id<'_storage'>; error?: string };
             // The server's own words (errorText shows a ConvexError's): this workspace is full, or KRNL OS storage is and who to ask.
             if (!res.ok || !sent.storageId)
@@ -561,7 +566,11 @@ function BoardPage() {
     const toastId = toast.loading(which === 'board' ? 'Drawing the board…' : 'Drawing the selection…');
     try {
       const { drawBoard, exportFile, exportFileName, saveFile } = await import('@/boards/boardExport');
-      const drawn = await drawBoard(win, which);
+      // A remote home's pictures are read through its own transport (src/homes).
+      const home = backend.transport.remote
+        ? { origin: backend.transport.origin, fetch: (path: string) => backend.fetch(path) }
+        : null;
+      const drawn = await drawBoard(win, which, home);
       if (!drawn) {
         toast.message(
           which === 'board' ? 'This board has no cards to download yet.' : 'Select a card to download it.',

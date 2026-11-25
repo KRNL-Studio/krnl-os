@@ -105,7 +105,8 @@ fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
         let has_bytes: bool = w
             .conn()
             .query_row("select exists(select 1 from fileChunks where id = ?1 and n = 0)", [key], |r| r.get(0))
-            .map_err(anyhow::Error::from)?;
+            .map_err(anyhow::Error::from)?
+            || storage::remote_object(w, key)?.is_some();
         match (stored, has_bytes) {
             (Some(stored), false) => {
                 let Ok(size) = u64::try_from(stored.size) else { return stays("its size does not read") };

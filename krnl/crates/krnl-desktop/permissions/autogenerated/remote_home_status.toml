@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remote-home-status"
+description = "Enables the remote_home_status command without any pre-configured scope."
+commands.allow = ["remote_home_status"]
+
+[[permission]]
+identifier = "deny-remote-home-status"
+description = "Denies the remote_home_status command without any pre-configured scope."
+commands.deny = ["remote_home_status"]

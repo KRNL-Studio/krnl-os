@@ -516,10 +516,15 @@ pub(crate) fn assert_can_write(ctx: &Ctx, w: &Write, me: &Doc, m: &Doc, to: Writ
     Ok(())
 }
 
-/// Post as a member (`postMessage`), a person from the app or an agent over the API, and say what the post did not
-/// reach. Permission is checked here, so every caller gets the same rules.
-// TS: hub/convex/messages.ts:267
-pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppResult<Posted> {
+/// What `post_message` checks before it writes: the channel, and the thread's root for a reply.
+pub(crate) struct Checked {
+    pub(crate) channel: Doc,
+    root: Option<Doc>,
+}
+
+/// Everything `post_message` refuses, checked without writing: whether `me` may post `a` now. A post answered
+/// from before (a `dedupe_key` replay) is refused by the same rules, so a replay never says more than a post.
+pub(crate) fn may_post(ctx: &Ctx, w: &Write, me: &Doc, a: &PostArgs) -> AppResult<Checked> {
     let found =
         w.get(Table::Channels, &a.channel_id)?.filter(|c| str_of(c, "workspaceId") == str_of(me, "workspaceId"));
     let channel = &found.ok_or_else(|| AppError::app("not_found", "No such channel"))?;
@@ -567,6 +572,18 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
             None => Some(found),
         };
     }
+
+    Ok(Checked { channel: channel.clone(), root })
+}
+
+/// Post as a member (`postMessage`), a person from the app or an agent over the API, and say what the post did not
+/// reach. Permission is checked here (`may_post`), so every caller gets the same rules.
+// TS: hub/convex/messages.ts:267
+pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppResult<Posted> {
+    let Checked { channel, root } = may_post(ctx, w, me, &a)?;
+    let channel = &channel;
+    let body = js_trim(&a.body);
+    let channel_id = str_of(channel, "_id");
 
     let found = mentions_in(ctx, w, me, channel, body)?;
     let now = now_ms() as i64;

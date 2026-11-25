@@ -8,6 +8,13 @@ import { pathToFileURL } from 'node:url';
 import { clean } from './atlas-history.mjs';
 
 export const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
+/** A link the server answered with, made absolute against the server's own address: a hosted core with
+ *  no public origin answers relative links (`/api/storage/...`), which Node's fetch cannot follow. */
+export function serverUrl(url, base) {
+  if (typeof url !== 'string' || !url) throw new Error('The server answered no link');
+  if (!base) throw new Error('No server address to resolve the link against');
+  return new URL(url, base).toString();
+}
 const MAX = 1024 * 1024;
 const TYPES = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.csv', '.json']);
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -374,7 +381,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (command === 'export') {
     if (!o.out) throw new Error('export requires --out FILE');
     const archive = await exportArchive(call, { project: o.project, includeFiles: o['include-files'], source: { url: cfg.url, ...(o.project ? { project: o.project } : {}) }, download: async url => {
-      const response = await fetch(url, { signal: AbortSignal.timeout(120000), redirect: 'error' });
+      const response = await fetch(serverUrl(url, cfg.url), { signal: AbortSignal.timeout(120000), redirect: 'error' });
       if (!response.ok) throw new Error(`Attachment download failed: HTTP ${response.status}`);
       return response.arrayBuffer();
     } });

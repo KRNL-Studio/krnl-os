@@ -14,7 +14,7 @@ use super::js::{js_number, js_trim, truthy};
 use super::purge::{purge, Options, Root, RootKind};
 use super::scan::take_visible;
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
-use crate::access::{current_members, deletion_day, require_user, take};
+use crate::access::{current_members, deletion_day, refuse_workspace_scoped, require_account_user, take};
 use crate::rpc::{Ctx, Reply};
 use crate::{native_auth, scheduler, App};
 
@@ -100,6 +100,7 @@ fn plan(r: &Read, viewer: &Viewer) -> AppResult<Plan> {
 
 fn preview(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     no_args(a)?;
+    refuse_workspace_scoped(ctx)?;
     let Some(user) = ctx.user(r)? else { return Ok(Visible::empty()) };
     // Pending account deletion removes workspace access, but not this account's own preview.
     let viewer = Viewer { user_id: str_of(&user, "_id").to_owned(), memberships: HashMap::new() };
@@ -126,7 +127,7 @@ struct ScheduleArgs {
 // TS: hub/convex/accountDeletion.ts:92-113. Native OS proof replaces hosted recent sign-in.
 fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let ScheduleArgs { confirm } = args(a)?;
-    let user = require_user(ctx, w)?;
+    let user = require_account_user(ctx, w)?;
     if truthy(user.get("deletion")) {
         let at = user.get("deletion").and_then(|d| d.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
         return Err(AppError::app(
@@ -172,7 +173,7 @@ fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 // TS: hub/convex/accountDeletion.ts:115-126. Cancellation needs no fresh OS proof.
 fn cancel(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     no_args(a)?;
-    let user = require_user(ctx, w)?;
+    let user = require_account_user(ctx, w)?;
     let Some(deletion) = user.get("deletion").filter(|d| truthy(Some(d))) else {
         return Ok(Value::Null);
     };

@@ -1,0 +1,1421 @@
+//! A whole workspace as one file, to move it between machines (laptop, VPS, KRNL Cloud) without losing a
+//! row or a byte: krnl-serve `snapshot export` and `snapshot import`.
+//!
+//! # The `.krnl` bundle (format 2)
+//!
+//! ```text
+//! b"KRNLSNAP" | version: u32 LE (2) | manifest length: u32 LE | manifest (JSON) | entry bytes, in order
+//! ```
+//!
+//! The manifest names each entry (`workspace.db` only, in this version) with its exact length and SHA-256.
+//! The database entry is SQLite's `VACUUM INTO` copy of the workspace, encrypted as the database is (with
+//! its key, or a key of its own for the machine it goes to), and self-contained: every stored file's
+//! bytes are in it, including bytes the offloader had moved to an object store, which the export fetches
+//! back and checks against the hash noted when they were moved. Each file's size and SHA-256 are listed
+//! inside the encrypted database (`_snapshotBlobs`), so the plaintext manifest names no file. The
+//! snapshot carries no object store pointers (`blobObjects`, `blobDeletes`, `blobUploads` are left
+//! out): the host it lands on owns its own bytes, and never reads, or deletes, another host's objects.
+//! An export still being served is consistent as of one read transaction, so it needs no fence.
+//!
+//! An import reads the header, refuses an unknown version, a manifest out of bounds (entries, names,
+//! lengths, a total that is not the file's length), and a file larger than its limit or than the free
+//! space beside the target allows. It stages the database entry beside the target in a new private
+//! file, checks its hash, opens it with its key, checks `integrity_check`, re-encrypts it for the
+//! target if need be, opens it as a workspace (`Store`: the migrations run, and a database from a newer
+//! build is refused), and checks every stored file's bytes against the list. Only then is the target
+//! touched, and the database is never missing from its path, even across a crash: under its lock, its
+//! WAL is folded in (a checkpoint that is busy or fails stops the import) and the file fsynced; a
+//! rollback copy of it is made beside it (a hard link, or a copy, fsynced) while it stays in place, and
+//! a sentinel (`{db}.importing`) naming that copy is written; then its emptied sidecar files are
+//! removed and the staged database is renamed over it in one atomic step, and the result is checked
+//! and opened as a workspace. Any failure after the rollback copy exists puts that copy back over the
+//! database, atomically too. The sentinel goes only once the import is whole, so a core that finds it
+//! on start refuses to open the database (`check_interrupted`) and says how to recover. A file in the
+//! first format (a bare encrypted database, no header) is still read, unless it points at objects; it
+//! is copied from the file already opened, never more than the limit.
+//!
+//! The inventory of stored files is the workspace's own list of them (`_storage`), not only the bytes
+//! found: an export fails when a stored file with bytes has none here and none in the object store (or
+//! a legacy hosted row's bucket it is bound to), and an import checks each listed file's bytes are there
+//! at its recorded size and hash. A legacy hosted row (`store: "r2"`) is carried with its bytes, never
+//! as a pointer, and an import refuses one still pointing into a bucket.
+//!
+//! An export never writes over the database it reads, or any file beside it that SQLite or the fence
+//! keeps (`-wal`, `-shm`, `-journal`, `.fence`), `--force` or not.
+//!
+//! A workspace that moves to a host where its owner signs in differently (a laptop's `local|...`
+//! sign-in, a VPS's static token `token|...`, KRNL Cloud's `workos|...`) is given to that sign-in with
+//! `--rebind-owner FROM:TO` (`rebind_owner`), so the owner keeps every workspace and membership.
+//!
+//! For a live move, fence the old core first (`POST /api/admin/fence`, hosted.rs; the fence survives a
+//! restart), export, import on the new host and start it there.
+
+use std::fs;
+use std::io::{Read as _, Seek, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+use krnl_core::Table;
+use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use krnl_store::{sign_in, DbLock, Store};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::storage::ATTACHMENT_CHUNK_BYTES;
+use crate::storage_s3::S3Client;
+
+/// The first bytes of a `.krnl` bundle.
+pub const MAGIC: &[u8; 8] = b"KRNLSNAP";
+/// The bundle format this build writes, and the newest it reads.
+pub const FORMAT_VERSION: u32 = 2;
+/// The name of the database entry.
+const DB_ENTRY: &str = "workspace.db";
+/// The most a manifest may hold, and the most entries it may name.
+const MAX_MANIFEST: usize = 1024 * 1024;
+const MAX_ENTRIES: usize = 16;
+/// The largest snapshot an import takes unless told otherwise (`--max-import-bytes`).
+pub const DEFAULT_MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// How much a fetch from the object store asks for at once while an export brings bytes back.
+const FETCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// What an export or import made.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotInfo {
+    pub path: PathBuf,
+    /// The bundle's length (an export) or the installed database's (an import).
+    pub bytes: u64,
+    /// That file's SHA-256.
+    pub sha256: String,
+    pub user_version: i64,
+    pub tables: i64,
+    /// The bundle format read or written: 1 for a bare database, 2 for a bundle.
+    pub format: u32,
+    /// Stored files carried, and their bytes in all.
+    pub attachments: u64,
+    pub attachment_bytes: u64,
+    /// Bytes the export fetched back from an object store.
+    pub fetched_bytes: u64,
+    /// The rollback copy an import with `force` kept of the database it replaced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<PathBuf>,
+    /// What `--rebind-owner` did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebound: Option<Rebound>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Manifest {
+    format: String,
+    version: u32,
+    created_at: i64,
+    entries: Vec<Entry>,
+    attachments: u64,
+    attachment_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    name: String,
+    bytes: u64,
+    sha256: String,
+}
+
+/// How an export runs.
+#[derive(Default, Clone, Copy)]
+pub struct ExportOptions<'a> {
+    /// Encrypt the snapshot with this key instead of the database's.
+    pub snapshot_key: Option<&'a [u8; 32]>,
+    /// The object store the workspace's offloaded bytes are in. Needed when it has offloaded any.
+    pub blobs: Option<&'a S3Client>,
+    /// Replace a file already at the destination.
+    pub force: bool,
+}
+
+/// How an import runs.
+#[derive(Clone)]
+pub struct ImportOptions<'a> {
+    /// The key the snapshot is encrypted with, if not the target's.
+    pub snapshot_key: Option<&'a [u8; 32]>,
+    /// Replace a database with data, keeping a rollback copy beside it.
+    pub force: bool,
+    /// The largest snapshot taken.
+    pub max_bytes: u64,
+    /// Give the owner's workspaces to another sign-in (`rebind_owner`).
+    pub rebind: Option<Rebind>,
+}
+
+impl Default for ImportOptions<'_> {
+    fn default() -> Self {
+        ImportOptions { snapshot_key: None, force: false, max_bytes: DEFAULT_MAX_IMPORT_BYTES, rebind: None }
+    }
+}
+
+// ----- Files -----
+
+pub(crate) fn open_keyed(path: &Path, key: &[u8; 32], flags: OpenFlags) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))?;
+    conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
+    conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0))
+        .with_context(|| format!("the key does not open {}", path.display()))?;
+    conn.execute_batch("pragma busy_timeout = 10000;")?;
+    Ok(conn)
+}
+
+pub(crate) fn read_write() -> OpenFlags {
+    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A file and the SQLite and lock files that go with it.
+fn remove_with_sidecars(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal", ".krnl-lock"] {
+        remove_if_there(&sibling(path, suffix)).ok();
+    }
+}
+
+fn dir_of(path: &Path) -> PathBuf {
+    path.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_owned)
+}
+
+/// A new empty file beside `near`, with a random name nobody else holds (`O_EXCL`), readable only by
+/// this user.
+pub(crate) fn private_file(near: &Path, tag: &str) -> Result<PathBuf> {
+    let dir = dir_of(near);
+    let base = near.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "krnl".into());
+    for _ in 0..16 {
+        let mut nonce = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+        let path = dir.join(format!(".{base}.{tag}-{}.tmp", hex::encode(nonce)));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("making {}", path.display())),
+        }
+    }
+    bail!("could not make a private file beside {}", near.display())
+}
+
+/// Flush a directory's entries, so a rename in it survives a crash.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Whether `a` and `b` are the same file (same device and inode), where this platform can say.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::canonicalize(a).ok().is_some_and(|a| fs::canonicalize(b).ok().as_deref() == Some(&a))
+    }
+}
+
+/// The files SQLite and this core keep beside a database, and the database itself: its WAL, shared
+/// memory and journal, its fence (hosted.rs), its process lock (krnl-store `DbLock`) and an import's
+/// sentinel (`import_sentinel`).
+const DB_FILES: [&str; 7] = ["", "-wal", "-shm", "-journal", ".fence", ".krnl-lock", ".importing"];
+
+/// `path` with its directory resolved but its own name kept: where a file named after `path` itself
+/// goes (krnl-store's `.krnl-lock` is named after the path it was given, not the file a link leads to).
+fn resolved_dir(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
+    let dir = fs::canonicalize(dir_of(path)).with_context(|| format!("resolving {}", dir_of(path).display()))?;
+    Ok(dir.join(name))
+}
+
+/// Refuses an export to `out` when it is the database `db` or a file kept beside it (`DB_FILES`), named
+/// after either the path given for the database or the file it leads to (a symbolic link's target): by
+/// path (resolved, with the export's directory made) and, for one there already, by identity.
+fn refuse_source(db: &Path, out: &Path) -> Result<()> {
+    let db_real = fs::canonicalize(db).with_context(|| format!("resolving {}", db.display()))?;
+    let db_given = resolved_dir(db)?;
+    let out_given = resolved_dir(out)?;
+    let out_real = fs::canonicalize(&out_given).unwrap_or_else(|_| out_given.clone());
+    for base in [&db_real, &db_given] {
+        for suffix in DB_FILES {
+            let kept = sibling(base, suffix);
+            ensure!(
+                out_real != kept && out_given != kept && !(out.exists() && same_file(out, &kept)),
+                "{} is the database being exported, or a file kept beside it: export to another file",
+                out.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Where an import that replaces `db` notes the rollback copy it made, until it is whole.
+pub fn import_sentinel(db: &Path) -> PathBuf {
+    sibling(db, ".importing")
+}
+
+/// Refuses to go on while an import into `db` was cut short (`{db}.importing` is there): the database
+/// there may be the old one or the new one, and the sentinel names the old one's copy. Call it before
+/// opening `db` (krnl-serve does, before it serves).
+pub fn check_interrupted(db: &Path) -> Result<()> {
+    let sentinel = import_sentinel(db);
+    if !sentinel.exists() {
+        return Ok(());
+    }
+    let kept = fs::read(&sentinel)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["rollback"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "(unreadable)".into());
+    bail!(
+        "an import into {db} was interrupted, so it is not opened. The database it replaced is kept at {kept}. \
+         To keep the import, check {db} opens (krnl-serve auth sign-ins) and remove {sentinel}; to go back, \
+         move {kept} to {db}, remove any {db}-wal and {db}-shm, then remove {sentinel}",
+        db = db.display(),
+        sentinel = sentinel.display()
+    )
+}
+
+/// Write `bytes` to `path` durably: a private file beside it, fsynced, renamed into place, the directory
+/// fsynced.
+fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = private_file(path, "write")?;
+    let written = (|| {
+        let mut f = fs::OpenOptions::new().write(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        sync_dir(&dir_of(path))
+    })();
+    if written.is_err() {
+        remove_if_there(&tmp).ok();
+    }
+    written.with_context(|| format!("writing {}", path.display()))
+}
+
+fn fsync_file(path: &Path) -> Result<()> {
+    fs::File::open(path).and_then(|f| f.sync_all()).with_context(|| format!("syncing {}", path.display()))
+}
+
+/// The free bytes of the file system `dir` is on, where this platform can say.
+pub(crate) fn available_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let s = nix::sys::statvfs::statvfs(dir).ok()?;
+        #[allow(clippy::unnecessary_cast)]
+        Some((s.blocks_available() as u64).saturating_mul(s.fragment_size() as u64))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+fn file_sha256(path: &Path) -> Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = std::io::copy(&mut file, &mut hash)?;
+    Ok((bytes, hex::encode(hash.finalize())))
+}
+
+/// Checks a database file: it opens with `key`, passes `integrity_check`, and does not open without one.
+pub(crate) fn check(path: &Path, key: &[u8; 32]) -> Result<SnapshotInfo> {
+    let conn = open_keyed(path, key, read_write())?;
+    let integrity: String = conn.query_row("pragma integrity_check", [], |r| r.get(0))?;
+    ensure!(integrity == "ok", "{} fails integrity_check: {integrity}", path.display());
+    let user_version = conn.query_row("pragma user_version", [], |r| r.get(0))?;
+    let tables = conn.query_row("select count(*) from sqlite_master where type = 'table'", [], |r| r.get(0))?;
+    drop(conn);
+    let plain = Connection::open_with_flags(path, read_write())?;
+    ensure!(
+        plain.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0)).is_err(),
+        "{} opens without a key: it is not encrypted",
+        path.display()
+    );
+    drop(plain);
+    let (bytes, sha256) = file_sha256(path)?;
+    Ok(SnapshotInfo {
+        path: path.to_owned(),
+        bytes,
+        sha256,
+        user_version,
+        tables,
+        format: 1,
+        attachments: 0,
+        attachment_bytes: 0,
+        fetched_bytes: 0,
+        replaced: None,
+        rebound: None,
+    })
+}
+
+/// Re-encrypt the database at `path` from `from` to `to`.
+fn rekey(path: &Path, from: &[u8; 32], to: &[u8; 32]) -> Result<()> {
+    let conn = open_keyed(path, from, read_write())?;
+    // A file in rollback-journal mode re-encrypts in place.
+    conn.query_row("pragma journal_mode = delete", [], |r| r.get::<_, String>(0))?;
+    conn.execute_batch(&format!("pragma rekey = \"x'{}'\";", hex::encode(to)))?;
+    Ok(())
+}
+
+/// A consistent copy of the database at `db` into `into`, an empty file. The core may be serving `db`.
+pub(crate) fn vacuum_into(db: &Path, key: &[u8; 32], into: &Path) -> Result<()> {
+    let conn = open_keyed(db, key, read_write())?;
+    let target = into.to_str().context("the snapshot path is not UTF-8")?;
+    conn.execute("vacuum into ?1", [target]).context("VACUUM INTO")?;
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "select exists(select 1 from sqlite_master where type = 'table' and name = ?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+/// Fold a WAL left on `path` into it and leave it in rollback-journal mode, one file and nothing beside.
+fn single_file(path: &Path, key: &[u8; 32]) -> Result<()> {
+    let conn = open_keyed(path, key, read_write())?;
+    checkpoint_checked(&conn)?;
+    let mode: String = conn.query_row("pragma journal_mode = delete", [], |r| r.get(0))?;
+    ensure!(mode.eq_ignore_ascii_case("delete"), "{} stayed in {mode} mode", path.display());
+    drop(conn);
+    ensure!(!sibling(path, "-wal").exists(), "{} still has a WAL beside it", path.display());
+    remove_if_there(&sibling(path, "-shm"))?;
+    Ok(())
+}
+
+/// `wal_checkpoint(TRUNCATE)`, failing on an SQL error, on a checkpoint that was blocked (`busy`), and on
+/// one that left frames behind. A database not in WAL mode answers -1s, and passes.
+pub(crate) fn checkpoint_checked(conn: &Connection) -> Result<(i64, i64)> {
+    let (busy, log, done): (i64, i64, i64) = conn
+        .query_row("pragma wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .context("wal_checkpoint(TRUNCATE)")?;
+    ensure!(busy == 0, "the database is in use: its WAL could not be folded in (busy)");
+    ensure!(log == done, "the WAL checkpoint left {} of {log} frames", log - done);
+    Ok((log, done))
+}
+
+// ----- Export -----
+
+/// What `self_contained` found: every stored file's bytes, now inside the copy.
+#[derive(Default)]
+struct Carried {
+    attachments: u64,
+    attachment_bytes: u64,
+    fetched_bytes: u64,
+}
+
+/// One stored file the workspace lists (`_storage`): the key its bytes are under, its size, the
+/// SHA-256 its row records (when it reads as one), and, for a legacy hosted row (`store: "r2"`), the
+/// bucket it names.
+struct StoredFile {
+    id: String,
+    key: Option<String>,
+    size: u64,
+    sha256: Option<[u8; 32]>,
+    legacy: bool,
+    bucket: Option<String>,
+}
+
+/// A row's `sha256`, base64 (as uploads record it) or hex, when it is one.
+fn recorded_sha256(text: Option<&str>) -> Option<[u8; 32]> {
+    use base64::Engine as _;
+    let text = text?.trim();
+    let bytes = if text.len() == 64 {
+        hex::decode(text).ok()?
+    } else {
+        base64::engine::general_purpose::STANDARD.decode(text).ok()?
+    };
+    bytes.try_into().ok()
+}
+
+/// Every stored file the database lists (the inventory an export carries and an import checks).
+fn stored_files(conn: &Connection) -> Result<Vec<StoredFile>> {
+    if !table_exists(conn, Table::Storage.name())? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "select id, coalesce(doc ->> '$.key', doc ->> '$.path'), coalesce(cast(doc ->> '$.size' as integer), 0),
+         doc ->> '$.sha256', coalesce(doc ->> '$.store', '') = 'r2', doc ->> '$.bucket'
+         from {} order by id",
+        Table::Storage.name()
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        let sha: Option<String> = r.get(3)?;
+        Ok(StoredFile {
+            id: r.get(0)?,
+            key: r.get(1)?,
+            size: r.get::<_, i64>(2)?.max(0) as u64,
+            sha256: recorded_sha256(sha.as_deref()),
+            legacy: r.get(4)?,
+            bucket: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
+}
+
+/// The size and SHA-256 of the bytes under each key of `fileChunks`, read in order.
+fn chunk_digests(conn: &Connection) -> Result<std::collections::HashMap<String, (u64, [u8; 32])>> {
+    let mut out = std::collections::HashMap::new();
+    if !table_exists(conn, "fileChunks")? {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare("select id, bytes from fileChunks order by id, n")?;
+    let mut rows = stmt.query([])?;
+    let mut current: Option<(String, u64, Sha256)> = None;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let part: Vec<u8> = row.get(1)?;
+        if current.as_ref().is_none_or(|(c, _, _)| *c != id) {
+            if let Some((done, size, hash)) = current.take() {
+                out.insert(done, (size, hash.finalize().into()));
+            }
+            current = Some((id, 0, Sha256::new()));
+        }
+        let (_, size, hash) = current.as_mut().expect("set above");
+        *size += part.len() as u64;
+        hash.update(&part);
+    }
+    if let Some((done, size, hash)) = current {
+        out.insert(done, (size, hash.finalize().into()));
+    }
+    Ok(out)
+}
+
+/// Checks every stored file the database lists has its bytes in `digests` at its recorded size (and
+/// hash, when its row records one). An empty file may have none. `remote` names the keys whose bytes are
+/// in this core's own object store instead (a backup), already checked there.
+fn check_inventory(
+    files: &[StoredFile],
+    digests: &std::collections::HashMap<String, (u64, [u8; 32])>,
+    remote: &std::collections::HashMap<String, u64>,
+) -> Result<()> {
+    for file in files {
+        ensure!(!file.legacy, "stored file {} still points into a hosted backend's bucket", file.id);
+        if file.size == 0 {
+            continue;
+        }
+        let key = file.key.as_deref().with_context(|| format!("stored file {} names no bytes", file.id))?;
+        match (digests.get(key), remote.get(key)) {
+            (Some((size, hash)), _) => {
+                ensure!(
+                    *size == file.size,
+                    "stored file {} has {size} bytes, not the {} its row records",
+                    file.id,
+                    file.size
+                );
+                if let Some(want) = file.sha256 {
+                    ensure!(*hash == want, "stored file {}'s bytes do not match the hash its row records", file.id);
+                }
+            }
+            (None, Some(size)) => ensure!(
+                *size == file.size,
+                "stored file {}'s object holds {size} bytes, not the {} its row records",
+                file.id,
+                file.size
+            ),
+            (None, None) => bail!(
+                "stored file {} ({} bytes) has its bytes neither here nor in the object store: nothing was written",
+                file.id,
+                file.size
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Fetch `size` bytes of `object` from `client` into `fileChunks` under `key` (replacing any), checking
+/// them against `want` (hex SHA-256 or raw) when given. Returns how many bytes were fetched.
+fn fetch_into(
+    tx: &Connection,
+    client: &S3Client,
+    key: &str,
+    object: &str,
+    size: u64,
+    want: Option<[u8; 32]>,
+) -> Result<u64> {
+    tx.execute("delete from fileChunks where id = ?1", [key])?;
+    let mut insert = tx.prepare_cached("insert into fileChunks (id, n, bytes) values (?1, ?2, ?3)")?;
+    let mut hash = Sha256::new();
+    let mut n = 0i64;
+    if size == 0 {
+        insert.execute(params![key, 0, Vec::<u8>::new()])?;
+    }
+    let mut offset = 0u64;
+    while offset < size {
+        let end = (offset + FETCH_BYTES).min(size) - 1;
+        let bytes = client.get_range_of(object, offset, end, Some(size))?;
+        hash.update(&bytes);
+        for part in bytes.chunks(ATTACHMENT_CHUNK_BYTES) {
+            insert.execute(params![key, n, part])?;
+            n += 1;
+        }
+        offset = end + 1;
+    }
+    let got: [u8; 32] = hash.finalize().into();
+    if let Some(want) = want {
+        ensure!(
+            got == want,
+            "a stored file's bytes in the object store do not match the hash taken when they were stored"
+        );
+    }
+    Ok(size)
+}
+
+/// Bring the bytes `blobObjects` points at, and those of every legacy hosted row (`store: "r2"`, from the
+/// bucket it is bound to), back into the copy's `fileChunks`, each checked against the hash noted for it;
+/// check every stored file the workspace lists has its bytes (`check_inventory`); list every key's size
+/// and SHA-256 in `_snapshotBlobs`; and drop the object store tables, so the copy reaches into no bucket.
+fn self_contained(path: &Path, key: &[u8; 32], blobs: Option<&S3Client>) -> Result<Carried> {
+    let mut conn = open_keyed(path, key, read_write())?;
+    let mut carried = Carried::default();
+    let tx = conn.transaction()?;
+    if table_exists(&tx, "blobObjects")? {
+        let remote: Vec<(String, String, String, i64, String)> = {
+            let mut stmt = tx.prepare("select key, bucket, object, size, sha256 from blobObjects order by key")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            rows.collect::<krnl_store::rusqlite::Result<_>>()?
+        };
+        if !remote.is_empty() {
+            let client = blobs.context(
+                "this workspace keeps files in an object store: configure KRNL_BLOB_BACKEND=s3 and KRNL_S3_* to export it",
+            )?;
+            for (file, bucket, object, size, sha256) in remote {
+                ensure!(bucket == client.config.bucket, "a stored file is in bucket {bucket:?}, not this core's");
+                let size = u64::try_from(size).context("a stored file's size is negative")?;
+                let want: [u8; 32] = hex::decode(&sha256)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .context("an offloaded file's recorded hash is not SHA-256")?;
+                carried.fetched_bytes += fetch_into(&tx, client, &file, &object, size, Some(want))?;
+            }
+        }
+    }
+    let files = stored_files(&tx)?;
+    let legacy: Vec<&StoredFile> = files.iter().filter(|f| f.legacy).collect();
+    if !legacy.is_empty() {
+        let client = blobs.context(
+            "this workspace has files the hosted backend stored in a bucket: configure KRNL_BLOB_BACKEND=s3, KRNL_S3_* and KRNL_S3_LEGACY_BUCKET to export them",
+        )?;
+        for file in legacy {
+            let key = file.key.as_deref().with_context(|| format!("stored file {} names no bytes", file.id))?;
+            let object = client.legacy_object(file.bucket.as_deref(), key)?;
+            carried.fetched_bytes += fetch_into(&tx, client, key, &object, file.size, file.sha256)?;
+            // Carried with its bytes: the row is the store's own from now on, pointing into no bucket.
+            tx.execute(
+                &format!(
+                    "update {} set doc = json_remove(json_set(doc, '$.store', 'postgres'), '$.bucket') where id = ?1",
+                    Table::Storage.name()
+                ),
+                [&file.id],
+            )?;
+        }
+    }
+    let digests = chunk_digests(&tx)?;
+    check_inventory(&stored_files(&tx)?, &digests, &std::collections::HashMap::new())
+        .context("the snapshot would be missing a stored file")?;
+    tx.execute_batch(
+        "drop table if exists _snapshotBlobs;
+         create table _snapshotBlobs (key text primary key, size integer not null, sha256 text not null);
+         drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;",
+    )?;
+    {
+        let mut keys: Vec<(&String, &(u64, [u8; 32]))> = digests.iter().collect();
+        keys.sort();
+        let mut note = tx.prepare("insert into _snapshotBlobs (key, size, sha256) values (?1, ?2, ?3)")?;
+        for (file, (size, hash)) in keys {
+            note.execute(params![file, *size as i64, hex::encode(hash)])?;
+            carried.attachments += 1;
+            carried.attachment_bytes += size;
+        }
+    }
+    tx.commit()?;
+    drop(conn);
+    single_file(path, key)?;
+    Ok(carried)
+}
+
+fn write_bundle(bundle: &Path, db: &Path, db_info: &SnapshotInfo, carried: &Carried) -> Result<()> {
+    let manifest = Manifest {
+        format: "krnl-snapshot".into(),
+        version: FORMAT_VERSION,
+        created_at: jiff::Timestamp::now().as_second(),
+        entries: vec![Entry { name: DB_ENTRY.into(), bytes: db_info.bytes, sha256: db_info.sha256.clone() }],
+        attachments: carried.attachments,
+        attachment_bytes: carried.attachment_bytes,
+    };
+    let manifest = serde_json::to_vec(&manifest)?;
+    let mut out = fs::OpenOptions::new().write(true).truncate(true).open(bundle)?;
+    out.write_all(MAGIC)?;
+    out.write_all(&FORMAT_VERSION.to_le_bytes())?;
+    out.write_all(&u32::try_from(manifest.len())?.to_le_bytes())?;
+    out.write_all(&manifest)?;
+    let copied = std::io::copy(&mut fs::File::open(db)?, &mut out)?;
+    ensure!(copied == db_info.bytes, "the database changed while it was written into the snapshot");
+    out.sync_all()?;
+    Ok(())
+}
+
+/// Name `staged` as `out`: never over a file already there, unless `force`.
+fn publish(staged: &Path, out: &Path, force: bool) -> Result<()> {
+    if force {
+        fs::rename(staged, out).with_context(|| format!("naming {}", out.display()))?;
+    } else {
+        match fs::hard_link(staged, out) {
+            Ok(()) => remove_if_there(staged)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!("{} exists already: export to a new file, or pass --force", out.display())
+            }
+            Err(e) => return Err(e).with_context(|| format!("naming {}", out.display())),
+        }
+    }
+    sync_dir(&dir_of(out))
+}
+
+/// Write a self-contained `.krnl` bundle of the database at `db` (opened with `key`) to `out` (the
+/// module's documentation). The core may be serving the database meanwhile.
+pub fn export(db: &Path, key: &[u8; 32], out: &Path, options: ExportOptions) -> Result<SnapshotInfo> {
+    ensure!(db.is_file(), "there is no database at {}", db.display());
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    // Never over the database being read, or a file beside it, whatever `force` says.
+    refuse_source(db, out)?;
+    ensure!(options.force || !out.exists(), "{} exists already: export to a new file, or pass --force", out.display());
+    let staged_db = private_file(out, "db")?;
+    let staged_bundle = private_file(out, "bundle")?;
+    let made = (|| {
+        vacuum_into(db, key, &staged_db)?;
+        let carried = self_contained(&staged_db, key, options.blobs)?;
+        let final_key = options.snapshot_key.unwrap_or(key);
+        if final_key != key {
+            rekey(&staged_db, key, final_key)?;
+        }
+        let db_info = check(&staged_db, final_key)?;
+        write_bundle(&staged_bundle, &staged_db, &db_info, &carried)?;
+        publish(&staged_bundle, out, options.force)?;
+        // Read back as an import reads it.
+        let (manifest, _) = read_header(out)?;
+        let (bytes, sha256) = file_sha256(out)?;
+        Ok(SnapshotInfo {
+            path: out.to_owned(),
+            bytes,
+            sha256,
+            format: FORMAT_VERSION,
+            attachments: manifest.attachments,
+            attachment_bytes: manifest.attachment_bytes,
+            fetched_bytes: carried.fetched_bytes,
+            ..db_info
+        })
+    })();
+    remove_with_sidecars(&staged_db);
+    remove_if_there(&staged_bundle).ok();
+    made
+}
+
+// ----- Import -----
+
+fn safe_entry_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The manifest of the bundle at `path`, and where its first entry starts. Checks everything the header
+/// says against the file.
+fn read_header(path: &Path) -> Result<(Manifest, u64)> {
+    let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    read_header_from(&mut file)
+}
+
+/// `read_header` of a bundle already open, read from its start.
+fn read_header_from(file: &mut fs::File) -> Result<(Manifest, u64)> {
+    file.seek(SeekFrom::Start(0))?;
+    let len = file.metadata()?.len();
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head).context("the snapshot is too short to have a header")?;
+    ensure!(&head[..8] == MAGIC, "not a .krnl bundle");
+    let version = u32::from_le_bytes(head[8..12].try_into()?);
+    ensure!(
+        version == FORMAT_VERSION,
+        "this snapshot is format {version}; this build reads format {FORMAT_VERSION} (and bare databases)"
+    );
+    let manifest_len = u32::from_le_bytes(head[12..16].try_into()?) as usize;
+    ensure!((2..=MAX_MANIFEST).contains(&manifest_len), "the snapshot's manifest length is out of bounds");
+    let mut raw = vec![0u8; manifest_len];
+    file.read_exact(&mut raw).context("the snapshot ends inside its manifest")?;
+    let manifest: Manifest = serde_json::from_slice(&raw).context("the snapshot's manifest is not valid")?;
+    ensure!(manifest.format == "krnl-snapshot" && manifest.version == version, "the snapshot's manifest disagrees");
+    ensure!((1..=MAX_ENTRIES).contains(&manifest.entries.len()), "the snapshot names too many or no entries");
+    let mut names = std::collections::HashSet::new();
+    let mut total = 16 + manifest_len as u64;
+    for entry in &manifest.entries {
+        ensure!(safe_entry_name(&entry.name), "the snapshot names an entry {:?} this build does not take", entry.name);
+        ensure!(names.insert(entry.name.clone()), "the snapshot names {:?} twice", entry.name);
+        ensure!(
+            entry.sha256.len() == 64 && entry.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "an entry's hash is not SHA-256"
+        );
+        total = total.checked_add(entry.bytes).context("the snapshot's entries overflow")?;
+    }
+    ensure!(
+        manifest.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>() == [DB_ENTRY],
+        "this build takes a snapshot with exactly one entry, {DB_ENTRY}"
+    );
+    ensure!(
+        total == len,
+        "the snapshot is {len} bytes but its manifest accounts for {total}: it is cut short or padded"
+    );
+    Ok((manifest, 16 + manifest_len as u64))
+}
+
+/// Copy the database out of `input` into `staged`, checking its hash, from the one file opened here
+/// (never opened again by its path), and never more than `max_bytes` of it: a file that grows past the
+/// limit while it is read fails, rather than filling the disk. A bare database (format 1) is copied whole.
+fn stage(input: &Path, staged: &Path, max_bytes: u64) -> Result<(u32, Option<Manifest>)> {
+    let mut src = fs::File::open(input).with_context(|| format!("reading {}", input.display()))?;
+    let size = src.metadata()?.len();
+    ensure!(
+        size <= max_bytes,
+        "the snapshot is {size} bytes, more than the {max_bytes} an import takes (--max-import-bytes)"
+    );
+    let mut magic = [0u8; 8];
+    let is_bundle = src.read_exact(&mut magic).is_ok() && &magic == MAGIC;
+    src.seek(SeekFrom::Start(0))?;
+    let mut out = fs::OpenOptions::new().write(true).truncate(true).open(staged)?;
+    if !is_bundle {
+        let copied = std::io::copy(&mut (&mut src).take(max_bytes.saturating_add(1)), &mut out)
+            .with_context(|| format!("copying {}", input.display()))?;
+        ensure!(
+            copied <= max_bytes,
+            "the snapshot grew past the {max_bytes} bytes an import takes while it was read (--max-import-bytes)"
+        );
+        out.sync_all()?;
+        return Ok((1, None));
+    }
+    let (manifest, start) = read_header_from(&mut src)?;
+    let entry = manifest.entries[0].clone();
+    ensure!(entry.bytes <= max_bytes, "the snapshot's database is larger than an import takes (--max-import-bytes)");
+    src.seek(SeekFrom::Start(start))?;
+    let mut hash = Sha256::new();
+    let mut taken = src.take(entry.bytes);
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = taken.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+    ensure!(copied == entry.bytes, "the snapshot's database entry is cut short");
+    ensure!(hex::encode(hash.finalize()) == entry.sha256, "the snapshot's database entry does not match its hash");
+    out.sync_all()?;
+    Ok((FORMAT_VERSION, Some(manifest)))
+}
+
+/// What `verify_carried` checked: how many keys' bytes and how many bytes, and each key's digest.
+type Digests = std::collections::HashMap<String, (u64, [u8; 32])>;
+
+/// Checks every stored file listed in `_snapshotBlobs` is whole in `fileChunks`, then drops the list. A
+/// bundle must have the list; a bare database has none, and its chunks are read for their digests.
+fn verify_carried(conn: &Connection, format: u32) -> Result<(u64, u64, Digests)> {
+    if !table_exists(conn, "_snapshotBlobs")? {
+        ensure!(format == 1, "the snapshot's database has no list of its stored files");
+        return Ok((0, 0, chunk_digests(conn)?));
+    }
+    let listed: Vec<(String, i64, String)> = {
+        let mut stmt = conn.prepare("select key, size, sha256 from _snapshotBlobs order by key")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<krnl_store::rusqlite::Result<_>>()?
+    };
+    let unlisted: i64 = conn.query_row(
+        "select count(distinct id) from fileChunks where id not in (select key from _snapshotBlobs)",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(unlisted == 0, "the snapshot holds {unlisted} stored files it does not list");
+    let mut chunks = conn.prepare("select n, bytes from fileChunks where id = ?1 order by n")?;
+    let (mut count, mut total) = (0u64, 0u64);
+    let mut digests = Digests::new();
+    for (file, size, sha256) in listed {
+        let mut hash = Sha256::new();
+        let mut seen = 0u64;
+        let mut expected_n = 0i64;
+        // Every part but the last is exactly `ATTACHMENT_CHUNK_BYTES`, as a download reads them
+        // (storage.rs `read_range` finds a byte's part by dividing by that width); the last is no wider.
+        let mut last_width: Option<usize> = None;
+        let mut rows = chunks.query([&file])?;
+        while let Some(row) = rows.next()? {
+            let n: i64 = row.get(0)?;
+            ensure!(n == expected_n, "a stored file in the snapshot is missing a part");
+            ensure!(
+                last_width.is_none_or(|w| w == ATTACHMENT_CHUNK_BYTES),
+                "a stored file in the snapshot has a part of another width than a download reads"
+            );
+            let part: Vec<u8> = row.get(1)?;
+            last_width = Some(part.len());
+            seen += part.len() as u64;
+            hash.update(&part);
+            expected_n += 1;
+        }
+        ensure!(
+            last_width.is_none_or(|w| w <= ATTACHMENT_CHUNK_BYTES),
+            "a stored file in the snapshot has a part wider than a download reads"
+        );
+        let got: [u8; 32] = hash.finalize().into();
+        ensure!(
+            expected_n > 0 && seen as i64 == size && hex::encode(got) == sha256,
+            "a stored file in the snapshot does not match its listed size and hash"
+        );
+        digests.insert(file, (seen, got));
+        count += 1;
+        total += seen;
+    }
+    drop(chunks);
+    conn.execute_batch("drop table _snapshotBlobs")?;
+    Ok((count, total, digests))
+}
+
+/// Who a restored database's object pointers may name: nobody (a snapshot), or one bucket and prefix (a
+/// backup of this same host, backup.rs).
+pub(crate) enum Pointers<'a> {
+    None,
+    Within(&'a S3Client),
+}
+
+/// Checks the object pointers a restored database holds are ones it may hold (`allowed`); a backup's
+/// offloaded files are looked up in the bucket, each at the size recorded. Returns those files' keys and
+/// sizes.
+fn check_pointers(conn: &Connection, allowed: &Pointers) -> Result<std::collections::HashMap<String, u64>> {
+    let mut remote = std::collections::HashMap::new();
+    if !table_exists(conn, "blobObjects")? {
+        return Ok(remote);
+    }
+    let sql = if table_exists(conn, "blobDeletes")? {
+        "select bucket, object from blobObjects union select bucket, object from blobDeletes"
+    } else {
+        "select bucket, object from blobObjects"
+    };
+    let objects: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<krnl_store::rusqlite::Result<_>>()?
+    };
+    match allowed {
+        Pointers::None => ensure!(
+            objects.is_empty(),
+            "this snapshot points at {} files in another host's object store; export it again with this build, which carries their bytes",
+            objects.len()
+        ),
+        Pointers::Within(client) => {
+            for (bucket, object) in &objects {
+                ensure!(bucket == &client.config.bucket, "the backup names objects in another bucket");
+                client.check_key(object)?;
+            }
+            // Every object a stored file's bytes are in must be in the bucket, whole: a backup whose
+            // objects went is not restored.
+            let offloaded: Vec<(String, String, i64)> = {
+                let mut stmt = conn.prepare("select key, object, size from blobObjects order by key")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<krnl_store::rusqlite::Result<_>>()?
+            };
+            let mut sizes: std::collections::HashMap<String, Option<u64>> = std::collections::HashMap::new();
+            for (key, object, size) in offloaded {
+                let size = u64::try_from(size).context("an offloaded file's size is negative")?;
+                let found = match sizes.get(&object) {
+                    Some(found) => *found,
+                    None => {
+                        let found = client.head(&object)?;
+                        sizes.insert(object.clone(), found);
+                        found
+                    }
+                };
+                ensure!(
+                    found == Some(size),
+                    "the backup names an object the bucket {}: it cannot be restored whole",
+                    if found.is_none() { "no longer holds".to_owned() } else { format!("holds at another size ({found:?})") }
+                );
+                remote.insert(key, size);
+            }
+        }
+    }
+    Ok(remote)
+}
+
+/// Make `staged` (encrypted with `key`) ready to install: its stored files checked, no foreign object
+/// pointers, opened as a workspace (migrations run, a newer build's database refused), the owner rebound
+/// if asked, and folded into one file.
+fn prepare(
+    staged: &Path,
+    key: &[u8; 32],
+    format: u32,
+    pointers: &Pointers,
+    rebind: Option<&Rebind>,
+) -> Result<(u64, u64, Option<Rebound>)> {
+    let carried = {
+        let conn = open_keyed(staged, key, read_write())?;
+        let mut remote = check_pointers(&conn, pointers)?;
+        let mut files = stored_files(&conn)?;
+        match pointers {
+            Pointers::None => {
+                let legacy = files.iter().filter(|f| f.legacy).count();
+                ensure!(
+                    legacy == 0,
+                    "this snapshot has {legacy} stored files that still point into a hosted backend's bucket; export it again with this build, which carries their bytes"
+                );
+            }
+            // A backup of this host: a legacy row is restored only bound to this bucket, its object there.
+            Pointers::Within(client) => {
+                for file in files.iter_mut().filter(|f| f.legacy) {
+                    let key = file.key.clone().with_context(|| format!("stored file {} names no bytes", file.id))?;
+                    let object = client.legacy_object(file.bucket.as_deref(), &key)?;
+                    let found = client.head(&object)?;
+                    ensure!(
+                        found == Some(file.size),
+                        "the backup's legacy stored file {} is not in the bucket whole",
+                        file.id
+                    );
+                    remote.insert(key, file.size);
+                    file.legacy = false;
+                }
+            }
+        }
+        let (count, total, digests) = verify_carried(&conn, format)?;
+        check_inventory(&files, &digests, &remote).context("the snapshot is missing a stored file's bytes")?;
+        let carried = (count, total);
+        if matches!(pointers, Pointers::None) {
+            conn.execute_batch(
+                "drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;",
+            )?;
+        }
+        carried
+    };
+    let rebound = {
+        let store = Store::open(staged, key).context("the snapshot does not open as a workspace")?;
+        let rebound = rebind.map(|r| rebind_owner(&store, r)).transpose()?;
+        drop(store);
+        rebound
+    };
+    remove_if_there(&sibling(staged, ".krnl-lock"))?;
+    single_file(staged, key)?;
+    check(staged, key)?;
+    Ok((carried.0, carried.1, rebound))
+}
+
+/// Make a downloaded backup (backup.rs) ready to install: as `prepare`, its object pointers allowed only
+/// inside `client`'s bucket and prefix.
+pub(crate) fn prepare_backup(staged: &Path, key: &[u8; 32], client: &S3Client) -> Result<()> {
+    prepare(staged, key, 1, &Pointers::Within(client), None).map(|_| ())
+}
+
+/// A database `install` put in place, not yet opened as a workspace: `commit` once it opens, or
+/// `roll_back` to put back what was there.
+#[derive(Debug)]
+#[must_use = "an install is whole only once committed (or rolled back)"]
+pub(crate) struct Installed {
+    db: PathBuf,
+    /// The rollback copy of the database replaced, and the sentinel naming it.
+    kept: Option<(PathBuf, PathBuf)>,
+}
+
+impl Installed {
+    /// The install is whole: the sentinel goes. Returns the rollback copy kept, if one was.
+    pub(crate) fn commit(self) -> Result<Option<PathBuf>> {
+        if let Some((kept, sentinel)) = self.kept {
+            remove_if_there(&sentinel)?;
+            sync_dir(&dir_of(&self.db))?;
+            tracing::info!("kept the replaced database as {}", kept.display());
+            return Ok(Some(kept));
+        }
+        Ok(None)
+    }
+
+    /// Put back what was there: the rollback copy, atomically over the database (or nothing, when there
+    /// was none). The sentinel stays when that fails, so the database is not opened as it is.
+    pub(crate) fn roll_back(self) {
+        match &self.kept {
+            Some((kept, sentinel)) => match restore_copy(&self.db, kept) {
+                // The database is the old one again (the copy is a second name for it): the sentinel
+                // goes first, durably, and only then the copy, so a stop between the two never leaves a
+                // sentinel naming a copy that is gone. A sentinel that cannot be removed keeps the copy.
+                Ok(()) => match remove_if_there(sentinel).and_then(|()| sync_dir(&dir_of(&self.db))) {
+                    Ok(()) => {
+                        remove_if_there(kept).ok();
+                        sync_dir(&dir_of(&self.db)).ok();
+                    }
+                    Err(e) => tracing::error!(
+                        "{} is back, but {} could not be removed: {e:#}; {} is kept, as it names it",
+                        self.db.display(),
+                        sentinel.display(),
+                        kept.display()
+                    ),
+                },
+                Err(e) => tracing::error!(
+                    "could not put {} back from {}: {e:#}; {} stays, so the database is not opened",
+                    self.db.display(),
+                    kept.display(),
+                    sentinel.display()
+                ),
+            },
+            None => remove_with_sidecars(&self.db),
+        }
+    }
+}
+
+/// Put a copy of `kept` over `db` in one rename, with `db`'s sidecar files (the replacement's) removed
+/// first, so the database at `db` is never missing and never read with another file's WAL.
+fn restore_copy(db: &Path, kept: &Path) -> Result<()> {
+    // Cut short before the rename: the database is still the kept file (a rename between two names of
+    // one file does nothing, and would leave the copy behind).
+    if same_file(db, kept) {
+        return Ok(());
+    }
+    let tmp = private_file(db, "rollback")?;
+    let put = (|| {
+        remove_if_there(&tmp)?;
+        if fs::hard_link(kept, &tmp).is_err() {
+            fs::copy(kept, &tmp).with_context(|| format!("copying {}", kept.display()))?;
+        }
+        fsync_file(&tmp)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            remove_if_there(&sibling(db, suffix))?;
+        }
+        fs::rename(&tmp, db).with_context(|| format!("naming {}", db.display()))?;
+        sync_dir(&dir_of(db))
+    })();
+    if put.is_err() {
+        remove_if_there(&tmp).ok();
+    }
+    put
+}
+
+/// Put the validated database `staged` in place as `db`, whose lock the caller holds (the module's
+/// documentation): `db` is never absent from its path. A database there already (`replace`) has its WAL
+/// folded in, a checkpoint that cannot finish stopping the install, and a rollback copy made beside it
+/// while it stays in place; then `staged` is renamed over it and checked. Any failure after the copy
+/// exists puts it back. The caller opens the result, then commits or rolls back.
+pub(crate) fn install(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -> Result<Installed> {
+    check_interrupted(db)?;
+    let (_, want) = file_sha256(staged)?;
+    let dir = dir_of(db);
+    if !replace {
+        let placed = (|| {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                ensure!(!sibling(db, suffix).exists(), "{} has a {suffix} file left beside it", db.display());
+            }
+            fs::rename(staged, db).with_context(|| format!("naming {}", db.display()))?;
+            sync_dir(&dir)?;
+            let (_, got) = file_sha256(db)?;
+            ensure!(got == want, "the installed database differs from the one checked");
+            check(db, key)?;
+            Ok(())
+        })();
+        let installed = Installed { db: db.to_owned(), kept: None };
+        if let Err(e) = placed {
+            installed.roll_back();
+            return Err(e.context("the import was rolled back: nothing is left in its place"));
+        }
+        return Ok(installed);
+    }
+    {
+        let old = open_keyed(db, key, read_write())
+            .context("the database to replace does not open with this key: nothing was changed")?;
+        checkpoint_checked(&old).context("folding in the WAL of the database to replace: nothing was changed")?;
+    }
+    fsync_file(db)?;
+    let stamp = jiff::Timestamp::now().as_second();
+    let mut nonce = [0u8; 4];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    let kept = sibling(db, &format!(".replaced-{stamp}-{}", hex::encode(nonce)));
+    ensure!(!kept.exists(), "{} exists already", kept.display());
+    // The rollback copy, made while the database stays where it is: a second name for the same file (a
+    // rename over the database leaves that file as it was), or a copy where links cannot be made.
+    if fs::hard_link(db, &kept).is_err() {
+        let copied = fs::copy(db, &kept).map(drop).map_err(anyhow::Error::from).and_then(|()| fsync_file(&kept));
+        if let Err(e) = copied {
+            remove_if_there(&kept).ok();
+            return Err(e.context("making the rollback copy: nothing was changed"));
+        }
+    }
+    fsync_file(&kept)?;
+    sync_dir(&dir)?;
+    let sentinel = import_sentinel(db);
+    let note = json!({ "rollback": kept.display().to_string(), "at": jiff::Timestamp::now().to_string() });
+    if let Err(e) = write_durably(&sentinel, note.to_string().as_bytes()) {
+        remove_if_there(&kept).ok();
+        return Err(e.context("noting the import: nothing was changed"));
+    }
+    let installed = Installed { db: db.to_owned(), kept: Some((kept, sentinel)) };
+    let placed = (|| {
+        #[cfg(test)]
+        if tests::FAIL_INSTALL_RENAME.with(|f| f.replace(false)) {
+            bail!("the rename into place failed (test)");
+        }
+        // The WAL was emptied by the checkpoint: its files go, and nothing else may be beside it.
+        let wal = sibling(db, "-wal");
+        if let Ok(meta) = fs::metadata(&wal) {
+            ensure!(meta.len() == 0, "{} still has frames in its WAL", db.display());
+            remove_if_there(&wal)?;
+        }
+        remove_if_there(&sibling(db, "-shm"))?;
+        ensure!(!sibling(db, "-journal").exists(), "{} has a -journal file left beside it", db.display());
+        // One atomic rename: the database is the old one or the new one, never missing.
+        fs::rename(staged, db).with_context(|| format!("naming {}", db.display()))?;
+        sync_dir(&dir)?;
+        #[cfg(test)]
+        if tests::FAIL_INSTALL_CHECK.with(|f| f.replace(false)) {
+            bail!("the installed database failed its check (test)");
+        }
+        let (_, got) = file_sha256(db)?;
+        ensure!(got == want, "the installed database differs from the one checked");
+        check(db, key)?;
+        Ok(())
+    })();
+    if let Err(e) = placed {
+        installed.roll_back();
+        return Err(e.context("the import was rolled back: the database there before is in place again"));
+    }
+    Ok(installed)
+}
+
+/// Put the snapshot `input` in place as the database at `db`, encrypted with `key` (the module's
+/// documentation). No core may have `db` open. A database with data there already is only replaced with
+/// `force`, and kept beside it as a rollback copy.
+pub fn import(input: &Path, db: &Path, key: &[u8; 32], options: ImportOptions) -> Result<SnapshotInfo> {
+    ensure!(input.is_file(), "there is no snapshot at {}", input.display());
+    let size = input.metadata()?.len();
+    ensure!(
+        size <= options.max_bytes,
+        "the snapshot is {size} bytes, more than the {} an import takes (--max-import-bytes)",
+        options.max_bytes
+    );
+    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let lock = DbLock::take(db)?;
+    check_interrupted(db)?;
+    let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
+    if has_data && !options.force {
+        bail!("{} has data already: pass --force to replace it (it is kept beside it)", db.display());
+    }
+    // The staged copy, room for a re-encryption and a WAL on top of it, and a rollback copy of the
+    // database replaced where it cannot be linked.
+    if let Some(free) = available_bytes(&dir_of(db)) {
+        let old = if has_data { db.metadata().map_or(0, |m| m.len()) } else { 0 };
+        let need = size.saturating_mul(2).saturating_add(old).saturating_add(64 * 1024 * 1024);
+        ensure!(free >= need, "{} has {free} bytes free; this import needs {need}", dir_of(db).display());
+    }
+    let staged = private_file(db, "importing")?;
+    struct Placed {
+        format: u32,
+        attachments: u64,
+        attachment_bytes: u64,
+        rebound: Option<Rebound>,
+        installed: Installed,
+    }
+    let placed = (|| -> Result<Placed> {
+        let (format, _) = stage(input, &staged, options.max_bytes)?;
+        let from = options.snapshot_key.unwrap_or(key);
+        check(&staged, from).context("the snapshot does not open with the key given for it")?;
+        if from != key {
+            rekey(&staged, from, key)?;
+            check(&staged, key)?;
+        }
+        let (attachments, attachment_bytes, rebound) =
+            prepare(&staged, key, format, &Pointers::None, options.rebind.as_ref())?;
+        let installed = install(db, &staged, key, has_data)?;
+        Ok(Placed { format, attachments, attachment_bytes, rebound, installed })
+    })();
+    remove_with_sidecars(&staged);
+    let Placed { format, attachments, attachment_bytes, rebound, installed } = placed?;
+    // The core's own open, under the lock held all along: its migrations run, and it reads every table.
+    let opened = Store::open_locked(lock, db, key).map(drop).and_then(|()| check(db, key));
+    let mut info = match opened {
+        Ok(info) => info,
+        Err(e) => {
+            installed.roll_back();
+            return Err(e.context("the imported database does not open as a workspace; the import was rolled back"));
+        }
+    };
+    let replaced = installed.commit()?;
+    info.path = db.to_owned();
+    info.format = format;
+    info.attachments = attachments;
+    info.attachment_bytes = attachment_bytes;
+    info.replaced = replaced;
+    info.rebound = rebound;
+    Ok(info)
+}
+
+// ----- Owner rebind -----
+
+/// `--rebind-owner FROM:TO`: the sign-in the owner had (`FROM`, or `auto` for the only one there is, or
+/// the only one that owns a workspace) and the one they have on the new host (`TO`: `token|<id>`,
+/// `workos|<user id>`, or `local` for this database's own desktop sign-in, `local|<device>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rebind {
+    pub from: Option<String>,
+    pub to: String,
+}
+
+impl std::str::FromStr for Rebind {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Rebind> {
+        let (from, to) = s.split_once(':').context("--rebind-owner takes FROM:TO (FROM may be auto)")?;
+        let from = from.trim();
+        let to = to.trim();
+        let valid = |t: &str| {
+            t == "local"
+                || t.split_once('|').is_some_and(|(issuer, subject)| {
+                    matches!(issuer, "local" | "token" | "workos")
+                        && (1..=256).contains(&subject.len())
+                        && subject.bytes().all(|b| b.is_ascii_graphic() && b != b'|')
+                })
+        };
+        ensure!(valid(to), "--rebind-owner's TO must be local, token|ID, workos|ID or local|DEVICE, not {to:?}");
+        let from = (from != "auto").then(|| from.to_owned());
+        if let Some(f) = &from {
+            ensure!(f != "local" && valid(f), "--rebind-owner's FROM must be auto or a sign-in, not {f:?}");
+        }
+        Ok(Rebind { from, to: to.to_owned() })
+    }
+}
+
+/// What a rebind did.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Rebound {
+    pub from: String,
+    pub to: String,
+    pub user_id: String,
+    pub workspaces: u64,
+}
+
+/// Give the person `rebind.from` signs in as to `rebind.to` instead, in `store`: `to` is bound to them
+/// (`deviceSignIns`, how a core finds who a sign-in is), their `tokenIdentifier` is set to it, and `from`
+/// no longer signs anyone in here. Refused when `to` already signs in someone else, or another person's
+/// row already carries it.
+pub fn rebind_owner(store: &Store, rebind: &Rebind) -> Result<Rebound> {
+    let to = if rebind.to == "local" { format!("local|{}", store.device()) } else { rebind.to.clone() };
+    store.write(|w| {
+        let bindings: Vec<(String, String, String)> = {
+            let mut stmt = w.conn().prepare(&format!(
+                "select id, doc ->> '$.tokenIdentifier', doc ->> '$.userId' from {} order by created",
+                Table::DeviceSignIns.name()
+            ))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<krnl_store::rusqlite::Result<_>>()?
+        };
+        let owns = |user: &str| -> Result<u64> {
+            Ok(w.conn().query_row(
+                &format!(
+                    "select count(*) from {} where doc ->> '$.userId' = ?1 and doc ->> '$.role' = 'owner'
+                     and coalesce(doc ->> '$.removed', 0) not in (1, 'true')",
+                    Table::Members.name()
+                ),
+                [user],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        };
+        let from = match &rebind.from {
+            Some(from) => bindings
+                .iter()
+                .find(|(_, t, _)| t == from)
+                .cloned()
+                .with_context(|| format!("nobody signs in as {from} in this workspace"))?,
+            None => {
+                let mut owners = Vec::new();
+                for b in &bindings {
+                    if owns(&b.2)? > 0 {
+                        owners.push(b.clone());
+                    }
+                }
+                let candidates = if bindings.len() == 1 { bindings.clone() } else { owners };
+                match candidates.as_slice() {
+                    [one] => one.clone(),
+                    [] => bail!("no sign-in owns a workspace here: name the one to move, --rebind-owner FROM:TO"),
+                    many => bail!(
+                        "more than one sign-in could be the owner ({}): name one, --rebind-owner FROM:TO",
+                        many.iter().map(|b| b.1.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
+                }
+            }
+        };
+        let (row_id, from_token, user_id) = from;
+        let workspaces = owns(&user_id)?;
+        if from_token == to {
+            return Ok(Rebound { from: from_token, to, user_id, workspaces });
+        }
+        if let Some((_, _, other)) = bindings.iter().find(|(_, t, _)| *t == to) {
+            ensure!(*other == user_id, "{to} already signs in another person here: nothing was changed");
+        }
+        let taken: Option<String> = w
+            .conn()
+            .query_row(
+                &format!(
+                    "select id from {} where doc ->> '$.tokenIdentifier' = ?1 and id != ?2 limit 1",
+                    Table::Users.name()
+                ),
+                params![to, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(taken.is_none(), "another person here already carries {to}: nothing was changed");
+        ensure!(w.get(Table::Users, &user_id)?.is_some(), "the owner's account is missing from this workspace");
+        w.delete(Table::DeviceSignIns, &row_id)?;
+        sign_in::bind(w, &to, &user_id, sign_in::Via::Import)?;
+        w.patch(Table::Users, &user_id, crate::functions::fields(json!({ "tokenIdentifier": to })))?;
+        Ok(Rebound { from: from_token, to, user_id, workspaces })
+    })
+}
+
+/// Who signs in to the database at `db`, for `krnl-serve auth` (no core may have it open).
+pub fn sign_ins(db: &Path, key: &[u8; 32]) -> Result<Value> {
+    let store = Store::open(db, key)?;
+    store.read(|r| {
+        let mut stmt = r.conn().prepare(&format!(
+            "select doc ->> '$.tokenIdentifier', doc ->> '$.userId', doc ->> '$.via' from {} order by created",
+            Table::DeviceSignIns.name()
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok(json!({ "tokenIdentifier": r.get::<_, String>(0)?, "userId": r.get::<_, String>(1)?, "via": r.get::<_, Option<String>>(2)? }))
+        })?;
+        Ok(Value::Array(rows.collect::<krnl_store::rusqlite::Result<_>>()?))
+    })
+}
+
+#[cfg(test)]
+mod tests;

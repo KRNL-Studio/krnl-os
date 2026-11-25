@@ -12,7 +12,7 @@ use crate::functions::mcp_oauth::principal_with;
 use crate::rpc::Ctx;
 
 // TS: agentApi.ts:3154 REMOTE_READ_ACTIONS
-const REMOTE_READ_ACTIONS: [&str; 19] = [
+const REMOTE_READ_ACTIONS: [&str; 23] = [
     "knowledge_search",
     "knowledge_fetch",
     "docs_page",
@@ -32,10 +32,14 @@ const REMOTE_READ_ACTIONS: [&str; 19] = [
     "db_schema",
     "db_query",
     "db_row_page",
+    "ui_page_get",
+    "ui_page_list",
+    "ui_widget_get",
+    "ui_widget_list",
 ];
 
 // TS: agentApi.ts:3155 REMOTE_WRITE_ACTIONS
-const REMOTE_WRITE_ACTIONS: [&str; 11] = [
+const REMOTE_WRITE_ACTIONS: [&str; 15] = [
     "doc_metadata",
     "doc_move",
     "db_create",
@@ -47,6 +51,10 @@ const REMOTE_WRITE_ACTIONS: [&str; 11] = [
     "board_create",
     "board_add",
     "board_edit",
+    "ui_page_create",
+    "ui_page_update",
+    "ui_widget_save",
+    "template_install",
 ];
 
 fn forbidden(message: &str) -> AppError {

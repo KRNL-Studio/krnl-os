@@ -6,6 +6,9 @@
 // last 40 seconds. Nothing is stored, so presence costs no database writes at all. Each message
 // carries the sender's pass, and one whose pass does not name its sender is ignored
 // (shared/presence.ts), so nobody can say someone else is here.
+//
+// Presence belongs to the open home: its channel is on that home's client, and switching homes opens a new
+// client and remounts the app (src/homes/HomesRoot.tsx), so nobody heard in one home is shown in another.
 import { useEffect, useRef, useState } from 'react';
 import { REALTIME_SUBSCRIBE_STATES } from '@supabase/realtime-js';
 import { api } from '../../convex/_generated/api';
@@ -88,7 +91,7 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
     const leaving = () => {
       bye();
       const p = pass.current?.pass;
-      if (p) postBye(rt, channel, { userId: memberId, tab: TAB, pass: p });
+      if (p) postBye(rt, channel, { userId: memberId, tab: TAB, pass: p }, client.transport);
     };
     window.addEventListener('pagehide', leaving);
     return () => {

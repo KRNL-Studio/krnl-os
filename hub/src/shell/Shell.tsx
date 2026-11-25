@@ -78,6 +78,8 @@ import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
 import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
+import { HomeSwitcher } from '@/homes/HomeSwitcher';
+import { useDockSwitcher, useHomesContext } from '@/homes/context';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
 
@@ -88,10 +90,14 @@ export function Shell() {
   const navigate = useNavigate();
   const { pathname, search, hash } = useLocation();
   const activeWorkspace = data?.workspace._id;
+  const homeId = useHomesContext()?.home.id;
+  // A workspace's sidebar holds the switcher, even while a narrow window has the sidebar closed: no second one
+  // floats over the page (src/homes/HomesRoot.tsx).
+  useDockSwitcher(!!homeId);
 
   useEffect(() => {
-    if (activeWorkspace) rememberDesktopPlace(pathname + search + hash);
-  }, [activeWorkspace, pathname, search, hash]);
+    if (activeWorkspace) rememberDesktopPlace(pathname + search + hash, homeId);
+  }, [activeWorkspace, pathname, search, hash, homeId]);
 
   useEffect(() => {
     if (data) void visit({ workspaceId: data.workspace._id }).catch(() => {});
@@ -190,6 +196,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
   return (
     <Sidebar variant="inset" collapsible="offcanvas" aria-label="Workspace navigation">
       <SidebarHeader className="max-md:gap-1.5 max-md:px-2 max-md:pt-2 max-md:pb-1">
+        <HomeSwitcher />
         <div className="flex items-center gap-1">
           <WorkspaceSwitcher data={data} />
           {isMobile && (

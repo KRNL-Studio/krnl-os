@@ -30,7 +30,9 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
     let active = true;
     let sequence = 0;
     const uploaded = (event: Event) => {
-      if ((event as CustomEvent<{ docId: string }>).detail?.docId !== docId) return;
+      const detail = (event as CustomEvent<{ docId: string; homeId: string }>).detail;
+      // Another home's upload, even of a page with the same id, is not this page's.
+      if (detail?.docId !== docId || detail.homeId !== backend.homeId) return;
       const request = ++sequence;
       void backend
         .query(api.filesAccess.list, { docId })

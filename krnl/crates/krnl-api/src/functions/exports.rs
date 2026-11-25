@@ -296,9 +296,21 @@ fn file_links(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         .collect::<Vec<_>>();
     workspace_reply(me, Value::Array(out))
 }
+/// A personal export reaches every workspace the account is in: a sign-in limited to one workspace
+/// (remote_auth.rs `workspace_scope`) may export only that workspace (`workspacePage`), never the account.
+fn not_scoped(ctx: &Ctx) -> AppResult<()> {
+    if crate::access::workspace_scope(ctx).is_some() {
+        return Err(AppError::app(
+            "forbidden",
+            "This sign-in is limited to one workspace: export that workspace instead of the whole account",
+        ));
+    }
+    Ok(())
+}
 // TS: hub/convex/exports.ts:226 personalPlan.
 fn personal_plan(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     no_args(a)?;
+    not_scoped(ctx)?;
     let user = require_user(ctx, r)?;
     let value = plan_of(true, user.get("name"), user.get("name"));
     personal_reply(user, value)
@@ -320,6 +332,7 @@ struct PersonalArgs {
 // TS: hub/convex/exports.ts:246 personalPage.
 fn personal_page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let PersonalArgs { table, cursor, stage_messages } = args(a)?;
+    not_scoped(ctx)?;
     let user = require_user(ctx, r)?;
     let table = table_in(true, &table)?;
     if let Some(t) = export_map::native(table).filter(|t| history::HISTORY_EXPORT.contains(t)) {

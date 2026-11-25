@@ -50,8 +50,9 @@ ring = "0.17"
 aes-gcm = "0.11"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-# Existing locked dependency; native proof needs a clock that includes system sleep.
-nix = { version = "=0.31.3", default-features = false, features = ["time"] }
+# Existing locked dependency: native proof needs a clock that includes system sleep ("time"), and a
+# snapshot import checks the free space beside the database first (statvfs, "fs").
+nix = { version = "=0.31.3", default-features = false, features = ["time", "fs"] }
 
 [features]
 # Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).

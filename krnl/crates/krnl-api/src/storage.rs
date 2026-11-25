@@ -2,9 +2,10 @@
 //! (hub/server/files.ts, blobs.ts). The bytes are written in the same store transaction as their
 //! `_storage` row, so they commit or roll back together, and stay inside the encrypted database.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -30,6 +31,7 @@ use subtle::ConstantTimeEq;
 use crate::functions::fields;
 use crate::functions::files_access::{attachment_name, authorize};
 use crate::functions::js::js_trim;
+use crate::storage_s3::{self, S3Client};
 use crate::{App, Identity};
 
 // TS: hub/server/files.ts:12-21; hub/server/blobs.ts:16-20,239
@@ -226,13 +228,41 @@ pub fn upload_url(app: &App, grant: &UploadGrant) -> String {
     format!("{}/api/storage/upload?{query}", public_origin(app))
 }
 
-// TS: hub/server/files.ts:28 publicOrigin. The native storage routes are loopback only.
+// TS: hub/server/files.ts:28 publicOrigin. The origin this core's file links are made for and recognized
+// by: the one it was told it is reached at (krnl-serve `--public-origin`), else, on a core for one person,
+// its own loopback address. A hosted core with no public origin makes same-origin links (`/api/...`),
+// which the browser it serves resolves against the address it used; it never names 127.0.0.1.
 pub(crate) fn file_origin(app: &App) -> url::Url {
-    url::Url::parse(&public_origin(app)).expect("the configured loopback origin has a valid port")
+    match app.public_origin.get() {
+        Some(origin) => origin.clone(),
+        None => url::Url::parse(&loopback_origin(app)).expect("the loopback origin has a valid port"),
+    }
 }
 
+/// What a file link starts with (`public_origin` + `/api/storage/...`): see `file_origin`.
 pub(crate) fn public_origin(app: &App) -> String {
+    match app.public_origin.get() {
+        Some(origin) => origin.origin().ascii_serialization(),
+        None if app.remote_auth.is_remote() => String::new(),
+        None => loopback_origin(app),
+    }
+}
+
+fn loopback_origin(app: &App) -> String {
     format!("http://127.0.0.1:{}", app.port.get().copied().unwrap_or(0))
+}
+
+/// Checks a `--public-origin`: `http(s)://host[:port]`, with no path, query, fragment or user info.
+pub fn parse_public_origin(text: &str) -> Result<url::Url> {
+    let url = url::Url::parse(text.trim()).with_context(|| format!("--public-origin {text:?} is not a URL"))?;
+    ensure!(matches!(url.scheme(), "http" | "https"), "--public-origin must be http:// or https://");
+    ensure!(url.host_str().is_some_and(|h| !h.is_empty()), "--public-origin has no host");
+    ensure!(url.username().is_empty() && url.password().is_none(), "--public-origin may not carry user info");
+    ensure!(
+        url.path() == "/" && url.query().is_none() && url.fragment().is_none() && !text.trim().ends_with("/#"),
+        "--public-origin must be scheme://host[:port], with no path, query or fragment"
+    );
+    Ok(url)
 }
 
 // TS: hub/server/files.ts:65
@@ -318,10 +348,11 @@ pub fn get_metadata(r: &Read, storage_id: &str) -> Result<Option<Metadata>> {
     }))
 }
 
-// TS: hub/server/files.ts:106
+// TS: hub/server/files.ts:106. Bytes offloaded to an object store are noted for deletion there, in this
+// same write, once no other stored file shares their object (`forget_remote`).
 fn drop_bytes(w: &Write, key: &str) -> Result<()> {
     w.conn().execute("delete from fileChunks where id = ?1", [key])?;
-    Ok(())
+    forget_remote(w, key)
 }
 
 // TS: hub/server/engine/runtime.ts:1548
@@ -363,6 +394,9 @@ fn copy(w: &Write, key: &str) -> Result<String> {
         "insert into fileChunks (id, n, bytes) select ?1, n, bytes from fileChunks where id = ?2",
         params![path, key],
     )? == 0
+        // Offloaded bytes are not copied: the copy shares their object, which stays until the last
+        // stored file naming it is removed.
+        && !share_remote(w, key, &path)?
     {
         return Err(missing_copy_source().into());
     }
@@ -408,9 +442,7 @@ pub(crate) fn copy_stored_files(
     let total = sources.iter().map(size).fold(0_u64, u64::saturating_add);
     reserve_storage(w, app, workspace_id, total, "", limits)?;
     for row in &sources {
-        let has_bytes: bool =
-            w.conn().query_row("select exists(select 1 from fileChunks where id = ?1)", [key(row)], |r| r.get(0))?;
-        if !has_bytes {
+        if !has_bytes(w, &key(row))? {
             return Err(missing_copy_source().into());
         }
     }
@@ -624,6 +656,12 @@ pub fn read_range(r: &Read, key: &str, size: u64, start: u64, end: u64) -> Resul
             })
             .optional()?;
         let Some(part) = part.filter(|p| !p.is_empty()) else {
+            // Moved to the object store since: the rest is read from there.
+            if let Some(remote) = remote_object(r, key)? {
+                let client = storage_s3::client_for(r.conn().path().map(std::path::Path::new), &remote.bucket)?;
+                out.extend(client.get_range_of(&remote.object, offset, end, Some(size))?);
+                return Ok(out);
+            }
             return Err(AppError::app("not_found", "File removed during download").into());
         };
         offset += part.len() as u64;
@@ -918,6 +956,8 @@ fn quoted_name(name: &str) -> String {
 struct Download {
     authorized: crate::functions::files_access::Authorized,
     store: String,
+    /// The bucket a legacy row (`store: "r2"`) names, if it names one.
+    bucket: Option<String>,
     key: String,
     size: u64,
 }
@@ -984,6 +1024,7 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
                 Ok(row.map(|d| Download {
                     authorized,
                     store: if d.get("store").and_then(Value::as_str) == Some("r2") { "r2" } else { "postgres" }.into(),
+                    bucket: d.get("bucket").and_then(Value::as_str).map(str::to_owned),
                     key: d.get("key").and_then(Value::as_str).unwrap_or(&path).to_owned(),
                     size: d.get("size").and_then(Value::as_u64).unwrap_or(0),
                 }))
@@ -1007,10 +1048,38 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         return answer;
     }
-    if file.store == "r2" {
-        // TS: hub/server/blobs.ts:216, the only store this device has is its own database.
-        return file_error(AppError::app("unavailable", "File storage on R2 is not configured").into());
-    }
+    // Where the bytes are: this store's own chunks, an object the offloader moved them to, or (for a row
+    // made by today's hosted backend, `store: "r2"`) the object its key names, only in a bucket it is
+    // bound to (its own `bucket`, or `KRNL_S3_LEGACY_BUCKET`) and inside this core's prefix.
+    let located = if file.store == "r2" {
+        match app.blobs.get() {
+            Some(client) => match client.legacy_object(file.bucket.as_deref(), &file.key) {
+                Ok(object) => Ok(Some(Remote { bucket: client.config.bucket.clone(), object })),
+                Err(e) => {
+                    tracing::warn!("[blobs] a legacy stored file is not read: {e:#}");
+                    return file_error(
+                        AppError::app(
+                            "unavailable",
+                            "This file's bytes are in an object store this core is not bound to",
+                        )
+                        .into(),
+                    );
+                }
+            },
+            // TS: hub/server/blobs.ts:216, the only store this device has is its own database.
+            None => return file_error(AppError::app("unavailable", "File storage on R2 is not configured").into()),
+        }
+    } else {
+        let (reader, key) = (app.clone(), file.key.clone());
+        tokio::task::spawn_blocking(move || reader.store.read(|r| located_remote(r, &key)))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r)
+    };
+    let remote = match located {
+        Ok(remote) => remote,
+        Err(e) => return file_error(e),
+    };
     let (start, end, partial) = match range {
         ByteRange::Part { start, end } => (start, end, true),
         _ => (0, size.saturating_sub(1), false),
@@ -1048,7 +1117,32 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
             Err(e) => return file_error(e.into()),
         }
     }
-    let body = if size == 0 { axum::body::Body::empty() } else { download_body(app, file.key, size, start, end) };
+    let body = match remote {
+        _ if size == 0 => axum::body::Body::empty(),
+        None => download_body(app, file.key, size, start, end),
+        Some(remote) => {
+            // This app's own client, and only for its own bucket.
+            let client = match app.blobs.get().filter(|c| c.config.bucket == remote.bucket) {
+                Some(client) => client.clone(),
+                None => {
+                    return file_error(
+                        AppError::app(
+                            "unavailable",
+                            "This file's bytes are in an object store this core is not configured for",
+                        )
+                        .into(),
+                    )
+                }
+            };
+            match client.stream_range(&remote.object, start, end, size).await {
+                Ok(body) => body,
+                Err(e) => {
+                    tracing::error!("[blobs] download from the object store failed: {e:#}");
+                    return file_error(e);
+                }
+            }
+        }
+    };
     let status = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     (status, headers, body).into_response()
 }
@@ -1359,9 +1453,543 @@ pub fn describe_sync_blob(r: &Read, id: &str) -> Result<(u64, [u8; 32])> {
     Ok((meta.size, digest))
 }
 
+// ----- Bytes in an object store (storage_s3.rs) -----
+//
+// Two local tables, made by the first offload pass, so a core that never offloads has neither:
+// `blobObjects`, where offloaded bytes are (one row per stored file's key; copies share an object), and
+// `blobDeletes`, objects no stored file names any more, deleted by the offloader once the write that
+// removed their last file has committed. Neither syncs: they say where this core keeps its own bytes.
+
+pub(crate) const REMOTE_TABLES: &str = "create table if not exists blobObjects (
+         key text primary key, bucket text not null, object text not null,
+         size integer not null, sha256 text not null, at integer not null
+     );
+     create index if not exists blobObjects_object on blobObjects (bucket, object);
+     create table if not exists blobDeletes (
+         bucket text not null, object text not null, at integer not null, primary key (bucket, object)
+     );
+     create table if not exists blobUploads (
+         bucket text not null, object text not null, at integer not null, upload_id text,
+         primary key (bucket, object)
+     );";
+
+/// `REMOTE_TABLES`, and the `upload_id` column a `blobUploads` made by an earlier build lacks.
+pub(crate) fn ensure_remote_tables(w: &Write) -> Result<()> {
+    w.conn().execute_batch(REMOTE_TABLES)?;
+    let has: bool = w.conn().query_row(
+        "select exists(select 1 from pragma_table_info('blobUploads') where name = 'upload_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has {
+        w.conn().execute_batch("alter table blobUploads add column upload_id text")?;
+    }
+    Ok(())
+}
+
+/// Where one stored file's offloaded bytes are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remote {
+    pub bucket: String,
+    pub object: String,
+}
+
+fn remote_tables(r: &Read) -> Result<bool> {
+    Ok(r.conn()
+        .prepare_cached("select exists(select 1 from sqlite_master where type = 'table' and name = 'blobObjects')")?
+        .query_row([], |row| row.get(0))?)
+}
+
+/// The object `key`'s bytes were offloaded to, if they were.
+pub fn remote_object(r: &Read, key: &str) -> Result<Option<Remote>> {
+    if !remote_tables(r)? {
+        return Ok(None);
+    }
+    Ok(r.conn()
+        .prepare_cached("select bucket, object from blobObjects where key = ?1")?
+        .query_row([key], |row| Ok(Remote { bucket: row.get(0)?, object: row.get(1)? }))
+        .optional()?)
+}
+
+/// The object to download `key` from, when its first chunk is not in the store.
+fn located_remote(r: &Read, key: &str) -> Result<Option<Remote>> {
+    let local: bool = r
+        .conn()
+        .prepare_cached("select exists(select 1 from fileChunks where id = ?1 and n = 0)")?
+        .query_row([key], |row| row.get(0))?;
+    if local {
+        return Ok(None);
+    }
+    remote_object(r, key)
+}
+
+/// Whether the bytes for `key` are kept anywhere: in the store or in the object store.
+pub(crate) fn has_bytes(r: &Read, key: &str) -> Result<bool> {
+    let local: bool = r
+        .conn()
+        .prepare_cached("select exists(select 1 from fileChunks where id = ?1)")?
+        .query_row([key], |row| row.get(0))?;
+    Ok(local || remote_object(r, key)?.is_some())
+}
+
+/// ` or exists (...)`, for a query that asks whether a file's bytes are kept: true too when the key that
+/// `key_sql` reads names offloaded bytes. Empty while nothing was ever offloaded.
+pub(crate) fn remote_bytes_sql(r: &Read, key_sql: &str) -> Result<String> {
+    Ok(if remote_tables(r)? {
+        format!(" or exists (select 1 from blobObjects b where b.key = {key_sql})")
+    } else {
+        String::new()
+    })
+}
+
+/// The size and SHA-256 (hex) the offloader read from `key`'s bytes before it moved them.
+pub(crate) fn remote_digest(r: &Read, key: &str) -> Result<Option<(u64, String)>> {
+    if !remote_tables(r)? {
+        return Ok(None);
+    }
+    Ok(r.conn()
+        .prepare_cached("select size, sha256 from blobObjects where key = ?1")?
+        .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?)
+}
+
+fn forget_remote(w: &Write, key: &str) -> Result<()> {
+    let Some(remote) = remote_object(w, key)? else { return Ok(()) };
+    w.conn().execute("delete from blobObjects where key = ?1", [key])?;
+    delete_if_unshared(w, &remote)
+}
+
+/// Note `remote` for deletion, in this write, unless a stored file still names it.
+fn delete_if_unshared(w: &Write, remote: &Remote) -> Result<()> {
+    let shared: bool = w
+        .conn()
+        .prepare_cached("select exists(select 1 from blobObjects where bucket = ?1 and object = ?2)")?
+        .query_row(params![remote.bucket, remote.object], |row| row.get(0))?;
+    if !shared {
+        w.conn().execute(
+            "insert or ignore into blobDeletes (bucket, object, at) values (?1, ?2, ?3)",
+            params![remote.bucket, remote.object, now_ms() as i64],
+        )?;
+    }
+    Ok(())
+}
+
+/// A copy of offloaded bytes: the new key names the same object. False when `key` was not offloaded.
+fn share_remote(w: &Write, key: &str, path: &str) -> Result<bool> {
+    if !remote_tables(w)? {
+        return Ok(false);
+    }
+    let copied = w.conn().execute(
+        "insert into blobObjects (key, bucket, object, size, sha256, at)
+         select ?2, bucket, object, size, sha256, ?3 from blobObjects where key = ?1",
+        params![key, path, now_ms() as i64],
+    )?;
+    Ok(copied == 1)
+}
+
+/// What one offload pass did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Offloaded {
+    /// Files whose bytes moved to the object store.
+    pub uploaded: usize,
+    /// Objects deleted from it.
+    pub deleted: usize,
+}
+
+/// When a file that failed to offload is tried again: after 5 s, then twice as long each time, up to an
+/// hour, so an object store that was down for a while is caught up with without a restart.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    attempts: u32,
+    next: std::time::Instant,
+}
+
+/// What the offloader keeps between passes: when each file that failed is tried again. Bounded: past
+/// `RETRY_LIMIT` files the one due soonest is forgotten, so it is simply tried on the next pass.
+#[derive(Default)]
+pub struct OffloadState {
+    retry: HashMap<String, Retry>,
+}
+
+const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+const RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const RETRY_LIMIT: usize = 4096;
+
+impl OffloadState {
+    fn waiting(&self, id: &str, now: std::time::Instant) -> bool {
+        self.retry.get(id).is_some_and(|r| r.next > now)
+    }
+
+    fn failed(&mut self, id: &str, now: std::time::Instant) {
+        if self.retry.len() >= RETRY_LIMIT && !self.retry.contains_key(id) {
+            if let Some(soonest) = self.retry.iter().min_by_key(|(_, r)| r.next).map(|(k, _)| k.clone()) {
+                self.retry.remove(&soonest);
+            }
+        }
+        let attempts = self.retry.get(id).map_or(0, |r| r.attempts) + 1;
+        let wait = RETRY_FIRST.saturating_mul(1 << attempts.saturating_sub(1).min(16)).min(RETRY_MOST);
+        self.retry.insert(id.to_owned(), Retry { attempts, next: now + wait });
+    }
+
+    /// How many times `id` has failed in a row, for tests and logs.
+    pub fn attempts(&self, id: &str) -> u32 {
+        self.retry.get(id).map_or(0, |r| r.attempts)
+    }
+
+    /// Make every waiting file due now (tests: a clock that moves on).
+    pub fn make_due(&mut self) {
+        let now = std::time::Instant::now();
+        for r in self.retry.values_mut() {
+            r.next = now;
+        }
+    }
+}
+
+/// The most files one pass offloads, and the most objects it deletes.
+const OFFLOAD_BATCH: i64 = 16;
+const DELETE_BATCH: i64 = 64;
+/// How often the offloader looks for work.
+const OFFLOAD_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long an object no stored file names is kept before it is deleted from the bucket. An encrypted
+/// backup of the database (backup.rs) names the objects its rows point at, so this must be longer than
+/// the oldest backup kept (`backup_interval × backup_retain`); krnl-serve refuses a shorter one.
+pub const DEFAULT_DELETE_GRACE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Start the offloader for an app with an object store. Only the first call starts one. It stops when
+/// the app shuts down (`App::begin_shutdown`), after the pass in progress.
+pub(crate) fn start_offloader(app: &Arc<App>) {
+    if app.blobs.get().is_none() || app.offloader_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let app2 = app.clone();
+    let task = tokio::spawn(async move {
+        let app = app2;
+        let mut state = Some(OffloadState::default());
+        while !app.shutdown.is_set() {
+            let worker = app.clone();
+            let mut held = state.take().unwrap_or_default();
+            let ran = tokio::task::spawn_blocking(move || {
+                // Counted until it ends, so a shutdown waits for it (shutdown.rs), and its writes need leave.
+                let _work = worker.shutdown.blocking_work();
+                let done = offload_pass(&worker, &mut held);
+                (held, done)
+            })
+            .await;
+            match ran {
+                Ok((held, done)) => {
+                    state = Some(held);
+                    match done {
+                        Ok(done) if done != Offloaded::default() => tracing::info!("[blobs] {done:?}"),
+                        Ok(_) => {}
+                        Err(e) => tracing::error!("[blobs] offload pass failed: {e:#}"),
+                    }
+                }
+                Err(e) => tracing::error!("[blobs] offload pass stopped: {e}"),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(OFFLOAD_EVERY) => {}
+                _ = app.offload_wake.notified() => {}
+                _ = app.shutdown.signaled() => {}
+            }
+        }
+        tracing::info!("[blobs] the offloader stopped");
+    });
+    app.shutdown.track(task);
+}
+
+/// A write the offloader makes, with leave from the shutdown (shutdown.rs `write_permit`): refused once
+/// the core is stopping, so nothing it does commits after the final checkpoint has begun.
+fn background_write<T>(app: &App, f: impl FnOnce(&Write) -> Result<T>) -> Result<T> {
+    let Some(_permit) = app.shutdown.write_permit() else {
+        bail!("the core is stopping: the offloader writes nothing more")
+    };
+    app.store.write(f)
+}
+
+/// Uploads whose `blobObjects` row never committed (the write after the upload failed, or the process
+/// stopped between the two): a multipart upload left open is aborted in the bucket, so its parts stop
+/// taking space, and an object is noted for deletion, unless a row names it after all. No upload is in
+/// flight when a pass starts, so every intent left is one of these. An abort that fails keeps its intent
+/// for the next pass.
+fn reconcile_uploads(app: &App, client: &S3Client) -> Result<usize> {
+    let left: Vec<(Remote, Option<String>)> = app.store.read(|r| {
+        let mut stmt = r.conn().prepare_cached("select bucket, object, upload_id from blobUploads order by at")?;
+        let rows = stmt.query_map([], |row| Ok((Remote { bucket: row.get(0)?, object: row.get(1)? }, row.get(2)?)))?;
+        Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
+    })?;
+    let mut orphans = 0;
+    for (remote, upload_id) in left {
+        if app.read_only() || app.shutdown.is_set() {
+            break;
+        }
+        if let Some(upload_id) = upload_id.as_deref() {
+            if remote.bucket != client.config.bucket {
+                tracing::warn!("[blobs] an abandoned upload is in a bucket this core is not configured for: forgotten");
+            } else if let Err(e) = client.abort_multipart(&remote.object, upload_id) {
+                tracing::warn!("[blobs] could not abort an abandoned multipart upload yet: {e:#}");
+                continue;
+            }
+        }
+        let orphan = background_write(app, |w| {
+            let recorded = object_referenced(w, &remote)?;
+            if !recorded {
+                delete_if_unshared(w, &remote)?;
+            }
+            // This record alone: the one for the upload just aborted (or none), never another's.
+            w.conn().execute(
+                "delete from blobUploads where bucket = ?1 and object = ?2 and upload_id is ?3",
+                params![remote.bucket, remote.object, upload_id],
+            )?;
+            Ok(!recorded)
+        })?;
+        orphans += usize::from(orphan);
+    }
+    Ok(orphans)
+}
+
+/// Whether the object a stored file named until `deleted_at` (ms) may be deleted from the bucket now,
+/// as the encrypted backups go (backup.rs): only once every verified backup kept in the bucket was made
+/// after `deleted_at` (so none of them names it) and no backup that started before it is still being
+/// made. The bucket's backups are listed whether or not this core makes backups now: ones an earlier
+/// run (or a schedule since turned off) left are restorable, and name what they name. A listing of the
+/// backups that cannot be made, or is too old, keeps it.
+fn backups_allow_delete(app: &App, client: &S3Client, deleted_at: i64) -> bool {
+    app.backup_gc.allow_delete(deleted_at, || crate::backup::oldest_verified_ms(client))
+}
+
+/// One pass of the offloader: note the objects of uploads that never committed, delete the objects no
+/// file names any more once they are older than the grace, then move committed files' bytes to the
+/// object store. Blocks; does nothing while the workspace is fenced, or with no object store.
+pub fn offload_pass(app: &App, state: &mut OffloadState) -> Result<Offloaded> {
+    let mut done = Offloaded::default();
+    let Some(client) = app.blobs.get() else { return Ok(done) };
+    if app.read_only() || app.shutdown.is_set() {
+        return Ok(done);
+    }
+    if !app.store.read(remote_tables)? || !app.store.read(upload_table)? || !app.store.read(upload_id_column)? {
+        background_write(app, ensure_remote_tables)?;
+    }
+    let orphans = reconcile_uploads(app, client)?;
+    if orphans > 0 {
+        tracing::warn!("[blobs] {orphans} uploaded objects were never recorded; they are deleted after the grace");
+    }
+
+    let grace_ms = app.blob_delete_grace().as_millis() as i64;
+    let before = now_ms() as i64 - grace_ms;
+    let deletes: Vec<(Remote, i64)> = app.store.read(|r| {
+        let mut stmt = r
+            .conn()
+            .prepare_cached("select bucket, object, at from blobDeletes where at <= ?2 order by at limit ?1")?;
+        let rows = stmt.query_map(params![DELETE_BATCH, before], |row| {
+            Ok((Remote { bucket: row.get(0)?, object: row.get(1)? }, row.get(2)?))
+        })?;
+        Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
+    })?;
+    for (remote, deleted_at) in deletes {
+        if app.read_only() || app.shutdown.is_set() {
+            return Ok(done);
+        }
+        // A backup kept from before the delete still names the object: kept until no backup does. Deletes
+        // are taken oldest first, so the rest of the batch waits too.
+        if !backups_allow_delete(app, client, deleted_at) {
+            break;
+        }
+        // An object a live row names again (a copy, or the same file offloaded once more) is not deleted.
+        let referenced = app.store.read(|r| object_referenced(r, &remote))?;
+        if !referenced {
+            if client.config.bucket != remote.bucket {
+                tracing::warn!("[blobs] an object to delete is in a bucket this core is not configured for: kept");
+                continue;
+            }
+            if let Err(e) = client.delete(&remote.object) {
+                tracing::warn!("[blobs] could not delete an object yet: {e:#}");
+                continue;
+            }
+            done.deleted += 1;
+        }
+        background_write(app, |w| {
+            w.conn().execute(
+                "delete from blobDeletes where bucket = ?1 and object = ?2",
+                params![remote.bucket, remote.object],
+            )?;
+            Ok(())
+        })?;
+    }
+
+    let now = std::time::Instant::now();
+    // Exclude files with an un-aborted multipart upload inside the SQL query before LIMIT so 16 blocked
+    // rows at the front cannot stall later offloads after a restart.
+    let object_prefix =
+        if client.config.prefix.is_empty() { String::new() } else { format!("{}/", client.config.prefix) };
+    let candidates: Vec<(String, String, u64)> = app.store.read(|r| {
+        let mut stmt = r.conn().prepare_cached(
+            "select d.id, coalesce(d.doc ->> '$.key', d.doc ->> '$.path'), coalesce(cast(d.doc ->> '$.size' as integer), 0)
+             from _storage d
+             where coalesce(d.doc ->> '$.store', '') != 'r2'
+             and exists (select 1 from fileChunks f where f.n = 0 and f.id = coalesce(d.doc ->> '$.key', d.doc ->> '$.path'))
+             and not exists (select 1 from blobObjects b where b.key = coalesce(d.doc ->> '$.key', d.doc ->> '$.path'))
+             and not exists (
+                 select 1 from blobUploads u
+                 where u.bucket = ?2 and u.object = ?3 || d.id and u.upload_id is not null
+             )
+             order by d.id limit ?1",
+        )?;
+        let waiting = state.retry.len().min(RETRY_LIMIT) as i64;
+        let rows = stmt.query_map(params![OFFLOAD_BATCH + waiting, client.config.bucket, object_prefix], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as u64))
+        })?;
+        Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
+    })?;
+    let candidates: Vec<_> =
+        candidates.into_iter().filter(|(id, _, _)| !state.waiting(id, now)).take(OFFLOAD_BATCH as usize).collect();
+    for (id, key, size) in candidates {
+        if app.read_only() || app.shutdown.is_set() {
+            break;
+        }
+        match offload_one(app, client, &id, &key, size) {
+            Ok(true) => {
+                state.retry.remove(&id);
+                done.uploaded += 1;
+            }
+            Ok(false) => {
+                state.retry.remove(&id);
+            }
+            Err(e) => {
+                state.failed(&id, std::time::Instant::now());
+                tracing::warn!(
+                    "[blobs] could not offload a stored file (attempt {}), kept in the store: {e:#}",
+                    state.attempts(&id)
+                );
+            }
+        }
+    }
+    Ok(done)
+}
+
+fn upload_id_column(r: &Read) -> Result<bool> {
+    Ok(r.conn()
+        .prepare_cached("select exists(select 1 from pragma_table_info('blobUploads') where name = 'upload_id')")?
+        .query_row([], |row| row.get(0))?)
+}
+
+fn upload_table(r: &Read) -> Result<bool> {
+    Ok(r.conn()
+        .prepare_cached("select exists(select 1 from sqlite_master where type = 'table' and name = 'blobUploads')")?
+        .query_row([], |row| row.get(0))?)
+}
+
+/// Whether a stored file's row still names `remote`.
+fn object_referenced(r: &Read, remote: &Remote) -> Result<bool> {
+    Ok(r.conn()
+        .prepare_cached("select exists(select 1 from blobObjects where bucket = ?1 and object = ?2)")?
+        .query_row(params![remote.bucket, remote.object], |row| row.get(0))?)
+}
+
+/// Move one stored file's bytes to `{prefix}/{storage_id}`. False when the file went or moved meanwhile.
+/// The upload is noted first (`blobUploads`), in a write of its own, and the note goes in the write that
+/// records the object: so an object whose record never commits is found and deleted later.
+fn offload_one(app: &App, client: &S3Client, id: &str, key: &str, size: u64) -> Result<bool> {
+    let object = client.object_key(id);
+    client.check_key(&object)?;
+    // The chunks must be the whole file, as `read_range` reads them.
+    let (chunks, total): (u64, u64) = app.store.read(|r| {
+        Ok(r.conn().query_row(
+            "select count(*), coalesce(sum(length(bytes)), 0) from fileChunks where id = ?1",
+            [key],
+            |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+        )?)
+    })?;
+    let expected_chunks = size.div_ceil(ATTACHMENT_CHUNK_BYTES as u64).max(1);
+    ensure!(chunks == expected_chunks && total == size, "its chunks do not add up to its size");
+    let remote = Remote { bucket: client.config.bucket.clone(), object };
+    // The intent, unless one naming a multipart upload not yet aborted is there: that one is kept, never
+    // overwritten (its id is how a later pass aborts it), and this offload waits for it.
+    background_write(app, |w| {
+        let open: bool = w.conn().query_row(
+            "select exists(select 1 from blobUploads where bucket = ?1 and object = ?2 and upload_id is not null)",
+            params![remote.bucket, remote.object],
+            |row| row.get(0),
+        )?;
+        ensure!(!open, "an earlier multipart upload of this file is not aborted yet: it is tried again later");
+        w.conn().execute(
+            "insert or replace into blobUploads (bucket, object, at) values (?1, ?2, ?3)",
+            params![remote.bucket, remote.object, now_ms() as i64],
+        )?;
+        Ok(())
+    })?;
+    let mut hash = Sha256::new();
+    if size <= client.config.multipart_threshold {
+        let bytes = if size == 0 { Vec::new() } else { app.store.read(|r| read_range(r, key, size, 0, size - 1))? };
+        hash.update(&bytes);
+        client.put(&remote.object, bytes::Bytes::from(bytes))?;
+    } else {
+        // The upload's id is kept with its intent the moment the store names it, so an upload a crash
+        // abandons is aborted by a later pass (`reconcile_uploads`) instead of keeping its parts forever.
+        // Only into this offload's own intent (no id yet): an id already noted is never replaced. Failing
+        // here aborts the upload just started (`put_multipart`).
+        let started = |upload_id: &str| {
+            background_write(app, |w| {
+                let noted = w.conn().execute(
+                    "update blobUploads set upload_id = ?3 where bucket = ?1 and object = ?2 and upload_id is null",
+                    params![remote.bucket, remote.object, upload_id],
+                )?;
+                ensure!(noted == 1, "this upload's intent is gone or names another upload");
+                Ok(())
+            })
+        };
+        client.put_multipart(&remote.object, size, started, |offset, length| {
+            let part = app.store.read(|r| read_range(r, key, size, offset, offset + length - 1))?;
+            hash.update(&part);
+            Ok(part)
+        })?;
+    }
+    let sha256 = hex::encode(hash.finalize());
+    #[cfg(test)]
+    if tests::FAIL_OFFLOAD_COMMIT.with(|f| f.replace(false)) {
+        bail!("the write recording the object failed (test)");
+    }
+    background_write(app, |w| {
+        w.conn().execute(
+            "delete from blobUploads where bucket = ?1 and object = ?2",
+            params![remote.bucket, remote.object],
+        )?;
+        let still: bool = w.conn().query_row(
+            "select exists(select 1 from _storage d where d.id = ?1 and coalesce(d.doc ->> '$.key', d.doc ->> '$.path') = ?2)",
+            params![id, key],
+            |row| row.get(0),
+        )?;
+        let local: bool =
+            w.conn().query_row("select exists(select 1 from fileChunks where id = ?1 and n = 0)", [key], |row| {
+                row.get(0)
+            })?;
+        if still && local && remote_object(w, key)?.is_none() {
+            w.conn().execute(
+                "insert into blobObjects (key, bucket, object, size, sha256, at) values (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![key, remote.bucket, remote.object, size as i64, sha256, now_ms() as i64],
+            )?;
+            w.conn().execute("delete from fileChunks where id = ?1", [key])?;
+            // An earlier delete of the same object, not yet made, must not remove it now.
+            w.conn().execute(
+                "delete from blobDeletes where bucket = ?1 and object = ?2",
+                params![remote.bucket, remote.object],
+            )?;
+            Ok(true)
+        } else {
+            // Removed (or moved) while it was uploading: its object is nobody's.
+            delete_if_unshared(w, &remote)?;
+            Ok(false)
+        }
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Makes the next offload on this thread fail after its upload, before its record commits.
+        pub(crate) static FAIL_OFFLOAD_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     struct TestApp {
         app: App,

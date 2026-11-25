@@ -1,0 +1,8 @@
+{
+  "name": "noise-vercel-marketing",
+  "from": "Vercel <hello@vercel.com>",
+  "subject": "Vercel Ship 2026: join us live",
+  "date": "2026-11-01",
+  "html": "<h1>Vercel Ship is back</h1><p>Register now for 20% off in-person tickets: $299.</p>",
+  "expect": null
+}
