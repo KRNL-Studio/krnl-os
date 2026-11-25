@@ -2,17 +2,53 @@ name: Hub CI
 
 on:
   pull_request:
+  schedule:
+    - cron: '47 18 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 # A new push to a pull request replaces its run still in progress.
 concurrency:
-  group: hub-ci-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: hub-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: [self-hosted, linux, x64, krnl-2604]
+    outputs:
+      app: ${{ steps.tests.outputs.app }}
+      legacy: ${{ steps.tests.outputs.legacy }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Choose the test groups
+        id: tests
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" != pull_request ]]; then
+            echo 'legacy=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Compare the PR merge commit to its base parent. Count both sides of a rename.
+          app=$(git diff --name-only --no-renames HEAD^1 HEAD -- hub/)
+          legacy_tests=()
+          while IFS= read -r test; do
+            legacy_tests+=("hub/$test")
+          done < hub/vitest.legacy-files.txt
+          legacy=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            hub/server/ hub/convex/ hub/shared/ hub/vitest.legacy-files.txt "${legacy_tests[@]}")
+          if [[ -n "$app" ]]; then echo 'app=true' >> "$GITHUB_OUTPUT"; fi
+          if [[ -n "$legacy" ]]; then echo 'legacy=true' >> "$GITHUB_OUTPUT"; fi
+
   check:
+    if: github.event_name == 'pull_request'
     runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
@@ -45,6 +81,8 @@ jobs:
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
+      - name: Check Vitest discovers every test file once
+        run: node scripts/check-vitest-files.mjs
       # The core's MCP server lists and checks calls against a copy of the kit's tool catalog
       # (krnl/crates/krnl-mcp/src/tools.json), so a change to atlas-tools.mjs must regenerate it.
       - name: The core's tool catalog matches the kit's
@@ -62,6 +100,7 @@ jobs:
         run: node scripts/smoke.mjs
 
   devmode-package:
+    if: github.event_name == 'pull_request'
     runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
@@ -78,6 +117,9 @@ jobs:
         run: npm run check
 
   test:
+    needs: changes
+    # Expand the matrix even when there are no tests to run, so every shard reports its check.
+    if: ${{ !cancelled() }}
     runs-on: [self-hosted, linux, x64, krnl-2604]
     # Split the suite by test file to keep each job bounded.
     strategy:
@@ -89,23 +131,40 @@ jobs:
       run:
         working-directory: hub
     env:
-      ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
+      RUN_TESTS: ${{ needs.changes.outputs.app == 'true' || needs.changes.outputs.legacy == 'true' }}
       # The runner's systemd scope tests run here (the runner user has a systemd user manager); this
       # makes a run where they would be skipped fail instead.
       ATLAS_REQUIRE_SCOPES: '1'
     steps:
-      - uses: actions/checkout@v4
-      - name: Start the guest's PostgreSQL 17
+      - name: Require a successful change check
+        if: needs.changes.result != 'success'
+        run: exit 1
         working-directory: .
-        run: bash .github/ci/postgres.sh start
+      - uses: actions/checkout@v4
+        if: env.RUN_TESTS == 'true'
       - uses: actions/setup-node@v4
+        if: env.RUN_TESTS == 'true'
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
-      - run: npx vitest run --shard=${{ matrix.shard }}/3
+        id: install
+        if: env.RUN_TESTS == 'true'
+      - name: Run app tests
+        if: needs.changes.outputs.app == 'true'
+        run: npx vitest run --project=app --shard=${{ matrix.shard }}/3
+      - name: Start the guest's PostgreSQL 17
+        id: postgres
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.legacy == 'true' }}
+        working-directory: .
+        run: bash .github/ci/postgres.sh start
+      - name: Run legacy backend tests
+        if: ${{ !cancelled() && steps.postgres.outcome == 'success' }}
+        run: npx vitest run --project=legacy --project=long-transactions --project=database-performance --shard=${{ matrix.shard }}/3
+        env:
+          ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
       - name: Stop PostgreSQL
-        if: always()
+        if: always() && steps.postgres.outcome != 'skipped'
         working-directory: .
         run: bash .github/ci/postgres.sh stop
