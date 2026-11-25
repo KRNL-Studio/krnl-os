@@ -1,8 +1,7 @@
-import { useState } from 'react';
 import { ArrowRight, Check } from 'lucide-react';
 import { legalShown } from '@/lib/legal';
 import { cn } from '@/lib/utils';
-import { PLANS, TRIAL_DAYS, priceFor, type Billing } from '../../../shared/pricing';
+import { PLANS, TRIAL_DAYS, priceFor } from '../../../shared/pricing';
 import { Reveal } from './motion';
 
 // Shown under the same rule as the legal pages: off in production until they go live.
@@ -17,19 +16,20 @@ export function PricingNavLink({ className }: { className?: string }) {
   );
 }
 
+const CODE_POINT = 'Choose what each code unlocks';
+
 const POINTS = {
-  solo: ['Every room: chat, issues, docs and boards', 'Agents on your own machines', 'Works on a laptop and a phone'],
-  team: ['Everything in Solo', 'Invite people and agents with a code', 'Choose what each code unlocks'],
+  solo: ['Every room: chat, issues, docs and boards', 'Agents on your own machines', 'Works on a laptop and a phone', CODE_POINT],
+  team: ['Everything in Solo', 'Invite people and agents with a code', CODE_POINT],
 } as const;
 
 const FAQ = [
   { q: 'Do you charge for AI usage?', a: 'No. Agents run on your own Claude or ChatGPT subscription, and KRNL OS never needs a model API key.' },
-  { q: 'What happens after the trial?', a: `After ${TRIAL_DAYS} days you choose a plan to keep going. You can cancel at any time and keep access until the end of the period you paid for.` },
+  { q: 'What happens after the trial?', a: 'You need a card to start the trial. Your first charge is when the trial ends unless you cancel before then. After your first payment, you can cancel at any time and keep access until the end of the period you paid for.' },
   { q: 'What does it cost in my currency?', a: 'Prices are in US dollars. Any sales tax, VAT or GST due where you live is added at checkout.' },
 ];
 
 export function Pricing() {
-  const [billing, setBilling] = useState<Billing>('monthly');
   if (!legalShown) return null;
   return (
     <section id="pricing" aria-labelledby="pricing-title" className="l-defer relative scroll-mt-16 px-4 py-16 sm:px-6 sm:py-28">
@@ -44,28 +44,9 @@ export function Pricing() {
           </p>
         </Reveal>
 
-        <div className="mt-8 flex justify-center sm:mt-12">
-          <div role="group" aria-label="Billing" className="inline-flex gap-1 rounded-full bg-[var(--white)] p-1 shadow-[0_0_0_1px_var(--ink-06)]">
-            {(['monthly', 'annual'] as const).map((b) => (
-              <button
-                key={b}
-                type="button"
-                aria-pressed={billing === b}
-                onClick={() => setBilling(b)}
-                className={cn(
-                  'h-9 rounded-full px-4 text-[14px] font-medium transition-colors',
-                  billing === b ? 'bg-[var(--ink)] text-[var(--white)]' : 'text-[var(--ink-60)] hover:text-[var(--ink)]',
-                )}
-              >
-                {b === 'monthly' ? 'Monthly' : 'Annual, 2 months free'}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <ul className="mx-auto mt-6 grid max-w-3xl gap-3 sm:mt-8 sm:grid-cols-2 sm:gap-4">
+        <ul className="mx-auto mt-8 grid max-w-3xl gap-3 sm:mt-12 sm:grid-cols-2 sm:gap-4">
           {PLANS.map((plan, i) => {
-            const { amount, unit } = priceFor(plan, billing);
+            const { amount, unit } = priceFor(plan);
             return (
               <Reveal as="li" key={plan.id} delay={i * 70} className="l-soft flex flex-col p-6 text-left sm:p-7">
                 <h3 className="font-display text-[22px] font-bold tracking-[-0.03em]">{plan.name}</h3>

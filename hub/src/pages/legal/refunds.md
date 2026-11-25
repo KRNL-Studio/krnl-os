@@ -19,7 +19,7 @@ Every plan starts with a 14-day free trial, so you can try KRNL OS before you pa
 ## Cancelling
 
 - Cancel at any time in Settings, or by writing to [team@krnl.studio](mailto:team@krnl.studio).
-- Cancelling stops the next renewal. You keep access until the end of the month or year you've paid for.
+- Cancelling stops the next renewal. You keep access until the end of the month you've paid for.
 - Your data stays yours. You can export it for 30 days after your plan ends.
 
 ## Refunds

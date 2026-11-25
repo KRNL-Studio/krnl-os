@@ -10,25 +10,23 @@ import { PLANS, TRIAL_DAYS, priceFor } from '../shared/pricing';
 const pricingPage = fs.readFileSync(path.resolve(import.meta.dirname, '../src/pages/legal/pricing.md'), 'utf8');
 
 describe('the price source', () => {
-  test('gives each plan its price for each billing period', () => {
+  test('gives each plan its monthly price', () => {
     const [solo, team] = PLANS;
-    expect(priceFor(solo, 'monthly')).toEqual({ amount: '$19', unit: 'a month' });
-    expect(priceFor(solo, 'annual')).toEqual({ amount: '$190', unit: 'a year' });
-    expect(priceFor(team, 'monthly')).toEqual({ amount: '$25', unit: 'per seat a month' });
-    expect(priceFor(team, 'annual')).toEqual({ amount: '$250', unit: 'per seat a year' });
+    expect(priceFor(solo)).toEqual({ amount: '$19', unit: 'a month' });
+    expect(priceFor(team)).toEqual({ amount: '$25', unit: 'per seat a month' });
   });
 
   test('the legal pricing page says the same as the source', () => {
     expect(pricingPage).toContain(`${TRIAL_DAYS}-day free trial`);
+    expect(pricingPage).toContain('Plans are billed monthly');
     for (const plan of PLANS) {
       const line = pricingPage.split('\n').find((l) => l.startsWith(`- **${plan.name},**`));
       expect(line, plan.name).toBeDefined();
-      expect(line).toContain(`$${plan.monthly} ${plan.perSeat ? 'per seat ' : ''}a month`);
-      // The annual figures are still written [confirm: $190] until Rohit confirms them.
-      expect(line).toMatch(new RegExp(`\\$${plan.annual}\\]? ${plan.perSeat ? 'per seat ' : ''}a year`));
+      const { amount, unit } = priceFor(plan);
+      expect(line).toContain(`${amount} ${unit}`);
     }
     // No price on the page that the source does not have.
-    const amounts = new Set(PLANS.flatMap((p) => [p.monthly, p.annual]).map((n) => `$${n}`));
+    const amounts = new Set(PLANS.map((plan) => priceFor(plan).amount));
     expect(pricingPage.match(/\$\d+/g)!.filter((a) => !amounts.has(a))).toEqual([]);
   });
 });
@@ -73,14 +71,16 @@ describe('the gate', () => {
     const shown = await render(true);
     expect(shown.host.querySelector('a[href="#pricing"]')?.textContent).toBe('Pricing');
     expect(shown.host.querySelector('#pricing')).not.toBeNull();
-    expect(shown.host.textContent).toContain('$19');
-    expect(shown.host.textContent).toContain('$25');
-
-    const annual = [...shown.host.querySelectorAll('button')].find((b) => b.textContent?.startsWith('Annual'))!;
-    await act(async () => annual.click());
-    expect(annual.getAttribute('aria-pressed')).toBe('true');
-    expect(shown.host.textContent).toContain('$190');
-    expect(shown.host.textContent).toContain('per seat a year');
+    const cards = [...shown.host.querySelectorAll('#pricing h3')];
+    expect(cards.map((heading) => heading.textContent)).toEqual(['Solo', 'Team']);
+    const soloCard = cards[0].closest('li');
+    const teamCard = cards[1].closest('li');
+    expect(soloCard?.textContent).toMatch(/\$19\s*a month/);
+    expect(teamCard?.textContent).toMatch(/\$25\s*per seat a month/);
+    for (const card of [soloCard, teamCard]) {
+      expect(card?.textContent).toContain('Choose what each code unlocks');
+    }
+    expect(shown.host.querySelector('#pricing button')).toBeNull();
     await shown.unmount();
   });
 });
