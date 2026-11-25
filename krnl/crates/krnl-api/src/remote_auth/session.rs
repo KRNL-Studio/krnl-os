@@ -834,6 +834,10 @@ pub(crate) async fn token(State(app): State<Arc<App>>, headers: HeaderMap) -> Re
             Err(e) => tracing::warn!("[auth] could not note a session's use: {e:#}"),
         }
     }
+    // Signed out while this request waited on WorkOS or the store: nothing more for it.
+    if sessions.by_hash(&id_hash).is_none() {
+        return signed_out(&app, &headers);
+    }
     let (access, exp) = sessions.access_token(&id_hash, session.good_until());
     let answer = json_answer(
         StatusCode::OK,

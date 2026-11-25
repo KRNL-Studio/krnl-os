@@ -1831,6 +1831,31 @@ async fn a_session_signed_out_while_it_refreshes_stays_signed_out() {
 }
 
 #[tokio::test]
+async fn a_session_signed_out_while_workos_asks_to_wait_stays_signed_out() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("refresh-429-sign-out"), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_9", now() + 30, "refresh_1", true)).await;
+    // WorkOS says to call again later, but only once the browser has signed out.
+    let (open, gate) = tokio::sync::oneshot::channel();
+    *fake.gate.lock().unwrap() = Some(gate);
+    fake.answer(429, json!({ "error": "rate_limit_exceeded" }));
+    let sign_out = async {
+        while fake.calls().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let (status, _, _) = raw(&app, Method::POST, "/api/auth/signout", &[("cookie", &jar), JSON], "{}").await;
+        open.send(()).unwrap();
+        status
+    };
+    let ((answered, _, body), signed_out) = tokio::join!(trade(&app, &jar), sign_out);
+    assert_eq!(signed_out, StatusCode::OK);
+    assert_eq!(answered, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(app.remote_auth.sessions.held(), 0);
+}
+
+#[tokio::test]
 async fn a_refresh_that_makes_a_session_last_longer_sends_its_cookie_again() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
