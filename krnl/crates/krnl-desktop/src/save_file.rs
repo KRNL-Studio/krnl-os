@@ -239,10 +239,21 @@ pub async fn save(
     let header = answer.headers().get(reqwest::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok());
     let name = safe_name(&header.and_then(disposition_name).unwrap_or_default());
     let (staging, mut file) = Staging::create(&folder).await.map_err(|_| NOT_WRITTEN)?;
+    let mut received: u64 = 0;
     while let Some(chunk) = answer.chunk().await.map_err(|_| NOT_READ)? {
         file.write_all(&chunk).await.map_err(|_| NOT_WRITTEN)?;
+        received += chunk.len() as u64;
     }
+    // Tokio's write_all can return before its last OS write finishes, and sync_all keeps that write's
+    // error for a later call. Flush first so a failed final write refuses the save, then check the size
+    // on disk, so a short file is never published as saved.
+    file.flush().await.map_err(|_| NOT_WRITTEN)?;
     file.sync_all().await.map_err(|_| NOT_WRITTEN)?;
+    let on_disk = file.metadata().await.map_err(|_| NOT_WRITTEN)?.len();
+    if on_disk != received {
+        tracing::warn!(on_disk, received, "a saved file is shorter than what the core sent");
+        return Err(NOT_WRITTEN.to_owned());
+    }
     drop(file);
     let from = staging.0.clone();
     let published = tokio::task::spawn_blocking(move || publish(&from, &folder, &name)).await;
