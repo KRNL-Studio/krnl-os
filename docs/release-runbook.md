@@ -47,7 +47,11 @@ Open **Actions → Desktop release → Run workflow → main** and **Actions →
 
 ### Mac runner
 
-The Mac jobs use the repository runner `krnl-mac` for release tags and manual rehearsals. Keep the Mac awake and Rohit logged in while the jobs run. Intel builds use the x86-64 Rust target and run under Rosetta. Signing and app checks use temporary keychains, and screenshots capture only the test app's window.
+The Mac jobs use the repository runner `krnl-mac` for release tags and manual rehearsals. Keep the Mac awake and Rohit logged in while the jobs run. Intel builds use the x86-64 Rust target and checks run under Rosetta. Signing uses a temporary keychain. The runner checks the DMG and both slices of the app. It skips launches and updater tests because installed apps use the login keychain. Run those checks on a disposable Mac or VM.
+
+A workflow in any branch can target this runner, which we accept because the repository is private and only Rohit, his cofounder and trusted agents that already run code on this Mac can push. Restrict access with a [runner group limited to trusted workflow refs](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) if the plan allows it.
+
+Use absolute paths to the runner's `rustup` and `cargo` directories for `RUSTUP_HOME` and `CARGO_HOME` in `~/actions-runner-krnl/.env`. Restart the service after editing that file. When the pinned Rust version changes and the runner is idle, list its toolchains with `rustup toolchain list` and uninstall versions that queued releases no longer need with `rustup toolchain uninstall <old-toolchain>`. Set both runner home variables for these commands.
 
 From Rohit's Mac account, start, check or stop the LaunchAgent with the matching command.
 
@@ -76,7 +80,14 @@ gh run download "$desktop_run" --repo "$source_repo" -n mac-packages-signed -D "
 gh run download "$desktop_run" --repo "$source_repo" -n linux-packages -D "$test_dir/linux"
 ```
 
-Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, the two Mac opens, all Linux installs/opens and both fixture update jobs. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If artifact upload reports a storage quota, check organisation **Billing and licensing → Usage**, free or raise Actions storage and wait for recalculation before retrying. If the repo or inputs change, rehearse the new candidate.
+Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, both Mac package checks, all Linux installs and opens, and the Linux fixture update job. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If artifact upload reports a storage quota, check organisation **Billing and licensing → Usage**, free or raise Actions storage and wait for recalculation before retrying. If the repo or inputs change, rehearse the new candidate.
+
+Before tagging, download the Mac updater fixture and run it from the source checkout on a disposable test Mac or VM with a clean login keychain.
+
+```sh
+gh run download "$desktop_run" --repo "$source_repo" -n update-test-mac -D "$test_dir/update-test-mac"
+CI=true UPDATE_TEST_CI_MAC=1 krnl/tools/update-test.sh run "$test_dir/update-test-mac"
+```
 
 ### Signed Mac checklist
 
@@ -165,7 +176,7 @@ for feed in app krnld; do
 done
 ```
 
-Expect `app-v0.1.0` as latest, two public releases and both feeds at `0.1.0`. Expect the Mac DMG and app archive, the Linux packages, the four krnld archives, their update signatures and the respective manifest. The live AppImage and Mac app jobs must update their fixture from `0.0.1` and relaunch on `0.1.0`. Prepare a disposable runner with an older test binary that pins the production feed and key, since this is the first public release. Use `krnld update --check` to see the offer and `krnld update` while idle to exercise verification and installation. Confirm `krnld version` says `krnld 0.1.0`. The hosted Node kit does not install the Rust runner; its separate smoke check is in step 2.
+Expect `app-v0.1.0` as latest, two public releases and both feeds at `0.1.0`. Expect the Mac DMG and app archive, the Linux packages, the four krnld archives, their update signatures and the respective manifest. The live AppImage job must update its fixture from `0.0.1` and relaunch on `0.1.0`. On a disposable Mac or VM with a clean login keychain, download `update-live-mac` from the tag run and verify the Mac update with `CI=true UPDATE_TEST_CI_MAC=1 krnl/tools/update-test.sh live "$test_dir/update-live-mac" "$version"`. Prepare a disposable runner with an older test binary that pins the production feed and key, since this is the first public release. Use `krnld update --check` to see the offer and `krnld update` while idle to exercise verification and installation. Confirm `krnld version` says `krnld 0.1.0`. The hosted Node kit does not install the Rust runner; its separate smoke check is in step 2.
 
 If a feed or asset still serves an older version, allow the publisher's ten-minute readback to finish. Check its log before retrying. If an already-offered artifact fails the live update or the signed app checks, withdraw the affected release.
 

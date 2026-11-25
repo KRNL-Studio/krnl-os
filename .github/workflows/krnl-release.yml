@@ -1,20 +1,17 @@
 name: Desktop release
 
 # Builds the desktop app's packages: a .deb and an AppImage for Linux, and one .dmg for Macs with
-# Apple silicon or Intel. Then it installs each package on a clean runner, opens the app on a new
-# database, waits for its window's first answer and keeps a picture of the window
-# (krnl/tools/smoke.mjs --installed). The Mac app and its .dmg are signed with the Developer ID and
-# notarised by Apple in a job of their own (apple, below), when this repository has the Developer ID's
-# secrets; without them they stay signed ad hoc. The update jobs check that an
-# installed app updates itself from a signed release and refuses one signed with another key
-# (krnl/tools/update-test.sh).
+# Apple silicon or Intel. The Linux jobs install and open each package on a clean runner, and test
+# updates (krnl/tools/smoke.mjs --installed and krnl/tools/update-test.sh). The Mac jobs verify the
+# .dmg and app, which are signed with the Developer ID and notarised when its secrets are available.
+# Run the Mac launch and update checks on a disposable Mac or VM (docs/release-runbook.md).
 #
 # Each build makes the update packages too (the .deb and the AppImage themselves, and the .app as a
 # .app.tar.gz), as a release needs them. Tauri makes those only when it can sign them, so a build
 # signs with a key made on its own runner and thrown away with it; that signature is never used.
 #
 # A tag app-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: once every package has been
-# built, opened and updated above, the sign job signs the three update packages with the release key
+# built and checked above, the sign job signs the three update packages with the release key
 # on a fresh runner where nothing of the build runs, and the publish job puts the packages, their
 # signatures and app.json on a release of that tag in the public repository KRNL-Studio/krnl-os-releases
 # (krnl/tools/release-assets.mjs, release-publish.sh), and app.json at `updates/app.json` on its main branch,
@@ -35,7 +32,6 @@ on:
       - 'krnl/crates/krnl-desktop/Cargo.toml'
       - 'krnl/crates/krnl-desktop/src/update.rs'
       - 'krnl/tools/smoke.mjs'
-      - 'krnl/tools/mac-test-keychain.sh'
       - 'krnl/tools/update-test.sh'
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-publish.sh'
@@ -230,6 +226,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check the runner's Rust homes
+        run: |
+          test "${RUSTUP_HOME:-}" = "$HOME/actions-runner-krnl/rustup"
+          test "${CARGO_HOME:-}" = "$HOME/actions-runner-krnl/cargo"
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -337,13 +337,23 @@ jobs:
           CERT: ${{ secrets.APPLE_CERTIFICATE }}
           CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
+          set -o pipefail
+          umask 077
           kc="$RUNNER_TEMP/developer-id.keychain-db"
-          security list-keychains -d user | sed -E 's/^ *"|" *$//g' > "$RUNNER_TEMP/keychain-search"
+          # Creating a keychain can add it to the search list. Save only a verified snapshot.
+          security default-keychain -d user > /dev/null
+          login="$HOME/Library/Keychains/login.keychain-db"
+          snapshot="$RUNNER_TEMP/keychain-search"
+          security list-keychains -d user | sed -E 's/^ *"|" *$//g' > "$snapshot.staging"
+          if [ ! -f "$login" ] || [ ! -s "$snapshot.staging" ] || ! grep -Fxq -- "$login" "$snapshot.staging"; then
+            echo "Could not save the keychain search list with the login keychain."
+            exit 1
+          fi
+          mv "$snapshot.staging" "$snapshot"
           kp=$(openssl rand -hex 24)
           security create-keychain -p "$kp" "$kc"
           security set-keychain-settings -lut 3600 "$kc"
           security unlock-keychain -p "$kp" "$kc"
-          umask 077
           printf %s "$CERT" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
           security import "$RUNNER_TEMP/developer-id.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
           rm -f "$RUNNER_TEMP/developer-id.p12"
@@ -413,14 +423,16 @@ jobs:
       - name: Remove the keychain
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12"
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/keychain-search.staging"
           kc="$RUNNER_TEMP/developer-id.keychain-db"
-          if [ -f "$kc" ]; then security delete-keychain "$kc"; fi
-          if [ -f "$RUNNER_TEMP/keychain-search" ]; then
+          deleted=0
+          if [ -f "$kc" ]; then security delete-keychain "$kc" || deleted=$?; fi
+          if [ -s "$RUNNER_TEMP/keychain-search" ]; then
             keychains=()
             while IFS= read -r path; do keychains+=("$path"); done < "$RUNNER_TEMP/keychain-search"
             security list-keychains -d user -s "${keychains[@]}"
           fi
+          exit "$deleted"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.has.outputs.id
         id: signed
@@ -505,7 +517,7 @@ jobs:
           path: shots/
           if-no-files-found: warn
 
-  # Open both halves of the .dmg on the Apple silicon runner.
+  # Check the universal .dmg natively and under Rosetta.
   open-mac:
     name: open (dmg, arm64)
     needs: apple
@@ -515,13 +527,6 @@ jobs:
     env:
       ARCH: arm64
     steps: &open_mac_steps
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          sparse-checkout: krnl/tools
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       # Each artifact ID a job before this one gave must be one number: the download takes a
       # comma-separated list, and a build's own code could make its output name two artifacts.
       - name: Check each artifact ID is one ID
@@ -536,11 +541,15 @@ jobs:
           artifact-ids: ${{ needs.apple.outputs.packages || 'none' }}
           path: ${{ runner.temp }}/packages
           merge-multiple: true
-      - name: Copy the app from the .dmg
-        id: install
+      - name: Verify the .dmg and its app
+        shell: bash
         env:
           RELEASE: ${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') }}
         run: |
+          if [ "$ARCH" = x86_64 ] && [ "$(uname -m)" = arm64 ]; then
+            exec /usr/bin/arch -x86_64 /bin/bash --noprofile --norc -eo pipefail "$0"
+          fi
+          test "$(uname -m)" = "$ARCH"
           # The artifact keeps the folders below what its paths share: bundle/dmg/ and bundle/macos/.
           dmg=$(find "$RUNNER_TEMP/packages" -name '*.dmg')
           [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
@@ -566,13 +575,12 @@ jobs:
           diff <(listing "$app") <(listing "$RUNNER_TEMP/update/$(basename "$app")")
           diff -r "$app" "$RUNNER_TEMP/update/$(basename "$app")"
           echo "the update package holds the .dmg's app"
-          installed="$RUNNER_TEMP/installed/$(basename "$app")"
-          ditto "$app" "$installed"
-          hdiutil detach "$RUNNER_TEMP/dmg"
-          trap - EXIT
-          app="$installed"
           exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
-          echo "this Mac: $(uname -m); the app holds: $(lipo -archs "$app/Contents/MacOS/$exe")"
+          bin="$app/Contents/MacOS/$exe"
+          # This Xcode's lipo accepts one architecture per verification.
+          lipo -verify_arch arm64 "$bin"
+          lipo -verify_arch x86_64 "$bin"
+          echo "checking as $(uname -m); the app holds: $(lipo -archs "$bin")"
           codesign --verify --deep --strict "$app"
           codesign -dv "$app" 2>&1
           # Signed with the Developer ID (the apple job had one): notarised, its ticket stapled, and
@@ -588,35 +596,10 @@ jobs:
           else
             echo "the app is signed ad hoc (no Developer ID in this repository's secrets)"
           fi
-          bin="$app/Contents/MacOS/$exe"
-          if [ "$ARCH" = x86_64 ]; then
-            # The app's Intel half, under Rosetta. exec keeps the app the process smoke.mjs started.
-            printf '#!/bin/sh\nexec arch -x86_64 "%s" "$@"\n' "$bin" > "$RUNNER_TEMP/intel-app"
-            chmod +x "$RUNNER_TEMP/intel-app"
-            bin="$RUNNER_TEMP/intel-app"
-            echo "opening the app's Intel half under Rosetta"
-          fi
-          echo "bin=$bin" >> "$GITHUB_OUTPUT"
-      - name: Open the app
-        env:
-          BIN: ${{ steps.install.outputs.bin }}
-          SHOT: ${{ runner.temp }}/shots/dmg-${{ env.ARCH }}.png
-        run: |
-          mkdir -p "$(dirname "$SHOT")"
-          krnl/tools/mac-test-keychain.sh node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
-      - &restore_test_keychain
-        name: Restore the user's keychain settings
-        if: always()
-        run: |
-          if [ -d "$RUNNER_TEMP/mac-test-keychain" ]; then
-            krnl/tools/mac-test-keychain.sh cleanup
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shot-dmg-${{ env.ARCH }}
-          path: ${{ runner.temp }}/shots/
-          if-no-files-found: warn
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          trap - EXIT
+      - name: Report the skipped app launch
+        run: echo "::notice::App launch skipped on krnl-mac because the installed app uses the login keychain. Run the signed Mac checklist on a disposable Mac or VM."
 
   open-mac-intel:
     name: open (dmg, x86_64)
@@ -630,7 +613,7 @@ jobs:
 
   # An installed app updates itself from a release signed with its pinned key, and refuses the same
   # release signed with any other key (krnl/tools/update-test.sh): an AppImage on a clean Linux
-  # runner, mounted with FUSE as on a desktop, and a .app on a clean Mac.
+  # runner, mounted with FUSE as on a desktop. Run the Mac fixture on a disposable Mac or VM.
   update-linux:
     name: update (appimage, blacksmith-2vcpu-ubuntu-2404)
     needs: linux
@@ -667,31 +650,11 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          sparse-checkout: krnl/tools
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: actions/download-artifact@v4
-        with:
-          name: update-test-mac
-          path: ${{ runner.temp }}/update-test
-      - name: Update test
-        env:
-          UPDATE_TEST_CI_MAC: '1'
-        run: krnl/tools/mac-test-keychain.sh krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
-      - *restore_test_keychain
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shot-update-mac
-          path: ${{ runner.temp }}/update-test/shots/
-          if-no-files-found: warn
+      - name: Report the skipped fixture update check
+        run: echo "::notice::Mac fixture update check skipped on krnl-mac because the installed app uses the login keychain. Run update-test.sh run on a disposable Mac or VM."
 
   # A tag's update packages, signed for its version with the release key, once every package has been
-  # built, opened and updated above: only the artifacts those runs checked are signed, taken by the
+  # built and checked above: only the artifacts those runs checked are signed, taken by the
   # IDs the builds uploaded them under. Not in a build, where build scripts, Tauri's bundler and its
   # AppImage tools run and could read the key: here, on a fresh runner, nothing of the build runs.
   # Linux's and the Mac's packages stay in folders of their own and must be exactly the four packages
@@ -894,28 +857,5 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            krnl/tools
-            krnl/crates/krnl-desktop
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: actions/download-artifact@v4
-        with:
-          name: update-live-mac
-          path: ${{ runner.temp }}/update-live
-      - name: Update from the release
-        env:
-          TAG: ${{ github.ref_name }}
-          UPDATE_TEST_CI_MAC: '1'
-        run: krnl/tools/mac-test-keychain.sh krnl/tools/update-test.sh live "$RUNNER_TEMP/update-live" "${TAG#app-v}"
-      - *restore_test_keychain
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shot-update-live-mac
-          path: ${{ runner.temp }}/update-live/shots/
-          if-no-files-found: warn
+      - name: Report the skipped live update check
+        run: echo "::notice::Mac live update check skipped on krnl-mac because the installed app uses the login keychain. Run update-test.sh live on a disposable Mac or VM."
