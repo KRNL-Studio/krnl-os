@@ -162,6 +162,11 @@ impl Sessions {
         live.get(id_hash).filter(|s| s.expires > now()).map(|s| (s.verified.clone(), s.expires))
     }
 
+    /// Whether the session `id_hash` has not ended.
+    pub(crate) fn live(&self, id_hash: &[u8; 32]) -> bool {
+        self.by_hash(id_hash).is_some()
+    }
+
     /// The session a request's cookie names, if it is live.
     pub(crate) fn by_cookie(&self, headers: &HeaderMap, name: &str) -> Option<([u8; 32], Verified, u64)> {
         let id = cookie(headers, name).filter(|v| (20..=100).contains(&v.len()))?;

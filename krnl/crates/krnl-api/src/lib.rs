@@ -587,7 +587,7 @@ async fn rpc(
         let result = &answer["results"][i];
         (result["status"] == "success").then(|| result["value"].as_str()).flatten()
     });
-    let cookie = setup.and_then(|url| functions::github_http::setup_cookie(&app, url));
+    let cookie = setup.and_then(|url| functions::github_http::setup_cookie(&app, url, &headers));
     let mut response = json_answer(StatusCode::OK, answer);
     if let Some(cookie) = cookie {
         response.headers_mut().append(header::SET_COOKIE, cookie);
@@ -836,6 +836,24 @@ fn is_versioned_asset(path: &str) -> bool {
     path.starts_with("/assets/") || path.starts_with("/devmode/v/")
 }
 
+/// The loader other sites include, the overlay and frame it loads (`/devmode.js`, `/devmode-overlay.js`,
+/// `/devmode-frame.js`), and the released overlays under `/devmode/v/`.
+fn is_devmode_script(path: &str) -> bool {
+    path.starts_with("/devmode/v/") || matches!(path, "/devmode.js" | "/devmode-overlay.js" | "/devmode-frame.js")
+}
+
+// TS: hub/vercel.json:49-56. Dev mode's unversioned scripts change with each deploy, so a site that
+// includes them waits at most five minutes for a new one.
+fn cache_control(path: &str, immutable: bool) -> &'static str {
+    if immutable {
+        "public, max-age=31536000, immutable"
+    } else if is_devmode_script(path) {
+        "public, max-age=300"
+    } else {
+        "no-store"
+    }
+}
+
 /// The UI: a file if there is one, a 404 for a missing asset or dev mode overlay version (the UI
 /// reloads on it), and the app shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -880,10 +898,12 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     let mut res = Response::new(Body::from(bytes));
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-store" }),
-    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control(path, immutable)));
+    // TS: hub/server/vite.ts:99-100. Other sites add dev mode's scripts with crossorigin="anonymous" and an
+    // integrity hash, which needs this; Vercel sends it for every static file.
+    if is_devmode_script(path) {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
     let hosted_host = app
         .remote_auth
         .is_remote()
@@ -911,6 +931,27 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     res
 }
 
+/// KRNL OS's old name. Its pages moved to `NEW_ORIGIN`; what devices paired before the move call is still
+/// answered there, since a redirect would drop their `Authorization` header (docs/go-live.md, "Domains").
+const OLD_HOST: &str = "atlas.krnl.studio";
+const NEW_ORIGIN: &str = "https://os.krnl.studio";
+
+// TS: hub/vercel.json:11-17, `/((?!api/|agent/|canvas/|assets/|connect/|callback|\.well-known/).*)` on the
+// old host, permanently (308), with the query kept.
+fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
+    if !name.eq_ignore_ascii_case(OLD_HOST) {
+        return None;
+    }
+    let rest = uri.path().strip_prefix('/').unwrap_or(uri.path());
+    let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/"];
+    if kept.iter().any(|p| rest.starts_with(p)) {
+        return None;
+    }
+    let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let location = HeaderValue::from_str(&format!("{NEW_ORIGIN}/{rest}{query}")).ok()?;
+    Some((StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, location)]).into_response())
+}
+
 /// Only this machine, by this port's own name: a web page that rebinds a name to 127.0.0.1 still
 /// sends its own name as the host and is refused.
 async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
@@ -923,6 +964,9 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
             host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(n, _)| n);
         if !app.allowed_hosts.is_empty() && !app.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
             return (StatusCode::FORBIDDEN, "Wrong host").into_response();
+        }
+        if let Some(moved) = old_host_redirect(name, req.uri()) {
+            return moved;
         }
     } else if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return (StatusCode::FORBIDDEN, "Wrong host").into_response();
@@ -1351,6 +1395,65 @@ mod tests {
                 assert_eq!(axum::body::to_bytes(res.into_body(), 100).await.unwrap(), expected);
             }
         }
+    }
+
+    // TS: hub/server/vite.ts:85-101 and hub/vercel.json:49-56. A released overlay is the committed file byte for
+    // byte (the hash its loader pins), sent as legacy sends it; the unversioned scripts are cached five minutes.
+    #[tokio::test]
+    async fn devmode_scripts_are_the_committed_bytes_with_legacys_headers() {
+        use axum::body::Body;
+        use base64::Engine as _;
+        use sha2::{Digest, Sha384};
+        use tower::ServiceExt;
+
+        let hub = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../hub");
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(hub.join("src/devmode/releases.json")).unwrap()).unwrap();
+        let versions = manifest["versions"].as_object().unwrap();
+        assert!(!versions.is_empty());
+        let ui = std::env::temp_dir().join(format!("krnl-devmode-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        std::fs::write(ui.join("devmode.js"), "loader").unwrap();
+        for version in versions.keys() {
+            let to = ui.join("devmode/v").join(version);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::copy(hub.join("public/devmode/v").join(version).join("overlay.js"), to.join("overlay.js"))
+                .unwrap();
+        }
+        let mut app = app("devmode-bytes");
+        app.ui = Some(ui.clone());
+        let router = router(Arc::new(app));
+        let get = |path: String| {
+            let router = router.clone();
+            async move {
+                let req = Request::builder().uri(path).header("host", "127.0.0.1:0").body(Body::empty()).unwrap();
+                let res = router.oneshot(req).await.unwrap();
+                let (status, headers) = (res.status(), res.headers().clone());
+                (status, headers, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            }
+        };
+        for (version, release) in versions {
+            let (status, headers, body) = get(format!("/devmode/v/{version}/overlay.js")).await;
+            assert_eq!(status, StatusCode::OK, "{version}");
+            let committed = std::fs::read(hub.join("public/devmode/v").join(version).join("overlay.js")).unwrap();
+            assert_eq!(&body[..], &committed[..], "{version}");
+            let integrity =
+                format!("sha384-{}", base64::engine::general_purpose::STANDARD.encode(Sha384::digest(&body)));
+            assert_eq!(release["integrity"], integrity, "{version}");
+            assert_eq!(headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+            assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        }
+        let (status, headers, body) = get("/devmode.js".into()).await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"loader"[..]));
+        assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=300");
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        // Nothing else is marked readable by every site.
+        let (_, headers, _) = get("/".into()).await;
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        std::fs::remove_dir_all(ui).unwrap();
     }
 
     // TS: hub/server/handler-platform.test.ts:109,168 (health and the deep check).
