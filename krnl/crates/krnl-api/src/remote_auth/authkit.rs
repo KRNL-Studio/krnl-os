@@ -99,10 +99,10 @@ impl AuthKit {
 /// Why WorkOS did not sign someone in.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// WorkOS refused (a 4xx), or what it gave back is not a sign-in here: the code or refresh token is no
-    /// good.
+    /// WorkOS refused (a 4xx other than 429), or what it gave back is not a sign-in here: the code or
+    /// refresh token is no good.
     Refused(String),
-    /// WorkOS could not be reached, or failed: worth trying again.
+    /// WorkOS could not be reached, failed, or asked to be called less often (429): worth trying again.
     Unavailable(String),
 }
 
@@ -121,7 +121,7 @@ async fn call(kit: &AuthKit, mut grant: Value) -> Result<Value, Failure> {
     grant["client_secret"] = json!(kit.config.api_key);
     match kit.api.authenticate(grant).await {
         Ok((200, answer)) => Ok(answer),
-        Ok((status, answer)) if (400..500).contains(&status) => {
+        Ok((status, answer)) if (400..500).contains(&status) && status != 429 => {
             let code = answer["error"].as_str().or(answer["code"].as_str()).unwrap_or("refused");
             Err(Failure::Refused(format!("WorkOS answered {status} ({})", code.chars().take(64).collect::<String>())))
         }

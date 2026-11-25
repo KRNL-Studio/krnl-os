@@ -29,20 +29,24 @@
 //!
 //! # Kept across restarts
 //!
-//! Sessions are kept in the workspace database (encrypted at rest, as all of it is), in a local table of
-//! their own, `browserSessions`, with the key access tokens are signed with (`browserSessionKey`): one row
-//! per session, holding the SHA-256 of its id (never the id), who it signs in, when it was last used and
-//! when it ends, and for an AuthKit session WorkOS's refresh token and session id. They are read back when
-//! the core starts, so a deploy signs no one out; memory holds the same rows, and every change is written
-//! before it is used. A session made from a token (`/auth/sign-in`'s form, `/auth/session`) ends with that
-//! token, and after twelve hours at most. An AuthKit session ends when WorkOS refuses its refresh token,
-//! when its person signs out, or after thirty days unused. While the WorkOS access token it holds is good,
-//! the access tokens it hands out end with it (ten minutes at most); then `/api/auth/token` refreshes it at
-//! WorkOS first, so a person WorkOS no longer signs in is out within minutes. A snapshot export leaves the
-//! sessions behind (snapshot.rs): they are this host's, as its cookies are.
+//! AuthKit sessions (`/auth/callback`) are kept in the workspace database (encrypted at rest, as all of it
+//! is), in a local table of their own, `browserSessions`, with the key access tokens are signed with
+//! (`browserSessionKey`): one row per session, holding the SHA-256 of its id (never the id), who it signs
+//! in, when it was last used, and WorkOS's refresh token and session id. They are read back when the core
+//! starts, so a deploy signs no one out; memory holds the same rows, and every change is written before it
+//! is used. A session read back is trusted for nothing until WorkOS refreshes it: the access token WorkOS
+//! then gives is checked under this core's rules as they are now, and one they refuse ends the session.
+//! A session made from a token (`/auth/sign-in`'s form, `/auth/session`) is held in memory only: it ends
+//! with that token, after twelve hours at most, or when the core stops. An AuthKit session ends when WorkOS
+//! refuses its refresh token, when its person signs out, or after thirty days unused. While the WorkOS
+//! access token it holds is good, the access tokens it hands out end with it (ten minutes at most); then
+//! `/api/auth/token` refreshes it at WorkOS first, so a person WorkOS no longer signs in is out within
+//! minutes. A snapshot export leaves the sessions behind (snapshot.rs): they are this host's, as its
+//! cookies are.
 //!
 //! A fenced core (hosted.rs) writes nothing, so while the fence is up no session is made and none is
-//! refreshed; a session already made is still answered while its WorkOS access token lasts. Signing out
+//! refreshed; a session already made is still answered while its WorkOS access token lasts (one read back
+//! at a start is not, as it has not been refreshed). Signing out
 //! then forgets the session in memory and clears the cookies, but cannot delete its row: the browser no
 //! longer holds the id, and the row ends by itself.
 
@@ -218,8 +222,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 // ----- Kept in the database -----
 
 fn load_rows(conn: &Connection, now: u64) -> anyhow::Result<Vec<([u8; 32], Live)>> {
-    let mut stmt =
-        conn.prepare("select id_hash, caller, seen, ends, refresh, sid, access_until from browserSessions")?;
+    let mut stmt = conn.prepare("select id_hash, caller, seen, ends, refresh, sid from browserSessions")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -228,21 +231,20 @@ fn load_rows(conn: &Connection, now: u64) -> anyhow::Result<Vec<([u8; 32], Live)
             r.get::<_, Option<i64>>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<i64>>(6)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id_hash, caller, seen, ends, refresh, sid, access_until) = row?;
+        let (id_hash, caller, seen, ends, refresh, sid) = row?;
         let Some(id_hash) = hex::decode(&id_hash).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
-        let Some(verified) = serde_json::from_str(&caller).ok().as_ref().and_then(super::caller_from_value) else {
+        let Some(mut verified) = serde_json::from_str(&caller).ok().as_ref().and_then(super::caller_from_value) else {
             continue;
         };
-        let workos = refresh.map(|refresh| WorkosLink {
-            refresh,
-            sid,
-            access_until: access_until.unwrap_or_default().max(0) as u64,
-        });
+        // Only an AuthKit session is kept. What it last signed in as is not trusted: its WorkOS access token
+        // counts as run out, so it hands out nothing until a refresh checks it under the rules as they are now.
+        let Some(refresh) = refresh else { continue };
+        verified.is_admin = false;
+        let workos = Some(WorkosLink { refresh, sid, access_until: 0 });
         let live = Live { verified, seen: seen.max(0) as u64, ends: ends.map(|e| e.max(0) as u64), workos };
         if live.until() > now {
             out.push((id_hash, live));
@@ -251,15 +253,17 @@ fn load_rows(conn: &Connection, now: u64) -> anyhow::Result<Vec<([u8; 32], Live)
     Ok(out)
 }
 
-fn save(store: &Store, id_hash: &[u8; 32], live: &Live) -> anyhow::Result<()> {
-    let caller = super::caller_value(&Verified { expires_at: None, ..live.verified.clone() }).to_string();
+fn caller_text(live: &Live) -> String {
+    super::caller_value(&Verified { expires_at: None, ..live.verified.clone() }).to_string()
+}
+
+fn insert(store: &Store, id_hash: &[u8; 32], live: &Live) -> anyhow::Result<()> {
+    let caller = caller_text(live);
     let link = live.workos.as_ref();
     store.write(|w| {
         w.conn().execute(
             "insert into browserSessions (id_hash, caller, seen, ends, refresh, sid, access_until)
-             values (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             on conflict (id_hash) do update set caller = excluded.caller, seen = excluded.seen, ends = excluded.ends,
-               refresh = excluded.refresh, sid = excluded.sid, access_until = excluded.access_until",
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 hex::encode(id_hash),
                 caller,
@@ -313,7 +317,7 @@ impl Sessions {
                     }
                 };
                 conn.execute(
-                    "delete from browserSessions where coalesce(ends, seen + ?1) <= ?2",
+                    "delete from browserSessions where refresh is null or coalesce(ends, seen + ?1) <= ?2",
                     params![IDLE_SECONDS as i64, now as i64],
                 )?;
                 Ok((Some(key), load_rows(conn, now)?))
@@ -343,9 +347,9 @@ impl Sessions {
         Ok(())
     }
 
-    /// A new session for `verified`, kept in `store` before it is used: its id (the cookie's value) and when
-    /// it ends. With `workos`, an AuthKit session; without, one made from a token, which ends when that
-    /// token does and in `SESSION_SECONDS` at most.
+    /// A new session for `verified`: its id (the cookie's value) and when it ends. With `workos`, an AuthKit
+    /// session, kept in `store` before it is used; without, one made from a token, held in memory only,
+    /// which ends when that token does and in `SESSION_SECONDS` at most.
     pub(crate) fn create(
         &self,
         store: &Store,
@@ -370,7 +374,9 @@ impl Sessions {
             dropped
         };
         forget(store, &dropped)?;
-        save(store, &id_hash, &session)?;
+        if session.workos.is_some() {
+            insert(store, &id_hash, &session)?;
+        }
         let until = session.until();
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         for gone in &dropped {
@@ -421,11 +427,53 @@ impl Sessions {
         }
     }
 
-    /// Keep `session` as it is now, in `store` and here.
-    fn update(&self, store: &Store, id_hash: &[u8; 32], session: Live) -> anyhow::Result<()> {
-        save(store, id_hash, &session)?;
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).insert(*id_hash, session);
+    /// Note that session `id_hash` was used at `seen`: that column alone, so a refresh made meanwhile is
+    /// kept, and nothing for a session that has ended.
+    fn touch(&self, store: &Store, id_hash: &[u8; 32], seen: u64) -> anyhow::Result<()> {
+        store.write(|w| {
+            w.conn().execute(
+                "update browserSessions set seen = ?2 where id_hash = ?1",
+                params![hex::encode(id_hash), seen as i64],
+            )?;
+            Ok(())
+        })?;
+        if let Some(s) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id_hash) {
+            s.seen = s.seen.max(seen);
+        }
         Ok(())
+    }
+
+    /// Keep a refreshed AuthKit `session`, in `store` and here, unless it has ended meanwhile (signed out):
+    /// whether it had not.
+    fn commit(&self, store: &Store, id_hash: &[u8; 32], session: Live) -> anyhow::Result<bool> {
+        let caller = caller_text(&session);
+        let link = session.workos.as_ref();
+        let changed = store.write(|w| {
+            Ok(w.conn().execute(
+                "update browserSessions set caller = ?2, seen = ?3, refresh = ?4, sid = ?5, access_until = ?6
+                 where id_hash = ?1",
+                params![
+                    hex::encode(id_hash),
+                    caller,
+                    session.seen as i64,
+                    link.map(|l| l.refresh.as_str()),
+                    link.and_then(|l| l.sid.as_deref()),
+                    link.map(|l| l.access_until as i64),
+                ],
+            )?)
+        })?;
+        Ok(changed > 0 && self.replace(id_hash, session))
+    }
+
+    /// Put `session` in place of the one held as `id_hash`, if it is still held: whether it was.
+    fn replace(&self, id_hash: &[u8; 32], session: Live) -> bool {
+        match self.live.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id_hash) {
+            Some(held) => {
+                *held = session;
+                true
+            }
+            None => false,
+        }
     }
 
     fn refresh_lock(&self, id_hash: &[u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
@@ -461,7 +509,7 @@ impl Sessions {
             return None;
         }
         let id_hash: [u8; 32] = hex::decode(id).ok()?.try_into().ok()?;
-        let session = self.by_hash(&id_hash)?;
+        let session = self.by_hash(&id_hash).filter(|s| s.good_until() > now())?;
         let mut verified = session.verified.clone();
         verified.expires_at = Some(exp.min(session.until()));
         Some(verified)
@@ -762,6 +810,8 @@ pub(crate) async fn token(State(app): State<Arc<App>>, headers: HeaderMap) -> Re
     let Some((id_hash, mut session)) = sessions.by_cookie(&headers, cookie_name(&app)) else {
         return signed_out(&app, &headers);
     };
+    // When the session ended as this request found it: the cookie is sent again if that moves.
+    let found_until = session.until();
     let due = |s: &Live| s.workos.as_ref().is_some_and(|w| w.access_until <= now() + REFRESH_MARGIN);
     if due(&session) {
         let lock = sessions.refresh_lock(&id_hash);
@@ -776,22 +826,11 @@ pub(crate) async fn token(State(app): State<Arc<App>>, headers: HeaderMap) -> Re
             }
         }
     }
-    let mut res = None;
     if now().saturating_sub(session.seen) >= SEEN_EVERY && !app.read_only() {
-        // Used again: the session lasts longer, and so does its cookie.
-        let mut seen = session.clone();
-        seen.seen = now();
-        let id = cookie(&headers, cookie_name(&app)).unwrap_or_default().to_owned();
-        let kept = blocking(&app, move |app| {
-            app.remote_auth.sessions.update(&app.store, &id_hash, seen.clone())?;
-            Ok(seen)
-        })
-        .await;
-        match kept {
-            Ok(seen) => {
-                res = Some(session_cookies(&app, &id, seen.until()));
-                session = seen;
-            }
+        // Used again: the session lasts longer.
+        let seen = now();
+        match blocking(&app, move |app| app.remote_auth.sessions.touch(&app.store, &id_hash, seen)).await {
+            Ok(()) => session.seen = seen,
             Err(e) => tracing::warn!("[auth] could not note a session's use: {e:#}"),
         }
     }
@@ -800,10 +839,12 @@ pub(crate) async fn token(State(app): State<Arc<App>>, headers: HeaderMap) -> Re
         StatusCode::OK,
         json!({ "user": user_json(&session.verified), "accessToken": access, "expiresAt": exp * 1000 }),
     );
-    match res {
-        Some(cookies) => with_cookies(answer, cookies),
-        None => answer,
+    if session.until() > found_until {
+        // A refresh or a use made the session last longer: so does its cookie.
+        let id = cookie(&headers, cookie_name(&app)).unwrap_or_default();
+        return with_cookies(answer, session_cookies(&app, id, session.until()));
     }
+    answer
 }
 
 /// A new WorkOS access token for `session`, kept before it is used. A refresh WorkOS refuses ends the
@@ -829,21 +870,28 @@ async fn refresh(app: &Arc<App>, id_hash: &[u8; 32], session: Live) -> Result<Li
             }
             fresh.verified = verified;
             fresh.workos = Some(signed.link);
+            let seen_before = fresh.seen;
             fresh.seen = now();
             let (kept, id_hash) = (fresh.clone(), *id_hash);
-            match blocking(app, move |app| app.remote_auth.sessions.update(&app.store, &id_hash, kept)).await {
-                Ok(()) => Ok(fresh),
+            let ended = || {
+                let res = json_answer(StatusCode::UNAUTHORIZED, json!({ "user": null, "error": "unauthenticated" }));
+                with_cookies(res, cleared_cookies(app))
+            };
+            match blocking(app, move |app| app.remote_auth.sessions.commit(&app.store, &id_hash, kept)).await {
+                Ok(true) => Ok(fresh),
+                // Signed out while WorkOS was asked: it stays ended.
+                Ok(false) => Err(ended()),
                 Err(e) => {
                     // WorkOS may have replaced the refresh token already: the new one is held in memory,
-                    // so this core goes on refreshing until it restarts.
+                    // so this core goes on refreshing until it restarts. The kept row's idle deadline is
+                    // unchanged, so this one's is too.
                     tracing::error!("[auth] a refreshed session could not be kept: {e:#}");
-                    app.remote_auth
-                        .sessions
-                        .live
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id_hash, fresh.clone());
-                    Ok(fresh)
+                    fresh.seen = seen_before;
+                    if app.remote_auth.sessions.replace(&id_hash, fresh.clone()) {
+                        Ok(fresh)
+                    } else {
+                        Err(ended())
+                    }
                 }
             }
         }

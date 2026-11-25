@@ -1449,11 +1449,12 @@ async fn a_core_on_plain_http_elsewhere_still_sets_the_secure_host_prefixed_cook
 // ----- WorkOS AuthKit, run by this core (authkit.rs), and sessions kept across restarts -----
 
 /// WorkOS's authenticate endpoint, played here: it answers what a test queues, in order, and keeps every
-/// request it was sent.
+/// request it was sent. With a `gate`, the next answer waits until the test opens it.
 #[derive(Default)]
 struct FakeWorkos {
     answers: std::sync::Mutex<std::collections::VecDeque<(u16, Value)>>,
     calls: std::sync::Mutex<Vec<Value>>,
+    gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl FakeWorkos {
@@ -1470,7 +1471,13 @@ impl authkit::WorkosApi for FakeWorkos {
     fn authenticate(&self, body: Value) -> authkit::Answer<'_> {
         self.calls.lock().unwrap().push(body);
         let next = self.answers.lock().unwrap().pop_front();
-        Box::pin(async move { next.ok_or_else(|| anyhow::anyhow!("nothing queued")) })
+        let gate = self.gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            next.ok_or_else(|| anyhow::anyhow!("nothing queued"))
+        })
     }
 }
 
@@ -1737,8 +1744,9 @@ async fn an_authkit_session_refreshes_at_workos_and_ends_when_workos_refuses() {
 }
 
 #[tokio::test]
-async fn sessions_are_kept_across_a_restart_until_signed_out() {
-    let dir = new_dir("restart");
+async fn only_authkit_sessions_are_kept_across_a_restart_and_only_under_the_rules_as_they_are_then() {
+    // A session made from a token is held in memory only: a restart ends it.
+    let dir = new_dir("restart-token");
     let first = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
     let (status, got, _) = raw(&first, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -1746,23 +1754,121 @@ async fn sessions_are_kept_across_a_restart_until_signed_out() {
     let (_, _, body) = trade(&first, &jar).await;
     let access = body["accessToken"].as_str().unwrap().to_owned();
     drop(first);
-
-    // A new process on the same database: the browser is still signed in, and its access token still good.
     let second = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    assert_eq!(second.remote_auth.sessions.held(), 0);
+    assert_eq!(trade(&second, &jar).await.0, StatusCode::UNAUTHORIZED);
+    assert!(second.remote_auth.verify(&access).await.is_none());
+
+    // An AuthKit session is kept, but trusted for nothing until WorkOS refreshes it.
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = new_dir("restart-authkit");
+    let first = core_at(&dir, authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&first, &fake, workos_answer(&k, "user_5", now() + 300, "refresh_1", true)).await;
+    let (status, _, body) = trade(&first, &jar).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let access = body["accessToken"].as_str().unwrap().to_owned();
+    drop(first);
+    let second = core_at(&dir, authkit_auth(&set, &fake));
     assert_eq!(second.remote_auth.sessions.held(), 1);
+    assert!(second.remote_auth.verify(&access).await.is_none(), "an access token from before the restart");
+    fake.answer(200, workos_answer(&k, "user_5", now() + 300, "refresh_2", true));
     let (status, _, body) = trade(&second, &jar).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["user"]["id"], "token|alice");
-    assert_eq!(second.remote_auth.verify(&access).await.unwrap().identity.token_identifier, "token|alice");
-    let (status, _, _) = raw(&second, Method::POST, "/api/auth/signout", &[("cookie", &jar), JSON], "{}").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["id"], "workos|user_5");
+    assert_eq!(fake.calls().last().unwrap()["refresh_token"], "refresh_1");
     drop(second);
 
-    // Signed out stays signed out.
-    let third = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
-    assert_eq!(third.remote_auth.sessions.held(), 0);
+    // The core now serves another organization: the refreshed token is checked under that rule, and the
+    // session ends.
+    let mut config = workos_config(&set, REFRESH_AT_MOST_EVERY);
+    config.audience = None;
+    config.org_id = Some(ORG_B.into());
+    config.authkit = Some(AuthKitConfig { client_id: CLIENT.into(), api_key: API_KEY.into() });
+    let mut auth = RemoteAuth::workos(config, None).unwrap();
+    auth.set_workos_api(fake.clone());
+    let third = core_at(&dir, auth);
+    assert_eq!(third.remote_auth.sessions.held(), 1);
+    fake.answer(200, workos_answer(&k, "user_5", now() + 300, "refresh_3", true));
     assert_eq!(trade(&third, &jar).await.0, StatusCode::UNAUTHORIZED);
-    assert!(third.remote_auth.verify(&access).await.is_none());
+    assert_eq!(third.remote_auth.sessions.held(), 0);
+    drop(third);
+
+    // Ended stays ended.
+    let fourth = core_at(&dir, authkit_auth(&set, &fake));
+    assert_eq!(fourth.remote_auth.sessions.held(), 0);
+    assert_eq!(trade(&fourth, &jar).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_session_signed_out_while_it_refreshes_stays_signed_out() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("refresh-sign-out"), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_4", now() + 30, "refresh_1", true)).await;
+    // WorkOS answers the refresh only once the browser has signed out.
+    let (open, gate) = tokio::sync::oneshot::channel();
+    *fake.gate.lock().unwrap() = Some(gate);
+    fake.answer(200, workos_answer(&k, "user_4", now() + 300, "refresh_2", true));
+    let sign_out = async {
+        while fake.calls().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let (status, _, _) = raw(&app, Method::POST, "/api/auth/signout", &[("cookie", &jar), JSON], "{}").await;
+        open.send(()).unwrap();
+        status
+    };
+    let ((refreshed, _, body), signed_out) = tokio::join!(trade(&app, &jar), sign_out);
+    assert_eq!(signed_out, StatusCode::OK);
+    assert_eq!(refreshed, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(app.remote_auth.sessions.held(), 0);
+    let left: i64 =
+        app.store.read(|r| Ok(r.conn().query_row("select count(*) from browserSessions", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_refresh_that_makes_a_session_last_longer_sends_its_cookie_again() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = new_dir("renew");
+    let first = core_at(&dir, authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&first, &fake, workos_answer(&k, "user_6", now() + 30, "refresh_1", true)).await;
+    // Last used ten minutes ago (less than the hour between notes of use), read back by a restart.
+    first
+        .store
+        .write(|w| {
+            w.conn().execute("update browserSessions set seen = ?1", [now() - 600])?;
+            Ok(())
+        })
+        .unwrap();
+    drop(first);
+    let app = core_at(&dir, authkit_auth(&set, &fake));
+    fake.answer(200, workos_answer(&k, "user_6", now() + 300, "refresh_2", true));
+    let (status, got, body) = trade(&app, &jar).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cookie = set_cookies(&got).into_iter().find(|c| c.starts_with(&format!("{jar};"))).expect("the cookie again");
+    let age: u64 = cookie.split("Max-Age=").nth(1).unwrap().parse().unwrap();
+    assert!(age > session::IDLE_SECONDS - 60, "{cookie}");
+}
+
+#[tokio::test]
+async fn workos_asking_to_be_called_less_often_keeps_the_session() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("rate-limited"), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_8", now() + 30, "refresh_1", true)).await;
+    fake.answer(429, json!({ "error": "rate_limit_exceeded" }));
+    let (status, _, body) = trade(&app, &jar).await;
+    assert_eq!(status, StatusCode::OK, "the WorkOS token held is still good: {body}");
+    fake.answer(200, workos_answer(&k, "user_8", now() + 300, "refresh_2", true));
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::OK);
+    assert_eq!(fake.calls().last().unwrap()["refresh_token"], "refresh_1");
 }
 
 #[tokio::test]
