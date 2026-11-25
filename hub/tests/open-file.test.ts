@@ -1,25 +1,34 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest';
-import { coreFileUrl, NOT_A_FILE_LINK, NOT_A_LOCAL_FILE, openFile, openFileBlock } from '../src/lib/openFile';
+import {
+  coreFileUrl,
+  NOT_A_FILE_LINK,
+  NOT_A_LOCAL_FILE,
+  openFile,
+  openFileBlock,
+  savedMessage,
+} from '../src/lib/openFile';
 
 const file = '/api/storage/abc?storageId=k1&token=t.s';
-const enterDesktop = () => Object.defineProperty(window, '__KRNL_LOCAL__', { value: {}, configurable: true });
 
-/** The links the page asked to download: an anchor with `download`, clicked. */
-function watchDownloads() {
-  const saved: string[] = [];
-  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-    if (this.hasAttribute('download')) saved.push(this.href);
+/** The desktop, with a stand-in for the app's side: `answer` is what `save_core_file` does with a link. */
+function enterDesktop(answer: (link: string) => Promise<string> = async () => 'report.pdf') {
+  const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+    if (command !== 'save_core_file') throw new Error(`unexpected command ${command}`);
+    return answer(String(args?.link));
   });
-  return saved;
+  Object.defineProperty(window, '__KRNL_LOCAL__', { value: {}, configurable: true });
+  Object.defineProperty(window, '__TAURI_INTERNALS__', { value: { invoke }, configurable: true });
+  return invoke;
 }
 
 afterEach(() => {
   Reflect.deleteProperty(window, '__KRNL_LOCAL__');
+  Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
   vi.restoreAllMocks();
 });
 
-test('only the page origin’s own storage links are core files', () => {
+test('only the page origin’s own signed storage links are core files', () => {
   expect(coreFileUrl(file)?.href).toBe(`${location.origin}${file}`);
   expect(coreFileUrl(`${location.origin}${file}`)).not.toBeNull();
   for (const link of [
@@ -46,45 +55,26 @@ test('only the page origin’s own storage links are core files', () => {
 });
 
 test('a browser opens the file in a tab it opened before waiting, with no opener', async () => {
-  const saved = watchDownloads();
   const tab = { opener: window as unknown, location: { href: '' }, close: vi.fn() };
   const open = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
   const result = openFile(async () => {
     expect(open).toHaveBeenCalledWith('', '_blank');
     return `https://files.example${file}`;
   });
-  expect(await result).toBe('opened');
+  expect(await result).toEqual({ outcome: 'opened' });
   expect(tab.opener).toBeNull();
   expect(tab.location.href).toBe(`https://files.example${file}`);
-  expect(saved).toEqual([]);
 });
 
 test('a browser that blocks the tab says so, and a failed lookup closes the tab', async () => {
   vi.spyOn(window, 'open').mockReturnValue(null);
-  expect(await openFile(async () => file)).toBe('blocked');
+  expect(await openFile(async () => file)).toEqual({ outcome: 'blocked' });
   const tab = { opener: null, location: { href: '' }, close: vi.fn() };
   vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
   await expect(openFile(async () => Promise.reject(new Error('This file is unavailable.')))).rejects.toThrow(
     'This file is unavailable.',
   );
   expect(tab.close).toHaveBeenCalled();
-});
-
-test('the desktop saves a core file without opening a window', async () => {
-  enterDesktop();
-  const saved = watchDownloads();
-  const open = vi.spyOn(window, 'open');
-  expect(await openFile(async () => file)).toBe('saved');
-  expect(saved).toEqual([`${location.origin}${file}`]);
-  expect(open).not.toHaveBeenCalled();
-  expect(document.querySelector('a[download]')).toBeNull();
-});
-
-test('the desktop refuses a file on another origin', async () => {
-  enterDesktop();
-  const saved = watchDownloads();
-  await expect(openFile(async () => `https://remote.example${file}`)).rejects.toThrow(NOT_A_LOCAL_FILE);
-  expect(saved).toEqual([]);
 });
 
 test('a browser never puts a link that is not a web address into the tab', async () => {
@@ -97,30 +87,62 @@ test('a browser never puts a link that is not a web address into the tab', async
   }
 });
 
+test('a browser still opens a file block’s blob link', async () => {
+  const blob = `blob:${location.origin}/0f6b`;
+  const tab = { opener: null, location: { href: '' }, close: vi.fn() };
+  vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+  expect(await openFile(async () => blob)).toEqual({ outcome: 'opened' });
+  expect(tab.location.href).toBe(blob);
+});
+
+test('the desktop asks the app to save a core file, opens no window, and gives the saved name', async () => {
+  const invoke = enterDesktop(async () => 'report (2).pdf');
+  const open = vi.spyOn(window, 'open');
+  expect(await openFile(async () => file)).toEqual({ outcome: 'saved', name: 'report (2).pdf' });
+  expect(invoke).toHaveBeenCalledWith('save_core_file', { link: `${location.origin}${file}` });
+  expect(open).not.toHaveBeenCalled();
+});
+
+test('the desktop refuses a remote, external or blob link without asking the app', async () => {
+  const invoke = enterDesktop();
+  for (const link of [
+    `https://remote.example${file}`,
+    'https://example.test/report.pdf',
+    `blob:${location.origin}/0f6b`,
+  ]) {
+    await expect(openFile(async () => link)).rejects.toThrow(NOT_A_LOCAL_FILE);
+  }
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+test('the app’s refusal is what the person is told', async () => {
+  enterDesktop(async () => Promise.reject('There is no Downloads folder to save the file in.'));
+  await expect(openFile(async () => file)).rejects.toThrow('There is no Downloads folder to save the file in.');
+  const told = { info: vi.fn(), error: vi.fn() };
+  await openFileBlock(file, undefined, told);
+  expect(told.error).toHaveBeenCalledWith('There is no Downloads folder to save the file in.');
+  expect(told.info).not.toHaveBeenCalled();
+});
+
 const say = () => ({ info: vi.fn(), error: vi.fn() });
 
-test('the file block button saves a core file in the desktop and says so, without window.open', async () => {
-  enterDesktop();
-  const saved = watchDownloads();
-  const open = vi.spyOn(window, 'open');
+test('the file block button saves a core file in the desktop and says the saved name', async () => {
+  enterDesktop(async () => 'report.pdf');
   const told = say();
   const resolve = vi.fn(async (link: string) => (link === 'atlas://file/k1' ? file : link));
   await openFileBlock('atlas://file/k1', resolve, told);
   expect(resolve).toHaveBeenCalledWith('atlas://file/k1');
-  expect(saved).toEqual([`${location.origin}${file}`]);
-  expect(told.info).toHaveBeenCalledWith('Saving the file to your Downloads folder.');
-  expect(open).not.toHaveBeenCalled();
+  expect(told.info).toHaveBeenCalledWith('Saved report.pdf to your Downloads folder.');
+  expect(savedMessage('')).toBe('Saved the file to your Downloads folder.');
 });
 
 test('the file block button says why a remote or external file cannot open in the desktop', async () => {
   enterDesktop();
-  const saved = watchDownloads();
   for (const link of [`https://remote.example${file}`, 'https://example.test/report.pdf']) {
     const told = say();
     await openFileBlock(link, undefined, told);
     expect(told.error).toHaveBeenCalledWith(NOT_A_LOCAL_FILE);
   }
-  expect(saved).toEqual([]);
 });
 
 test('the file block button opens the file in a browser tab, and says when the tab was blocked', async () => {
@@ -136,7 +158,7 @@ test('the file block button opens the file in a browser tab, and says when the t
   expect(told.error).toHaveBeenCalledWith(expect.stringContaining('blocked the file window'));
 });
 
-test('window.open is left alone in the desktop: a same-origin storage link from another caller is not saved', async () => {
+test('window.open is left alone in the desktop', async () => {
   enterDesktop();
   const native = window.open;
   await import('../src/docs/documentToolbar');

@@ -7,7 +7,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { errorText } from '@/lib/errors';
-import { openFile } from '@/lib/openFile';
+import { openFile, savedMessage } from '@/lib/openFile';
 import { readableError } from './document';
 import { uploadDocumentAttachment, useDocumentAttachments } from './attachments';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
@@ -80,8 +80,8 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
                         if (!current) throw new Error('This file is unavailable.');
                         return current.url;
                       });
-                      if (opened === 'saved') setNotice(`Saving ${file.name} to your Downloads folder.`);
-                      if (opened === 'blocked') {
+                      if (opened.outcome === 'saved') setNotice(savedMessage(opened.name));
+                      if (opened.outcome === 'blocked') {
                         setNotice(
                           'Your browser blocked the file window. Allow pop-ups for KRNL OS and open the file again.',
                         );

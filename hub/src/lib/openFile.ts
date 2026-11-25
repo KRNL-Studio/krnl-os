@@ -1,9 +1,11 @@
 /* Opening a file the core serves: an attachment, or a file block's download. A browser opens it in a new tab.
    The desktop app's webview makes no new windows, so there window.open gave nothing and the file never opened
-   (v0.1.0 release check 6). In the desktop the page asks the webview to download the core's own signed link
-   instead: the app saves it to Downloads and shows it in the file manager (krnl-desktop file_downloads.rs),
-   and refuses any other download. A download is not a navigation, so the window never leaves the core.
+   (v0.1.0 release check 6). In the desktop the page asks the app to save the core's own signed link instead
+   (krnl-desktop save_file.rs): it reads the file, saves it in Downloads, shows it in the file manager, and
+   answers with the name it saved under or why it would not. The window never leaves the core.
    Only the callers below go this way: `window.open` itself is left alone for every other link. */
+
+import { nativeBridge, nativeError } from '@/homes/native';
 
 const STORAGE = '/api/storage/';
 
@@ -33,39 +35,38 @@ export function coreFileUrl(link: string): URL | null {
 /** What is said of a file link that is not a web address (a `javascript:` or `data:` link in a file block). */
 export const NOT_A_FILE_LINK = 'This file link cannot be opened.';
 
+/** A link a browser tab may be sent to: a web address, or a `blob:` link (a file block's file still uploading).
+ *  The desktop never takes a `blob:` link: it saves only a core file. */
 function webLink(link: string): string | null {
   try {
     const url = new URL(link, window.location.href);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
+    return ['https:', 'http:', 'blob:'].includes(url.protocol) ? url.href : null;
   } catch {
     return null;
   }
 }
 
-/** Ask the webview to download a core file. The server names it (Content-Disposition). */
-function save(url: URL) {
-  const link = document.createElement('a');
-  link.href = url.href;
-  link.download = '';
-  link.rel = 'noopener';
-  link.hidden = true;
-  document.body.append(link);
-  link.click();
-  link.remove();
-}
-
-/** `opened` in a new tab, `saved` to the desktop's Downloads folder, or `blocked` by the browser's pop-up rule. */
-export type FileOpened = 'opened' | 'saved' | 'blocked';
+/** What opening a file did: opened in a new tab, saved to the desktop's Downloads folder under `name`, or
+ *  blocked by the browser's pop-up rule. */
+export type FileOpened = { outcome: 'opened' } | { outcome: 'saved'; name: string } | { outcome: 'blocked' };
 
 /** Open the file whose link `resolve` gives. Call it straight from the click, before anything awaits: a browser
  *  only opens the tab while the click still counts, so it opens an empty one first. Throws what `resolve` throws,
- *  and in the desktop `NOT_A_LOCAL_FILE` for a link that is not the core's own. */
+ *  and in the desktop `NOT_A_LOCAL_FILE` for a link that is not the core's own, or the reason the app gave for
+ *  not saving it. */
 export async function openFile(resolve: () => Promise<string>): Promise<FileOpened> {
   if (inDesktop()) {
     const url = coreFileUrl(await resolve());
     if (!url) throw new Error(NOT_A_LOCAL_FILE);
-    save(url);
-    return 'saved';
+    const bridge = nativeBridge();
+    if (!bridge) throw new Error(NOT_A_LOCAL_FILE);
+    try {
+      // The app reads the link, saves the file and answers with the name it saved under (save_file.rs).
+      const name = await bridge.invoke<string>('save_core_file', { link: url.href });
+      return { outcome: 'saved', name };
+    } catch (error) {
+      throw new Error(nativeError(error));
+    }
   }
   const tab = window.open('', '_blank');
   if (tab) tab.opener = null;
@@ -73,9 +74,9 @@ export async function openFile(resolve: () => Promise<string>): Promise<FileOpen
     // The tab is the page's own origin until it moves, so only a web address goes into it.
     const link = webLink(await resolve());
     if (!link) throw new Error(NOT_A_FILE_LINK);
-    if (!tab) return 'blocked';
+    if (!tab) return { outcome: 'blocked' };
     tab.location.href = link;
-    return 'opened';
+    return { outcome: 'opened' };
   } catch (error) {
     tab?.close();
     throw error;
@@ -90,10 +91,15 @@ export type Say = { info: (message: string) => void; error: (message: string) =>
 export async function openFileBlock(link: string, resolve: ((url: string) => Promise<string>) | undefined, say: Say) {
   try {
     const opened = await openFile(async () => (resolve ? resolve(link) : link));
-    if (opened === 'saved') say.info('Saving the file to your Downloads folder.');
-    if (opened === 'blocked')
+    if (opened.outcome === 'saved') say.info(savedMessage(opened.name));
+    if (opened.outcome === 'blocked')
       say.error('Your browser blocked the file window. Allow pop-ups for KRNL OS and open the file again.');
   } catch (error) {
     say.error(error instanceof Error && error.message ? error.message : 'This file could not be opened.');
   }
+}
+
+/** What is said once the desktop has saved a file. */
+export function savedMessage(name: string): string {
+  return name ? `Saved ${name} to your Downloads folder.` : 'Saved the file to your Downloads folder.';
 }

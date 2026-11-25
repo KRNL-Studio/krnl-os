@@ -30,12 +30,12 @@ use startup::{At, Failure, Step};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-mod file_downloads;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
 mod native_auth;
 mod remote_homes;
+mod save_file;
 mod startup;
 mod update;
 mod window_theme;
@@ -164,7 +164,6 @@ fn token_script(origin: &str, token: &str, name: &str) -> String {
 fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, started: Instant) -> Result<()> {
     let url: tauri::Url = format!("{origin}/").parse()?;
     let allowed = origin.to_owned();
-    let downloads = file_downloads::Downloads::new(origin);
     WebviewWindowBuilder::new(app, format!("main-{n}"), WebviewUrl::External(url))
         .title("KRNL OS")
         .inner_size(1280.0, 820.0)
@@ -179,8 +178,6 @@ fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, sta
             }
             ok
         })
-        // "Open file" saves the core's own file to Downloads and shows it; any other download is refused.
-        .on_download(move |webview, event| downloads.on_event(webview.app_handle().path().download_dir().ok(), event))
         .on_page_load(move |w, payload| {
             // The page is going: the remote homes' sockets it opened go with it.
             if payload.event() == PageLoadEvent::Started {
@@ -343,6 +340,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
     }
+    if let Err(error) = save_file::install(&handle, &origin) {
+        tracing::warn!(%error, "could not enable saving files");
+    }
     if let Err(error) = remote_homes::install(&handle, &profile, &origin) {
         tracing::warn!(%error, "could not enable remote homes");
     }
@@ -406,6 +406,7 @@ fn main() -> Result<()> {
             remote_homes::remote_home_socket_next,
             remote_homes::remote_home_socket_send,
             remote_homes::remote_home_socket_close,
+            save_file::save_core_file,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
