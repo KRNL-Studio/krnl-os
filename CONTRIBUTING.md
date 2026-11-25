@@ -34,6 +34,7 @@ Include a short description of the change, how you checked its behavior, and
 screenshots for visible UI changes. Add focused tests for new backend behavior
 and bug fixes. PRs should target `main`.
 
-KRNL OS is closed source, with all rights reserved (see [LICENSE](LICENSE)). By
-submitting a contribution, you agree that it becomes part of KRNL OS on the same
-terms.
+KRNL OS is under the Functional Source License 1.1, ALv2 Future License (see
+[LICENSE](LICENSE)). The connectors and the dev mode SDK are under the MIT License.
+By submitting a contribution, you agree that it is released under the licence of
+the part of the repo it changes.

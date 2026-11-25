@@ -32,12 +32,13 @@ KRNL OS stores your content, files and History without end-to-end encryption. Th
 
 ## Who handles your data
 
-- **Vercel:** hosting and the app's server (Mumbai, India).
-- **Supabase:** the database and live updates (Mumbai, India).
+- **Fly.io:** hosting, the app's server and the database (Singapore).
 - **Cloudflare:** file storage (R2) [confirm: the bucket's location], and the bot check on public forms that use it (Turnstile).
 - **WorkOS:** sign-in and sign-in emails (United States).
 - **Google and GitHub:** only if you sign in with them, or connect a GitHub repository.
 - **what changed?:** our own release-notes service, only for projects you link to it.
+- **Dodo Payments:** payments, tax and invoices, as our merchant of record.
+- **Vercel and Supabase:** the older version of KRNL OS, until we finish moving to Fly.io (Mumbai, India).
 
 The [Privacy Policy](/privacy) has the details.
 

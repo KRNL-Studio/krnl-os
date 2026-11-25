@@ -346,10 +346,12 @@ free service. A flood from many addresses at once is for the platform: turn on V
 Mode or add a firewall rule for `/api/forms/` and `/api/devmode/frame` if it ever happens. The public
 changelog is not served from here; it is what changed?, which has its own limits.
 
-### Privacy, Terms, Security, Pricing and Contact (KOB-16)
+### Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16)
 
-The five pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/security`,
-`/pricing` and `/contact`. They are **off on production** until Rohit approves the text: `LEGAL_LIVE` in
+The seven pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/refunds`,
+`/dpa`, `/security`, `/pricing` and `/contact`. They describe selling through Dodo Payments as merchant
+of record. Dodo's verification reviews the live site: a visitor with no account must be able to reach
+Pricing, Terms, Privacy, Refunds and Contact from the footer, so turn them on before applying. They are **off on production** until Rohit approves the text: `LEGAL_LIVE` in
 `hub/shared/legal.ts` is `false`, so production has no such routes, no footer links and no Terms to
 accept. Local development and the verify skill show them with a "Draft" note, and each fact still to
 come is written `[confirm: …]` and highlighted.

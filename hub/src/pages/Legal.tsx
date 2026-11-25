@@ -1,4 +1,4 @@
-// Privacy, Terms, Security, Pricing and Contact (KOB-16). The text is in ./legal/*.md. A fact still to come from Rohit
+// Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16). The text is in ./legal/*.md. A fact still to come from Rohit
 // is written [confirm: …] and shown highlighted, and every page says it is a draft until the pages go live.
 import type { ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -9,12 +9,14 @@ import { LEGAL_LIVE, LEGAL_PAGES, type LegalSlug } from '../../shared/legal';
 import { LegalLinks } from '@/shell/LegalLinks';
 import privacy from './legal/privacy.md?raw';
 import terms from './legal/terms.md?raw';
+import refunds from './legal/refunds.md?raw';
+import dpa from './legal/dpa.md?raw';
 import security from './legal/security.md?raw';
 import pricing from './legal/pricing.md?raw';
 import contact from './legal/contact.md?raw';
 import { withoutFrontMatter } from './legal/frontMatter';
 
-const TEXT: Record<LegalSlug, string> = { privacy, terms, security, pricing, contact };
+const TEXT: Record<LegalSlug, string> = { privacy, terms, refunds, dpa, security, pricing, contact };
 
 /** "[confirm: …]" becomes a link to #confirm, which renders as a highlight rather than a link. */
 const marked = (md: string) => md.replace(/\[confirm: ([^\]]+)\]/g, '[confirm: $1](#confirm)');

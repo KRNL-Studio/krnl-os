@@ -234,3 +234,17 @@ in the database toolbar and row menus. Templates use the row page's editor;
 off and require a person with Docs edit access to publish. Watch responses to get
 new submissions in your inbox. Agents can list templates/forms and pass a template
 name to `db_rows_add`; they cannot publish forms.
+
+## Licence
+
+KRNL OS is source available under the [Functional Source License, Version 1.1, ALv2 Future
+License](LICENSE) (FSL-1.1-ALv2, also called FSL-1.1-Apache-2.0). You may use, change and share the
+code for any purpose except a competing product or service. Two years after each version is
+released, that version is also yours under the Apache License 2.0. The licensor is Rohit Goyal
+(KRNL Studio).
+
+The connectors (`packages/connectors/`) and the dev mode SDK (`packages/devmode/`) are under the
+[MIT License](packages/connectors/LICENSE), so you can build them into your own apps freely.
+
+"KRNL OS" and "KRNL Studio" are trademarks. Neither licence lets you use them, apart from saying
+where the code came from.
