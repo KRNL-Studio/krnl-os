@@ -12,12 +12,13 @@ let storage: MemoryStorage;
 let session: MemoryStorage;
 let ids = 0;
 /** A window: the shared localStorage, and its own sessionStorage (`own`, this window's by default). */
-const registry = (own: Storage = session) =>
+const registry = (own: Storage = session, windowLabel?: string) =>
   createHomeRegistry(storage, {
     now: () => 1_700_000_000_000,
     newId: () => `home_${++ids}`,
     newAuthRef: () => `ref_${String(ids).padStart(12, '0')}`,
     session: own,
+    windowLabel,
   });
 
 beforeEach(() => {
@@ -206,6 +207,17 @@ describe('the registry', () => {
     // And a new window opens Local now, the last choice made.
     expect(registry(new MemoryStorage()).active()).toBe(LOCAL_HOME);
     expect(storage.getItem(ACTIVE_HOME_KEY)).toBeNull();
+  });
+
+  test('desktop windows keep their own homes when relaunched with fresh sessions', () => {
+    const first = registry(new MemoryStorage(), 'main-0');
+    const vps = first.add({ name: 'VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    const second = registry(new MemoryStorage(), 'main-1');
+    second.setActive(vps.id);
+
+    expect(registry(new MemoryStorage(), 'main-0').active()).toBe(LOCAL_HOME);
+    expect(registry(new MemoryStorage(), 'main-1').active().id).toBe(vps.id);
+    expect(registry(new MemoryStorage(), 'main-2').active().id).toBe(vps.id);
   });
 
   test('an authRef names one home only: a second is refused, and a stored duplicate is dropped (#5)', () => {
