@@ -943,7 +943,9 @@ fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
         return None;
     }
     let rest = uri.path().strip_prefix('/').unwrap_or(uri.path());
-    let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/"];
+    // Also kept here, unlike legacy: the realtime socket `/api/config` points devices at, and the health
+    // probe the desktop runs before it trusts a remote home. Both answer the old host directly.
+    let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/", "realtime/", "healthz"];
     if kept.iter().any(|p| rest.starts_with(p)) {
         return None;
     }
@@ -1423,6 +1425,7 @@ mod tests {
         }
         let mut app = app("devmode-bytes");
         app.ui = Some(ui.clone());
+        app.set_cors(crate::hosted::Cors::new(["https://app.krnl.studio".to_owned()]).unwrap());
         let router = router(Arc::new(app));
         let get = |path: String| {
             let router = router.clone();
@@ -1449,6 +1452,16 @@ mod tests {
         assert_eq!((status, &body[..]), (StatusCode::OK, &b"loader"[..]));
         assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=300");
         assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        // An origin on this core's own list still gets the public answer, without credentials.
+        let req = Request::builder()
+            .uri("/devmode.js")
+            .header("host", "127.0.0.1:0")
+            .header("origin", "https://app.krnl.studio")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(!res.headers().contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
         // Nothing else is marked readable by every site.
         let (_, headers, _) = get("/".into()).await;
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");

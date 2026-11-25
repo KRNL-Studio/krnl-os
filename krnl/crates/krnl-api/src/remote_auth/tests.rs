@@ -1471,9 +1471,15 @@ async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
         );
     }
     assert_eq!(at("ATLAS.krnl.studio:443", "/signin").await.0, StatusCode::PERMANENT_REDIRECT);
-    for path in
-        ["/api/health", "/agent/install.sh", "/.well-known/oauth-authorization-server", "/callback", "/connect/x"]
-    {
+    for path in [
+        "/api/health",
+        "/agent/install.sh",
+        "/.well-known/oauth-authorization-server",
+        "/callback",
+        "/connect/x",
+        "/healthz",
+        "/realtime/v1/websocket",
+    ] {
         assert_ne!(at("atlas.krnl.studio", path).await.0, StatusCode::PERMANENT_REDIRECT, "{path}");
     }
     assert_eq!(at("atlas.krnl.studio", "/api/health").await.0, StatusCode::OK);
