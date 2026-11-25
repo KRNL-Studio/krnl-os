@@ -54,7 +54,7 @@ jobs:
     name: side-by-side (G1)
     # Keep the Ubuntu 24.04 environment for both backends and the comparison.
     runs-on: [self-hosted, linux, x64, krnl-2404]
-    # The setup hook waits for one of two slots. Allow an hour there and another
+    # The setup hook waits for the one job slot. Allow an hour there and another
     # hour for the cold build, the comparison and cleanup.
     timeout-minutes: 120
     env:

@@ -23,7 +23,7 @@ CONTROL = ROOT / "control"
 RELEASES = ("2204", "2404", "2604")
 REPO = "https://github.com/KRNL-Studio/krnl-os"
 RESERVE = 60 * 1024**3
-CAP = 24_899_584_000
+CAP = 37_580_963_840
 RUNNER_VERSION = "2.338.2"
 RUNNER_SHA256 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 NETWORK = "version: 2\nethernets:\n  ci:\n    match:\n      macaddress: '52:54:00:72:01:01'\n    dhcp4: true\n"
@@ -36,6 +36,32 @@ umask 077
 tar -xf /run/krnl-ci-seed/runner-state.tar .runner .credentials .credentials_rsaparams
 chown ci:ci .runner .credentials .credentials_rsaparams
 umount /run/krnl-ci-seed
+# One job, then power off even if the runner does not exit after it: twice the listener stayed up,
+# offline and holding its slot, after a job of a few seconds. The job-completed hook marks the job
+# done; three minutes later (time to report it) the disposable guest is switched off outright.
+umask 022
+install -d -o ci -g ci -m 700 /run/krnl-ci-done
+cat > /usr/local/lib/krnl-ci/job-done <<'EOF'
+#!/bin/sh
+exec touch /run/krnl-ci-done/job
+EOF
+chmod 755 /usr/local/lib/krnl-ci/job-done
+install -d /etc/systemd/system/krnl-actions-runner.service.d
+cat > /etc/systemd/system/krnl-actions-runner.service.d/job-done.conf <<'EOF'
+[Service]
+Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/lib/krnl-ci/job-done
+EOF
+cat > /etc/systemd/system/krnl-ci-done.path <<'EOF'
+[Path]
+PathExists=/run/krnl-ci-done/job
+EOF
+cat > /etc/systemd/system/krnl-ci-done.service <<'EOF'
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 180; exec systemctl poweroff --force --force'
+EOF
+systemctl daemon-reload
+systemctl start krnl-ci-done.path
 systemctl --no-block start krnl-actions-runner.service
 """
 
@@ -187,7 +213,7 @@ def broker(path, ended):
                 continue
         while not ended.is_set():
             if free_space() >= RESERVE:
-                for number in (1, 2):
+                for number in (1,):
                     with (CONTROL / f"slot-{number}.lock").open("a") as slot:
                         try:
                             fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
