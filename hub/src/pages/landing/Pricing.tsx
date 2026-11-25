@@ -82,8 +82,8 @@ export function Pricing() {
                     </li>
                   ))}
                 </ul>
-                <a href="/signin" className={cn('l-btn mt-7', plan.perSeat ? 'l-btn-ink' : 'l-btn-white')} aria-label={`Start free trial of ${plan.name}`}>
-                  Start free trial {plan.perSeat && <ArrowRight className="l-arrow size-4" aria-hidden />}
+                <a href="/signin" className={cn('l-btn mt-7', plan.perSeat ? 'l-btn-ink' : 'l-btn-white')} aria-label={`Get started with ${plan.name}`}>
+                  Get started {plan.perSeat && <ArrowRight className="l-arrow size-4" aria-hidden />}
                 </a>
               </Reveal>
             );
