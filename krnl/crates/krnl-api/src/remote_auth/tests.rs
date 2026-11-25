@@ -500,6 +500,19 @@ async fn browsers_at_allowed_origins_are_answered_and_others_are_not() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(crate::router(app.clone()).oneshot(ours).await.unwrap().status(), StatusCode::OK);
+    // A platform's health check (Fly's) asks by the machine's own address: /healthz alone answers it,
+    // and only to GET or HEAD.
+    let probe = |method: Method, uri: &str| {
+        let req = axum::http::Request::builder().method(method).uri(uri).header("host", "172.19.4.2:8080");
+        let app = app.clone();
+        let req = req.body(Body::empty()).unwrap();
+        async move { crate::router(app).oneshot(req).await.unwrap().status() }
+    };
+    assert_eq!(probe(Method::GET, "/healthz").await, StatusCode::OK);
+    assert_eq!(probe(Method::HEAD, "/healthz").await, StatusCode::OK);
+    for (method, uri) in [(Method::POST, "/healthz"), (Method::GET, "/healthz/x"), (Method::GET, "/api/health")] {
+        assert_eq!(probe(method, uri).await, StatusCode::FORBIDDEN, "{uri}");
+    }
 
     assert!(crate::hosted::Cors::new(["https://app.krnl.studio/path".to_owned()]).is_err());
     assert!(crate::hosted::Cors::new(["not a url".to_owned()]).is_err());

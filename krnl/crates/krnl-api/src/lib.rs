@@ -181,9 +181,9 @@ pub struct App {
     /// The one other origin (a KRNL Cloud dashboard) that may hand a browser a session at
     /// `/auth/session` across origins (`set_session_origin`, session.rs).
     pub(crate) session_origin: std::sync::OnceLock<String>,
-    /// Whether a loopback peer is a reverse proxy whose `X-Forwarded-For` / `X-Real-IP` name the real
-    /// caller (krnl-serve `--trust-proxy`, hosted.rs `forwarded_client`).
-    pub(crate) trust_proxy: std::sync::atomic::AtomicBool,
+    /// Which peers are a reverse proxy, and the header of theirs that names the real caller (krnl-serve
+    /// `--trust-proxy`, hosted.rs `forwarded_client`). None: every peer is taken as it is.
+    pub(crate) trust_proxy: std::sync::OnceLock<hosted::TrustProxy>,
     /// The signal every long-lived part of the core stops on (shutdown.rs).
     pub shutdown: shutdown::Shutdown,
     /// Realtime sockets open, by caller address, for the upgrade limits (`websocket`).
@@ -314,10 +314,10 @@ impl App {
         self.session_origin.set(origin).ok();
     }
 
-    /// Take a loopback peer's `X-Forwarded-For` / `X-Real-IP` as the caller's address, for the per-address
-    /// limits (krnl-serve `--trust-proxy`: a TLS proxy such as Caddy on this machine).
-    pub fn set_trust_proxy(&self, on: bool) {
-        self.trust_proxy.store(on, std::sync::atomic::Ordering::SeqCst);
+    /// Take the address a trusted proxy names as the caller's, for the per-address limits (krnl-serve
+    /// `--trust-proxy`: Caddy on this machine, or Fly's proxy). Set once, before serving.
+    pub fn set_trust_proxy(&self, trust: hosted::TrustProxy) {
+        self.trust_proxy.set(trust).ok();
     }
 
     /// The public origin set with `set_public_origin`, as text.
@@ -919,9 +919,12 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     if app.remote_auth.is_remote() {
         // A hosted core is reached by its public name, and every caller carries its own sign-in, so the
         // name is checked only against the hosts it was told to answer for, if any.
+        // A platform's health check (Fly's) asks by the machine's own address, so `GET /healthz`, which
+        // says only whether the core is up, is answered by any name.
         let name =
             host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(n, _)| n);
-        if !app.allowed_hosts.is_empty() && !app.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        let probe = matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == "/healthz";
+        if !probe && !app.allowed_hosts.is_empty() && !app.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
             return (StatusCode::FORBIDDEN, "Wrong host").into_response();
         }
     } else if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {

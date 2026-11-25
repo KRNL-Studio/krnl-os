@@ -115,7 +115,23 @@ fn the_object_store_is_configured_only_by_its_settings() {
         (config.bucket.as_str(), config.prefix.as_str(), config.region.as_str()),
         ("krnl-blobs", "workspaces/one", "auto")
     );
-    assert_eq!(S3Client::new(config.clone()).object_key("kg2abc"), "workspaces/one/kg2abc");
+    let client = S3Client::new(config.clone());
+    assert_eq!(client.object_key("kg2abc"), "workspaces/one/kg2abc");
+    // R2 as it wants to be asked: path style on the account's endpoint, signed for region `auto`, with
+    // the payload's own hash and none of the checksum headers it does not take.
+    let url = client.object_url("workspaces/one/backups/a b", &[]);
+    assert_eq!(url.as_str(), "https://acct.r2.cloudflarestorage.com/krnl-blobs/workspaces/one/backups/a%20b");
+    let listing = client.object_url("", &[("list-type", "2"), ("prefix", "workspaces/one/backups/")]);
+    assert_eq!(
+        listing.as_str(),
+        "https://acct.r2.cloudflarestorage.com/krnl-blobs?list-type=2&prefix=workspaces%2Fone%2Fbackups%2F"
+    );
+    let headers = client.signed_headers("GET", &url, &[], EMPTY_SHA256, "20261125T120000Z");
+    let auth = &headers.iter().find(|(n, _)| n == "authorization").unwrap().1;
+    assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKID/20261125/auto/s3/aws4_request"), "{auth}");
+    assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"), "{auth}");
+    assert!(headers.iter().any(|(n, v)| n == "host" && v == "acct.r2.cloudflarestorage.com"));
+    assert!(!headers.iter().any(|(n, _)| n.starts_with("x-amz-checksum") || n.starts_with("x-amz-sdk")));
     // The secret never reaches a log line.
     assert!(!format!("{config:?}").contains("very-secret"));
 }
