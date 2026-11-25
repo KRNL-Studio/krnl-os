@@ -6,7 +6,9 @@ After=krnl-ci-volume.service
 
 [Service]
 ExecStart=/usr/bin/python3 %h/krnl-build/ci/bin/ci-runner.py serve %i
-CPUQuota=210%
+# Four vCPUs (ci-runner.py GUEST_CPUS). The guests' slice has a low CPU weight
+# (krnl-ci-vm.slice-weight.conf), so the desktop's own work goes first when the host is busy.
+CPUQuota=380%
 MemoryMax=6400M
 TasksMax=128
 Restart=always

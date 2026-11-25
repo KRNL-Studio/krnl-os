@@ -83,6 +83,9 @@ jobs:
       # A cache of its own: the core job's is built without test-identities.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
+          # evicting main's, which every pull request restores from.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
           key: test-identities
       - name: Build krnl-serve, serving several people

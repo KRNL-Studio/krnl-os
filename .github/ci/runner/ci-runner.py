@@ -23,7 +23,11 @@ CONTROL = ROOT / "control"
 RELEASES = ("2204", "2404", "2604")
 REPO = "https://github.com/KRNL-Studio/krnl-os"
 RESERVE = 60 * 1024**3
-CAP = 24_899_584_000
+CAP = 37_580_963_840
+# The tests are CPU bound: with two CPUs a guest ran flat out while half the host sat idle. Four
+# vCPUs per guest, two admitted at once, fill the 8 threads only when the host has nothing else to
+# do; krnl-ci-vm@.service caps each guest and gives way to the desktop under contention.
+GUEST_CPUS = 4
 RUNNER_VERSION = "2.338.2"
 RUNNER_SHA256 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 NETWORK = "version: 2\nethernets:\n  ci:\n    match:\n      macaddress: '52:54:00:72:01:01'\n    dhcp4: true\n"
@@ -36,6 +40,38 @@ umask 077
 tar -xf /run/krnl-ci-seed/runner-state.tar .runner .credentials .credentials_rsaparams
 chown ci:ci .runner .credentials .credentials_rsaparams
 umount /run/krnl-ci-seed
+# One job, then power off even if the runner does not exit after it: twice the listener stayed up,
+# offline and holding its slot, after a job of a few seconds. The job-completed hook marks the job
+# done; three minutes later (time to report it) the disposable guest is switched off outright.
+umask 022
+install -d -o ci -g ci -m 700 /run/krnl-ci-done
+cat > /usr/local/lib/krnl-ci/job-done.sh <<'EOF'
+#!/bin/sh
+exec touch /run/krnl-ci-done/job
+EOF
+chmod 755 /usr/local/lib/krnl-ci/job-done.sh
+install -d /etc/systemd/system/krnl-actions-runner.service.d
+cat > /etc/systemd/system/krnl-actions-runner.service.d/job-done.conf <<'EOF'
+[Service]
+Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/lib/krnl-ci/job-done.sh
+EOF
+cat > /etc/systemd/system/krnl-ci-done.path <<'EOF'
+[Path]
+PathExists=/run/krnl-ci-done/job
+EOF
+cat > /etc/systemd/system/krnl-ci-done.service <<'EOF'
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 180; exec systemctl poweroff --force --force'
+EOF
+# The image's runner unit says CARGO_BUILD_JOBS=2, from when guests had two CPUs. Follow the CPUs
+# this guest was given (GUEST_CPUS below), so the image need not be rebuilt when that changes.
+cat > /etc/systemd/system/krnl-actions-runner.service.d/cpus.conf <<EOF
+[Service]
+Environment=CARGO_BUILD_JOBS=$(nproc)
+EOF
+systemctl daemon-reload
+systemctl start krnl-ci-done.path
 systemctl --no-block start krnl-actions-runner.service
 """
 
@@ -147,7 +183,7 @@ def guest(release, *, listening=False, maintenance=False):
                 network += f",hostfwd=tcp:127.0.0.1:{31000 + int(release)}-:22"
             argv = [
                 "qemu-system-x86_64", "-machine", "pc,accel=kvm", "-smbios", "type=1,serial=ds=nocloud",
-                "-cpu", "host", "-smp", "2", "-m", "5632", "-display", "none", "-serial", "none",
+                "-cpu", "host", "-smp", str(GUEST_CPUS), "-m", "5632", "-display", "none", "-serial", "none",
                 "-nodefaults", "-monitor", "none", "-no-reboot",
                 "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
                 "-qmp", f"unix:{p['qmp']},server=on,wait=off", "-nic", network,
