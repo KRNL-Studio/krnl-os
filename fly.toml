@@ -63,6 +63,7 @@ kill_timeout = 45
     path = "/healthz"
 
 [[vm]]
+  # The smallest size that runs it: an empty workspace's core holds about 30 MB.
   cpu_kind = "shared"
   cpus = 1
-  memory = "1gb"
+  memory = "512mb"
