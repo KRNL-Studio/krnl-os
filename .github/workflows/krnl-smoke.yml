@@ -87,10 +87,11 @@ jobs:
       # The app's libraries, and what the test runs it in: a private D-Bus session (dbus-run-session,
       # dbus-send), a GNOME keyring and Xvfb.
       - name: Install WebKitGTK, a keyring and a virtual display
+        # The CI guests' images have them (.github/ci/runner/provision-guest.sh), so this only checks.
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config \
-            dbus-daemon dbus-bin gnome-keyring xvfb xauth
+          packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
+            dbus-daemon dbus-bin gnome-keyring xvfb xauth)
+          dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get update -q && sudo apt-get install -y -q "${packages[@]}"; }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
