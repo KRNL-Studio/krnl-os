@@ -1463,6 +1463,7 @@ async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
         ("/w/abc/p/def?github=connected", "https://os.krnl.studio/w/abc/p/def?github=connected"),
         ("/devmode.js", "https://os.krnl.studio/devmode.js"),
         ("/api", "https://os.krnl.studio/api"),
+        ("/healthzz", "https://os.krnl.studio/healthzz"),
     ] {
         assert_eq!(
             at("atlas.krnl.studio", path).await,

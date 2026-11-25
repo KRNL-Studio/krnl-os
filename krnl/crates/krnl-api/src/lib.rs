@@ -945,8 +945,8 @@ fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
     let rest = uri.path().strip_prefix('/').unwrap_or(uri.path());
     // Also kept here, unlike legacy: the realtime socket `/api/config` points devices at, and the health
     // probe the desktop runs before it trusts a remote home. Both answer the old host directly.
-    let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/", "realtime/", "healthz"];
-    if kept.iter().any(|p| rest.starts_with(p)) {
+    let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/", "realtime/"];
+    if rest == "healthz" || kept.iter().any(|p| rest.starts_with(p)) {
         return None;
     }
     let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
