@@ -311,6 +311,29 @@ jobs:
     outputs:
       packages: ${{ steps.signed.outputs.artifact-id || needs.mac.outputs.packages }}
     steps:
+      - name: Remove stale KRNL signing keychain
+        run: &remove_signing_keychain |
+          set -o pipefail
+          kc="${RUNNER_TEMP:?}/developer-id.keychain-db"
+          login="$HOME/Library/Keychains/login.keychain-db"
+          trap 'rm -f "$kc" "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12"' EXIT
+          current=$(security list-keychains -d user | sed -E 's/^ *"|" *$//g')
+          keychains=()
+          found=false
+          while IFS= read -r path; do
+            if [ "$path" = "$kc" ]; then
+              found=true
+            elif [ -n "$path" ]; then
+              keychains+=("$path")
+            fi
+          done <<< "$current"
+          if [ "$found" = true ]; then
+            if ! printf '%s\n' "${keychains[@]}" | grep -Fx -- "$login" > /dev/null; then
+              echo "Cannot remove the signing keychain from a search list without the login keychain."
+              exit 1
+            fi
+            security list-keychains -d user -s "${keychains[@]}"
+          fi
       - name: Is there a Developer ID?
         id: has
         env:
@@ -339,17 +362,15 @@ jobs:
         run: |
           set -o pipefail
           umask 077
-          kc="$RUNNER_TEMP/developer-id.keychain-db"
-          # Creating a keychain can add it to the search list. Save only a verified snapshot.
+          kc="${RUNNER_TEMP:?}/developer-id.keychain-db"
+          # Creating a keychain can add it to the search list.
           security default-keychain -d user > /dev/null
           login="$HOME/Library/Keychains/login.keychain-db"
-          snapshot="$RUNNER_TEMP/keychain-search"
-          security list-keychains -d user | sed -E 's/^ *"|" *$//g' > "$snapshot.staging"
-          if [ ! -f "$login" ] || [ ! -s "$snapshot.staging" ] || ! grep -Fxq -- "$login" "$snapshot.staging"; then
-            echo "Could not save the keychain search list with the login keychain."
+          if [ ! -f "$login" ] || ! security list-keychains -d user |
+            sed -E 's/^ *"|" *$//g' | grep -Fx -- "$login" > /dev/null; then
+            echo "Cannot create a signing keychain without the login keychain in the search list."
             exit 1
           fi
-          mv "$snapshot.staging" "$snapshot"
           kp=$(openssl rand -hex 24)
           security create-keychain -p "$kp" "$kc"
           security set-keychain-settings -lut 3600 "$kc"
@@ -422,17 +443,7 @@ jobs:
           find "$RUNNER_TEMP/signed" -type f
       - name: Remove the keychain
         if: always()
-        run: |
-          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/keychain-search.staging"
-          kc="$RUNNER_TEMP/developer-id.keychain-db"
-          deleted=0
-          if [ -f "$kc" ]; then security delete-keychain "$kc" || deleted=$?; fi
-          if [ -s "$RUNNER_TEMP/keychain-search" ]; then
-            keychains=()
-            while IFS= read -r path; do keychains+=("$path"); done < "$RUNNER_TEMP/keychain-search"
-            security list-keychains -d user -s "${keychains[@]}"
-          fi
-          exit "$deleted"
+        run: *remove_signing_keychain
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.has.outputs.id
         id: signed
@@ -599,7 +610,7 @@ jobs:
           hdiutil detach "$RUNNER_TEMP/dmg"
           trap - EXIT
       - name: Report the skipped app launch
-        run: echo "::notice::App launch skipped on krnl-mac because the installed app uses the login keychain. Run the signed Mac checklist on a disposable Mac or VM."
+        run: echo "::warning::Mac DMG app launch ($ARCH) skipped on krnl-mac because the installed app uses the login keychain. Run the signed Mac checklist on a disposable Mac or VM."
 
   open-mac-intel:
     name: open (dmg, x86_64)
@@ -651,7 +662,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Report the skipped fixture update check
-        run: echo "::notice::Mac fixture update check skipped on krnl-mac because the installed app uses the login keychain. Run update-test.sh run on a disposable Mac or VM."
+        run: echo "::warning::Mac fixture updater check (reject bad updates, install and relaunch) skipped on krnl-mac because the installed app uses the login keychain. Run update-test.sh run on a disposable Mac or VM."
 
   # A tag's update packages, signed for its version with the release key, once every package has been
   # built and checked above: only the artifacts those runs checked are signed, taken by the
@@ -858,4 +869,4 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Report the skipped live update check
-        run: echo "::notice::Mac live update check skipped on krnl-mac because the installed app uses the login keychain. Run update-test.sh live on a disposable Mac or VM."
+        run: echo "::warning::Mac live updater check (install from the public feed and relaunch) skipped on krnl-mac because the installed app uses the login keychain. Run update-test.sh live on a disposable Mac or VM."

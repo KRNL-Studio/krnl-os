@@ -82,7 +82,7 @@ gh run download "$desktop_run" --repo "$source_repo" -n linux-packages -D "$test
 
 Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, both Mac package checks, all Linux installs and opens, and the Linux fixture update job. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If artifact upload reports a storage quota, check organisation **Billing and licensing → Usage**, free or raise Actions storage and wait for recalculation before retrying. If the repo or inputs change, rehearse the new candidate.
 
-Before tagging, download the Mac updater fixture and run it from the source checkout on a disposable test Mac or VM with a clean login keychain.
+Before tagging, download the Mac updater fixture and run it from the source checkout on a disposable test Mac or VM with a clean login keychain. Do this before the first launch of the signed app.
 
 ```sh
 gh run download "$desktop_run" --repo "$source_repo" -n update-test-mac -D "$test_dir/update-test-mac"
@@ -112,6 +112,13 @@ open -na "$app" --args --db "$test_dir/krnl.db" --windows 2
 
 Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `0.1.0` and `arm64` plus `x86_64`. Mark each item with the run ID and Mac/OS used.
 
+Quit the native instance before launching the Intel slice on Apple silicon with Rosetta.
+
+```sh
+arch -x86_64 "$app/Contents/MacOS/$exe" --db "$test_dir/krnl-intel.db" --windows 2
+```
+
+- [ ] **Mac updater fixture.** Run the fixture command above on a disposable Mac or VM before opening the signed app. Confirm it refuses the replayed, unversioned and wrong-key updates, then installs the valid update and relaunches on the new version. Record the fixture result even if the Actions job is green.
 - [ ] **Settings.** In the focused window choose **KRNL OS → Settings…**. Return to the workspace and press **Cmd+comma**. Both open Settings in the focused window.
 - [ ] **Title bars.** With two windows open, switch **Settings → Appearance** between Light and Dark. Focus and drag each by its title bar in both modes. Check text contrast, traffic lights, no overlapping controls and independent movement.
 - [ ] **GitHub sign-in.** As a workspace owner or admin, open a project's **GitHub** dialog and choose **Sign in to GitHub**. Check that the message gives the verification address and code. Use **Open GitHub**, approve with a test account and confirm the app shows the right account and asks to use it. Choose **Use this account** and check the signed-in message. Keep codes out of screenshots.
@@ -119,7 +126,7 @@ Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `
 - [ ] **Restore last page.** Open a specific project page, note its title, then quit with **Cmd+Q**. Reopen the same app and database with `open -na "$app" --args --db "$test_dir/krnl.db"`. The window returns to that page.
 - [ ] **Mac picker and export.** Attach a uniquely named small text file with known contents to a message in the test workspace. Use the Mac file picker to select it, send the message and open the attachment. As an admin choose **Settings → Export workspace**. Use `unzip -l <export.zip>` and extract the entry to compare its bytes to the picked file. Expect the file and its original contents in the ZIP.
 
-For a failed item, record the step, build SHA, run ID and visible error. Keep the tags off the remote until the six items and the package checks pass.
+For a failed item, record the step, build SHA, run ID and visible error. Keep the tags off the remote until every checklist item and the package checks pass.
 
 ## 4. Retire any stale source tags ahead of the release push
 
