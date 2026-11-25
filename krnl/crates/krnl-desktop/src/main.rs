@@ -30,8 +30,8 @@ use startup::{At, Failure, Step};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-#[cfg(target_os = "macos")]
 mod file_downloads;
+#[cfg(target_os = "macos")]
 mod macos;
 mod menu;
 mod native_auth;
@@ -180,7 +180,7 @@ fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, sta
             ok
         })
         // "Open file" saves the core's own file to Downloads and shows it; any other download is refused.
-        .on_download(move |_, event| downloads.on_event(event))
+        .on_download(move |webview, event| downloads.on_event(webview.app_handle().path().download_dir().ok(), event))
         .on_page_load(move |w, payload| {
             // The page is going: the remote homes' sockets it opened go with it.
             if payload.event() == PageLoadEvent::Started {

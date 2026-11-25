@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest';
-import { coreFileUrl, installDesktopFileOpener, NOT_A_LOCAL_FILE, openFile } from '../src/lib/openFile';
+import { coreFileUrl, NOT_A_FILE_LINK, NOT_A_LOCAL_FILE, openFile, openFileBlock } from '../src/lib/openFile';
 
 const file = '/api/storage/abc?storageId=k1&token=t.s';
 const enterDesktop = () => Object.defineProperty(window, '__KRNL_LOCAL__', { value: {}, configurable: true });
@@ -26,6 +26,15 @@ test('only the page origin’s own storage links are core files', () => {
     `https://elsewhere.example${file}`,
     `//elsewhere.example${file}`,
     '/api/storage/',
+    '/api/storage/abc/def?storageId=k1&token=t.s',
+    '/api/storage/abc?storageId=k1&token=t.s&__path=health',
+    '/api/storage/abc?__path=mcp/authorize&storageId=k1&token=t.s',
+    '/api/storage/abc?storageId=k1&token=t.s&x=1',
+    '/api/storage/abc?storageId=k1&token=t.s&token=u.v',
+    '/api/storage/abc?storageId=&token=t.s',
+    '/api/storage/abc?storageId=k1',
+    '/api/storage/abc',
+    `${file}#x`,
     '/api/storage/../rpc',
     '/api/rpc',
     'javascript:alert(1)',
@@ -78,18 +87,69 @@ test('the desktop refuses a file on another origin', async () => {
   expect(saved).toEqual([]);
 });
 
-test('in the desktop, window.open of a core file saves it and anything else goes on as before', () => {
-  const original = vi.fn(() => null);
-  window.open = original;
-  installDesktopFileOpener();
-  expect(window.open).toBe(original);
+test('a browser never puts a link that is not a web address into the tab', async () => {
+  for (const link of ['javascript:alert(1)', 'data:text/html,hi']) {
+    const tab = { opener: null, location: { href: '' }, close: vi.fn() };
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    await expect(openFile(async () => link)).rejects.toThrow(NOT_A_FILE_LINK);
+    expect(tab.location.href).toBe('');
+    expect(tab.close).toHaveBeenCalled();
+  }
+});
+
+const say = () => ({ info: vi.fn(), error: vi.fn() });
+
+test('the file block button saves a core file in the desktop and says so, without window.open', async () => {
   enterDesktop();
-  installDesktopFileOpener();
   const saved = watchDownloads();
-  expect(window.open(`${location.origin}${file}`)).toBeNull();
+  const open = vi.spyOn(window, 'open');
+  const told = say();
+  const resolve = vi.fn(async (link: string) => (link === 'atlas://file/k1' ? file : link));
+  await openFileBlock('atlas://file/k1', resolve, told);
+  expect(resolve).toHaveBeenCalledWith('atlas://file/k1');
   expect(saved).toEqual([`${location.origin}${file}`]);
-  expect(original).not.toHaveBeenCalled();
-  window.open('https://example.test/', '_blank');
-  expect(original).toHaveBeenCalledWith('https://example.test/', '_blank', undefined);
-  expect(saved).toHaveLength(1);
+  expect(told.info).toHaveBeenCalledWith('Saving the file to your Downloads folder.');
+  expect(open).not.toHaveBeenCalled();
+});
+
+test('the file block button says why a remote or external file cannot open in the desktop', async () => {
+  enterDesktop();
+  const saved = watchDownloads();
+  for (const link of [`https://remote.example${file}`, 'https://example.test/report.pdf']) {
+    const told = say();
+    await openFileBlock(link, undefined, told);
+    expect(told.error).toHaveBeenCalledWith(NOT_A_LOCAL_FILE);
+  }
+  expect(saved).toEqual([]);
+});
+
+test('the file block button opens the file in a browser tab, and says when the tab was blocked', async () => {
+  const tab = { opener: window as unknown, location: { href: '' }, close: vi.fn() };
+  vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+  const told = say();
+  await openFileBlock('atlas://file/k1', async () => `https://files.example${file}`, told);
+  expect(tab.location.href).toBe(`https://files.example${file}`);
+  expect(told.info).not.toHaveBeenCalled();
+  expect(told.error).not.toHaveBeenCalled();
+  vi.spyOn(window, 'open').mockReturnValue(null);
+  await openFileBlock(file, undefined, told);
+  expect(told.error).toHaveBeenCalledWith(expect.stringContaining('blocked the file window'));
+});
+
+test('window.open is left alone in the desktop: a same-origin storage link from another caller is not saved', async () => {
+  enterDesktop();
+  const native = window.open;
+  await import('../src/docs/documentToolbar');
+  expect(window.open).toBe(native);
+});
+
+test("the editor toolbar replaces only BlockNote's download button", async () => {
+  const { getFormattingToolbarItems } = await import('@blocknote/react');
+  const { documentToolbarItems } = await import('../src/docs/documentToolbar');
+  const { FileOpenButton } = await import('../src/docs/FileOpenButton');
+  const theirs = getFormattingToolbarItems();
+  const ours = documentToolbarItems();
+  expect(ours.map((item) => item.key)).toEqual(theirs.map((item) => item.key));
+  const changed = ours.filter((item, i) => item.type !== theirs[i].type);
+  expect(changed.map((item) => [item.key, item.type])).toEqual([['fileDownloadButton', FileOpenButton]]);
 });

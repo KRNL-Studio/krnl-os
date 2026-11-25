@@ -30,7 +30,7 @@
         }
       }
     },
-    "macOS": { "signingIdentity": "-", "minimumSystemVersion": "11.0" }
+    "macOS": { "signingIdentity": "-", "minimumSystemVersion": "11.3" }
   },
   "plugins": {
     "updater": {

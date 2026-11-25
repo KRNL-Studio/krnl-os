@@ -3,7 +3,6 @@ import { AuthProvider, useAuth } from '@/auth';
 import { BrowserRouter } from 'react-router';
 import { ThemeProvider } from '@/lib/theme';
 import { restoreDesktopPlace } from '@/lib/desktopNavigation';
-import { installDesktopFileOpener } from '@/lib/openFile';
 import { HomesRoot, homesEnabled, pageHomes } from '@/homes';
 import { ErrorBoundary } from './ErrorBoundary';
 import { AppToaster } from '@/shell/AppToaster';
@@ -13,8 +12,6 @@ import { App } from './app/App';
 export function boot() {
   // The window's own home's last place (src/homes): each home keeps its own.
   restoreDesktopPlace(homesEnabled() ? pageHomes().registry.active().id : undefined);
-  // The editor's file block opens files with window.open, which the desktop webview drops.
-  installDesktopFileOpener();
 
   // No <StrictMode>: BlockNote's editor does not support it under React 19.
   createRoot(document.getElementById('root')!).render(
