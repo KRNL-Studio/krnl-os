@@ -46,11 +46,13 @@ chown ci:ci .runner .credentials .credentials_rsaparams
 umount /run/krnl-ci-seed
 # One job, then power off even if the runner does not exit after it: twice the listener stayed up,
 # offline and holding its slot, after a job of a few seconds. The job-completed hook marks the job
-# done; three minutes later (time to report it) the disposable guest is switched off outright.
+# done; a minute later the disposable guest is switched off outright. The runner has reported the
+# job within a second or two of the hook, and the guest never exited sooner than this timer, so every
+# job paid the wait: it was three minutes.
 umask 022
 install -d -o ci -g ci -m 700 /run/krnl-ci-done
 # It also tells the host's slot broker the job is over (D on the admission port), so the next job
-# need not wait out those three minutes. A failure there must not fail the job.
+# need not wait out that minute. A failure there must not fail the job.
 cat > /usr/local/lib/krnl-ci/job-done.sh <<'EOF'
 #!/bin/sh
 timeout 5 sh -c 'printf D > /dev/virtio-ports/krnl-ci-admit' 2>/dev/null || true
@@ -69,7 +71,7 @@ EOF
 cat > /etc/systemd/system/krnl-ci-done.service <<'EOF'
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'sleep 180; exec systemctl poweroff --force --force'
+ExecStart=/bin/sh -c 'sleep 60; exec systemctl poweroff --force --force'
 EOF
 # The image's runner unit says CARGO_BUILD_JOBS=2, from when guests had two CPUs. Follow the CPUs
 # this guest was given (GUEST_CPUS below), so the image need not be rebuilt when that changes.
@@ -252,7 +254,7 @@ def broker(path, ended):
 
 def released(client, ended):
     # The job-completed hook sends D: the job is over and the guest only waits to power off, so the
-    # slot goes to the next job now rather than when the guest exits up to three minutes later. A
+    # slot goes to the next job now rather than when the guest exits a minute later. A
     # job could send D early, but that only lets the third guest start, and only with the memory
     # for it (ADMIT_MEMORY).
     while not ended.is_set():
