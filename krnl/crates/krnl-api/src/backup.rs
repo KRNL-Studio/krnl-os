@@ -489,21 +489,6 @@ pub fn restore_latest(client: &S3Client, db: &Path, key: &[u8; 32], force: bool)
     restore(client, db, key, &RestoreOptions { force, ..RestoreOptions::default() })
 }
 
-/// A start that is a restore (krnl-serve `serve --restore`): with no database at `db`, restore one as
-/// `restore` does, an import cut short first stopping it; with a database there, nothing (None).
-pub fn restore_if_missing(
-    client: &S3Client,
-    db: &Path,
-    key: &[u8; 32],
-    options: &RestoreOptions,
-) -> Result<Option<BackupInfo>> {
-    if db.metadata().is_ok_and(|m| m.len() > 0) {
-        return Ok(None);
-    }
-    snapshot::check_interrupted(db)?;
-    restore(client, db, key, options).map(Some)
-}
-
 /// Put a verified backup in place of the database at `db` (no core may have it open), encrypted with
 /// `key`: the one `options.backup` names, or the newest that passes every check (the module's
 /// documentation). A database with data there is replaced only with `force`, and kept beside it.
@@ -512,7 +497,18 @@ pub fn restore(client: &S3Client, db: &Path, key: &[u8; 32], options: &RestoreOp
         std::fs::create_dir_all(dir)?;
     }
     let lock = krnl_store::DbLock::take(db)?;
-    let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
+    restore_locked(client, lock, db, key, options).map(|(info, _store)| info)
+}
+
+/// Restore while holding the database lock. The open store keeps the lock for the caller.
+pub fn restore_locked(
+    client: &S3Client,
+    lock: krnl_store::DbLock,
+    db: &Path,
+    key: &[u8; 32],
+    options: &RestoreOptions,
+) -> Result<(BackupInfo, krnl_store::Store)> {
+    let has_data = !krnl_keys::database_is_new(db)?;
     if has_data && !options.force {
         bail!("{} has data already: pass --force to replace it (it is kept beside it)", db.display());
     }
@@ -561,12 +557,15 @@ pub fn restore(client: &S3Client, db: &Path, key: &[u8; 32], options: &RestoreOp
         remove_staged(&staged);
         match outcome {
             Ok((info, installed)) => {
-                if let Err(e) = krnl_store::Store::open_locked(lock, db, key) {
-                    installed.roll_back();
-                    return Err(
-                        e.context("the restored database does not open as a workspace; the restore was rolled back")
-                    );
-                }
+                let store = match krnl_store::Store::open_locked(lock, db, key) {
+                    Ok(store) => store,
+                    Err(e) => {
+                        installed.roll_back();
+                        return Err(e.context(
+                            "the restored database does not open as a workspace; the restore was rolled back",
+                        ));
+                    }
+                };
                 installed.commit()?;
                 if !refused.is_empty() {
                     tracing::warn!(
@@ -574,7 +573,7 @@ pub fn restore(client: &S3Client, db: &Path, key: &[u8; 32], options: &RestoreOp
                         info.object
                     );
                 }
-                return Ok(info);
+                return Ok((info, store));
             }
             Err(e) => {
                 tracing::warn!("[backup] {object} cannot be restored: {e:#}");

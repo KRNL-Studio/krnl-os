@@ -68,7 +68,7 @@
 //! KRNL_SHUTDOWN_GRACE_SECS (10), and only then folds the WAL into the database file.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -322,6 +322,38 @@ fn backups_and_grace(args: &[String], blobs: bool) -> Result<(Option<BackupConfi
     Ok((Some(config), grace))
 }
 
+fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Config>) -> Result<(Store, [u8; 32])> {
+    let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
+    ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
+    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let db = krnl_keys::real_path(db)?;
+    let lock = DbLock::take(&db)?;
+    // An interrupted import must be settled before the core opens or creates its database.
+    krnl_api::snapshot::check_interrupted(&db)?;
+    let new = krnl_api::hosted::check_new_workspace(&db, hosted, init || restore)?;
+    if restore {
+        let config = blobs.context("--restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
+        let options = krnl_api::backup::RestoreOptions {
+            backup: arg(args, "--backup-key", Some("KRNL_BACKUP_KEY")).map(|k| k.trim().to_owned()),
+            max_bytes: number(args, "--max-import-bytes", "KRNL_MAX_IMPORT_BYTES")?
+                .unwrap_or(krnl_api::snapshot::DEFAULT_MAX_IMPORT_BYTES),
+            force: false,
+        };
+        if new {
+            let key = database_key(args, true)?;
+            let client = S3Client::new(config.clone());
+            let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options)?;
+            tracing::info!("restored {} onto {} before starting", info.object, db.display());
+            return Ok((store, key));
+        }
+        tracing::info!("--restore: {} has data already, so nothing was restored", db.display());
+    }
+    let key = database_key(args, new)?;
+    Ok((Store::open_locked(lock, &db, &key)?, key))
+}
+
 async fn serve(args: &[String]) -> Result<()> {
     let db = db_path(args)?;
     let listen = listen_addr(args)?;
@@ -335,33 +367,7 @@ async fn serve(args: &[String]) -> Result<()> {
         .transpose()?;
     let (backups, grace) = backups_and_grace(args, blobs.is_some())?;
     let trust = trust_proxy(args)?;
-    let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
-    ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
-    if restore {
-        let client = S3Client::new(blobs.clone().context("--restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?);
-        let options = krnl_api::backup::RestoreOptions {
-            backup: arg(args, "--backup-key", Some("KRNL_BACKUP_KEY")).map(|k| k.trim().to_owned()),
-            max_bytes: number(args, "--max-import-bytes", "KRNL_MAX_IMPORT_BYTES")?
-                .unwrap_or(krnl_api::snapshot::DEFAULT_MAX_IMPORT_BYTES),
-            force: false,
-        };
-        let key = database_key(args, !db.metadata().is_ok_and(|m| m.len() > 0))?;
-        match krnl_api::backup::restore_if_missing(&client, &db, &key, &options)? {
-            Some(info) => tracing::info!("restored {} onto {} before starting", info.object, db.display()),
-            None => tracing::info!("--restore: {} has data already, so nothing was restored", db.display()),
-        }
-    }
-    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let lock = DbLock::take(&db)?;
-    // An import cut short leaves the database it replaced beside this one: nothing is opened (or made
-    // empty) until the operator settles which one stays.
-    krnl_api::snapshot::check_interrupted(&db)?;
-    krnl_api::hosted::check_new_workspace(&db, mode != AuthMode::Local, init)?;
-    let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
-    let key = database_key(args, !has_data)?;
-    let store = Store::open_locked(lock, &db, &key)?;
+    let (store, key) = open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref())?;
     let identity = Identity {
         token_identifier: format!("local|{}", store.device()),
         name: arg(args, "--name", None).unwrap_or_default(),
@@ -537,6 +543,64 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn restore_config() -> S3Config {
+        S3Config::from_env(|name| {
+            Some(
+                match name {
+                    "KRNL_BLOB_BACKEND" => "s3",
+                    "KRNL_S3_ENDPOINT" => "http://127.0.0.1:1",
+                    "KRNL_S3_BUCKET" => "backup-test",
+                    "KRNL_S3_ACCESS_KEY_ID" | "KRNL_S3_SECRET_ACCESS_KEY" => "test",
+                    _ => return None,
+                }
+                .into(),
+            )
+        })
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn init_and_restore_keep_logs_beside_an_empty_database() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-logs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("krnl.db");
+        std::fs::write(&db, []).unwrap();
+        for (name, kind) in [("krnl.db-wal", "write-ahead log"), ("krnl.db-journal", "rollback journal")] {
+            let log = dir.join(name);
+            std::fs::write(&log, b"pages").unwrap();
+            for flag in ["--init", "--restore"] {
+                let err = open_workspace(&args(&[flag]), &db, true, Some(&restore_config())).err().unwrap();
+                assert!(err.to_string().contains(kind), "{flag}: {err:#}");
+                assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
+                assert_eq!(std::fs::read(&log).unwrap(), b"pages");
+            }
+            std::fs::remove_file(log).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn init_opens_missing_and_empty_databases_and_restore_keeps_them_on_restart() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-init-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = hex::encode([4; 32]);
+        for name in ["missing.db", "empty.db"] {
+            let db = dir.join(name);
+            if name == "empty.db" {
+                std::fs::write(&db, []).unwrap();
+            }
+            let (store, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+            assert!(std::fs::metadata(&db).unwrap().len() > 0);
+            let device = store.device().to_owned();
+            drop(store);
+            let (store, _) =
+                open_workspace(&args(&["--restore", "--key-hex", &key]), &db, true, Some(&restore_config())).unwrap();
+            assert_eq!(store.device(), device);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
