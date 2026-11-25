@@ -388,9 +388,7 @@ async fn the_setup_page_sees_the_device_arrive_with_what_it_found() {
 #[tokio::test]
 async fn the_served_core_charges_a_pairing_to_the_address_its_connection_came_from() {
     let w = World::new("pair-socket");
-    let app = w.app.clone();
-    let World { app: served, _dir } = w;
-    let (port, task) = crate::serve(served, 0).await.unwrap();
+    let (port, task) = crate::serve(w.app.clone(), 0).await.unwrap();
     let attempt = r#"{"code":"ZZZZZZZZZZZZZZ","device":"attacker"}"#;
     // The allowance refills one try every three seconds, so a slow runner may need a few more.
     let limited = "Too many tries; wait a minute";
@@ -400,8 +398,8 @@ async fn the_served_core_charges_a_pairing_to_the_address_its_connection_came_fr
         assert!(tries < 40, "the socket's address was never limited");
     }
     assert!(tries >= 20, "limited after {tries} tries");
-    assert_eq!(message(&post_from(&app, "127.0.0.1", &[], attempt).await.1), limited);
-    assert!(message(&post_via(&app, None, &[], attempt).await.1).contains("expired"));
+    assert_eq!(message(&post_from(&w.app, "127.0.0.1", &[], attempt).await.1), limited);
+    assert!(message(&post_via(&w.app, None, &[], attempt).await.1).contains("expired"));
     task.abort();
 }
 

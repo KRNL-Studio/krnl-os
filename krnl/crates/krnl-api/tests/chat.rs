@@ -100,11 +100,12 @@ struct World {
     ws: String,
     me: String,
     channel: String,
+    _dir: TempDir,
 }
 
 /// As the UI starts: the person, their workspace, a project and its channel.
 async fn world(name: &str) -> World {
-    let (_app_dir, app) = open(name);
+    let (dir, app) = open(name);
     mutation(&app, "users:ensure", json!({})).await;
     let ws = mutation(&app, "workspaces:create", json!({ "name": "Verify" })).await;
     let project = mutation(&app, "projects:create", json!({ "workspaceId": ws, "name": "Launch" })).await;
@@ -116,6 +117,7 @@ async fn world(name: &str) -> World {
         me: got["me"]["_id"].as_str().unwrap().into(),
         channel: channel.as_str().unwrap().into(),
         app,
+        _dir: dir,
     }
 }
 
@@ -125,7 +127,8 @@ fn list_args(channel: &str, opts: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn posting_and_reading_match_todays_shapes() {
-    let World { app, ws, me, channel } = world("shapes").await;
+    let World { _dir, app, ws, me, channel } = world("shapes").await;
+    assert!(app.store.path().is_file());
 
     let before = query(&app, "messages:channel", json!({ "channelId": channel })).await;
     assert_eq!(keys(&before), CHANNEL_ANSWER);
@@ -218,7 +221,7 @@ async fn posting_and_reading_match_todays_shapes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_run_newest_first_and_threads_show_the_newest_replies() {
-    let World { app, channel, me, .. } = world("pages").await;
+    let World { _dir, app, channel, me, .. } = world("pages").await;
     let mut ids = Vec::new();
     for i in 0..5 {
         ids.push(mutation(&app, "messages:send", json!({ "body": format!("m{i}"), "channelId": channel })).await);
@@ -273,7 +276,7 @@ async fn pages_run_newest_first_and_threads_show_the_newest_replies() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mentions_questions_and_refusals() {
-    let World { app, ws, me, channel } = world("rules").await;
+    let World { _dir, app, ws, me, channel } = world("rules").await;
 
     // A mention of oneself is kept and named; one from another workspace, or of no one, is ignored.
     let elsewhere = mutation(&app, "workspaces:create", json!({ "name": "Elsewhere" })).await;
@@ -358,7 +361,7 @@ async fn mentions_questions_and_refusals() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_follow_the_engines_cursor_rules() {
-    let World { app, channel, .. } = world("cursors").await;
+    let World { _dir, app, channel, .. } = world("cursors").await;
     for i in 0..4 {
         mutation(&app, "messages:send", json!({ "body": format!("m{i}"), "channelId": channel })).await;
     }
@@ -397,7 +400,7 @@ async fn pages_follow_the_engines_cursor_rules() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_whose_project_is_being_deleted_is_closed() {
-    let World { app, ws, channel, .. } = world("closing").await;
+    let World { _dir, app, ws, channel, .. } = world("closing").await;
     let root = mutation(&app, "messages:send", json!({ "body": "before", "channelId": channel })).await;
 
     // The channel's project is read, so a change to it re-runs the channel's queries.
@@ -430,7 +433,7 @@ async fn a_channel_whose_project_is_being_deleted_is_closed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn authors_and_mentions_as_todays_backend_gives_them() {
-    let World { app, ws, me, channel } = world("authors").await;
+    let World { _dir, app, ws, me, channel } = world("authors").await;
     let got = query(&app, "workspaces:get", json!({ "workspaceId": ws })).await;
     let user = got["me"]["userId"].as_str().unwrap().to_owned();
 
@@ -480,7 +483,7 @@ async fn authors_and_mentions_as_todays_backend_gives_them() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_from_before_voices_were_kept() {
-    let World { app, ws, me, channel } = world("voices").await;
+    let World { _dir, app, ws, me, channel } = world("voices").await;
     // A root and replies written before roots kept their voices and count.
     let (first, second) = (new_id(Table::Members), new_id(Table::Members));
     let root = app
@@ -506,7 +509,7 @@ async fn a_thread_from_before_voices_were_kept() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_channel_is_marked_active_again_after_a_minute() {
-    let World { app, channel, .. } = world("active").await;
+    let World { _dir, app, channel, .. } = world("active").await;
     let first =
         call(&app, "mutation", "messages:deliver", json!({ "body": "one", "channelId": channel, "needsReply": false }))
             .await;
@@ -537,7 +540,7 @@ async fn the_channel_is_marked_active_again_after_a_minute() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn arguments_are_checked_as_the_validators_check_them() {
-    let World { app, channel, .. } = world("validators").await;
+    let World { _dir, app, channel, .. } = world("validators").await;
     let root = mutation(&app, "messages:send", json!({ "body": "root", "channelId": channel })).await;
     for i in 0..3 {
         mutation(&app, "messages:send", json!({ "body": format!("r{i}"), "channelId": channel, "parentId": root }))
@@ -652,7 +655,7 @@ async fn general_of(app: &Arc<App>, ws: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn editing_as_todays_backend_answers() {
-    let World { app, me, channel, .. } = world("edit").await;
+    let World { _dir, app, me, channel, .. } = world("edit").await;
     let id = mutation(&app, "messages:send", json!({ "body": "first", "channelId": channel })).await;
     let open =
         call(&app, "query", "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
@@ -693,7 +696,7 @@ async fn editing_as_todays_backend_answers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resolving_closes_and_reopens_a_question() {
-    let World { app, channel, .. } = world("resolve").await;
+    let World { _dir, app, channel, .. } = world("resolve").await;
     let asked =
         mutation(&app, "messages:deliver", json!({ "body": "done yet?", "channelId": channel, "needsReply": true }))
             .await["id"]
@@ -714,7 +717,7 @@ async fn resolving_closes_and_reopens_a_question() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_reply_counts_its_thread_down() {
-    let World { app, me, channel, .. } = world("reply").await;
+    let World { _dir, app, me, channel, .. } = world("reply").await;
     let root = mutation(&app, "messages:send", json!({ "body": "root", "channelId": channel })).await;
     let r1 = mutation(&app, "messages:send", json!({ "body": "r1", "channelId": channel, "parentId": root })).await;
     mutation(&app, "messages:send", json!({ "body": "r2", "channelId": channel, "parentId": root })).await;
@@ -741,7 +744,7 @@ async fn deleting_a_reply_counts_its_thread_down() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_root_with_replies_leaves_a_deleted_line() {
-    let World { app, me, channel, .. } = world("root").await;
+    let World { _dir, app, me, channel, .. } = world("root").await;
     let root = mutation(
         &app,
         "messages:deliver",
@@ -781,7 +784,7 @@ async fn deleting_a_root_with_replies_leaves_a_deleted_line() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_last_reply_of_a_deleted_root_takes_the_root_with_it() {
-    let World { app, ws, me, channel } = world("last").await;
+    let World { _dir, app, ws, me, channel } = world("last").await;
     let root = mutation(&app, "messages:send", json!({ "body": "root", "channelId": channel })).await;
     let r1 = mutation(&app, "messages:send", json!({ "body": "r1", "channelId": channel, "parentId": root })).await;
     let r2 = mutation(&app, "messages:send", json!({ "body": "r2", "channelId": channel, "parentId": root })).await;
@@ -852,7 +855,7 @@ async fn the_last_reply_of_a_deleted_root_takes_the_root_with_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_purge_takes_what_hangs_off_the_message() {
-    let World { app, ws, me, channel } = world("purge").await;
+    let World { _dir, app, ws, me, channel } = world("purge").await;
     let lone = mutation(&app, "messages:send", json!({ "body": "lone", "channelId": channel })).await;
     let lone = lone.as_str().unwrap().to_owned();
     let about = insert(
@@ -921,7 +924,7 @@ async fn a_purge_takes_what_hangs_off_the_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_working_in_a_thread_stops_its_purge() {
-    let World { app, ws, me, channel } = world("live-run").await;
+    let World { _dir, app, ws, me, channel } = world("live-run").await;
     let asked = mutation(&app, "messages:send", json!({ "body": "summoned", "channelId": channel })).await;
     let run = json!({ "workspaceId": ws, "channelId": channel, "threadId": asked, "status": "running", "agentId": me, "requestedBy": me });
     insert(&app, Table::Runs, run.clone());
@@ -969,7 +972,7 @@ async fn a_run_working_in_a_thread_stops_its_purge() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_many_skips_what_cannot_go() {
-    let World { app, ws, channel, .. } = world("many").await;
+    let World { _dir, app, ws, channel, .. } = world("many").await;
     let send = |body: &'static str, parent: Option<Value>| {
         let app = app.clone();
         let channel = channel.clone();
@@ -1019,7 +1022,7 @@ async fn removing_many_skips_what_cannot_go() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn who_may_change_or_delete_a_message() {
-    let World { app, ws, me, channel } = world("who").await;
+    let World { _dir, app, ws, me, channel } = world("who").await;
     let other =
         insert(&app, Table::Members, json!({ "workspaceId": ws, "kind": "human", "name": "Other", "role": "member" }));
     let theirs = |body: &str| {
@@ -1105,7 +1108,7 @@ async fn who_may_change_or_delete_a_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_actions_check_their_arguments() {
-    let World { app, ws, channel, .. } = world("action-args").await;
+    let World { _dir, app, ws, channel, .. } = world("action-args").await;
     let id = mutation(&app, "messages:send", json!({ "body": "hi", "channelId": channel })).await;
     for (path, args) in [
         ("messages:edit", json!({ "id": id })),

@@ -83,15 +83,16 @@ struct World {
     app: Arc<App>,
     ws: String,
     me: String,
+    _dir: TempDir,
 }
 
 /// As the UI starts: the person and their workspace, where they are its owner.
 async fn world(name: &str) -> World {
-    let (_app_dir, app) = open(name);
+    let (dir, app) = open(name);
     mutation(&app, "users:ensure", json!({})).await;
     let ws = text(&mutation(&app, "workspaces:create", json!({ "name": "Studio" })).await);
     let me = text(&query(&app, "workspaces:get", json!({ "workspaceId": ws })).await["me"]["_id"]);
-    World { app, ws, me }
+    World { app, ws, me, _dir: dir }
 }
 
 impl World {
@@ -121,6 +122,7 @@ fn perms(level: &str) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_key_is_shown_once_and_listed_by_its_hint() {
     let w = world("create").await;
+    assert!(w.app.store.path().is_file());
     let (id, key) = w.make("  MacBook  ").await;
     assert!(key.starts_with("atlas_") && key.len() == 49, "{key}");
     let stored = row(&w.app, Table::ApiKeys, &id);
