@@ -165,6 +165,6 @@ jobs:
         env:
           ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
       - name: Stop PostgreSQL
-        if: always() && steps.postgres.outcome != 'skipped'
+        if: always() && steps.postgres.outcome && steps.postgres.outcome != 'skipped'
         working-directory: .
         run: bash .github/ci/postgres.sh stop
