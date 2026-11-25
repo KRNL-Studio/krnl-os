@@ -37,13 +37,23 @@ jobs:
           fi
 
           # Compare the PR merge commit to its base parent. Count both sides of a rename.
-          app=$(git diff --name-only --no-renames HEAD^1 HEAD -- hub/)
+          app=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            hub/ .github/workflows/backup.yml .github/workflows/uptime.yml)
           legacy_tests=()
           while IFS= read -r test; do
             legacy_tests+=("hub/$test")
           done < hub/vitest.legacy-files.txt
+          # Include the client code, test helpers and fixtures that the legacy suites use.
           legacy=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            hub/server/ hub/convex/ hub/shared/ hub/vitest.legacy-files.txt "${legacy_tests[@]}")
+            hub/server/ hub/convex/ hub/shared/ hub/scripts/ hub/vitest.legacy-files.txt \
+            hub/tests/setup.ts hub/tests/cost.ts hub/tests/exportSecrets.ts hub/tests/htmlSinks.ts hub/tests/helpers/ \
+            hub/src/backend/ hub/src/auth/ hub/src/chat/ hub/src/devmode/embed/ hub/src/export/ hub/src/history/import/ \
+            hub/src/agents/ConnectMcp.tsx hub/src/agents/mcpRequest.ts hub/src/components/intelligent-ui/ \
+            hub/src/databases/clipboard.ts hub/src/knowledge/webMcp.ts hub/src/shell/projectPages.ts hub/src/shell/workspace.tsx \
+            hub/public/agent/ hub/public/canvas/ hub/public/devmode/ hub/public/theme-init.js hub/index.html hub/vercel.json \
+            hub/verify/ hub/vite.verify.config.ts hub/vite.preview.config.ts \
+            packages/devmode/ .claude/skills/verify/ docs/self-hosting.md SECURITY.md \
+            "${legacy_tests[@]}")
           if [[ -n "$app" ]]; then echo 'app=true' >> "$GITHUB_OUTPUT"; fi
           if [[ -n "$legacy" ]]; then echo 'legacy=true' >> "$GITHUB_OUTPUT"; fi
 
@@ -60,6 +70,9 @@ jobs:
         run: |
           python3 -B -m unittest discover -s .github/ci -p test_runner_cost.py
           python3 -B .github/ci/check-runner-cost.py
+      - name: Test the Hub change detector
+        working-directory: .
+        run: python3 -B -m unittest discover -s .github/ci -p test_hub_test_groups.py
       # Git for Windows refuses to check out a repository holding a name Windows reserves (CON, PRN,
       # AUX, NUL, COM1 to COM9, LPT1 to LPT9, with any extension), a character it forbids, or a name
       # ending in a dot or space. One such file kept the repository from cloning there (KOB-194).
