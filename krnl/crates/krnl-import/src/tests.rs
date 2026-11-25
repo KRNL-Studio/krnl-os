@@ -2921,3 +2921,27 @@ fn import_refuses_explicit_null_grants_and_preserves_literal_escape_text_and_bin
         })
         .unwrap();
 }
+
+/// Pages, their revisions and the editor's copies wait in a staging table until every id of the
+/// file is known. Kept in the database file, that table left its pages free once dropped: a moved-in
+/// workspace's database was about a tenth free space, which every backup until a VACUUM carried.
+#[test]
+fn staged_pages_leave_no_free_space_in_the_database() {
+    let t = Temp::new("free-space");
+    let mut s = sample();
+    let me = member_of(&s, ME_MEMBER);
+    // 40 pages of 64 KiB: 2.5 MiB staged.
+    let markdown: String = (0..64 * 1024).map(|i| char::from(b'a' + (i * 7 % 26) as u8)).collect();
+    s.lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("docs"));
+        for _ in 0..40 {
+            let doc = json!({ "workspaceId": s.ws, "title": "Page", "markdown": markdown, "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false });
+            l.push(row("docs", &new_id(Table::Docs), 1793927225000.0, doc));
+        }
+    });
+    let store = t.store();
+    import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
+    assert_eq!(sql_count(&store, "select count(*) from docs"), 40);
+    let free = sql_count(&store, "select freelist_count * page_size from pragma_freelist_count, pragma_page_size");
+    assert!(free < 256 * 1024, "{free} bytes free after the import");
+}

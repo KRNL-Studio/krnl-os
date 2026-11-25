@@ -358,8 +358,10 @@ impl<'a, 'c> Run<'a, 'c> {
             let fields = r["fields"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             Some((r["table"].as_str()?.to_owned(), fields))
         });
+        // A temporary table, held in memory (the store's temp_store) and never in the database file:
+        // there, the pages it held would stay free once it is dropped, about a tenth of the file.
         self.w.conn().execute_batch(
-            "create table sync_import_pending_refs_v2 (
+            "create temp table sync_import_pending_refs_v2 (
                 seq integer primary key, tbl text not null, tableNumber integer, id text not null,
                 created real not null, doc text not null, firstClock integer not null
              )",
