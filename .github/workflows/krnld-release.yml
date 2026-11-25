@@ -148,7 +148,7 @@ jobs:
           # This target's archive alone, by its name: nothing else the build left there.
           path: ${{ runner.temp }}/out/krnld-${{ steps.version.outputs.version }}-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
 
   # The two checks keep their names when the Mac builds are skipped on a PR. Each builds and runs
   # on its target architecture.

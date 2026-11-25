@@ -111,7 +111,7 @@ jobs:
           name: ui
           path: hub/dist-desktop/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   linux:
     name: build (linux)
@@ -183,7 +183,7 @@ jobs:
             krnl/target/release/bundle/deb/*.deb
             krnl/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
       # Two more builds for the update test (the update-linux job): 0.0.1, and 0.0.2 signed with a key
       # made here. They differ from the packages above only in that version, that key and the
       # release channel's address.
@@ -196,7 +196,7 @@ jobs:
           name: update-test-linux
           path: ${{ runner.temp }}/update-test/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
       # On a tag, one more: 0.0.1 as people get it, with the pinned key and the real release channel,
       # which the update-live-linux job installs once the release is published.
       - name: Build the live update test's old version
@@ -268,7 +268,7 @@ jobs:
             krnl/target/universal-apple-darwin/release/bundle/dmg/*.dmg
             krnl/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
       # The update test's two builds for Apple silicon, as on Linux (the update-mac job).
       - name: Build the update test's two versions
         run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
@@ -277,7 +277,7 @@ jobs:
           name: update-test-mac
           path: ${{ runner.temp }}/update-test/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
       # The live update test's old version for Apple silicon, as on Linux (the update-live-mac job).
       - name: Build the live update test's old version
         if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
@@ -420,7 +420,7 @@ jobs:
             signed/dmg/*.dmg
             signed/macos/*.app.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
 
   # Each Linux package on a clean runner. The test installs only what it runs the app in (a private
   # D-Bus session, a throwaway keyring, Xvfb and ImageMagick for the picture); the .deb brings the
@@ -494,6 +494,7 @@ jobs:
           name: shot-${{ matrix.package }}-${{ matrix.check_label }}
           path: shots/
           if-no-files-found: warn
+          retention-days: 1
 
   # Open the .dmg on each architecture using its native hosted runner.
   open-mac:
@@ -597,6 +598,7 @@ jobs:
           name: shot-dmg-${{ env.ARCH }}
           path: shots/
           if-no-files-found: warn
+          retention-days: 1
 
   open-mac-intel:
     name: open (dmg, x86_64)
@@ -639,6 +641,7 @@ jobs:
           name: shot-update-linux
           path: ${{ runner.temp }}/update-test/shots/
           if-no-files-found: warn
+          retention-days: 1
 
   update-mac:
     name: update (app, blacksmith-6vcpu-macos-15)
@@ -670,6 +673,7 @@ jobs:
           name: shot-update-mac
           path: ${{ runner.temp }}/update-test/shots/
           if-no-files-found: warn
+          retention-days: 1
 
   # A tag's update packages, signed for its version with the release key, once every package has been
   # built, opened and updated above: only the artifacts those runs checked are signed, taken by the
@@ -867,6 +871,7 @@ jobs:
           name: shot-update-live-linux
           path: ${{ runner.temp }}/update-live/shots/
           if-no-files-found: warn
+          retention-days: 1
 
   update-live-mac:
     name: update from the release (app, blacksmith-6vcpu-macos-15)
@@ -899,3 +904,4 @@ jobs:
           name: shot-update-live-mac
           path: ${{ runner.temp }}/update-live/shots/
           if-no-files-found: warn
+          retention-days: 1

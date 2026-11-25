@@ -212,7 +212,7 @@ jobs:
           # The folder's files at its top, so the artifact keeps short paths a download can write back.
           path: ${{ runner.temp }}/side-by-side-report/
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 1
       - name: Stop PostgreSQL
         if: always()
         working-directory: .
