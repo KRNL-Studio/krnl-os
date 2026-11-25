@@ -9,7 +9,7 @@
    it trades the cookie for a ten-minute access token at /api/auth/token, kept in memory and fetched
    again before it runs out (krnl-api remote_auth/session.rs). The hosted web app's sign-in (src/auth)
    is unchanged. */
-import { useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { ConvexError } from 'convex/values';
 import type { McpDecision, McpHandoff, User } from '../src/auth';
 import { markSession } from '../src/lib/session';
@@ -311,16 +311,43 @@ function subscribe(listener: () => void) {
   return () => listeners.delete(listener);
 }
 
-// A page with no token of its own is a hosted core's: ask whether this browser has a session. A hosted
-// core has no email-code sign-in of its own (/signin), so a page opened there goes to the core's sign-in;
-// the core redirects a /signin it is asked for too (krnl-api remote_auth/session.rs to_sign_in).
-if (!me && window.location.pathname.replace(/\/+$/, '') === '/signin') window.location.replace('/auth/sign-in');
-else if (!me) void hostedToken();
+let hostedActive = false;
 
-export const AuthProvider = ({ children }: { children: ReactNode }) => <>{children}</>;
+function activateHosted() {
+  hostedActive = true;
+}
 
+// A page with no token of its own mounted inside the app is a hosted core's: ask whether this
+// browser has a session. A hosted core has no email-code sign-in of its own (/signin), so a page
+// opened there goes to the core's sign-in; the core redirects a /signin it is asked for too
+// (krnl-api remote_auth/session.rs to_sign_in). Running this from `AuthProvider` rather than module
+// load keeps non-React callers/tests (missing launch token, browser MCP handoff) free of hosted
+// network side effects.
+export const AuthProvider = ({ children }: { children: ReactNode }) => {
+  if (!me) activateHosted();
+  useEffect(() => {
+    if (me) return;
+    if (window.location.pathname.replace(/\/+$/, '') === '/signin') {
+      window.location.replace('/auth/sign-in');
+    } else {
+      void hostedToken();
+    }
+  }, []);
+  return <>{children}</>;
+};
+
+function useHostedAuth() {
+  return useSyncExternalStore(subscribe, () => hosted);
+}
+
+// `me` is fixed at module load and `hostedActive` is set once when `<AuthProvider>` mounts, so
+// React components always take the same branch across renders while non-React callers/tests read
+// `localAuth` without calling a React hook outside render.
 // eslint-disable-next-line react-refresh/only-export-components -- stands in for a library module
 export const useAuth = () => {
-  const current = useSyncExternalStore(subscribe, () => hosted);
-  return me ? localAuth : current;
+  if (!me && hostedActive) {
+    // eslint-disable-next-line react-hooks/rules-of-hooks -- mode is fixed for the mounted tree
+    return useHostedAuth();
+  }
+  return localAuth;
 };
