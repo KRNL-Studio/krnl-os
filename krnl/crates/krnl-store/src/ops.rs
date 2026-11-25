@@ -1057,7 +1057,8 @@ mod tests {
             let b = edited(&first, 3, vec![user(2, set("title", json!("B")))]);
             let other_scope = edited(&second, 4, vec![user(2, set("title", json!("board")))]);
             for edits in [[&a, &b, &other_scope], [&other_scope, &b, &a]] {
-                let store = Store::open_for_test(&temp_db("v2-equal-clocks"), &[5; 32]).unwrap();
+                let (_store_dir, store_path) = temp_db("v2-equal-clocks");
+                let store = Store::open_for_test(&store_path, &[5; 32]).unwrap();
                 for row in [&first, &second] {
                     assert_eq!(
                         store.write(|w| w.apply_v2(row)).unwrap(),
@@ -1089,7 +1090,7 @@ mod tests {
         fn migrated_database_cells_and_late_baselines_preserve_edits_null_and_clear() {
             let mut create = mutation(Table::DatabaseRows, Feature::Docs);
             create.origin = RowOrigin::Imported(ImportOrigin { archive_sha256: [2; 32], importer_plan: 7 });
-            let path = temp_db("v2-legacy-values");
+            let (_path_dir, path) = temp_db("v2-legacy-values");
             let key = [5; 32];
             let store = Store::open_for_test(&path, &key).unwrap();
             let legacy = [
@@ -1151,7 +1152,8 @@ mod tests {
             let gone = edited(&create, 2, vec![user(2, Change::Delete)]);
             let edit = edited(&create, 3, vec![user(3, set("title", json!("later")))]);
             for after_create in [[&gone, &edit], [&edit, &gone]] {
-                let store = Store::open_for_test(&temp_db("v2-tombstone"), &[5; 32]).unwrap();
+                let (_store_dir, store_path) = temp_db("v2-tombstone");
+                let store = Store::open_for_test(&store_path, &[5; 32]).unwrap();
                 assert_eq!(store.write(|w| w.apply_v2(&gone)).unwrap(), V2Apply::DeferredCreation);
                 store.write(|w| w.apply_v2(&create)).unwrap();
                 for mutation in after_create {
@@ -1170,7 +1172,7 @@ mod tests {
             imported.operations =
                 vec![baseline(set("title", json!("imported"))), baseline(set("_creationTime", json!(2)))];
             for (first, other) in [(&native, &imported), (&imported, &native)] {
-                let path = temp_db("v2-origin-collision");
+                let (_path_dir, path) = temp_db("v2-origin-collision");
                 let key = [5; 32];
                 let store = Store::open_for_test(&path, &key).unwrap();
                 store.write(|w| w.apply_v2(first)).unwrap();
@@ -1206,7 +1208,7 @@ mod tests {
             b.origin = RowOrigin::Created { device: [2; 32], transaction: TransactionId([2; 16]) };
             let delete = edited(&b, 3, vec![user(2, Change::Delete)]);
             for tail in [[&delete, &b], [&b, &delete]] {
-                let path = temp_db("v2-deferred-tombstone");
+                let (_path_dir, path) = temp_db("v2-deferred-tombstone");
                 let key = [5; 32];
                 let store = Store::open_for_test(&path, &key).unwrap();
                 for mutation in std::iter::once(&a).chain(tail) {
@@ -1233,7 +1235,8 @@ mod tests {
             let a = mutation(Table::Issues, Feature::Issues);
             let b = edited(&a, 2, vec![user(2, set("_creationTime", json!(2)))]);
             for [first, second] in [[&a, &b], [&b, &a]] {
-                let store = Store::open_for_test(&temp_db("v2-marker-conflict"), &[5; 32]).unwrap();
+                let (_store_dir, store_path) = temp_db("v2-marker-conflict");
+                let store = Store::open_for_test(&store_path, &[5; 32]).unwrap();
                 store.write(|w| w.apply_v2(first)).unwrap();
                 assert!(read(&store, &a.row).is_some());
                 assert_eq!(
@@ -1251,8 +1254,10 @@ mod tests {
             let revoked =
                 edited(&create, 2, vec![user(20, set("description", json!("revoked"))), user(20, cell("a", json!(1)))]);
             let kept = edited(&create, 3, vec![user(21, cell("b", Value::Null))]);
-            let repair = Store::open_for_test(&temp_db("v2-filtered"), &[5; 32]).unwrap();
-            let clean = Store::open_for_test(&temp_db("v2-clean"), &[5; 32]).unwrap();
+            let (_repair_dir, repair_path) = temp_db("v2-filtered");
+            let repair = Store::open_for_test(&repair_path, &[5; 32]).unwrap();
+            let (_clean_dir, clean_path) = temp_db("v2-clean");
+            let clean = Store::open_for_test(&clean_path, &[5; 32]).unwrap();
             for store in [&repair, &clean] {
                 store.write(|w| w.apply_v2(&create)).unwrap();
                 store.write(|w| w.apply_v2(&kept)).unwrap();
@@ -1281,7 +1286,8 @@ mod tests {
                     > minus.operations[0].id(&create.origin, &create.row)
             );
             for edits in [[&minus, &plus], [&plus, &minus]] {
-                let store = Store::open_for_test(&temp_db("v2-signed-zero"), &[5; 32]).unwrap();
+                let (_store_dir, store_path) = temp_db("v2-signed-zero");
+                let store = Store::open_for_test(&store_path, &[5; 32]).unwrap();
                 store.write(|w| w.apply_v2(&create)).unwrap();
                 for op in edits {
                     store.write(|w| w.apply_v2(op)).unwrap();
@@ -1295,7 +1301,8 @@ mod tests {
             let create = mutation(Table::Issues, Feature::Issues);
             let winning = edited(&create, 2, vec![user(3, set("title", json!("winner")))]);
             let losing = edited(&create, 3, vec![user(2, set("title", json!("loser")))]);
-            let store = Store::open_for_test(&temp_db("v2-losing-edit"), &[5; 32]).unwrap();
+            let (_store_dir, store_path) = temp_db("v2-losing-edit");
+            let store = Store::open_for_test(&store_path, &[5; 32]).unwrap();
             store.write(|w| w.apply_v2(&create)).unwrap();
             store.write(|w| w.apply_v2(&winning)).unwrap();
             let (applied, tracked) = store.write_tracked(|w| w.apply_v2(&losing)).unwrap();
@@ -1308,7 +1315,7 @@ mod tests {
             let create = mutation(Table::Issues, Feature::Issues);
             let future = user(9_000_000_000_000, set("description", json!("ahead of wall time")));
             let edit = edited(&create, 2, vec![future.clone()]);
-            let path = temp_db("v2-clock-reopen");
+            let (_path_dir, path) = temp_db("v2-clock-reopen");
             let key = [5; 32];
             let store = Store::open_for_test(&path, &key).unwrap();
             store.write(|w| w.apply_v2(&create)).unwrap();
@@ -1336,8 +1343,10 @@ mod tests {
     /// with the same issue, each field set by whichever edit came last.
     #[test]
     fn two_devices_offline_converge() {
-        let a = Store::open_for_test(&temp_db("sync-a"), &[5u8; 32]).unwrap();
-        let b = Store::open_for_test(&temp_db("sync-b"), &[6u8; 32]).unwrap();
+        let (_a_dir, a_path) = temp_db("sync-a");
+        let a = Store::open_for_test(&a_path, &[5u8; 32]).unwrap();
+        let (_b_dir, b_path) = temp_db("sync-b");
+        let b = Store::open_for_test(&b_path, &[6u8; 32]).unwrap();
         let id = a
             .write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it", "status": "todo", "priority": 3}))))
             .unwrap();
@@ -1369,8 +1378,10 @@ mod tests {
     fn a_delete_wins_over_an_offline_edit() {
         for edit_after_delete in [false, true] {
             for a_sends_first in [false, true] {
-                let a = Store::open_for_test(&temp_db("delete-a"), &[5u8; 32]).unwrap();
-                let b = Store::open_for_test(&temp_db("delete-b"), &[6u8; 32]).unwrap();
+                let (_a_dir, a_path) = temp_db("delete-a");
+                let a = Store::open_for_test(&a_path, &[5u8; 32]).unwrap();
+                let (_b_dir, b_path) = temp_db("delete-b");
+                let b = Store::open_for_test(&b_path, &[6u8; 32]).unwrap();
                 let id =
                     a.write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it", "status": "todo"})))).unwrap();
                 sync(&a, &b);
@@ -1413,7 +1424,8 @@ mod tests {
     /// change arriving after the tombstone never brings it back.
     #[test]
     fn a_tombstone_is_final_whatever_order_changes_arrive_in() {
-        let a = Store::open_for_test(&temp_db("tomb-a"), &[5u8; 32]).unwrap();
+        let (_a_dir, a_path) = temp_db("tomb-a");
+        let a = Store::open_for_test(&a_path, &[5u8; 32]).unwrap();
         let id = a.write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it", "status": "todo"})))).unwrap();
         a.write(|w| w.patch(Table::Issues, &id, obj(json!({"title": "Ship it on Friday"})))).unwrap();
         a.write(|w| w.delete(Table::Issues, &id)).unwrap();
@@ -1421,18 +1433,21 @@ mod tests {
         let (tombs, rest): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(Op::is_tombstone);
         assert_eq!(tombs.len(), 1);
 
-        let late = Store::open_for_test(&temp_db("tomb-late"), &[6u8; 32]).unwrap();
+        let (_late_dir, late_path) = temp_db("tomb-late");
+        let late = Store::open_for_test(&late_path, &[6u8; 32]).unwrap();
         assert_eq!(late.write(|w| w.apply(&rest)).unwrap(), rest.len());
         assert_eq!(late.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["title"], "Ship it on Friday");
         assert_eq!(late.write(|w| w.apply(&tombs)).unwrap(), 1);
         assert_eq!(late.read(|r| r.get(Table::Issues, &id)).unwrap(), None);
 
-        let early = Store::open_for_test(&temp_db("tomb-early"), &[7u8; 32]).unwrap();
+        let (_early_dir, early_path) = temp_db("tomb-early");
+        let early = Store::open_for_test(&early_path, &[7u8; 32]).unwrap();
         early.write(|w| w.apply(&tombs)).unwrap();
         assert_eq!(early.write(|w| w.apply(&rest)).unwrap(), 0);
         assert_eq!(early.read(|r| r.get(Table::Issues, &id)).unwrap(), None);
         // Sync passes the tombstone and the changes it beat on, so a third device ends the same.
-        let third = Store::open_for_test(&temp_db("tomb-third"), &[8u8; 32]).unwrap();
+        let (_third_dir, third_path) = temp_db("tomb-third");
+        let third = Store::open_for_test(&third_path, &[8u8; 32]).unwrap();
         sync(&early, &third);
         assert_eq!(third.read(|r| r.get(Table::Issues, &id)).unwrap(), None);
         assert_eq!(third.ops_since(0, 1000).unwrap().0.len(), rest.len() + 1);
@@ -1448,11 +1463,12 @@ mod tests {
 
     #[test]
     fn a_tombstone_with_a_legacy_nul_key_still_wins() {
-        let path = temp_db("legacy-tombstone");
+        let (_path_dir, path) = temp_db("legacy-tombstone");
         let key = [5u8; 32];
         let old = Store::open_for_test(&path, &key).unwrap();
         let id = old.write(|w| w.insert(Table::Issues, obj(json!({"title": "before"})))).unwrap();
-        let other = Store::open_for_test(&temp_db("legacy-tombstone-edit"), &[6u8; 32]).unwrap();
+        let (_other_dir, other_path) = temp_db("legacy-tombstone-edit");
+        let other = Store::open_for_test(&other_path, &[6u8; 32]).unwrap();
         sync(&old, &other);
         old.write(|w| {
             w.delete(Table::Issues, &id)?;
@@ -1474,7 +1490,8 @@ mod tests {
         sync(&other, &upgraded);
         other.write(|w| w.apply(&tombstones)).unwrap();
 
-        let fresh = Store::open_for_test(&temp_db("legacy-tombstone-fresh"), &[7u8; 32]).unwrap();
+        let (_fresh_dir, fresh_path) = temp_db("legacy-tombstone-fresh");
+        let fresh = Store::open_for_test(&fresh_path, &[7u8; 32]).unwrap();
         fresh.write(|w| w.apply(&tombstones)).unwrap();
         assert_eq!(fresh.write(|w| w.apply(&edits)).unwrap(), 0);
         for store in [&upgraded, &other, &fresh] {
@@ -1488,10 +1505,11 @@ mod tests {
 
     #[test]
     fn an_ignored_legacy_cell_does_not_return_on_the_next_merge() {
-        let path = temp_db("legacy-cell-key");
+        let (_path_dir, path) = temp_db("legacy-cell-key");
         let key = [5u8; 32];
         let a = Store::open_for_test(&path, &key).unwrap();
-        let b = Store::open_for_test(&temp_db("replay-cell-key"), &[6u8; 32]).unwrap();
+        let (_b_dir, b_path) = temp_db("replay-cell-key");
+        let b = Store::open_for_test(&b_path, &[6u8; 32]).unwrap();
         let id = a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"name": "good"}})))).unwrap();
         let placeholder = krnl_core::new_id(Table::DatabaseRows);
         a.write(|w| {
@@ -1530,7 +1548,7 @@ mod tests {
 
     #[test]
     fn a_profile_with_unparsable_legacy_changes_still_opens() {
-        let path = temp_db("normalize-damaged-ops");
+        let (_path_dir, path) = temp_db("normalize-damaged-ops");
         let key = [5u8; 32];
         let store = Store::open_for_test(&path, &key).unwrap();
         let legacy = json!({"bad\0key": "old", "keep": "new"});
@@ -1583,8 +1601,10 @@ mod tests {
     #[test]
     fn a_refresh_on_one_device_never_undoes_a_cell_edited_on_another() {
         for a_sends_first in [false, true] {
-            let a = Store::open_for_test(&temp_db("cells-a"), &[5u8; 32]).unwrap();
-            let b = Store::open_for_test(&temp_db("cells-b"), &[6u8; 32]).unwrap();
+            let (_a_dir, a_path) = temp_db("cells-a");
+            let a = Store::open_for_test(&a_path, &[5u8; 32]).unwrap();
+            let (_b_dir, b_path) = temp_db("cells-b");
+            let b = Store::open_for_test(&b_path, &[6u8; 32]).unwrap();
             let id = a
                 .write(|w| {
                     w.insert(Table::DatabaseRows, obj(json!({"values": {"title": "Acme", "amount": 1}, "order": 1})))
@@ -1617,8 +1637,10 @@ mod tests {
     /// one device goes everywhere, and an empty values object reaches the other device as one.
     #[test]
     fn each_cell_is_merged_on_its_own() {
-        let a = Store::open_for_test(&temp_db("cell-a"), &[5u8; 32]).unwrap();
-        let b = Store::open_for_test(&temp_db("cell-b"), &[6u8; 32]).unwrap();
+        let (_a_dir, a_path) = temp_db("cell-a");
+        let a = Store::open_for_test(&a_path, &[5u8; 32]).unwrap();
+        let (_b_dir, b_path) = temp_db("cell-b");
+        let b = Store::open_for_test(&b_path, &[6u8; 32]).unwrap();
         let id = a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {}})))).unwrap();
         sync(&a, &b);
         assert_eq!(row_values(&b, &id), Some(json!({})));
@@ -1673,7 +1695,8 @@ mod tests {
         let orders: [[usize; 8]; 4] =
             [[0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0], [0, 4, 2, 7, 5, 3, 6, 1], [3, 5, 0, 7, 1, 6, 4, 2]];
         for order in orders {
-            let store = Store::open_for_test(&temp_db("cells-order"), &[7u8; 32]).unwrap();
+            let (_store_dir, store_path) = temp_db("cells-order");
+            let store = Store::open_for_test(&store_path, &[7u8; 32]).unwrap();
             for i in order {
                 store.write(|w| w.apply(std::slice::from_ref(&ops[i]))).unwrap();
             }
@@ -1685,8 +1708,10 @@ mod tests {
     /// cells another device wrote earlier still count once they arrive (review-327).
     #[test]
     fn a_cell_written_before_the_others_arrive_keeps_them() {
-        let a = Store::open_for_test(&temp_db("early-a"), &[5u8; 32]).unwrap();
-        let b = Store::open_for_test(&temp_db("early-b"), &[6u8; 32]).unwrap();
+        let (_a_dir, a_path) = temp_db("early-a");
+        let a = Store::open_for_test(&a_path, &[5u8; 32]).unwrap();
+        let (_b_dir, b_path) = temp_db("early-b");
+        let b = Store::open_for_test(&b_path, &[6u8; 32]).unwrap();
         let id =
             a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"title": "Acme"}, "order": 1})))).unwrap();
         let (ops, _) = a.ops_since(0, 1000).unwrap();
@@ -1706,8 +1731,10 @@ mod tests {
     /// sync seals changes as JSON (review-327).
     #[test]
     fn a_null_cell_stays_a_null_after_travelling_as_json() {
-        let a = Store::open_for_test(&temp_db("null-a"), &[5u8; 32]).unwrap();
-        let b = Store::open_for_test(&temp_db("null-b"), &[6u8; 32]).unwrap();
+        let (_a_dir, a_path) = temp_db("null-a");
+        let a = Store::open_for_test(&a_path, &[5u8; 32]).unwrap();
+        let (_b_dir, b_path) = temp_db("null-b");
+        let b = Store::open_for_test(&b_path, &[6u8; 32]).unwrap();
         let id = a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"amount": 1}})))).unwrap();
         a.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values": {"amount": null}})))).unwrap();
         let (ops, _) = a.ops_since(0, 1000).unwrap();
@@ -1721,7 +1748,8 @@ mod tests {
     /// A row may not have a field the change log would read as one of its cells.
     #[test]
     fn a_field_named_like_a_cell_is_refused() {
-        let a = Store::open_for_test(&temp_db("cell-name"), &[5u8; 32]).unwrap();
+        let (_a_dir, a_path) = temp_db("cell-name");
+        let a = Store::open_for_test(&a_path, &[5u8; 32]).unwrap();
         assert!(a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values.title": "x"})))).is_err());
         let id = a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"title": "Acme"}})))).unwrap();
         assert!(a.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values.title": "x"})))).is_err());

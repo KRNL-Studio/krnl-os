@@ -1,4 +1,5 @@
 use super::*;
+use krnl_store::test_support::{test_dir, TempDir};
 use krnl_store::Store;
 use std::path::PathBuf;
 
@@ -6,23 +7,15 @@ const NOW: f64 = 1_900_000_000_000.0;
 const KEY: [u8; 32] = [61; 32];
 const BUCKET_KEY: &str = "owned-fixture-key";
 
-struct Scratch(PathBuf);
+struct Scratch(TempDir);
 
 impl Scratch {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("krnl-form-limits-{}-{}", std::process::id(), rand::random::<u64>()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = test_dir("krnl-form-limits-");
         Self(dir)
     }
     fn db(&self) -> PathBuf {
-        self.0.join("profile.db")
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        self.0.path().join("profile.db")
     }
 }
 

@@ -1,6 +1,7 @@
 //! Chat through `/api/rpc`, called the way the UI calls it, checked against the shapes today's
 //! backend gave in the captured traffic (messages:channel, list, thread and deliver).
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::Arc;
 
 use krnl_api::{App, Identity};
@@ -32,17 +33,15 @@ const REPLY: &[&str] =
 const THREAD: &[&str] = &["hasEarlier", "replies", "root"];
 const DELIVERED: &[&str] = &["id", "nobodyTold", "notTold"];
 
-fn open(name: &str) -> Arc<App> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-chat-test-{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
+fn open(name: &str) -> (TempDir, Arc<App>) {
+    let dir = test_dir(&format!("krnl-chat-test-{name}-"));
+    let store = Store::open(&dir.path().join("krnl.db"), &[5u8; 32]).unwrap();
     let me = Identity {
         token_identifier: "local|owner".into(),
         name: "Verify Owner".into(),
         email: "owner@example.com".into(),
     };
-    Arc::new(App::new(store, me, None))
+    (dir, Arc::new(App::new(store, me, None)))
 }
 
 async fn call(app: &Arc<App>, kind: &str, path: &str, args: Value) -> Value {
@@ -105,7 +104,7 @@ struct World {
 
 /// As the UI starts: the person, their workspace, a project and its channel.
 async fn world(name: &str) -> World {
-    let app = open(name);
+    let (_app_dir, app) = open(name);
     mutation(&app, "users:ensure", json!({})).await;
     let ws = mutation(&app, "workspaces:create", json!({ "name": "Verify" })).await;
     let project = mutation(&app, "projects:create", json!({ "workspaceId": ws, "name": "Launch" })).await;

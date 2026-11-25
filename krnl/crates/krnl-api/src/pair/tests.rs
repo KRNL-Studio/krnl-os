@@ -389,7 +389,7 @@ async fn the_setup_page_sees_the_device_arrive_with_what_it_found() {
 async fn the_served_core_charges_a_pairing_to_the_address_its_connection_came_from() {
     let w = World::new("pair-socket");
     let app = w.app.clone();
-    let World { app: served } = w;
+    let World { app: served, _dir } = w;
     let (port, task) = crate::serve(served, 0).await.unwrap();
     let attempt = r#"{"code":"ZZZZZZZZZZZZZZ","device":"attacker"}"#;
     // The allowance refills one try every three seconds, so a slow runner may need a few more.

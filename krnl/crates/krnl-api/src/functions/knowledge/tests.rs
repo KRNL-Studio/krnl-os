@@ -21,6 +21,7 @@ pub(super) fn pair(source: &World) -> World {
     let sha256 = |bytes: &[u8]| Sha256::digest(bytes).into();
     let workspace = TypedRowId::new(Table::Workspaces, source.ws.clone()).unwrap();
     let peer = World {
+        _dir: None,
         ws: source.ws.clone(),
         me: source.me.clone(),
         general: source.general.clone(),

@@ -5,6 +5,7 @@
 //! which has no RPC, and is ported with `keyFor`, `readOnly` and `agentKey` in
 //! src/functions/keys/tests.rs.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::Arc;
 
 use krnl_api::{App, Identity};
@@ -12,17 +13,15 @@ use krnl_core::Table;
 use krnl_store::Store;
 use serde_json::{json, Value};
 
-fn open(name: &str) -> Arc<App> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-keys-test-{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[8u8; 32]).unwrap();
+fn open(name: &str) -> (TempDir, Arc<App>) {
+    let dir = test_dir(&format!("krnl-keys-test-{name}-"));
+    let store = Store::open(&dir.path().join("krnl.db"), &[8u8; 32]).unwrap();
     let me = Identity {
         token_identifier: "local|owner".into(),
         name: "Verify Owner".into(),
         email: "owner@example.com".into(),
     };
-    Arc::new(App::new(store, me, None))
+    (dir, Arc::new(App::new(store, me, None)))
 }
 
 async fn call(app: &Arc<App>, kind: &str, path: &str, args: Value) -> Value {
@@ -88,7 +87,7 @@ struct World {
 
 /// As the UI starts: the person and their workspace, where they are its owner.
 async fn world(name: &str) -> World {
-    let app = open(name);
+    let (_app_dir, app) = open(name);
     mutation(&app, "users:ensure", json!({})).await;
     let ws = text(&mutation(&app, "workspaces:create", json!({ "name": "Studio" })).await);
     let me = text(&query(&app, "workspaces:get", json!({ "workspaceId": ws })).await["me"]["_id"]);

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -53,17 +53,10 @@ impl Keychain for Arc<Memory> {
 
 struct Fixture {
     app: Option<Arc<App>>,
-    dir: PathBuf,
+    dir: TempDir,
     keychain: Arc<Memory>,
     workspace: String,
     project: String,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        drop(self.app.take());
-        std::fs::remove_dir_all(&self.dir).unwrap();
-    }
 }
 
 fn open_browser(url: &'static str) -> bool {
@@ -72,8 +65,7 @@ fn open_browser(url: &'static str) -> bool {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("krnl-github-device-{}", hex::encode(rand::random::<[u8; 9]>())));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = test_dir("krnl-github-device-");
         let mut f = Self { app: None, dir, keychain: Arc::default(), workspace: String::new(), project: String::new() };
         f.open();
         f.mutate("users:ensure", json!({}));
@@ -88,7 +80,7 @@ impl Fixture {
 
     fn open(&mut self) {
         drop(self.app.take());
-        let store = Store::open_for_test(&self.dir.join("krnl.db"), &[31; 32]).unwrap();
+        let store = Store::open_for_test(&self.dir.path().join("krnl.db"), &[31; 32]).unwrap();
         let identity = Identity {
             token_identifier: format!("local|{}", store.device()),
             name: "Rohit".into(),

@@ -4,6 +4,7 @@
 //! safety of replacing a database, the owner's sign-in moving with the workspace, and a whole
 //! Local → VPS → Local round trip with an object store on the VPS.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -70,11 +71,8 @@ fn carried(mut f: BTreeMap<String, (i64, String)>) -> BTreeMap<String, (i64, Str
     f
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-snapshot-{}-{name}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(name: &str) -> TempDir {
+    test_dir(&format!("krnl-snapshot-{name}-"))
 }
 
 fn ex(key: Option<&[u8; 32]>) -> ExportOptions<'_> {
@@ -129,6 +127,7 @@ async fn a_fenced_workspace_moves_whole_and_takes_no_writes_meanwhile() {
     let (status, _) = ask(&w.app, Method::POST, "/api/rpc", calls("mutation", "users:ensure", json!({}))).await;
     assert_eq!(status, StatusCode::OK);
     let out = scratch("out");
+    let out = out.path();
 
     // Hot: exported while the core serves and writes, with no fence.
     let hot = export(&live, &LIVE_KEY, &out.join("hot.krnl"), ex(None)).unwrap();
@@ -187,6 +186,7 @@ async fn a_fenced_workspace_moves_whole_and_takes_no_writes_meanwhile() {
 
     // Import on "the new host": the same rows, every one, under its own key.
     let host = scratch("host");
+    let host = host.path();
     let target = host.join("data").join("krnl.db");
     // A snapshot under another key than the one named is refused, and nothing is left.
     assert!(import(&snap, &target, &new_key, im(Some(&[1u8; 32]), false)).is_err());
@@ -308,12 +308,13 @@ async fn a_fenced_core_reads_no_body_from_a_caller_who_is_not_signed_in() {
 #[test]
 fn an_export_of_nothing_or_onto_something_is_refused() {
     let dir = scratch("refused");
+    let dir = dir.path();
     assert!(export(&dir.join("missing.db"), &LIVE_KEY, &dir.join("out"), ex(None)).is_err());
     assert!(import(&dir.join("missing.krnl"), &dir.join("db"), &LIVE_KEY, im(None, false)).is_err());
     // A file that is no snapshot is refused before anything is replaced.
     fs::write(dir.join("junk.krnl"), b"not a database at all, just bytes").unwrap();
     assert!(import(&dir.join("junk.krnl"), &dir.join("db"), &LIVE_KEY, im(None, false)).is_err());
-    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+    assert!(leftovers(dir).is_empty(), "{:?}", leftovers(dir));
 }
 
 /// A small workspace's database on its own, closed, and a bundle of it.
@@ -330,7 +331,8 @@ fn small_workspace(dir: &Path) -> (PathBuf, PathBuf) {
 #[test]
 fn a_bundle_is_checked_against_its_manifest_before_anything_is_touched() {
     let dir = scratch("bundle-checks");
-    let (_, bundle) = small_workspace(&dir);
+    let dir = dir.path();
+    let (_, bundle) = small_workspace(dir);
     let good = fs::read(&bundle).unwrap();
     let (manifest, start) = read_header(&bundle).unwrap();
     assert_eq!(manifest.entries.len(), 1);
@@ -383,7 +385,7 @@ fn a_bundle_is_checked_against_its_manifest_before_anything_is_touched() {
         let err = import(&bad, &target, &LIVE_KEY, im(None, true));
         assert!(err.is_err(), "{why} was taken");
         assert_eq!(fingerprint(&target, &LIVE_KEY), live, "{why} changed the live database");
-        assert!(leftovers(&dir).is_empty(), "{why} left {:?}", leftovers(&dir));
+        assert!(leftovers(dir).is_empty(), "{why} left {:?}", leftovers(dir));
     }
     // Over the size limit: refused before it is read.
     let small = ImportOptions { max_bytes: 1024, ..im(None, true) };
@@ -395,7 +397,8 @@ fn a_bundle_is_checked_against_its_manifest_before_anything_is_touched() {
 #[test]
 fn a_bare_database_from_before_bundles_still_imports_unless_it_points_at_objects() {
     let dir = scratch("legacy");
-    let (db, _) = small_workspace(&dir);
+    let dir = dir.path();
+    let (db, _) = small_workspace(dir);
     let legacy = dir.join("legacy.krnl");
     fs::File::create(&legacy).unwrap();
     vacuum_into(&db, &LIVE_KEY, &legacy).unwrap();
@@ -415,7 +418,8 @@ fn a_bare_database_from_before_bundles_still_imports_unless_it_points_at_objects
 #[test]
 fn replacing_a_database_folds_its_wal_in_and_keeps_it_whole() {
     let dir = scratch("wal");
-    let (_, bundle) = small_workspace(&dir);
+    let dir = dir.path();
+    let (_, bundle) = small_workspace(dir);
     let target = dir.join("live.db");
     drop(Store::open(&target, &LIVE_KEY).unwrap());
     // Writes still in the WAL, from a connection that stays open (so nothing folds them in on close).
@@ -441,6 +445,7 @@ fn replacing_a_database_folds_its_wal_in_and_keeps_it_whole() {
 #[test]
 fn a_checkpoint_that_cannot_finish_stops_the_import() {
     let dir = scratch("busy");
+    let dir = dir.path();
     let db = dir.join("busy.db");
     drop(Store::open(&db, &LIVE_KEY).unwrap());
     let writer = open_keyed(&db, &LIVE_KEY, read_write()).unwrap();
@@ -461,6 +466,7 @@ fn a_checkpoint_that_cannot_finish_stops_the_import() {
 #[test]
 fn an_install_that_fails_its_check_puts_the_old_database_back() {
     let dir = scratch("rollback");
+    let dir = dir.path();
     let target = dir.join("live.db");
     let store = Store::open(&target, &LIVE_KEY).unwrap();
     store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Live" }))).map(|_| ())).unwrap();
@@ -472,7 +478,7 @@ fn an_install_that_fails_its_check_puts_the_old_database_back() {
     let err = install(&target, &staged, &LIVE_KEY, true).unwrap_err();
     assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
     assert_eq!(fingerprint(&target, &LIVE_KEY), live);
-    let replaced: Vec<_> = fs::read_dir(&dir)
+    let replaced: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().contains("replaced-"))
@@ -483,6 +489,7 @@ fn an_install_that_fails_its_check_puts_the_old_database_back() {
 #[test]
 fn a_rollback_removes_its_sentinel_before_the_copy_it_names() {
     let dir = scratch("rollback-order");
+    let dir = dir.path();
     let target = dir.join("live.db");
     let store = Store::open(&target, &LIVE_KEY).unwrap();
     store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Live" }))).map(|_| ())).unwrap();
@@ -519,6 +526,7 @@ fn a_rollback_removes_its_sentinel_before_the_copy_it_names() {
 #[test]
 fn staging_files_are_private_and_never_shared() {
     let dir = scratch("private");
+    let dir = dir.path();
     let near = dir.join("krnl.db");
     let a = private_file(&near, "x").unwrap();
     let b = private_file(&near, "x").unwrap();
@@ -527,7 +535,7 @@ fn staging_files_are_private_and_never_shared() {
     #[cfg(unix)]
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&a).unwrap().permissions()) & 0o777, 0o600);
     // An export publishes no-clobber, and its bundle is private too.
-    let (_, bundle) = small_workspace(&dir);
+    let (_, bundle) = small_workspace(dir);
     #[cfg(unix)]
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&bundle).unwrap().permissions()) & 0o777, 0o600);
 }
@@ -618,6 +626,7 @@ const ADA_TOKEN: &str = "ada-vps-token-0123456789abcdef0123456789";
 #[tokio::test]
 async fn a_workspace_goes_local_to_vps_to_local_and_keeps_its_owner_rows_and_bytes() {
     let dir = scratch("round-trip");
+    let dir = dir.path();
     let transit = [9u8; 32];
     let vps_key = [8u8; 32];
 
@@ -777,6 +786,7 @@ async fn a_workspace_goes_local_to_vps_to_local_and_keeps_its_owner_rows_and_byt
 #[test]
 fn a_rebind_never_takes_a_sign_in_someone_else_has() {
     let dir = scratch("rebind");
+    let dir = dir.path();
     let db = dir.join("krnl.db");
     let store = Store::open(&db, &LIVE_KEY).unwrap();
     let (ada, bob) = store
@@ -859,28 +869,29 @@ fn sql(db: &Path, statement: &str, args: impl krnl_store::rusqlite::Params) {
 #[test]
 fn an_export_or_import_missing_a_listed_files_bytes_is_refused() {
     let dir = scratch("inventory");
+    let dir = dir.path();
     let bytes: Vec<u8> = (0..5000).map(|i| (i % 241) as u8).collect();
     let storage_table = Table::Storage.name();
     // A row whose bytes are gone: no bundle is published.
-    let (db, _, key) = workspace_with_file(&dir, "gone.db", &bytes);
+    let (db, _, key) = workspace_with_file(dir, "gone.db", &bytes);
     sql(&db, "delete from fileChunks where id = ?1", [&key]);
     let err = export(&db, &LIVE_KEY, &dir.join("gone.krnl"), ex(None)).unwrap_err();
     assert!(format!("{err:#}").contains("missing a stored file"), "{err:#}");
     assert!(!dir.join("gone.krnl").exists());
     // A row that records more bytes than are there.
-    let (db, file, _) = workspace_with_file(&dir, "short.db", &bytes);
+    let (db, file, _) = workspace_with_file(dir, "short.db", &bytes);
     sql(&db, &format!("update {storage_table} set doc = json_set(doc, '$.size', 5001) where id = ?1"), [&file]);
     let err = export(&db, &LIVE_KEY, &dir.join("short.krnl"), ex(None)).unwrap_err();
     assert!(format!("{err:#}").contains("5000 bytes, not the 5001"), "{err:#}");
     // A row whose recorded hash the bytes do not match.
-    let (db, file, _) = workspace_with_file(&dir, "hash.db", &bytes);
+    let (db, file, _) = workspace_with_file(dir, "hash.db", &bytes);
     let wrong = hex::encode([7u8; 32]);
     sql(&db, &format!("update {storage_table} set doc = json_set(doc, '$.sha256', ?2) where id = ?1"), [&file, &wrong]);
     let err = export(&db, &LIVE_KEY, &dir.join("hash.krnl"), ex(None)).unwrap_err();
     assert!(format!("{err:#}").contains("do not match the hash"), "{err:#}");
 
     // A bare database from before bundles, missing a listed file's bytes, is not imported.
-    let (db, _, key) = workspace_with_file(&dir, "bare.db", &bytes);
+    let (db, _, key) = workspace_with_file(dir, "bare.db", &bytes);
     sql(&db, "delete from fileChunks where id = ?1", [&key]);
     let bare = dir.join("bare.krnl");
     fs::File::create(&bare).unwrap();
@@ -890,7 +901,7 @@ fn an_export_or_import_missing_a_listed_files_bytes_is_refused() {
     assert!(!dir.join("bare-in.db").exists() || dir.join("bare-in.db").metadata().unwrap().len() == 0);
 
     // A bundle whose own list agrees with its chunks but leaves out a file its rows list.
-    let (db, _, key) = workspace_with_file(&dir, "whole.db", &bytes);
+    let (db, _, key) = workspace_with_file(dir, "whole.db", &bytes);
     let bundle = dir.join("whole.krnl");
     export(&db, &LIVE_KEY, &bundle, ex(None)).unwrap();
     let staged = private_file(&dir.join("whole-in.db"), "importing").unwrap();
@@ -907,7 +918,8 @@ fn an_export_or_import_missing_a_listed_files_bytes_is_refused() {
 #[test]
 fn an_export_onto_the_database_or_a_file_beside_it_is_refused_even_with_force() {
     let dir = scratch("onto-source");
-    let (db, _) = small_workspace(&dir);
+    let dir = dir.path();
+    let (db, _) = small_workspace(dir);
     let before = fingerprint(&db, &LIVE_KEY);
     for out in [
         db.clone(),
@@ -961,7 +973,8 @@ fn an_export_onto_the_database_or_a_file_beside_it_is_refused_even_with_force() 
 #[test]
 fn staging_never_copies_more_than_an_import_takes() {
     let dir = scratch("bounded");
-    let (db, bundle) = small_workspace(&dir);
+    let dir = dir.path();
+    let (db, bundle) = small_workspace(dir);
     let bare = dir.join("bare.krnl");
     fs::File::create(&bare).unwrap();
     vacuum_into(&db, &LIVE_KEY, &bare).unwrap();
@@ -995,7 +1008,8 @@ fn install_leftovers(dir: &Path) -> Vec<String> {
 #[test]
 fn a_forced_import_cut_short_at_any_step_leaves_the_old_database_and_no_sentinel() {
     let dir = scratch("cut-short");
-    let (_, bundle) = small_workspace(&dir);
+    let dir = dir.path();
+    let (_, bundle) = small_workspace(dir);
     let target = dir.join("live.db");
     let store = Store::open(&target, &LIVE_KEY).unwrap();
     store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Live" }))).map(|_| ())).unwrap();
@@ -1006,7 +1020,7 @@ fn a_forced_import_cut_short_at_any_step_leaves_the_old_database_and_no_sentinel
         let err = import(&bundle, &target, &LIVE_KEY, im(None, true)).unwrap_err();
         assert!(format!("{err:#}").contains("rolled back"), "{step}: {err:#}");
         assert_eq!(fingerprint(&target, &LIVE_KEY), live, "{step}: the old database is not in place");
-        assert!(install_leftovers(&dir).is_empty(), "{step}: {:?}", install_leftovers(&dir));
+        assert!(install_leftovers(dir).is_empty(), "{step}: {:?}", install_leftovers(dir));
         check_interrupted(&target).unwrap();
     }
     // A whole import keeps one rollback copy and no sentinel.
@@ -1019,7 +1033,8 @@ fn a_forced_import_cut_short_at_any_step_leaves_the_old_database_and_no_sentinel
 #[test]
 fn an_import_cut_short_by_a_crash_blocks_the_next_one_and_says_how_to_recover() {
     let dir = scratch("sentinel");
-    let (_, bundle) = small_workspace(&dir);
+    let dir = dir.path();
+    let (_, bundle) = small_workspace(dir);
     let target = dir.join("live.db");
     drop(Store::open(&target, &LIVE_KEY).unwrap());
     // What a crash between the rename and the commit leaves: the sentinel naming the kept copy.
@@ -1040,6 +1055,7 @@ fn an_import_cut_short_by_a_crash_blocks_the_next_one_and_says_how_to_recover() 
 #[test]
 fn a_hosted_backends_legacy_files_are_carried_only_from_the_bucket_they_are_bound_to() {
     let dir = scratch("legacy-r2");
+    let dir = dir.path();
     let s3 = mock_s3();
     let bytes: Vec<u8> = (0..3000).map(|i| (i * 7 % 253) as u8).collect();
     let sha = hex::encode(Sha256::digest(&bytes));
@@ -1111,10 +1127,11 @@ fn a_hosted_backends_legacy_files_are_carried_only_from_the_bucket_they_are_boun
 #[test]
 fn a_snapshot_whose_parts_are_not_the_width_a_download_reads_is_refused() {
     let dir = scratch("chunk-width");
+    let dir = dir.path();
     // The same bytes, size and hash, split at other places than a download reads them.
     let width = crate::storage::ATTACHMENT_CHUNK_BYTES;
     let rechunk = |name: &str, bytes: &[u8], parts: &[usize]| {
-        let (db, _, key) = workspace_with_file(&dir, name, bytes);
+        let (db, _, key) = workspace_with_file(dir, name, bytes);
         let bundle = dir.join(format!("{name}.krnl"));
         export(&db, &LIVE_KEY, &bundle, ex(None)).unwrap();
         let staged = private_file(&dir.join(format!("{name}-in.db")), "importing").unwrap();
