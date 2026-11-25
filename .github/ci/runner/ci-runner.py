@@ -41,15 +41,15 @@ umount /run/krnl-ci-seed
 # done; three minutes later (time to report it) the disposable guest is switched off outright.
 umask 022
 install -d -o ci -g ci -m 700 /run/krnl-ci-done
-cat > /usr/local/lib/krnl-ci/job-done <<'EOF'
+cat > /usr/local/lib/krnl-ci/job-done.sh <<'EOF'
 #!/bin/sh
 exec touch /run/krnl-ci-done/job
 EOF
-chmod 755 /usr/local/lib/krnl-ci/job-done
+chmod 755 /usr/local/lib/krnl-ci/job-done.sh
 install -d /etc/systemd/system/krnl-actions-runner.service.d
 cat > /etc/systemd/system/krnl-actions-runner.service.d/job-done.conf <<'EOF'
 [Service]
-Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/lib/krnl-ci/job-done
+Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/lib/krnl-ci/job-done.sh
 EOF
 cat > /etc/systemd/system/krnl-ci-done.path <<'EOF'
 [Path]
