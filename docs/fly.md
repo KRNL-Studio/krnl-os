@@ -140,9 +140,9 @@ From the repository's root, with `flyctl` signed in to the KRNL org.
    curl -s https://<app>.fly.dev/healthz
    ```
 
-   `/healthz` answers `{"ok":true,"ready":true,...}`. Sign in at `https://<app>.fly.dev/signin`
+   `/healthz` answers `{"ok":true,"ready":true,...}`. Sign in at `https://next.os.krnl.studio/signin`
    once DNS below is in place (the core answers only `next.os.krnl.studio` for anything but
-   `/healthz`).
+   `/healthz`, so `<app>.fly.dev/signin` answers `Wrong host`).
 
 7. Unset the one-off setting. This restarts the machine, now on a volume with data:
 
@@ -161,6 +161,8 @@ Fly machine restores. So the move uses the same restore path the drill below che
 machine, with the production secrets loaded from VaultOS into the environment:
 
 ```sh
+mkdir -p -m 0700 /secure/move
+export KRNL_BLOB_BACKEND=s3   # step 4 and `backup list` both need it
 # 1. Export from the legacy Postgres (read only; see export.mts for the flags).
 cd hub && KRNL_EXPORT_DATABASE_URL=... node --import tsx ../krnl/tools/export/export.mts \
   --workspace <id> --out /secure/move.jsonl.gz --remote
@@ -170,9 +172,9 @@ cd ../krnl && cargo build --release -p krnl-import -p krnl-api --bin krnl-import
   /secure/move.jsonl.gz
 # 3. Hand the owner's rows to the hosted sign-in (token id, or workos user id).
 ./target/release/krnl-serve auth rebind-owner --db /secure/move/krnl.db --key-hex "$KRNL_DB_KEY_HEX" \
-  --from auto --to token|<id>
+  --from auto --to 'token|<id>'
 # 4. One backup to R2 (the first comes after one interval), then Ctrl-C.
-KRNL_AUTH_MODE=token KRNL_BLOB_BACKEND=s3 KRNL_BACKUP_INTERVAL_SECS=60 \
+KRNL_AUTH_MODE=token KRNL_BACKUP_INTERVAL_SECS=60 \
   ./target/release/krnl-serve serve --db /secure/move/krnl.db --listen 127.0.0.1:0
 #    wait for "[backup] BackupInfo { ... }" in the log
 ./target/release/krnl-serve backup list   # the new backup's key, newest first
@@ -229,10 +231,15 @@ only reads. Anything else the drill core tries in the bucket is refused and logg
    fly secrets set --app <app>-drill --stage KRNL_DB_KEY_HEX=... KRNL_AUTH_TOKENS=... \
      KRNL_S3_ENDPOINT=... KRNL_S3_BUCKET=... KRNL_S3_PREFIX=... \
      KRNL_S3_ACCESS_KEY_ID=<read-only> KRNL_S3_SECRET_ACCESS_KEY=<read-only> \
-     KRNL_RESTORE=1 KRNL_BACKUP_INTERVAL_SECS=0
+     KRNL_RESTORE=1 KRNL_BACKUP_INTERVAL_SECS=0 \
+     KRNL_ALLOWED_HOSTS=<app>-drill.fly.dev KRNL_PUBLIC_ORIGIN=https://<app>-drill.fly.dev
    ```
 
-   `KRNL_BACKUP_INTERVAL_SECS=0` turns the job off. Fly's secrets win over `[env]` in `fly.toml`.
+   If production sets `KRNL_S3_LEGACY_BUCKET` (files moved in from the legacy app), set it here too,
+   or those files will not open.
+
+   `KRNL_BACKUP_INTERVAL_SECS=0` turns the job off. The host and origin settings let the drill app
+   answer its own name. Fly's secrets win over `[env]` in `fly.toml`.
 
 3. Deploy it:
 
@@ -244,10 +251,10 @@ only reads. Anything else the drill core tries in the bucket is refused and logg
 
    - `fly logs --app <app>-drill` says `restored <prefix>/backups/... onto /data/krnl.db`, and that
      key is the newest in `backup list`.
-   - `curl -s https://<app>-drill.fly.dev/healthz` answers `"ready":true`. Other paths answer
-     `Wrong host`, as they should, since the drill app is not `next.os.krnl.studio`.
-   - Read the workspace through the API with an admin token, e.g. that `docs` and `issues` count
-     what production shows.
+   - `curl -s https://<app>-drill.fly.dev/healthz` answers `"ready":true`.
+   - Sign in at `https://<app>-drill.fly.dev/auth/sign-in` with a token from `KRNL_AUTH_TOKENS`,
+     and check that the pages, issues and a file attachment you know are there and open, and that
+     the page and issue counts match production's.
 
 5. Before trying it a second time on the same volume, check that a fresh volume refuses to start
    without the setting: `fly secrets unset --app <app>-drill KRNL_RESTORE`, destroy and create the
@@ -262,11 +269,16 @@ Fence the workspace first if it is still up (`POST /api/admin/fence {"readOnly":
 nothing is written after the backup you restore. Then restore onto a fresh volume, as in the drill,
 on the production app:
 
-1. `fly volumes create krnl_data --region sin --size 3` (the old volume stays, for a look later).
-2. `fly machine destroy <old machine id>` (its volume is kept).
-3. `fly secrets set --stage KRNL_RESTORE=1`, and `KRNL_BACKUP_KEY=<key>` for a backup other than
+1. `fly volumes create krnl_data_restore_<yyyymmdd> --region sin --size 3`. Give it a new name: with
+   two volumes called `krnl_data`, Fly may attach the old one, `--restore` then finds a database and
+   restores nothing, and `/healthz` still passes. The old volume stays, for a look later.
+2. In `fly.toml`, set `[mounts] source` to that new name.
+3. `fly machine destroy <old machine id>` (its volume is kept).
+4. `fly secrets set --stage KRNL_RESTORE=1`, and `KRNL_BACKUP_KEY=<key>` for a backup other than
    the newest.
-4. `fly deploy --ha=false`, check as in the drill, then `fly secrets unset KRNL_RESTORE KRNL_BACKUP_KEY`.
+5. `fly deploy --ha=false`. Then check that `fly machine list` shows the new volume's ID attached
+   and that `fly logs` says `restored <key> onto /data/krnl.db` with the key you meant. Only then
+   `fly secrets unset KRNL_RESTORE KRNL_BACKUP_KEY`, and commit the `fly.toml` change.
 
 Whatever was written after that backup is lost. With hourly backups that is up to an hour.
 
