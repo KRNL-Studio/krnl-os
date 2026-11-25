@@ -34,6 +34,9 @@
 //! first format (a bare encrypted database, no header) is still read, unless it points at objects; it
 //! is copied from the file already opened, never more than the limit.
 //!
+//! Nor does it carry the browser sessions a hosted core keeps (`browserSessions`, remote_auth/session.rs):
+//! they hold WorkOS refresh tokens, and belong to the host whose cookies name them.
+//!
 //! The inventory of stored files is the workspace's own list of them (`_storage`), not only the bytes
 //! found: an export fails when a stored file with bytes has none here and none in the object store (or
 //! a legacy hosted row's bucket it is bound to), and an import checks each listed file's bytes are there
@@ -647,7 +650,8 @@ fn self_contained(path: &Path, key: &[u8; 32], blobs: Option<&S3Client>) -> Resu
     tx.execute_batch(
         "drop table if exists _snapshotBlobs;
          create table _snapshotBlobs (key text primary key, size integer not null, sha256 text not null);
-         drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;",
+         drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
+         drop table if exists browserSessions; drop table if exists browserSessionKey;",
     )?;
     {
         let mut keys: Vec<(&String, &(u64, [u8; 32]))> = digests.iter().collect();
@@ -1018,7 +1022,8 @@ fn prepare(
         let carried = (count, total);
         if matches!(pointers, Pointers::None) {
             conn.execute_batch(
-                "drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;",
+                "drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
+                 drop table if exists browserSessions; drop table if exists browserSessionKey;",
             )?;
         }
         carried
@@ -1399,6 +1404,147 @@ pub fn rebind_owner(store: &Store, rebind: &Rebind) -> Result<Rebound> {
         sign_in::bind(w, &to, &user_id, sign_in::Via::Import)?;
         w.patch(Table::Users, &user_id, crate::functions::fields(json!({ "tokenIdentifier": to })))?;
         Ok(Rebound { from: from_token, to, user_id, workspaces })
+    })
+}
+
+// ----- Rebinding a person by email -----
+
+/// Someone here with a given email.
+struct Person {
+    id: String,
+    token: Option<String>,
+    /// The WorkOS sign-in they already have, if any: on their row, or bound on this device.
+    workos: Option<String>,
+    /// They are in a workspace here.
+    member: bool,
+}
+
+/// Everyone here whose email is `email` (any case), at most three.
+fn people_with_email(r: &krnl_store::Read, email: &str) -> Result<Vec<Person>> {
+    let email = email.trim();
+    if email.is_empty() {
+        return Ok(Vec::new());
+    }
+    let found: Vec<(String, Option<String>)> = {
+        let mut stmt = r.conn().prepare(&format!(
+            "select id, doc ->> '$.tokenIdentifier' from {} where lower(trim(doc ->> '$.email')) = lower(?1)
+             order by id limit 3",
+            Table::Users.name()
+        ))?;
+        let rows = stmt.query_map([email], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<krnl_store::rusqlite::Result<_>>()?
+    };
+    let mut people = Vec::new();
+    for (id, token) in found {
+        let bound: Option<String> = r
+            .conn()
+            .query_row(
+                &format!(
+                    "select doc ->> '$.tokenIdentifier' from {} where doc ->> '$.userId' = ?1
+                     and doc ->> '$.tokenIdentifier' like 'workos|%' limit 1",
+                    Table::DeviceSignIns.name()
+                ),
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let workos = token.clone().filter(|t| t.starts_with("workos|")).or(bound);
+        let member: bool = r.conn().query_row(
+            &format!(
+                "select exists(select 1 from {} where doc ->> '$.userId' = ?1
+                 and coalesce(doc ->> '$.removed', 0) not in (1, 'true'))",
+                Table::Members.name()
+            ),
+            [&id],
+            |r| r.get(0),
+        )?;
+        people.push(Person { id, token, workos, member });
+    }
+    Ok(people)
+}
+
+/// Make `to` the sign-in of `person`: bound to them here, and on their row.
+fn give_sign_in(w: &krnl_store::Write, person: &Person, to: &str) -> Result<()> {
+    sign_in::bind(w, to, &person.id, sign_in::Via::Import)?;
+    if person.token.as_deref() != Some(to) {
+        w.patch(Table::Users, &person.id, crate::functions::fields(json!({ "tokenIdentifier": to })))?;
+    }
+    Ok(())
+}
+
+/// A WorkOS sign-in no one here signs in as yet (`token`), whose email WorkOS says is verified: when
+/// exactly one person here has that email, is in a workspace here, and has no WorkOS sign-in yet, the
+/// sign-in becomes theirs, so someone moved from the legacy app keeps their account. Otherwise nothing
+/// changes, and the sign-in goes on as it would (`users:ensure` makes a new account). Answers the person
+/// it was given to.
+pub fn bind_by_verified_email(store: &Store, token: &str, email: &str) -> Result<Option<String>> {
+    if !token.starts_with("workos|") {
+        return Ok(None);
+    }
+    store.write(|w| {
+        if sign_in::bound_user(w, token)? != sign_in::Binding::Unbound {
+            return Ok(None);
+        }
+        let people = people_with_email(w, email)?;
+        let [person] = people.as_slice() else { return Ok(None) };
+        if person.workos.is_some() || !person.member {
+            return Ok(None);
+        }
+        give_sign_in(w, person, token)?;
+        Ok(Some(person.id.clone()))
+    })
+}
+
+/// `krnl-serve auth rebind --email E --to SIGN-IN`: the one person here with email `E` signs in as `to`
+/// from now on (`workos|<user id>`, `token|<id>`, or `local`). Refused when no one or more than one person
+/// has the email, when `to` already signs in someone else, or when the person already has another WorkOS
+/// sign-in. Nothing is changed when it is refused.
+pub fn rebind_email(store: &Store, email: &str, to: &str) -> Result<Rebound> {
+    let to: Rebind = format!("auto:{to}")
+        .parse()
+        .map_err(|e: anyhow::Error| anyhow::anyhow!("{}", e.to_string().replace("--rebind-owner's TO", "--to")))?;
+    let to = if to.to == "local" { format!("local|{}", store.device()) } else { to.to };
+    store.write(|w| {
+        let people = people_with_email(w, email)?;
+        let person = match people.as_slice() {
+            [one] => one,
+            [] => bail!("nobody here has the email {email:?}: nothing was changed"),
+            _ => bail!("more than one person here has the email {email:?}: nothing was changed"),
+        };
+        if let sign_in::Binding::Bound { user_id, .. } = sign_in::bound_user(w, &to)? {
+            ensure!(user_id == person.id, "{to} already signs in another person here: nothing was changed");
+        }
+        let taken: Option<String> = w
+            .conn()
+            .query_row(
+                &format!(
+                    "select id from {} where doc ->> '$.tokenIdentifier' = ?1 and id != ?2 limit 1",
+                    Table::Users.name()
+                ),
+                params![to, person.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(taken.is_none(), "another person here already carries {to}: nothing was changed");
+        if let Some(other) = person.workos.as_deref().filter(|t| *t != to && to.starts_with("workos|")) {
+            bail!("{email} already signs in with {other}: nothing was changed");
+        }
+        give_sign_in(w, person, &to)?;
+        let workspaces: i64 = w.conn().query_row(
+            &format!(
+                "select count(*) from {} where doc ->> '$.userId' = ?1
+                 and coalesce(doc ->> '$.removed', 0) not in (1, 'true')",
+                Table::Members.name()
+            ),
+            [&person.id],
+            |r| r.get(0),
+        )?;
+        Ok(Rebound {
+            from: person.token.clone().unwrap_or_default(),
+            to: to.clone(),
+            user_id: person.id.clone(),
+            workspaces: workspaces as u64,
+        })
     })
 }
 

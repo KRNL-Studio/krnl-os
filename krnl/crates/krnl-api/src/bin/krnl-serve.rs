@@ -4,8 +4,8 @@
 //!   krnl-serve [serve] --db PATH [--keychain PROFILE | --key-hex HEX] [--listen HOST:PORT | --port N]
 //!              [--ui DIR] [--token T] [--name N] [--email E]
 //!              [--auth-mode local|token|workos] [--tokens-file FILE] [--public-origin ORIGIN]
-//!              [--jwks-url URL --issuer ISS [--audience AUD] (--workos-org-id ORG | --workos-subject SUB)
-//!               [--admin-role ROLE]...]
+//!              [[--workos-client-id CLIENT] [--jwks-url URL --issuer ISS] [--audience AUD]
+//!               (--workos-org-id ORG | --workos-subject SUB) [--admin-role ROLE]...]
 //!              [--cors-origin ORIGIN]... [--allowed-host HOST]... [--trust-proxy]
 //!              [--workos-allowed-origin ORIGIN]
 //!              [--backup-interval-secs N [--backup-retain N]] [--blob-delete-grace-secs N]
@@ -18,6 +18,7 @@
 //!   krnl-serve backup list
 //!   krnl-serve auth sign-ins --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
+//!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO
 //!
 //! (`snapshot-export` and `snapshot-import` are the same as `snapshot export` and `snapshot import`.)
 //!
@@ -31,11 +32,23 @@
 //! Each flag can come from the environment instead: KRNL_DB, KRNL_DB_KEY_HEX, KRNL_KEYCHAIN_PROFILE,
 //! KRNL_LISTEN, KRNL_UI_DIR, KRNL_AUTH_MODE, KRNL_AUTH_TOKENS (a JSON array), KRNL_TOKENS_FILE,
 //! KRNL_PUBLIC_ORIGIN, KRNL_WORKOS_JWKS_URL, KRNL_WORKOS_ISSUER, KRNL_WORKOS_AUDIENCE, KRNL_WORKOS_ORG_ID,
-//! KRNL_WORKOS_SUBJECT, KRNL_WORKOS_ADMIN_ROLES (comma separated), KRNL_ADMIN_TOKEN, KRNL_CORS_ORIGINS and
+//! KRNL_WORKOS_SUBJECT, KRNL_WORKOS_ADMIN_ROLES (comma separated), KRNL_WORKOS_CLIENT_ID,
+//! KRNL_WORKOS_API_KEY (no flag: a flag shows in the process list), KRNL_ADMIN_TOKEN, KRNL_CORS_ORIGINS and
 //! KRNL_ALLOWED_HOSTS (comma separated), KRNL_BACKUP_INTERVAL_SECS, KRNL_BACKUP_RETAIN,
 //! KRNL_BLOB_DELETE_GRACE_SECS, KRNL_MAX_IMPORT_BYTES, KRNL_SHUTDOWN_GRACE_SECS, KRNL_TRUST_PROXY (1),
 //! KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
 //! (storage_s3.rs).
+//!
+//! `--workos-client-id` (with KRNL_WORKOS_API_KEY) has a WorkOS core sign browsers in itself, with WorkOS
+//! AuthKit (remote_auth/authkit.rs): `/auth/sign-in` goes to WorkOS, which comes back to the redirect URI
+//! `--public-origin` + `/auth/callback`, so the public origin is required, and the redirect URI must be
+//! listed in the WorkOS dashboard. The JWKS URL and issuer then default to the client's own
+//! (`https://api.workos.com/sso/jwks/CLIENT`, `https://api.workos.com/user_management/CLIENT`).
+//!
+//! `auth rebind` gives the one person with `--email` the sign-in `--to` (`workos|<user id>`, `token|<id>`
+//! or `local`), for an account WorkOS cannot match by itself. A WorkOS sign-in no one is bound to yet is
+//! given, when WorkOS says its email is verified, to the one member here with that email and no WorkOS
+//! sign-in, without this (snapshot.rs `bind_by_verified_email`).
 //!
 //! `--trust-proxy` takes a loopback peer (a TLS proxy such as Caddy on this machine) at its word about the
 //! caller's address (`X-Forwarded-For`, `X-Real-IP`), so the per-address limits count each caller.
@@ -64,7 +77,7 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use krnl_api::backup::BackupConfig;
 use krnl_api::hosted::Cors;
-use krnl_api::remote_auth::{AuthMode, RemoteAuth, WorkosConfig};
+use krnl_api::remote_auth::{AuthKitConfig, AuthMode, RemoteAuth, WorkosConfig};
 use krnl_api::snapshot::{ExportOptions, ImportOptions, Rebind};
 use krnl_api::storage_s3::{S3Client, S3Config};
 use krnl_api::{App, Identity};
@@ -114,8 +127,9 @@ fn main() -> Result<()> {
         (Some("backup"), Some("list")) => backup_list(),
         (Some("backup"), other) => bail!("backup takes restore or list, not {other:?}"),
         (Some("auth"), Some("rebind-owner")) => auth_rebind(&args),
+        (Some("auth"), Some("rebind")) => auth_rebind_email(&args),
         (Some("auth"), Some("sign-ins")) => auth_sign_ins(&args),
-        (Some("auth"), other) => bail!("auth takes rebind-owner or sign-ins, not {other:?}"),
+        (Some("auth"), other) => bail!("auth takes rebind-owner, rebind or sign-ins, not {other:?}"),
         _ => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(&args)),
     }
 }
@@ -217,6 +231,17 @@ fn auth_rebind(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn auth_rebind_email(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let key = database_key(args, false)?;
+    let email = arg(args, "--email", None).context("--email EMAIL is required")?;
+    let to = arg(args, "--to", None).context("--to SIGN-IN is required (workos|ID, token|ID or local)")?;
+    let store = Store::open(&db, &key)?;
+    let done = krnl_api::snapshot::rebind_email(&store, &email, &to)?;
+    println!("{}", serde_json::to_string(&done)?);
+    Ok(())
+}
+
 fn auth_sign_ins(args: &[String]) -> Result<()> {
     let db = db_path(args)?;
     let key = database_key(args, false)?;
@@ -256,13 +281,22 @@ fn remote_auth(args: &[String], mode: AuthMode) -> Result<RemoteAuth> {
             RemoteAuth::tokens(&json, admin.as_deref())
         }
         AuthMode::Workos => {
-            let jwks =
-                arg(args, "--jwks-url", Some("KRNL_WORKOS_JWKS_URL")).context("--auth-mode workos needs --jwks-url")?;
-            let mut config = WorkosConfig::new(
-                url::Url::parse(&jwks).context("--jwks-url is not a URL")?,
-                arg(args, "--issuer", Some("KRNL_WORKOS_ISSUER"))
-                    .context("--auth-mode workos needs KRNL_WORKOS_ISSUER")?,
-            );
+            let client = arg(args, "--workos-client-id", Some("KRNL_WORKOS_CLIENT_ID")).map(|c| c.trim().to_owned());
+            let jwks = arg(args, "--jwks-url", Some("KRNL_WORKOS_JWKS_URL"))
+                .or_else(|| client.as_deref().map(AuthKitConfig::default_jwks_url))
+                .context("--auth-mode workos needs --jwks-url (or --workos-client-id)")?;
+            let issuer = arg(args, "--issuer", Some("KRNL_WORKOS_ISSUER"))
+                .or_else(|| client.as_deref().map(AuthKitConfig::default_issuer))
+                .context("--auth-mode workos needs KRNL_WORKOS_ISSUER (or --workos-client-id)")?;
+            let mut config = WorkosConfig::new(url::Url::parse(&jwks).context("--jwks-url is not a URL")?, issuer);
+            if let Some(client_id) = client {
+                let api_key = std::env::var("KRNL_WORKOS_API_KEY")
+                    .ok()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+                    .context("--workos-client-id needs KRNL_WORKOS_API_KEY")?;
+                config.authkit = Some(AuthKitConfig { client_id, api_key });
+            }
             config.audience = arg(args, "--audience", Some("KRNL_WORKOS_AUDIENCE"));
             config.admin_roles = args_all(args, "--admin-role", "KRNL_WORKOS_ADMIN_ROLES");
             config.org_id = arg(args, "--workos-org-id", Some("KRNL_WORKOS_ORG_ID"));
@@ -322,6 +356,10 @@ async fn serve(args: &[String]) -> Result<()> {
     let public_origin = arg(args, "--public-origin", Some("KRNL_PUBLIC_ORIGIN"))
         .map(|o| krnl_api::storage::parse_public_origin(&o))
         .transpose()?;
+    ensure!(
+        !auth.has_authkit() || public_origin.is_some(),
+        "--workos-client-id needs --public-origin (KRNL_PUBLIC_ORIGIN): WorkOS sends browsers back to its /auth/callback"
+    );
     let (backups, grace) = backups_and_grace(args, blobs.is_some())?;
     if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
