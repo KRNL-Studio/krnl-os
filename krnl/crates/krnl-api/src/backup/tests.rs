@@ -223,6 +223,34 @@ fn legacy_backups_still_restore() {
     assert_eq!(names(&dest), vec!["Ada"]);
 }
 
+#[test]
+fn a_store_that_ignores_range_streams_the_full_v2_backup_once() {
+    let source = scratch("full-response");
+    let db = database(source.path(), &["Ada"]);
+    {
+        let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+        conn.execute_batch(
+            "create table fixture (payload blob);
+             with recursive rows(n) as (values(1) union all select n+1 from rows where n<10)
+             insert into fixture select randomblob(1048576) from rows;",
+        )
+        .unwrap();
+    }
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let older = legacy_backup(&db, &client, &s3, "20000101T000000001Z-00000000");
+    s3.state.lock().unwrap().ignore_range = true;
+    let info = backup_to(&db, &KEY, &client, &quick(1)).unwrap();
+    assert!(info.bytes > TRANSFER_BYTES);
+    let before_restore = s3.log().len();
+    let dest = source.path().join("restored.db");
+    assert_eq!(restore_latest(&client, &dest, &KEY, false).unwrap().object, info.object);
+    assert!(s3.object(&older.object).is_none());
+    let get = format!("GET /{}/{}", s3.bucket, info.object);
+    assert_eq!(s3.log()[before_restore..].iter().filter(|entry| **entry == get).count(), 1);
+    assert_eq!(names(&dest), vec!["Ada"]);
+}
+
 fn publish_object(s3: &MockS3, mut info: BackupInfo, bytes: Vec<u8>) {
     info.bytes = bytes.len() as u64;
     info.sha256 = hex::encode(Sha256::digest(&bytes));

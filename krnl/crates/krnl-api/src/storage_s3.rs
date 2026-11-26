@@ -688,17 +688,29 @@ impl S3Client {
     /// a body that stalls for `IDLE`, takes longer than `TIMEOUT` in all, or ends short ends the download
     /// with an error. Runs on the caller's runtime.
     pub async fn stream_range(&self, key: &str, start: u64, end: u64, size: u64) -> Result<axum::body::Body> {
-        self.stream_range_with_fallback(key, start, end, size, false).await
+        let (body, _) = self.stream_range_response(key, start, end, size, false).await?;
+        Ok(body)
     }
 
-    pub(crate) async fn stream_range_with_fallback(
+    /// Backup transfer starting at `start`. A store may send the full object on the first request.
+    pub(crate) async fn stream_backup_range(
         &self,
         key: &str,
         start: u64,
         end: u64,
         size: u64,
-        legacy: bool,
-    ) -> Result<axum::body::Body> {
+    ) -> Result<(axum::body::Body, u64)> {
+        self.stream_range_response(key, start, end, size, true).await
+    }
+
+    async fn stream_range_response(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+        size: u64,
+        accept_full: bool,
+    ) -> Result<(axum::body::Body, u64)> {
         let (url, headers) =
             self.prepare("GET", key, &[], &[("range", format!("bytes={start}-{end}"))], EMPTY_SHA256)?;
         let response = tokio::time::timeout(TIMEOUT, exchange(&url, "GET", &headers, Bytes::new()))
@@ -708,15 +720,10 @@ impl S3Client {
             206 => {
                 let range = response.headers().get("content-range").and_then(|v| v.to_str().ok());
                 check_content_range(range, start, end, None, Some(size))?;
-                Ok(timed_body(response.into_body(), end - start + 1, IDLE, TIMEOUT))
+                let expected = end - start + 1;
+                Ok((timed_body(response.into_body(), expected, IDLE, TIMEOUT), expected))
             }
-            // Legacy backup downloads accepted a bounded full response from stores that ignored Range.
-            200 if legacy => {
-                let answer = read_whole(response, MAX_RESPONSE).await?;
-                ensure!(answer.body.len() as u64 == size && end < size, "the backup object changed");
-                let bytes = Bytes::from(answer.body).slice(usize::try_from(start)?..=usize::try_from(end)?);
-                Ok(axum::body::Body::from(bytes))
-            }
+            200 if accept_full && start == 0 => Ok((timed_body(response.into_body(), size, IDLE, TIMEOUT), size)),
             404 => Err(krnl_core::AppError::app("not_found", "File removed during download").into()),
             _ => Err(read_whole(response, 4096).await?.error("download")),
         }

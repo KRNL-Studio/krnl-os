@@ -535,9 +535,8 @@ fn download_reserving(
     let mut offset = 0u64;
     while offset < info.bytes {
         let end = (offset.saturating_add(TRANSFER_BYTES)).min(info.bytes) - 1;
-        storage_s3::blocking(|| async {
-            let mut body =
-                client.stream_range_with_fallback(&info.object, offset, end, info.bytes, info.format == 1).await?;
+        let received = storage_s3::blocking(|| async {
+            let (mut body, expected) = client.stream_backup_range(&info.object, offset, end, info.bytes).await?;
             while let Some(frame) = body.frame().await {
                 if let Ok(part) = frame?.into_data() {
                     written = written.saturating_add(part.len() as u64);
@@ -546,9 +545,9 @@ fn download_reserving(
                     out.write_all(&part)?;
                 }
             }
-            Ok(())
+            Ok(expected)
         })?;
-        offset = end + 1;
+        offset += received;
     }
     out.sync_all()?;
     ensure!(written == info.bytes, "the downloaded backup is {written} bytes, not {}", info.bytes);
