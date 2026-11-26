@@ -135,7 +135,7 @@ pub(crate) fn prune_legacy_history(app: &mut Arc<App>) {
     store.stop_recording_legacy_ops().unwrap();
     let mut deleted = 0;
     loop {
-        let batch = store.prune_legacy_ops_batch().unwrap();
+        let batch = store.prune_legacy_ops_batch(true).unwrap();
         if batch.deleted == 0 {
             break;
         }

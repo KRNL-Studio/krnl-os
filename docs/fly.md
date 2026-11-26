@@ -212,34 +212,35 @@ krnl-serve backup list   # verified backups' keys, newest first
 
 ### Reclaim space from the old sync log
 
-The core saves deletion, import and template records separately. It can serve requests while the
-backfill runs and logs `legacy history backfill complete` when it finishes. A database already
-enrolled in sync keeps its full log. Pruning is manual. Run it on the core's machine with
-`KRNL_ADMIN_TOKEN` in the environment and the host the core is configured to answer. The core
-stays up and releases its writer between batches. Pruning can start once backfill is complete.
-If a backup is running or the command is interrupted, run it again when the core is ready.
-Each committed deletion stays done. A backup made before pruning can recover the full sync log.
+The core saves deletion, import and template records separately. It serves requests while backfill
+runs, including after restore, and logs `legacy history backfill complete` when it finishes.
+A workspace with a sync profile keeps its full log.
+
+Stop the core or desktop app and wait for any standalone snapshot export to finish before running
+maintenance. Use the database path and its usual key. Confirm single-writer status only after
+checking the workspace has never had a sync profile. Older profiles could keep their peer database
+in another directory. Prune completes any pending backfill before deleting the old operations.
+If interrupted, rerun the command to continue from the last committed batch.
 
 ```sh
-krnl-serve maintenance prune-ops --listen 127.0.0.1:8080 --host next.os.krnl.studio
+krnl-serve maintenance prune-ops --db /data/krnl.db --confirm-single-writer
 ```
 
-With the core or desktop app stopped, use the database path and its usual key instead.
-
-```sh
-krnl-serve maintenance prune-ops --db /data/krnl.db
-```
-
-The next encrypted backup omits the freed pages from its compacted copy. To shrink the live
-database file, stop the core and run the command below with its usual database key. It writes a
-verified encrypted copy beside the database and swaps it in under the database lock. Allow twice
-the current database file size plus 64 MiB free on that volume. This covers the staged copy, a
-rollback copy on a file system without hard links, and working space. The command reports the
-file size before and after and refuses a database that is still open.
+The next encrypted backup omits the freed pages. To shrink the database file itself, run vacuum
+while the core remains stopped. Vacuum estimates the output as the number of occupied SQLite
+pages times the page size, and adds 64 MiB for working space. It reserves space for a full rollback
+copy only if the filesystem cannot hard-link the old database. Vacuum checks space again before
+installing the verified encrypted copy and reports the file size before and after.
 
 ```sh
 krnl-serve maintenance vacuum --db /data/krnl.db
 ```
+
+Both commands refuse open or fenced workspaces and interrupted replacements. A vacuum interrupted
+before the swap leaves its private staging directory for the next vacuum to clear. If the
+`.importing` marker exists, keep the workspace stopped until the replacement has been resolved.
+The marker names the rollback copy. Ordinary opens, including desktop and JSONL import, refuse
+the database while the marker remains.
 
 ## Restore drill
 

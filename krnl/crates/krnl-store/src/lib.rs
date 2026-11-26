@@ -458,39 +458,98 @@ pub const ALREADY_OPEN: &str = "is already open in another KRNL OS window or pro
 /// app tells the person by these words, so they change only together with it.
 pub const WRITTEN_BY_NEWER: &str = "this database was written by a newer KRNL OS";
 
-/// One process's hold on a database file, through `<db>.krnl-lock` (not `<db>.lock`, which
-/// SQLite's own dot-file locking can use). A second process that asks for the same file is
+/// One process's hold on the database's resolved file, through `<db>.krnl-lock`. A second process
+/// that asks for the same file is
 /// refused, so two launches never make two keys for one database, and never hand out the same
 /// clock stamps from two clocks. Take it before the key: the key is made on first launch.
 pub struct DbLock {
+    path: PathBuf,
+    requested: PathBuf,
     // Held only for its lock, which the OS releases when the file closes.
     _file: std::fs::File,
+    _alias: Option<std::fs::File>,
 }
 
 impl DbLock {
     pub fn take(db: &Path) -> Result<DbLock> {
-        let mut name = db.as_os_str().to_owned();
-        name.push(".krnl-lock");
+        let path = krnl_keys::real_path(db)?;
+        let file = Self::take_file(&path)?;
+        let lock_file = database_sidecar(db, ".krnl-lock");
+        // Older releases could hold a lock named after a file link instead of its target.
+        let alias = if krnl_keys::real_path(&lock_file)? != database_sidecar(&path, ".krnl-lock") {
+            Some(Self::take_file(db)?)
+        } else {
+            None
+        };
+        Ok(DbLock { path, requested: db.to_owned(), _file: file, _alias: alias })
+    }
+
+    fn take_file(db: &Path) -> Result<std::fs::File> {
+        let name = database_sidecar(db, ".krnl-lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&name)
-            .with_context(|| format!("opening {}", Path::new(&name).display()))?;
+            .with_context(|| format!("opening {}", name.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(DbLock { _file: file }),
+            Ok(()) => Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!("{} {ALREADY_OPEN}", db.display())
             }
             Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", db.display())),
         }
     }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Refuse a writable open under either name until an interrupted install is resolved.
+    pub fn check_interrupted(&self) -> Result<()> {
+        check_interrupted(&self.path)?;
+        if self.requested != self.path {
+            check_interrupted(&self.requested)?;
+        }
+        Ok(())
+    }
+}
+
+fn database_sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Where an interrupted replacement records its rollback copy.
+pub fn import_sentinel(db: &Path) -> PathBuf {
+    database_sidecar(db, ".importing")
+}
+
+pub fn check_interrupted(db: &Path) -> Result<()> {
+    let sentinel = import_sentinel(db);
+    let meta = match sentinel.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("checking {}", sentinel.display())),
+        Ok(meta) => meta,
+    };
+    let kept = (meta.is_file() && meta.len() <= 64 * 1024)
+        .then(|| std::fs::read(&sentinel).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|note| note["rollback"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "(unreadable)".into());
+    bail!(
+        "an import or compaction into {} was interrupted, so it is not opened. The rollback copy is at {kept}. \
+         Resolve the interrupted replacement before removing {}",
+        db.display(),
+        sentinel.display(),
+    )
 }
 
 type SyncWriteCheck = dyn Fn(&Write<'_>, i64, Vec<CapturedV2Mutation>) -> Result<()> + Send + Sync;
 
 pub struct Store {
-    _lock: DbLock,
     path: PathBuf,
     key: [u8; 32],
     sync_mode: SyncMode,
@@ -503,6 +562,8 @@ pub struct Store {
     writes_closed: std::sync::atomic::AtomicBool,
     readers: Mutex<Vec<Connection>>,
     sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
+    // Released after the SQLite connections close.
+    _lock: DbLock,
 }
 
 /// How a write refused after `Store::close_writes` fails.
@@ -544,6 +605,15 @@ impl Store {
         Self::try_open_recording(lock, path, key, false, false)
     }
 
+    /// Validate the file placed by the installer, while it still owns the rollback marker and lock.
+    pub fn try_open_installed(
+        lock: DbLock,
+        key: &[u8; 32],
+        defer_backfill: bool,
+    ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        Self::try_open_database(lock, key, false, defer_backfill)
+    }
+
     fn try_open_recording(
         lock: DbLock,
         path: &Path,
@@ -551,7 +621,27 @@ impl Store {
         record_legacy_ops: bool,
         defer_backfill: bool,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        Self::try_open_with(lock, path, key, SyncMode::Full, record_legacy_ops, defer_backfill, || {
+        let checked = (|| {
+            ensure!(krnl_keys::real_path(path)? == lock.path(), "the database path does not match its lock");
+            lock.check_interrupted()?;
+            if path != lock.path() && path != lock.requested {
+                check_interrupted(path)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            return Err((lock, error));
+        }
+        Self::try_open_database(lock, key, record_legacy_ops, defer_backfill)
+    }
+
+    fn try_open_database(
+        lock: DbLock,
+        key: &[u8; 32],
+        record_legacy_ops: bool,
+        defer_backfill: bool,
+    ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        Self::try_open_with(lock, key, SyncMode::Full, record_legacy_ops, defer_backfill, |path| {
             let writer = connect(path, key)?;
             migrate(&writer)?;
             Ok(writer)
@@ -560,17 +650,20 @@ impl Store {
 
     fn try_open_with(
         lock: DbLock,
-        path: &Path,
         key: &[u8; 32],
         sync_mode: SyncMode,
         record_legacy_ops: bool,
         defer_backfill: bool,
-        connect_writer: impl FnOnce() -> Result<Connection>,
+        connect_writer: impl FnOnce(&Path) -> Result<Connection>,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        let path = lock.path();
         let open = || -> Result<_> {
-            let writer = connect_writer()?;
+            let writer = connect_writer(path)?;
             // Databases already enrolled on the parked sync branch still need the full journal.
             let record_legacy_ops = record_legacy_ops || ops::has_sync_enrollment(&writer, path)?;
+            if record_legacy_ops {
+                ops::ensure_complete_legacy_history(&writer)?;
+            }
             if !record_legacy_ops && !defer_backfill {
                 ops::backfill_legacy_history(&writer)?;
             }
@@ -602,9 +695,9 @@ impl Store {
             Ok(opened) => opened,
             Err(e) => return Err((lock, e)),
         };
+        let path = path.to_owned();
         Ok(Store {
-            _lock: lock,
-            path: path.to_owned(),
+            path,
             key: *key,
             sync_mode,
             record_legacy_ops,
@@ -615,6 +708,7 @@ impl Store {
             writes_closed: std::sync::atomic::AtomicBool::new(false),
             readers: Mutex::new(Vec::new()),
             sync_write_check: Mutex::new(None),
+            _lock: lock,
         })
     }
 
@@ -1016,6 +1110,19 @@ mod tests {
         assert!(DbLock::take(&path).is_err());
         drop(first);
         Store::open(&path, &key).unwrap();
+    }
+
+    #[test]
+    fn an_ordinary_locked_open_refuses_the_replacement_marker() {
+        let (_dir, path) = temp_db("uncommitted-replacement");
+        let key = [5; 32];
+        drop(Store::open(&path, &key).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        std::fs::write(import_sentinel(&path), b"{}").unwrap();
+        let lock = DbLock::take(&path).unwrap();
+        let error = Store::open_locked(lock, &path, &key).err().unwrap();
+        assert!(error.to_string().contains("was interrupted"), "{error:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

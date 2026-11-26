@@ -181,6 +181,7 @@ impl Profile {
         std::fs::create_dir_all(dir)?;
         let device = DeviceKeys::from_root(root);
         let db = Arc::new(SyncDb::open(&dir.join("sync.db"), &device.sync_database_key())?);
+        store.register_sync_profile()?;
         let token = format!("local|{}", store.device());
         let profile = Profile { store, device, token, db, busy: Mutex::new(()), opened: Mutex::new(None) };
         // Before the app writes anything, so a change it makes now is stamped after the kept ones.
@@ -2652,6 +2653,34 @@ mod v2_tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_v1_peer_in_another_directory_keeps_its_unsent_journal() {
+        let disk = Disk::new();
+        let app = disk.dir.join("app");
+        let peer = disk.dir.join("peer");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&peer).unwrap();
+        let path = app.join("krnl.db");
+        let legacy = Store::open_with_legacy_ops(&path, &disk.key).unwrap();
+        legacy.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+        let journal = legacy.ops_since(0, 10).unwrap();
+        drop(legacy);
+
+        let device = DeviceKeys::from_root(DeviceRoot::from_bytes(*disk.root));
+        drop(SyncDb::open(&peer.join("sync.db"), &device.sync_database_key()).unwrap());
+        let unknown = Store::open(&path, &disk.key).unwrap();
+        assert!(unknown.prune_legacy_ops_batch(false).is_err());
+        assert_eq!(unknown.ops_since(0, 10).unwrap(), journal);
+        drop(unknown);
+
+        let legacy = Store::open_with_legacy_ops(&path, &disk.key).unwrap();
+        drop(Profile::open(&peer, DeviceRoot::from_bytes(*disk.root), legacy).unwrap());
+        let reopened = Store::open(&path, &disk.key).unwrap();
+        assert!(reopened.records_legacy_ops());
+        assert!(reopened.prune_legacy_ops_batch(true).is_err());
+        assert_eq!(reopened.ops_since(0, 10).unwrap(), journal);
     }
 
     #[derive(Clone, Serialize, Deserialize)]

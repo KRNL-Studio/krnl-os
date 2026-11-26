@@ -172,13 +172,13 @@ pub(crate) fn read_write() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-fn remove_if_there(path: &Path) -> Result<()> {
+pub(crate) fn remove_if_there(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("removing {}", path.display()))
@@ -253,10 +253,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The files SQLite and this core keep beside a database, and the database itself: its WAL, shared
 /// memory and journal, its fence (hosted.rs), its process lock (krnl-store `DbLock`) and an import's
 /// sentinel (`import_sentinel`).
-const DB_FILES: [&str; 7] = ["", "-wal", "-shm", "-journal", ".fence", ".krnl-lock", ".importing"];
+const DB_FILES: &[&str] =
+    &["", "-wal", "-shm", "-journal", ".fence", ".krnl-lock", ".importing", ".krnl-copy-lock", ".krnl-compacting"];
 
 /// `path` with its directory resolved but its own name kept: where a file named after `path` itself
-/// goes (krnl-store's `.krnl-lock` is named after the path it was given, not the file a link leads to).
+/// goes (older builds may have left a marker under the link's name).
 fn resolved_dir(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
     let dir = fs::canonicalize(dir_of(path)).with_context(|| format!("resolving {}", dir_of(path).display()))?;
@@ -272,6 +273,12 @@ fn refuse_source(db: &Path, out: &Path) -> Result<()> {
     let out_given = resolved_dir(out)?;
     let out_real = fs::canonicalize(&out_given).unwrap_or_else(|_| out_given.clone());
     for base in [&db_real, &db_given] {
+        let compaction = sibling(base, ".krnl-compacting");
+        ensure!(
+            !out_real.starts_with(&compaction) && !out_given.starts_with(&compaction),
+            "{} belongs to the database's compaction directory: export to another file",
+            out.display()
+        );
         for suffix in DB_FILES {
             let kept = sibling(base, suffix);
             ensure!(
@@ -284,46 +291,16 @@ fn refuse_source(db: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Where an import that replaces `db` notes the rollback copy it made, until it is whole.
-pub fn import_sentinel(db: &Path) -> PathBuf {
-    sibling(db, ".importing")
-}
-
-/// Refuses to go on while an import into `db` was cut short (`{db}.importing` is there): the database
-/// there may be the old one or the new one, and the sentinel names the old one's copy. Call it before
-/// opening `db` (krnl-serve does, before it serves).
-pub fn check_interrupted(db: &Path) -> Result<()> {
-    let sentinel = import_sentinel(db);
-    if !sentinel.exists() {
-        return Ok(());
-    }
-    let kept = fs::read(&sentinel)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v["rollback"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| "(unreadable)".into());
-    bail!(
-        "an import into {db} was interrupted, so it is not opened. The database it replaced is kept at {kept}. \
-         To keep the import, check {db} opens (krnl-serve auth sign-ins) and remove {sentinel}; to go back, \
-         move {kept} to {db}, remove any {db}-wal and {db}-shm, then remove {sentinel}",
-        db = db.display(),
-        sentinel = sentinel.display()
-    )
-}
+pub use krnl_store::{check_interrupted, import_sentinel};
 
 /// Resolve and lock the destination before startup, restore or import can change it.
 pub fn lock_destination(db: &Path) -> Result<(PathBuf, DbLock)> {
     if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    let resolved = krnl_keys::real_path(db)?;
-    let lock = DbLock::take(&resolved)?;
-    // Older builds could leave the marker beside the name given on the command line.
-    if db != resolved {
-        check_interrupted(db)?;
-    }
-    check_interrupted(&resolved)?;
-    Ok((resolved, lock))
+    let lock = DbLock::take(db)?;
+    lock.check_interrupted()?;
+    Ok((lock.path().to_owned(), lock))
 }
 
 /// Write `bytes` to `path` durably: a private file beside it, fsynced, renamed into place, the directory
@@ -411,10 +388,26 @@ fn rekey(path: &Path, from: &[u8; 32], to: &[u8; 32]) -> Result<()> {
 
 /// A consistent copy of the database at `db` into `into`, an empty file. The core may be serving `db`.
 pub(crate) fn vacuum_into(db: &Path, key: &[u8; 32], into: &Path) -> Result<()> {
-    let conn = open_keyed(db, key, read_write())?;
+    let resolved = krnl_keys::real_path(db)?;
+    let _copy_lock = copy_lock(&resolved, false)?;
+    check_interrupted(db)?;
+    check_interrupted(&resolved)?;
+    let conn = open_keyed(&resolved, key, read_write())?;
     let target = into.to_str().context("the snapshot path is not UTF-8")?;
     conn.execute("vacuum into ?1", [target]).context("VACUUM INTO")?;
     Ok(())
+}
+
+/// Serialise offline maintenance with the read transaction that makes a snapshot copy.
+pub(crate) fn copy_lock(db: &Path, exclusive: bool) -> Result<fs::File> {
+    let path = sibling(db, ".krnl-copy-lock");
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+    let locked = if exclusive { file.try_lock() } else { file.try_lock_shared() };
+    match locked {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => bail!("a snapshot copy or offline maintenance is using {}", db.display()),
+        Err(fs::TryLockError::Error(err)) => Err(err).with_context(|| format!("locking {}", path.display())),
+    }
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
@@ -1008,6 +1001,7 @@ fn prepare(
     format: u32,
     pointers: &Pointers,
     rebind: Option<&Rebind>,
+    defer_backfill: bool,
 ) -> Result<(u64, u64, Option<Rebound>)> {
     let carried = {
         let conn = open_keyed(staged, key, read_write())?;
@@ -1049,7 +1043,12 @@ fn prepare(
         carried
     };
     let rebound = {
-        let store = Store::open(staged, key).context("the snapshot does not open as a workspace")?;
+        let store = if defer_backfill {
+            Store::open_for_serving(DbLock::take(staged)?, staged, key)
+        } else {
+            Store::open(staged, key)
+        }
+        .context("the snapshot does not open as a workspace")?;
         let rebound = rebind.map(|r| rebind_owner(&store, r)).transpose()?;
         drop(store);
         rebound
@@ -1062,8 +1061,8 @@ fn prepare(
 
 /// Make a downloaded backup (backup.rs) ready to install: as `prepare`, its object pointers allowed only
 /// inside `client`'s bucket and prefix.
-pub(crate) fn prepare_backup(staged: &Path, key: &[u8; 32], client: &S3Client) -> Result<()> {
-    prepare(staged, key, 1, &Pointers::Within(client), None).map(|_| ())
+pub(crate) fn prepare_backup(staged: &Path, key: &[u8; 32], client: &S3Client, defer_backfill: bool) -> Result<()> {
+    prepare(staged, key, 1, &Pointers::Within(client), None, defer_backfill).map(|_| ())
 }
 
 /// A database `install` put in place, not yet opened as a workspace: `commit` once it opens, or
@@ -1077,6 +1076,18 @@ pub(crate) struct Installed {
 }
 
 impl Installed {
+    pub(crate) fn open(
+        &self,
+        lock: DbLock,
+        key: &[u8; 32],
+        defer_backfill: bool,
+    ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        if lock.path() != self.db {
+            return Err((lock, anyhow::anyhow!("the installed database does not match its lock")));
+        }
+        Store::try_open_installed(lock, key, defer_backfill)
+    }
+
     /// The install is whole: the sentinel goes. Returns the rollback copy kept, if one was.
     pub(crate) fn commit(self) -> Result<Option<PathBuf>> {
         if let Some((kept, sentinel)) = self.kept {
@@ -1154,9 +1165,31 @@ fn restore_copy(db: &Path, kept: &Path) -> Result<()> {
 /// while it stays in place; then `staged` is renamed over it and checked. Any failure after the copy
 /// exists puts it back. The caller opens the result, then commits or rolls back.
 pub(crate) fn install(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -> Result<Installed> {
+    install_inner(db, staged, key, replace, false)
+}
+
+pub(crate) fn check_compaction_space(dir: &Path, additional: u64, free: Option<u64>) -> Result<()> {
+    if let Some(free) = free {
+        let need = additional.saturating_add(64 * 1024 * 1024);
+        ensure!(free >= need, "{} has {free} bytes free, compaction needs {need}", dir.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn install_compacted(db: &Path, staged: &Path, key: &[u8; 32]) -> Result<Installed> {
+    install_inner(db, staged, key, true, true)
+}
+
+fn install_inner(db: &Path, staged: &Path, key: &[u8; 32], replace: bool, compacted: bool) -> Result<Installed> {
     check_interrupted(db)?;
-    let (_, want) = file_sha256(staged)?;
     let dir = dir_of(db);
+    let want = if compacted {
+        let checked = check(staged, key)?;
+        check_compaction_space(&dir, 0, available_bytes(&dir))?;
+        checked.sha256
+    } else {
+        file_sha256(staged)?.1
+    };
     if !replace {
         let placed = (|| {
             for suffix in ["-wal", "-shm", "-journal"] {
@@ -1190,6 +1223,9 @@ pub(crate) fn install(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -
     // The rollback copy, made while the database stays where it is: a second name for the same file (a
     // rename over the database leaves that file as it was), or a copy where links cannot be made.
     if fs::hard_link(db, &kept).is_err() {
+        if compacted {
+            check_compaction_space(&dir, db.metadata()?.len(), available_bytes(&dir))?;
+        }
         let copied = fs::copy(db, &kept).map(drop).map_err(anyhow::Error::from).and_then(|()| fsync_file(&kept));
         if let Err(e) = copied {
             remove_if_there(&kept).ok();
@@ -1221,13 +1257,18 @@ pub(crate) fn install(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -
         // One atomic rename: the database is the old one or the new one, never missing.
         fs::rename(staged, db).with_context(|| format!("naming {}", db.display()))?;
         sync_dir(&dir)?;
+        if compacted {
+            sync_dir(&dir_of(staged))?;
+        }
         #[cfg(test)]
         if tests::FAIL_INSTALL_CHECK.with(|f| f.replace(false)) {
             bail!("the installed database failed its check (test)");
         }
         let (_, got) = file_sha256(db)?;
         ensure!(got == want, "the installed database differs from the one checked");
-        check(db, key)?;
+        if !compacted {
+            check(db, key)?;
+        }
         Ok(())
     })();
     if let Err(e) = placed {
@@ -1278,14 +1319,14 @@ pub fn import(input: &Path, destination: &Path, key: &[u8; 32], options: ImportO
             check(&staged, key)?;
         }
         let (attachments, attachment_bytes, rebound) =
-            prepare(&staged, key, format, &Pointers::None, options.rebind.as_ref())?;
+            prepare(&staged, key, format, &Pointers::None, options.rebind.as_ref(), false)?;
         let installed = install(db, &staged, key, has_data)?;
         Ok(Placed { format, attachments, attachment_bytes, rebound, installed })
     })();
     remove_with_sidecars(&staged);
     let Placed { format, attachments, attachment_bytes, rebound, installed } = placed?;
     // The core's own open, under the lock held all along: its migrations run, and it reads every table.
-    let (lock, opened) = match Store::try_open_locked(lock, db, key) {
+    let (lock, opened) = match installed.open(lock, key, false) {
         Ok(store) => {
             let lock = store.into_lock();
             (lock, check(db, key))

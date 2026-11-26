@@ -197,7 +197,7 @@ fn hosted_pruning_does_not_bring_back_a_deleted_link_from_an_archive() {
     let store = &mut std::sync::Arc::get_mut(&mut f.w.app).unwrap().store;
     store.stop_recording_legacy_ops().unwrap();
     store.write(|w| w.delete(Table::WhatsTrueLinks, &id)).unwrap();
-    assert!(store.prune_legacy_ops_batch().unwrap().deleted > 0);
+    assert!(store.prune_legacy_ops_batch(true).unwrap().deleted > 0);
     assert_eq!(f.read(&f.w.owner).unwrap()["product"], Value::Null);
 }
 

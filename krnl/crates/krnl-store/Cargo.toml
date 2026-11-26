@@ -11,6 +11,7 @@ testkit = ["dep:tempfile", "rusqlite/backup"]
 
 [dependencies]
 krnl-core.workspace = true
+krnl-keys.workspace = true
 anyhow.workspace = true
 # `functions`: the search indexes' triggers call a function of the store's (search.rs).
 rusqlite = { workspace = true, features = ["functions"] }

@@ -17,8 +17,7 @@
 //!   krnl-serve backup restore --db PATH (--keychain PROFILE | --key-hex HEX) [--force] [--backup-key KEY]
 //!              [--max-import-bytes N]
 //!   krnl-serve backup list
-//!   krnl-serve maintenance prune-ops --listen HOST:PORT [--host ALLOWED_HOST]
-//!   krnl-serve maintenance prune-ops --db PATH (--keychain PROFILE | --key-hex HEX)
+//!   krnl-serve maintenance prune-ops --db PATH --confirm-single-writer (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve maintenance vacuum --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth sign-ins --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
@@ -140,12 +139,8 @@ fn main() -> Result<()> {
         (Some("backup"), Some("restore")) => backup_restore(&args),
         (Some("backup"), Some("list")) => backup_list(),
         (Some("backup"), other) => bail!("backup takes restore or list, not {other:?}"),
-        (Some("maintenance"), Some("prune-ops")) => prune_ops(&args),
-        (Some("maintenance"), Some("vacuum")) => {
-            let (before, after) = krnl_api::hosted::vacuum_workspace(&db_path(&args)?, &database_key(&args, false)?)?;
-            println!("{}", serde_json::json!({ "beforeBytes": before, "afterBytes": after }));
-            Ok(())
-        }
+        (Some("maintenance"), Some("prune-ops")) => maintenance(&args, true),
+        (Some("maintenance"), Some("vacuum")) => maintenance(&args, false),
         (Some("maintenance"), _) => bail!("maintenance takes prune-ops or vacuum"),
         (Some("auth"), Some("rebind-owner")) => auth_rebind(&args),
         (Some("auth"), Some("rebind")) => auth_rebind_email(&args),
@@ -240,51 +235,49 @@ fn backup_list() -> Result<()> {
     Ok(())
 }
 
-fn prune_ops(args: &[String]) -> Result<()> {
-    if flag(args, "--db") {
-        ensure!(!flag(args, "--listen") && !flag(args, "--port"), "choose --db or the live core's listen address");
-        let requested = db_path(args)?;
-        let (db, lock) = krnl_api::snapshot::lock_destination(&requested)?;
-        ensure!(
-            !krnl_api::hosted::fence_path(&requested).try_exists()?
-                && !krnl_api::hosted::fence_path(&db).try_exists()?,
-            "the workspace is fenced"
-        );
-        ensure!(!krnl_keys::database_is_new(&db)?, "no workspace database at {}", db.display());
-        let key = database_key(args, false)?;
-        let store = Store::open_locked(lock, &db, &key)?;
-        let mut deleted = 0;
-        loop {
-            let batch = store.prune_legacy_ops_batch()?;
-            krnl_api::hosted::log_prune_progress(deleted, deleted + batch.deleted as u64);
-            if batch.deleted == 0 {
-                break;
-            }
-            deleted += batch.deleted as u64;
-        }
-        println!("{}", serde_json::json!({ "deletedOps": deleted }));
+fn maintenance(args: &[String], prune: bool) -> Result<()> {
+    let usage = if prune {
+        "usage: krnl-serve maintenance prune-ops --db PATH --confirm-single-writer [--key-hex HEX | --keychain PROFILE]"
+    } else {
+        "usage: krnl-serve maintenance vacuum --db PATH [--key-hex HEX | --keychain PROFILE]"
+    };
+    let options = &args[3..];
+    if options.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{usage}");
         return Ok(());
     }
-    ensure!(
-        args[3..].chunks(2).all(|pair| matches!(pair, [name, value]
-            if matches!(name.as_str(), "--listen" | "--port" | "--host") && !value.starts_with("--"))),
-        "usage: krnl-serve maintenance prune-ops --listen HOST:PORT [--host ALLOWED_HOST]"
-    );
-    let mut addr = listen_addr(args)?;
-    if addr.ip().is_unspecified() {
-        addr.set_ip(if addr.is_ipv4() {
-            std::net::Ipv4Addr::LOCALHOST.into()
-        } else {
-            std::net::Ipv6Addr::LOCALHOST.into()
-        });
+
+    let mut db = None;
+    let mut key = false;
+    let mut confirmed = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let mut value = || {
+            options
+                .next()
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .with_context(|| format!("{option} requires a value\n{usage}"))
+        };
+        match option.as_str() {
+            "--db" if db.is_none() => db = Some(PathBuf::from(value()?)),
+            "--key-hex" | "--keychain" if !key => {
+                value()?;
+                key = true;
+            }
+            "--confirm-single-writer" if prune && !confirmed => confirmed = true,
+            _ => bail!("unexpected or duplicate maintenance argument\n{usage}"),
+        }
     }
-    let host = arg(args, "--host", None).unwrap_or_else(|| addr.to_string());
-    let token = std::env::var("KRNL_ADMIN_TOKEN").context("prune-ops needs KRNL_ADMIN_TOKEN")?;
-    let deleted = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(krnl_api::hosted::prune_ops(addr, &host, token.trim()))?;
-    println!("{}", serde_json::json!({ "deletedOps": deleted }));
+    let db = db.with_context(|| usage)?;
+    ensure!(!prune || confirmed, "{usage}");
+    let key = database_key(args, false)?;
+    if prune {
+        let deleted = krnl_api::hosted::prune_workspace_ops(&db, &key, confirmed)?;
+        println!("{}", serde_json::json!({ "deletedOps": deleted }));
+    } else {
+        let (before, after) = krnl_api::hosted::vacuum_workspace(&db, &key)?;
+        println!("{}", serde_json::json!({ "beforeBytes": before, "afterBytes": after }));
+    }
     Ok(())
 }
 
@@ -825,21 +818,64 @@ mod tests {
         std::fs::write(&marker, b"{}").unwrap();
         let db_arg = db.to_str().unwrap();
         let key_hex = hex::encode(key);
-        let command =
-            |name: &str| args(&["krnl-serve", "maintenance", "prune-ops", "--db", name, "--key-hex", &key_hex]);
-        let error = prune_ops(&command(db_arg)).unwrap_err().to_string();
+        let command = |name: &str| {
+            args(&[
+                "krnl-serve",
+                "maintenance",
+                "prune-ops",
+                "--db",
+                name,
+                "--confirm-single-writer",
+                "--key-hex",
+                &key_hex,
+            ])
+        };
+        let error = maintenance(&command(db_arg), true).unwrap_err().to_string();
         assert!(error.contains("workspace is fenced"), "{error}");
         assert_eq!(std::fs::read(&db).unwrap(), before);
         #[cfg(unix)]
         {
             let alias = dir.path().join("alias.db");
             std::os::unix::fs::symlink(&db, &alias).unwrap();
-            let error = prune_ops(&command(alias.to_str().unwrap())).unwrap_err().to_string();
+            let error = maintenance(&command(alias.to_str().unwrap()), true).unwrap_err().to_string();
             assert!(error.contains("workspace is fenced"), "{error}");
         }
         std::fs::remove_file(marker).unwrap();
-        prune_ops(&command(db_arg)).unwrap();
+        maintenance(&command(db_arg), true).unwrap();
         assert!(Store::open(&db, &key).unwrap().ops_since(0, 10).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn maintenance_help_and_invalid_arguments_leave_the_database_unopened() {
+        let dir = test_dir("krnl-prune-args-");
+        let db = dir.path().join("workspace.db");
+        let key = [3; 32];
+        let store = Store::open_with_legacy_ops(&db, &key).unwrap();
+        store.write(|w| w.insert(krnl_core::Table::Workspaces, Default::default())).unwrap();
+        drop(store);
+        let before = std::fs::read(&db).unwrap();
+        let key_hex = hex::encode(key);
+        let name = db.to_str().unwrap();
+        for (name_arg, prune) in [("prune-ops", true), ("vacuum", false)] {
+            let mut command = args(&["krnl-serve", "maintenance", name_arg, "--db", name, "--key-hex", &key_hex]);
+            if prune {
+                command.push("--confirm-single-writer".into());
+            }
+            let run = |tail: &[&str]| {
+                let mut invocation = command.clone();
+                invocation.extend(args(tail));
+                maintenance(&invocation, prune)
+            };
+            run(&["--help"]).unwrap();
+            for tail in [&["--dry-run"][..], &["extra"], &["--keychain", "other"], &["--db"], &["--db", name]] {
+                assert!(run(tail).is_err(), "{tail:?}");
+            }
+            assert!(maintenance(&args(&["krnl-serve", "maintenance", name_arg, "--db"]), prune).is_err());
+        }
+        let unconfirmed = args(&["krnl-serve", "maintenance", "prune-ops", "--db", name, "--key-hex", &key_hex]);
+        assert!(maintenance(&unconfirmed, true).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert!(!db.with_file_name("workspace.db.krnl-copy-lock").exists());
     }
 
     #[cfg(unix)]

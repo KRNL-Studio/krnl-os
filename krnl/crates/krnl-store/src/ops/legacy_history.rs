@@ -44,7 +44,7 @@ pub(crate) fn remember_clock(conn: &Connection, hlc: Hlc) -> Result<()> {
 pub(crate) fn has_sync_enrollment(conn: &Connection, path: &Path) -> Result<bool> {
     let enrolled: bool = conn
         .prepare_cached(
-            "select exists(select 1 from meta where key = 'sync_capture_v2'
+            "select exists(select 1 from meta where key in ('sync_capture_v2', 'sync_profile_attached')
                  union all select 1 from migrations where name >= 'sync/' and name < 'sync0'
                  union all select 1 from sync_journal_v2
                  union all select 1 from sync_origins_v2)",
@@ -63,6 +63,14 @@ pub(crate) fn has_sync_enrollment(conn: &Connection, path: &Path) -> Result<bool
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err.into()),
     }
+}
+
+pub(crate) fn ensure_complete_legacy_history(conn: &Connection) -> Result<()> {
+    let incomplete: bool = conn
+        .prepare_cached("select exists(select 1 from meta where key = 'legacy_ops_incomplete')")?
+        .query_row([], |row| row.get(0))?;
+    ensure!(!incomplete, "this workspace's legacy journal is incomplete");
+    Ok(())
 }
 
 pub(crate) fn latest_legacy_clock(conn: &Connection) -> Result<Option<Hlc>> {
@@ -178,7 +186,7 @@ fn backfill_batch(conn: &Connection, limit: i64) -> Result<bool> {
 fn template_targets(conn: &Connection) -> Result<BTreeMap<(u32, String), bool>> {
     let mut targets = BTreeMap::new();
     let mut stmt = conn.prepare_cached(
-        "select id, doc -> '$.template' from uiPages
+        "select id, doc -> '$.template' from uiPages indexed by uiPages_legacy_history
           where json_type(doc, '$.template') = 'object'
             and (json_type(doc, '$.template.source') is null or coalesce(doc ->> '$.installKey', '') = '')",
     )?;
@@ -292,21 +300,31 @@ impl Read<'_> {
 }
 
 impl Write<'_> {
-    pub(crate) fn forget_deleted_template(&self, table: Table, id: &str, before: &crate::Doc) -> Result<()> {
-        if table == Table::UiPages {
-            self.conn
-                .prepare_cached("delete from template_creation where tbl = ?1 and id = ?2")?
-                .execute((table.number(), id))?;
-            if before.get("template").is_some_and(Value::is_object) {
-                forget_unreferenced_templates(self.conn, &template_targets(self.conn)?)?;
-            }
-        } else if matches!(table, Table::Databases | Table::UiWidgets)
-            && self
-                .conn
-                .prepare_cached("select exists(select 1 from template_creation where tbl = ?1 and id = ?2)")?
-                .query_row((table.number(), id), |row| row.get::<_, bool>(0))?
-        {
-            // A surviving legacy page can still need the provenance of a deleted row.
+    /// Written in the same transaction as the first omitted or pruned shared operation.
+    pub(crate) fn mark_legacy_history_incomplete(&self) -> Result<()> {
+        self.conn.prepare_cached("insert or ignore into meta values ('legacy_ops_incomplete', '1')")?.execute([])?;
+        Ok(())
+    }
+
+    pub(crate) fn forget_obsolete_template_proofs(
+        &self,
+        table: Table,
+        before: &crate::Doc,
+        after: Option<&crate::Doc>,
+    ) -> Result<()> {
+        if table != Table::UiPages || self.records_legacy_ops() {
+            return Ok(());
+        }
+        let template = before.get("template").filter(|t| t.is_object());
+        let key = before.get("installKey");
+        let was_legacy = template
+            .is_some_and(|t| t.get("source").is_none() || key.is_none_or(|k| k.is_null() || k.as_str() == Some("")));
+        if !was_legacy || after.is_some_and(|row| row.get("template") == template && row.get("installKey") == key) {
+            return Ok(());
+        }
+        let has_proofs: bool =
+            self.conn.prepare_cached("select exists(select 1 from template_creation)")?.query_row([], |r| r.get(0))?;
+        if has_proofs {
             forget_unreferenced_templates(self.conn, &template_targets(self.conn)?)?;
         }
         Ok(())
@@ -314,6 +332,7 @@ impl Write<'_> {
 
     pub(crate) fn remember_deleted_row(&self, table: Table, id: &str) -> Result<()> {
         if !crate::docs::local_write_table(table) {
+            self.mark_legacy_history_incomplete()?;
             self.conn
                 .prepare_cached(
                     "insert into legacy_row_history values (?1, 1, 1, 1, 1)
@@ -333,6 +352,16 @@ impl Write<'_> {
 impl Store {
     pub fn records_legacy_ops(&self) -> bool {
         self.record_legacy_ops
+    }
+
+    /// Bind the journal to a sync profile even when the peer database lives elsewhere.
+    pub fn register_sync_profile(&self) -> Result<()> {
+        ensure!(self.records_legacy_ops(), "sync attachment needs a store opened with the full legacy journal");
+        self.write(|w| {
+            ensure_complete_legacy_history(w.conn())?;
+            w.conn().execute("insert or ignore into meta values ('sync_profile_attached', '1')", [])?;
+            Ok(())
+        })
     }
 
     pub fn legacy_history_pending(&self) -> Result<bool> {
@@ -369,11 +398,12 @@ impl Store {
 
     /// Release the writer between batches. Readers keep the old journal until backfill finishes.
     /// A retry picks up the remaining rows. This only changes the old log.
-    pub fn prune_legacy_ops_batch(&self) -> Result<PrunedOpsBatch> {
+    pub fn prune_legacy_ops_batch(&self, confirm_single_writer: bool) -> Result<PrunedOpsBatch> {
         ensure!(!self.records_legacy_ops(), "the workspace is still recording the full legacy log");
         self.write(|w| {
             w.ensure_baseline_writable_v2()?;
             ensure!(!has_sync_enrollment(w.conn(), self.path())?, "sync enrollment needs the full journal");
+            ensure!(confirm_single_writer, "confirm this workspace has never used a sync profile before pruning");
             ensure!(!backfill_pending(w.conn())?, "legacy history backfill is still running");
             let mut select = w.conn.prepare_cached("select seq, octet_length(value) from ops order by seq limit ?1")?;
             let mut batch = select.query([BATCH_SIZE])?;
@@ -387,6 +417,9 @@ impl Store {
                 cutoff = Some(row.get::<_, i64>(0)?);
             }
             drop(batch);
+            if cutoff.is_some() {
+                w.mark_legacy_history_incomplete()?;
+            }
             let deleted = cutoff
                 .map_or(Ok(0), |last| w.conn.prepare_cached("delete from ops where seq <= ?1")?.execute([last]))?;
             if !w.conn.prepare_cached("select exists(select 1 from ops)")?.query_row([], |row| row.get::<_, bool>(0))? {
@@ -448,7 +481,7 @@ mod tests {
             })
             .collect();
         assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap());
-        assert!(store.prune_legacy_ops_batch().is_err());
+        assert!(store.prune_legacy_ops_batch(true).is_err());
     }
 
     #[test]
@@ -493,13 +526,13 @@ mod tests {
         assert!(!writes.is_empty());
         assert!(store.ops_since(before, 10_000).unwrap().0.is_empty());
         let page_before = store.read(|r| r.get(table, &page)).unwrap();
-        let first = store.prune_legacy_ops_batch().unwrap();
+        let first = store.prune_legacy_ops_batch(true).unwrap();
         assert_eq!(first.deleted as i64, BATCH_SIZE);
         // Stop after one transaction and resume on the same workspace.
         drop(store);
         let store = Store::open(&path, &[9; 32]).unwrap();
-        assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted, 4);
-        assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted, 0);
+        assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted, 4);
+        assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted, 0);
         assert!(store.ops_since(0, 10_000).unwrap().0.is_empty());
         store
             .write(|w| {
@@ -524,7 +557,7 @@ mod tests {
         drop(store);
         let store = Store::open(&path, &[9; 32]).unwrap();
         assert!(store.records_legacy_ops());
-        assert!(store.prune_legacy_ops_batch().is_err());
+        assert!(store.prune_legacy_ops_batch(true).is_err());
     }
 
     #[test]
@@ -540,11 +573,11 @@ mod tests {
             let store = Store::open(&path, &key).unwrap();
             assert!(!store.records_legacy_ops());
             store.write(|w| Ok(w.conn().execute(seed, (table.number(), &id))?)).unwrap();
-            assert!(store.prune_legacy_ops_batch().unwrap_err().to_string().contains("sync enrollment"));
+            assert!(store.prune_legacy_ops_batch(true).unwrap_err().to_string().contains("sync enrollment"));
             drop(store);
             let store = Store::open(&path, &key).unwrap();
             assert!(store.records_legacy_ops());
-            assert!(store.prune_legacy_ops_batch().is_err());
+            assert!(store.prune_legacy_ops_batch(true).is_err());
             store.write(|w| w.insert(Table::Workspaces, Default::default())).unwrap();
             assert_eq!(store.ops_since(0, 10).unwrap().0.len(), 1);
         }
@@ -588,7 +621,7 @@ mod tests {
         let lock = store.into_lock();
         let store = Store::open_for_serving(lock, &path, &key).unwrap();
         assert!(store.legacy_history_pending().unwrap());
-        assert!(store.prune_legacy_ops_batch().is_err());
+        assert!(store.prune_legacy_ops_batch(true).is_err());
         assert!(store.read(|r| r.workspace_in_history("second")).unwrap());
         {
             let conn = store.writer.lock().unwrap();
@@ -613,7 +646,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted as i64, BATCH_SIZE);
+        assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted as i64, BATCH_SIZE);
         let cursor = store.read(|r| backfill_cursor(r.conn())).unwrap();
         store
             .write(|w| {
@@ -627,7 +660,7 @@ mod tests {
         drop(store);
         let store = Store::open(&path, &key).unwrap();
         assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), cursor);
-        assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted, 2);
+        assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted, 2);
         store
             .write(|w| {
                 assert!(w.row_in_legacy_history(&ignored)?);
@@ -649,13 +682,77 @@ mod tests {
         assert!(written > highest);
         drop(store);
 
-        let legacy = Store::open_with_legacy_ops(&path, &key).unwrap();
-        legacy.write(|w| w.insert(Table::Workspaces, Default::default())).unwrap();
-        assert_eq!(legacy.ops_since(cursor, 10).unwrap().1, cursor + 1);
-        drop(legacy);
         let store = Store::open(&path, &key).unwrap();
-        assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), cursor + 1);
+        assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), cursor);
         assert!(store.write(|w| Ok(w.tick())).unwrap() > written);
+    }
+
+    #[test]
+    fn a_pruned_workspace_cannot_replay_an_older_title_in_legacy_mode() {
+        let (_dir, path) = temp_db("pruned-replay");
+        let key = [9; 32];
+        let table = Table::Issues;
+        let legacy = Store::open_with_legacy_ops(&path, &key).unwrap();
+        let issue = legacy.write(|w| w.insert(table, doc(json!({"title":"old"})))).unwrap();
+        let (older, _) = legacy.ops_since(0, 10).unwrap();
+        let update = older.into_iter().find(|op| op.field == "title").unwrap();
+        legacy.write(|w| w.patch(table, &issue, doc(json!({"title":"new"})))).unwrap();
+        drop(legacy);
+
+        let store = Store::open(&path, &key).unwrap();
+        assert!(store.prune_legacy_ops_batch(false).is_err());
+        assert!(!store.ops_since(0, 10).unwrap().0.is_empty());
+        assert!(store.prune_legacy_ops_batch(true).unwrap().deleted > 0);
+        assert!(store.ops_since(0, 10).unwrap().0.is_empty());
+        drop(store);
+        let replay = Store::open_with_legacy_ops(&path, &key).and_then(|store| store.write(|w| w.apply(&[update])));
+        assert!(replay.unwrap_err().to_string().contains("legacy journal is incomplete"));
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(store.read(|r| r.get_field(table, &issue, "title")).unwrap(), Some(json!("new")));
+    }
+
+    #[test]
+    fn the_first_omitted_shared_write_marks_the_journal_only_on_commit() {
+        let (_dir, path) = temp_db("omitted-history");
+        let key = [9; 32];
+        let store = Store::open(&path, &key).unwrap();
+        let rollback = store.write(|w| -> Result<()> {
+            w.insert(Table::Issues, Default::default())?;
+            anyhow::bail!("roll back the first omitted operation")
+        });
+        assert!(rollback.is_err());
+        drop(store);
+        drop(Store::open_with_legacy_ops(&path, &key).unwrap());
+        let store = Store::open(&path, &key).unwrap();
+        store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+        drop(store);
+        assert!(Store::open_with_legacy_ops(&path, &key).err().unwrap().to_string().contains("journal is incomplete"));
+    }
+
+    #[test]
+    fn deleting_a_modern_template_does_not_sweep_unrelated_proofs() {
+        let (_dir, path) = temp_db("modern-template-deletion");
+        let store = Store::open(&path, &[9; 32]).unwrap();
+        store
+            .write(|w| {
+                let page = w.insert(
+                    Table::UiPages,
+                    doc(json!({
+                        "workspaceId":"home", "installKey":"modern", "template":{"source":"custom"}
+                    })),
+                )?;
+                w.conn().execute(
+                    "insert into template_creation values (?1, 'unrelated', 'slug', 'fixture', null)",
+                    [Table::UiPages.number()],
+                )?;
+                w.delete(Table::UiPages, &page)?;
+                assert_eq!(
+                    w.conn().query_row("select count(*) from template_creation", [], |r| r.get::<_, u64>(0))?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

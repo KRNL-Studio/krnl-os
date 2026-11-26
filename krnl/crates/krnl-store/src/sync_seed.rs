@@ -155,12 +155,14 @@ struct InstalledBaseline {
 impl Read<'_> {
     /// Capture this in the same read snapshot as the authority's normalized baseline rows.
     pub fn baseline_legacy_head_v2(&self) -> Result<i64> {
+        crate::ops::ensure_complete_legacy_history(self.conn())?;
         Ok(self.conn().query_row("select coalesce(max(seq), 0) from ops", [], |row| row.get(0))?)
     }
 
     /// Enumerate the live rows and known tombstones of the workspace in this read snapshot.
     /// Admission still supplies verified import origins and the field policy when reading a row.
     pub fn baseline_workspace_rows_v2(&self, workspace: &TypedRowId) -> Result<BTreeSet<TypedRowId>> {
+        crate::ops::ensure_complete_legacy_history(self.conn())?;
         ensure!(workspace.table() == Table::Workspaces, "invalid baseline workspace");
         let mut selected = BTreeSet::from([workspace.clone()]);
         let mut links = BTreeMap::<TypedRowId, Vec<TypedRowId>>::new();
@@ -843,7 +845,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(initial.next_page, 0);
-        assert!(store.prune_legacy_ops_batch().unwrap_err().to_string().contains("baseline activation"));
+        assert!(store.prune_legacy_ops_batch(true).unwrap_err().to_string().contains("baseline activation"));
         let first = store.write(|w| w.install_baseline_page_v2(id, &pages[0], test_hash)).unwrap();
         assert_eq!(first.next_page, 1);
         let stopped: Result<()> = store.write(|w| {
@@ -855,7 +857,7 @@ mod tests {
 
         let store = Store::open(&path, &key).unwrap();
         assert!(store.records_legacy_ops());
-        assert!(store.prune_legacy_ops_batch().is_err());
+        assert!(store.prune_legacy_ops_batch(true).is_err());
         assert_eq!(store.read(|r| r.baseline_progress_v2()).unwrap(), Some(first));
         store
             .write(|w| {

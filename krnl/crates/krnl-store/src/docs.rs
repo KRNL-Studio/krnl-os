@@ -698,6 +698,7 @@ impl<'c> Write<'c> {
 
     pub(crate) fn enable_sync_capture_after_baseline_v2(&self, device: [u8; 32]) -> Result<()> {
         ensure!(self.records_legacy_ops(), "sync capture needs the full legacy log");
+        crate::ops::ensure_complete_legacy_history(self.conn())?;
         if let Some(previous) = self.sync_capture_device_v2()? {
             ensure!(previous == device, "sync capture is already bound to a different device");
         } else {
@@ -995,6 +996,7 @@ impl<'c> Write<'c> {
         if !self.local_projection.get() {
             if !self.records_legacy_ops() {
                 if !local_write_table(table) {
+                    self.mark_legacy_history_incomplete()?;
                     if table == Table::Workspaces {
                         self.remember_workspace(id)?;
                     }
@@ -1112,6 +1114,9 @@ impl<'c> Write<'c> {
             if self.local_projection.get() {
                 self.remember_projection_fields_v2(table, id, &before, &after)?;
             } else {
+                if !self.records_legacy_ops() && !local_write_table(table) && shared_before != shared_after {
+                    self.mark_legacy_history_incomplete()?;
+                }
                 for k in fields.keys() {
                     if !same_json(shared_before.get(k), shared_after.get(k)) {
                         self.log_change(table, id, k, shared_before.get(k), shared_after.get(k))?;
@@ -1135,6 +1140,7 @@ impl<'c> Write<'c> {
             }
             track::note_write(self, table, Some(&before), Some(&after))?;
             self.capture_sync_change(table, id, Some(&shared_before), Some(&shared_after), None)?;
+            self.forget_obsolete_template_proofs(table, &before, Some(&after))?;
             Ok(after)
         })
     }
@@ -1196,7 +1202,7 @@ impl<'c> Write<'c> {
                     self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
                 } else {
                     self.remember_deleted_row(table, id)?;
-                    self.forget_deleted_template(table, id, &before)?;
+                    self.forget_obsolete_template_proofs(table, &before, None)?;
                 }
             }
             // remove_row already tracks the before image.

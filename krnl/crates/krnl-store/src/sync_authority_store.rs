@@ -629,7 +629,7 @@ mod tests {
         drop(store);
         let store = Store::open(&path, &KEY).unwrap();
         assert!(store.records_legacy_ops());
-        assert!(store.prune_legacy_ops_batch().is_err());
+        assert!(store.prune_legacy_ops_batch(true).is_err());
         assert!(perform(&store, PIN, 2, 4, Action::Start(fence)).unwrap().replayed);
         refuses(store.write(|tx| tx.retire_authority(PIN, successor)), Refusal::Busy);
         perform(&store, PIN, 4, 4, Action::FinishConfirmed(fence)).unwrap();

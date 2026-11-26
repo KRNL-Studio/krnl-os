@@ -514,3 +514,26 @@ fn the_restore_drill_brings_the_newest_backup_back_onto_a_fresh_volume() {
     drop(store);
     assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
 }
+
+#[test]
+fn restore_for_serving_keeps_legacy_history_pending_until_the_worker_runs() {
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let home = scratch("defer-history-source");
+    let source = home.path().join("krnl.db");
+    let store = Store::open_with_legacy_ops(&source, &KEY).unwrap();
+    let issue = store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+    store.write(|w| w.delete(Table::Issues, &issue)).unwrap();
+    drop(store);
+    backup_to(&source, &KEY, &client, &quick(3)).unwrap();
+
+    let dest = scratch("defer-history-target");
+    let db = dest.path().join("krnl.db");
+    let lock = krnl_store::DbLock::take(&db).unwrap();
+    let (_, store) = restore_locked(&client, lock, &db, &KEY, &RestoreOptions::default()).unwrap();
+    assert!(store.legacy_history_pending().unwrap());
+    assert!(store.read(|r| r.tombstoned(&issue)).unwrap());
+    assert!(store.backfill_legacy_history_batch().unwrap());
+    assert!(!store.legacy_history_pending().unwrap());
+    assert!(store.read(|r| r.tombstoned(&issue)).unwrap());
+}

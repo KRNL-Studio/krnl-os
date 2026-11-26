@@ -298,7 +298,7 @@ mod tests {
         drop(late);
         let late = Store::open(&path, &key).unwrap();
         assert!(late.records_legacy_ops());
-        assert!(late.prune_legacy_ops_batch().is_err());
+        assert!(late.prune_legacy_ops_batch(true).is_err());
         assert_eq!(late.read(|r| r.sync_row_state_v2(&parent)).unwrap(), pre_cut_state);
         assert!(late.read(|r| r.pending_sync_dirty_v2(50)).unwrap().is_empty());
         assert!(late.read(|r| r.repair_audit_v2(0, 50)).unwrap().is_empty());

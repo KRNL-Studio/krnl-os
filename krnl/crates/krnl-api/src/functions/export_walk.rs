@@ -511,7 +511,7 @@ mod tests {
             .unwrap();
         let store = &mut std::sync::Arc::get_mut(&mut w.app).unwrap().store;
         store.stop_recording_legacy_ops().unwrap();
-        assert!(store.prune_legacy_ops_batch().unwrap().deleted > 0);
+        assert!(store.prune_legacy_ops_batch(true).unwrap().deleted > 0);
         let root = store.read(|r| r.get(Table::Workspaces, &w.ws)).unwrap().unwrap();
         store
             .read(|r| {

@@ -2049,6 +2049,14 @@ fn renamed_pre_002_burn_tracker_upgrade(hosted: bool) {
     assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
     assert_eq!(up["pages"][0]["id"], page);
     assert_eq!(by_ref(&up, "db_burn_expenses")["id"], expenses);
+    if hosted {
+        let remaining: u64 =
+            f.w.app
+                .store
+                .read(|r| Ok(r.conn().query_row("select count(*) from template_creation", [], |row| row.get(0))?))
+                .unwrap();
+        assert_eq!(remaining, 0);
+    }
     let metered = by_ref(&up, "db_burn_metered")["id"].as_str().unwrap().to_owned();
     let replay = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(replay["installed"], false);
