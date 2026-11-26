@@ -308,8 +308,9 @@ after initialising the cipher.
 
 The writer streams the uploaded object back through the restore download path and checks its
 length and SHA-256 before writing the `.ok` marker. Markers record `bytes` and `sha256`. v2 also
-records `format: 2` and `databaseBytes`. New markers carry `recoveryChecked: true` after the
-attachment and object checks pass. Retention waits until there are enough such recovery points
+records `format: 2` and `databaseBytes`. New markers carry `recoveryChecks: 1` after checking the
+completed local attachment layout, remote attachment lengths and the backup object's digest.
+Retention waits until there are enough such recovery points
 in this workspace's backup directory before deleting older objects. Legacy `.krnl-db` backups
 and early v2 backups remain eligible for restore.
 

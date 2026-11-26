@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use krnl_core::Table;
-use krnl_store::Store;
+use krnl_store::{rusqlite::params, Store};
 use serde_json::json;
 
 use super::*;
 use crate::functions::world::World;
+use crate::storage;
 use crate::storage_s3::tests::{mock_s3, MockS3};
 
 const KEY: [u8; 32] = [4; 32];
@@ -64,6 +65,23 @@ fn names(db: &Path) -> Vec<String> {
 
 fn client(s3: &MockS3) -> S3Client {
     S3Client::new(s3.config("vps/ws"))
+}
+
+fn local_attachment(db: &Path, key: &str, bytes: &[u8]) {
+    let store = Store::open(db, &KEY).unwrap();
+    store
+        .write(|w| {
+            storage::put_bytes(w, key, bytes)?;
+            w.insert(
+                Table::Storage,
+                crate::functions::fields(json!({
+                    "key": key, "size": bytes.len(), "name": "test.txt", "contentType": "text/plain",
+                    "sha256": hex::encode(Sha256::digest(bytes)),
+                })),
+            )?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -695,7 +713,7 @@ fn an_empty_backup_with_a_matching_marker_cannot_replace_a_workspace() {
         sha256: hex::encode(Sha256::digest([])),
         user_version: 1000,
         created_at: 0,
-        recovery_checked: false,
+        recovery_checks: 0,
         pruned: 0,
     };
     {
@@ -942,6 +960,42 @@ fn a_missing_or_short_attachment_cannot_displace_the_last_complete_backup() {
 }
 
 #[test]
+fn invalid_local_chunk_layouts_cannot_displace_a_readable_attachment() {
+    let dir = scratch("local-chunks");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let bytes = vec![42; 5000];
+    let key = "complete";
+    local_attachment(&db, key, &bytes);
+    let cfg = BackupConfig { attempts: 1, ..quick(1) };
+    let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+    // A partially uploaded file without a completed storage row need not be downloadable.
+    conn.execute("insert into fileChunks values ('uploading', 7, x'01')", []).unwrap();
+    let older = backup_at(&db, &KEY, &client, &cfg, jiff::Timestamp::UNIX_EPOCH).unwrap();
+    let later = jiff::Timestamp::from_second(1).unwrap();
+    let before = s3.keys();
+    for (first, second, reason) in [(0, 1, "part of another width"), (0, 2, "missing a part")] {
+        conn.execute("delete from fileChunks where id = ?1", [key]).unwrap();
+        conn.execute("insert into fileChunks values (?1, ?2, ?3)", params![key, first, &bytes[..2500]]).unwrap();
+        conn.execute("insert into fileChunks values (?1, ?2, ?3)", params![key, second, &bytes[2500..]]).unwrap();
+        let err = backup_at(&db, &KEY, &client, &cfg, later).unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+        assert_eq!(s3.keys(), before);
+    }
+    drop(conn);
+    let legacy = legacy_backup(&db, &client, &s3, "19700101T000002000Z-00000000");
+    let restored = dir.path().join("restored.db");
+    let explicit = RestoreOptions { backup: Some(legacy.object), ..RestoreOptions::default() };
+    let err = restore(&client, &restored, &KEY, &explicit).unwrap_err();
+    assert!(format!("{err:#}").contains("missing a part"), "{err:#}");
+    assert_eq!(restore_latest(&client, &restored, &KEY, false).unwrap().object, older.object);
+    let store = Store::open(&restored, &KEY).unwrap();
+    let got = store.read(|r| storage::read_range(r, key, bytes.len() as u64, 0, bytes.len() as u64 - 1)).unwrap();
+    assert_eq!(got, bytes);
+}
+
+#[test]
 fn old_markers_do_not_count_as_checked_recovery_points() {
     let dir = scratch("unchecked-markers");
     let db = database(dir.path(), &["Ada"]);
@@ -949,11 +1003,11 @@ fn old_markers_do_not_count_as_checked_recovery_points() {
     let client = client(&s3);
     let oldest = legacy_backup(&db, &client, &s3, "19691231T235959000Z-00000000");
     let unchecked = backup_at(&db, &KEY, &client, &quick(2), jiff::Timestamp::UNIX_EPOCH).unwrap();
-    // An earlier writer's v2 marker lacked the check. Its object can be readable and still
-    // point at incomplete workspace data.
+    // The previous writer could mark an object without checking local attachment layout.
     let marker_key = format!("{}{MARKER}", unchecked.object);
     let mut marker: serde_json::Value = serde_json::from_slice(&s3.object(&marker_key).unwrap()).unwrap();
-    marker.as_object_mut().unwrap().remove("recoveryChecked");
+    marker.as_object_mut().unwrap().remove("recoveryChecks");
+    marker["recoveryChecked"] = json!(true);
     client.put(&marker_key, Bytes::from(serde_json::to_vec(&marker).unwrap())).unwrap();
     let first = backup_at(&db, &KEY, &client, &quick(2), jiff::Timestamp::from_second(1).unwrap()).unwrap();
     assert_eq!(first.pruned, 0);

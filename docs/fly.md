@@ -194,7 +194,7 @@ file contains the compressed ciphertext. The core uploads it as
 and reads it back to check the size and SHA-256 before writing the `.ok` marker.
 
 Legacy `.krnl-db` backups remain eligible for restore. Pruning waits for 24 checked recovery
-points with `recoveryChecked: true` (`KRNL_BACKUP_RETAIN`) before deleting earlier backups.
+points with `recoveryChecks: 1` (`KRNL_BACKUP_RETAIN`) before deleting earlier backups.
 A file deleted in the app keeps its object in R2 for as long
 as a kept backup still names it. Keep the original bucket and workspace prefix for a v2
 restore. The backup authenticates its object key, including that prefix. See the

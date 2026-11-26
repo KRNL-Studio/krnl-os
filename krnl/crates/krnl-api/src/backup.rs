@@ -91,9 +91,9 @@ pub struct BackupInfo {
     pub database_bytes: Option<u64>,
     pub user_version: i64,
     pub created_at: i64,
-    /// The writer checked the pinned database's attachments and read back this object before marking it.
+    /// The set of recovery checks the writer passed before publishing this marker.
     #[serde(default)]
-    recovery_checked: bool,
+    recovery_checks: u32,
     /// Older backups this one's pruning deleted.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pruned: usize,
@@ -119,6 +119,8 @@ pub fn backups_prefix(client: &S3Client) -> String {
 const MARKER: &str = ".ok";
 const V1_SUFFIX: &str = ".krnl-db";
 const V2_SUFFIX: &str = ".krnl-db.zenc";
+// Earlier markers did not certify the download layout of completed local attachments.
+const RECOVERY_CHECKS: u32 = 1;
 const TRANSFER_BYTES: u64 = 8 * 1024 * 1024;
 
 struct PrivateFile(PathBuf);
@@ -404,7 +406,7 @@ pub(crate) fn backup_at(
         database_bytes: Some(database_bytes),
         user_version,
         created_at: now.as_second(),
-        recovery_checked: true,
+        recovery_checks: RECOVERY_CHECKS,
         pruned: 0,
     };
     let marker = serde_json::to_vec(&info)?;
@@ -447,7 +449,10 @@ pub fn prune(client: &S3Client, retain: usize) -> Result<usize> {
     let mut cutoff = None;
     for object in marked.iter().filter(|object| object.ends_with(V2_SUFFIX)) {
         let info = read_marker(client, object)?;
-        if info.format == 2 && info.recovery_checked && sizes.get(object.as_str()) == Some(&info.bytes) {
+        if info.format == 2
+            && info.recovery_checks == RECOVERY_CHECKS
+            && sizes.get(object.as_str()) == Some(&info.bytes)
+        {
             checked += 1;
             if checked == retain {
                 cutoff = Some(object.as_str());

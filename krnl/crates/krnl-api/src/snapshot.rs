@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use krnl_core::Table;
-use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension, Statement};
 use krnl_store::{sign_in, DbLock, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -892,12 +892,48 @@ fn stage(input: &Path, staged: &Path, max_bytes: u64) -> Result<(u32, Option<Man
 /// What `verify_carried` checked: how many keys' bytes and how many bytes, and each key's digest.
 type Digests = std::collections::HashMap<String, (u64, [u8; 32])>;
 
+/// Read the chunks at the same fixed stride as `storage::read_range`.
+fn digest_file_chunks(chunks: &mut Statement<'_>, key: &str) -> Result<Option<(u64, [u8; 32])>> {
+    let mut rows = chunks.query([key])?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut expected_n = 0i64;
+    let mut last_width = None;
+    while let Some(row) = rows.next()? {
+        let n: i64 = row.get(0)?;
+        ensure!(n == expected_n, "a stored file is missing a part");
+        ensure!(
+            last_width.is_none_or(|w| w == ATTACHMENT_CHUNK_BYTES),
+            "a stored file has a part of another width than a download reads"
+        );
+        let part = row.get_ref(1)?.as_blob()?;
+        ensure!(part.len() <= ATTACHMENT_CHUNK_BYTES, "a stored file has a part wider than a download reads");
+        last_width = Some(part.len());
+        size += part.len() as u64;
+        hash.update(part);
+        expected_n += 1;
+    }
+    Ok((expected_n > 0).then(|| (size, hash.finalize().into())))
+}
+
 /// Checks every stored file listed in `_snapshotBlobs` is whole in `fileChunks`. A
-/// bundle must have the list; a bare database has none, and its chunks are read for their digests.
-fn verify_carried(conn: &Connection, format: u32) -> Result<(u64, u64, Digests)> {
+/// bundle must have the list. A bare database checks chunks for completed storage rows.
+fn verify_carried(conn: &Connection, format: u32, files: &[StoredFile]) -> Result<(u64, u64, Digests)> {
     if !table_exists(conn, "_snapshotBlobs")? {
         ensure!(format == 1, "the snapshot's database has no list of its stored files");
-        return Ok((0, 0, chunk_digests(conn)?));
+        let mut digests = Digests::new();
+        if table_exists(conn, "fileChunks")? {
+            let mut chunks = conn.prepare("select n, bytes from fileChunks where id = ?1 order by n")?;
+            for key in files.iter().filter_map(|file| file.key.as_deref()) {
+                if digests.contains_key(key) {
+                    continue;
+                }
+                if let Some(digest) = digest_file_chunks(&mut chunks, key)? {
+                    digests.insert(key.to_owned(), digest);
+                }
+            }
+        }
+        return Ok((0, 0, digests));
     }
     let listed: Vec<(String, i64, String)> = {
         let mut stmt = conn.prepare("select key, size, sha256 from _snapshotBlobs order by key")?;
@@ -914,33 +950,10 @@ fn verify_carried(conn: &Connection, format: u32) -> Result<(u64, u64, Digests)>
     let (mut count, mut total) = (0u64, 0u64);
     let mut digests = Digests::new();
     for (file, size, sha256) in listed {
-        let mut hash = Sha256::new();
-        let mut seen = 0u64;
-        let mut expected_n = 0i64;
-        // Every part but the last is exactly `ATTACHMENT_CHUNK_BYTES`, as a download reads them
-        // (storage.rs `read_range` finds a byte's part by dividing by that width); the last is no wider.
-        let mut last_width: Option<usize> = None;
-        let mut rows = chunks.query([&file])?;
-        while let Some(row) = rows.next()? {
-            let n: i64 = row.get(0)?;
-            ensure!(n == expected_n, "a stored file in the snapshot is missing a part");
-            ensure!(
-                last_width.is_none_or(|w| w == ATTACHMENT_CHUNK_BYTES),
-                "a stored file in the snapshot has a part of another width than a download reads"
-            );
-            let part: Vec<u8> = row.get(1)?;
-            last_width = Some(part.len());
-            seen += part.len() as u64;
-            hash.update(&part);
-            expected_n += 1;
-        }
+        let (seen, got) =
+            digest_file_chunks(&mut chunks, &file)?.context("a stored file in the snapshot has no parts")?;
         ensure!(
-            last_width.is_none_or(|w| w <= ATTACHMENT_CHUNK_BYTES),
-            "a stored file in the snapshot has a part wider than a download reads"
-        );
-        let got: [u8; 32] = hash.finalize().into();
-        ensure!(
-            expected_n > 0 && seen as i64 == size && hex::encode(got) == sha256,
+            i64::try_from(seen)? == size && hex::encode(got) == sha256,
             "a stored file in the snapshot does not match its listed size and hash"
         );
         digests.insert(file, (seen, got));
@@ -1043,7 +1056,7 @@ fn check_attachments(conn: &Connection, format: u32, pointers: &Pointers) -> Res
             }
         }
     }
-    let (count, total, digests) = verify_carried(conn, format)?;
+    let (count, total, digests) = verify_carried(conn, format, &files)?;
     check_inventory(&files, &digests, &remote).context("the snapshot is missing a stored file's bytes")?;
     Ok((count, total))
 }
