@@ -1243,7 +1243,7 @@ mod shared_tests {
                 })
                 .unwrap();
         let successor_path = f.w.app.store.path().with_file_name("successor.db");
-        let second_store = krnl_store::Store::open(&successor_path, &[7; 32]).unwrap();
+        let second_store = krnl_store::Store::open_for_test(&successor_path, &[7; 32]).unwrap();
         let transfer_back = second_store
             .write(|tx| {
                 tx.accept_authority_transfer(PIN, successor, successor.device, &transfer)?;

@@ -307,7 +307,7 @@ fn a_jwks_url_must_be_https_unless_it_is_this_machine() {
 
 fn hosted_app(name: &str, auth: RemoteAuth, configure: impl FnOnce(&mut App)) -> (TempDir, Arc<App>) {
     let dir = test_dir(&format!("krnl-hosted-{name}-"));
-    let store = Store::open(&dir.path().join("krnl.db"), &[4u8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[4u8; 32]).unwrap();
     let owner = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
     let mut app = App::new(store, owner, None);
     app.install_remote_auth(auth);
@@ -701,7 +701,7 @@ async fn a_token_limited_to_one_workspace_reaches_no_other() {
     let ada = Identity { token_identifier: "token|ada".into(), name: "Ada".into(), email: String::new() };
     // Ada makes two workspaces, signed in with her unlimited token.
     let (first, second, user) = {
-        let app = Arc::new(App::new(Store::open(&db, &[4u8; 32]).unwrap(), ada.clone(), None));
+        let app = Arc::new(App::new(Store::open_for_test(&db, &[4u8; 32]).unwrap(), ada.clone(), None));
         let call = |path: &str, args: Value| {
             let body = json!({ "calls": [{ "kind": "mutation", "path": path, "args": args }] });
             let app = app.clone();
@@ -727,7 +727,7 @@ async fn a_token_limited_to_one_workspace_reaches_no_other() {
     let auth = RemoteAuth::tokens(&tokens, None).unwrap();
     assert_eq!(auth.workspace_scope("token|ada-one"), Some(first.as_str()));
     assert_eq!(auth.workspace_scope("token|ada"), None);
-    let mut app = App::new(Store::open(&db, &[4u8; 32]).unwrap(), ada.clone(), None);
+    let mut app = App::new(Store::open_for_test(&db, &[4u8; 32]).unwrap(), ada.clone(), None);
     app.install_remote_auth(auth);
     let app = Arc::new(app);
     let all = bearer(ALICE);
@@ -1514,6 +1514,15 @@ fn new_dir(name: &str) -> std::path::PathBuf {
 /// A hosted core on the database in `dir`, at https://krnl.example.com: what a restart opens again.
 fn core_at(dir: &std::path::Path, auth: RemoteAuth) -> Arc<App> {
     let store = Store::open(&dir.join("krnl.db"), &[4u8; 32]).unwrap();
+    hosted_core(store, auth)
+}
+
+fn fixture_at(dir: &std::path::Path, auth: RemoteAuth) -> Arc<App> {
+    let store = Store::open_for_test(&dir.join("krnl.db"), &[4u8; 32]).unwrap();
+    hosted_core(store, auth)
+}
+
+fn hosted_core(store: Store, auth: RemoteAuth) -> Arc<App> {
     let owner = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
     let mut app = App::new(store, owner, None);
     app.install_remote_auth(auth);
@@ -1667,7 +1676,7 @@ async fn github_setup_does_not_save_if_the_browser_signs_out_while_github_answer
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
     let dir = test_dir("krnl-authkit-github-signout-");
-    let app = core_at(dir.path(), authkit_auth(&set, &fake));
+    let app = fixture_at(dir.path(), authkit_auth(&set, &fake));
     let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_5", now() + 300, "refresh_1", true)).await;
     let setup = GithubSetup::start(&app, &jar).await;
     let core = Arc::downgrade(&app);
@@ -1695,7 +1704,7 @@ async fn a_browser_signs_in_through_workos_authkit_run_by_this_core() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
-    let app = core_at(&new_dir("flow"), authkit_auth(&set, &fake));
+    let app = fixture_at(&new_dir("flow"), authkit_auth(&set, &fake));
 
     // The sign-in page sends the browser to WorkOS, with PKCE and a state its cookie holds.
     let (to, flow) = start_sign_in(&app).await;
@@ -1780,7 +1789,7 @@ async fn an_authkit_sign_in_is_refused_for_another_person_or_organization() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
-    let app = core_at(&new_dir("refused"), authkit_auth(&set, &fake));
+    let app = fixture_at(&new_dir("refused"), authkit_auth(&set, &fake));
     let callback = |answers: Vec<(u16, Value)>| {
         let (app, fake) = (app.clone(), fake.clone());
         async move {
@@ -1829,7 +1838,7 @@ async fn an_authkit_session_refreshes_at_workos_and_ends_when_workos_refuses() {
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
     let dir = new_dir("refresh");
-    let app = core_at(&dir, authkit_auth(&set, &fake));
+    let app = fixture_at(&dir, authkit_auth(&set, &fake));
     // A WorkOS access token about to run out: the first trade refreshes it, once, however many ask.
     let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_9", now() + 30, "refresh_1", true)).await;
     let fresh = now() + 300;
@@ -1945,7 +1954,7 @@ async fn a_session_signed_out_while_it_refreshes_stays_signed_out() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
-    let app = core_at(&new_dir("refresh-sign-out"), authkit_auth(&set, &fake));
+    let app = fixture_at(&new_dir("refresh-sign-out"), authkit_auth(&set, &fake));
     let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_4", now() + 30, "refresh_1", true)).await;
     // WorkOS answers the refresh only once the browser has signed out.
     let (open, gate) = tokio::sync::oneshot::channel();
@@ -1974,7 +1983,7 @@ async fn a_session_signed_out_while_workos_asks_to_wait_stays_signed_out() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
-    let app = core_at(&new_dir("refresh-429-sign-out"), authkit_auth(&set, &fake));
+    let app = fixture_at(&new_dir("refresh-429-sign-out"), authkit_auth(&set, &fake));
     let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_9", now() + 30, "refresh_1", true)).await;
     // WorkOS says to call again later, but only once the browser has signed out.
     let (open, gate) = tokio::sync::oneshot::channel();
@@ -2025,7 +2034,7 @@ async fn workos_asking_to_be_called_less_often_keeps_the_session() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
-    let app = core_at(&new_dir("rate-limited"), authkit_auth(&set, &fake));
+    let app = fixture_at(&new_dir("rate-limited"), authkit_auth(&set, &fake));
     let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_8", now() + 30, "refresh_1", true)).await;
     fake.answer(429, json!({ "error": "rate_limit_exceeded" }));
     let (status, _, body) = trade(&app, &jar).await;
@@ -2037,7 +2046,7 @@ async fn workos_asking_to_be_called_less_often_keeps_the_session() {
 
 #[tokio::test]
 async fn a_fenced_core_makes_no_session_but_answers_the_ones_it_has() {
-    let app = core_at(&new_dir("fenced"), RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    let app = fixture_at(&new_dir("fenced"), RemoteAuth::tokens(&tokens_json(), None).unwrap());
     let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
     let jar = cookie_pair(&got, "__Host-krnl_session").unwrap();
     app.set_read_only(true).unwrap();
@@ -2105,7 +2114,7 @@ async fn a_workos_sign_in_with_a_verified_email_keeps_the_one_member_with_it() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
-    let app = core_at(&new_dir("by-email"), authkit_auth(&set, &fake));
+    let app = fixture_at(&new_dir("by-email"), authkit_auth(&set, &fake));
     let legacy = "https://api.workos.com/user_management/client_old|user_old";
     let cofounder = legacy_member(&app, "User_5@Example.com", legacy);
     let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_5", now() + 300, "r", true)).await;
@@ -2119,7 +2128,7 @@ async fn a_member_is_not_rebound_by_an_unverified_shared_or_already_bound_email(
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
-    let app = core_at(&new_dir("by-email-refused"), authkit_auth(&set, &fake));
+    let app = fixture_at(&new_dir("by-email-refused"), authkit_auth(&set, &fake));
     // Unverified: a new account.
     let unverified = legacy_member(&app, "user_1@example.com", "legacy|1");
     let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_1", now() + 300, "r", false)).await;
@@ -2145,7 +2154,7 @@ async fn a_member_is_not_rebound_by_an_unverified_shared_or_already_bound_email(
 #[test]
 fn an_admin_rebinds_a_member_by_email_by_hand() {
     let dir = new_dir("rebind");
-    let app = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    let app = fixture_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
     let one = legacy_member(&app, "one@example.com", "legacy|one");
     legacy_member(&app, "two@example.com", "legacy|two-a");
     legacy_member(&app, "two@example.com", "legacy|two-b");

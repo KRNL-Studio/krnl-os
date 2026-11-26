@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-testkit = ["dep:tempfile"]
+testkit = ["dep:tempfile", "rusqlite/backup"]
 
 [dependencies]
 krnl-core.workspace = true
@@ -22,5 +22,6 @@ tracing.workspace = true
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["backup"] }
 tempfile = "3"
 

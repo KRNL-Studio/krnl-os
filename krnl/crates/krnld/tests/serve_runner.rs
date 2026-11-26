@@ -37,7 +37,7 @@ struct Core {
 impl Core {
     async fn start(root: &Path, device: &str) -> Core {
         std::fs::create_dir_all(root.join("core")).unwrap();
-        let store = Store::open(&root.join("core/krnl.db"), &[7u8; 32]).unwrap();
+        let store = Store::open_for_test(&root.join("core/krnl.db"), &[7u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|tester".into(), name: "Tester".into(), email: String::new() };
         let app = Arc::new(App::new(store, me, None));
         let token = app.token.clone();

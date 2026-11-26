@@ -33,7 +33,7 @@ fn text(v: &Value) -> String {
 
 fn world(name: &str) -> World {
     let dir = test_dir(&format!("krnl-members-{name}-"));
-    let store = Store::open(&dir.path().join("krnl.db"), &[9u8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[9u8; 32]).unwrap();
     let me = Identity { token_identifier: TOKEN.into(), name: "Tester".into(), email: String::new() };
     World { app: Arc::new(App::new(store, me, None)), _dir: dir }
 }

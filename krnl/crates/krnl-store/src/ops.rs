@@ -1174,7 +1174,7 @@ mod tests {
             for (first, other) in [(&native, &imported), (&imported, &native)] {
                 let (_path_dir, path) = temp_db("v2-origin-collision");
                 let key = [5; 32];
-                let store = Store::open_for_test(&path, &key).unwrap();
+                let store = Store::open(&path, &key).unwrap();
                 store.write(|w| w.apply_v2(first)).unwrap();
                 let visible = read(&store, &first.row).unwrap();
                 for change in [set("title", json!("wrong origin")), Change::Delete] {
@@ -1188,7 +1188,7 @@ mod tests {
                 );
                 assert!(read(&store, &first.row).is_none());
                 drop(store);
-                let store = Store::open_for_test(&path, &key).unwrap();
+                let store = Store::open(&path, &key).unwrap();
                 assert!(read(&store, &first.row).is_none());
                 store
                     .read(|r| {
@@ -1317,13 +1317,13 @@ mod tests {
             let edit = edited(&create, 2, vec![future.clone()]);
             let (_path_dir, path) = temp_db("v2-clock-reopen");
             let key = [5; 32];
-            let store = Store::open_for_test(&path, &key).unwrap();
+            let store = Store::open(&path, &key).unwrap();
             store.write(|w| w.apply_v2(&create)).unwrap();
             store.write(|w| w.apply_v2(&edit)).unwrap();
             assert!(store.ops_since(0, 1).unwrap().0.is_empty());
             drop(store);
 
-            let store = Store::open_for_test(&path, &key).unwrap();
+            let store = Store::open(&path, &key).unwrap();
             store.write(|w| w.insert(Table::Issues, crate::ops::tests::obj(json!({"title": "local"})))).unwrap();
             let op = store.ops_since(0, 1).unwrap().0.pop().unwrap();
             assert!(Hlc::decode(&op.hlc).unwrap() > future.hlc);

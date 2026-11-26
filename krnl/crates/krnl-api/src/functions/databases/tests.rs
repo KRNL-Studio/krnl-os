@@ -972,7 +972,7 @@ fn file_uploads_to_one_row_both_survive_and_a_file_from_another_row_page_is_refu
 #[test]
 fn a_clock_refresh_page_starts_after_the_last_one() {
     let dir = test_dir("krnl-time-refresh-");
-    let store = krnl_store::Store::open(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
+    let store = krnl_store::Store::open_for_test(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
     let me = crate::Identity { token_identifier: "test|me".into(), name: "Me".into(), email: String::new() };
     let app = App::new(store, me, None);
     let clock = json!({ "id": "clock", "name": "Clock", "type": "formula",
