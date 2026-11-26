@@ -128,7 +128,7 @@ fn only_the_newest_backups_are_kept() {
     let stray = "vps/ws/backups/20000101T000000000Z-00000000.krnl-db".to_owned();
     client.put(&stray, Bytes::from_static(b"half a backup")).unwrap();
     let cutoff = jiff::Timestamp::now();
-    let oldest = legacy_backup(&db, &client, &s3, "20000101T000000001Z-old");
+    let oldest = legacy_backup(&db, &client, &s3, "20000101T000000001Z-00000000");
     let mut made = vec![oldest];
     for second in 0..4 {
         let at = cutoff.checked_add(jiff::SignedDuration::from_secs(second)).unwrap();
@@ -147,6 +147,33 @@ fn only_the_newest_backups_are_kept() {
     backup_to(&db, &KEY, &other, &quick(1)).unwrap();
     backup_to(&db, &KEY, &client, &quick(2)).unwrap();
     assert_eq!(verified(&other).unwrap().len(), 1);
+}
+
+#[test]
+fn overlapping_workspace_prefixes_keep_separate_backup_sets() {
+    let root = scratch("overlapping-prefixes");
+    let parent = root.path().join("parent");
+    let child = root.path().join("child");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&child).unwrap();
+    let parent_db = database(&parent, &["Parent"]);
+    let child_db = database(&child, &["Child"]);
+    let s3 = mock_s3();
+    let parent = S3Client::new(s3.config("ws1"));
+    let child = S3Client::new(s3.config("ws1/backups/ws1x"));
+    let first = jiff::Timestamp::UNIX_EPOCH;
+    let second = jiff::Timestamp::from_second(1).unwrap();
+    let child_backup = backup_at(&child_db, &KEY, &child, &quick(2), first).unwrap();
+    let child_newer = backup_at(&child_db, &KEY, &child, &quick(2), second).unwrap();
+    let parent_backup = backup_at(&parent_db, &KEY, &parent, &quick(1), first).unwrap();
+    let parent_newer = backup_at(&parent_db, &KEY, &parent, &quick(1), second).unwrap();
+    assert_eq!(verified(&parent).unwrap(), vec![parent_newer.object.clone()]);
+    assert_eq!(verified(&child).unwrap(), vec![child_newer.object.clone(), child_backup.object]);
+    assert!(s3.object(&parent_backup.object).is_none());
+    assert!(s3.object(&format!("{}{}", child_newer.object, MARKER)).is_some());
+    let fresh = root.path().join("restored.db");
+    assert_eq!(restore_latest(&parent, &fresh, &KEY, false).unwrap().object, parent_newer.object);
+    assert_eq!(names(&fresh), vec!["Parent"]);
 }
 
 #[test]
@@ -215,7 +242,7 @@ fn legacy_backups_still_restore() {
     let db = database(source.path(), &["Ada"]);
     let s3 = mock_s3();
     let client = client(&s3);
-    let info = legacy_backup(&db, &client, &s3, "20000101T000000001Z-old");
+    let info = legacy_backup(&db, &client, &s3, "20000101T000000001Z-00000000");
     s3.state.lock().unwrap().ignore_range = true;
     let dest = source.path().join("restored.db");
     assert_eq!(restore_latest(&client, &dest, &KEY, false).unwrap(), info);
@@ -365,7 +392,7 @@ fn restore_requires_the_header_marker_and_suffix_to_agree() {
     let db = database(source.path(), &["Ada"]);
     let s3 = mock_s3();
     let client = client(&s3);
-    let legacy = legacy_backup(&db, &client, &s3, "20000101T000000001Z-old");
+    let legacy = legacy_backup(&db, &client, &s3, "20000101T000000001Z-00000000");
     let modern = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
     let legacy_bytes = s3.object(&legacy.object).unwrap();
     let modern_bytes = s3.object(&modern.object).unwrap();
@@ -557,7 +584,7 @@ fn a_backup_with_a_valid_hash_and_a_corrupt_index_is_refused_before_install() {
     let db = database(source.path(), &["Ada"]);
     let s3 = mock_s3();
     let client = client(&s3);
-    let mut info = legacy_backup(&db, &client, &s3, "20000101T000000001Z-old");
+    let mut info = legacy_backup(&db, &client, &s3, "20000101T000000001Z-00000000");
     let damaged = source.path().join("damaged.db");
     fs::write(&damaged, &s3.state.lock().unwrap().objects[&info.object]).unwrap();
     {
@@ -598,7 +625,7 @@ fn a_backup_with_a_valid_hash_and_a_corrupt_index_is_refused_before_install() {
 fn an_empty_backup_with_a_matching_marker_cannot_replace_a_workspace() {
     let s3 = mock_s3();
     let client = client(&s3);
-    let object = format!("{}empty.krnl-db", backups_prefix(&client));
+    let object = format!("{}20000101T000000001Z-00000000.krnl-db", backups_prefix(&client));
     let info = BackupInfo {
         object: object.clone(),
         format: 1,

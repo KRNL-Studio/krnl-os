@@ -245,16 +245,31 @@ impl BackupGc {
 
 /// When a v1 or v2 backup object was made, from the timestamp in its name.
 pub fn created_ms(client: &S3Client, object: &str) -> Result<i64> {
-    let name = object.strip_prefix(&backups_prefix(client)).context("a backup outside the backups prefix")?;
-    let stamp =
-        name.split_once('Z').map(|(s, _)| s).filter(|s| s.len() == 18).context("a backup's name has no time")?;
+    backup_object_time(&backups_prefix(client), object)
+        .with_context(|| format!("{object:?} is not a backup name in this workspace"))
+}
+
+/// Only generated backup names directly inside this workspace's backup directory qualify.
+fn backup_object_time(directory: &str, object: &str) -> Option<i64> {
+    let name = object.strip_prefix(directory)?;
+    let (stamp, rest) = name.split_once("Z-")?;
+    let (nonce, width) = match rest.strip_suffix(V2_SUFFIX) {
+        Some(nonce) => (nonce, 16),
+        None => (rest.strip_suffix(V1_SUFFIX)?, 8),
+    };
+    if stamp.len() != 18 || !stamp.is_ascii() || nonce.len() != width || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let (seconds, millis) = stamp.split_at(15);
+    if !millis.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let at = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", seconds)
-        .with_context(|| format!("a backup's name has no time: {object}"))?
-        .to_zoned(jiff::tz::TimeZone::UTC)?
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .ok()?
         .timestamp();
-    let millis: i64 = millis.parse().with_context(|| format!("a backup's name has no time: {object}"))?;
-    Ok(at.as_millisecond() + millis)
+    Some(at.as_millisecond() + millis.parse::<i64>().ok()?)
 }
 
 /// The creation time (ms) of the oldest verified backup in the bucket, or None when there is none.
@@ -393,20 +408,17 @@ pub(crate) fn backup_at(
     Ok(info)
 }
 
-fn backup_object(object: &str) -> bool {
-    object.ends_with(V1_SUFFIX) || object.ends_with(V2_SUFFIX)
-}
-
 /// The verified backups in the bucket, newest first.
 pub fn verified(client: &S3Client) -> Result<Vec<String>> {
-    Ok(marked(&client.list(&backups_prefix(client))?))
+    let directory = backups_prefix(client);
+    Ok(marked(&directory, &client.list(&directory)?))
 }
 
-fn marked(listed: &[crate::storage_s3::Listed]) -> Vec<String> {
+fn marked(directory: &str, listed: &[crate::storage_s3::Listed]) -> Vec<String> {
     let mut marked: Vec<String> = listed
         .iter()
         .filter_map(|l| l.key.strip_suffix(MARKER))
-        .filter(|key| backup_object(key))
+        .filter(|key| backup_object_time(directory, key).is_some())
         .map(str::to_owned)
         .collect();
     let present: std::collections::HashSet<&str> = listed.iter().map(|l| l.key.as_str()).collect();
@@ -419,14 +431,16 @@ fn marked(listed: &[crate::storage_s3::Listed]) -> Vec<String> {
 /// Keep the newest `retain` verified backups; delete the older ones, and unmarked uploads older than the
 /// oldest kept. Returns how many backups were deleted.
 pub fn prune(client: &S3Client, retain: usize) -> Result<usize> {
-    let listed = client.list(&backups_prefix(client))?;
-    let kept = marked(&listed);
+    ensure!(retain > 0, "keep at least one verified backup");
+    let directory = backups_prefix(client);
+    let listed = client.list(&directory)?;
+    let kept = marked(&directory, &listed);
     let Some(oldest_kept) = kept.get(retain.saturating_sub(1)).or(kept.last()).cloned() else { return Ok(0) };
     let keep: std::collections::HashSet<&str> = kept.iter().take(retain).map(String::as_str).collect();
     let mut pruned = 0;
     for item in &listed {
         let object = item.key.strip_suffix(MARKER).unwrap_or(&item.key);
-        if !backup_object(object) || keep.contains(object) {
+        if backup_object_time(&directory, object).is_none() || keep.contains(object) {
             continue;
         }
         let marked = kept.iter().any(|k| k == object);
