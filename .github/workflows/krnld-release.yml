@@ -23,13 +23,20 @@ on:
   pull_request:
     paths:
       - '.github/workflows/krnld-release.yml'
-      - 'krnl/crates/krnld/Cargo.toml'
+      - 'krnl/Cargo.toml'
+      - 'krnl/Cargo.lock'
+      - 'krnl/rust-toolchain.toml'
+      - 'krnl/crates/krnld/**'
       - 'krnl/tools/krnld-archive.mjs'
       - 'krnl/tools/krnld-assets.mjs'
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-signature.mjs'
-      - 'krnl/tools/release-files-test.sh'
       - 'krnl/tools/release-publish.sh'
+      - '!krnl/crates/krnld/**/tests/**'
+      - '!krnl/crates/krnld/**/tests.rs'
+      - '!krnl/crates/krnld/**/*_test.rs'
+      - '!krnl/crates/krnld/**/*_tests.rs'
+      - '!**/*.md'
   # Actions, krnld release, Run workflow: the archives of any branch.
   workflow_dispatch:
 
@@ -38,7 +45,7 @@ permissions:
 
 # A new push to a pull request replaces its run still in progress. Tag and manual runs all finish.
 concurrency:
-  group: krnld-release-${{ github.event.pull_request.number || github.ref }}
+  group: krnld-release-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -157,7 +164,7 @@ jobs:
           # This target's archive alone, by its name: nothing else the build left there.
           path: ${{ runner.temp }}/out/krnld-${{ steps.version.outputs.version }}-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
 
       - name: Remove Mac build output
         if: always() && runner.os == 'macOS'

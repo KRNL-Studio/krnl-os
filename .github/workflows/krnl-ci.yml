@@ -1,6 +1,6 @@
 name: Core CI
 
-# The Rust core in krnl/. A pull request that changes nothing here does not run it.
+# Run the Rust workspace checks for core code and its CI inputs.
 on:
   pull_request:
     # labeled: adding the "mac windows" label runs the Mac and Windows jobs on that pull request. A
@@ -8,21 +8,10 @@ on:
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
+      - '!krnl/**/*.md'
       - '.github/workflows/krnl-ci.yml'
       - '.github/ci/side-by-side-tests.py'
       - '.github/ci/test-with-temp.py'
-      - 'docs/release-notes/**'
-      - 'hub/package.json'
-      # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
-      # one makes the snapshot stale, and the drift test fails on that change, not on a later one.
-      - 'hub/convex/lib/purge.ts'
-      - 'hub/convex/schema.ts'
-      - 'hub/package-lock.json'
-      - 'hub/server/engine/ids.ts'
-      - 'hub/server/engine/registry.ts'
-      - 'hub/server/engine/validate.ts'
-      - 'hub/shared/databases.ts'
-      - 'hub/shared/issueView.ts'
   # Also on main, so a pull request's first run starts from main's build cache instead of
   # compiling SQLCipher and OpenSSL from scratch.
   push:
@@ -53,7 +42,7 @@ permissions:
 # A new push to a pull request replaces its run still in progress. Runs on main all finish. A label's
 # run is in a group of its own, so labelling a pull request never cancels the run for its code.
 concurrency:
-  group: krnl-ci-${{ github.event.pull_request.number || github.sha }}-${{ github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || github.event_name }}
+  group: krnl-ci-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -153,7 +142,7 @@ jobs:
 
   core:
     name: core (fmt, clippy, test)
-    if: ${{ always() && github.event.action != 'labeled' }}
+    if: ${{ !cancelled() && github.event.action != 'labeled' }}
     needs: [core-checks, core-tests]
     runs-on: [self-hosted, linux, x64, krnl-linux]
     steps:

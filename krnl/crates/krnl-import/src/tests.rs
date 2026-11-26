@@ -2696,14 +2696,13 @@ fn canonical(v: &Value) -> String {
 }
 
 /// The snapshot is what import-schema.mts makes from the files it names, and it agrees with this importer:
-/// those files are as hashed, and Core CI runs when a hub one changes; the registry's numbers are the core's;
+/// those files are as hashed (also checked by Repo policy on every PR); the registry's numbers are the core's;
 /// the omitted fields are `never_carried`'s; the digest is of the validators the importer checks rows with;
 /// and the SDK's and engine's own answers (row_schema_cases.json) are this decoder's and validator's.
 #[test]
 fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift() {
     let snapshot = row_schema::snapshot();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let ci = std::fs::read_to_string(root.join(".github/workflows/krnl-ci.yml")).unwrap();
     for (path, digest) in snapshot["sources"].as_object().unwrap() {
         let actual = format!("{:x}", Sha256::digest(std::fs::read(root.join(path)).unwrap()));
         assert_eq!(
@@ -2711,10 +2710,6 @@ fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift
             Some(actual.as_str()),
             "{path}: rerun krnl/tools/export/import-schema.mts with hub's locked dependencies"
         );
-        if path.starts_with("hub/") {
-            // On pull requests and on main.
-            assert_eq!(ci.matches(&format!("      - '{path}'\n")).count(), 2, "{path}: add it to krnl-ci.yml's paths");
-        }
     }
     for t in Table::ALL {
         if let Some(number) = snapshot["numbers"][t.name()].as_u64() {

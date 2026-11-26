@@ -1,17 +1,15 @@
 name: Desktop smoke
 
 # Launches the desktop app on the real UI, waits for its first answer, writes, restarts it and reads
-# the writes back (krnl/tools/smoke.mjs). The app is the core in krnl/ and the UI in hub/, so a change
-# to either runs it.
+# the writes back (krnl/tools/smoke.mjs). PRs run it on core changes. Main also runs it on UI changes.
 on:
   pull_request:
     # labeled: adding the "mac smoke" label runs the Mac job. A label event runs nothing else, and no
-    # other label runs anything. The paths below hold for label events too, so the label works on a
-    # pull request that changes the app (krnl/ or hub/), the only kind the smoke test is for.
+    # other label runs anything. The path filter also applies to label events.
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
-      - 'hub/**'
+      - '!krnl/**/*.md'
       - '.github/workflows/krnl-smoke.yml'
   push:
     branches: [main]
@@ -31,7 +29,7 @@ permissions:
 # run is in a group of its own ("label-" and the name, never "code"), so labelling a pull request
 # never cancels the run for its code.
 concurrency:
-  group: krnl-smoke-${{ github.event.pull_request.number || github.sha }}-${{ github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || 'code' }}
+  group: krnl-smoke-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || 'code' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -39,32 +37,6 @@ env:
 
 # Third-party actions are pinned to a commit, as in krnl-ci.yml.
 jobs:
-  # Keep the path check for pull requests that have it in their required checks.
-  changes:
-    name: changes
-    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-2604]
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      mac: ${{ steps.files.outputs.mac }}
-    steps:
-      - name: Does it change krnl-desktop or krnl-keys
-        id: files
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ENDPOINT: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
-        # A renamed file counts by its old name too. Conservatively report a change at the API limit.
-        run: |
-          files=$(gh api --paginate "$ENDPOINT" --jq '.[] | [.filename, .previous_filename // empty] | join(" ")')
-          listed=$(wc -l <<< "$files")
-          if [ "$listed" -ge 3000 ]; then mac=true
-          elif grep -qE '(^| )krnl/crates/(krnl-desktop|krnl-keys)/' <<< "$files"; then mac=true
-          else mac=false; fi
-          echo "mac=$mac" >> "$GITHUB_OUTPUT"
-          echo "Desktop or keychain paths changed: $mac"
-
   linux:
     name: desktop smoke (linux)
     # Labelling a pull request leaves its code as it was, already tested here.

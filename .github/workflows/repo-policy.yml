@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   policy:
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-linux]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,6 +24,24 @@ jobs:
         run: |
           python3 -B -m unittest discover -s .github/ci -p test_runner_cost.py
           python3 -B .github/ci/check-runner-cost.py
+      - name: Check when workflows run
+        run: python3 -B -m unittest discover -s .github/ci -p test_workflow_scope.py
+      - name: Check inputs shared by Hub and Core
+        run: |
+          node krnl/crates/krnl-mcp/catalog.mjs --check
+          node krnl/tools/check-release-version.mjs
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          snapshot = Path("krnl/crates/krnl-import/src/row_schema.json")
+          sources = json.loads(snapshot.read_text())["sources"]
+          changed = [path for path, digest in sources.items()
+                     if hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest]
+          if changed:
+              raise SystemExit(f"{', '.join(changed)}: rerun krnl/tools/export/import-schema.mts")
+          PY
       # Git for Windows refuses to check out a repository holding a name Windows reserves (CON, PRN,
       # AUX, NUL, COM1 to COM9, LPT1 to LPT9, with any extension), a character it forbids, or a name
       # ending in a dot or space. One such file kept the repository from cloning there (KOB-194).
