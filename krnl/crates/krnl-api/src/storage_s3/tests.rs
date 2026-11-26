@@ -415,6 +415,51 @@ fn pattern(size: usize) -> Vec<u8> {
     (0..size).map(|i| (i * 7 + i / 251) as u8).collect()
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_large_full_backup_response_can_outlast_a_range_but_must_keep_sending_bytes() {
+    const MIB: usize = 1024 * 1024;
+    let size = 1024 * MIB as u64;
+    let block = Bytes::from(vec![0; 8 * MIB]);
+    let body = Body::from_stream(futures_util::stream::unfold(128, move |remaining| {
+        let block = block.clone();
+        async move {
+            if remaining == 0 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Some((Ok::<_, std::io::Error>(block), remaining - 1))
+        }
+    }));
+    let timeout = backup_range_timeout(0, size);
+    let began = tokio::time::Instant::now();
+    let mut body = timed_body(body, size, IDLE, timeout);
+    let received = tokio::time::timeout(timeout, async {
+        let mut received = 0u64;
+        while let Some(frame) = body.frame().await {
+            received += frame.unwrap().into_data().unwrap().len() as u64;
+        }
+        received
+    })
+    .await
+    .unwrap();
+    assert_eq!(received, size);
+    assert!(began.elapsed() > backup_range_timeout(8 * MIB as u64, size));
+    assert_eq!(backup_range_timeout(0, u64::MAX), FULL_TRANSFER_CAP);
+
+    let stalled = Body::from_stream(futures_util::stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Some((Ok::<_, std::io::Error>(Bytes::new()), ()))
+    }));
+    let mut stalled = timed_body(stalled, size, IDLE, timeout);
+    let began = tokio::time::Instant::now();
+    loop {
+        if stalled.frame().await.unwrap().is_err() {
+            assert!(began.elapsed() <= IDLE + Duration::from_millis(1));
+            break;
+        }
+    }
+}
+
 #[test]
 fn the_client_stores_reads_ranges_and_deletes_with_signed_requests() {
     let s3 = mock_s3();

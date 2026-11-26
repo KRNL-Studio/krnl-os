@@ -328,3 +328,7 @@ writes pages through SQLCipher into the staged database. Since the copied pages 
 committed WAL, the staged file starts in rollback-journal mode. Both formats use the same attachment
 checks, workspace preparation, integrity check, atomic install and rollback. See
 [the Fly restore drill](fly.md#restore-drill).
+
+An object store may respond to the first ranged GET with the entire backup. The writer's read-back
+and restore both stream that response. The deadline allows 120 seconds plus one second per MiB,
+up to a day. The transfer also fails after 30 seconds without receiving bytes.

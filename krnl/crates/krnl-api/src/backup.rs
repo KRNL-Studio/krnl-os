@@ -581,7 +581,8 @@ fn read_object(client: &S3Client, object: &str, bytes: u64, sha256: &str, out: &
     let mut offset = 0u64;
     while offset < bytes {
         let end = offset.saturating_add(TRANSFER_BYTES).min(bytes) - 1;
-        let received = storage_s3::blocking(|| async {
+        let timeout = storage_s3::backup_range_timeout(offset, bytes);
+        let received = storage_s3::blocking_with_timeout(timeout, || async {
             let (mut body, expected) = client.stream_backup_range(object, offset, end, bytes).await?;
             while let Some(frame) = body.frame().await {
                 if let Ok(part) = frame?.into_data() {

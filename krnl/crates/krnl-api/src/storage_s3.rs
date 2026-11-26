@@ -47,6 +47,8 @@ pub const MULTIPART_THRESHOLD: u64 = 64 * 1024 * 1024;
 pub const PART_BYTES: u64 = 16 * 1024 * 1024;
 /// The longest one exchange with the bucket may take, from connecting to the last byte read.
 const TIMEOUT: Duration = Duration::from_secs(120);
+const FULL_TRANSFER_BYTES_PER_SECOND: u64 = 1024 * 1024;
+const FULL_TRANSFER_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most a response body read into memory may hold (an error document or a ranged read).
 const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 /// The longest a response body may go without a byte arriving.
@@ -713,6 +715,7 @@ impl S3Client {
     ) -> Result<(axum::body::Body, u64)> {
         let (url, headers) =
             self.prepare("GET", key, &[], &[("range", format!("bytes={start}-{end}"))], EMPTY_SHA256)?;
+        let started = tokio::time::Instant::now();
         let response = tokio::time::timeout(TIMEOUT, exchange(&url, "GET", &headers, Bytes::new()))
             .await
             .map_err(|_| anyhow::anyhow!("the object store did not answer in time"))??;
@@ -721,50 +724,72 @@ impl S3Client {
                 let range = response.headers().get("content-range").and_then(|v| v.to_str().ok());
                 check_content_range(range, start, end, None, Some(size))?;
                 let expected = end - start + 1;
-                Ok((timed_body(response.into_body(), expected, IDLE, TIMEOUT), expected))
+                let remaining = if accept_full { TIMEOUT.saturating_sub(started.elapsed()) } else { TIMEOUT };
+                Ok((timed_body(response.into_body(), expected, IDLE, remaining), expected))
             }
-            200 if accept_full && start == 0 => Ok((timed_body(response.into_body(), size, IDLE, TIMEOUT), size)),
+            200 if accept_full && start == 0 => {
+                let remaining = backup_range_timeout(start, size).saturating_sub(started.elapsed());
+                Ok((timed_body(response.into_body(), size, IDLE, remaining), size))
+            }
             404 => Err(krnl_core::AppError::app("not_found", "File removed during download").into()),
             _ => Err(read_whole(response, 4096).await?.error("download")),
         }
     }
 }
 
-/// `incoming` as a body that fails when no frame arrives for `idle`, when the whole of it takes longer
+/// The initial backup GET may return the entire object. Allow one second per MiB on top of the
+/// usual response budget, up to one day, while still requiring regular progress.
+pub(crate) fn backup_range_timeout(start: u64, size: u64) -> Duration {
+    if start == 0 {
+        (TIMEOUT + Duration::from_secs(size.div_ceil(FULL_TRANSFER_BYTES_PER_SECOND))).min(FULL_TRANSFER_CAP)
+    } else {
+        TIMEOUT
+    }
+}
+
+/// `incoming` as a body that fails when no bytes arrive for `idle`, when the whole of it takes longer
 /// than `overall`, or when it ends having sent other than `expected` bytes.
-pub(crate) fn timed_body(incoming: Incoming, expected: u64, idle: Duration, overall: Duration) -> axum::body::Body {
+pub(crate) fn timed_body<B>(incoming: B, expected: u64, idle: Duration, overall: Duration) -> axum::body::Body
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     use std::io::{Error, ErrorKind};
-    let deadline = tokio::time::Instant::now() + overall;
-    let stream = futures_util::stream::unfold((incoming, 0u64, false), move |(mut body, seen, done)| async move {
-        if done {
-            return None;
-        }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let next = tokio::time::timeout(idle.min(left), body.frame()).await;
-        match next {
-            Err(_) => Some((
-                Err(Error::new(ErrorKind::TimedOut, "the object store stopped sending the file")),
-                (body, seen, true),
-            )),
-            Ok(None) if seen == expected => None,
-            Ok(None) => Some((
-                Err(Error::new(ErrorKind::UnexpectedEof, "the object store sent less than the file")),
-                (body, seen, true),
-            )),
-            Ok(Some(Err(e))) => Some((Err(Error::other(e)), (body, seen, true))),
-            Ok(Some(Ok(frame))) => {
-                let data = frame.into_data().unwrap_or_default();
-                let seen = seen + data.len() as u64;
-                if seen > expected {
-                    return Some((
-                        Err(Error::new(ErrorKind::InvalidData, "the object store sent more than the file")),
-                        (body, seen, true),
-                    ));
-                }
-                Some((Ok(data), (body, seen, false)))
+    let started = tokio::time::Instant::now();
+    let deadline = started + overall;
+    let stream = futures_util::stream::unfold(
+        (incoming, 0u64, false, started + idle),
+        move |(mut body, seen, done, progress)| async move {
+            if done {
+                return None;
             }
-        }
-    });
+            let next = tokio::time::timeout_at(deadline.min(progress), body.frame()).await;
+            match next {
+                Err(_) => Some((
+                    Err(Error::new(ErrorKind::TimedOut, "the object store stopped sending the file")),
+                    (body, seen, true, progress),
+                )),
+                Ok(None) if seen == expected => None,
+                Ok(None) => Some((
+                    Err(Error::new(ErrorKind::UnexpectedEof, "the object store sent less than the file")),
+                    (body, seen, true, progress),
+                )),
+                Ok(Some(Err(e))) => Some((Err(Error::other(e)), (body, seen, true, progress))),
+                Ok(Some(Ok(frame))) => {
+                    let data = frame.into_data().unwrap_or_default();
+                    let seen = seen + data.len() as u64;
+                    if seen > expected {
+                        return Some((
+                            Err(Error::new(ErrorKind::InvalidData, "the object store sent more than the file")),
+                            (body, seen, true, progress),
+                        ));
+                    }
+                    let progress = if data.is_empty() { progress } else { tokio::time::Instant::now() + idle };
+                    Some((Ok(data), (body, seen, false, progress)))
+                }
+            }
+        },
+    );
     axum::body::Body::from_stream(stream)
 }
 
@@ -852,12 +877,21 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<T>>,
 {
+    blocking_with_timeout(TIMEOUT, work)
+}
+
+pub(crate) fn blocking_with_timeout<T, F, Fut>(timeout: Duration, work: F) -> Result<T>
+where
+    T: Send,
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<T>>,
+{
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 let out = runtime.block_on(async {
-                    tokio::time::timeout(TIMEOUT, work())
+                    tokio::time::timeout(timeout, work())
                         .await
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("the remote service did not answer in time")))
                 });
