@@ -61,7 +61,7 @@ jobs:
   core-checks:
     name: core checks (fmt, clippy)
     if: github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
         working-directory: krnl
@@ -89,7 +89,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
-          shared-key: core-checks
+          # Each guest runs a different Ubuntu release and links against its libraries.
+          shared-key: core-checks-${{ runner.name }}
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -104,7 +105,7 @@ jobs:
   core-tests:
     name: core tests
     if: github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-2604] # The workspace tests need this guest's larger memory allocation.
     defaults:
       run:
         working-directory: krnl
@@ -142,7 +143,7 @@ jobs:
     name: core (fmt, clippy, test)
     if: ${{ always() && github.event.action != 'labeled' }}
     needs: [core-checks, core-tests]
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-linux]
     steps:
       - name: Require all core checks and tests
         env:
@@ -156,7 +157,7 @@ jobs:
   desktop:
     name: desktop shell (clippy)
     if: github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
         working-directory: krnl
@@ -179,6 +180,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
+          key: ${{ runner.name }}
       # The app bundles the built UI from hub/dist-desktop. Checking the code does not need it built,
       # only there.
       - name: Stand in for the built UI

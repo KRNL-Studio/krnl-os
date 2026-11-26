@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   check:
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
         working-directory: hub
@@ -62,7 +62,7 @@ jobs:
         run: node scripts/smoke.mjs
 
   devmode-package:
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
         working-directory: packages/devmode
@@ -78,6 +78,7 @@ jobs:
         run: npm run check
 
   test:
+    # The 22.04 guest does not have the PostgreSQL 17 binaries these shards use.
     runs-on: [self-hosted, linux, x64, krnl-2604]
     # Split the suite by test file to keep each job bounded.
     strategy:

@@ -41,6 +41,9 @@ class RunnerCostTests(unittest.TestCase):
         extra = "    timeout-minutes: 60\n    if: github.event_name == 'workflow_dispatch'\n"
         self.assertEqual(validate("krnl-ci.yml", workflow("windows-2025", extra=extra)), [])
 
+    def test_allows_shared_linux_runner(self):
+        self.assertEqual(validate("pr.yml", workflow(LINUX.replace("krnl-2604", "krnl-linux"))), [])
+
 
 if __name__ == "__main__":
     unittest.main()
