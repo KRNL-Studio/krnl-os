@@ -77,19 +77,21 @@ mod tests {
         let key = [43; 32];
         let projection = "database_relations/002-local-edge-key";
         {
-            let c = connect(&path, &key).unwrap();
-            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
-            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for migration in migrations().filter(|m| m.name != projection) {
-                c.execute_batch(migration.sql).unwrap();
-                c.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
+                tx.execute_batch(migration.sql).unwrap();
+                tx.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
             }
             let edge = r#"{"sourceId":"source","propertyId":"property","targetId":"target"}"#;
             for id in ["first", "second"] {
-                c.execute("insert into databaseRelationEdges values (?1, 1.0, ?2)", (id, edge)).unwrap();
-                c.execute("insert into ops(hlc,tbl,id,field,value) values(?1,10120,?1,'targetId','\"target\"')", [id])
+                tx.execute("insert into databaseRelationEdges values (?1, 1.0, ?2)", (id, edge)).unwrap();
+                tx.execute("insert into ops(hlc,tbl,id,field,value) values(?1,10120,?1,'targetId','\"target\"')", [id])
                     .unwrap();
             }
+            tx.commit().unwrap();
         }
         let store = Store::open(&path, &key).unwrap();
         store

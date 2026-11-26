@@ -125,40 +125,42 @@ mod tests {
         legacy["credential"] = json!("legacy-credential-fixture");
         legacy["tokenId"] = json!("legacy-id-fixture");
         {
-            let c = connect(&path, &key).unwrap();
-            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
-            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for migration in migrations().filter(|m| {
                 !matches!(
                     m.name,
                     "whats_true/002-local-product-credentials" | "whats_true/003-keep-legacy-release-reader"
                 )
             }) {
-                c.execute_batch(migration.sql).unwrap();
-                c.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
+                tx.execute_batch(migration.sql).unwrap();
+                tx.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
             }
-            c.execute(
+            tx.execute(
                 "insert into whatsTrueLinks(id,created,doc) values(?1,12.5,?2)",
                 (&docs_link, legacy.to_string()),
             )
             .unwrap();
             for (project, links) in [(&single_project, legacy.clone()), (&multi_project, json!([legacy]))] {
-                c.execute(
+                tx.execute(
                     "insert into projects(id,created,doc) values(?1,12.5,?2)",
                     (project, json!({"whatChanged":links}).to_string()),
                 )
                 .unwrap();
-                c.execute(
+                tx.execute(
                     "insert into ops(hlc,tbl,id,field,value) values(?1,10012,?1,'whatChanged',?2)",
                     (project, links.to_string()),
                 )
                 .unwrap();
             }
-            c.execute(
+            tx.execute(
                 "insert into ops(hlc,tbl,id,field,value) values('docs-legacy',10360,?1,'tokenId',?2)",
                 (&docs_link, legacy["tokenId"].to_string()),
             )
             .unwrap();
+            tx.commit().unwrap();
         }
 
         let mut first_key = None;

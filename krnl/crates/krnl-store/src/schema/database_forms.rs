@@ -71,14 +71,16 @@ mod tests {
         let (_path_dir, path) = temp_db("form-limits-upgrade");
         let key = [62; 32];
         {
-            let c = connect(&path, &key).unwrap();
-            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
-            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for m in migrations().filter(|m| m.name != ADDED) {
-                c.execute_batch(m.sql).unwrap();
-                c.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
+                tx.execute_batch(m.sql).unwrap();
+                tx.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
             }
-            c.execute("insert into databaseForms(id,created,doc) values('old-form',12.5,?1)", [FORM]).unwrap();
+            tx.execute("insert into databaseForms(id,created,doc) values('old-form',12.5,?1)", [FORM]).unwrap();
+            tx.commit().unwrap();
         }
         let store = Store::open(&path, &key).unwrap();
         store
@@ -104,20 +106,22 @@ mod tests {
         let token = "1".repeat(64);
         let hash = "2".repeat(64);
         {
-            let c = connect(&path, &key).unwrap();
-            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
-            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for m in migrations().filter(|m| m.name != LOCAL) {
-                c.execute_batch(m.sql).unwrap();
-                c.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
+                tx.execute_batch(m.sql).unwrap();
+                tx.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
             }
             let doc = serde_json::json!({"enabled": true, "token": token, "tokenHash": hash, "name": "Existing form"});
-            c.execute("insert into databaseForms values('old-form',12.5,?1)", [doc.to_string()]).unwrap();
-            c.execute(
+            tx.execute("insert into databaseForms values('old-form',12.5,?1)", [doc.to_string()]).unwrap();
+            tx.execute(
                 "insert into ops(hlc,tbl,id,field,value) values ('legacy',10131,'old-form','token',?1)",
                 [serde_json::json!(token).to_string()],
             )
             .unwrap();
+            tx.commit().unwrap();
         }
         for _ in 0..2 {
             let store = Store::open(&path, &key).unwrap();

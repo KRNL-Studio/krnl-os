@@ -1,4 +1,6 @@
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -29,6 +31,59 @@ def matches_paths(path, patterns):
         if re.fullmatch(regex, path):
             included = not negative
     return included
+
+
+class ReleaseWorkflowScopeTests(unittest.TestCase):
+    def test_desktop_prs_build_updater_fixtures_without_packaging_the_release(self):
+        workflow = read_workflow(DESKTOP)
+        paths = workflow["on"]["pull_request"]["paths"]
+        for path in (
+            "krnl/crates/krnl-desktop/src/update.rs",
+            "krnl/crates/krnl-desktop/tauri.conf.json",
+            "krnl/tools/update-test.sh",
+            "krnl/Cargo.lock",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(matches_paths(path, paths))
+        jobs = workflow["jobs"]
+        linux_steps = jobs["linux"]["steps"]
+        release_only = "github.event_name != 'pull_request'"
+        for name in ("Build the .deb and the AppImage", "Check the Linux deletion policy payloads"):
+            step = next(step for step in linux_steps if step.get("name") == name)
+            self.assertEqual(step["if"], release_only)
+        self.assertEqual(jobs["open-linux"]["if"], release_only)
+        fixtures = next(step for step in linux_steps if step.get("name") == "Build the update test's two versions")
+        self.assertNotIn("if", fixtures)
+        self.assertIn("tools/update-test.sh build", fixtures["run"])
+        self.assertEqual(jobs["update-linux"]["needs"], "linux")
+        self.assertNotIn("if", jobs["update-linux"])
+        for job in ("sign", "publish"):
+            self.assertIn("update-linux", jobs[job]["needs"])
+
+    def test_desktop_release_builds_the_mac_fixtures_used_by_the_runbook(self):
+        jobs = read_workflow(DESKTOP)["jobs"]
+        uploads = {step.get("with", {}).get("name"): step for step in jobs["mac"]["steps"]}
+        self.assertNotIn("if", uploads["update-test-mac"])
+        self.assertIn("startsWith(github.ref, 'refs/tags/app-v')", uploads["update-live-mac"]["if"])
+
+    def test_krnld_release_keeps_each_ubuntu_and_architecture_check(self):
+        workflow = read_workflow(RUNNER)
+        jobs = workflow["jobs"]
+        for job in ("build", "check"):
+            with self.subTest(job=job):
+                self.assertIn("github.event_name == 'workflow_dispatch'", jobs[job]["if"])
+                self.assertIn("startsWith(github.ref, 'refs/tags/krnld-v')", jobs[job]["if"])
+                self.assertNotIn("pull_request", jobs[job]["if"])
+        self.assertNotIn("pull_request", jobs["release-files"].get("if", ""))
+        self.assertIn("check", jobs["publish"]["needs"])
+        matrix = jobs["check"]["strategy"]["matrix"]["include"]
+        x86 = "x86_64-unknown-linux-gnu"
+        arm = "aarch64-unknown-linux-gnu"
+        self.assertEqual(len(matrix), 3)
+        self.assertEqual(
+            {row["runner"]: set(row["targets"].split()) for row in matrix},
+            {"krnl-2204": {x86, arm}, "krnl-2404": {x86, arm}, "krnl-2604": {x86}},
+        )
 
 
 class WorkflowScopeTests(unittest.TestCase):
@@ -93,6 +148,85 @@ class WorkflowScopeTests(unittest.TestCase):
                         concurrency["cancel-in-progress"],
                         "${{ github.event_name == 'pull_request' }}",
                     )
+
+    def test_desktop_restores_native_build_outputs(self):
+        steps = read_workflow("krnl-ci")["jobs"]["desktop"]["steps"]
+        [cache] = [step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@")]
+        self.assertEqual(cache["with"]["workspaces"], "krnl")
+        self.assertEqual(cache["with"]["save-if"], "${{ github.ref == 'refs/heads/main' }}")
+        for command in ("clippy", "test"):
+            build = next(step for step in steps if step.get("run", "").startswith(f"cargo {command} "))
+            self.assertLess(steps.index(cache), steps.index(build))
+
+    def test_parked_crates_have_their_own_suite(self):
+        workflow = read_workflow("krnl-ci")
+        jobs = workflow["jobs"]
+        self.assertIn("schedule", workflow["on"])
+        self.assertIn("github.event_name == 'schedule'", jobs["sync-tests"]["if"])
+        self.assertIn("needs.core-checks.outputs.sync == 'true'", jobs["sync-tests"]["if"])
+        for job in ("core-checks", "core-tests"):
+            self.assertIn("github.event_name != 'schedule'", jobs[job]["if"])
+            command = next(step["run"] for step in jobs[job]["steps"] if "--workspace" in step.get("run", ""))
+            for crate in ("krnl-sync", "krnl-identity"):
+                self.assertIn(f"--exclude {crate}", command)
+        for command in ("clippy", "test"):
+            self.assertTrue(any(
+                f"cargo {command} -p krnl-identity -p krnl-sync --features krnl-identity/testkit" in step.get("run", "")
+                for step in jobs["sync-tests"]["steps"]
+            ))
+
+    def test_core_change_detector_covers_parked_crates_and_dependencies(self):
+        workflow = read_workflow("krnl-ci")
+        detect = next(step["run"] for step in workflow["jobs"]["core-checks"]["steps"] if step.get("id") == "scope")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                subprocess.run([
+                    "git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args,
+                ], cwd=root, check=True)
+
+            git("init", "-q", "--template=")
+            git("commit", "-qm", "Base", "--allow-empty")
+            for path, needs_sync in {
+                "krnl/crates/krnl-sync/src/lib.rs": True,
+                "krnl/crates/krnl-identity/src/lib.rs": True,
+                "krnl/crates/krnl-core/src/lib.rs": True,
+                "krnl/crates/krnl-store/src/lib.rs": True,
+                "krnl/Cargo.toml": True,
+                "krnl/Cargo.lock": True,
+                "krnl/.cargo/config.toml": True,
+                "krnl/rust-toolchain.toml": True,
+                "krnl/crates/krnl-api/src/lib.rs": False,
+            }.items():
+                with self.subTest(path=path):
+                    self.assertTrue(matches_paths(path, workflow["on"]["pull_request"]["paths"]))
+                    file = root / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("fixture\n")
+                    git("add", "--", path)
+                    git("commit", "-qm", "Change one file")
+                    output = root / "output"
+                    output.write_text("")
+                    subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", detect],
+                        cwd=root, env={"GITHUB_OUTPUT": str(output)}, check=True,
+                    )
+                    self.assertEqual(output.read_text(), "sync=true\n" if needs_sync else "")
+
+    def test_hub_app_and_legacy_use_their_own_runners(self):
+        jobs = read_workflow(HUB)["jobs"]
+        self.assertEqual(jobs["changes"]["runs-on"][-1], "krnl-linux")
+        for suite, runner in (("app", "krnl-linux"), ("legacy", "krnl-2604")):
+            with self.subTest(suite=suite):
+                job = jobs[f"test-{suite}"]
+                self.assertEqual(job["runs-on"][-1], runner)
+                self.assertEqual(job["if"], f"needs.changes.outputs.{suite} == 'true'")
+                commands = [step.get("run", "") for step in job["steps"]]
+                self.assertTrue(any(f"--project={suite}" in command for command in commands))
+                self.assertEqual(any("postgres.sh start" in command for command in commands), suite == "legacy")
+        self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
 
 
 if __name__ == "__main__":

@@ -94,7 +94,7 @@ impl Stage {
         // Both databases are closed and the old WAL has been folded in.
         fsync_file(&self.db)?;
         fsync_file(&self.file)?;
-        let (_, want) = file_sha256(&self.file)?;
+        let want = check(&self.file, key)?.sha256;
         let before = DatabaseFileId::read(&self.db)?;
         let after = DatabaseFileId::read(&self.file)?;
         ensure!(before.volume == after.volume && before != after, "invalid compaction file identities");
@@ -144,8 +144,8 @@ impl Stage {
                 anyhow::bail!("injected validation failure");
             }
             lock.protect_replacement()?;
-            let got = check(&self.db, key)?;
-            ensure!(got.sha256 == want, "the installed database differs from the one staged");
+            let (_, got) = file_sha256(&self.db)?;
+            ensure!(got == want, "the installed database differs from the one staged");
             Ok(())
         })();
         if let Err(err) = installed {
