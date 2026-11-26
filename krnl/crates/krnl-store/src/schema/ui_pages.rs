@@ -147,7 +147,7 @@ mod tests {
     // its embedded pages cleaned of a place of their own, once, without touching anything else.
     #[test]
     fn a_round_one_database_is_upgraded_by_the_new_migration() {
-        let path = temp_db("ui-pages-upgrade");
+        let (_path_dir, path) = temp_db("ui-pages-upgrade");
         let key = [5u8; 32];
         let (embedded, standalone, first, second, round1_install, widget) = (
             new_id(Table::UiPages),
@@ -253,7 +253,8 @@ mod tests {
     // A widget's manifest and size are read without its markup, which SQLite keeps; the markup is read alone.
     #[test]
     fn a_widget_is_read_without_its_markup_and_its_markup_alone() {
-        let store = Store::open(&temp_db("ui-widget-light"), &[6u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("ui-widget-light");
+        let store = Store::open(&store_path, &[6u8; 32]).unwrap();
         let html = "x".repeat(400 * 1024);
         let id = store
             .write(|w| {
@@ -288,7 +289,8 @@ mod tests {
 
     #[test]
     fn template_page_queries_use_the_indexed_template_predicate() {
-        let store = Store::open(&temp_db("ui-pages-template-index-plan"), &[7u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("ui-pages-template-index-plan");
+        let store = Store::open(&store_path, &[7u8; 32]).unwrap();
         let ws = new_id(Table::Workspaces);
         store
             .read(|r| {

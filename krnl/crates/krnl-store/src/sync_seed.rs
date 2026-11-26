@@ -691,8 +691,10 @@ mod tests {
 
     #[test]
     fn legacy_cells_and_tombstones_round_trip_with_stable_identities_and_disjoint_edits() {
-        let source = Store::open_for_test(&temp_db("seed-origin"), &[3; 32]).unwrap();
-        let replica = Store::open_for_test(&temp_db("seed-replica"), &[4; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-origin");
+        let source = Store::open_for_test(&source_path, &[3; 32]).unwrap();
+        let (_replica_dir, replica_path) = temp_db("seed-replica");
+        let replica = Store::open_for_test(&replica_path, &[4; 32]).unwrap();
         let row = TypedRowId::new(Table::DatabaseRows, new_id(Table::DatabaseRows)).unwrap();
         let (workspace, deleted) = source
             .write(|w| {
@@ -795,7 +797,8 @@ mod tests {
 
     #[test]
     fn signed_pages_resume_after_rollback_and_reject_changed_content_or_plan() {
-        let source = Store::open_for_test(&temp_db("seed-page-source"), &[3; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-page-source");
+        let source = Store::open_for_test(&source_path, &[3; 32]).unwrap();
         let (workspace, document) = source
             .write(|w| {
                 let workspace =
@@ -824,7 +827,7 @@ mod tests {
         assert!(serde_json::from_str::<BaselinePageV2>(&unknown_wire).is_err());
         let mut tampered = pages[0].clone();
         tampered.rows[0].operations[0].change = Change::Delete;
-        let path = temp_db("seed-page-resume");
+        let (_path_dir, path) = temp_db("seed-page-resume");
         let key = [4; 32];
         let store = Store::open_for_test(&path, &key).unwrap();
         let initial = store
@@ -864,10 +867,11 @@ mod tests {
 
     #[test]
     fn late_kept_promotion_preserves_edits_clear_and_deletion_after_retry() {
-        let path = temp_db("seed-kept-late");
+        let (_path_dir, path) = temp_db("seed-kept-late");
         let key = [3; 32];
         let a = Store::open_for_test(&path, &key).unwrap();
-        let b = Store::open_for_test(&temp_db("seed-kept-peer"), &[4; 32]).unwrap();
+        let (_b_dir, b_path) = temp_db("seed-kept-peer");
+        let b = Store::open_for_test(&b_path, &[4; 32]).unwrap();
         let workspace = TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap();
         let kept = TypedRowId::new(Table::DatabaseRows, new_id(Table::DatabaseRows)).unwrap();
         let origin = ImportOrigin { archive_sha256: [7; 32], importer_plan: 3 };
@@ -916,8 +920,10 @@ mod tests {
 
     #[test]
     fn a_pinned_baseline_fences_source_and_replica_writes_and_a_stale_source_can_restart() {
-        let source = Store::open_for_test(&temp_db("seed-source-change"), &[3; 32]).unwrap();
-        let replica = Store::open_for_test(&temp_db("seed-replica-fence"), &[4; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-source-change");
+        let source = Store::open_for_test(&source_path, &[3; 32]).unwrap();
+        let (_replica_dir, replica_path) = temp_db("seed-replica-fence");
+        let replica = Store::open_for_test(&replica_path, &[4; 32]).unwrap();
         let workspace = source
             .write(|w| TypedRowId::new(Table::Workspaces, w.insert(Table::Workspaces, obj(json!({"name":"Initial"})))?))
             .unwrap();
@@ -1017,7 +1023,8 @@ mod tests {
 
     #[test]
     fn database_baseline_seeds_input_cells_and_refuses_cached_source_fields() {
-        let source = Store::open_for_test(&temp_db("seed-computed"), &[5; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-computed");
+        let source = Store::open_for_test(&source_path, &[5; 32]).unwrap();
         let (workspace, database, row, edge) = source
             .write(|w| {
                 let insert = |table, fields| TypedRowId::new(table, w.insert(table, fields)?);
@@ -1091,8 +1098,10 @@ mod tests {
 
     #[test]
     fn baseline_inventory_covers_live_and_deleted_rows_and_preserves_empty_database_containers() {
-        let source = Store::open_for_test(&temp_db("seed-source-coverage"), &[3; 32]).unwrap();
-        let replica = Store::open_for_test(&temp_db("seed-replica-coverage"), &[4; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-source-coverage");
+        let source = Store::open_for_test(&source_path, &[3; 32]).unwrap();
+        let (_replica_dir, replica_path) = temp_db("seed-replica-coverage");
+        let replica = Store::open_for_test(&replica_path, &[4; 32]).unwrap();
         let (workspace, omitted, gone, absent, empty) = source
             .write(|w| {
                 let workspace =

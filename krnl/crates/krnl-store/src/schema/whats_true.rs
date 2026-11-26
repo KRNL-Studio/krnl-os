@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn product_migration_keeps_metadata_and_removes_credentials_from_the_journal() {
-        let path = temp_db("product-credential-upgrade");
+        let (_path_dir, path) = temp_db("product-credential-upgrade");
         let key = [64; 32];
         let docs_link = krnl_core::id::new_id(krnl_core::Table::WhatsTrueLinks);
         let single_project = krnl_core::id::new_id(krnl_core::Table::Projects);

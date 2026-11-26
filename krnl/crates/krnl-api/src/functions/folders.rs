@@ -1057,6 +1057,7 @@ pub fn audience(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 #[cfg(test)]
 mod tests {
     use krnl_store::sign_in::{self, Via};
+    use krnl_store::test_support::test_dir;
     use krnl_store::Store;
 
     use super::*;
@@ -1078,11 +1079,9 @@ mod tests {
     /// folders.ts:300 has no test of its own: T4's reportChannel and T5's agent API rely on this order.
     #[test]
     fn a_channel_within_is_the_preferred_then_a_filed_then_general_then_the_first_and_never_wider() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-channel-within-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_dir("krnl-channel-within-");
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-        let app = App::new(Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap(), me, None);
+        let app = App::new(Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap(), me, None);
         let user = put(&app, Table::Users, json!({ "tokenIdentifier": "local|rohit", "name": "Rohit" }));
         let ws = put(&app, Table::Workspaces, json!({ "name": "Studio", "color": "#000", "createdBy": user }));
         let owner = put(
@@ -1138,7 +1137,6 @@ mod tests {
         assert_eq!(within(Some(&quiet), &[Some(&secret)], None), None);
         // No project: the workspace's own channels.
         assert_eq!(within(None, &[None], None), id(&lobby));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The desktop walk (KOB-187) saw a page made in a folder missing from the sidebar until a later refresh.

@@ -235,7 +235,8 @@ mod tests {
 
     #[test]
     fn issue_rank_maintenance_does_not_name_the_restricted_folder() {
-        let store = Store::open_for_test(&temp_db("issue-rank-topics"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("issue-rank-topics");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let (space, project, issue) = store
             .write(|w| {
                 let space = w.insert(Table::Workspaces, Doc::new())?;
@@ -256,7 +257,8 @@ mod tests {
     // TS: hub/server/engine/runtime.ts:191 (VIA).
     #[test]
     fn board_data_without_its_own_workspace_is_scoped_via_the_board() {
-        let store = Store::open_for_test(&temp_db("board-parent-track"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("board-parent-track");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let space = store.write(|w| w.insert(Table::Workspaces, obj(json!({ "name": "Studio" })))).unwrap();
         let board = store.write(|w| w.insert(Table::Boards, obj(json!({ "workspaceId": space })))).unwrap();
         for table in [Table::BoardOps, Table::BoardMedia] {
@@ -272,7 +274,8 @@ mod tests {
     // TS: hub/server/engine/runtime.ts:259 (noteRangeRead, nested keys).
     #[test]
     fn a_nested_field_range_listens_at_the_workspace() {
-        let store = Store::open_for_test(&temp_db("nested-track"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("nested-track");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let space = store.write(|w| w.insert(Table::Workspaces, obj(json!({ "name": "Studio" })))).unwrap();
         let key = store.write(|w| w.insert(Table::ApiKeys, obj(json!({ "workspaceId": space })))).unwrap();
         let (pinned, reads) =
@@ -285,7 +288,8 @@ mod tests {
     // TS: hub/server/engine/runtime.ts:198 (silent). A job still wakes the scheduler.
     #[test]
     fn system_tables_do_not_broadcast_or_create_query_dependencies() {
-        let store = Store::open_for_test(&temp_db("system-track"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("system-track");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         for table in [Table::ScheduledFunctions, Table::Storage] {
             let (id, writes) = store.write_tracked(|w| w.insert(table, Doc::new())).unwrap();
             assert!(writes.is_empty());
@@ -303,7 +307,8 @@ mod tests {
     // TS: hub/server/engine/runtime.ts:208 (quietBoardWrite).
     #[test]
     fn only_live_board_edits_in_the_same_minute_are_silent() {
-        let store = Store::open_for_test(&temp_db("quiet-board-track"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("quiet-board-track");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let (id, created) = store
             .write_tracked(|w| {
                 w.insert(
@@ -324,7 +329,8 @@ mod tests {
     /// A post in a channel wakes that channel's message list and nothing pinned elsewhere.
     #[test]
     fn a_write_wakes_the_reads_it_changes() {
-        let store = Store::open_for_test(&temp_db("track"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("track");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let (ws, a, b) = store
             .write(|w| {
                 let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
@@ -351,7 +357,8 @@ mod tests {
     /// A delete wakes the reads a patch of the same row would, and deleting nothing wakes nothing.
     #[test]
     fn a_delete_wakes_what_a_patch_would() {
-        let store = Store::open_for_test(&temp_db("track-delete"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("track-delete");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let (ws, channel, message) = store
             .write(|w| {
                 let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
@@ -376,7 +383,8 @@ mod tests {
     /// row's id, and only a change of what a view shows of a database is a schema change. TS: runtime.ts:248, :288
     #[test]
     fn database_reads_and_writes_are_pinned_to_their_ids() {
-        let store = Store::open_for_test(&temp_db("track-databases"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("track-databases");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let (db, row) = store
             .write(|w| {
                 let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
@@ -422,7 +430,8 @@ mod tests {
     /// A row that names no database is announced under "undefined", as JavaScript writes `${d.databaseId}`.
     #[test]
     fn a_row_without_a_database_is_announced_under_undefined() {
-        let store = Store::open_for_test(&temp_db("track-row-undefined"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("track-row-undefined");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let (_, wrote) = store
             .write_tracked(|w| {
                 let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
@@ -436,7 +445,8 @@ mod tests {
     /// own readers, and writes nothing. TS: runtime.ts:1664 announceDatabaseRows
     #[test]
     fn announcing_a_row_wakes_its_database_and_its_readers() {
-        let store = Store::open_for_test(&temp_db("track-announce"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("track-announce");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let (db, row) = store
             .write(|w| {
                 let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;

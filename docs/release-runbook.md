@@ -45,6 +45,32 @@ The health commit must match the chosen hosted deployment. The kit signature and
 
 Open **Actions → Desktop release → Run workflow → main** and **Actions → krnld release → Run workflow → main**. These branch runs build and check the packages. The desktop Mac signing job should sign and notarise when its credentials are present. Publication and release-key signing run on the tag push.
 
+### Mac runner
+
+The Mac jobs use the repository runner `krnl-mac` for release tags and manual rehearsals. Keep the Mac awake and Rohit logged in while the jobs run. Intel builds use the x86-64 Rust target and checks run under Rosetta. Signing uses a temporary keychain. The runner checks the DMG and both slices of the app. It skips launches and updater tests because installed apps use the login keychain. Run those checks on a disposable Mac or VM.
+
+A workflow in any branch can target this runner, which we accept because the repository is private and only Rohit, his cofounder and trusted agents that already run code on this Mac can push. Restrict access with a [runner group limited to trusted workflow refs](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) if the plan allows it.
+
+Use absolute paths to the runner's `rustup` and `cargo` directories for `RUSTUP_HOME` and `CARGO_HOME` in `~/actions-runner-krnl/.env`. Restart the service after editing that file. When the pinned Rust version changes and the runner is idle, list its toolchains with `rustup toolchain list` and uninstall versions that queued releases no longer need with `rustup toolchain uninstall <old-toolchain>`. Set both runner home variables for these commands.
+
+From Rohit's Mac account, start, check or stop the LaunchAgent with the matching command.
+
+```sh
+cd ~/actions-runner-krnl
+./svc.sh start
+./svc.sh status
+./svc.sh stop
+```
+
+To remove the runner, stop it first and run these commands from the same directory. Check that `krnl-mac` disappears under **Settings → Actions → Runners** before removing the local directory.
+
+```sh
+./svc.sh uninstall
+./config.sh remove --token "$(gh api -X POST repos/KRNL-Studio/krnl-os/actions/runners/remove-token --jq .token)"
+```
+
+### Check the rehearsal
+
 ```sh
 gh run list --repo "$source_repo" --workflow krnl-release.yml --event workflow_dispatch --commit "$release_sha"
 gh run list --repo "$source_repo" --workflow krnld-release.yml --event workflow_dispatch --commit "$release_sha"
@@ -54,7 +80,14 @@ gh run download "$desktop_run" --repo "$source_repo" -n mac-packages-signed -D "
 gh run download "$desktop_run" --repo "$source_repo" -n linux-packages -D "$test_dir/linux"
 ```
 
-Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, the two Mac opens, all Linux installs/opens and both fixture update jobs. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If artifact upload reports a storage quota, check organisation **Billing and licensing → Usage**, free or raise Actions storage and wait for recalculation before retrying. If the repo or inputs change, rehearse the new candidate.
+Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, both Mac package checks, all Linux installs and opens, and the Linux fixture update job. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If artifact upload reports a storage quota, check organisation **Billing and licensing → Usage**, free or raise Actions storage and wait for recalculation before retrying. If the repo or inputs change, rehearse the new candidate.
+
+Before tagging, download the Mac updater fixture and run it from the source checkout on a disposable test Mac or VM with a clean login keychain. Do this before the first launch of the signed app.
+
+```sh
+gh run download "$desktop_run" --repo "$source_repo" -n update-test-mac -D "$test_dir/update-test-mac"
+CI=true UPDATE_TEST_CI_MAC=1 krnl/tools/update-test.sh run "$test_dir/update-test-mac"
+```
 
 ### Signed Mac checklist
 
@@ -79,6 +112,13 @@ open -na "$app" --args --db "$test_dir/krnl.db" --windows 2
 
 Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `0.1.0` and `arm64` plus `x86_64`. Mark each item with the run ID and Mac/OS used.
 
+Quit the native instance before launching the Intel slice on Apple silicon with Rosetta.
+
+```sh
+arch -x86_64 "$app/Contents/MacOS/$exe" --db "$test_dir/krnl-intel.db" --windows 2
+```
+
+- [ ] **Mac updater fixture.** Run the fixture command above on a disposable Mac or VM before opening the signed app. Confirm it refuses the replayed, unversioned and wrong-key updates, then installs the valid update and relaunches on the new version. Record the fixture result even if the Actions job is green.
 - [ ] **Settings.** In the focused window choose **KRNL OS → Settings…**. Return to the workspace and press **Cmd+comma**. Both open Settings in the focused window.
 - [ ] **Title bars.** With two windows open, switch **Settings → Appearance** between Light and Dark. Focus and drag each by its title bar in both modes. Check text contrast, traffic lights, no overlapping controls and independent movement.
 - [ ] **GitHub sign-in.** As a workspace owner or admin, open a project's **GitHub** dialog and choose **Sign in to GitHub**. Check that the message gives the verification address and code. Use **Open GitHub**, approve with a test account and confirm the app shows the right account and asks to use it. Choose **Use this account** and check the signed-in message. Keep codes out of screenshots.
@@ -86,7 +126,7 @@ Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `
 - [ ] **Restore last page.** Open a specific project page, note its title, then quit with **Cmd+Q**. Reopen the same app and database with `open -na "$app" --args --db "$test_dir/krnl.db"`. The window returns to that page.
 - [ ] **Mac picker and export.** Attach a uniquely named small text file with known contents to a message in the test workspace. Use the Mac file picker to select it, send the message and open the attachment. As an admin choose **Settings → Export workspace**. Use `unzip -l <export.zip>` and extract the entry to compare its bytes to the picked file. Expect the file and its original contents in the ZIP.
 
-For a failed item, record the step, build SHA, run ID and visible error. Keep the tags off the remote until the six items and the package checks pass.
+For a failed item, record the step, build SHA, run ID and visible error. Keep the tags off the remote until every checklist item and the package checks pass.
 
 ## 4. Retire any stale source tags ahead of the release push
 
@@ -143,7 +183,7 @@ for feed in app krnld; do
 done
 ```
 
-Expect `app-v0.1.0` as latest, two public releases and both feeds at `0.1.0`. Expect the Mac DMG and app archive, the Linux packages, the four krnld archives, their update signatures and the respective manifest. The live AppImage and Mac app jobs must update their fixture from `0.0.1` and relaunch on `0.1.0`. Prepare a disposable runner with an older test binary that pins the production feed and key, since this is the first public release. Use `krnld update --check` to see the offer and `krnld update` while idle to exercise verification and installation. Confirm `krnld version` says `krnld 0.1.0`. The hosted Node kit does not install the Rust runner; its separate smoke check is in step 2.
+Expect `app-v0.1.0` as latest, two public releases and both feeds at `0.1.0`. Expect the Mac DMG and app archive, the Linux packages, the four krnld archives, their update signatures and the respective manifest. The live AppImage job must update its fixture from `0.0.1` and relaunch on `0.1.0`. On a disposable Mac or VM with a clean login keychain, download `update-live-mac` from the tag run and verify the Mac update with `CI=true UPDATE_TEST_CI_MAC=1 krnl/tools/update-test.sh live "$test_dir/update-live-mac" "$version"`. Prepare a disposable runner with an older test binary that pins the production feed and key, since this is the first public release. Use `krnld update --check` to see the offer and `krnld update` while idle to exercise verification and installation. Confirm `krnld version` says `krnld 0.1.0`. The hosted Node kit does not install the Rust runner; its separate smoke check is in step 2.
 
 If a feed or asset still serves an older version, allow the publisher's ten-minute readback to finish. Check its log before retrying. If an already-offered artifact fails the live update or the signed app checks, withdraw the affected release.
 

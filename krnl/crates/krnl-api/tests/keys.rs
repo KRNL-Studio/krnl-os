@@ -5,6 +5,7 @@
 //! which has no RPC, and is ported with `keyFor`, `readOnly` and `agentKey` in
 //! src/functions/keys/tests.rs.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::Arc;
 
 use krnl_api::{App, Identity};
@@ -12,17 +13,15 @@ use krnl_core::Table;
 use krnl_store::Store;
 use serde_json::{json, Value};
 
-fn open(name: &str) -> Arc<App> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-keys-test-{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[8u8; 32]).unwrap();
+fn open(name: &str) -> (TempDir, Arc<App>) {
+    let dir = test_dir(&format!("krnl-keys-test-{name}-"));
+    let store = Store::open(&dir.path().join("krnl.db"), &[8u8; 32]).unwrap();
     let me = Identity {
         token_identifier: "local|owner".into(),
         name: "Verify Owner".into(),
         email: "owner@example.com".into(),
     };
-    Arc::new(App::new(store, me, None))
+    (dir, Arc::new(App::new(store, me, None)))
 }
 
 async fn call(app: &Arc<App>, kind: &str, path: &str, args: Value) -> Value {
@@ -84,15 +83,16 @@ struct World {
     app: Arc<App>,
     ws: String,
     me: String,
+    _dir: TempDir,
 }
 
 /// As the UI starts: the person and their workspace, where they are its owner.
 async fn world(name: &str) -> World {
-    let app = open(name);
+    let (dir, app) = open(name);
     mutation(&app, "users:ensure", json!({})).await;
     let ws = text(&mutation(&app, "workspaces:create", json!({ "name": "Studio" })).await);
     let me = text(&query(&app, "workspaces:get", json!({ "workspaceId": ws })).await["me"]["_id"]);
-    World { app, ws, me }
+    World { app, ws, me, _dir: dir }
 }
 
 impl World {
@@ -122,6 +122,7 @@ fn perms(level: &str) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_key_is_shown_once_and_listed_by_its_hint() {
     let w = world("create").await;
+    assert!(w.app.store.path().is_file());
     let (id, key) = w.make("  MacBook  ").await;
     assert!(key.starts_with("atlas_") && key.len() == 49, "{key}");
     let stored = row(&w.app, Table::ApiKeys, &id);

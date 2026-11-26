@@ -534,6 +534,7 @@ fn trust_proxy(args: &[String]) -> Result<Option<TrustProxy>> {
 mod tests {
     use super::*;
     use krnl_api::hosted::ProxyHeader;
+    use krnl_store::test_support::test_dir;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -623,15 +624,13 @@ mod tests {
 
     #[test]
     fn a_core_whose_import_was_cut_short_does_not_open_its_database() {
-        let dir = std::env::temp_dir().join(format!("krnl-serve-interrupted-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("krnl.db");
+        let dir = test_dir("krnl-serve-interrupted-");
+        let db = dir.path().join("krnl.db");
         krnl_api::snapshot::check_interrupted(&db).unwrap();
         std::fs::write(krnl_api::snapshot::import_sentinel(&db), br#"{"rollback":"/data/krnl.db.replaced-1-ab"}"#)
             .unwrap();
         let err = krnl_api::snapshot::check_interrupted(&db).unwrap_err().to_string();
         assert!(err.contains("interrupted") && err.contains("/data/krnl.db.replaced-1-ab"), "{err}");
         assert!(!db.exists(), "an empty database was made in its place");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

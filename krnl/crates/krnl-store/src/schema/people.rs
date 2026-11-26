@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn existing_grants_gain_the_workspace_index_without_rewriting_rows() {
-        let path = temp_db("people-grants-upgrade");
+        let (_path_dir, path) = temp_db("people-grants-upgrade");
         let key = [71u8; 32];
         let before;
         let name = "people/002-grants-workspace-project-index";
@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn old_members_gain_the_kind_index_without_rewriting_rows_or_migrations() {
-        let path = temp_db("people-kind-upgrade");
+        let (_path_dir, path) = temp_db("people-kind-upgrade");
         let key = [29u8; 32];
         let before;
         {
@@ -206,7 +206,7 @@ mod user_workspace_tests {
     /// Existing migration timestamps and member bodies must survive the index addition and reopen.
     #[test]
     fn named_upgrade_indexes_raw_members_without_changing_rows_or_migration_timestamps() {
-        let path = temp_db("people-user-workspace-upgrade");
+        let (_path_dir, path) = temp_db("people-user-workspace-upgrade");
         let key = [23u8; 32];
         let old_at = 1234.5;
         let rows = [

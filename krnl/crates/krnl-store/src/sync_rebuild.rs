@@ -248,9 +248,10 @@ mod tests {
         let cut = BTreeMap::from([([7; 32], BatchEligibilityV2::Excluded), ([8; 32], BatchEligibilityV2::Excluded)]);
 
         let key = [2; 32];
-        let path = temp_db("sync-repair-late");
+        let (_path_dir, path) = temp_db("sync-repair-late");
         let late = Store::open_for_test(&path, &key).unwrap();
-        let early = Store::open_for_test(&temp_db("sync-repair-early"), &key).unwrap();
+        let (_early_dir, early_path) = temp_db("sync-repair-early");
+        let early = Store::open_for_test(&early_path, &key).unwrap();
         for store in [&late, &early] {
             store
                 .write(|w| {
@@ -350,7 +351,8 @@ mod tests {
         second.origin = RowOrigin::Created { device: [2; 32], transaction: second.transaction };
         let tombstone = edit(&second, 3, vec![Change::Delete]);
         for reversed in [false, true] {
-            let store = Store::open_for_test(&temp_db("sync-repair-origin"), &[2; 32]).unwrap();
+            let (_store_dir, store_path) = temp_db("sync-repair-origin");
+            let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
             let mut tail = [(2, &second), (3, &tombstone)];
             if reversed {
                 tail.reverse();
@@ -383,9 +385,12 @@ mod tests {
         let workspace = row(Table::Workspaces);
         let kept = row(Table::Issues);
         let origin = ImportOrigin { archive_sha256: [9; 32], importer_plan: 1 };
-        let peer = Store::open_for_test(&temp_db("repair-promoted-peer"), &[2; 32]).unwrap();
-        let target = Store::open_for_test(&temp_db("repair-promoted-target"), &[2; 32]).unwrap();
-        let clean = Store::open_for_test(&temp_db("repair-promoted-clean"), &[2; 32]).unwrap();
+        let (_peer_dir, peer_path) = temp_db("repair-promoted-peer");
+        let peer = Store::open_for_test(&peer_path, &[2; 32]).unwrap();
+        let (_target_dir, target_path) = temp_db("repair-promoted-target");
+        let target = Store::open_for_test(&target_path, &[2; 32]).unwrap();
+        let (_clean_dir, clean_path) = temp_db("repair-promoted-clean");
+        let clean = Store::open_for_test(&clean_path, &[2; 32]).unwrap();
         let promote = |w: &Write| {
             w.insert_moved_with_origin(
                 kept.table(),
