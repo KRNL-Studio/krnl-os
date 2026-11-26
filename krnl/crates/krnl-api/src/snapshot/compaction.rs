@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     available_bytes, check, check_compaction_space, check_interrupted, dir_of, file_sha256, fsync_file,
-    import_sentinel, name_replacement, open_keyed, read_write, remove_if_there, sibling, sync_dir,
+    import_sentinel, name_replacement, open_keyed, remove_if_there, sibling, sync_dir,
 };
 
 const PROTOCOL: &str = "krnl-compaction-v1";
@@ -32,6 +32,7 @@ pub(crate) struct Stage {
     partial: PathBuf,
     rollback: PathBuf,
     note_tmp: PathBuf,
+    committed: PathBuf,
     sentinel: PathBuf,
     can_reap: bool,
 }
@@ -46,6 +47,7 @@ impl Stage {
             partial: dir.join("rollback.tmp"),
             rollback: dir.join("rollback.db"),
             note_tmp: dir.join("note.tmp"),
+            committed: dir.join("committed"),
             sentinel: import_sentinel(db),
             dir,
             can_reap: false,
@@ -56,8 +58,9 @@ impl Stage {
                 anyhow::bail!("the compaction marker changed while it was read");
             };
             ensure!(stage.owned()?, "the interrupted compaction has no owned staging directory");
-            // Authenticate the workspace before finishing any recovery.
-            drop(open_keyed(db, key, read_write())?);
+            // Authenticate the file recovery will keep, even if the replacement was damaged.
+            let source = stage.recovery_source(&note)?;
+            drop(open_keyed(source, key, krnl_store::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?);
             stage.recover(&note, lock)?;
         } else {
             check_interrupted(db)?;
@@ -157,6 +160,11 @@ impl Stage {
         match Store::try_open_compacted(lock, key) {
             Ok(store) => {
                 let lock = store.into_lock();
+                fsync_file(&self.db)?;
+                let marker = fs::OpenOptions::new().write(true).create_new(true).open(&self.committed)?;
+                marker.sync_all()?;
+                sync_dir(&self.dir)?;
+                cut("commit-durable");
                 self.remove_marker()?;
                 self.can_reap = true;
                 Ok(lock)
@@ -181,13 +189,30 @@ impl Stage {
             .filter(|note| note.kind == PROTOCOL && note.rollback == self.rollback))
     }
 
-    fn recover(&self, note: &Note, lock: &mut DbLock) -> Result<()> {
+    fn recovery_source(&self, note: &Note) -> Result<&Path> {
         let live = DatabaseFileId::read(&self.db)?;
+        if self.committed.try_exists()? {
+            ensure!(
+                self.committed.symlink_metadata()?.is_file() && live.index == note.after,
+                "the committed compaction database changed"
+            );
+            return Ok(&self.db);
+        }
         if live.index == note.after {
             require_single_database_link(&self.db)?;
             ensure!(self.rollback.symlink_metadata()?.is_file(), "the compaction rollback is not a regular file");
             let backup = DatabaseFileId::read(&self.rollback)?;
             ensure!(backup.volume == live.volume && backup.index == note.backup, "the compaction rollback changed");
+            Ok(&self.rollback)
+        } else {
+            // Either the first rename never happened, or a previous recovery already put it back.
+            ensure!(live.index == note.before || live.index == note.backup, "the workspace changed during compaction");
+            Ok(&self.db)
+        }
+    }
+
+    fn recover(&self, note: &Note, lock: &mut DbLock) -> Result<()> {
+        if self.recovery_source(note)? == self.rollback {
             for suffix in ["-wal", "-shm", "-journal"] {
                 remove_if_there(&sibling(&self.db, suffix))?;
             }
@@ -198,8 +223,6 @@ impl Stage {
             cut("rollback-rename");
             lock.protect_replacement()?;
         } else {
-            // Either the first rename never happened, or a previous recovery already put it back.
-            ensure!(live.index == note.before || live.index == note.backup, "the workspace changed during compaction");
             sync_dir(&self.dir)?;
             sync_dir(&dir_of(&self.db))?;
         }
@@ -243,10 +266,12 @@ impl Stage {
     }
 
     fn clear_files(&self) -> Result<()> {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            remove_if_there(&sibling(&self.file, suffix))?;
+        for file in [&self.file, &self.rollback] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                remove_if_there(&sibling(file, suffix))?;
+            }
         }
-        for path in [&self.partial, &self.rollback, &self.note_tmp] {
+        for path in [&self.partial, &self.note_tmp, &self.committed] {
             remove_if_there(path)?;
         }
         sync_dir(&self.dir)

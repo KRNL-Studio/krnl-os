@@ -368,6 +368,7 @@ mod tests {
             "replacement-durable",
             "rollback-named",
             "rollback-rename",
+            "commit-durable",
             "marker-unlinked",
         ] {
             let dir = test_dir("vacuum-crash-");
@@ -384,6 +385,10 @@ mod tests {
             }
             #[cfg(not(unix))]
             assert_eq!(status.code(), Some(77), "{point}: {status}");
+            if point == "replacement-durable" {
+                // Recovery must be able to authenticate the rollback if the installed copy cannot open.
+                fs::write(&db, b"damaged replacement").unwrap();
+            }
             vacuum_workspace(&db, &key).unwrap_or_else(|err| panic!("{point}: {err:#}"));
             assert!(!snapshot::import_sentinel(&db).exists(), "{point}");
             assert!(!snapshot::sibling(&db, ".krnl-compacting").exists(), "{point}");
