@@ -44,6 +44,15 @@ class RunnerCostTests(unittest.TestCase):
     def test_allows_shared_linux_runner(self):
         self.assertEqual(validate("pr.yml", workflow(LINUX.replace("krnl-2604", "krnl-linux"))), [])
 
+    def test_self_hosted_mac_requires_a_release_gate_and_timeout(self):
+        runner = "[self-hosted, macOS, ARM64, krnl-mac]"
+        gate = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')"
+        extra = f"    timeout-minutes: 60\n    if: {gate}\n"
+        self.assertEqual(validate("krnl-release.yml", workflow(runner, extra=extra)), [])
+        self.assertTrue(validate("krnl-ci.yml", workflow(runner, extra=extra)))
+        self.assertTrue(validate("krnl-release.yml", workflow(runner, extra="    timeout-minutes: 60\n")))
+        self.assertTrue(validate("krnl-release.yml", workflow(runner, extra=f"    if: {gate}\n")))
+
 
 if __name__ == "__main__":
     unittest.main()
