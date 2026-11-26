@@ -1,7 +1,7 @@
 # KRNL OS on Fly.io
 
 The hosted pilot at `next.os.krnl.studio` is `krnl-serve` on Fly.io: one machine in `sin` (Singapore; Fly no longer offers Mumbai), its
-database on a Fly volume, stored files and hourly encrypted backups in Cloudflare R2. The legacy
+database on a Fly volume, stored files and encrypted backups in Cloudflare R2. The legacy
 Vercel app at `os.krnl.studio` keeps running until the cutover.
 
 What is in the repository:
@@ -185,11 +185,13 @@ of the first deploy (`KRNL_RESTORE=1`). Delete `/secure/move*` once the Fly mach
 
 ## Backups to R2
 
-With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, every hour the core makes a
-`VACUUM INTO` copy of the database, still encrypted with `KRNL_DB_KEY_HEX`, uploads it under
-`<KRNL_S3_PREFIX>/backups/`, reads it back to check its hash, and only then writes its marker. The
-newest 24 verified ones are kept (`KRNL_BACKUP_RETAIN`). A file deleted in the app keeps its object
-in R2 for as long as a kept backup still names it. Code: `krnl/crates/krnl-api/src/backup.rs`.
+With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, the core checks for changes every
+hour. It makes a backup if data has changed, on the first tick after a restart, or when the last
+verified backup is at least 24 hours old. It verifies the encrypted `VACUUM INTO` copy locally,
+uploads it under `<KRNL_S3_PREFIX>/backups/`, and checks the uploaded size before writing the
+verification marker. The newest 24 verified backups are kept (`KRNL_BACKUP_RETAIN`). A file
+deleted in the app keeps its object in R2 for as long as a kept backup still names it. See
+[backup.rs](../krnl/crates/krnl-api/src/backup.rs).
 
 R2 needs nothing special. The client signs with SigV4 for region `auto`, addresses the bucket path
 style (`https://<account>.r2.cloudflarestorage.com/<bucket>/<key>`), signs each payload's SHA-256,
@@ -204,7 +206,8 @@ environment and `KRNL_BLOB_BACKEND=s3`:
 krnl-serve backup list   # verified backups' keys, newest first
 ```
 
-`fly logs` shows one `[backup] BackupInfo {...}` line an hour. A failed backup logs
+`fly logs` shows a `[backup] BackupInfo {...}` line for each completed backup. A skipped tick logs
+`[backup] skipped an unchanged database` at debug level. A failed backup logs
 `[backup] the backup failed` and is tried again on the next tick.
 
 ## Restore drill
