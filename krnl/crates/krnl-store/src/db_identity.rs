@@ -49,7 +49,15 @@ impl IdentityLock {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let file = OpenOptions::new().read(true).write(true).create_new(before.is_none()).open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(before.is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Match SQLCipher's creation mode. The process umask still applies.
+            options.mode(0o644);
+        }
+        let file = options.open(path)?;
         let (id, _) = info(&file)?;
         ensure!(before.is_none_or(|expected| expected == id), "{} changed while it was locked", path.display());
         match lock(&file) {
@@ -159,5 +167,35 @@ fn lock(file: &File) -> io::Result<bool> {
         Ok(false)
     } else {
         Err(error)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn database_creation_matches_sqlcipher_under_group_writable_umask() {
+        const CHILD: &str = "KRNL_TEST_DB_CREATION_MODE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("sh")
+                .args(["-c", r#"umask 0002; exec "$@""#, "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "db_identity::tests::database_creation_matches_sqlcipher_under_group_writable_umask"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = crate::test_support::test_dir("db-mode-");
+        let sqlite = dir.path().join("sqlite.db");
+        let workspace = dir.path().join("workspace.db");
+        drop(crate::connect(&sqlite, &[3; 32]).unwrap());
+        drop(crate::Store::open(&workspace, &[3; 32]).unwrap());
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&sqlite), 0o644);
+        assert_eq!(mode(&workspace), mode(&sqlite));
     }
 }
