@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 use crate::{json_answer, App};
 
 mod ops;
-pub use ops::{prune_workspace_ops, vacuum_workspace};
+pub use ops::{confirm_workspace_single_writer, prune_workspace_ops, vacuum_workspace};
 
 // ----- CORS -----
 

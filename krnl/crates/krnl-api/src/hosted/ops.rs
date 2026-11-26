@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use std::fs;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,7 +45,7 @@ fn backfill_chunk(store: &Store, read_only: bool) -> Result<Option<bool>> {
         return Ok(None);
     }
     // The pending check's read transaction has ended. Pause while a copy pins the WAL.
-    let Some(_copy_guard) = snapshot::try_copy_lock(store.path(), true)? else { return Ok(None) };
+    let Some(_copy_guard) = snapshot::try_backfill_lock(store.path())? else { return Ok(None) };
     store.backfill_legacy_history_batch().map(Some)
 }
 
@@ -112,7 +112,7 @@ fn temporary_storage_error(err: &anyhow::Error) -> bool {
 }
 
 /// Both offline commands use the same lock and check the original and resolved marker names.
-fn lock_offline(db: &Path) -> Result<(PathBuf, DbLock, File)> {
+fn lock_offline(db: &Path) -> Result<(PathBuf, DbLock, snapshot::CopyLock)> {
     let lock = DbLock::take(db)?;
     let resolved = lock.path().to_owned();
     ensure!(
@@ -122,6 +122,14 @@ fn lock_offline(db: &Path) -> Result<(PathBuf, DbLock, File)> {
     ensure!(!krnl_keys::database_is_new(&resolved)?, "no workspace database at {}", resolved.display());
     let copies = snapshot::copy_lock(&resolved, true)?;
     Ok((resolved, lock, copies))
+}
+
+/// Record the operator's confirmation before a legacy workspace can stop recording.
+pub fn confirm_workspace_single_writer(db: &Path, key: &[u8; 32]) -> Result<()> {
+    let (db, lock, _copies) = lock_offline(db)?;
+    lock.check_interrupted()?;
+    krnl_store::require_single_database_link(&db)?;
+    Store::confirm_hosted_single_writer(lock, &db, key)
 }
 
 /// Prune in committed transactions while the process lock excludes other workspace openers.
@@ -427,6 +435,100 @@ mod tests {
     }
 
     #[test]
+    fn prune_requires_a_pure_hosted_history_and_a_valid_cursor() {
+        use krnl_core::Table;
+
+        for (case, refusal) in [
+            ("hosted", None),
+            ("desktop", Some("opened locally")),
+            ("reused-sequence", Some("below the backfill cursor")),
+        ] {
+            let dir = test_dir("prune-mode-");
+            let db = dir.path().join("workspace.db");
+            let key = [6; 32];
+            let legacy = Store::open(&db, &key).unwrap();
+            for _ in 0..4 {
+                legacy.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+            }
+            drop(legacy);
+            confirm_workspace_single_writer(&db, &key).unwrap();
+            assert!(prune_workspace_ops(&db, &key, true).unwrap_err().to_string().contains("compact mode"));
+            let hosted = || Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key, true).unwrap();
+            drop(hosted());
+            assert_eq!(prune_workspace_ops(&db, &key, true).unwrap(), 4);
+
+            let deleted = if case == "desktop" {
+                let store = Store::open(&db, &key).unwrap();
+                let id = store
+                    .write(|w| {
+                        let id = w.insert(Table::Issues, Default::default())?;
+                        w.delete(Table::Issues, &id)?;
+                        Ok(id)
+                    })
+                    .unwrap();
+                assert!(store.read(|r| r.tombstoned(&id)).unwrap());
+                Some(id)
+            } else {
+                if case == "reused-sequence" {
+                    // A pre-fix journal could start at sequence one after a complete prune.
+                    let store = hosted();
+                    store
+                        .write(|w| {
+                            w.conn().execute(
+                                "insert into ops values (1, 'fixture', ?1, 'deleted', '_deleted', 'true')",
+                                [Table::Issues.number()],
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                None
+            };
+
+            let store = hosted();
+            let before = store.retained_ops_for_test(0, 20).unwrap();
+            drop(store);
+            let next = prune_workspace_ops(&db, &key, true);
+            if let Some(message) = refusal {
+                let error = next.unwrap_err();
+                assert!(error.to_string().contains(message), "{case}: {error:#}");
+            } else {
+                assert_eq!(next.unwrap(), 0);
+            }
+            let store = hosted();
+            assert_eq!(store.retained_ops_for_test(0, 20).unwrap(), before);
+            if let Some(id) = deleted {
+                assert!(store.records_legacy_ops());
+                assert!(store.read(|r| r.tombstoned(&id)).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn an_export_arriving_mid_backfill_waits_and_completes() {
+        let dir = test_dir("copy-mid-backfill-");
+        let db = dir.path().join("workspace.db");
+        let bundle = dir.path().join("snapshot.krnl");
+        let key = [6; 32];
+        let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key, true).unwrap();
+        let chunk = snapshot::try_backfill_lock(store.path()).unwrap().unwrap();
+        let (ready, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let export = scope.spawn(|| {
+                snapshot::COPY_WAITING_FOR_BACKFILL.with(|signal| signal.set(Some(ready)));
+                snapshot::export(&db, &key, &bundle, Default::default())
+            });
+            let reached = wait.recv_timeout(Duration::from_secs(10));
+            let offline_refused = snapshot::copy_lock(store.path(), true).is_err();
+            drop(chunk);
+            reached.unwrap();
+            assert!(offline_refused);
+            export.join().unwrap().unwrap();
+        });
+        assert!(bundle.is_file());
+    }
+
+    #[test]
     fn backfill_releases_read_transactions_and_waits_for_snapshot_copies() {
         let dir = test_dir("hosted-backfill-copy-");
         let db = dir.path().join("workspace.db");
@@ -434,6 +536,7 @@ mod tests {
         let store = Store::open_with_legacy_ops(&db, &key).unwrap();
         store.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
         drop(store);
+        confirm_workspace_single_writer(&db, &key).unwrap();
         let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key, true).unwrap();
         let copy = snapshot::copy_lock(&db, false).unwrap();
         assert!(store.legacy_history_pending().unwrap());

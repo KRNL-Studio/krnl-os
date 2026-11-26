@@ -1,4 +1,13 @@
 //! The facts that live product features still need from the retired v1 journal.
+//!
+//! Invariants
+//!
+//! Existing unclassified workspaces keep recording. Known peer attachments block hosted opens.
+//! Prune requires stopped hosted operation, committed backfill, and no intervening local open.
+//! A nonempty journal whose highest sequence is below the saved cursor blocks prune.
+//! Backfill and prune preserve the row, tombstone, import and clock facts used by live readers.
+//! File creation respects the ordinary opener's permission ceiling. Online copies can wait for a
+//! backfill chunk, and offline replacement keeps a verified rollback until it commits.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -42,17 +51,29 @@ pub(crate) fn remember_clock(conn: &Connection, hlc: Hlc) -> Result<()> {
 /// The optional sync tables are installed by the sync APIs. The journal and origins tables
 /// are in the base schema, so their contents, not their existence, identify a replica.
 pub(crate) fn has_sync_enrollment(conn: &Connection, path: &Path) -> Result<bool> {
+    if has_peer_attachment(conn, path)? {
+        return Ok(true);
+    }
     let enrolled: bool = conn
         .prepare_cached(
-            "select exists(select 1 from meta where key in ('sync_capture_v2', 'sync_profile_attached')
+            "select exists(select 1 from meta where key = 'sync_capture_v2'
                  union all select 1 from migrations where name >= 'sync/' and name < 'sync0'
                  union all select 1 from sync_journal_v2
                  union all select 1 from sync_origins_v2)",
         )?
         .query_row([], |r| r.get(0))?;
-    if enrolled {
+    Ok(enrolled)
+}
+
+/// Check attachment before migrations or any other writable SQLCipher open.
+pub(crate) fn has_peer_attachment(conn: &Connection, path: &Path) -> Result<bool> {
+    if metadata_flag(conn, "sync_profile_attached")? {
         return Ok(true);
     }
+    has_sibling_peer(path)
+}
+
+pub(crate) fn has_sibling_peer(path: &Path) -> Result<bool> {
     let peer_db = path.with_file_name("sync.db");
     if path == peer_db {
         return Ok(false);
@@ -65,21 +86,51 @@ pub(crate) fn has_sync_enrollment(conn: &Connection, path: &Path) -> Result<bool
     }
 }
 
-pub(crate) fn is_hosted_compact(conn: &Connection) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("select exists(select 1 from meta where key = 'hosted_compact_journal' and value = '1')")?
-        .query_row([], |r| r.get(0))?)
+fn metadata_flag(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn.prepare_cached("select exists(select 1 from meta where key = ?1)")?.query_row([key], |r| r.get(0))?)
 }
 
-pub(crate) fn set_hosted_compact(conn: &Connection, compact: bool) -> Result<()> {
-    conn.execute(
-        if compact {
-            "insert or ignore into meta values ('hosted_compact_journal', '1')"
-        } else {
-            "delete from meta where key = 'hosted_compact_journal'"
-        },
-        [],
-    )?;
+fn hosted_confirmed(conn: &Connection) -> Result<bool> {
+    metadata_flag(conn, "hosted_single_writer_confirmed")
+}
+
+pub(crate) fn enable_hosted_compaction(conn: &Connection) -> Result<bool> {
+    if !hosted_confirmed(conn)? || hosted_reopened_locally(conn)? {
+        return Ok(false);
+    }
+    conn.execute("insert or ignore into meta values ('hosted_compact_journal', '1')", [])?;
+    Ok(true)
+}
+
+pub(crate) fn hosted_reopened_locally(conn: &Connection) -> Result<bool> {
+    metadata_flag(conn, "hosted_journal_opened_locally")
+}
+
+pub(crate) fn note_local_journal_open(conn: &Connection) -> Result<()> {
+    if hosted_confirmed(conn)? || metadata_flag(conn, "hosted_compact_journal")? || legacy_history_incomplete(conn)? {
+        conn.execute("insert or ignore into meta values ('hosted_journal_opened_locally', '1')", [])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn confirm_hosted_journal(conn: &Connection, path: &Path) -> Result<()> {
+    ensure!(!hosted_reopened_locally(conn)?, "the hosted journal was opened locally");
+    ensure!(!has_sync_enrollment(conn, path)?, "sync enrollment needs the full journal");
+    conn.execute("insert or ignore into meta values ('hosted_single_writer_confirmed', '1')", [])?;
+    Ok(())
+}
+
+pub(crate) fn check_prune_eligibility(conn: &Connection, path: &Path) -> Result<()> {
+    ensure!(!hosted_reopened_locally(conn)?, "prune-ops refuses a hosted journal that was opened locally");
+    ensure!(
+        hosted_confirmed(conn)? && metadata_flag(conn, "hosted_compact_journal")?,
+        "prune-ops requires a confirmed hosted single-writer workspace that has opened in compact mode"
+    );
+    ensure!(!has_sync_enrollment(conn, path)?, "sync enrollment needs the full journal");
+    let cursor = backfill_cursor(conn)?;
+    let max: Option<i64> = conn.prepare_cached("select max(seq) from ops")?.query_row([], |row| row.get(0))?;
+    // An empty journal is normal after pruning. Rows below the cursor imply sequence reuse.
+    ensure!(max.is_none_or(|seq| seq >= cursor), "prune-ops refuses legacy sequences below the backfill cursor");
     Ok(())
 }
 
@@ -416,7 +467,8 @@ impl Store {
         ensure!(!self.read(|r| has_sync_enrollment(r.conn(), self.path()))?, "sync enrollment needs the full journal");
         let conn = self.writer.get_mut().unwrap();
         backfill_legacy_history(conn)?;
-        set_hosted_compact(conn, true)?;
+        confirm_hosted_journal(conn, self._lock.path())?;
+        ensure!(enable_hosted_compaction(conn)?, "test workspace cannot use compact mode");
         self.record_legacy_ops = false;
         Ok(())
     }
@@ -443,11 +495,7 @@ impl Store {
         self.write(|w| {
             w.ensure_baseline_writable_v2()?;
             ensure!(!self.records_legacy_ops(), "the workspace is still recording the full legacy log");
-            ensure!(
-                is_hosted_compact(w.conn())?,
-                "prune-ops requires a workspace previously opened in hosted compact mode"
-            );
-            ensure!(!has_sync_enrollment(w.conn(), self.path())?, "sync enrollment needs the full journal");
+            check_prune_eligibility(w.conn(), self.path())?;
             ensure!(confirm_single_writer, "confirm this workspace has never used a sync profile before pruning");
             ensure!(!backfill_pending(w.conn())?, "legacy history backfill is still running");
             let mut select = w.conn.prepare_cached("select seq, octet_length(value) from ops order by seq limit ?1")?;
@@ -629,7 +677,14 @@ mod tests {
     }
 
     fn open_compact(path: &Path, key: &[u8; 32]) -> Store {
-        let store = Store::open_for_serving(crate::DbLock::take(path).unwrap(), path, key, true).unwrap();
+        let open = || Store::open_for_serving(crate::DbLock::take(path).unwrap(), path, key, true).unwrap();
+        let mut store = open();
+        let unclassified =
+            store.read(|r| Ok(!hosted_confirmed(r.conn())? && !has_sync_enrollment(r.conn(), path)?)).unwrap();
+        if unclassified {
+            Store::confirm_hosted_single_writer(store.into_lock(), path, key).unwrap();
+            store = open();
+        }
         while store.backfill_legacy_history_batch().unwrap() {}
         store
     }
@@ -669,7 +724,8 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let lock = store.into_lock();
+        Store::confirm_hosted_single_writer(store.into_lock(), &path, &key).unwrap();
+        let lock = crate::DbLock::take(&path).unwrap();
         let store = Store::open_for_serving(lock, &path, &key, true).unwrap();
         assert!(store.legacy_history_pending().unwrap());
         assert!(store.prune_legacy_ops_batch(true).is_err());
@@ -772,8 +828,8 @@ mod tests {
             anyhow::bail!("roll back the first omitted operation")
         });
         assert!(rollback.is_err());
+        store.read(|r| r.require_complete_journal()).unwrap();
         drop(store);
-        drop(Store::open_with_legacy_ops(&path, &key).unwrap());
         let store = open_compact(&path, &key);
         store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
         drop(store);

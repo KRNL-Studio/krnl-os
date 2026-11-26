@@ -24,8 +24,9 @@ use crate::{track, Read, Store, Write};
 mod legacy_history;
 pub use legacy_history::PrunedOpsBatch;
 pub(crate) use legacy_history::{
-    backfill_legacy_history, compact_clock, ensure_complete_legacy_history, has_sync_enrollment, is_hosted_compact,
-    latest_legacy_clock, legacy_history_incomplete, remember_clock, set_hosted_compact,
+    backfill_legacy_history, check_prune_eligibility, compact_clock, confirm_hosted_journal, enable_hosted_compaction,
+    ensure_complete_legacy_history, has_peer_attachment, has_sibling_peer, has_sync_enrollment, latest_legacy_clock,
+    legacy_history_incomplete, note_local_journal_open, remember_clock,
 };
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.

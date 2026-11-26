@@ -2668,14 +2668,13 @@ mod v2_tests {
         assert!(error.to_string().contains("legacy journal is incomplete"), "{error:#}");
         assert!(!peer.exists());
 
-        // An unrelated file beside the workspace must not prevent ordinary hosted opens.
         let device = DeviceKeys::from_root(DeviceRoot::from_bytes(*disk.root));
         drop(SyncDb::open(&disk.dir.join("sync.db"), &device.sync_database_key()).unwrap());
-        let reopened =
-            Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &disk.key, true).unwrap();
-        assert!(!reopened.records_legacy_ops());
-        assert!(reopened.prune_legacy_ops_batch(true).unwrap_err().to_string().contains("sync enrollment"));
-        reopened.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let error =
+            Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &disk.key, true).err().unwrap();
+        assert!(error.to_string().contains("sync profile or peer database"), "{error:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]
@@ -2693,24 +2692,49 @@ mod v2_tests {
 
         let device = DeviceKeys::from_root(DeviceRoot::from_bytes(*disk.root));
         drop(SyncDb::open(&peer.join("sync.db"), &device.sync_database_key()).unwrap());
+        // The old external peer has no workspace marker. An ordinary hosted open must preserve
+        // recording until the operator explicitly classifies the workspace.
+        let hosted = Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &disk.key, true).unwrap();
+        assert!(hosted.records_legacy_ops());
+        hosted
+            .write(|w| {
+                w.patch(
+                    Table::Issues,
+                    &issue,
+                    [("description".into(), serde_json::json!("hosted edit"))].into_iter().collect(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (kept, last) = hosted.ops_since(0, 10).unwrap();
+        assert_eq!(&kept[..earlier.len()], &earlier);
+        assert!(last > head);
+        assert_eq!(kept.last().unwrap().field, "description");
+        drop(hosted);
+
         let desktop = Store::open(&path, &disk.key).unwrap();
         assert!(desktop.records_legacy_ops());
         assert!(desktop.prune_legacy_ops_batch(true).is_err());
-        assert_eq!(desktop.ops_since(0, 10).unwrap(), (earlier.clone(), head));
+        assert_eq!(desktop.ops_since(0, 10).unwrap(), (kept.clone(), last));
         let title = serde_json::json!("unsent edit after upgrade");
         desktop
             .write(|w| w.patch(Table::Issues, &issue, [("title".into(), title.clone())].into_iter().collect()))
             .unwrap();
-        let (new_ops, next) = desktop.ops_since(head, 10).unwrap();
+        let (new_ops, next) = desktop.ops_since(last, 10).unwrap();
         assert_eq!(new_ops.len(), 1);
-        assert!(next > head);
+        assert!(next > last);
         assert_eq!(new_ops[0].id, issue);
         assert_eq!(new_ops[0].field, "title");
         assert_eq!(new_ops[0].value.as_ref(), Some(&title));
 
         drop(Profile::open(&peer, DeviceRoot::from_bytes(*disk.root), desktop).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        let lock = krnl_store::DbLock::take(&path).unwrap();
+        let error = Store::open_for_serving(lock, &path, &disk.key, true).err().unwrap();
+        assert!(error.to_string().contains("sync profile or peer database"), "{error:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         let reopened = Store::open(&path, &disk.key).unwrap();
-        assert_eq!(reopened.ops_since(0, 10).unwrap(), ([earlier, new_ops].concat(), next));
+        assert_eq!(reopened.ops_since(0, 10).unwrap(), ([kept, new_ops].concat(), next));
     }
 
     #[derive(Clone, Serialize, Deserialize)]

@@ -253,8 +253,18 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The files SQLite and this core keep beside a database, and the database itself: its WAL, shared
 /// memory and journal, its fence (hosted.rs), its process lock (krnl-store `DbLock`) and an import's
 /// sentinel (`import_sentinel`).
-const DB_FILES: &[&str] =
-    &["", "-wal", "-shm", "-journal", ".fence", ".krnl-lock", ".importing", ".krnl-copy-lock", ".krnl-compacting"];
+const DB_FILES: &[&str] = &[
+    "",
+    "-wal",
+    "-shm",
+    "-journal",
+    ".fence",
+    ".krnl-lock",
+    ".importing",
+    ".krnl-copy-lock",
+    ".krnl-backfill-lock",
+    ".krnl-compacting",
+];
 
 /// `path` with its directory resolved but its own name kept: where a file named after `path` itself
 /// goes (older builds may have left a marker under the link's name).
@@ -399,15 +409,56 @@ pub(crate) fn vacuum_into(db: &Path, key: &[u8; 32], into: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Serialise offline maintenance with the read transaction that makes a snapshot copy.
-pub(crate) fn copy_lock(db: &Path, exclusive: bool) -> Result<fs::File> {
-    try_copy_lock(db, exclusive)?
-        .with_context(|| format!("a snapshot copy or offline maintenance is using {}", db.display()))
+pub(crate) struct CopyLock {
+    _offline: fs::File,
+    _backfill: Option<fs::File>,
 }
 
-pub(crate) fn try_copy_lock(db: &Path, exclusive: bool) -> Result<Option<fs::File>> {
+/// A copy excludes offline maintenance immediately and can wait for a backfill transaction.
+pub(crate) fn copy_lock(db: &Path, exclusive: bool) -> Result<CopyLock> {
     let path = sibling(db, ".krnl-copy-lock");
     let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+    let offline = try_lock(file, exclusive, &path)?
+        .with_context(|| format!("a snapshot copy or offline maintenance is using {}", db.display()))?;
+    let backfill = if exclusive {
+        None
+    } else {
+        let file = backfill_lock_file(db)?;
+        #[cfg(test)]
+        COPY_WAITING_FOR_BACKFILL.with(|ready| {
+            if let Some(ready) = ready.take() {
+                ready.send(()).unwrap();
+            }
+        });
+        file.lock_shared().with_context(|| format!("waiting for the backfill at {}", db.display()))?;
+        Some(file)
+    };
+    Ok(CopyLock { _offline: offline, _backfill: backfill })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COPY_WAITING_FOR_BACKFILL: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn backfill_lock_file(db: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    Ok(options.open(sibling(db, ".krnl-backfill-lock"))?)
+}
+
+/// The live writer holds the workspace lock. Its chunks defer to copies at this second lock.
+pub(crate) fn try_backfill_lock(db: &Path) -> Result<Option<fs::File>> {
+    try_lock(backfill_lock_file(db)?, true, &sibling(db, ".krnl-backfill-lock"))
+}
+
+fn try_lock(file: fs::File, exclusive: bool, path: &Path) -> Result<Option<fs::File>> {
     let locked = if exclusive { file.try_lock() } else { file.try_lock_shared() };
     match locked {
         Ok(()) => Ok(Some(file)),

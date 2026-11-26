@@ -589,29 +589,25 @@ fn configure_journal(writer: &Connection, path: &Path, mode: JournalMode) -> Res
             if matches!(mode, JournalMode::Full) {
                 ops::ensure_complete_legacy_history(writer)?;
             }
-            // A portable workspace opened locally should no longer be eligible for offline prune.
-            if ops::is_hosted_compact(writer)? {
-                ops::set_hosted_compact(writer, false)?;
-            }
+            ops::note_local_journal_open(writer)?;
             Ok(true)
         }
-        JournalMode::Hosted => {
-            // Enrollment preserves a complete log. An unrelated peer DB cannot recover records
-            // already omitted, or prevent the hosted workspace from reopening for ordinary use.
-            let recording = !ops::legacy_history_incomplete(writer)? && ops::has_sync_enrollment(writer, path)?;
-            if !recording {
-                ops::set_hosted_compact(writer, true)?;
+        JournalMode::Hosted { new } => {
+            if new {
+                ops::confirm_hosted_journal(writer, path)?;
             }
-            Ok(recording)
+            if !ops::legacy_history_incomplete(writer)? && ops::has_sync_enrollment(writer, path)? {
+                return Ok(true);
+            }
+            Ok(!ops::enable_hosted_compaction(writer)?)
         }
-        JournalMode::Preserve => Ok(!ops::is_hosted_compact(writer)?
-            || (!ops::legacy_history_incomplete(writer)? && ops::has_sync_enrollment(writer, path)?)),
+        JournalMode::Preserve => Ok(true),
+        JournalMode::Confirm => {
+            ops::confirm_hosted_journal(writer, path)?;
+            Ok(true)
+        }
         JournalMode::Prune => {
-            ensure!(
-                ops::is_hosted_compact(writer)?,
-                "prune-ops requires a workspace previously opened in hosted compact mode"
-            );
-            ensure!(!ops::has_sync_enrollment(writer, path)?, "sync enrollment needs the full journal");
+            ops::check_prune_eligibility(writer, path)?;
             Ok(false)
         }
     }
@@ -626,8 +622,9 @@ const MAX_IDLE_READERS: usize = 4;
 enum JournalMode {
     Local,
     Full,
-    Hosted,
+    Hosted { new: bool },
     Preserve,
+    Confirm,
     Prune,
 }
 
@@ -653,8 +650,24 @@ impl Store {
 
     /// Only hosted serving opts into compact journalling. It backfills after the listener binds.
     pub fn open_for_serving(lock: DbLock, path: &Path, key: &[u8; 32], hosted: bool) -> Result<Store> {
-        let mode = if hosted { JournalMode::Hosted } else { JournalMode::Local };
+        let mode = if hosted {
+            let new = krnl_keys::database_is_new(lock.path())?;
+            if new {
+                ensure!(
+                    !ops::has_sibling_peer(lock.path())?,
+                    "a workspace with a sync profile or peer database cannot open in hosted mode"
+                );
+            }
+            JournalMode::Hosted { new }
+        } else {
+            JournalMode::Local
+        };
         Self::try_open_mode(lock, path, key, mode, hosted).map_err(|(_lock, e)| e)
+    }
+
+    /// Record an operator's confirmation under the stopped workspace lock.
+    pub fn confirm_hosted_single_writer(lock: DbLock, path: &Path, key: &[u8; 32]) -> Result<()> {
+        Self::try_open_mode(lock, path, key, JournalMode::Confirm, true).map(drop).map_err(|(_lock, e)| e)
     }
 
     /// Offline pruning requires a database previously opened in hosted compact mode.
@@ -677,7 +690,7 @@ impl Store {
         key: &[u8; 32],
         hosted: bool,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        let mode = if hosted { JournalMode::Hosted } else { JournalMode::Local };
+        let mode = if hosted { JournalMode::Hosted { new: false } } else { JournalMode::Local };
         Self::try_open_database(lock, key, mode, hosted)
     }
 
@@ -699,6 +712,13 @@ impl Store {
             if path != lock.path() && path != lock.requested {
                 check_interrupted(path)?;
             }
+            if matches!(journal_mode, JournalMode::Confirm | JournalMode::Prune) {
+                ensure!(
+                    !krnl_keys::database_is_new(lock.path())?,
+                    "no workspace database at {}",
+                    lock.path().display()
+                );
+            }
             Ok(())
         })();
         if let Err(error) = checked {
@@ -714,7 +734,7 @@ impl Store {
         defer_backfill: bool,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
         Self::try_open_with(lock, key, SyncMode::Full, journal_mode, defer_backfill, |path| {
-            if matches!(journal_mode, JournalMode::Prune) {
+            if matches!(journal_mode, JournalMode::Hosted { new: false } | JournalMode::Confirm | JournalMode::Prune) {
                 let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 unlock_connection(&reader, key)?;
                 let has_meta: bool = reader.query_row(
@@ -722,8 +742,15 @@ impl Store {
                     [],
                     |r| r.get(0),
                 )?;
-                ensure!(has_meta, "prune-ops requires a workspace previously opened in hosted compact mode");
-                configure_journal(&reader, path, journal_mode)?;
+                ensure!(has_meta, "the database has no workspace metadata");
+                if matches!(journal_mode, JournalMode::Prune) {
+                    ops::check_prune_eligibility(&reader, path)?;
+                } else {
+                    ensure!(
+                        !ops::has_peer_attachment(&reader, path)?,
+                        "a workspace with a sync profile or peer database cannot open in hosted mode"
+                    );
+                }
             }
             let writer = connect(path, key)?;
             migrate(&writer)?;
