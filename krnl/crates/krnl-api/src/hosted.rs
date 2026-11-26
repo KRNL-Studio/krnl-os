@@ -296,16 +296,17 @@ pub(crate) async fn forwarded_client(State(app): State<Arc<App>>, mut req: Reque
 /// fresh or unmounted volume would otherwise serve a blank one, and its first backup would be of that.
 /// It starts on a database with data, or with no database only when told this is a new workspace
 /// (`init`, krnl-serve `--init` / KRNL_INIT=1). A core for one person makes its database as it always has.
-pub fn check_new_workspace(db: &std::path::Path, hosted: bool, init: bool) -> Result<()> {
-    let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
+/// Returns whether the database is new. Hold its lock when using this to start the core.
+pub fn check_new_workspace(db: &std::path::Path, hosted: bool, init: bool) -> Result<bool> {
+    let new = krnl_keys::database_is_new(db)?;
     anyhow::ensure!(
-        has_data || !hosted || init,
+        !new || !hosted || init,
         "refusing to start: there is no database at {db}. A hosted core does not make an empty workspace on its own. \
          If the volume should hold one, check it is mounted there. To bring one back, run `krnl-serve backup restore --db {db}` \
          or `krnl-serve snapshot import --in FILE --db {db}` first. For a new workspace, start once with --init (KRNL_INIT=1)",
         db = db.display()
     );
-    Ok(())
+    Ok(new)
 }
 
 // ----- The fence -----
