@@ -31,6 +31,59 @@ def matches_paths(path, patterns):
     return included
 
 
+class ReleaseWorkflowScopeTests(unittest.TestCase):
+    def test_desktop_prs_build_updater_fixtures_without_packaging_the_release(self):
+        workflow = read_workflow(DESKTOP)
+        paths = workflow["on"]["pull_request"]["paths"]
+        for path in (
+            "krnl/crates/krnl-desktop/src/update.rs",
+            "krnl/crates/krnl-desktop/tauri.conf.json",
+            "krnl/tools/update-test.sh",
+            "krnl/Cargo.lock",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(matches_paths(path, paths))
+        jobs = workflow["jobs"]
+        linux_steps = jobs["linux"]["steps"]
+        release_only = "github.event_name != 'pull_request'"
+        for name in ("Build the .deb and the AppImage", "Check the Linux deletion policy payloads"):
+            step = next(step for step in linux_steps if step.get("name") == name)
+            self.assertEqual(step["if"], release_only)
+        self.assertEqual(jobs["open-linux"]["if"], release_only)
+        fixtures = next(step for step in linux_steps if step.get("name") == "Build the update test's two versions")
+        self.assertNotIn("if", fixtures)
+        self.assertIn("tools/update-test.sh build", fixtures["run"])
+        self.assertEqual(jobs["update-linux"]["needs"], "linux")
+        self.assertNotIn("if", jobs["update-linux"])
+        for job in ("sign", "publish"):
+            self.assertIn("update-linux", jobs[job]["needs"])
+
+    def test_desktop_release_builds_the_mac_fixtures_used_by_the_runbook(self):
+        jobs = read_workflow(DESKTOP)["jobs"]
+        uploads = {step.get("with", {}).get("name"): step for step in jobs["mac"]["steps"]}
+        self.assertNotIn("if", uploads["update-test-mac"])
+        self.assertIn("startsWith(github.ref, 'refs/tags/app-v')", uploads["update-live-mac"]["if"])
+
+    def test_krnld_release_keeps_each_ubuntu_and_architecture_check(self):
+        workflow = read_workflow(RUNNER)
+        jobs = workflow["jobs"]
+        for job in ("build", "check"):
+            with self.subTest(job=job):
+                self.assertIn("github.event_name == 'workflow_dispatch'", jobs[job]["if"])
+                self.assertIn("startsWith(github.ref, 'refs/tags/krnld-v')", jobs[job]["if"])
+                self.assertNotIn("pull_request", jobs[job]["if"])
+        self.assertNotIn("pull_request", jobs["release-files"].get("if", ""))
+        self.assertIn("check", jobs["publish"]["needs"])
+        matrix = jobs["check"]["strategy"]["matrix"]["include"]
+        x86 = "x86_64-unknown-linux-gnu"
+        arm = "aarch64-unknown-linux-gnu"
+        self.assertEqual(len(matrix), 3)
+        self.assertEqual(
+            {row["runner"]: set(row["targets"].split()) for row in matrix},
+            {"krnl-2204": {x86, arm}, "krnl-2404": {x86, arm}, "krnl-2604": {x86}},
+        )
+
+
 class WorkflowScopeTests(unittest.TestCase):
     def test_pr_paths(self):
         filters = {name: read_workflow(name)["on"]["pull_request"]["paths"] for name in SCOPED}
