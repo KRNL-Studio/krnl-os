@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604"}
+LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
 HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}}
 HOSTED_DESKTOP = {"macos-15", "macos-15-intel", "windows-2025"}
 SCHEDULES = {
