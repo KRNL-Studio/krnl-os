@@ -27,10 +27,10 @@
 //! WAL is folded in (a checkpoint that is busy or fails stops the import) and the file fsynced; a
 //! rollback copy of it is made beside it (a hard link, or a copy, fsynced) while it stays in place, and
 //! a sentinel (`{db}.importing`) naming that copy is written; then its emptied sidecar files are
-//! removed and the staged database is renamed over it in one atomic step, and the result is checked
-//! and opened as a workspace. Any failure after the rollback copy exists puts that copy back over the
-//! database, atomically too. The sentinel goes only once the import is whole, so a core that finds it
-//! on start refuses to open the database (`check_interrupted`) and says how to recover. A file in the
+//! removed and the checked database is renamed over it in one atomic step and opened as a workspace.
+//! If the install fails, the rollback copy goes back over the database in another atomic rename.
+//! The sentinel goes only once the import is whole, so a core that finds it on start refuses to open
+//! the database (`check_interrupted`) and says how to recover. A file in the
 //! first format (a bare encrypted database, no header) is still read, unless it points at objects; it
 //! is copied from the file already opened, never more than the limit.
 //!
@@ -81,6 +81,9 @@ const MAX_ENTRIES: usize = 16;
 pub const DEFAULT_MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// How much a fetch from the object store asks for at once while an export brings bytes back.
 const FETCH_BYTES: u64 = 8 * 1024 * 1024;
+// Bound the maintenance connection's page cache. SQLCipher may write other temporary data in
+// plaintext with temp_store = FILE, so keep temporary storage in memory.
+const MAINTENANCE_PRAGMAS: &str = "pragma main.cache_size = -8192; pragma temp_store = memory;";
 
 /// What an export or import made.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -188,7 +191,7 @@ fn remove_if_there(path: &Path) -> Result<()> {
 }
 
 /// A file and the SQLite and lock files that go with it.
-fn remove_with_sidecars(path: &Path) {
+pub(crate) fn remove_with_sidecars(path: &Path) {
     remove_database_files(path);
     remove_if_there(&sibling(path, ".krnl-lock")).ok();
 }
@@ -344,7 +347,11 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn fsync_file(path: &Path) -> Result<()> {
-    fs::File::open(path).and_then(|f| f.sync_all()).with_context(|| format!("syncing {}", path.display()))
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("syncing {}", path.display()))
 }
 
 /// The free bytes of the file system `dir` is on, where this platform can say.
@@ -369,21 +376,32 @@ fn file_sha256(path: &Path) -> Result<(u64, String)> {
     Ok((bytes, hex::encode(hash.finalize())))
 }
 
-/// Checks a database file: it opens with `key`, passes `integrity_check`, and does not open without one.
-pub(crate) fn check(path: &Path, key: &[u8; 32]) -> Result<SnapshotInfo> {
+/// Check that the database opens with its key, passes the full integrity check and is encrypted.
+fn check_database(path: &Path, key: &[u8; 32]) -> Result<(i64, i64)> {
     let conn = open_keyed(path, key, read_write())?;
+    conn.execute_batch(MAINTENANCE_PRAGMAS)?;
     let integrity: String = conn.query_row("pragma integrity_check", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "{} fails integrity_check: {integrity}", path.display());
     let user_version = conn.query_row("pragma user_version", [], |r| r.get(0))?;
     let tables = conn.query_row("select count(*) from sqlite_master where type = 'table'", [], |r| r.get(0))?;
     drop(conn);
+    check_encrypted(path)?;
+    Ok((user_version, tables))
+}
+
+fn check_encrypted(path: &Path) -> Result<()> {
     let plain = Connection::open_with_flags(path, read_write())?;
     ensure!(
         plain.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0)).is_err(),
         "{} opens without a key: it is not encrypted",
         path.display()
     );
-    drop(plain);
+    Ok(())
+}
+
+/// Check a database and describe its contents and file digest.
+pub(crate) fn check(path: &Path, key: &[u8; 32]) -> Result<SnapshotInfo> {
+    let (user_version, tables) = check_database(path, key)?;
     let (bytes, sha256) = file_sha256(path)?;
     Ok(SnapshotInfo {
         path: path.to_owned(),
@@ -412,6 +430,7 @@ fn rekey(path: &Path, from: &[u8; 32], to: &[u8; 32]) -> Result<()> {
 /// A consistent copy of the database at `db` into `into`, an empty file. The core may be serving `db`.
 pub(crate) fn vacuum_into(db: &Path, key: &[u8; 32], into: &Path) -> Result<()> {
     let conn = open_keyed(db, key, read_write())?;
+    conn.execute_batch(MAINTENANCE_PRAGMAS)?;
     let target = into.to_str().context("the snapshot path is not UTF-8")?;
     conn.execute("vacuum into ?1", [target]).context("VACUUM INTO")?;
     Ok(())
@@ -518,7 +537,7 @@ fn chunk_digests(conn: &Connection) -> Result<std::collections::HashMap<String, 
     let mut current: Option<(String, u64, Sha256)> = None;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let part: Vec<u8> = row.get(1)?;
+        let part = row.get_ref(1)?.as_blob()?;
         if current.as_ref().is_none_or(|(c, _, _)| *c != id) {
             if let Some((done, size, hash)) = current.take() {
                 out.insert(done, (size, hash.finalize().into()));
@@ -527,7 +546,7 @@ fn chunk_digests(conn: &Connection) -> Result<std::collections::HashMap<String, 
         }
         let (_, size, hash) = current.as_mut().expect("set above");
         *size += part.len() as u64;
-        hash.update(&part);
+        hash.update(part);
     }
     if let Some((done, size, hash)) = current {
         out.insert(done, (size, hash.finalize().into()));
@@ -1010,7 +1029,8 @@ fn prepare(
     rebind: Option<&Rebind>,
 ) -> Result<(u64, u64, Option<Rebound>)> {
     let carried = {
-        let conn = open_keyed(staged, key, read_write())?;
+        let conn = open_keyed(staged, key, read_write()).context("the staged database does not open with this key")?;
+        conn.execute_batch(MAINTENANCE_PRAGMAS)?;
         let mut remote = check_pointers(&conn, pointers)?;
         let mut files = stored_files(&conn)?;
         match pointers {
@@ -1056,13 +1076,15 @@ fn prepare(
     };
     remove_if_there(&sibling(staged, ".krnl-lock"))?;
     single_file(staged, key)?;
-    check(staged, key)?;
+    check_database(staged, key)?;
     Ok((carried.0, carried.1, rebound))
 }
 
 /// Make a downloaded backup (backup.rs) ready to install: as `prepare`, its object pointers allowed only
-/// inside `client`'s bucket and prefix.
+/// inside `client`'s bucket and prefix. The full integrity check runs after all staged writes.
 pub(crate) fn prepare_backup(staged: &Path, key: &[u8; 32], client: &S3Client) -> Result<()> {
+    // An empty file opens without a key. Refuse it before Store can initialise it as a new workspace.
+    check_encrypted(staged)?;
     prepare(staged, key, 1, &Pointers::Within(client), None).map(|_| ())
 }
 
@@ -1151,26 +1173,22 @@ fn restore_copy(db: &Path, kept: &Path) -> Result<()> {
 /// Put the validated database `staged` in place as `db`, whose lock the caller holds (the module's
 /// documentation): `db` is never absent from its path. A database there already (`replace`) has its WAL
 /// folded in, a checkpoint that cannot finish stopping the install, and a rollback copy made beside it
-/// while it stays in place; then `staged` is renamed over it and checked. Any failure after the copy
-/// exists puts it back. The caller opens the result, then commits or rolls back.
+/// while it stays in place. The atomic rename moves the same checked file into place. Any failure
+/// after the copy exists puts it back. The caller opens the result, then commits or rolls back.
 pub(crate) fn install(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -> Result<Installed> {
     check_interrupted(db)?;
-    let (_, want) = file_sha256(staged)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        ensure!(!sibling(staged, suffix).try_exists()?, "{} still has a {suffix} file beside it", staged.display());
+    }
+    fsync_file(staged)?;
     let dir = dir_of(db);
     if !replace {
-        let placed = (|| {
-            for suffix in ["-wal", "-shm", "-journal"] {
-                ensure!(!sibling(db, suffix).exists(), "{} has a {suffix} file left beside it", db.display());
-            }
-            fs::rename(staged, db).with_context(|| format!("naming {}", db.display()))?;
-            sync_dir(&dir)?;
-            let (_, got) = file_sha256(db)?;
-            ensure!(got == want, "the installed database differs from the one checked");
-            check(db, key)?;
-            Ok(())
-        })();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            ensure!(!sibling(db, suffix).try_exists()?, "{} has a {suffix} file left beside it", db.display());
+        }
+        fs::rename(staged, db).with_context(|| format!("naming {}", db.display()))?;
         let installed = Installed { db: db.to_owned(), kept: None };
-        if let Err(e) = placed {
+        if let Err(e) = sync_installed(&dir) {
             installed.roll_back();
             return Err(e.context("the import was rolled back: nothing is left in its place"));
         }
@@ -1220,21 +1238,21 @@ pub(crate) fn install(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -
         ensure!(!sibling(db, "-journal").exists(), "{} has a -journal file left beside it", db.display());
         // One atomic rename: the database is the old one or the new one, never missing.
         fs::rename(staged, db).with_context(|| format!("naming {}", db.display()))?;
-        sync_dir(&dir)?;
-        #[cfg(test)]
-        if tests::FAIL_INSTALL_CHECK.with(|f| f.replace(false)) {
-            bail!("the installed database failed its check (test)");
-        }
-        let (_, got) = file_sha256(db)?;
-        ensure!(got == want, "the installed database differs from the one checked");
-        check(db, key)?;
-        Ok(())
+        sync_installed(&dir)
     })();
     if let Err(e) = placed {
         installed.roll_back();
         return Err(e.context("the import was rolled back: the database there before is in place again"));
     }
     Ok(installed)
+}
+
+fn sync_installed(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    if tests::FAIL_INSTALL_SYNC.with(|f| f.replace(false)) {
+        bail!("syncing the install failed (test)");
+    }
+    sync_dir(dir)
 }
 
 /// Put the snapshot `input` in place as the database at `db`, encrypted with `key` (the module's
@@ -1589,4 +1607,4 @@ pub fn sign_ins(db: &Path, key: &[u8; 32]) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
