@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn encrypted_legacy_journal_preserves_normalized_cells_and_backfills_exclusions() {
         for already_normalized in [false, true] {
-            let path = crate::temp_db("upgrade-sync-journal");
+            let (_path_dir, path) = crate::temp_db("upgrade-sync-journal");
             let key = [3u8; 32];
             let old = crate::Store::open(&path, &key).unwrap();
             let row_id = "zx700000000000000000000000000khk";
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn journal_records_a_required_migration_for_older_readers() {
-        let path = crate::temp_db("sync-journal-reader-floor");
+        let (_path_dir, path) = crate::temp_db("sync-journal-reader-floor");
         let key = [3u8; 32];
         let store = crate::Store::open(&path, &key).unwrap();
         store
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn a_profile_with_an_unparsable_document_still_opens() {
-        let path = crate::temp_db("normalize-damaged-document");
+        let (_path_dir, path) = crate::temp_db("normalize-damaged-document");
         let key = [3u8; 32];
         let store = crate::Store::open(&path, &key).unwrap();
         let damaged = r#"{"text":"a\u0000b","#;
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn a_profile_with_a_normalization_collision_keeps_both_rows() {
-        let path = crate::temp_db("normalize-index-collision");
+        let (_path_dir, path) = crate::temp_db("normalize-index-collision");
         let key = [3u8; 32];
         let store = crate::Store::open(&path, &key).unwrap();
         let canonical = json!({"tokenIdentifier": "ab", "userId": "existing"}).to_string();
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     #[ignore = "builds a profile with 200,000 rows and 500,000 changes"]
     fn benchmark_clean_profile_migrations() {
-        let path = crate::temp_db("normalize-text-benchmark");
+        let (_path_dir, path) = crate::temp_db("normalize-text-benchmark");
         let key = [3u8; 32];
         let conn = crate::connect(&path, &key).unwrap();
         crate::migrate(&conn).unwrap();
@@ -335,6 +335,5 @@ mod tests {
             started.elapsed().as_secs_f64() * 1000.0
         );
         drop(conn);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

@@ -68,7 +68,7 @@ mod tests {
     // migration recorded once.
     #[test]
     fn an_old_profile_opens_with_the_limits_table_empty_and_its_forms_intact() {
-        let path = temp_db("form-limits-upgrade");
+        let (_path_dir, path) = temp_db("form-limits-upgrade");
         let key = [62; 32];
         {
             let c = connect(&path, &key).unwrap();
@@ -99,7 +99,7 @@ mod tests {
 
     #[test]
     fn publication_upgrade_keeps_the_live_secret_out_of_rows_and_legacy_ops() {
-        let path = temp_db("form-publication-upgrade");
+        let (_path_dir, path) = temp_db("form-publication-upgrade");
         let key = [63; 32];
         let token = "1".repeat(64);
         let hash = "2".repeat(64);

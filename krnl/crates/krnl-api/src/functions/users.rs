@@ -167,24 +167,23 @@ mod tests {
     use crate::{App, Identity};
     use krnl_core::{new_id, Hlc};
     use krnl_store::sign_in::Binding;
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::{Op, Store};
 
-    fn app(name: &str) -> App {
-        let dir =
-            std::env::temp_dir().join(format!("krnl-ensure-{}-{name}-{}", std::process::id(), new_id(Table::Users)));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[11u8; 32]).unwrap();
+    fn app(name: &str) -> (TempDir, App) {
+        let dir = test_dir(&format!("krnl-ensure-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[11u8; 32]).unwrap();
         let identity = Identity {
             token_identifier: format!("local|{}", store.device()),
             name: "Me".into(),
             email: "me@krnl.test".into(),
         };
-        App::new(store, identity, None)
+        (dir, App::new(store, identity, None))
     }
 
     #[test]
     fn ensure_keeps_the_users_token_and_binds_the_new_person() {
-        let app = app("new");
+        let (_app_dir, app) = app("new");
         let ctx = Ctx::new(&app, &app.identity);
         let me = app.store.write(|w| Ok(users_ensure(&ctx, w, json!({}))?)).unwrap();
         app.store
@@ -207,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_synced_token_before_first_ensure_never_chooses_the_person() {
-        let app = app("synced-first");
+        let (_app_dir, app) = app("synced-first");
         let ctx = Ctx::new(&app, &app.identity);
         let stranger = new_id(Table::Users);
         let changes = [
@@ -251,7 +250,7 @@ mod tests {
 
     #[test]
     fn an_upgrade_binds_both_legacy_people_before_either_calls_ensure() {
-        let app = app("legacy-people");
+        let (_app_dir, app) = app("legacy-people");
         let path = app.store.path().to_owned();
         let owner = app.identity.clone();
         let bea = Identity { token_identifier: "test|bea".into(), name: "Bea".into(), email: String::new() };

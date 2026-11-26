@@ -70,21 +70,20 @@ mod tests {
     use crate::functions::fields;
     use crate::Identity;
     use krnl_core::Table;
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::Store;
     use serde_json::json;
 
-    fn app(name: &str) -> Arc<App> {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-sbs-{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("krnl.db"), &[4u8; 32]).unwrap();
+    fn app(name: &str) -> (TempDir, Arc<App>) {
+        let dir = test_dir(&format!("krnl-sbs-{name}-"));
+        let store = Store::open(&dir.path().join("krnl.db"), &[4u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
-        Arc::new(App::new(store, me, None))
+        (dir, Arc::new(App::new(store, me, None)))
     }
 
     #[test]
     fn a_job_is_busy_while_it_runs_or_is_due_and_not_started() {
-        let app = app("busy");
+        let (_app_dir, app) = app("busy");
         let now = 1_000_000.0;
         let job = |kind: &str, at: f64| {
             let doc =
@@ -123,7 +122,7 @@ mod tests {
     #[cfg(feature = "test-identities")]
     #[tokio::test]
     async fn the_side_by_side_build_answers_with_the_launch_token_only() {
-        let app = app("route");
+        let (_app_dir, app) = app("route");
         let (port, task) = crate::serve(app.clone(), 0).await.unwrap();
         let (status, body) = get(&app, port, JOBS_PATH, true).await;
         assert_eq!(status, 200, "{body}");
@@ -135,7 +134,7 @@ mod tests {
     #[cfg(not(feature = "test-identities"))]
     #[tokio::test]
     async fn any_other_build_has_no_such_route() {
-        let app = app("none");
+        let (_app_dir, app) = app("none");
         let (port, task) = crate::serve(app.clone(), 0).await.unwrap();
         assert_eq!(get(&app, port, JOBS_PATH, true).await.0, 404);
         task.abort();

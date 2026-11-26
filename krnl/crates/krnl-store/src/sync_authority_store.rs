@@ -550,7 +550,8 @@ mod tests {
 
     #[test]
     fn simultaneous_reserves_compare_and_swap_one_generation() {
-        let store = Store::open_for_test(&temp_db("authority-cas"), &KEY).unwrap();
+        let (_store_dir, store_path) = temp_db("authority-cas");
+        let store = Store::open_for_test(&store_path, &KEY).unwrap();
         store.write(|tx| tx.activate_authority(PIN, PIN.device)).unwrap();
         let wait = Barrier::new(2);
         let attempts = std::thread::scope(|scope| {
@@ -591,7 +592,8 @@ mod tests {
 
     #[test]
     fn effect_failure_rolls_back_receipt_fence_and_app_rows() {
-        let store = Store::open_for_test(&temp_db("authority-rollback"), &KEY).unwrap();
+        let (_store_dir, store_path) = temp_db("authority-rollback");
+        let store = Store::open_for_test(&store_path, &KEY).unwrap();
         store.write(|tx| tx.activate_authority(PIN, PIN.device)).unwrap();
         let request = command(1, 4, Action::Reserve { expected_generation: 0 });
         store
@@ -614,7 +616,7 @@ mod tests {
 
     #[test]
     fn drain_waits_for_a_definitive_finish_and_retirement_survives_reopen() {
-        let path = temp_db("authority-drain");
+        let (_path_dir, path) = temp_db("authority-drain");
         let store = Store::open_for_test(&path, &KEY).unwrap();
         store.write(|tx| tx.activate_authority(PIN, PIN.device)).unwrap();
         let successor = AuthorityPin { device: [9; 32], epoch: 2, ..PIN };
@@ -641,7 +643,8 @@ mod tests {
         assert!(perform(&store, PIN, 1, 4, Action::Reserve { expected_generation: 0 }).unwrap().replayed);
         refuses(perform(&store, PIN, 40, 4, Action::Control), Refusal::Unavailable);
 
-        let next = Store::open_for_test(&temp_db("authority-successor"), &KEY).unwrap();
+        let (_next_dir, next_path) = temp_db("authority-successor");
+        let next = Store::open_for_test(&next_path, &KEY).unwrap();
         refuses(next.write(|tx| tx.activate_authority(successor, successor.device)), Refusal::Unavailable);
         let transfer = store.write(|tx| tx.authority_transfer(PIN, successor)).unwrap();
         next.write(|tx| tx.accept_authority_transfer(PIN, successor, successor.device, &transfer)).unwrap();

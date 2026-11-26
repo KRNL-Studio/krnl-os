@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn upgrade_deduplicates_legacy_edges_and_discards_their_outbound_ops() {
-        let path = temp_db("database-relation-edge-key");
+        let (_path_dir, path) = temp_db("database-relation-edge-key");
         let key = [43; 32];
         let projection = "database_relations/002-local-edge-key";
         {

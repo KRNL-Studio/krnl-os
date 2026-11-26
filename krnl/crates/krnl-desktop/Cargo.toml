@@ -29,7 +29,8 @@ tauri = { version = "2", features = [] }
 # Updates from signed releases (src/update.rs), and the question it asks before a restart.
 tauri-plugin-updater = "2.14"
 tauri-plugin-dialog = "2.8"
-tokio.workspace = true
+# `fs` for saving a file to Downloads (src/save_file.rs).
+tokio = { workspace = true, features = ["fs"] }
 # Remote homes (src/remote_homes.rs): requests and the Realtime websocket to VPS and KRNL Cloud cores, on rustls
 # with ring and the system's roots, at the versions krnld already uses.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }

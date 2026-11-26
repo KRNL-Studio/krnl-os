@@ -9,6 +9,7 @@ use axum::http::HeaderMap;
 use axum::http::Request;
 use axum::Router;
 use krnl_core::Table;
+use krnl_store::test_support::test_dir;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
@@ -861,11 +862,9 @@ async fn page_turn_is_private_address_scoped_and_precedes_lookup() {
 // profile keeps an exhausted address exhausted.
 #[tokio::test]
 async fn page_limit_survives_closing_and_reopening_the_profile() {
-    let dir =
-        std::env::temp_dir().join(format!("krnl-form-page-reopen-{}-{}", std::process::id(), rand::random::<u64>()));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = test_dir("krnl-form-page-reopen-");
     let open = || {
-        let store = krnl_store::Store::open(&dir.join("profile.db"), &[62; 32]).unwrap();
+        let store = krnl_store::Store::open(&dir.path().join("profile.db"), &[62; 32]).unwrap();
         let nobody =
             crate::Identity { token_identifier: "fixture|nobody".into(), name: "Fixture".into(), email: String::new() };
         let app = Arc::new(App::new(store, nobody, None));
@@ -895,7 +894,6 @@ async fn page_limit_survives_closing_and_reopening_the_profile() {
         0
     );
     drop(app);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // TS: hub/convex/databaseForms.test.ts:569; databaseFormHttp.ts:204-215. A save that fails keeps the answers,

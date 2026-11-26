@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use krnl_core::new_id;
 use krnl_store::rusqlite;
+use krnl_store::test_support::{test_dir, TempDir};
 use serde_json::json;
 
 use super::*;
@@ -12,32 +13,24 @@ const KEY: [u8; 32] = [7; 32];
 const EXPORTED: &str = "2026-11-06T01:07:28.299Z";
 
 /// A folder of its own for one test, gone afterwards.
-struct Temp(PathBuf);
+struct Temp(TempDir);
 
 impl Temp {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("krnl-import-{}-{name}-{}", std::process::id(), rand_suffix()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Temp(dir)
+        Temp(test_dir(&format!("krnl-import-{name}-")))
     }
     fn store(&self) -> Store {
-        Store::open_for_test(&self.0.join("krnl.db"), &KEY).unwrap()
+        Store::open_for_test(&self.0.path().join("krnl.db"), &KEY).unwrap()
     }
     /// The lines as an export file: gzipped JSON Lines.
     fn file(&self, lines: &[Value]) -> PathBuf {
-        let path = self.0.join(format!("export-{}.jsonl.gz", rand_suffix()));
+        let path = self.0.path().join(format!("export-{}.jsonl.gz", rand_suffix()));
         let mut gz = flate2::write::GzEncoder::new(File::create(&path).unwrap(), flate2::Compression::fast());
         for line in lines {
             writeln!(gz, "{line}").unwrap();
         }
         gz.finish().unwrap();
         path
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -501,7 +494,7 @@ fn two_devices_importing_one_file_write_the_same_changes() {
     let s = sample();
     let (one, two, three) = (Temp::new("dev-1"), Temp::new("dev-2"), Temp::new("dev-3"));
     let file = one.file(&s.lines);
-    let copy = two.0.join("copy.jsonl.gz");
+    let copy = two.0.path().join("copy.jsonl.gz");
     std::fs::copy(&file, &copy).unwrap();
     // The same workspace and export time, one field different.
     let other = three.file(&s.edited(|l| l[ISSUE]["doc"]["title"] = json!("Venue!")));

@@ -35,6 +35,7 @@ mod macos;
 mod menu;
 mod native_auth;
 mod remote_homes;
+mod save_file;
 mod startup;
 mod update;
 mod window_theme;
@@ -154,16 +155,16 @@ fn os_name() -> String {
     user
 }
 
-/// The script every page of the window runs first: the launch token, for this origin only.
-fn token_script(origin: &str, token: &str, name: &str) -> String {
-    let local = serde_json::json!({ "token": token, "name": name });
+/// The launch token and window label, injected before any page script on this origin.
+fn token_script(origin: &str, token: &str, name: &str, window_label: &str) -> String {
+    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label });
     format!("if (window.location.origin === {}) {{ Object.defineProperty(window, '__KRNL_LOCAL__', {{ value: Object.freeze({local}), configurable: false }}); }}", serde_json::to_string(origin).unwrap())
 }
 
-fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, started: Instant) -> Result<()> {
+fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, started: Instant) -> Result<()> {
     let url: tauri::Url = format!("{origin}/").parse()?;
     let allowed = origin.to_owned();
-    WebviewWindowBuilder::new(app, format!("main-{n}"), WebviewUrl::External(url))
+    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title("KRNL OS")
         .inner_size(1280.0, 820.0)
         .min_inner_size(380.0, 560.0)
@@ -339,6 +340,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
     }
+    if let Err(error) = save_file::install(&handle, &origin) {
+        tracing::warn!(%error, "could not enable saving files");
+    }
     if let Err(error) = remote_homes::install(&handle, &profile, &origin) {
         tracing::warn!(%error, "could not enable remote homes");
     }
@@ -361,9 +365,10 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
-    let script = token_script(&origin, &app.token, &name);
     for n in 0..windows {
-        open_window(&handle, n, &origin, &script, started)?;
+        let label = format!("main-{n}");
+        let script = token_script(&origin, &app.token, &name, &label);
+        open_window(&handle, &label, &origin, &script, started)?;
     }
     // Kept only now: a failure before this lets go of the core, the database and its locks.
     tauri_app.manage(app);
@@ -402,6 +407,7 @@ fn main() -> Result<()> {
             remote_homes::remote_home_socket_next,
             remote_homes::remote_home_socket_send,
             remote_homes::remote_home_socket_close,
+            save_file::save_core_file,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {

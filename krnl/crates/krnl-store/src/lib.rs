@@ -503,7 +503,7 @@ pub const WRITES_CLOSED: &str = "the store takes no more writes: it is stopping"
 const MAX_IDLE_READERS: usize = 4;
 
 #[cfg(any(test, feature = "testkit"))]
-mod test_support;
+pub mod test_support;
 
 impl Store {
     /// Open (or create) the database at `path` with `key`. Fails if the file exists and the key is
@@ -846,11 +846,10 @@ fn device_id(conn: &Connection) -> Result<String> {
 }
 
 #[cfg(test)]
-pub(crate) fn temp_db(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("krnl-store-test-{}-{}-{}", std::process::id(), name, rand::random::<u32>()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("krnl.db")
+pub(crate) fn temp_db(name: &str) -> (test_support::TempDir, PathBuf) {
+    let dir = test_support::test_dir(&format!("krnl-store-test-{name}-"));
+    let path = dir.path().join("krnl.db");
+    (dir, path)
 }
 
 #[cfg(test)]
@@ -859,7 +858,7 @@ mod tests {
 
     #[test]
     fn closing_writes_waits_for_the_write_in_progress_and_refuses_every_later_one() {
-        let path = temp_db("close-writes");
+        let (_path_dir, path) = temp_db("close-writes");
         let store = std::sync::Arc::new(Store::open(&path, &[3u8; 32]).unwrap());
         store.write(|w| Ok(w.conn().execute("create table t (n integer)", [])?)).unwrap();
         let (entered, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
@@ -893,7 +892,7 @@ mod tests {
 
     #[test]
     fn the_file_is_unreadable_without_the_key() {
-        let path = temp_db("encrypted");
+        let (_path_dir, path) = temp_db("encrypted");
         let key = [7u8; 32];
         let store = Store::open(&path, &key).unwrap();
         store.write(|w| Ok(w.conn().execute("create table secrets (body text)", [])?)).unwrap();
@@ -914,7 +913,7 @@ mod tests {
 
     #[test]
     fn a_database_is_open_in_one_process_at_a_time() {
-        let path = temp_db("lock");
+        let (_path_dir, path) = temp_db("lock");
         let key = [3u8; 32];
         let first = Store::open(&path, &key).unwrap();
         let second = Store::open(&path, &key).err().expect("a second open while the first holds it");
@@ -928,7 +927,7 @@ mod tests {
     #[test]
     fn upgrading_saved_revisions_does_not_build_the_retired_file_index() {
         for had_index in [false, true] {
-            let path = temp_db("retired-revision-file-index");
+            let (_path_dir, path) = temp_db("retired-revision-file-index");
             let key = [7u8; 32];
             let store = Store::open(&path, &key).unwrap();
             store
@@ -1001,7 +1000,7 @@ mod tests {
     /// it ran by name and gains the rest over the rows it holds.
     #[test]
     fn a_database_from_before_names_gains_the_rest() {
-        let path = temp_db("migrate");
+        let (_path_dir, path) = temp_db("migrate");
         let key = [5u8; 32];
         {
             let conn = connect(&path, &key).unwrap();
@@ -1035,7 +1034,7 @@ mod tests {
 
     #[test]
     fn a_new_database_runs_every_migration_once() {
-        let path = temp_db("fresh");
+        let (_path_dir, path) = temp_db("fresh");
         let key = [6u8; 32];
         let store = Store::open(&path, &key).unwrap();
         assert_eq!(ran(&store), every_migration());
@@ -1064,7 +1063,7 @@ mod tests {
     #[test]
     fn a_profile_from_either_sync_branch_can_install_the_other_branchs_migration() {
         for first in [&SYNC_PROJECTION_MIGRATION, &docs::OUTBOX_PLAN_MIGRATION] {
-            let path = temp_db("sync-merge-migrations");
+            let (_path_dir, path) = temp_db("sync-merge-migrations");
             let key = [6; 32];
             let store = Store::open(&path, &key).unwrap();
             store
@@ -1093,7 +1092,7 @@ mod tests {
     #[test]
     fn a_database_from_a_newer_build_is_refused() {
         let key = [9u8; 32];
-        let unknown = temp_db("newer-name");
+        let (_unknown_dir, unknown) = temp_db("newer-name");
         Store::open(&unknown, &key)
             .unwrap()
             .write(|w| {
@@ -1103,7 +1102,7 @@ mod tests {
         let e = Store::open(&unknown, &key).err().expect("opened a database with a migration it does not know");
         assert!(e.to_string().contains("it has run later/001-something, which this build does not know"), "{e}");
 
-        let counted = temp_db("newer-count");
+        let (_counted_dir, counted) = temp_db("newer-count");
         connect(&counted, &key).unwrap().execute_batch("pragma user_version = 4").unwrap();
         let e = Store::open(&counted, &key).err().expect("opened a database counted past the slice");
         assert!(e.to_string().contains("newer KRNL OS (schema 4)"), "{e}");
@@ -1111,7 +1110,8 @@ mod tests {
 
     #[test]
     fn a_failed_write_leaves_nothing() {
-        let store = Store::open_for_test(&temp_db("rollback"), &[1u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("rollback");
+        let store = Store::open_for_test(&store_path, &[1u8; 32]).unwrap();
         store.write(|w| Ok(w.conn().execute("create table t (x)", [])?)).unwrap();
         let r: Result<()> = store.write(|w| {
             w.conn().execute("insert into t values (1)", [])?;
@@ -1124,7 +1124,8 @@ mod tests {
 
     #[test]
     fn what_a_write_asks_to_undo_runs_only_when_it_does_not_commit_last_first() {
-        let store = Store::open_for_test(&temp_db("on-rollback"), &[1u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("on-rollback");
+        let store = Store::open_for_test(&store_path, &[1u8; 32]).unwrap();
         let undone = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let note = |what: &'static str| {
             let undone = std::sync::Arc::clone(&undone);

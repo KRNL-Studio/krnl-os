@@ -6,6 +6,7 @@ use crate::Identity;
 use axum::body::Body;
 use axum::http::{Method, Request};
 use krnl_store::sign_in::{bind, Via};
+use krnl_store::test_support::{test_dir, TempDir};
 use krnl_store::Store;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -113,15 +114,9 @@ impl Verifier for Fake {
         })
     }
 }
-fn app() -> (App, String) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "krnl-native-auth-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open_for_test(&dir.join("krnl.db"), &[42; 32]).unwrap();
+fn app() -> (TempDir, App, String) {
+    let dir = test_dir("krnl-native-auth-");
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[42; 32]).unwrap();
     let identity =
         Identity { token_identifier: format!("local|{}", store.device()), name: "Native".into(), email: String::new() };
     let user = store
@@ -136,13 +131,13 @@ fn app() -> (App, String) {
         .unwrap();
     let app = App::new(store, identity, None);
     app.port.set(12345).unwrap();
-    (app, user)
+    (dir, app, user)
 }
-fn installed() -> (Arc<App>, String, Fake) {
-    let (mut app, user) = app();
+fn installed() -> (TempDir, Arc<App>, String, Fake) {
+    let (dir, mut app, user) = app();
     let fake = Fake::default();
     app.install_native_verifier(fake.clone());
-    (Arc::new(app), user, fake)
+    (dir, Arc::new(app), user, fake)
 }
 async fn request(app: Arc<App>, method: Method, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
     let mut req = Request::builder().method(method).uri(PATH);
@@ -195,14 +190,14 @@ fn rows(app: &App) -> Value {
 }
 #[tokio::test]
 async fn default_headless_is_unavailable_and_restart_has_no_proof() {
-    let (app, _) = app();
+    let (_app_dir, app, _) = app();
     let app = Arc::new(app);
     let before = rows(&app);
     assert_reauth(guard(&app));
     assert_eq!(authenticate(app.clone()).await, refused(503, "unavailable", UNAVAILABLE));
     assert_reauth(guard(&app));
     assert_eq!(rows(&app), before);
-    let (native, _, _) = installed();
+    let (_native_dir, native, _, _) = installed();
     assert_eq!(authenticate(native.clone()).await, (200, json!({ "ok": true })));
     assert!(guard(&native).is_ok());
     let path = native.store.path().to_owned();
@@ -213,7 +208,7 @@ async fn default_headless_is_unavailable_and_restart_has_no_proof() {
 }
 #[tokio::test]
 async fn route_rejects_untrusted_credentials_people_hosts_methods_and_bodies_before_prompting() {
-    let (app, _, fake) = installed();
+    let (_app_dir, app, _, fake) = installed();
     let before = rows(&app);
     for headers in [
         vec![],
@@ -273,7 +268,7 @@ async fn route_rejects_untrusted_credentials_people_hosts_methods_and_bodies_bef
 #[tokio::test]
 async fn missing_binding_live_user_or_matching_native_subject_never_prompts() {
     for missing in ["binding", "user", "subject"] {
-        let (mut app, user) = app();
+        let (_app_dir, mut app, user) = app();
         let fake = Fake::default();
         app.install_native_verifier(fake.clone());
         if missing == "subject" {
@@ -300,7 +295,7 @@ async fn missing_binding_live_user_or_matching_native_subject_never_prompts() {
 }
 #[tokio::test]
 async fn proof_is_profile_bound_and_actual_guard_refuses_agent_credentials_and_other_identities() {
-    let (app, _, _) = installed();
+    let (_app_dir, app, _, _) = installed();
     let before = rows(&app);
     assert_eq!(authenticate(app.clone()).await.0, 200);
     app.store
@@ -320,13 +315,13 @@ async fn proof_is_profile_bound_and_actual_guard_refuses_agent_credentials_and_o
         })
         .unwrap();
     assert!(guard(&app).is_ok());
-    let (other_app, _, _) = installed();
+    let (_other_app_dir, other_app, _, _) = installed();
     assert_reauth(guard(&other_app));
     assert_eq!(rows(&app), before);
 }
 #[tokio::test]
 async fn failure_cancel_unavailable_and_panic_clear_previous_proof() {
-    let (app, _, fake) = installed();
+    let (_app_dir, app, _, fake) = installed();
     let before = rows(&app);
     for (step, answer) in [
         (Step::Error(VerificationError::Failed), refused(403, "reauth", DID_NOT_COMPLETE)),
@@ -346,7 +341,7 @@ async fn failure_cancel_unavailable_and_panic_clear_previous_proof() {
 }
 #[tokio::test]
 async fn linux_setup_refusals_clear_proof_and_leave_both_schedules_blocked() {
-    let (app, _, fake) = installed();
+    let (_app_dir, app, _, fake) = installed();
     let workspace = proof_workspace(&app);
     for (error, code, message) in [
         (VerificationError::LinuxPolicyMissing, "linux_policy_missing", "The KRNL OS polkit policy is missing."),
@@ -371,7 +366,7 @@ async fn linux_setup_refusals_clear_proof_and_leave_both_schedules_blocked() {
 
 #[tokio::test]
 async fn one_challenge_per_app_busy_response_cannot_publish_proof_or_cancel_the_owner() {
-    let (app, _, fake) = installed();
+    let (_app_dir, app, _, fake) = installed();
     let before = rows(&app);
     let (started, reply) = fake.defer();
     let request = tokio::spawn(authenticate(app.clone()));
@@ -388,7 +383,7 @@ async fn one_challenge_per_app_busy_response_cannot_publish_proof_or_cancel_the_
 }
 #[tokio::test]
 async fn dropped_http_task_cancels_and_late_completion_never_grants() {
-    let (app, _, fake) = installed();
+    let (_app_dir, app, _, fake) = installed();
     let before = rows(&app);
     let (started, reply) = fake.defer();
     let request = tokio::spawn(authenticate(app.clone()));
@@ -405,7 +400,7 @@ async fn dropped_http_task_cancels_and_late_completion_never_grants() {
 }
 #[tokio::test]
 async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
-    let (mut app, _) = app();
+    let (_app_dir, mut app, _) = app();
     let fake = Fake::default();
     app.install_native_verifier(fake.clone());
     app.native_auth.limit = Duration::from_millis(200);
@@ -434,7 +429,7 @@ async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
 #[tokio::test]
 async fn profile_change_during_prompt_refuses_without_holding_the_store() {
     for change in ["binding", "user", "metadata"] {
-        let (app, user, fake) = installed();
+        let (_app_dir, app, user, fake) = installed();
         let (started, reply) = fake.defer();
         let request = tokio::spawn(authenticate(app.clone()));
         started.await.unwrap();
@@ -461,7 +456,7 @@ async fn profile_change_during_prompt_refuses_without_holding_the_store() {
 }
 #[tokio::test]
 async fn freshness_is_non_sliding_inclusive_at_ten_minutes_and_expires_on_either_clock() {
-    let (app, _, _) = installed();
+    let (_app_dir, app, _, _) = installed();
     let before = rows(&app);
     for (mono, wall, allowed) in [
         (0, 0, true),
@@ -500,7 +495,7 @@ async fn freshness_is_non_sliding_inclusive_at_ten_minutes_and_expires_on_either
 }
 #[tokio::test]
 async fn guard_rereads_binding_after_success_instead_of_trusting_ctx_memo() {
-    let (app, user, _) = installed();
+    let (_app_dir, app, user, _) = installed();
     assert_eq!(authenticate(app.clone()).await.0, 200);
     app.store
         .write(|w| {
@@ -513,8 +508,8 @@ async fn guard_rereads_binding_after_success_instead_of_trusting_ctx_memo() {
 
 #[tokio::test]
 async fn a_live_device_key_for_this_profile_cannot_replace_the_launch_bearer() {
-    let (app, _, fake) = installed();
-    let world = crate::functions::agent_api::tests::World { app: app.clone() };
+    let (_app_dir, app, _, fake) = installed();
+    let world = crate::functions::agent_api::tests::World { app: app.clone(), _dir: None };
     let studio = world.studio("Native authentication");
     world.key(&studio, "Native device");
     let key = world.raw_key("Native device");
@@ -532,7 +527,7 @@ async fn a_live_device_key_for_this_profile_cannot_replace_the_launch_bearer() {
 
 #[tokio::test]
 async fn observed_wall_rollback_invalidates_instead_of_reviving_or_extending_proof() {
-    let (app, _, _) = installed();
+    let (_app_dir, app, _, _) = installed();
     assert_eq!(authenticate(app.clone()).await.0, 200);
     let at = app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at;
     app.store
@@ -596,14 +591,14 @@ fn lifecycle_rows(app: &App) -> Value {
     json!({ "rows": value, "ops": rows(app) })
 }
 fn proof_workspace(app: &Arc<App>) -> String {
-    let world = crate::functions::agent_api::tests::World { app: app.clone() };
+    let world = crate::functions::agent_api::tests::World { app: app.clone(), _dir: None };
     world.ui("workspaces:create", json!({ "name": "Proof fixture" })).as_str().unwrap().to_owned()
 }
 
 // TS: hub/convex/accountDeletion.test.ts:65-84 and workspaceDeletion.test.ts:61-87, native guard controls.
 #[tokio::test]
 async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile_proofs_without_writes() {
-    let (app, user, _) = installed();
+    let (_app_dir, app, user, _) = installed();
     let workspace = proof_workspace(&app);
     let other = Identity { token_identifier: "test|foreign".into(), ..app.identity.clone() };
     // A different subject reaching the same user does not acquire the native subject's proof.
@@ -662,7 +657,7 @@ async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile
 // Route authentication establishes real private proof; only the OS clock is scoped under cfg(test).
 #[tokio::test]
 async fn actual_schedules_enforce_exact_non_sliding_deadline_and_sleep_inclusive_time() {
-    let (app, _, _) = installed();
+    let (_app_dir, app, _, _) = installed();
     let workspace = proof_workspace(&app);
     let clock = Clock::new();
     for (path, args) in schedule_calls(&workspace) {
@@ -709,7 +704,7 @@ async fn actual_schedules_enforce_exact_non_sliding_deadline_and_sleep_inclusive
 
 #[tokio::test]
 async fn actual_schedules_sample_after_profile_reads_and_mutex_waits() {
-    let (app, _, _) = installed();
+    let (_app_dir, app, _, _) = installed();
     let workspace = proof_workspace(&app);
     let clock = Clock::new();
     for (path, args) in schedule_calls(&workspace) {
@@ -751,7 +746,7 @@ async fn actual_schedules_sample_after_profile_reads_and_mutex_waits() {
 
 #[tokio::test]
 async fn failed_or_reversed_clock_cannot_grant_or_revive_proof() {
-    let (app, _, fake) = installed();
+    let (_app_dir, app, _, fake) = installed();
     let workspace = proof_workspace(&app);
     let clock = Clock::new();
     for (path, args) in schedule_calls(&workspace) {
@@ -788,7 +783,7 @@ async fn failed_or_reversed_clock_cannot_grant_or_revive_proof() {
 
 #[tokio::test]
 async fn late_final_profile_read_cannot_publish_and_expired_challenges_stay_cancelled() {
-    let (app, _, _) = installed();
+    let (_app_dir, app, _, _) = installed();
     let clock = Clock::new();
     let at = Moment::now().unwrap();
     let time = clock.time.clone();
@@ -833,9 +828,9 @@ fn unsupported_production_clock_has_no_test_clock_fallback() {
 
 #[tokio::test]
 async fn headless_actual_schedules_stay_unavailable_after_ensure_and_caller_proof_fields() {
-    let (app, _) = app();
+    let (_app_dir, app, _) = app();
     let app = Arc::new(app);
-    crate::functions::agent_api::tests::World { app: app.clone() }.ui("users:ensure", json!({}));
+    crate::functions::agent_api::tests::World { app: app.clone(), _dir: None }.ui("users:ensure", json!({}));
     let workspace = proof_workspace(&app);
     let before = lifecycle_rows(&app);
     assert_eq!(authenticate(app.clone()).await, refused(503, "unavailable", UNAVAILABLE));
