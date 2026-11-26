@@ -356,6 +356,15 @@ fn the_test_build_supports_sqlite_dbpage() {
 }
 
 #[test]
+fn bundled_sqlcipher_includes_the_wal_reset_fix() {
+    let conn = Connection::open_in_memory().unwrap();
+    let cipher: String = conn.query_row("pragma cipher_version", [], |row| row.get(0)).unwrap();
+    let version: Vec<u32> = cipher.split_whitespace().next().unwrap().split('.').map(|n| n.parse().unwrap()).collect();
+    assert!(version.as_slice() >= [4, 14, 0].as_slice(), "SQLCipher {cipher}");
+    assert!(krnl_store::rusqlite::version_number() >= 3_051_003);
+}
+
+#[test]
 fn v2_refuses_tampering_even_with_a_matching_marker() {
     let source = scratch("tamper");
     let db = database(source.path(), &["Ada"]);
