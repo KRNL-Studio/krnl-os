@@ -13,7 +13,7 @@ use krnl_docs::pm::transform::Transform;
 use krnl_docs::yjs::{Mapping, YDoc};
 use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::sync_rebuild::SyncRowStateV2;
-use krnl_store::{Doc, Read, Write};
+use krnl_store::{kept_field, Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -170,10 +170,10 @@ fn move_in_page(w: &Write, page_id: &str) -> AppResult<()> {
         }
     };
     doc_projection::project(w, page_id, &projected)?;
+    let page = kept_field("id");
     w.conn()
         .execute(
-            "delete from importedRows where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3
-             and workspaceId = ?4",
+            &format!("delete from importedRows where tbl in (?1, ?2) and {page} = ?3 and workspaceId = ?4"),
             params![SNAPSHOTS, DELTAS, page_id, workspace_id],
         )
         .map_err(anyhow::Error::from)?;
@@ -303,10 +303,13 @@ fn has_doc_updates(r: &Read, page_id: &str) -> anyhow::Result<bool> {
 // under the same page id are never used, changed or deleted. This checks the core's non-negative
 // whole-number versions.
 fn check_rows(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<()> {
-    let mut stmt = r.conn().prepare_cached(
+    // Match the kept-row ID index in every per-page query. Scanning the workspace's editor rows
+    // for each page keeps the single writer busy for much longer during a large import.
+    let page = kept_field("id");
+    let mut stmt = r.conn().prepare_cached(&format!(
         "select tbl, doc, id from importedRows
-         where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3 and workspaceId = ?4",
-    )?;
+         where tbl in (?1, ?2) and {page} = ?3 and workspaceId = ?4",
+    ))?;
     let rows = stmt.query_map(params![SNAPSHOTS, DELTAS, page_id, workspace_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?;
@@ -333,12 +336,13 @@ fn check_rows(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<()>
 // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:124 getSnapshot.
 // TS: hub/convex/prosemirror.ts:69 liveDocument asks for the newest snapshot, without a version.
 fn get_snapshot(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<Option<Snapshot>> {
+    let page = kept_field("id");
     let text = r
         .conn()
-        .prepare_cached(
-            "select doc from importedRows where tbl = ?1 and json_extract(doc, '$.id') = ?2 and workspaceId = ?3
+        .prepare_cached(&format!(
+            "select doc from importedRows where tbl = ?1 and {page} = ?2 and workspaceId = ?3
              order by json_extract(doc, '$.version') desc, created desc, id desc limit 1",
-        )?
+        ))?
         .query_row(params![SNAPSHOTS, page_id, workspace_id], |row| row.get::<_, String>(0))
         .optional()?;
     Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
@@ -348,16 +352,14 @@ fn get_snapshot(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<O
 // TS: hub/convex/prosemirror.ts:72 liveDocument reads the latest delta, else the latest snapshot.
 // check_rows has made every version a whole number, so one stored as 2.0 is read as 2.
 fn latest_version(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<Option<i64>> {
+    let page = kept_field("id");
+    let mut stmt = r.conn().prepare_cached(&format!(
+        "select cast(json_extract(doc, '$.version') as integer) from importedRows
+         where tbl = ?1 and {page} = ?2 and workspaceId = ?3
+         order by json_extract(doc, '$.version') desc, created desc, id desc limit 1",
+    ))?;
     for table in [DELTAS, SNAPSHOTS] {
-        let version = r
-            .conn()
-            .prepare_cached(
-                "select cast(json_extract(doc, '$.version') as integer) from importedRows
-                 where tbl = ?1 and json_extract(doc, '$.id') = ?2 and workspaceId = ?3
-                 order by json_extract(doc, '$.version') desc, created desc, id desc limit 1",
-            )?
-            .query_row(params![table, page_id, workspace_id], |row| row.get(0))
-            .optional()?;
+        let version = stmt.query_row(params![table, page_id, workspace_id], |row| row.get(0)).optional()?;
         if version.is_some() {
             return Ok(version);
         }
@@ -387,10 +389,11 @@ fn fetch_steps(
     workspace_id: &str,
     after_version: i64,
 ) -> anyhow::Result<(Vec<String>, Vec<Value>)> {
-    let mut stmt = r.conn().prepare_cached(
-        "select doc from importedRows where tbl = ?1 and json_extract(doc, '$.id') = ?2 and workspaceId = ?3
+    let page = kept_field("id");
+    let mut stmt = r.conn().prepare_cached(&format!(
+        "select doc from importedRows where tbl = ?1 and {page} = ?2 and workspaceId = ?3
          and json_extract(doc, '$.version') > ?4 order by json_extract(doc, '$.version'), created, id limit ?5",
-    )?;
+    ))?;
     // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:161 fetchSteps.
     let rows = stmt.query_map(params![DELTAS, page_id, workspace_id, after_version, MAX_DELTA_FETCH], |row| {
         row.get::<_, String>(0)
