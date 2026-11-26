@@ -6,9 +6,10 @@
 //!              [--auth-mode local|token|workos] [--tokens-file FILE] [--public-origin ORIGIN]
 //!              [--jwks-url URL --issuer ISS [--audience AUD] (--workos-org-id ORG | --workos-subject SUB)
 //!               [--admin-role ROLE]...]
-//!              [--cors-origin ORIGIN]... [--allowed-host HOST]... [--trust-proxy]
+//!              [--cors-origin ORIGIN]... [--allowed-host HOST]...
+//!              [--trust-proxy [--trust-proxy-header x-forwarded-for|fly-client-ip] [--trusted-proxy CIDR]...]
 //!              [--workos-allowed-origin ORIGIN]
-//!              [--backup-interval-secs N [--backup-retain N]] [--blob-delete-grace-secs N]
+//!              [--backup-interval-secs N [--backup-retain N]] [--blob-delete-grace-secs N] [--init | --restore]
 //!   krnl-serve snapshot export --db PATH (--keychain PROFILE | --key-hex HEX) --out FILE
 //!              [--snapshot-key-hex HEX] [--force]
 //!   krnl-serve snapshot import --in FILE --db PATH (--keychain PROFILE | --key-hex HEX)
@@ -34,11 +35,21 @@
 //! KRNL_WORKOS_SUBJECT, KRNL_WORKOS_ADMIN_ROLES (comma separated), KRNL_ADMIN_TOKEN, KRNL_CORS_ORIGINS and
 //! KRNL_ALLOWED_HOSTS (comma separated), KRNL_BACKUP_INTERVAL_SECS, KRNL_BACKUP_RETAIN,
 //! KRNL_BLOB_DELETE_GRACE_SECS, KRNL_MAX_IMPORT_BYTES, KRNL_SHUTDOWN_GRACE_SECS, KRNL_TRUST_PROXY (1),
-//! KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
+//! KRNL_TRUST_PROXY_HEADER, KRNL_TRUSTED_PROXIES (comma separated), KRNL_INIT (1), KRNL_RESTORE (1), KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
 //! (storage_s3.rs).
 //!
+//! A hosted core refuses to start when its database is missing (a new or unmounted volume) rather than
+//! make an empty workspace: restore a backup or import an export first, or pass `--init` (KRNL_INIT=1)
+//! once for a workspace that is meant to be new. A core for one person makes its database as before.
+//! `--restore` (KRNL_RESTORE=1) makes the start a restore: with no database, the newest verified
+//! backup (or KRNL_BACKUP_KEY's) is put in place first, as `backup restore` would, and then served. With
+//! a database there it does nothing. Unset both once the workspace is up (docs/fly.md).
+//!
 //! `--trust-proxy` takes a loopback peer (a TLS proxy such as Caddy on this machine) at its word about the
-//! caller's address (`X-Forwarded-For`, `X-Real-IP`), so the per-address limits count each caller.
+//! caller's address (the last `X-Forwarded-For` entry, else `X-Real-IP`), so the per-address limits count
+//! each caller. `--trusted-proxy CIDR` names the peers that are the proxy instead of loopback, and
+//! `--trust-proxy-header fly-client-ip` reads Fly's `Fly-Client-IP` instead (docs/fly.md). A header from
+//! any other peer is ignored.
 //! `--workos-allowed-origin` names the one KRNL Cloud dashboard origin that may hand a browser a session
 //! (`POST /auth/session`) across origins; it must be on the same site as this core for the cookie to
 //! stick.
@@ -63,7 +74,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use krnl_api::backup::BackupConfig;
-use krnl_api::hosted::Cors;
+use krnl_api::hosted::{Cors, TrustProxy};
 use krnl_api::remote_auth::{AuthMode, RemoteAuth, WorkosConfig};
 use krnl_api::snapshot::{ExportOptions, ImportOptions, Rebind};
 use krnl_api::storage_s3::{S3Client, S3Config};
@@ -323,6 +334,23 @@ async fn serve(args: &[String]) -> Result<()> {
         .map(|o| krnl_api::storage::parse_public_origin(&o))
         .transpose()?;
     let (backups, grace) = backups_and_grace(args, blobs.is_some())?;
+    let trust = trust_proxy(args)?;
+    let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
+    ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
+    if restore {
+        let client = S3Client::new(blobs.clone().context("--restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?);
+        let options = krnl_api::backup::RestoreOptions {
+            backup: arg(args, "--backup-key", Some("KRNL_BACKUP_KEY")).map(|k| k.trim().to_owned()),
+            max_bytes: number(args, "--max-import-bytes", "KRNL_MAX_IMPORT_BYTES")?
+                .unwrap_or(krnl_api::snapshot::DEFAULT_MAX_IMPORT_BYTES),
+            force: false,
+        };
+        let key = database_key(args, !db.metadata().is_ok_and(|m| m.len() > 0))?;
+        match krnl_api::backup::restore_if_missing(&client, &db, &key, &options)? {
+            Some(info) => tracing::info!("restored {} onto {} before starting", info.object, db.display()),
+            None => tracing::info!("--restore: {} has data already, so nothing was restored", db.display()),
+        }
+    }
     if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -330,6 +358,7 @@ async fn serve(args: &[String]) -> Result<()> {
     // An import cut short leaves the database it replaced beside this one: nothing is opened (or made
     // empty) until the operator settles which one stays.
     krnl_api::snapshot::check_interrupted(&db)?;
+    krnl_api::hosted::check_new_workspace(&db, mode != AuthMode::Local, init)?;
     let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
     let key = database_key(args, !has_data)?;
     let store = Store::open_locked(lock, &db, &key)?;
@@ -346,7 +375,10 @@ async fn serve(args: &[String]) -> Result<()> {
     app.install_remote_auth(auth);
     app.set_cors(cors);
     app.set_allowed_hosts(args_all(args, "--allowed-host", "KRNL_ALLOWED_HOSTS"));
-    app.set_trust_proxy(trust_proxy(args));
+    if let Some(trust) = trust {
+        tracing::info!("trusting {:?} from {:?} for callers' addresses", trust.header, trust.peers);
+        app.set_trust_proxy(trust);
+    }
     if let Some(origin) = arg(args, "--workos-allowed-origin", Some("KRNL_WORKOS_ALLOWED_ORIGIN")) {
         ensure!(app.remote_auth.is_remote(), "--workos-allowed-origin needs --auth-mode token or workos");
         app.set_session_origin(krnl_api::remote_auth::parse_allowed_origin(&origin)?);
@@ -466,16 +498,42 @@ fn checkpoint_report(db: &std::path::Path, done: &Result<Option<krnl_api::hosted
     }
 }
 
-/// `--trust-proxy`, or KRNL_TRUST_PROXY=1 / true.
-fn trust_proxy(args: &[String]) -> bool {
-    flag(args, "--trust-proxy")
-        || std::env::var("KRNL_TRUST_PROXY")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+fn env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// `--init`, or KRNL_INIT=1: this hosted core may make a new, empty workspace.
+fn init(args: &[String]) -> bool {
+    flag(args, "--init") || env_on("KRNL_INIT")
+}
+
+/// `--trust-proxy` (KRNL_TRUST_PROXY=1), with the header to read (`--trust-proxy-header`,
+/// KRNL_TRUST_PROXY_HEADER; X-Forwarded-For by default) and the peers that are the proxy
+/// (`--trusted-proxy CIDR`..., KRNL_TRUSTED_PROXIES; loopback by default).
+fn trust_proxy(args: &[String]) -> Result<Option<TrustProxy>> {
+    let header = arg(args, "--trust-proxy-header", Some("KRNL_TRUST_PROXY_HEADER"));
+    let peers = args_all(args, "--trusted-proxy", "KRNL_TRUSTED_PROXIES");
+    if !(flag(args, "--trust-proxy") || env_on("KRNL_TRUST_PROXY")) {
+        ensure!(
+            header.is_none() && peers.is_empty(),
+            "--trust-proxy-header and --trusted-proxy need --trust-proxy (KRNL_TRUST_PROXY=1)"
+        );
+        return Ok(None);
+    }
+    let mut trust = TrustProxy::loopback();
+    if let Some(header) = header {
+        trust.header = header.parse()?;
+    }
+    if !peers.is_empty() {
+        trust.peers = peers.iter().map(|p| p.parse()).collect::<Result<_>>()?;
+    }
+    Ok(Some(trust))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krnl_api::hosted::ProxyHeader;
     use krnl_store::test_support::test_dir;
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -541,8 +599,27 @@ mod tests {
 
     #[test]
     fn a_proxy_is_trusted_only_when_told_so() {
-        assert!(!trust_proxy(&args(&[])) || std::env::var("KRNL_TRUST_PROXY").is_ok());
-        assert!(trust_proxy(&args(&["--trust-proxy"])));
+        if std::env::var_os("KRNL_TRUST_PROXY").is_none() {
+            assert_eq!(trust_proxy(&args(&[])).unwrap(), None);
+            let err = trust_proxy(&args(&["--trusted-proxy", "0.0.0.0/0"])).unwrap_err();
+            assert!(err.to_string().contains("need --trust-proxy"), "{err}");
+        }
+        // Alone: loopback peers, X-Forwarded-For, as before.
+        assert_eq!(trust_proxy(&args(&["--trust-proxy"])).unwrap(), Some(TrustProxy::loopback()));
+        // On Fly.
+        let fly = trust_proxy(&args(&[
+            "--trust-proxy",
+            "--trust-proxy-header",
+            "fly-client-ip",
+            "--trusted-proxy",
+            "0.0.0.0/0",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(fly.header, ProxyHeader::FlyClientIp);
+        assert_eq!(fly.peers, vec!["0.0.0.0/0".parse().unwrap()]);
+        assert!(trust_proxy(&args(&["--trust-proxy", "--trusted-proxy", "10.0.0.1/8"])).is_err());
+        assert!(trust_proxy(&args(&["--trust-proxy", "--trust-proxy-header", "forwarded"])).is_err());
     }
 
     #[test]
