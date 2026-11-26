@@ -2,6 +2,7 @@
 //! the tests' own. Each test's jobs leave a `users` row named by the test's key when they run, so a
 //! test can count runs in the store itself.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::{Arc, Mutex};
 
 use krnl_core::{AppError, AppResult, Clock, Table};
@@ -112,12 +113,11 @@ pub(super) const FUNCTIONS: Functions = &[
     ("schedulerTest:laterThenFail", Run::Mutation(later_then_fail)),
 ];
 
-fn app(name: &str) -> Arc<App> {
-    let dir = std::env::temp_dir().join(format!("krnl-jobs-{}-{name}-{}", std::process::id(), rand::random::<u32>()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open_for_test(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
+fn app(name: &str) -> (TempDir, Arc<App>) {
+    let dir = test_dir(&format!("krnl-jobs-{name}-"));
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
     let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
-    Arc::new(App::new(store, me, None))
+    (dir, Arc::new(App::new(store, me, None)))
 }
 
 fn schedule(app: &App, at: f64, path: &str, key: &str) -> String {
@@ -152,7 +152,7 @@ fn set(app: &App, id: &str, patch: Value) {
 
 #[test]
 fn an_unsettled_mutation_only_retries_writing_the_outcome() {
-    let app = app("unsettled");
+    let (_app_dir, app) = app("unsettled");
     let at = now_ms();
     let id = schedule(&app, at - 1000.0, "schedulerTest:countedFailure", "unsettled");
     app.store
@@ -176,7 +176,7 @@ fn an_unsettled_mutation_only_retries_writing_the_outcome() {
 
 #[test]
 fn a_job_runs_once_when_it_is_due_and_not_before() {
-    let app = app("once");
+    let (_app_dir, app) = app("once");
     let id = schedule(&app, now_ms() + 60_000.0, "schedulerTest:count", "once");
     let stored = job(&app, &id);
     assert_eq!(str_of(&stored, "name"), "schedulerTest:count");
@@ -200,7 +200,7 @@ fn a_job_runs_once_when_it_is_due_and_not_before() {
 
 #[test]
 fn jobs_run_earliest_first_and_a_pass_runs_at_most_twenty() {
-    let app = app("order");
+    let (_app_dir, app) = app("order");
     let now = now_ms();
     let late = schedule(&app, now - 1_000.0, "schedulerTest:count", "late");
     let early = schedule(&app, now - 5_000.0, "schedulerTest:count", "early");
@@ -217,7 +217,7 @@ fn jobs_run_earliest_first_and_a_pass_runs_at_most_twenty() {
 
 #[test]
 fn a_job_scheduled_by_a_write_that_fails_is_never_stored() {
-    let app = app("rolled-back");
+    let (_app_dir, app) = app("rolled-back");
     let body =
         json!({ "calls": [{ "kind": "mutation", "path": "schedulerTest:laterThenFail", "args": { "key": "never" } }] });
     let answer = tokio::runtime::Runtime::new().unwrap().block_on(crate::rpc::handle_as(
@@ -233,7 +233,7 @@ fn a_job_scheduled_by_a_write_that_fails_is_never_stored() {
 
 #[test]
 fn a_failing_job_is_marked_failed_with_its_message_and_leaves_nothing_behind() {
-    let app = app("fails");
+    let (_app_dir, app) = app("fails");
     let id = schedule(&app, now_ms(), "schedulerTest:fail", "fails");
     due(&app, now_ms() + 1.0);
     let failed = job(&app, &id);
@@ -245,7 +245,7 @@ fn a_failing_job_is_marked_failed_with_its_message_and_leaves_nothing_behind() {
 
 #[test]
 fn a_canceled_job_never_runs() {
-    let app = app("cancel");
+    let (_app_dir, app) = app("cancel");
     let id = schedule(&app, now_ms(), "schedulerTest:count", "canceled");
     app.store.write(|w| Ok(cancel(w, &id)?)).unwrap();
     // An id that names no job, or another table's row, changes nothing.
@@ -259,7 +259,7 @@ fn a_canceled_job_never_runs() {
 
 #[test]
 fn an_action_runs_outside_a_transaction_and_one_a_stop_cut_short_is_failed_not_run_again() {
-    let app = app("actions");
+    let (_app_dir, app) = app("actions");
     let id = schedule(&app, now_ms(), "schedulerTest:act", "acted");
     due(&app, now_ms() + 1.0);
     assert_eq!(kind(&job(&app, &id)), "success");
@@ -281,7 +281,7 @@ fn an_action_runs_outside_a_transaction_and_one_a_stop_cut_short_is_failed_not_r
 
 #[test]
 fn an_action_that_panics_is_failed_and_gives_its_place_back() {
-    let app = app("panics");
+    let (_app_dir, app) = app("panics");
     let id = schedule(&app, now_ms(), "schedulerTest:panic", "panics");
     due(&app, now_ms() + 1.0);
     assert_eq!(job(&app, &id)["state"], json!({ "kind": "failed", "error": "the action panicked" }));
@@ -291,7 +291,7 @@ fn an_action_that_panics_is_failed_and_gives_its_place_back() {
 #[test]
 fn a_job_left_running_is_failed_whatever_its_path_names_now() {
     // Marked running by a build in which this path was an action; now it names a mutation.
-    let app = app("renamed");
+    let (_app_dir, app) = app("renamed");
     let id = schedule(&app, now_ms(), "schedulerTest:count", "renamed");
     set(&app, &id, json!({ "state": { "kind": "inProgress" } }));
     assert_eq!(recover(&app).unwrap(), 1);
@@ -302,7 +302,7 @@ fn a_job_left_running_is_failed_whatever_its_path_names_now() {
 
 #[test]
 fn at_most_twenty_actions_run_at_once_and_the_rest_wait_their_turn() {
-    let app = app("busy");
+    let (_app_dir, app) = app("busy");
     let now = now_ms();
     let ids: Vec<String> =
         (0..21).map(|i| schedule(&app, now - 100.0 + i as f64, "schedulerTest:wait", &format!("busy-{i}"))).collect();
@@ -328,7 +328,7 @@ fn at_most_twenty_actions_run_at_once_and_the_rest_wait_their_turn() {
 /// KOB-249: twenty actions run, twenty more are due before a mutation, and the mutation runs anyway.
 #[test]
 fn a_due_mutation_runs_while_every_action_place_is_taken() {
-    let app = app("behind");
+    let (_app_dir, app) = app("behind");
     let now = now_ms();
     let held: Vec<String> =
         (0..20).map(|i| schedule(&app, now - 300.0 + i as f64, "schedulerTest:hold", &format!("held-{i}"))).collect();
@@ -357,7 +357,7 @@ fn a_due_mutation_runs_while_every_action_place_is_taken() {
 /// More due mutations behind the waiting actions than a pass runs: the loop comes straight back.
 #[test]
 fn a_pass_full_of_mutations_behind_waiting_actions_asks_for_another_at_once() {
-    let app = app("behind-many");
+    let (_app_dir, app) = app("behind-many");
     let now = now_ms();
     app.scheduler.running.store(20, std::sync::atomic::Ordering::SeqCst);
     let waiting = schedule(&app, now - 500.0, "schedulerTest:act", "waits");
@@ -377,7 +377,7 @@ fn a_pass_full_of_mutations_behind_waiting_actions_asks_for_another_at_once() {
 
 #[test]
 fn finished_jobs_are_purged_after_a_week_and_the_rest_are_kept() {
-    let app = app("purge");
+    let (_app_dir, app) = app("purge");
     let now = now_ms();
     let week = JOB_RETENTION_MS;
     let old_done = schedule(&app, now - week - 60_000.0, "schedulerTest:count", "a");
@@ -396,7 +396,7 @@ fn finished_jobs_are_purged_after_a_week_and_the_rest_are_kept() {
 
 #[test]
 fn jobs_stay_on_this_device() {
-    let app = app("local");
+    let (_app_dir, app) = app("local");
     let id = schedule(&app, now_ms(), "schedulerTest:count", "local");
     due(&app, now_ms() + 1.0);
     let (ops, _) = app.store.ops_since(0, 10_000).unwrap();
@@ -423,7 +423,7 @@ fn jobs_stay_on_this_device() {
 
 #[test]
 fn only_a_job_can_be_scheduled_and_one_whose_function_is_gone_fails() {
-    let app = app("unknown");
+    let (_app_dir, app) = app("unknown");
     let refused = app.store.write(|w| Ok(run_at(w, now_ms(), "nowhere:job", json!({}))?));
     assert!(refused.unwrap_err().to_string().contains("nowhere:job"));
     assert!(
@@ -462,7 +462,7 @@ fn a_rolled_back_deletion_due_job_retries_up_to_three_times() {
         ))
     }
 
-    let app = app("deletion-retry");
+    let (_app_dir, app) = app("deletion-retry");
     let path = "workspaceDeletion:due";
     let id = app.store.write(|w| Ok(run_at(w, now_ms(), path, json!({}))?)).unwrap();
     for (retry, delay) in [60_000.0, 120_000.0, 240_000.0].into_iter().enumerate() {
@@ -484,7 +484,7 @@ fn a_rolled_back_deletion_due_job_retries_up_to_three_times() {
 
 #[test]
 fn an_action_called_over_rpc_runs_as_its_caller_and_says_what_it_wrote() {
-    let app = app("rpc-action");
+    let (_app_dir, app) = app("rpc-action");
     let rt = tokio::runtime::Runtime::new().unwrap();
     let call = |kind: &str| {
         let body = json!({ "calls": [{ "kind": kind, "path": "schedulerTest:echo", "args": { "key": "echo" } }] });
@@ -508,7 +508,7 @@ fn an_action_called_over_rpc_runs_as_its_caller_and_says_what_it_wrote() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_loop_runs_a_job_a_call_schedules_as_soon_as_it_is_due() {
-    let app = app("loop");
+    let (_app_dir, app) = app("loop");
     start(&app);
     start(&app);
     let body = json!({ "calls": [{ "kind": "mutation", "path": "schedulerTest:later", "args": { "key": "loop", "delay": 300 } }] });
@@ -534,7 +534,7 @@ async fn the_loop_runs_a_job_a_call_schedules_as_soon_as_it_is_due() {
 // session, and its chunks go with it; one still open stays.
 #[test]
 fn the_periodic_tick_deletes_expired_upload_sessions() {
-    let app = app("uploads");
+    let (_app_dir, app) = app("uploads");
     app.store
         .write(|w| {
             for (id, expires) in [("expired", 1_i64), ("open", 9_999_999_999_999)] {
@@ -720,7 +720,7 @@ fn interrupted_import_predecessor_cannot_process_or_stop_the_successors_import()
 
 #[test]
 fn no_job_runs_or_is_marked_once_the_writes_are_closed() {
-    let app = app("closed-writes");
+    let (_app_dir, app) = app("closed-writes");
     let at = now_ms();
     let id = schedule(&app, at - 1000.0, "schedulerTest:count", "closed-writes");
     let action = schedule(&app, at - 1000.0, "schedulerTest:act", "closed-writes-act");
@@ -739,7 +739,7 @@ fn no_job_runs_or_is_marked_once_the_writes_are_closed() {
 
 #[tokio::test]
 async fn the_loops_blocking_work_is_counted_until_it_ends() {
-    let app = app("blocking-work");
+    let (_app_dir, app) = app("blocking-work");
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let worker = app.clone();
     let task = tokio::spawn(async move { super::blocking(&worker, move |_| rx.recv().ok()).await });

@@ -3,6 +3,7 @@
 //! `/api/storage`, copies that share an object, and deletes that reach the bucket only after their write
 //! commits. Nothing leaves this machine.
 
+use krnl_store::test_support::test_dir;
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1059,9 +1060,8 @@ async fn an_object_a_kept_backup_still_names_is_not_deleted_until_no_backup_does
 
 /// Whether the backup `object` holds a row naming `remote` (it would be restored pointing at it).
 fn backup_names(s3: &MockS3, object: &str, key: &[u8; 32], remote: &str) -> bool {
-    let dir = std::env::temp_dir().join(format!("krnl-s3-backup-{}-{}", std::process::id(), rand::random::<u32>()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let into = dir.join("copy.db");
+    let dir = test_dir("krnl-s3-backup-");
+    let into = dir.path().join("copy.db");
     std::fs::File::create(&into).unwrap();
     let client = S3Client::new(s3.config("ws"));
     crate::backup::download(&client, object, &into, u64::MAX).unwrap();
@@ -1072,7 +1072,6 @@ fn backup_names(s3: &MockS3, object: &str, key: &[u8; 32], remote: &str) -> bool
         })
         .unwrap();
     drop(store);
-    std::fs::remove_dir_all(&dir).ok();
     named > 0
 }
 

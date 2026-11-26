@@ -510,16 +510,15 @@ mod tests {
     use super::*;
     use krnl_core::{new_id, Hlc, Table};
     use krnl_store::sign_in::Via;
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::{Op, Store};
 
-    fn app(name: &str) -> App {
-        let dir =
-            std::env::temp_dir().join(format!("krnl-sign-in-{}-{name}-{}", std::process::id(), new_id(Table::Users)));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[10u8; 32]).unwrap();
+    fn app(name: &str) -> (TempDir, App) {
+        let dir = test_dir(&format!("krnl-sign-in-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[10u8; 32]).unwrap();
         let identity =
             Identity { token_identifier: format!("local|{}", store.device()), name: "Me".into(), email: String::new() };
-        App::new(store, identity, None)
+        (dir, App::new(store, identity, None))
     }
 
     fn user(app: &App) -> Option<krnl_store::Doc> {
@@ -528,7 +527,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_mutation_after_the_writes_close_is_refused_before_it_runs() {
-        let app = Arc::new(app("closed-writes"));
+        let (_dir, app) = app("closed-writes");
+        let app = Arc::new(app);
         let me = app.identity.clone();
         let call = |path: &str| json!({ "calls": [{ "kind": "mutation", "path": path, "args": {} }] });
         let ok = handle_as(app.clone(), me.clone(), call("users:ensure")).await;
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn sign_in_follows_the_binding_and_a_missing_person_stays_missing() {
-        let app = app("binding");
+        let (_app_dir, app) = app("binding");
         let me = app
             .store
             .write(|w| {
@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn a_synced_users_token_cannot_choose_who_this_device_signs_in_as() {
-        let app = app("synced-token");
+        let (_app_dir, app) = app("synced-token");
         let me = app
             .store
             .write(|w| {
@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_users_token_without_a_binding_never_signs_in() {
-        let app = app("legacy");
+        let (_app_dir, app) = app("legacy");
         app.store
             .write(|w| {
                 w.insert(
@@ -636,7 +636,7 @@ mod tests {
     /// the function, so the next such failure says which call it was.
     #[test]
     fn a_call_the_core_has_no_function_for_answers_as_today_and_is_named_in_the_log() {
-        let app = app("unregistered");
+        let (_app_dir, app) = app("unregistered");
         for (kind, path) in [("query", "nothing:here"), ("action", "nothing:here"), ("mutation", "users:me")] {
             let call = json!({ "kind": kind, "path": path, "args": {} });
             let (done, log) = logged(|| run_call(&app, &app.identity, &call, true));
@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn another_tokens_binding_does_not_sign_in_an_unbound_token() {
-        let app = app("other-binding");
+        let (_app_dir, app) = app("other-binding");
         app.store
             .write(|w| {
                 w.insert(
@@ -679,7 +679,7 @@ mod tests {
     // TS: hub/server/handler.test.ts:548 (a Dev Mode connection receipt keeps only the operation marker).
     #[test]
     fn a_dev_mode_receipt_never_stores_or_replays_the_one_time_credential() {
-        let app = app("one-time-receipt");
+        let (_app_dir, app) = app("one-time-receipt");
         let run = |call: Value| run_call(&app, &app.identity, &call, false);
         let mutate = |path: &str, args: Value| {
             let Done::Mutation(value, _) = run(json!({ "kind": "mutation", "path": path, "args": args })) else {

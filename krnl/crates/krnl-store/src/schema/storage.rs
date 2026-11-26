@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn existing_files_and_nonces_survive_the_document_upload_migration() {
-        let path = temp_db("document-upload-upgrade");
+        let (_path_dir, path) = temp_db("document-upload-upgrade");
         let key = [57; 32];
         let added = "storage/002-document-uploads";
         let dependent = "storage/004-ceiling-generation";

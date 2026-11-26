@@ -1327,6 +1327,7 @@ pub(crate) fn database_view(r: &Read, database_id: &str, properties: &Value, req
 mod tests {
     use super::super::database_values::error_text;
     use super::*;
+    use krnl_store::test_support::test_dir;
 
     /// A row as the oracle wrote it: its id, or its id with what the view added.
     /// TS: krnl/tools/database-oracle/view.mts:239-249
@@ -1451,10 +1452,9 @@ mod tests {
     #[test]
     fn a_view_reads_its_database_and_an_announcement_wakes_it() {
         use krnl_store::Store;
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-database-query-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
+
+        let dir = test_dir("krnl-database-query-");
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
         let workspace = krnl_core::new_id(Table::Workspaces);
         let database = krnl_core::new_id(Table::Databases);
         let other = krnl_core::new_id(Table::Databases);
@@ -1486,6 +1486,5 @@ mod tests {
         let (_, writes) = store.write_tracked(|w| w.announce(Table::DatabaseRows, &row)).unwrap();
         assert!(writes.0.get(&format!("id:{database}")).is_some_and(|t| t.contains("databaseRows")), "{writes:?}");
         assert!(writes.0.contains_key(&format!("ws:{workspace}")), "{writes:?}");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

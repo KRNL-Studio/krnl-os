@@ -3,6 +3,7 @@
 //! entries) are put in the store as today's functions write them, as the TypeScript tests do with
 //! `t.run`.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::Arc;
 
 use krnl_core::{AppError, AppResult, Table};
@@ -21,6 +22,7 @@ use crate::{App, Identity};
 /// The app on a new database, for tests here and in the modules beside this one (agents.rs).
 pub(crate) struct World {
     pub(crate) app: Arc<App>,
+    pub(crate) _dir: Option<TempDir>,
 }
 
 /// A workspace the app's person owns, with their member row.
@@ -39,12 +41,10 @@ pub(crate) fn sha256(key: &str) -> String {
 
 impl World {
     pub(crate) fn new(name: &str) -> World {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-agent-{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
+        let dir = test_dir(&format!("krnl-agent-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[5u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-        World { app: Arc::new(App::new(store, me, None)) }
+        World { app: Arc::new(App::new(store, me, None)), _dir: Some(dir) }
     }
 
     pub(crate) fn put(&self, table: Table, v: Value) -> String {
@@ -839,20 +839,20 @@ async fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], bod
     (head[9..12].parse().unwrap(), head.to_ascii_lowercase(), body.to_owned())
 }
 
-/// A workspace with a device key, served: the port, the key and the task serving it.
-async fn served(name: &str) -> (u16, String, tokio::task::JoinHandle<()>) {
+/// A workspace with a device key, its server, and the directory used by the server.
+async fn served(name: &str) -> (Option<TempDir>, u16, String, tokio::task::JoinHandle<()>) {
     let w = World::new(name);
     let s = w.studio("Atlas");
     w.key(&s, "Test device");
     let key = w.raw_key("Test device");
-    let World { app } = w;
+    let World { app, _dir: dir } = w;
     let (port, task) = crate::serve(app, 0).await.unwrap();
-    (port, key, task)
+    (dir, port, key, task)
 }
 
 #[tokio::test]
 async fn the_agent_route_checks_its_request_as_today() {
-    let (port, key, task) = served("route").await;
+    let (_dir, port, key, task) = served("route").await;
     let bearer = format!("Bearer {key}");
     let json = ("Content-Type", "application/json");
     let post = |headers: Vec<(&'static str, String)>, body: &'static str| {
@@ -918,7 +918,7 @@ async fn the_agent_route_checks_its_request_as_today() {
 
 #[tokio::test]
 async fn an_agent_checks_in_over_mcp_with_its_key() {
-    let (port, key, task) = served("mcp").await;
+    let (_dir, port, key, task) = served("mcp").await;
     let bearer = format!("Bearer {key}");
     let meta = format!(
         r#""_meta":{{"io.modelcontextprotocol/protocolVersion":"{}","io.modelcontextprotocol/clientCapabilities":{{}}}}"#,

@@ -8,6 +8,24 @@ use rusqlite::Connection;
 
 use crate::{connect, migrate, DbLock, Store};
 
+pub use tempfile::TempDir;
+
+/// Create a test directory that is removed on drop. Set KRNL_KEEP_TEST_DIRS=1 to inspect it afterwards.
+pub fn test_dir(prefix: &str) -> TempDir {
+    test_dir_in(prefix, &std::env::temp_dir())
+}
+
+/// Create a test directory under a caller-selected root, for fixtures that need more space.
+pub fn test_dir_in(prefix: &str, root: &Path) -> TempDir {
+    std::fs::create_dir_all(root).expect("create test directory root");
+    let keep = std::env::var_os("KRNL_KEEP_TEST_DIRS").is_some_and(|value| value == "1");
+    make_test_dir(prefix, root, keep)
+}
+
+fn make_test_dir(prefix: &str, root: &Path, keep: bool) -> TempDir {
+    tempfile::Builder::new().prefix(prefix).disable_cleanup(keep).tempdir_in(root).expect("create test directory")
+}
+
 type Templates = HashMap<[u8; 32], Arc<[u8]>>;
 static TEMPLATES: OnceLock<Mutex<Templates>> = OnceLock::new();
 
@@ -64,6 +82,26 @@ fn checkpoint_and_close(conn: Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_directories_are_removed_during_unwind_and_can_be_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = make_test_dir("krnl-cleanup-", root.path(), false);
+        let path = dir.path().to_owned();
+        std::fs::write(path.join("fixture"), b"data").unwrap();
+        let result = std::panic::catch_unwind(move || {
+            let _dir = dir;
+            panic!("test failure");
+        });
+        assert!(result.is_err());
+        assert!(!path.exists());
+
+        let kept = make_test_dir("krnl-kept-", root.path(), true);
+        let path = kept.path().join("fixture");
+        std::fs::write(&path, b"data").unwrap();
+        drop(kept);
+        assert_eq!(std::fs::read(path).unwrap(), b"data");
+    }
 
     fn sealing_key(store: &Store) -> [u8; 32] {
         store.read(|r| Ok(r.conn().query_row("select secret from productSealingKey", [], |row| row.get(0))?)).unwrap()

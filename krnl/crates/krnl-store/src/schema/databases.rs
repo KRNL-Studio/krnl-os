@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn upgrade_replaces_the_pending_legacy_clock_round_once() {
-        let path = temp_db("clock-job-upgrade");
+        let (_path_dir, path) = temp_db("clock-job-upgrade");
         let key = [31; 32];
         {
             let c = connect(&path, &key).unwrap();
@@ -235,6 +235,5 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

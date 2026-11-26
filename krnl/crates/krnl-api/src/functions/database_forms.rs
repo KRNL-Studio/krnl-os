@@ -733,9 +733,10 @@ fn local_publication_survives_restart_but_shared_operations_do_not_serve_it() {
     assert!(!available(&peer.app, &original));
 
     let path = home.app.store.path().to_owned();
-    let World { app, owner, ws, general, me } = home;
+    let World { app, owner, ws, general, me, _dir } = home;
     drop(app);
     home = World {
+        _dir,
         app: Arc::new(App::new(Store::open(&path, &[6; 32]).unwrap(), owner.clone(), None)),
         owner,
         ws,
