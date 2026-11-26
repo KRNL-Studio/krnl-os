@@ -318,13 +318,14 @@ mod tests {
         let before;
         let old_migrations;
         {
-            let conn = connect(&path, &key).unwrap();
-            conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
                 .unwrap();
-            conn.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for migration in migrations().filter(|m| !added.contains(&m.name)) {
-                conn.execute_batch(migration.sql).unwrap();
-                conn.execute("insert into migrations values (?1, 42.25)", [migration.name]).unwrap();
+                tx.execute_batch(migration.sql).unwrap();
+                tx.execute("insert into migrations values (?1, 42.25)", [migration.name]).unwrap();
             }
             for &(table, fields, optional) in tables {
                 for (id, created) in [
@@ -352,15 +353,16 @@ mod tests {
                             };
                         }
                     }
-                    conn.execute(
+                    tx.execute(
                         &format!("insert into {} (id,created,doc) values (?1,?2,?3)", table.name()),
                         rusqlite::params![id, created, format!(" {doc}\n")],
                     )
                     .unwrap();
                 }
             }
-            before = tables.iter().map(|&(t, _, _)| rows(&conn, t)).collect::<Vec<_>>();
-            old_migrations = ran(&conn);
+            before = tables.iter().map(|&(t, _, _)| rows(&tx, t)).collect::<Vec<_>>();
+            old_migrations = ran(&tx);
+            tx.commit().unwrap();
         }
         let viewer = Viewer { user_id: String::new(), memberships: Default::default() };
         let mut first_migrations = None;
