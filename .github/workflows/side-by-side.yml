@@ -12,28 +12,14 @@ name: Side-by-side
 # report (each call, and both answers where they differ) is kept as an artifact, with known.patch
 # when the list has stale entries: the patch that drops them.
 #
-# A change to either side can make them differ, so a pull request that changes krnl/ or hub/ runs it.
-# It has a workflow of its own because Core CI runs for krnl/ alone, and its Mac and Windows jobs have
-# no reason to run for a change to hub/. Before the scripts, node --test checks the scripts themselves,
-# the form page's HTML against the TS renderer, and the core's dev mode passes against @krnl/devmode's
-# verifier (packages/devmode), so a change to that package runs it too.
+# Run nightly on main, on request, or when a pull request has the side-by-side label.
+# Before the comparison, node --test checks the scripts, the form page's HTML against the TS
+# renderer, and the core's dev mode passes against @krnl/devmode's verifier.
 on:
   pull_request:
-    paths:
-      - 'krnl/**'
-      - 'hub/**'
-      - 'packages/devmode/**'
-      - '.claude/skills/verify/**'
-      - '.github/workflows/side-by-side.yml'
-  # Also on main, so a pull request's first run starts from main's build cache.
-  push:
-    branches: [main]
-    paths:
-      - 'krnl/**'
-      - 'hub/**'
-      - 'packages/devmode/**'
-      - '.claude/skills/verify/**'
-      - '.github/workflows/side-by-side.yml'
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '47 22 * * *'
   # Actions, Side-by-side, Run workflow: any branch.
   workflow_dispatch:
 
@@ -42,7 +28,7 @@ permissions:
 
 # A new push to a pull request replaces its run still in progress. Runs on main all finish.
 concurrency:
-  group: side-by-side-${{ github.event.pull_request.number || github.sha }}
+  group: side-by-side-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -52,6 +38,8 @@ env:
 jobs:
   side-by-side:
     name: side-by-side (G1)
+    # Keep the check on every PR. GitHub reports a successful skip without starting a runner.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'side-by-side')
     # Keep the Ubuntu 24.04 environment for both backends and the comparison.
     runs-on: [self-hosted, linux, x64, krnl-2404]
     # The setup hook waits for one of two slots. Allow an hour there and another
@@ -91,6 +79,10 @@ jobs:
       - name: Build krnl-serve, serving several people
         working-directory: krnl
         run: cargo build -p krnl-api --bin krnl-serve --features test-identities --locked
+      - name: Test the Rust code that test-identities can change
+        if: github.event_name == 'pull_request'
+        working-directory: krnl
+        run: python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/side-by-side-tests.py --locked
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
