@@ -11,7 +11,7 @@ use krnl_docs::guards::transform_steps;
 use serde_json::Value;
 
 fn fixtures() -> Value {
-    serde_json::from_str(include_str!("fixtures/steps.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/steps.json")).unwrap()
 }
 
 fn message(e: AppError) -> String {

@@ -1,13 +1,10 @@
 //! krnld's terminals, driven the way a viewer drives them: through the protocol, against real
 //! PTYs running real shell commands. Each test serves the daemon over an in-memory pipe, which
 //! is the same code the Unix socket and `krnld pipe` use.
-#![cfg(unix)]
-
-mod common;
 
 use std::time::Duration;
 
-use common::{attach, machine, shell};
+use super::common::{self, attach, machine, shell};
 use krnld::client::{Client, ClientError};
 use krnld::daemon::{serve_connection, Daemon};
 use krnld::protocol::{read_frame, write_frame, Code, Frame, Kind, Viewer};

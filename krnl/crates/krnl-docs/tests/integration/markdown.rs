@@ -8,7 +8,7 @@ use krnl_docs::document::{blocks_node, document_blocks};
 use serde_json::{json, Value};
 
 fn fixtures() -> Value {
-    serde_json::from_str(include_str!("fixtures/markdown.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/markdown.json")).unwrap()
 }
 
 fn message(e: AppError) -> String {
@@ -121,7 +121,7 @@ fn pages_become_todays_markdown() {
         checked += 1;
     }
     // The document corpus too: its blocks as documentBlocks gives them, and documentMarkdown.
-    let documents: Value = serde_json::from_str(include_str!("fixtures/documents.json")).unwrap();
+    let documents: Value = serde_json::from_str(include_str!("../fixtures/documents.json")).unwrap();
     for case in documents["cases"].as_array().unwrap() {
         if !case["error"].is_null() {
             continue;
