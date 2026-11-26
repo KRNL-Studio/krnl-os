@@ -8,6 +8,7 @@ use krnl_store::rusqlite::{ffi, params, Connection, OpenFlags};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::format::CHUNK;
+use super::PrivateFile;
 use crate::snapshot;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -25,6 +26,7 @@ pub(super) struct Source {
     pub(super) user_version: i64,
     pub(super) bytes: u64,
     page_size: usize,
+    restore_layout: PageLayout,
 }
 
 impl Source {
@@ -42,7 +44,10 @@ impl Source {
         ensure!((512..=65536).contains(&page_size) && page_size.is_power_of_two(), "invalid SQLite page size");
         let bytes = page_count.checked_mul(page_size as u64).context("the SQLite database is too large")?;
         ensure!(bytes != 0, "the backup database is empty");
-        Ok(Self { conn, user_version, bytes, page_size })
+        // The existing database can request a different reserve from the fresh keyed restore target.
+        let reference = PrivateFile::new(db, "backup-layout")?;
+        let restore_layout = PageLayout::read(&snapshot::open_keyed(&reference.0, key, snapshot::read_write())?)?;
+        Ok(Self { conn, user_version, bytes, page_size, restore_layout })
     }
 
     pub(super) fn stream(self, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
@@ -57,7 +62,8 @@ impl Source {
             pages += 1;
             ensure!(number == pages && page.len() == self.page_size, "the SQLite page stream has a gap");
             if number == 1 {
-                reserve = reserve_bytes(page)?;
+                self.restore_layout.check_header(page)?;
+                reserve = self.restore_layout.reserve;
             }
             // SQLCipher will generate fresh IVs and MACs on restore. The reserve area is not SQLite data.
             chunk.extend_from_slice(&page[..self.page_size - reserve]);
@@ -77,11 +83,37 @@ impl Source {
     }
 }
 
-fn reserve_bytes(page: &[u8]) -> Result<usize> {
-    ensure!(page.len() >= 512 && page.starts_with(SQLITE_MAGIC), "the backup has an invalid SQLite header");
-    let reserve = usize::from(page[20]);
-    ensure!(reserve > 0 && reserve <= page.len() - 480, "the backup must contain a SQLCipher database");
-    Ok(reserve)
+struct PageLayout {
+    page_size: usize,
+    reserve: usize,
+}
+
+impl PageLayout {
+    fn read(conn: &Connection) -> Result<Self> {
+        Ok(Self { page_size: cipher_page_size(conn)?, reserve: cipher_reserve_bytes(conn)? })
+    }
+
+    fn check_header(&self, page: &[u8]) -> Result<()> {
+        ensure!(page.len() >= 512 && page.starts_with(SQLITE_MAGIC), "the backup has an invalid SQLite header");
+        let stored_size = u16::from_be_bytes([page[16], page[17]]);
+        let stored_size = if stored_size == 1 { 65536 } else { usize::from(stored_size) };
+        ensure!(
+            page.len() == self.page_size && stored_size == self.page_size,
+            "the backup uses a different SQLCipher page size"
+        );
+        ensure!(
+            matches!(page[18], 1 | 2) && matches!(page[19], 1 | 2),
+            "the backup has invalid SQLite file format versions"
+        );
+        let reserve = usize::from(page[20]);
+        ensure!(reserve > 0 && reserve <= page.len() - 480, "the backup must contain a SQLCipher database");
+        ensure!(
+            reserve == self.reserve,
+            "the backup uses a different SQLCipher reserve size ({reserve} bytes, this build stages {} bytes)",
+            self.reserve
+        );
+        Ok(())
+    }
 }
 
 fn cipher_page_size(conn: &Connection) -> Result<usize> {
@@ -115,8 +147,8 @@ pub(super) fn stage(
     conn.execute_batch(snapshot::MAINTENANCE_PRAGMAS)?;
     // Only the new private file is written. It is removed on failure, so it needs no rollback log.
     conn.execute_batch("pragma journal_mode = off; pragma synchronous = off; begin exclusive;")?;
-    let page_size = cipher_page_size(&conn)?;
-    let reserve = cipher_reserve_bytes(&conn)?;
+    let layout = PageLayout::read(&conn)?;
+    let page_size = layout.page_size;
     let mut insert = conn.prepare("insert into sqlite_dbpage (pgno, data) values (?1, ?2)")?;
     let mut first = Zeroizing::new(Vec::with_capacity(page_size));
     let mut number = 0u64;
@@ -125,14 +157,7 @@ pub(super) fn stage(
         for page in data.chunks_exact(page_size) {
             number += 1;
             if number == 1 {
-                ensure!(reserve_bytes(page)? == reserve, "the backup uses a different SQLCipher reserve size");
-                let stored_size = u16::from_be_bytes([page[16], page[17]]);
-                let stored_size = if stored_size == 1 { 65536 } else { usize::from(stored_size) };
-                ensure!(stored_size == page_size, "the backup uses a different SQLCipher page size");
-                ensure!(
-                    matches!(page[18], 1 | 2) && matches!(page[19], 1 | 2),
-                    "the backup has invalid SQLite file format versions"
-                );
+                layout.check_header(page)?;
                 first.extend_from_slice(page);
             } else if number != PENDING_BYTE / page_size as u64 + 1 {
                 // SQLite reserves the page containing its file-lock byte. It is never written.

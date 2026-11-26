@@ -404,6 +404,49 @@ fn staging_rejects_invalid_header_versions_and_reserve_size_before_writing_pages
 }
 
 #[test]
+fn a_workspace_with_a_different_reserve_cannot_displace_a_restorable_backup() {
+    use krnl_store::rusqlite::ffi;
+
+    let dir = scratch("reserve-mismatch");
+    let good = database(dir.path(), &["Kept"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let first = jiff::Timestamp::UNIX_EPOCH;
+    let older = backup_at(&good, &KEY, &client, &quick(1), first).unwrap();
+    let extended = dir.path().join("extended-reserve.db");
+    {
+        let conn = Connection::open(&extended).unwrap();
+        conn.execute_batch(&format!("pragma key = \"x'{}'\"", hex::encode(KEY))).unwrap();
+        let mut reserve = 96i32;
+        // The open connection and the input/output int stay alive for the file-control call.
+        let result = unsafe {
+            ffi::sqlite3_file_control(
+                conn.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_RESERVE_BYTES,
+                std::ptr::from_mut(&mut reserve).cast(),
+            )
+        };
+        assert_eq!(result, ffi::SQLITE_OK);
+        conn.execute_batch("create table fixture (value text); insert into fixture values ('readable');").unwrap();
+    }
+    drop(Store::open(&extended, &KEY).unwrap());
+    let conn = snapshot::open_keyed(&extended, &KEY, snapshot::read_write()).unwrap();
+    let reserve = conn
+        .query_row("select data from sqlite_dbpage where pgno = 1", [], |row| Ok(row.get_ref(0)?.as_blob()?[20]))
+        .unwrap();
+    assert_eq!(reserve, 96);
+    let later = jiff::Timestamp::from_second(1).unwrap();
+    let err = backup_at(&extended, &KEY, &client, &quick(1), later).unwrap_err();
+    assert!(format!("{err:#}").contains("different SQLCipher reserve size (96 bytes"), "{err:#}");
+    assert_eq!(verified(&client).unwrap(), vec![older.object.clone()]);
+    assert_eq!(s3.keys().len(), 2, "the incompatible backup was uploaded");
+    let fresh = dir.path().join("restored.db");
+    assert_eq!(restore_latest(&client, &fresh, &KEY, false).unwrap().object, older.object);
+    assert_eq!(names(&fresh), vec!["Kept"]);
+}
+
+#[test]
 fn a_writer_and_passive_checkpoint_between_chunks_preserve_the_pinned_snapshot() {
     let dir = scratch("wal-scan");
     let db = database(dir.path(), &["Ada"]);
