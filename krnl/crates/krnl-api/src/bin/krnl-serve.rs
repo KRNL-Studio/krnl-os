@@ -126,10 +126,11 @@ fn number(args: &[String], name: &str, env: &str) -> Result<Option<u64>> {
 }
 
 fn serve_runtime(env: impl Fn(&str) -> Option<String>) -> Result<tokio::runtime::Runtime> {
+    let configured = |name: &str| env(name).filter(|value| !value.trim().is_empty());
     let limit = |name: &str, fallback: Option<&str>, default| {
-        let (name, value) = match env(name) {
+        let (name, value) = match configured(name) {
             Some(value) => (name, Some(value)),
-            None => fallback.map_or((name, None), |name| (name, env(name))),
+            None => fallback.map_or((name, None), |name| (name, configured(name))),
         };
         match value {
             Some(value) => value
@@ -616,6 +617,13 @@ mod tests {
         assert_eq!(runtime.metrics().num_workers(), 3);
         let runtime = serve_runtime(|name| (name == "TOKIO_WORKER_THREADS").then(|| "4".into())).unwrap();
         assert_eq!(runtime.metrics().num_workers(), 4);
+        for blank in ["", " \t"] {
+            let runtime = serve_runtime(|_| Some(blank.into())).unwrap();
+            assert_eq!(runtime.metrics().num_workers(), 2);
+            let runtime =
+                serve_runtime(|name| Some(if name == "TOKIO_WORKER_THREADS" { "4" } else { blank }.into())).unwrap();
+            assert_eq!(runtime.metrics().num_workers(), 4);
+        }
         for key in ["KRNL_WORKER_THREADS", "TOKIO_WORKER_THREADS", "KRNL_MAX_BLOCKING_THREADS"] {
             let err = serve_runtime(|name| (key == name).then(|| "0".into())).unwrap_err();
             assert!(err.to_string().contains(key), "{err:#}");
