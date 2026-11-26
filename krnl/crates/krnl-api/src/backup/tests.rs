@@ -404,8 +404,10 @@ fn a_forced_restore_counts_the_database_it_replaces_in_the_room_it_needs() {
 #[test]
 fn the_restore_drill_brings_the_newest_backup_back_onto_a_fresh_volume() {
     let s3 = mock_s3();
-    let (_, client, _, newest) = two_backups(&scratch("drill-old"), &s3);
-    let fresh = scratch("drill-fresh").join("data").join("krnl.db");
+    let old_dir = scratch("drill-old");
+    let (_, client, _, newest) = two_backups(old_dir.path(), &s3);
+    let fresh_dir = scratch("drill-fresh");
+    let fresh = fresh_dir.path().join("data").join("krnl.db");
     let refused = crate::hosted::check_new_workspace(&fresh, true, false).unwrap_err();
     assert!(refused.to_string().contains("backup restore"), "{refused:#}");
     // `serve --restore`: the start restores the newest backup, and then starts as usual.

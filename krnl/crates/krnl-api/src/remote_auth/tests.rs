@@ -1460,7 +1460,7 @@ async fn a_core_on_plain_http_elsewhere_still_sets_the_secure_host_prefixed_cook
 // TS: hub/vercel.json:11-17. On the old host, pages move to os.krnl.studio for good; what devices call stays.
 #[tokio::test]
 async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
-    let app = hosted_app("old-host", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("old-host", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     let at = |host: &'static str, path: &'static str| {
         let app = app.clone();
         async move {
