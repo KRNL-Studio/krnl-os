@@ -10,9 +10,29 @@ use krnl_docs::pm::transform::Transform;
 use krnl_store::rusqlite::params;
 use serde_json::{json, Value};
 
-use super::{check_rows, doc_content, get_steps, live_document, move_in, DELTAS, SNAPSHOTS};
+use super::{check_rows, doc_content, get_steps, kept_page_rows, live_document, move_in, DELTAS, SNAPSHOTS};
 use crate::functions::now_ms;
 use crate::functions::world::World;
+
+#[test]
+fn kept_editor_rows_use_the_page_id_index() {
+    let w = World::new("move-in-index");
+    w.app
+        .store
+        .read(|r| {
+            let lookup = format!("explain query plan select doc{}", kept_page_rows("tbl = ?1"));
+            let lookup_plan: String =
+                r.conn().query_row(&lookup, params![SNAPSHOTS, "page", w.ws], |row| row.get(3))?;
+            let sweep = format!("explain query plan delete{}", kept_page_rows("tbl in (?1, ?4)"));
+            let sweep_plan: String =
+                r.conn().query_row(&sweep, params![SNAPSHOTS, "page", w.ws, DELTAS], |row| row.get(3))?;
+            for plan in [lookup_plan, sweep_plan] {
+                assert!(plan.contains("importedRows_by_id") && plan.contains("<expr>=?"), "{plan}");
+            }
+            Ok(())
+        })
+        .unwrap();
+}
 
 fn page(w: &World) -> String {
     w.put(
