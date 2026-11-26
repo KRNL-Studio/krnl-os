@@ -271,7 +271,7 @@ def register():
             command = connect_guest(process, release, p["known"])
             check_runner(command)
             options = shlex.join(("--unattended", "--disableupdate", "--url", REPO,
-                                 "--name", f"krnl-{release}-rog", "--labels", f"krnl-{release}",
+                                 "--name", f"krnl-{release}-rog", "--labels", f"krnl-{release},krnl-linux",
                                  "--work", "_work", "--replace"))
             code = f'cd /opt/actions-runner && read -r token && ./config.sh {options} --token "$token"'
             run(*command, f"bash -c {shlex.quote(code)}", input=(token + "\n").encode(),
