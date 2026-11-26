@@ -39,10 +39,13 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request replaces its run still in progress. Runs on main all finish. A label's
-# run is in a group of its own, so labelling a pull request never cancels the run for its code.
+# For pushes to main, let the active run finish and keep only the latest pending run.
+# New PR runs replace active runs in their group. Labels have separate groups from code changes.
 concurrency:
-  group: krnl-ci-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || github.event_name }}
+  group: >-
+    ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'krnl-ci-main' ||
+    format('krnl-ci-{0}-{1}', github.event.pull_request.number || github.run_id,
+    github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || github.event_name) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

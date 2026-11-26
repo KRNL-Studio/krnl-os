@@ -71,7 +71,17 @@ class WorkflowScopeTests(unittest.TestCase):
                 triggered = {name for name, patterns in filters.items() if matches_paths(path, patterns)}
                 self.assertEqual(triggered, expected)
 
-    def test_concurrency_isolates_non_pr_runs(self):
+    def test_concurrency_keeps_latest_pending_main_push(self):
+        for name in sorted(CORE_WORKFLOWS):
+            with self.subTest(workflow=name):
+                workflow = read_workflow(name)
+                self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
+                self.assertTrue(workflow["concurrency"]["group"].startswith(
+                    "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+                    f"'{name}-main' || "
+                ))
+
+    def test_concurrency_keeps_pr_groups_and_run_id_fallback(self):
         for name in [*SCOPED, "side-by-side", "repo-policy"]:
             with self.subTest(workflow=name):
                 workflow = read_workflow(name)
