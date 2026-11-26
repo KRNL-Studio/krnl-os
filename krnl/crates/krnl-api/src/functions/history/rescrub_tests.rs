@@ -17,7 +17,7 @@ use krnl_core::Table;
 use serde_json::{json, Value};
 
 use super::redact::remove_secrets;
-use super::rescrub::{RESCRUB_CHARS, RESCRUB_ROWS};
+use super::rescrub::{rescrub_with_budget, RESCRUB_CHARS, RESCRUB_ROWS};
 use super::tests::{assert_has, job, put_key, rows};
 use crate::functions::world::{person, World};
 use crate::Identity;
@@ -335,28 +335,30 @@ fn every_row_is_visited_once_whatever_the_page_size_across_people_tools_and_sess
 
 #[test]
 fn a_page_stops_at_the_character_budget_and_always_reads_at_least_one_row() {
-    let prose = "The rounding happens before the tax is added. ";
-    let sized = |chars: f64| prose.repeat((chars / prose.len() as f64).ceil() as usize);
-    let halves = world("rescrub-budget-halves");
-    let texts: Vec<String> = (0..4).map(|_| sized(RESCRUB_CHARS as f64 / 2.0)).collect();
-    store(&halves, &halves.rohit_id, "s1", json!({}), &texts);
-    let first = halves.rescrub("historyMessages", Value::Null, 100.0);
-    assert_eq!(first["scanned"], 2);
-    let second = halves.rescrub("historyMessages", first["nextCursor"].clone(), 100.0);
-    assert_eq!(second["scanned"], 2);
-    // It stopped on the budget at the last row, so the end is found by the next call.
-    let end = halves.rescrub("historyMessages", second["nextCursor"].clone(), 100.0);
-    assert_eq!(end, json!({ "scanned": 0, "changed": 0, "nextCursor": null }));
+    assert_eq!(RESCRUB_CHARS, 4_000_000);
+    const BUDGET: usize = 12;
+    let w = world("rescrub-budget");
+    let half = "🧾".repeat(3); // Six UTF-16 code units.
+    let texts = [half.clone(), half.clone(), half.clone(), half, "x".repeat(BUDGET + 1)];
+    let (session, _) = store(&w, &w.rohit_id, "s1", json!({}), &texts);
+    let page = |cursor| {
+        let args = json!({ "table": "historyMessages", "cursor": cursor, "limit": 100, "dryRun": true });
+        w.w.app.store.write(|tx| Ok(rescrub_with_budget(tx, args, BUDGET)?)).unwrap()
+    };
 
-    // A row bigger than the whole budget is still taken, alone.
-    let huge = world("rescrub-budget-huge");
-    let texts: Vec<String> = (0..2).map(|_| sized(RESCRUB_CHARS as f64 * 1.1)).collect();
-    store(&huge, &huge.rohit_id, "s1", json!({}), &texts);
-    let alone = huge.rescrub("historyMessages", Value::Null, 100.0);
-    assert_eq!(alone["scanned"], 1);
-    let next = huge.rescrub("historyMessages", alone["nextCursor"].clone(), 100.0);
-    assert_eq!(next["scanned"], 1);
-    assert!(next["nextCursor"].is_string());
+    let first = page(Value::Null);
+    assert_eq!(first, json!({ "scanned": 2, "changed": 0, "nextCursor": json!([session, 1]).to_string() }));
+    let second = page(first["nextCursor"].clone());
+    assert_eq!(second, json!({ "scanned": 2, "changed": 0, "nextCursor": json!([session, 3]).to_string() }));
+    let oversized = page(second["nextCursor"].clone());
+    assert_eq!(oversized, json!({ "scanned": 1, "changed": 0, "nextCursor": json!([session, 4]).to_string() }));
+    // A page that stops on the budget leaves the end for the next call to find.
+    assert_eq!(page(oversized["nextCursor"].clone()), json!({ "scanned": 0, "changed": 0, "nextCursor": null }));
+
+    assert_eq!(
+        w.rescrub("historyMessages", Value::Null, 100.0),
+        json!({ "scanned": 5, "changed": 0, "nextCursor": null })
+    );
 }
 
 #[test]

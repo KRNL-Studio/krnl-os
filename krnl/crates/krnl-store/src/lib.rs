@@ -1207,7 +1207,7 @@ mod tests {
     #[test]
     fn what_a_write_asks_to_undo_runs_only_when_it_does_not_commit_last_first() {
         let (_store_dir, store_path) = temp_db("on-rollback");
-        let store = Store::open(&store_path, &[1u8; 32]).unwrap();
+        let store = Store::open_for_test(&store_path, &[1u8; 32]).unwrap();
         let undone = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let note = |what: &'static str| {
             let undone = std::sync::Arc::clone(&undone);

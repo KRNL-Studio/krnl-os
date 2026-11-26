@@ -161,15 +161,16 @@ mod tests {
         let project = new_id(Table::Projects);
         let folder = new_id(Table::Folders);
         {
-            let conn = connect(&path, &key).unwrap();
-            conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
                 .unwrap();
-            conn.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for m in super::super::migrations()
                 .filter(|m| !(m.name.starts_with("uiPages/") && m.name != "uiPages/001-tables"))
             {
-                conn.execute_batch(m.sql).unwrap();
-                conn.execute("insert into migrations values (?1, 1.0)", [m.name]).unwrap();
+                tx.execute_batch(m.sql).unwrap();
+                tx.execute("insert into migrations values (?1, 1.0)", [m.name]).unwrap();
             }
             let record = json!({ "id": "crm@v1", "install": null, "pages": [first, second] });
             let round1_record = json!({ "id": "burn-tracker@v1", "databases": [], "widgets": [] });
@@ -197,12 +198,13 @@ mod tests {
                 ),
             ];
             for (table, id, doc) in rows {
-                conn.execute(
+                tx.execute(
                     &format!("insert into {table} (id, created, doc) values (?1, 1.0, ?2)"),
                     (id, doc.to_string()),
                 )
                 .unwrap();
             }
+            tx.commit().unwrap();
         }
         let store = Store::open(&path, &key).unwrap();
         store
