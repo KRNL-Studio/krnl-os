@@ -489,8 +489,8 @@ fn an_install_that_fails_its_check_puts_the_old_database_back() {
 #[test]
 fn a_failed_open_keeps_the_destination_locked_during_rollback() {
     let dir = scratch("rollback-lock");
-    let target = dir.join("fresh.db");
-    let staged = dir.join("staged.db");
+    let target = dir.path().join("fresh.db");
+    let staged = dir.path().join("staged.db");
     drop(Store::open(&staged, &LIVE_KEY).unwrap());
     // The file passes SQLite's integrity check, but this core cannot open a newer schema.
     open_keyed(&staged, &LIVE_KEY, read_write()).unwrap().execute_batch("pragma user_version = 2147483647").unwrap();
