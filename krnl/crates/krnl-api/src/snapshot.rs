@@ -892,7 +892,7 @@ fn stage(input: &Path, staged: &Path, max_bytes: u64) -> Result<(u32, Option<Man
 /// What `verify_carried` checked: how many keys' bytes and how many bytes, and each key's digest.
 type Digests = std::collections::HashMap<String, (u64, [u8; 32])>;
 
-/// Checks every stored file listed in `_snapshotBlobs` is whole in `fileChunks`, then drops the list. A
+/// Checks every stored file listed in `_snapshotBlobs` is whole in `fileChunks`. A
 /// bundle must have the list; a bare database has none, and its chunks are read for their digests.
 fn verify_carried(conn: &Connection, format: u32) -> Result<(u64, u64, Digests)> {
     if !table_exists(conn, "_snapshotBlobs")? {
@@ -947,8 +947,6 @@ fn verify_carried(conn: &Connection, format: u32) -> Result<(u64, u64, Digests)>
         count += 1;
         total += seen;
     }
-    drop(chunks);
-    conn.execute_batch("drop table _snapshotBlobs")?;
     Ok((count, total, digests))
 }
 
@@ -1018,6 +1016,43 @@ fn check_pointers(conn: &Connection, allowed: &Pointers) -> Result<std::collecti
     Ok(remote)
 }
 
+fn check_attachments(conn: &Connection, format: u32, pointers: &Pointers) -> Result<(u64, u64)> {
+    let mut remote = check_pointers(conn, pointers)?;
+    let mut files = stored_files(conn)?;
+    match pointers {
+        Pointers::None => {
+            let legacy = files.iter().filter(|f| f.legacy).count();
+            ensure!(
+                legacy == 0,
+                "this snapshot has {legacy} stored files that still point into a hosted backend's bucket; export it again with this build, which carries their bytes"
+            );
+        }
+        // A backup of this host: a legacy row is restored only bound to this bucket, its object there.
+        Pointers::Within(client) => {
+            for file in files.iter_mut().filter(|f| f.legacy) {
+                let key = file.key.clone().with_context(|| format!("stored file {} names no bytes", file.id))?;
+                let object = client.legacy_object(file.bucket.as_deref(), &key)?;
+                let found = client.head(&object)?;
+                ensure!(
+                    found == Some(file.size),
+                    "the backup's legacy stored file {} is not in the bucket whole",
+                    file.id
+                );
+                remote.insert(key, file.size);
+                file.legacy = false;
+            }
+        }
+    }
+    let (count, total, digests) = verify_carried(conn, format)?;
+    check_inventory(&files, &digests, &remote).context("the snapshot is missing a stored file's bytes")?;
+    Ok((count, total))
+}
+
+/// Run the restore attachment checks against the read transaction that is being backed up.
+pub(crate) fn check_backup_attachments(conn: &Connection, client: &S3Client) -> Result<()> {
+    check_attachments(conn, 1, &Pointers::Within(client)).map(|_| ())
+}
+
 /// Make `staged` (encrypted with `key`) ready to install: its stored files checked, no foreign object
 /// pointers, opened as a workspace (migrations run, a newer build's database refused), the owner rebound
 /// if asked, and folded into one file.
@@ -1031,35 +1066,8 @@ fn prepare(
     let carried = {
         let conn = open_keyed(staged, key, read_write()).context("the staged database does not open with this key")?;
         conn.execute_batch(MAINTENANCE_PRAGMAS)?;
-        let mut remote = check_pointers(&conn, pointers)?;
-        let mut files = stored_files(&conn)?;
-        match pointers {
-            Pointers::None => {
-                let legacy = files.iter().filter(|f| f.legacy).count();
-                ensure!(
-                    legacy == 0,
-                    "this snapshot has {legacy} stored files that still point into a hosted backend's bucket; export it again with this build, which carries their bytes"
-                );
-            }
-            // A backup of this host: a legacy row is restored only bound to this bucket, its object there.
-            Pointers::Within(client) => {
-                for file in files.iter_mut().filter(|f| f.legacy) {
-                    let key = file.key.clone().with_context(|| format!("stored file {} names no bytes", file.id))?;
-                    let object = client.legacy_object(file.bucket.as_deref(), &key)?;
-                    let found = client.head(&object)?;
-                    ensure!(
-                        found == Some(file.size),
-                        "the backup's legacy stored file {} is not in the bucket whole",
-                        file.id
-                    );
-                    remote.insert(key, file.size);
-                    file.legacy = false;
-                }
-            }
-        }
-        let (count, total, digests) = verify_carried(&conn, format)?;
-        check_inventory(&files, &digests, &remote).context("the snapshot is missing a stored file's bytes")?;
-        let carried = (count, total);
+        let carried = check_attachments(&conn, format, pointers)?;
+        conn.execute_batch("drop table if exists _snapshotBlobs")?;
         if matches!(pointers, Pointers::None) {
             conn.execute_batch(
                 "drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;

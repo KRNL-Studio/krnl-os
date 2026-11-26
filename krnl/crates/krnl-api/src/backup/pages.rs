@@ -10,6 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::format::CHUNK;
 use super::PrivateFile;
 use crate::snapshot;
+use crate::storage_s3::S3Client;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const PENDING_BYTE: u64 = 1 << 30;
@@ -48,6 +49,10 @@ impl Source {
         let reference = PrivateFile::new(db, "backup-layout")?;
         let restore_layout = PageLayout::read(&snapshot::open_keyed(&reference.0, key, snapshot::read_write())?)?;
         Ok(Self { conn, user_version, bytes, page_size, restore_layout })
+    }
+
+    pub(super) fn check_attachments(&self, client: &S3Client) -> Result<()> {
+        snapshot::check_backup_attachments(&self.conn, client)
     }
 
     pub(super) fn stream(self, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {

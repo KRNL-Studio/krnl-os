@@ -6,8 +6,9 @@
 //! `{prefix}/backups/{UTC time to the millisecond}-{random}.krnl-db.zenc`. The upload is checked by its size in the bucket, and
 //! only then is its marker, `{name}.ok` (its size and SHA-256), written: a backup with no marker is not a
 //! backup, and is never restored or counted. Each step is tried a few times with a growing wait. After
-//! each backup the newest `retain` marked backups are kept and every older one, and every unmarked one
-//! older than them, is deleted.
+//! each backup, only markers written after checking the pinned database's attachments count towards
+//! `retain`. Once there are that many, older backups and uploads can be deleted. Earlier markers
+//! remain readable for restore.
 //!
 //! A backup names the objects its rows point at (the offloader's `blobObjects`), in the same bucket, so
 //! the offloader keeps an object nobody names for `delete_grace` before deleting it (storage.rs), and
@@ -90,6 +91,9 @@ pub struct BackupInfo {
     pub database_bytes: Option<u64>,
     pub user_version: i64,
     pub created_at: i64,
+    /// The writer checked the pinned database's attachments before marking this object.
+    #[serde(default)]
+    recovery_checked: bool,
     /// Older backups this one's pruning deleted.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pruned: usize,
@@ -376,6 +380,9 @@ pub(crate) fn backup_at(
     let spool = PrivateFile::new(db, "backup")?;
     let mut file = std::fs::OpenOptions::new().write(true).open(&spool.0)?;
     let source = pages::Source::open(db, key)?;
+    with_retry("checking the backup's stored files", config.attempts, config.backoff, || {
+        source.check_attachments(client)
+    })?;
     let database_bytes = source.bytes;
     let user_version = source.user_version;
     let mut writer = format::Writer::new(&mut file, key, &client.config.bucket, &object, database_bytes)?;
@@ -398,6 +405,7 @@ pub(crate) fn backup_at(
         database_bytes: Some(database_bytes),
         user_version,
         created_at: now.as_second(),
+        recovery_checked: true,
         pruned: 0,
     };
     let marker = serde_json::to_vec(&info)?;
@@ -428,28 +436,35 @@ fn marked(directory: &str, listed: &[crate::storage_s3::Listed]) -> Vec<String> 
     marked
 }
 
-/// Keep the newest `retain` verified backups; delete the older ones, and unmarked uploads older than the
-/// oldest kept. Returns how many backups were deleted.
+/// Keep at least `retain` checked recovery points before deleting older backups or uploads.
+/// Returns how many marked backups were deleted.
 pub fn prune(client: &S3Client, retain: usize) -> Result<usize> {
     ensure!(retain > 0, "keep at least one verified backup");
     let directory = backups_prefix(client);
     let listed = client.list(&directory)?;
-    let kept = marked(&directory, &listed);
-    let Some(oldest_kept) = kept.get(retain.saturating_sub(1)).or(kept.last()).cloned() else { return Ok(0) };
-    let keep: std::collections::HashSet<&str> = kept.iter().take(retain).map(String::as_str).collect();
+    let marked = marked(&directory, &listed);
+    let sizes: std::collections::HashMap<_, _> = listed.iter().map(|item| (item.key.as_str(), item.size)).collect();
+    let mut checked = 0;
+    let mut cutoff = None;
+    for object in marked.iter().filter(|object| object.ends_with(V2_SUFFIX)) {
+        let info = read_marker(client, object)?;
+        if info.format == 2 && info.recovery_checked && sizes.get(object.as_str()) == Some(&info.bytes) {
+            checked += 1;
+            if checked == retain {
+                cutoff = Some(object.as_str());
+                break;
+            }
+        }
+    }
+    let Some(cutoff) = cutoff else { return Ok(0) };
     let mut pruned = 0;
     for item in &listed {
         let object = item.key.strip_suffix(MARKER).unwrap_or(&item.key);
-        if backup_object_time(&directory, object).is_none() || keep.contains(object) {
-            continue;
-        }
-        let marked = kept.iter().any(|k| k == object);
-        // An unmarked upload newer than the oldest kept may be one in progress elsewhere: left alone.
-        if !marked && object > oldest_kept.as_str() {
+        if object >= cutoff || backup_object_time(&directory, object).is_none() {
             continue;
         }
         client.delete(&item.key)?;
-        if marked && !item.key.ends_with(MARKER) {
+        if !item.key.ends_with(MARKER) && marked.binary_search_by(|key| object.cmp(key)).is_ok() {
             pruned += 1;
         }
     }

@@ -634,6 +634,7 @@ fn an_empty_backup_with_a_matching_marker_cannot_replace_a_workspace() {
         sha256: hex::encode(Sha256::digest([])),
         user_version: 1000,
         created_at: 0,
+        recovery_checked: false,
         pruned: 0,
     };
     {
@@ -745,6 +746,7 @@ fn scheduled_backups_skip_unchanged_data_and_see_writes_from_jobs_and_offload() 
     );
     assert!(backups.tick(&w.app, &config, now + config.interval * 4).unwrap().is_some());
 
+    client(&s3).put("vps/ws/k", Bytes::from_static(b"abc")).unwrap();
     conn.execute("insert into blobObjects values ('k', ?1, 'vps/ws/k', 3, 'x', 0)", [&s3.bucket]).unwrap();
     snapshot::checkpoint_checked(&conn).unwrap();
     assert!(backups.tick(&w.app, &config, now + config.interval * 5).unwrap().is_some());
@@ -843,29 +845,61 @@ fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
 }
 
 #[test]
-fn a_backup_naming_an_object_the_bucket_no_longer_holds_is_passed_over() {
+fn a_missing_or_short_attachment_cannot_displace_the_last_complete_backup() {
     let dir = scratch("gone-object");
     let dir = dir.path();
     let s3 = mock_s3();
     let db = database(dir, &["Ada"]);
     let client = client(&s3);
-    let older = backup_to(&db, &KEY, &client, &quick(5)).unwrap();
-    std::thread::sleep(Duration::from_millis(5));
-    // A file offloaded since, whose object is then gone from the bucket.
+    let config = BackupConfig { attempts: 1, ..quick(1) };
+    let older = backup_at(&db, &KEY, &client, &config, jiff::Timestamp::UNIX_EPOCH).unwrap();
+    let later = jiff::Timestamp::from_second(1).unwrap();
+    let attachment = "vps/ws/k";
     {
         let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
         conn.execute_batch(crate::storage::REMOTE_TABLES).unwrap();
-        conn.execute("insert into blobObjects values ('k', ?1, 'vps/ws/k', 3, 'x', 0)", [&s3.bucket]).unwrap();
+        conn.execute("insert into blobObjects values ('k', ?1, ?2, 3, 'x', 0)", [&s3.bucket, attachment]).unwrap();
     }
-    let newer = backup_to(&db, &KEY, &client, &quick(5)).unwrap();
+    let before = s3.keys();
+    let err = backup_at(&db, &KEY, &client, &config, later).unwrap_err();
+    assert!(format!("{err:#}").contains("no longer holds"), "{err:#}");
+    assert_eq!(s3.keys(), before);
+    client.put(attachment, Bytes::from_static(b"ab")).unwrap();
+    let before = s3.keys();
+    let err = backup_at(&db, &KEY, &client, &config, later).unwrap_err();
+    assert!(format!("{err:#}").contains("holds at another size"), "{err:#}");
+    assert_eq!(s3.keys(), before);
     let gone_object_new_dir = scratch("gone-object-new");
     let fresh = gone_object_new_dir.path().join("krnl.db");
     assert_eq!(restore_latest(&client, &fresh, &KEY, false).unwrap().object, older.object);
-    // With the object there at its size, the newest is the one restored.
-    s3.state.lock().unwrap().objects.insert("vps/ws/k".into(), vec![1, 2, 3]);
+    client.put(attachment, Bytes::from_static(b"abc")).unwrap();
+    let newer = backup_at(&db, &KEY, &client, &config, later).unwrap();
+    assert_eq!(newer.pruned, 1);
     let gone_object_again_dir = scratch("gone-object-again");
     let again = gone_object_again_dir.path().join("krnl.db");
     assert_eq!(restore_latest(&client, &again, &KEY, false).unwrap().object, newer.object);
+}
+
+#[test]
+fn old_markers_do_not_count_as_checked_recovery_points() {
+    let dir = scratch("unchecked-markers");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let oldest = legacy_backup(&db, &client, &s3, "19691231T235959000Z-00000000");
+    let unchecked = backup_at(&db, &KEY, &client, &quick(2), jiff::Timestamp::UNIX_EPOCH).unwrap();
+    // An earlier writer's v2 marker lacked the check. Its object can be readable and still
+    // point at incomplete workspace data.
+    let marker_key = format!("{}{MARKER}", unchecked.object);
+    let mut marker: serde_json::Value = serde_json::from_slice(&s3.object(&marker_key).unwrap()).unwrap();
+    marker.as_object_mut().unwrap().remove("recoveryChecked");
+    client.put(&marker_key, Bytes::from(serde_json::to_vec(&marker).unwrap())).unwrap();
+    let first = backup_at(&db, &KEY, &client, &quick(2), jiff::Timestamp::from_second(1).unwrap()).unwrap();
+    assert_eq!(first.pruned, 0);
+    assert_eq!(verified(&client).unwrap(), vec![first.object.clone(), unchecked.object, oldest.object]);
+    let second = backup_at(&db, &KEY, &client, &quick(2), jiff::Timestamp::from_second(2).unwrap()).unwrap();
+    assert_eq!(second.pruned, 2);
+    assert_eq!(verified(&client).unwrap(), vec![second.object, first.object]);
 }
 
 #[test]
