@@ -12,8 +12,8 @@ What is in the repository:
   runs the core as the `krnl` user (uid 10001), never root. Fly mounts its volumes owned by root,
   so the entrypoint gives `/data` to `krnl` before it drops to that user.
 
-Nothing here has been deployed yet: the Fly org does not exist. The steps below are the plan for the
-first deploy.
+The pilot is deployed as `krnl-os-next` in the `krnl-studio` Fly org. The first-deploy steps below
+describe how to set up another instance from scratch.
 
 ## How it is set up
 
@@ -217,51 +217,67 @@ production's, so its file offloader would take production's newer objects for on
 So it gets its own R2 API token with **Object Read only** on the bucket, and backups off. A restore
 only reads. Anything else the drill core tries in the bucket is refused and logged.
 
-1. A drill app and a fresh volume:
+1. Check `fly status --app krnl-os-next` and `fly apps list`. Use a dedicated drill app and confirm
+   the drill name is free before creating it. For the pilot's small database, use a 1 GB volume
+   with scheduled snapshots turned off:
 
    ```sh
-   fly apps create <app>-drill
-   fly volumes create krnl_data --app <app>-drill --region sin --size 3
+   fly apps create krnl-os-drill --org krnl-studio
+   fly volumes create krnl_data --app krnl-os-drill --region sin --size 1 --scheduled-snapshots=false
    ```
 
-2. Production's `KRNL_DB_KEY_HEX`, auth secrets, `KRNL_S3_ENDPOINT`, `KRNL_S3_BUCKET` and
-   `KRNL_S3_PREFIX` from VaultOS, the read-only token, the restore, and backups off:
+   For a larger backup, size the volume using the backup size and the restore's free space
+   requirements.
+
+2. Copy `fly.toml` to a temporary file, `fly.drill.toml`. In the copy, set `app` to `krnl-os-drill`,
+   `KRNL_ALLOWED_HOSTS` to `krnl-os-drill.fly.dev`, `KRNL_PUBLIC_ORIGIN` to
+   `https://krnl-os-drill.fly.dev`, `KRNL_BACKUP_INTERVAL_SECS` to `"0"`, and the mount's
+   `initial_size` to `"1gb"` (or the volume size you chose). Keep `KRNL_BLOB_BACKEND=s3`.
+
+   In a protected env file, prepare the pilot's `KRNL_DB_KEY_HEX`, `KRNL_AUTH_TOKENS`,
+   `KRNL_S3_ENDPOINT`, `KRNL_S3_BUCKET` and `KRNL_S3_PREFIX`. Use the drill's **Object Read only**
+   credentials for `KRNL_S3_ACCESS_KEY_ID` and `KRNL_S3_SECRET_ACCESS_KEY`. Include
+   `KRNL_ADMIN_TOKEN` if checking the admin fence endpoint. Stage the secrets and the restore flag:
 
    ```sh
-   fly secrets set --app <app>-drill --stage KRNL_DB_KEY_HEX=... KRNL_AUTH_TOKENS=... \
-     KRNL_S3_ENDPOINT=... KRNL_S3_BUCKET=... KRNL_S3_PREFIX=... \
-     KRNL_S3_ACCESS_KEY_ID=<read-only> KRNL_S3_SECRET_ACCESS_KEY=<read-only> \
-     KRNL_RESTORE=1 KRNL_BACKUP_INTERVAL_SECS=0 \
-     KRNL_ALLOWED_HOSTS=<app>-drill.fly.dev KRNL_PUBLIC_ORIGIN=https://<app>-drill.fly.dev
+   fly secrets import --app krnl-os-drill --stage < /secure/drill.env
+   fly secrets set --app krnl-os-drill --stage KRNL_RESTORE=1
    ```
 
    If production sets `KRNL_S3_LEGACY_BUCKET` (files moved in from the legacy app), set it here too,
    or those files will not open.
 
-   `KRNL_BACKUP_INTERVAL_SECS=0` turns the job off. The host and origin settings let the drill app
-   answer its own name. Fly's secrets win over `[env]` in `fly.toml`.
-
-3. Deploy it:
+3. Deploy it from the repository root with the drill config. To exercise the exact pilot build,
+   run `fly image show --app krnl-os-next` and add
+   `--image registry.fly.io/krnl-os-next@<digest>` to the deploy command.
 
    ```sh
-   fly deploy --app <app>-drill --ha=false
+   fly deploy --app krnl-os-drill --config fly.drill.toml --ha=false
    ```
 
 4. Check:
 
-   - `fly logs --app <app>-drill` says `restored <prefix>/backups/... onto /data/krnl.db`, and that
-     key is the newest in `backup list`.
-   - `curl -s https://<app>-drill.fly.dev/healthz` answers `"ready":true`.
-   - Sign in at `https://<app>-drill.fly.dev/auth/sign-in` with a token from `KRNL_AUTH_TOKENS`,
-     and check that the pages, issues and a file attachment you know are there and open, and that
-     the page and issue counts match production's.
+   - `fly volumes list --app krnl-os-drill` shows the new volume attached to the drill machine.
+   - `fly logs --app krnl-os-drill --no-tail` says `restored <prefix>/backups/... onto /data/krnl.db`.
+     Compare the restored key with the first key from
+     `fly ssh console --app krnl-os-drill --command 'krnl-serve backup list'`.
+   - `curl -fsS https://krnl-os-drill.fly.dev/healthz` answers `"ready":true`.
+   - Sign in at `https://krnl-os-drill.fly.dev/auth/sign-in` with an admin entry from
+     `KRNL_AUTH_TOKENS`. API clients can use that entry's token as a bearer token for read-only
+     `/api/rpc` queries. `KRNL_ADMIN_TOKEN` is for `/api/admin/fence`. Compare the workspace name,
+     members, and page and issue counts with the pilot. Open a known file attachment if one exists.
 
-5. Before trying it a second time on the same volume, check that a fresh volume refuses to start
-   without the setting: `fly secrets unset --app <app>-drill KRNL_RESTORE`, destroy and create the
-   volume again, deploy, and expect `refusing to start: there is no database at /data/krnl.db`.
+5. Check that a fresh volume refuses to start without the restore flag. Stage its removal with
+   `fly secrets unset --app krnl-os-drill --stage KRNL_RESTORE`, then stop and destroy the drill
+   machine so its volume is detached. Destroy that volume, recreate it as in step 1, and rerun
+   the drill deploy with `--detach`. Check the new machine's logs for
+   `refusing to start: there is no database at /data/krnl.db`.
 
-6. Tear it down: `fly apps destroy <app>-drill`. Note the date, the backup restored and how long
-   the restore took in the ops log.
+6. On success or failure, tear down the drill. Stop and destroy its machine if it exists, destroy
+   any remaining drill volumes, and run `fly apps destroy krnl-os-drill`. Confirm the drill is gone
+   with `fly apps list` and check the pilot again with `fly status --app krnl-os-next`. Remove the
+   temporary drill config. Note the date, backup key, and restore and verification timings in the
+   ops log.
 
 ### Restoring production for real
 

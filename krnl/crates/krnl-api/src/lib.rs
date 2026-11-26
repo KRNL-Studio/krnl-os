@@ -347,6 +347,13 @@ impl App {
     /// sharing or serving this App.
     pub fn install_remote_auth(&mut self, auth: remote_auth::RemoteAuth) {
         self.remote_auth = auth;
+        // A hosted core's browser sessions are kept in the database (remote_auth/session.rs): read them
+        // back. A fenced core only reads.
+        if self.remote_auth.is_remote() {
+            if let Err(e) = self.remote_auth.sessions.attach(&self.store, !self.read_only()) {
+                tracing::error!("[auth] browser sessions could not be read back, so none is kept: {e:#}");
+            }
+        }
     }
 
     /// Answer browsers at `cors`'s origins. Install before sharing or serving this App.
@@ -587,10 +594,14 @@ async fn rpc(
         let result = &answer["results"][i];
         (result["status"] == "success").then(|| result["value"].as_str()).flatten()
     });
-    let cookie = setup.and_then(|url| functions::github_http::setup_cookie(&app, url, &headers));
+    let cookie = match setup {
+        Some(url) => functions::github_http::setup_cookie(&app, url, &headers).await,
+        None => None,
+    };
     let mut response = json_answer(StatusCode::OK, answer);
-    if let Some(cookie) = cookie {
+    if let Some((cookie, browser)) = cookie {
         response.headers_mut().append(header::SET_COOKIE, cookie);
+        response = browser.with_renewed_cookie(&app, &headers, response);
     }
     response
 }
@@ -1137,6 +1148,7 @@ pub fn router(app: Arc<App>) -> Router {
             // with on a hosted core: the browser is sent to the core's sign-in.
             .route("/signin", any(session::to_sign_in))
             .route(session::SIGN_IN, any(session::sign_in))
+            .route(remote_auth::authkit::CALLBACK, any(remote_auth::authkit::callback))
             .route(session::SESSION, any(session::session))
             .route(session::TOKEN, post(session::token))
             .route(session::SIGN_OUT, post(session::sign_out));
@@ -1420,8 +1432,8 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(hub.join("src/devmode/releases.json")).unwrap()).unwrap();
         let versions = manifest["versions"].as_object().unwrap();
         assert!(!versions.is_empty());
-        let ui = std::env::temp_dir().join(format!("krnl-devmode-ui-{}", std::process::id()));
-        std::fs::create_dir_all(&ui).unwrap();
+        let ui_dir = test_dir("krnl-devmode-ui-");
+        let ui = ui_dir.path();
         std::fs::write(ui.join("index.html"), "App shell").unwrap();
         std::fs::write(ui.join("devmode.js"), "loader").unwrap();
         for version in versions.keys() {
@@ -1430,8 +1442,8 @@ mod tests {
             std::fs::copy(hub.join("public/devmode/v").join(version).join("overlay.js"), to.join("overlay.js"))
                 .unwrap();
         }
-        let mut app = app("devmode-bytes");
-        app.ui = Some(ui.clone());
+        let (_app_dir, mut app) = app("devmode-bytes");
+        app.ui = Some(ui.to_path_buf());
         app.set_cors(crate::hosted::Cors::new(["https://app.krnl.studio".to_owned()]).unwrap());
         let router = router(Arc::new(app));
         let get = |path: String| {
@@ -1473,7 +1485,6 @@ mod tests {
         let (_, headers, _) = get("/".into()).await;
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
-        std::fs::remove_dir_all(ui).unwrap();
     }
 
     // TS: hub/server/handler-platform.test.ts:109,168 (health and the deep check).

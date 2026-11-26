@@ -26,9 +26,12 @@
 //!
 //! # Browser sessions
 //!
-//! A browser signs in at `/auth/sign-in` (session.rs): the token it is given is checked once, and the
-//! browser keeps only an HttpOnly session cookie, which `/api/auth/token` trades for short-lived access
-//! tokens this layer verifies like any other bearer token.
+//! A browser signs in at `/auth/sign-in` (session.rs): with a static token typed there, or, on a WorkOS
+//! core given its client (`--workos-client-id`, `KRNL_WORKOS_API_KEY`), through WorkOS AuthKit, which this
+//! core runs itself (authkit.rs). Either way the token is checked once, and the browser keeps only an
+//! HttpOnly session cookie, which `/api/auth/token` trades for short-lived access tokens this layer
+//! verifies like any other bearer token. Sessions are kept in the workspace database, so a restart signs
+//! no one out.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -136,6 +139,35 @@ pub struct WorkosConfig {
     /// The longest fetched keys are used for when the key set cannot be fetched again (`MAX_STALE`):
     /// past it every token is refused until a fetch works, so a retired key cannot stay good forever.
     pub max_stale: Duration,
+    /// This core's own WorkOS client, for browser sign-in with AuthKit (authkit.rs).
+    pub authkit: Option<AuthKitConfig>,
+}
+
+/// The WorkOS client a core signs browsers in with (authkit.rs): `--workos-client-id` and
+/// `KRNL_WORKOS_API_KEY`. The key is a secret, so it is never printed, `Debug` included.
+#[derive(Clone)]
+pub struct AuthKitConfig {
+    pub client_id: String,
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for AuthKitConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthKitConfig").field("client_id", &self.client_id).field("api_key", &"(secret)").finish()
+    }
+}
+
+impl AuthKitConfig {
+    /// WorkOS's key set for this client, and the issuer its access tokens name, as WorkOS publishes
+    /// them (https://workos.com/docs/reference/authkit/session-tokens): the defaults when no
+    /// `--jwks-url` or `--issuer` is given.
+    pub fn default_jwks_url(client_id: &str) -> String {
+        format!("{}/sso/jwks/{client_id}", authkit::API)
+    }
+
+    pub fn default_issuer(client_id: &str) -> String {
+        format!("{}/user_management/{client_id}", authkit::API)
+    }
 }
 
 impl WorkosConfig {
@@ -150,6 +182,7 @@ impl WorkosConfig {
             org_id: None,
             subject: None,
             max_stale: MAX_STALE,
+            authkit: None,
         }
     }
 }
@@ -163,6 +196,8 @@ pub struct RemoteAuth {
     admin_token: Option<[u8; 32]>,
     /// Browser sessions (session.rs).
     pub(crate) sessions: session::Sessions,
+    /// Browser sign-in through WorkOS AuthKit, when this core has a WorkOS client (authkit.rs).
+    pub(crate) authkit: Option<authkit::AuthKit>,
 }
 
 impl Default for RemoteAuth {
@@ -173,6 +208,7 @@ impl Default for RemoteAuth {
             workos: None,
             admin_token: None,
             sessions: Default::default(),
+            authkit: None,
         }
     }
 }
@@ -272,6 +308,7 @@ impl RemoteAuth {
             workos: None,
             admin_token: admin_token_hash(admin_token)?,
             sessions: Default::default(),
+            authkit: None,
         })
     }
 
@@ -289,13 +326,47 @@ impl RemoteAuth {
             "--auth-mode workos serves one tenant: set --workos-org-id (KRNL_WORKOS_ORG_ID) and/or --workos-subject (KRNL_WORKOS_SUBJECT)"
         );
         ensure!(config.max_stale >= KEYS_LIVE_FOR, "the JWKS max-stale time must be at least an hour");
+        let authkit = match &config.authkit {
+            Some(kit) => {
+                ensure!(
+                    (1..=128).contains(&kit.client_id.len())
+                        && kit.client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    "--workos-client-id is not a WorkOS client id"
+                );
+                ensure!(
+                    !kit.api_key.trim().is_empty() && kit.api_key.trim() == kit.api_key,
+                    "--workos-client-id needs KRNL_WORKOS_API_KEY, the WorkOS API key"
+                );
+                Some(authkit::AuthKit::new(kit.clone()))
+            }
+            None => None,
+        };
         Ok(RemoteAuth {
             mode: AuthMode::Workos,
             tokens: Vec::new(),
             workos: Some(Workos { config, keys: RwLock::new(Jwks::default()), refresh: tokio::sync::Mutex::new(()) }),
             admin_token: admin_token_hash(admin_token)?,
             sessions: Default::default(),
+            authkit,
         })
+    }
+
+    /// The organization a WorkOS core serves, if one is bound.
+    pub(crate) fn workos_org(&self) -> Option<&str> {
+        self.workos.as_ref()?.config.org_id.as_deref().map(str::trim).filter(|o| !o.is_empty())
+    }
+
+    /// Whether browsers sign in here through WorkOS AuthKit (authkit.rs).
+    pub fn has_authkit(&self) -> bool {
+        self.authkit.is_some()
+    }
+
+    /// Reach WorkOS through `api` instead of over the network (tests).
+    #[cfg(test)]
+    pub(crate) fn set_workos_api(&mut self, api: Arc<dyn authkit::WorkosApi>) {
+        if let Some(kit) = self.authkit.as_mut() {
+            kit.api = api;
+        }
     }
 
     /// `--auth-mode local` with an admin token, for the admin routes of a core on one machine.
@@ -621,18 +692,26 @@ impl Workos {
 
 // ----- The middleware -----
 
-fn encode_caller(v: &Verified) -> Option<HeaderValue> {
-    let json = serde_json::json!({
+/// A verified caller as JSON: what `VERIFIED` carries, and what a session keeps (session.rs).
+pub(crate) fn caller_value(v: &Verified) -> Value {
+    serde_json::json!({
         "t": v.identity.token_identifier, "n": v.identity.name, "e": v.identity.email, "a": v.is_admin,
         "x": v.expires_at, "w": v.workspace_id,
-    });
-    HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(json.to_string())).ok()
+    })
+}
+
+fn encode_caller(v: &Verified) -> Option<HeaderValue> {
+    HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(caller_value(v).to_string())).ok()
 }
 
 /// The caller `layer` verified for this request, read from the header it set.
 pub(crate) fn verified_caller(headers: &axum::http::HeaderMap) -> Option<Verified> {
     let raw = URL_SAFE_NO_PAD.decode(headers.get(VERIFIED)?.as_bytes()).ok()?;
-    let v: Value = serde_json::from_slice(&raw).ok()?;
+    caller_from_value(&serde_json::from_slice(&raw).ok()?)
+}
+
+/// `caller_value` read back.
+pub(crate) fn caller_from_value(v: &Value) -> Option<Verified> {
     Some(Verified {
         identity: Identity {
             token_identifier: v["t"].as_str()?.to_owned(),
@@ -664,6 +743,7 @@ pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: N
     next.run(req).await
 }
 
+pub(crate) mod authkit;
 pub(crate) mod session;
 pub use session::parse_allowed_origin;
 

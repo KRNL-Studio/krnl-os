@@ -14,7 +14,8 @@ use tower::ServiceExt;
 
 use super::{router, SETUP_PATH, WEBHOOK_PATH};
 use crate::functions::agent_api::tests::message;
-use crate::functions::github::tests::{pr, ENV, G, INSTALLATION, PR};
+use crate::functions::github::tests::{pr, G, PR};
+pub(crate) use crate::functions::github::tests::{ENV, INSTALLATION};
 use crate::functions::github_lib::read_state;
 use crate::functions::now_ms;
 use crate::outbound::{Response, Routes};
@@ -88,10 +89,13 @@ fn setup_at(app: &Arc<App>, id: i64, state: &str) -> Answer {
     setup_in_browser(app, id, state, &cookie)
 }
 
-fn cookie_for_state(app: &App, state: &str) -> String {
+fn cookie_for_state(app: &Arc<App>, state: &str) -> String {
     let url = format!("https://github.com/setup?state={}", encode_component(state, false));
-    super::setup_cookie(app, &url, &axum::http::HeaderMap::new())
-        .and_then(|header| header.to_str().ok()?.split(';').next().map(str::to_owned))
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(super::setup_cookie(app, &url, &axum::http::HeaderMap::new()))
+        .and_then(|(header, _)| header.to_str().ok()?.split(';').next().map(str::to_owned))
         .unwrap_or_default()
 }
 
