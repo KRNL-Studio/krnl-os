@@ -537,8 +537,9 @@ pub fn restore_locked(
     db: &Path,
     key: &[u8; 32],
     options: &RestoreOptions,
+    hosted: bool,
 ) -> Result<(BackupInfo, krnl_store::Store)> {
-    restore_inner(client, lock, db, key, options, true)
+    restore_inner(client, lock, db, key, options, hosted)
 }
 
 fn restore_inner(

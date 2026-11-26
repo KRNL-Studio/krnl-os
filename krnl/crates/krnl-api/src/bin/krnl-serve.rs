@@ -423,14 +423,14 @@ fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Con
         if new {
             let key = database_key(args, true)?;
             let client = S3Client::new(config.clone());
-            let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options)?;
+            let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options, hosted)?;
             tracing::info!("restored {} onto {} before starting", info.object, db.display());
             return Ok((store, key));
         }
         tracing::info!("--restore: {} has data already, so nothing was restored", db.display());
     }
     let key = database_key(args, new)?;
-    Ok((Store::open_for_serving(lock, &db, &key)?, key))
+    Ok((Store::open_for_serving(lock, &db, &key, hosted)?, key))
 }
 
 async fn serve(args: &[String]) -> Result<()> {
@@ -841,8 +841,22 @@ mod tests {
             assert!(error.contains("workspace is fenced"), "{error}");
         }
         std::fs::remove_file(marker).unwrap();
+        let error = maintenance(&command(db_arg), true).unwrap_err();
+        assert!(error.to_string().contains("previously opened in hosted compact mode"), "{error:#}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        drop(open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap());
         maintenance(&command(db_arg), true).unwrap();
-        assert!(Store::open(&db, &key).unwrap().retained_ops_for_test(0, 10).unwrap().0.is_empty());
+        krnl_api::hosted::vacuum_workspace(&db, &key).unwrap();
+        // Vacuum preserves hosted eligibility. Opening through local serving revokes it.
+        maintenance(&command(db_arg), true).unwrap();
+        let (local, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, false, None).unwrap();
+        assert!(local.records_legacy_ops());
+        assert!(local.retained_ops_for_test(0, 10).unwrap().0.is_empty());
+        local.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
+        assert_eq!(local.retained_ops_for_test(0, 10).unwrap().0.len(), 1);
+        drop(local);
+        let error = maintenance(&command(db_arg), true).unwrap_err();
+        assert!(error.to_string().contains("previously opened in hosted compact mode"), "{error:#}");
     }
 
     #[test]

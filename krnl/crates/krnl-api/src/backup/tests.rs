@@ -507,7 +507,7 @@ fn the_restore_drill_brings_the_newest_backup_back_onto_a_fresh_volume() {
     // `serve --restore` keeps the lock in the store it starts with.
     fs::create_dir_all(fresh.parent().unwrap()).unwrap();
     let lock = krnl_store::DbLock::take(&fresh).unwrap();
-    let (got, store) = restore_locked(&client, lock, &fresh, &KEY, &RestoreOptions::default()).unwrap();
+    let (got, store) = restore_locked(&client, lock, &fresh, &KEY, &RestoreOptions::default(), true).unwrap();
     assert_eq!(got.object, newest.object);
     assert!(krnl_store::DbLock::take(&fresh).is_err());
     crate::hosted::check_new_workspace(&fresh, true, false).unwrap();
@@ -530,7 +530,7 @@ fn restore_for_serving_keeps_legacy_history_pending_until_the_worker_runs() {
     let dest = scratch("defer-history-target");
     let db = dest.path().join("krnl.db");
     let lock = krnl_store::DbLock::take(&db).unwrap();
-    let (_, store) = restore_locked(&client, lock, &db, &KEY, &RestoreOptions::default()).unwrap();
+    let (_, store) = restore_locked(&client, lock, &db, &KEY, &RestoreOptions::default(), true).unwrap();
     assert!(store.legacy_history_pending().unwrap());
     assert!(store.read(|r| r.tombstoned(&issue)).unwrap());
     assert!(store.backfill_legacy_history_batch().unwrap());

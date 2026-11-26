@@ -212,14 +212,18 @@ krnl-serve backup list   # verified backups' keys, newest first
 
 ### Reclaim space from the old sync log
 
-The core saves deletion, import and template records separately. It serves requests while backfill
-runs, including after restore, and logs `legacy history backfill complete` when it finishes.
-A workspace with a sync profile keeps its full log.
+Hosted `krnl-serve` saves deletion, import and template records separately. It serves requests
+while backfill runs, including after restore, and logs `legacy history backfill complete` when
+it finishes. Hosted workspaces with a complete sync journal and a known sync profile keep
+recording. An incomplete journal cannot be used for sync. Desktop, local serving and other
+local opens keep writing the full v1 log. Desktop compaction will follow the v2 sync design.
 
-Stop the core or desktop app and wait for any standalone snapshot export to finish before running
-maintenance. Use the database path and its usual key. Confirm single-writer status only after
-checking the workspace has never had a sync profile. Older profiles could keep their peer database
-in another directory. Prune completes any pending backfill before deleting the old operations.
+Stop all releases of the core and wait for standalone snapshot exports to finish before running
+maintenance. Use the database path and its usual key. Prune requires a workspace previously
+opened by hosted `krnl-serve` in compact mode. Opening it locally again revokes that eligibility.
+Confirm single-writer status only after checking the workspace has never had a sync profile.
+Older profiles could keep their peer database in another directory. Prune completes any pending
+backfill before deleting the old operations.
 If interrupted, rerun the command to continue from the last committed batch.
 
 ```sh
@@ -236,11 +240,12 @@ installing the verified encrypted copy and reports the file size before and afte
 krnl-serve maintenance vacuum --db /data/krnl.db
 ```
 
-Both commands refuse open or fenced workspaces and interrupted replacements. A vacuum interrupted
-before the swap leaves its private staging directory for the next vacuum to clear. If the
-`.importing` marker exists, keep the workspace stopped until the replacement has been resolved.
-The marker names the rollback copy. Ordinary opens, including desktop and JSONL import, refuse
-the database while the marker remains.
+Both commands refuse open or fenced workspaces and files with multiple hard links. Vacuum
+works on a stopped local workspace too. If vacuum is interrupted, rerun vacuum with the usual
+key. It resolves its own `.importing` marker and cleans up the private staging directory. Keep
+the workspace stopped while an import or restore marker is present and follow its rollback
+instructions. Ordinary opens, including desktop and JSONL import, refuse the database while
+the marker remains.
 
 ## Restore drill
 

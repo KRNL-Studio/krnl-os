@@ -154,7 +154,7 @@ impl Stage {
     }
 
     pub(crate) fn finish(mut self, lock: DbLock, key: &[u8; 32]) -> Result<DbLock> {
-        match Store::try_open_installed(lock, key, true) {
+        match Store::try_open_compacted(lock, key) {
             Ok(store) => {
                 let lock = store.into_lock();
                 self.remove_marker()?;

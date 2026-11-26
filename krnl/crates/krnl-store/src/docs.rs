@@ -475,6 +475,7 @@ impl<'c> Read<'c> {
     /// For an outbox transaction captured before routing plans existed, a dependency's
     /// next captured before image can recover a later local update or deletion.
     pub fn next_sync_before_v2(&self, after: i64, row: &TypedRowId) -> Result<Option<Option<Doc>>> {
+        self.require_complete_journal()?;
         let record: Option<String> = self
             .conn
             .prepare_cached(
@@ -486,6 +487,7 @@ impl<'c> Read<'c> {
     }
 
     pub fn sync_outbox_plan_v2(&self, seq: i64) -> Result<Option<Vec<u8>>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&OUTBOX_PLAN_MIGRATION)? {
             return Ok(None);
         }
@@ -1028,7 +1030,7 @@ impl<'c> Write<'c> {
                 }
             }
         }
-        if !self.records_legacy_ops() {
+        if self.may_have_unlogged_rows()? {
             if let Some(table) = table_number_of(id).and_then(Table::from_number).filter(|t| !local_write_table(*t)) {
                 if self.read_untracked(table, id)?.is_some() {
                     return Ok(true);

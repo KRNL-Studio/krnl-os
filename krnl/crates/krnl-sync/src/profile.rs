@@ -2662,15 +2662,24 @@ mod v2_tests {
         std::fs::create_dir_all(&disk.dir).unwrap();
         let path = disk.dir.join("app.db");
         let peer = disk.dir.join("refused-peer");
-        let store = Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &disk.key).unwrap();
+        let store = Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &disk.key, true).unwrap();
         store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
         let error = Profile::open(&peer, DeviceRoot::from_bytes(*disk.root), store).err().unwrap();
         assert!(error.to_string().contains("legacy journal is incomplete"), "{error:#}");
         assert!(!peer.exists());
+
+        // An unrelated file beside the workspace must not prevent ordinary hosted opens.
+        let device = DeviceKeys::from_root(DeviceRoot::from_bytes(*disk.root));
+        drop(SyncDb::open(&disk.dir.join("sync.db"), &device.sync_database_key()).unwrap());
+        let reopened =
+            Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &disk.key, true).unwrap();
+        assert!(!reopened.records_legacy_ops());
+        assert!(reopened.prune_legacy_ops_batch(true).unwrap_err().to_string().contains("sync enrollment"));
+        reopened.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
     }
 
     #[test]
-    fn a_v1_peer_in_another_directory_keeps_its_unsent_journal() {
+    fn the_first_upgraded_desktop_edit_stays_in_the_journal_for_an_external_v1_peer() {
         let disk = Disk::new();
         let app = disk.dir.join("app");
         let peer = disk.dir.join("peer");
@@ -2678,23 +2687,30 @@ mod v2_tests {
         std::fs::create_dir_all(&peer).unwrap();
         let path = app.join("krnl.db");
         let legacy = Store::open_with_legacy_ops(&path, &disk.key).unwrap();
-        legacy.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
-        let journal = legacy.ops_since(0, 10).unwrap();
+        let issue = legacy.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+        let (earlier, head) = legacy.ops_since(0, 10).unwrap();
         drop(legacy);
 
         let device = DeviceKeys::from_root(DeviceRoot::from_bytes(*disk.root));
         drop(SyncDb::open(&peer.join("sync.db"), &device.sync_database_key()).unwrap());
-        let unknown = Store::open(&path, &disk.key).unwrap();
-        assert!(unknown.prune_legacy_ops_batch(false).is_err());
-        assert_eq!(unknown.ops_since(0, 10).unwrap(), journal);
-        drop(unknown);
+        let desktop = Store::open(&path, &disk.key).unwrap();
+        assert!(desktop.records_legacy_ops());
+        assert!(desktop.prune_legacy_ops_batch(true).is_err());
+        assert_eq!(desktop.ops_since(0, 10).unwrap(), (earlier.clone(), head));
+        let title = serde_json::json!("unsent edit after upgrade");
+        desktop
+            .write(|w| w.patch(Table::Issues, &issue, [("title".into(), title.clone())].into_iter().collect()))
+            .unwrap();
+        let (new_ops, next) = desktop.ops_since(head, 10).unwrap();
+        assert_eq!(new_ops.len(), 1);
+        assert!(next > head);
+        assert_eq!(new_ops[0].id, issue);
+        assert_eq!(new_ops[0].field, "title");
+        assert_eq!(new_ops[0].value.as_ref(), Some(&title));
 
-        let legacy = Store::open_with_legacy_ops(&path, &disk.key).unwrap();
-        drop(Profile::open(&peer, DeviceRoot::from_bytes(*disk.root), legacy).unwrap());
+        drop(Profile::open(&peer, DeviceRoot::from_bytes(*disk.root), desktop).unwrap());
         let reopened = Store::open(&path, &disk.key).unwrap();
-        assert!(reopened.records_legacy_ops());
-        assert!(reopened.prune_legacy_ops_batch(true).is_err());
-        assert_eq!(reopened.ops_since(0, 10).unwrap(), journal);
+        assert_eq!(reopened.ops_since(0, 10).unwrap(), ([earlier, new_ops].concat(), next));
     }
 
     #[derive(Clone, Serialize, Deserialize)]

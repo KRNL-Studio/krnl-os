@@ -1050,7 +1050,7 @@ fn prepare(
     };
     let rebound = {
         let store = if defer_backfill {
-            Store::open_for_serving(DbLock::take(staged)?, staged, key)
+            Store::open_for_serving(DbLock::take(staged)?, staged, key, true)
         } else {
             Store::open(staged, key)
         }

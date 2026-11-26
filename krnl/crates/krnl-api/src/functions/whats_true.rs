@@ -66,7 +66,7 @@ fn links(r: &Read, workspace: &str, project: Option<&str>, limit: usize) -> AppR
          and not exists (select 1 from known_rows where known_rows.id = importedRows.id)",
         kept_field("workspaceId")
     );
-    if !r.records_legacy_ops() {
+    if r.may_have_unlogged_rows()? {
         sql.push_str(" and not exists (select 1 from whatsTrueLinks where whatsTrueLinks.id = importedRows.id)");
     }
     let limit = limit as i64;

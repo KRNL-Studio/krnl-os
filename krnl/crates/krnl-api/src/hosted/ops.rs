@@ -130,7 +130,7 @@ pub fn prune_workspace_ops(db: &Path, key: &[u8; 32], confirm_single_writer: boo
     let (db, lock, _copies) = lock_offline(db)?;
     lock.check_interrupted()?;
     krnl_store::require_single_database_link(&db)?;
-    let store = Store::open_locked(lock, &db, key)?;
+    let store = Store::open_for_pruning(lock, &db, key)?;
     let mut deleted = 0;
     loop {
         let batch = store.prune_legacy_ops_batch(confirm_single_writer)?;
@@ -425,7 +425,7 @@ mod tests {
         let store = Store::open_with_legacy_ops(&db, &key).unwrap();
         store.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
         drop(store);
-        let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key).unwrap();
+        let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key, true).unwrap();
         let copy = snapshot::copy_lock(&db, false).unwrap();
         assert!(store.legacy_history_pending().unwrap());
         assert_eq!(backfill_chunk(&store, false).unwrap(), None);

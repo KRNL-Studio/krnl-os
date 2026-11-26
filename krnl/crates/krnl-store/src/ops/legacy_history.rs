@@ -65,11 +65,32 @@ pub(crate) fn has_sync_enrollment(conn: &Connection, path: &Path) -> Result<bool
     }
 }
 
-pub(crate) fn ensure_complete_legacy_history(conn: &Connection) -> Result<()> {
-    let incomplete: bool = conn
+pub(crate) fn is_hosted_compact(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("select exists(select 1 from meta where key = 'hosted_compact_journal' and value = '1')")?
+        .query_row([], |r| r.get(0))?)
+}
+
+pub(crate) fn set_hosted_compact(conn: &Connection, compact: bool) -> Result<()> {
+    conn.execute(
+        if compact {
+            "insert or ignore into meta values ('hosted_compact_journal', '1')"
+        } else {
+            "delete from meta where key = 'hosted_compact_journal'"
+        },
+        [],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn legacy_history_incomplete(conn: &Connection) -> Result<bool> {
+    Ok(conn
         .prepare_cached("select exists(select 1 from meta where key = 'legacy_ops_incomplete')")?
-        .query_row([], |row| row.get(0))?;
-    ensure!(!incomplete, "this workspace's legacy journal is incomplete");
+        .query_row([], |row| row.get(0))?)
+}
+
+pub(crate) fn ensure_complete_legacy_history(conn: &Connection) -> Result<()> {
+    ensure!(!legacy_history_incomplete(conn)?, "this workspace's legacy journal is incomplete");
     Ok(())
 }
 
@@ -286,6 +307,10 @@ impl Read<'_> {
         self.record_legacy_ops
     }
 
+    pub fn may_have_unlogged_rows(&self) -> Result<bool> {
+        Ok(!self.records_legacy_ops() || legacy_history_incomplete(self.conn())?)
+    }
+
     /// The old importer checks historical workspace references, including ones since removed.
     pub fn workspace_in_history(&self, id: &str) -> Result<bool> {
         let encoded = serde_json::to_string(id)?;
@@ -391,6 +416,7 @@ impl Store {
         ensure!(!self.read(|r| has_sync_enrollment(r.conn(), self.path()))?, "sync enrollment needs the full journal");
         let conn = self.writer.get_mut().unwrap();
         backfill_legacy_history(conn)?;
+        set_hosted_compact(conn, true)?;
         self.record_legacy_ops = false;
         Ok(())
     }
@@ -401,7 +427,7 @@ impl Store {
         if self.records_legacy_ops() || self.writes_closed() || !backfill_pending(&conn)? {
             return Ok(false);
         }
-        if has_sync_enrollment(&conn, self.path())? {
+        if !legacy_history_incomplete(&conn)? && has_sync_enrollment(&conn, self.path())? {
             return Ok(false);
         }
         let processed = backfill_batch(&conn, BACKFILL_ROWS)?;
@@ -414,9 +440,13 @@ impl Store {
     /// Release the writer between batches. Readers keep the old journal until backfill finishes.
     /// A retry picks up the remaining rows. This only changes the old log.
     pub fn prune_legacy_ops_batch(&self, confirm_single_writer: bool) -> Result<PrunedOpsBatch> {
-        ensure!(!self.records_legacy_ops(), "the workspace is still recording the full legacy log");
         self.write(|w| {
             w.ensure_baseline_writable_v2()?;
+            ensure!(!self.records_legacy_ops(), "the workspace is still recording the full legacy log");
+            ensure!(
+                is_hosted_compact(w.conn())?,
+                "prune-ops requires a workspace previously opened in hosted compact mode"
+            );
             ensure!(!has_sync_enrollment(w.conn(), self.path())?, "sync enrollment needs the full journal");
             ensure!(confirm_single_writer, "confirm this workspace has never used a sync profile before pruning");
             ensure!(!backfill_pending(w.conn())?, "legacy history backfill is still running");
@@ -519,7 +549,7 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let store = Store::open(&path, &[9; 32]).unwrap();
+        let store = open_compact(&path, &[9; 32]);
         assert!(!store.records_legacy_ops());
         let issue_table = Table::Issues;
         let issue = new_id(issue_table);
@@ -545,7 +575,7 @@ mod tests {
         assert_eq!(first.deleted as i64, BATCH_SIZE);
         // Stop after one transaction and resume on the same workspace.
         drop(store);
-        let store = Store::open(&path, &[9; 32]).unwrap();
+        let store = open_compact(&path, &[9; 32]);
         assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted, 4);
         assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted, 0);
         assert!(store.retained_ops_for_test(0, 10_000).unwrap().0.is_empty());
@@ -570,7 +600,7 @@ mod tests {
         let store = Store::open_for_test(&path, &[9; 32]).unwrap();
         store.write(|w| w.enable_sync_capture_v2([1; 32])).unwrap();
         drop(store);
-        let store = Store::open(&path, &[9; 32]).unwrap();
+        let store = open_compact(&path, &[9; 32]);
         assert!(store.records_legacy_ops());
         assert!(store.prune_legacy_ops_batch(true).is_err());
     }
@@ -585,17 +615,23 @@ mod tests {
             "insert into sync_origins_v2 (tbl,id,origin) values (?1,?2,'replica')",
         ] {
             let (_dir, path) = temp_db("sync-present-without-capture");
-            let store = Store::open(&path, &key).unwrap();
+            let store = open_compact(&path, &key);
             assert!(!store.records_legacy_ops());
             store.write(|w| Ok(w.conn().execute(seed, (table.number(), &id))?)).unwrap();
             assert!(store.prune_legacy_ops_batch(true).unwrap_err().to_string().contains("sync enrollment"));
             drop(store);
-            let store = Store::open(&path, &key).unwrap();
+            let store = open_compact(&path, &key);
             assert!(store.records_legacy_ops());
             assert!(store.prune_legacy_ops_batch(true).is_err());
             store.write(|w| w.insert(Table::Workspaces, Default::default())).unwrap();
             assert_eq!(store.ops_since(0, 10).unwrap().0.len(), 1);
         }
+    }
+
+    fn open_compact(path: &Path, key: &[u8; 32]) -> Store {
+        let store = Store::open_for_serving(crate::DbLock::take(path).unwrap(), path, key, true).unwrap();
+        while store.backfill_legacy_history_batch().unwrap() {}
+        store
     }
 
     fn doc(value: Value) -> crate::Doc {
@@ -634,7 +670,7 @@ mod tests {
             })
             .unwrap();
         let lock = store.into_lock();
-        let store = Store::open_for_serving(lock, &path, &key).unwrap();
+        let store = Store::open_for_serving(lock, &path, &key, true).unwrap();
         assert!(store.legacy_history_pending().unwrap());
         assert!(store.prune_legacy_ops_batch(true).is_err());
         assert!(store.read(|r| r.workspace_in_history("second")).unwrap());
@@ -645,7 +681,7 @@ mod tests {
             assert_eq!(compact_clock(&conn).unwrap(), Some(highest));
         }
         let lock = store.into_lock();
-        let store = Store::open_for_serving(lock, &path, &key).unwrap();
+        let store = Store::open_for_serving(lock, &path, &key, true).unwrap();
         assert!(store.legacy_history_pending().unwrap());
         assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), 1);
         assert!(store.backfill_legacy_history_batch().unwrap());
@@ -673,7 +709,7 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), cursor);
         assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted, 2);
         store
@@ -692,12 +728,12 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         let written = store.write(|w| Ok(w.tick())).unwrap();
         assert!(written > highest);
         drop(store);
 
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), cursor);
         assert!(store.write(|w| Ok(w.tick())).unwrap() > written);
     }
@@ -714,7 +750,7 @@ mod tests {
         legacy.write(|w| w.patch(table, &issue, doc(json!({"title":"new"})))).unwrap();
         drop(legacy);
 
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         assert!(store.prune_legacy_ops_batch(false).is_err());
         assert!(!store.retained_ops_for_test(0, 10).unwrap().0.is_empty());
         assert!(store.prune_legacy_ops_batch(true).unwrap().deleted > 0);
@@ -722,7 +758,7 @@ mod tests {
         drop(store);
         let replay = Store::open_with_legacy_ops(&path, &key).and_then(|store| store.write(|w| w.apply(&[update])));
         assert!(replay.unwrap_err().to_string().contains("legacy journal is incomplete"));
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         assert_eq!(store.read(|r| r.get_field(table, &issue, "title")).unwrap(), Some(json!("new")));
     }
 
@@ -730,7 +766,7 @@ mod tests {
     fn the_first_omitted_shared_write_marks_the_journal_only_on_commit() {
         let (_dir, path) = temp_db("omitted-history");
         let key = [9; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         let rollback = store.write(|w| -> Result<()> {
             w.insert(Table::Issues, Default::default())?;
             anyhow::bail!("roll back the first omitted operation")
@@ -738,7 +774,7 @@ mod tests {
         assert!(rollback.is_err());
         drop(store);
         drop(Store::open_with_legacy_ops(&path, &key).unwrap());
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
         drop(store);
         assert!(Store::open_with_legacy_ops(&path, &key).err().unwrap().to_string().contains("journal is incomplete"));
@@ -747,7 +783,7 @@ mod tests {
     #[test]
     fn deleting_a_modern_template_does_not_sweep_unrelated_proofs() {
         let (_dir, path) = temp_db("modern-template-deletion");
-        let store = Store::open(&path, &[9; 32]).unwrap();
+        let store = open_compact(&path, &[9; 32]);
         store
             .write(|w| {
                 let page = w.insert(
@@ -773,7 +809,7 @@ mod tests {
     #[test]
     fn compact_writes_keep_no_new_template_payloads_or_local_workspace_references() {
         let (_dir, path) = temp_db("compact-creation");
-        let store = Store::open(&path, &[9; 32]).unwrap();
+        let store = open_compact(&path, &[9; 32]);
         store
             .write(|w| {
                 w.insert(Table::UiPages, doc(json!({"workspaceId":"shared", "spec":{"name":"page"}})))?;
@@ -796,13 +832,13 @@ mod tests {
     fn a_compact_store_reopens_above_its_last_committed_clock() {
         let (_dir, path) = temp_db("compact-clock");
         let key = [9; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         let future = Hlc { millis: 4_102_444_800_000, counter: 0, device: 0 };
         store.clock.lock().unwrap().observe(future);
         let written = store.write(|w| Ok(w.tick())).unwrap();
         assert!(written > future);
         drop(store);
-        let store = Store::open(&path, &key).unwrap();
+        let store = open_compact(&path, &key);
         let next = store.write(|w| Ok(w.tick())).unwrap();
         assert!(next > written);
         assert!(store.retained_ops_for_test(0, 10).unwrap().0.is_empty());

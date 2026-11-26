@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn compact_journals_refuse_authority_activation_without_installing_the_ledger() {
         let (_dir, path) = temp_db("compact-authority");
-        let store = Store::open_for_serving(crate::DbLock::take(&path).unwrap(), &path, &KEY).unwrap();
+        let store = Store::open_for_serving(crate::DbLock::take(&path).unwrap(), &path, &KEY, true).unwrap();
         for (write_first, expected) in
             [(false, "sync needs a store opened with the full legacy journal"), (true, "legacy journal is incomplete")]
         {

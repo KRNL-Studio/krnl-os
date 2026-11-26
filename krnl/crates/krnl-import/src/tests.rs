@@ -221,15 +221,16 @@ fn sql_count(store: &Store, sql: &str) -> i64 {
 }
 
 fn ops(store: &Store) -> usize {
-    sql_count(store, "select count(*) from ops")
+    sql_count(store, "select count(*) from ops").try_into().unwrap()
 }
 
 #[test]
-fn a_default_store_imports_without_legacy_ops_and_refuses_a_removed_workspace_again() {
+fn a_hosted_store_imports_without_legacy_ops_and_refuses_a_removed_workspace_again() {
     let t = Temp::new("compact-history");
     let sample = sample();
     let file = t.file(&sample.lines);
-    let store = Store::open(&t.0.path().join("krnl.db"), &KEY).unwrap();
+    let path = t.0.path().join("krnl.db");
+    let store = Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &KEY, true).unwrap();
     import(&store, &file, "verify@atlas.test").unwrap();
     assert_eq!(ops(&store), 0);
     store

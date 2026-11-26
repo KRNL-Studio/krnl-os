@@ -359,7 +359,7 @@ def without_ops(snapshot, excluded):
 def storage_delta(before, after, migrations, *, independent_boot=False):
     old, new = dict(before), dict(after)
     journal_keys = {digest(text_cell(key).encode()) for key in (
-        "compact_ops_backfill", "compact_ops_backfill_seq", "compact_ops_hlc", "legacy_ops_incomplete",
+        "compact_ops_backfill", "compact_ops_backfill_seq", "compact_ops_hlc", "legacy_ops_incomplete", "hosted_compact_journal",
     )}
     for snapshot in (old, new):
         if "meta" in snapshot:

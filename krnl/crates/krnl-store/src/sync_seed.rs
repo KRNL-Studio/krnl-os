@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn incomplete_journals_refuse_replica_admission_and_sync_reads_without_writing() {
         let (_dir, path) = temp_db("compact-admission");
-        let store = Store::open_for_serving(crate::DbLock::take(&path).unwrap(), &path, &[3; 32]).unwrap();
+        let store = Store::open_for_serving(crate::DbLock::take(&path).unwrap(), &path, &[3; 32], true).unwrap();
         let workspace = store
             .write(|w| TypedRowId::new(Table::Workspaces, w.insert(Table::Workspaces, Default::default())?))
             .unwrap();
@@ -731,7 +731,7 @@ mod tests {
                 refused(r.baseline_row_v2(workspace.clone(), BaselineOriginV2::Legacy, |_| true).unwrap_err());
                 refused(r.baseline_progress_v2().unwrap_err());
                 refused(r.apply_receipt_v2(&batch.batch_hash).unwrap_err());
-                refused(r.sync_outbox_v2(0, 100).unwrap_err());
+                refused(r.sync_outbox_v2(0, 100).err().unwrap());
                 Ok(())
             })
             .unwrap();

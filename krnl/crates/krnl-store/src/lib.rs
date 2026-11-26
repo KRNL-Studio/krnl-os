@@ -583,10 +583,53 @@ pub struct Store {
     _lock: DbLock,
 }
 
+fn configure_journal(writer: &Connection, path: &Path, mode: JournalMode) -> Result<bool> {
+    match mode {
+        JournalMode::Local | JournalMode::Full => {
+            if matches!(mode, JournalMode::Full) {
+                ops::ensure_complete_legacy_history(writer)?;
+            }
+            // A portable workspace opened locally should no longer be eligible for offline prune.
+            if ops::is_hosted_compact(writer)? {
+                ops::set_hosted_compact(writer, false)?;
+            }
+            Ok(true)
+        }
+        JournalMode::Hosted => {
+            // Enrollment preserves a complete log. An unrelated peer DB cannot recover records
+            // already omitted, or prevent the hosted workspace from reopening for ordinary use.
+            let recording = !ops::legacy_history_incomplete(writer)? && ops::has_sync_enrollment(writer, path)?;
+            if !recording {
+                ops::set_hosted_compact(writer, true)?;
+            }
+            Ok(recording)
+        }
+        JournalMode::Preserve => Ok(!ops::is_hosted_compact(writer)?
+            || (!ops::legacy_history_incomplete(writer)? && ops::has_sync_enrollment(writer, path)?)),
+        JournalMode::Prune => {
+            ensure!(
+                ops::is_hosted_compact(writer)?,
+                "prune-ops requires a workspace previously opened in hosted compact mode"
+            );
+            ensure!(!ops::has_sync_enrollment(writer, path)?, "sync enrollment needs the full journal");
+            Ok(false)
+        }
+    }
+}
+
 /// How a write refused after `Store::close_writes` fails.
 pub const WRITES_CLOSED: &str = "the store takes no more writes: it is stopping";
 
 const MAX_IDLE_READERS: usize = 4;
+
+#[derive(Clone, Copy)]
+enum JournalMode {
+    Local,
+    Full,
+    Hosted,
+    Preserve,
+    Prune,
+}
 
 #[cfg(any(test, feature = "testkit"))]
 pub mod test_support;
@@ -600,7 +643,7 @@ impl Store {
 
     /// Open a store with the full journal for the parked sync protocol and its fixtures.
     pub fn open_with_legacy_ops(path: &Path, key: &[u8; 32]) -> Result<Store> {
-        Self::try_open_recording(DbLock::take(path)?, path, key, true, false).map_err(|(_lock, e)| e)
+        Self::try_open_mode(DbLock::take(path)?, path, key, JournalMode::Full, false).map_err(|(_lock, e)| e)
     }
 
     /// Open the database whose lock the caller already holds.
@@ -608,9 +651,15 @@ impl Store {
         Self::try_open_locked(lock, path, key).map_err(|(_lock, e)| e)
     }
 
-    /// Open for serving. Until backfill completes, readers can still use the old journal.
-    pub fn open_for_serving(lock: DbLock, path: &Path, key: &[u8; 32]) -> Result<Store> {
-        Self::try_open_recording(lock, path, key, false, true).map_err(|(_lock, e)| e)
+    /// Only hosted serving opts into compact journalling. It backfills after the listener binds.
+    pub fn open_for_serving(lock: DbLock, path: &Path, key: &[u8; 32], hosted: bool) -> Result<Store> {
+        let mode = if hosted { JournalMode::Hosted } else { JournalMode::Local };
+        Self::try_open_mode(lock, path, key, mode, hosted).map_err(|(_lock, e)| e)
+    }
+
+    /// Offline pruning requires a database previously opened in hosted compact mode.
+    pub fn open_for_pruning(lock: DbLock, path: &Path, key: &[u8; 32]) -> Result<Store> {
+        Self::try_open_mode(lock, path, key, JournalMode::Prune, false).map_err(|(_lock, e)| e)
     }
 
     /// Open the database, returning the lock on failure so the caller can roll back under it.
@@ -619,23 +668,29 @@ impl Store {
         path: &Path,
         key: &[u8; 32],
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        Self::try_open_recording(lock, path, key, false, false)
+        Self::try_open_mode(lock, path, key, JournalMode::Local, false)
     }
 
     /// Validate the file placed by the installer, while it still owns the rollback marker and lock.
     pub fn try_open_installed(
         lock: DbLock,
         key: &[u8; 32],
-        defer_backfill: bool,
+        hosted: bool,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        Self::try_open_database(lock, key, false, defer_backfill)
+        let mode = if hosted { JournalMode::Hosted } else { JournalMode::Local };
+        Self::try_open_database(lock, key, mode, hosted)
     }
 
-    fn try_open_recording(
+    /// Validate an offline compaction without changing its journal mode.
+    pub fn try_open_compacted(lock: DbLock, key: &[u8; 32]) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        Self::try_open_database(lock, key, JournalMode::Preserve, true)
+    }
+
+    fn try_open_mode(
         lock: DbLock,
         path: &Path,
         key: &[u8; 32],
-        record_legacy_ops: bool,
+        journal_mode: JournalMode,
         defer_backfill: bool,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
         let checked = (|| {
@@ -649,16 +704,27 @@ impl Store {
         if let Err(error) = checked {
             return Err((lock, error));
         }
-        Self::try_open_database(lock, key, record_legacy_ops, defer_backfill)
+        Self::try_open_database(lock, key, journal_mode, defer_backfill)
     }
 
     fn try_open_database(
         lock: DbLock,
         key: &[u8; 32],
-        record_legacy_ops: bool,
+        journal_mode: JournalMode,
         defer_backfill: bool,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        Self::try_open_with(lock, key, SyncMode::Full, record_legacy_ops, defer_backfill, |path| {
+        Self::try_open_with(lock, key, SyncMode::Full, journal_mode, defer_backfill, |path| {
+            if matches!(journal_mode, JournalMode::Prune) {
+                let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                unlock_connection(&reader, key)?;
+                let has_meta: bool = reader.query_row(
+                    "select exists(select 1 from sqlite_schema where type = 'table' and name = 'meta')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                ensure!(has_meta, "prune-ops requires a workspace previously opened in hosted compact mode");
+                configure_journal(&reader, path, journal_mode)?;
+            }
             let writer = connect(path, key)?;
             migrate(&writer)?;
             Ok(writer)
@@ -669,7 +735,7 @@ impl Store {
         mut lock: DbLock,
         key: &[u8; 32],
         sync_mode: SyncMode,
-        record_legacy_ops: bool,
+        journal_mode: JournalMode,
         defer_backfill: bool,
         connect_writer: impl FnOnce(&Path) -> Result<Connection>,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
@@ -679,11 +745,7 @@ impl Store {
         let path = lock.path();
         let open = || -> Result<_> {
             let writer = connect_writer(path)?;
-            // Databases already enrolled on the parked sync branch still need the full journal.
-            let record_legacy_ops = record_legacy_ops || ops::has_sync_enrollment(&writer, path)?;
-            if record_legacy_ops {
-                ops::ensure_complete_legacy_history(&writer)?;
-            }
+            let record_legacy_ops = configure_journal(&writer, path, journal_mode)?;
             if !record_legacy_ops && !defer_backfill {
                 ops::backfill_legacy_history(&writer)?;
             }
@@ -879,12 +941,17 @@ fn connect_with_sync(path: &Path, key: &[u8; 32], sync_mode: SyncMode) -> Result
     Ok(conn)
 }
 
-fn configure_connection(conn: &Connection, key: &[u8; 32], sync_mode: SyncMode) -> Result<()> {
+fn unlock_connection(conn: &Connection, key: &[u8; 32]) -> Result<()> {
     // A raw key (x'..'): no passphrase derivation, the key from the keychain is already random.
     conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
     // Any read fails here when the key is wrong ("file is not a database").
     conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0))
         .context("the database key does not open this file")?;
+    Ok(())
+}
+
+fn configure_connection(conn: &Connection, key: &[u8; 32], sync_mode: SyncMode) -> Result<()> {
+    unlock_connection(conn, key)?;
     // Production syncs the log on every commit so an acknowledged write survives a power cut.
     let synchronous = match sync_mode {
         SyncMode::Full => "full",
