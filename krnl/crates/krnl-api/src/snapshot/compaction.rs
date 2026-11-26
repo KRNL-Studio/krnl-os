@@ -302,8 +302,13 @@ pub(super) fn cut(_point: &str) {
         // Tests run this in a child process so destructors cannot tidy up the crash.
         #[cfg(unix)]
         unsafe {
-            nix::libc::kill(nix::libc::getpid(), nix::libc::SIGKILL);
+            assert_eq!(nix::libc::kill(nix::libc::getpid(), nix::libc::SIGKILL), 0);
+            // Wait for delivery rather than racing the signal with a normal exit.
+            loop {
+                nix::libc::pause();
+            }
         }
+        #[cfg(not(unix))]
         std::process::exit(77);
     }
 }
