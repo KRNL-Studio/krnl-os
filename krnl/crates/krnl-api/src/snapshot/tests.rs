@@ -963,6 +963,10 @@ fn an_export_onto_the_database_or_a_file_beside_it_is_refused_even_with_force() 
     let err = export(&db, &LIVE_KEY, &link, ExportOptions { force: true, ..ex(None) }).unwrap_err();
     assert!(format!("{err:#}").contains("the database being exported"), "{err:#}");
     assert_eq!(fingerprint(&db, &LIVE_KEY), before, "the source database changed");
+    let aside = dir.join("hard-linked-source.krnl");
+    let err = export(&db, &LIVE_KEY, &aside, ex(None)).unwrap_err();
+    assert!(format!("{err:#}").contains("multiple hard links"), "{err:#}");
+    fs::remove_file(&link).unwrap();
     // The database named through a symbolic link: the files named after the link (its `.krnl-lock`,
     // and an import's `.importing`) and those named after its target are all refused.
     #[cfg(unix)]
