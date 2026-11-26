@@ -2,7 +2,7 @@
 //! ATLAS_DEVMODE_KEYS and ATLAS_PUBLIC_URL and hand them in, as the TS reads `process.env` at each call.
 use crate::functions::js::{js_trim, truthy};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use p256::{elliptic_curve::sec1::ToEncodedPoint, SecretKey};
+use p256::{elliptic_curve::sec1::ToSec1Point, SecretKey};
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,7 +71,7 @@ fn parse_keys(raw: &str) -> Result<Option<DevmodeKeys>, DevmodeKeysError> {
         return Err(invalid());
     }
     let secret = SecretKey::from_slice(&d).map_err(|_| invalid())?;
-    let point = secret.public_key().to_encoded_point(false);
+    let point = secret.public_key().to_sec1_point(false);
     if point.x().map(|x| x.as_slice()) != Some(decode("x")?.as_slice())
         || point.y().map(|y| y.as_slice()) != Some(decode("y")?.as_slice())
     {

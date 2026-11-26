@@ -6,6 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::Generate;
 use serde_json::{json, Value};
 
 pub struct Presence {
@@ -14,12 +15,12 @@ pub struct Presence {
 
 impl Presence {
     pub fn new() -> Self {
-        Presence { key: SigningKey::random(&mut rand::rngs::OsRng) }
+        Presence { key: SigningKey::generate() }
     }
 
     /// The public key as the JWK the UI imports.
     pub fn public_jwk(&self) -> Value {
-        let point = self.key.verifying_key().to_encoded_point(false);
+        let point = self.key.verifying_key().to_sec1_point(false);
         json!({
             "crv": "P-256",
             "kty": "EC",
@@ -44,19 +45,18 @@ impl Default for Presence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::ecdsa::signature::Verifier;
-    use p256::ecdsa::VerifyingKey;
+    use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
 
     #[test]
     fn a_pass_verifies_with_the_published_key() {
         let p = Presence::new();
         let pass = p.pass("atlas-pW-x", "m1");
-        let sig = Signature::from_slice(&URL_SAFE_NO_PAD.decode(pass).unwrap()).unwrap();
+        let sig = URL_SAFE_NO_PAD.decode(pass).unwrap();
         let jwk = p.public_jwk();
         let mut point = vec![4u8];
         point.extend(URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap());
         point.extend(URL_SAFE_NO_PAD.decode(jwk["y"].as_str().unwrap()).unwrap());
-        let key = VerifyingKey::from_sec1_bytes(&point).unwrap();
+        let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point);
         assert!(key.verify(b"atlas-presence:atlas-pW-x:m1", &sig).is_ok());
         assert!(key.verify(b"atlas-presence:atlas-pW-x:m2", &sig).is_err());
     }

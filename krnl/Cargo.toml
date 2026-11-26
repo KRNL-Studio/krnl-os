@@ -41,8 +41,40 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
-# Optimize dependency code, including SQLCipher and cryptography, in dev and test builds.
+[profile.dev]
+# Keep file and line numbers in workspace backtraces. The test profile inherits this.
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
+opt-level = 0
+debug = false
+
+# Keep SQLCipher and hot runtime dependencies optimised in dev and test builds.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.aes-gcm]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.hkdf]
+opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.yrs]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.p256]
 opt-level = 2
 
 [profile.release]

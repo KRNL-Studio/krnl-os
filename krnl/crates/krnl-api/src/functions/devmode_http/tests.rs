@@ -9,7 +9,7 @@ use krnl_core::Table;
 use krnl_store::{Doc, Store};
 use p256::{
     ecdsa::{signature::Verifier, Signature, VerifyingKey},
-    elliptic_curve::sec1::ToEncodedPoint,
+    elliptic_curve::sec1::ToSec1Point,
     SecretKey,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -208,7 +208,7 @@ fn protected(headers: &HeaderMap) {
 }
 fn key(kid: &str, scalar: u8) -> Value {
     let secret = SecretKey::from_slice(&[scalar; 32]).unwrap();
-    let point = secret.public_key().to_encoded_point(false);
+    let point = secret.public_key().to_sec1_point(false);
     json!({"kty":"EC","crv":"P-256","kid":kid,"d":URL_SAFE_NO_PAD.encode(secret.to_bytes()),"x":URL_SAFE_NO_PAD.encode(point.x().unwrap()),"y":URL_SAFE_NO_PAD.encode(point.y().unwrap())})
 }
 fn verify(token: &str, jwks: &Value) -> Option<(Value, Value)> {
