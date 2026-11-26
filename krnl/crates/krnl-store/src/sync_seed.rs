@@ -698,12 +698,10 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_journals_refuse_replica_admission_and_sync_reads_without_writing() {
+    fn compact_handles_refuse_replica_admission_before_writing() {
         let (_dir, path) = temp_db("compact-admission");
         let store = Store::open_for_serving(crate::DbLock::take(&path).unwrap(), &path, &[3; 32], true).unwrap();
-        let workspace = store
-            .write(|w| TypedRowId::new(Table::Workspaces, w.insert(Table::Workspaces, Default::default())?))
-            .unwrap();
+        let workspace = TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap();
         let manifest = BaselineManifestV2::new(workspace.clone(), None, vec![[1; 32]]);
         let pin = manifest.digest(test_hash).unwrap();
         let batch = BatchProvenance {
@@ -712,29 +710,51 @@ mod tests {
             sequence: 1,
             batch_hash: [9; 32],
         };
-        let refused = |err: anyhow::Error| assert!(err.to_string().contains("legacy journal is incomplete"), "{err:#}");
-        // Catch errors inside a committed write to verify each API refuses before altering SQLite.
-        store
-            .write(|w| {
-                refused(w.begin_baseline_v2(pin, &manifest, BaselineTargetV2::Replica, test_hash).unwrap_err());
-                refused(w.apply_batch_v2(&batch, &[]).unwrap_err());
-                assert!(!w.has_v2_migration(&MIGRATION)?);
-                assert!(!w.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)?);
-                assert_eq!(w.conn().query_row("select count(*) from sync_journal_v2", [], |r| r.get::<_, u64>(0))?, 0);
-                assert_eq!(w.conn().query_row("select count(*) from sync_origins_v2", [], |r| r.get::<_, u64>(0))?, 0);
-                Ok(())
-            })
-            .unwrap();
-        refused(store.ops_since(0, 100).unwrap_err());
-        store
-            .read(|r| {
-                refused(r.baseline_row_v2(workspace.clone(), BaselineOriginV2::Legacy, |_| true).unwrap_err());
-                refused(r.baseline_progress_v2().unwrap_err());
-                refused(r.apply_receipt_v2(&batch.batch_hash).unwrap_err());
-                refused(r.sync_outbox_v2(0, 100).err().unwrap());
-                Ok(())
-            })
-            .unwrap();
+        for (write_first, expected) in
+            [(false, "sync needs a store opened with the full legacy journal"), (true, "legacy journal is incomplete")]
+        {
+            if write_first {
+                store
+                    .write(|w| {
+                        w.insert_moved(Table::Workspaces, workspace.id(), 1.0, Default::default())?;
+                        w.delete(Table::Workspaces, workspace.id())?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let refused = |err: anyhow::Error| assert!(err.to_string().contains(expected), "{err:#}");
+            // Catch errors inside a committed write to verify refusal precedes all SQLite changes.
+            store
+                .write(|w| {
+                    refused(w.begin_baseline_v2(pin, &manifest, BaselineTargetV2::Replica, test_hash).unwrap_err());
+                    refused(w.apply_batch_v2(&batch, &[]).unwrap_err());
+                    assert!(!w.has_v2_migration(&MIGRATION)?);
+                    assert!(!w.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)?);
+                    assert_eq!(
+                        w.conn().query_row("select count(*) from sync_journal_v2", [], |r| r.get::<_, u64>(0))?,
+                        0
+                    );
+                    assert_eq!(
+                        w.conn().query_row("select count(*) from sync_origins_v2", [], |r| r.get::<_, u64>(0))?,
+                        0
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            if write_first {
+                refused(store.ops_since(0, 100).unwrap_err());
+                store
+                    .read(|r| {
+                        assert!(r.tombstoned(workspace.id())?);
+                        refused(r.baseline_row_v2(workspace.clone(), BaselineOriginV2::Legacy, |_| true).unwrap_err());
+                        refused(r.baseline_progress_v2().unwrap_err());
+                        refused(r.apply_receipt_v2(&batch.batch_hash).unwrap_err());
+                        refused(r.sync_outbox_v2(0, 100).err().unwrap());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
     }
 
     #[test]

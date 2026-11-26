@@ -231,6 +231,7 @@ impl<'a> WelcomeOnboarding<'a> {
     /// Retry after catch-up or a restart. Once the signed log is complete, a normal receive
     /// can call this after applying a baseline page or the bound user row.
     pub fn resume_onboarding_v2(&self) -> Result<Onboarding> {
+        self.store.require_sync_writer()?;
         let Some(journal) = self.v2_journal()? else { return Ok(Onboarding::NotStarted) };
         if journal.log_complete {
             return self.activate_welcome_v2(&journal.pin);
@@ -306,6 +307,7 @@ impl<'a> WelcomeOnboarding<'a> {
     }
 
     fn baseline_journal(&self) -> Result<Journal> {
+        self.store.require_sync_writer()?;
         let journal = self.v2_journal()?.context("no onboarding pin")?;
         ensure!(journal.log_complete, "onboarding log is incomplete");
         self.verify_welcome_v2(&journal.pin, &replay(&journal.pin.workspace, &self.db.entries()?)?)?;

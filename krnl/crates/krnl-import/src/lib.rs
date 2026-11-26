@@ -520,15 +520,15 @@ impl<'a, 'c> Run<'a, 'c> {
                     self.seq += doc.len() as u64 + 1;
                     self.people_here += 1;
                     self.reused_people.insert(id.to_owned());
-                } else if self.w.records_legacy_ops() {
+                } else if self.w.may_have_unlogged_rows()? {
+                    self.seq += doc.len() as u64 + 1;
+                    self.w.insert_moved(t, id, created, doc)?;
+                } else {
                     let mut ops = vec![self.op(t, id, "_creationTime", Value::from(created))];
                     for (field, value) in doc {
                         ops.push(self.op(t, id, &field, value));
                     }
                     self.w.apply(&ops)?;
-                } else {
-                    self.seq += doc.len() as u64 + 1;
-                    self.w.insert_moved(t, id, created, doc)?;
                 }
             }
             Place::Kept => self.keep(id, name, created, &doc)?,
