@@ -109,10 +109,9 @@ RUN npm run build:desktop
 # ----- The core -----
 FROM rust:${RUST_VERSION}-bookworm AS core
 ARG RUST_VERSION
-# libdbus for the keychain crate krnl-keys links (a hosted core keys its database with KRNL_DB_KEY_HEX);
-# perl and make build the vendored OpenSSL under SQLCipher.
+# libdbus for the keychain crate krnl-keys links. SQLCipher links system libcrypto.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libdbus-1-dev pkg-config perl make \
+ && apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config \
  && rm -rf /var/lib/apt/lists/*
 # The image's toolchain is the one rust-toolchain.toml pins; this keeps rustup from fetching its extras.
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
@@ -135,7 +134,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ----- What runs -----
 FROM debian:bookworm-slim AS serve
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libdbus-1-3 \
+ && apt-get install -y --no-install-recommends ca-certificates libdbus-1-3 libssl3 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin krnl \
  && install -d -o krnl -g krnl -m 0700 /data
