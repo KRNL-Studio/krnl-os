@@ -26,16 +26,22 @@ on:
   pull_request:
     paths:
       - '.github/workflows/krnl-release.yml'
-      - 'krnl/crates/krnl-desktop/tauri.conf.json'
-      - 'krnl/crates/krnl-desktop/icons/**'
-      - 'krnl/crates/krnl-desktop/policy/**'
-      - 'krnl/crates/krnl-desktop/Cargo.toml'
-      - 'krnl/crates/krnl-desktop/src/update.rs'
-      - 'krnl/tools/smoke.mjs'
-      - 'krnl/tools/update-test.sh'
+      - 'hub/vite.desktop.config.ts'
+      - 'krnl/Cargo.toml'
+      - 'krnl/Cargo.lock'
+      - 'krnl/rust-toolchain.toml'
+      - 'krnl/crates/krnl-desktop/**'
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-publish.sh'
+      - 'krnl/tools/release-signature.mjs'
+      - 'krnl/tools/smoke.mjs'
+      - 'krnl/tools/update-test.sh'
       - 'krnl/tools/verify-linux-deletion-packages.sh'
+      - '!krnl/crates/krnl-desktop/**/tests/**'
+      - '!krnl/crates/krnl-desktop/**/tests.rs'
+      - '!krnl/crates/krnl-desktop/**/*_test.rs'
+      - '!krnl/crates/krnl-desktop/**/*_tests.rs'
+      - '!**/*.md'
   # Actions, Desktop release, Run workflow: the packages of any branch.
   workflow_dispatch:
 
@@ -44,7 +50,7 @@ permissions:
 
 # A new push to a pull request replaces its run still in progress. Tag and manual runs all finish.
 concurrency:
-  group: krnl-release-${{ github.event.pull_request.number || github.ref }}
+  group: krnl-release-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -190,7 +196,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: update-test-linux
-          path: ${{ runner.temp }}/update-test/
+          # The JSON overlays are only used while building the test versions.
+          path: |
+            ${{ runner.temp }}/update-test/
+            ${{ github.event_name == 'pull_request' && format('!{0}/update-test/*.json', runner.temp) || '' }}
           if-no-files-found: error
           retention-days: 1
       # On a tag, one more: 0.0.1 as people get it, with the pinned key and the real release channel,
@@ -525,7 +534,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: mkdir -p shots && node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         with:
           name: shot-${{ matrix.package }}-${{ matrix.check_label }}
           path: shots/
@@ -652,7 +661,7 @@ jobs:
       - name: Update test
         run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         with:
           name: shot-update-linux
           path: ${{ runner.temp }}/update-test/shots/

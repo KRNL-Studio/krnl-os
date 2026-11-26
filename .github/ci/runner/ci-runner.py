@@ -20,6 +20,9 @@ from pathlib import Path
 ROOT = Path.home() / "krnl-build/ci"
 VOLUME = ROOT / "vol"
 CONTROL = ROOT / "control"
+LOGS = ROOT / "logs"
+CONSOLE_LOG_COUNT = 20
+CONSOLE_LOG_BYTES = 4 * 1024**2
 RELEASES = ("2204", "2404", "2604")
 REPO = "https://github.com/KRNL-Studio/krnl-os"
 RESERVE = 60 * 1024**3
@@ -33,6 +36,8 @@ CACHE_GIB = {"2204": 4, "2404": 6, "2604": 6}
 # slots busy the workstation's 4 cores (8 threads) were the limit, so jobs were no faster (a cold
 # side-by-side build 11.5 minutes against 10.6) while the desktop's CPU pressure rose tenfold.
 GUEST_CPUS = 2
+# The Rust workspace runs on 26.04. Leave 1.5 GiB above its RAM for QEMU and host I/O.
+GUEST_MEMORY_MIB = {"2204": 5632, "2404": 5632, "2604": 8192}
 RUNNER_VERSION = "2.338.2"
 RUNNER_SHA256 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 NETWORK = "version: 2\nethernets:\n  ci:\n    match:\n      macaddress: '52:54:00:72:01:01'\n    dhcp4: true\n"
@@ -199,6 +204,49 @@ def shutdown(process, path):
 
 
 @contextlib.contextmanager
+def console_log(release):
+    LOGS.mkdir(mode=0o700, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        with (LOGS / ".rotate.lock").open("a") as rotation:
+            fcntl.flock(rotation, fcntl.LOCK_EX)
+            path = LOGS / f"job-{time.time_ns()}-{release}-console.log"
+            log = stack.enter_context(path.open("x+b", buffering=0))
+            fcntl.flock(log, fcntl.LOCK_EX)
+            logs = sorted(LOGS.glob("job-*-console.log"))
+            excess = len(logs) - CONSOLE_LOG_COUNT
+            for old in logs:
+                if excess <= 0:
+                    break
+                with old.open("rb") as previous:
+                    try:
+                        fcntl.flock(previous, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    old.unlink()
+                excess -= 1
+        yield log
+
+
+def capture_console(output, log):
+    # Keep the newest serial output if a guest is noisy. Write as it arrives so
+    # the log survives an abrupt guest or host process exit.
+    try:
+        while chunk := output.read1(65536):
+            if log.tell() + len(chunk) > CONSOLE_LOG_BYTES:
+                log.seek(-CONSOLE_LOG_BYTES // 2, os.SEEK_END)
+                tail = log.read()
+                log.seek(0)
+                log.write(tail)
+                log.truncate()
+            log.write(chunk)
+    except OSError as error:
+        print(f"ci-runner: console capture failed: {error}", file=sys.stderr)
+        # Keep draining the pipe so a failed log write cannot block QEMU.
+        with open(os.devnull, "wb") as sink:
+            shutil.copyfileobj(output, sink)
+
+
+@contextlib.contextmanager
 def guest(release, *, listening=False, maintenance=False):
     require_volume()
     p = paths(release)
@@ -207,10 +255,11 @@ def guest(release, *, listening=False, maintenance=False):
     if listening and not p["state"].is_file():
         raise RuntimeError(f"krnl-{release} has not been registered")
 
-    with (CONTROL / f"{release}.lock").open("a") as lock:
+    with (CONTROL / f"{release}.lock").open("a") as lock, contextlib.ExitStack() as stack:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         prune(p)
         process = None
+        capture = None
         try:
             disk = p["base"] if maintenance else p["disk"]
             if not maintenance:
@@ -220,7 +269,8 @@ def guest(release, *, listening=False, maintenance=False):
                 network += f",hostfwd=tcp:127.0.0.1:{31000 + int(release)}-:22"
             argv = [
                 "qemu-system-x86_64", "-machine", "pc,accel=kvm", "-smbios", "type=1,serial=ds=nocloud",
-                "-cpu", "host", "-smp", str(GUEST_CPUS), "-m", "5632", "-display", "none", "-serial", "none",
+                "-cpu", "host", "-smp", str(GUEST_CPUS), "-m", str(GUEST_MEMORY_MIB[release]),
+                "-display", "none", "-serial", "stdio" if listening else "none",
                 "-nodefaults", "-monitor", "none", "-no-reboot",
                 "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
                 "-qmp", f"unix:{p['qmp']},server=on,wait=off", "-nic", network,
@@ -233,11 +283,21 @@ def guest(release, *, listening=False, maintenance=False):
                 argv.extend(["-drive", f"file={p['seed']},if=virtio,format=raw,readonly=on"])
                 if p["cache"].is_file():
                     argv.extend(["-drive", f"file={p['cache']},if=virtio,format=raw,cache=writeback"])
-            process = subprocess.Popen(argv)
+                log = stack.enter_context(console_log(release))
+                print(f"Ubuntu {release} serial console: {log.name}", flush=True)
+                process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+                stack.enter_context(process.stdout)
+                capture = threading.Thread(target=capture_console, args=(process.stdout, log))
+                capture.start()
+            else:
+                process = subprocess.Popen(argv)
             yield process, p
         finally:
             if process is not None:
                 shutdown(process, p["qmp"])
+            if capture is not None:
+                capture.join()
+                print(f"Ubuntu {release} QEMU exited with status {process.returncode}", flush=True)
             prune(p)
 
 
