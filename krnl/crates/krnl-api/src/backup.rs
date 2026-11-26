@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
+use krnl_store::rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -93,6 +94,38 @@ pub fn backups_prefix(client: &S3Client) -> String {
 }
 
 const MARKER: &str = ".ok";
+const MAX_BACKUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// State for one scheduler run. SQLite versions are local to the connection, so the first tick
+/// after a restart takes a fresh backup.
+#[derive(Default)]
+pub(crate) struct ScheduledBackups {
+    reader: Option<Connection>,
+    last_verified: Option<(i64, Instant)>,
+}
+
+impl ScheduledBackups {
+    pub(crate) fn tick(&mut self, app: &App, config: &BackupConfig, now: Instant) -> Result<Option<BackupInfo>> {
+        let reader = if let Some(reader) = &self.reader {
+            reader
+        } else {
+            let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            self.reader.insert(snapshot::open_keyed(app.store.path(), &key, flags)?)
+        };
+        // SQLite observes commits from every other connection, including writes to the WAL. The
+        // statement ends its read transaction before the copy, so it cannot hold up checkpoints.
+        let version = reader.query_row("pragma main.data_version", [], |row| row.get(0))?;
+        if self.last_verified.is_some_and(|(last, at)| last == version && now.duration_since(at) < MAX_BACKUP_AGE) {
+            return Ok(None);
+        }
+        // The copy starts after this sample. A write during the backup can trigger another copy,
+        // but even a write that the copy missed will be seen on the next tick.
+        let made = backup_once(app, config)?;
+        self.last_verified = Some((version, now));
+        Ok(Some(made))
+    }
+}
 
 /// How long a listing of the backups stands for the offloader's deletes (`BackupGc::oldest`).
 pub const STATUS_TTL: Duration = Duration::from_secs(60);

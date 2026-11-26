@@ -11,6 +11,7 @@ use krnl_store::Store;
 use serde_json::json;
 
 use super::*;
+use crate::functions::world::World;
 use crate::storage_s3::tests::{mock_s3, MockS3};
 
 const KEY: [u8; 32] = [4; 32];
@@ -216,6 +217,99 @@ fn a_hosted_core_backs_up_only_with_an_object_store_and_its_key() {
         })
         .unwrap();
     assert!(titles.contains(&"Backed up".to_owned()), "{titles:?}");
+}
+
+fn scheduled_workspace(name: &str) -> (World, MockS3) {
+    let w = World::new(name);
+    let s3 = mock_s3();
+    w.app.install_blob_store(s3.config("vps/ws"));
+    w.app.install_maintenance([6; 32]).unwrap();
+    (w, s3)
+}
+
+#[test]
+fn scheduled_backups_skip_unchanged_data_and_see_writes_from_jobs_and_offload() {
+    let (w, s3) = scheduled_workspace("backup-changes");
+    let conn = snapshot::open_keyed(w.app.store.path(), &[6; 32], snapshot::read_write()).unwrap();
+    conn.execute_batch(crate::storage::REMOTE_TABLES).unwrap();
+    let config = quick(3);
+    let mut backups = ScheduledBackups::default();
+    let now = Instant::now();
+    assert!(backups.tick(&w.app, &config, now).unwrap().is_some());
+    let requests = s3.log();
+    w.app.store.write(|_| Ok(())).unwrap();
+    assert!(backups.tick(&w.app, &config, now + config.interval).unwrap().is_none());
+    assert_eq!(s3.log(), requests);
+
+    w.put(Table::Users, json!({ "name": "Ada" }));
+    assert!(backups.tick(&w.app, &config, now + config.interval * 2).unwrap().is_some());
+
+    let job = w
+        .app
+        .store
+        .write(|tx| Ok(crate::scheduler::run_at(tx, 0.0, "schedulerTest:count", json!({ "key": "backed-up-job" }))?))
+        .unwrap();
+    assert!(backups.tick(&w.app, &config, now + config.interval * 3).unwrap().is_some());
+    crate::scheduler::run_due(&w.app, 1.0).unwrap();
+    assert_eq!(
+        w.app.store.read(|r| Ok(r.get(Table::ScheduledFunctions, &job)?.unwrap()["state"]["kind"].clone())).unwrap(),
+        "success"
+    );
+    assert!(backups.tick(&w.app, &config, now + config.interval * 4).unwrap().is_some());
+
+    conn.execute("insert into blobObjects values ('k', ?1, 'vps/ws/k', 3, 'x', 0)", [&s3.bucket]).unwrap();
+    snapshot::checkpoint_checked(&conn).unwrap();
+    assert!(backups.tick(&w.app, &config, now + config.interval * 5).unwrap().is_some());
+    assert!(backups.tick(&w.app, &config, now + config.interval * 6).unwrap().is_none());
+}
+
+#[test]
+fn a_failed_scheduled_upload_is_retried_on_the_next_tick() {
+    let (w, s3) = scheduled_workspace("backup-failed-upload");
+    let config = quick(3);
+    let mut backups = ScheduledBackups::default();
+    let now = Instant::now();
+    let first = backups.tick(&w.app, &config, now).unwrap().unwrap();
+    w.put(Table::Users, json!({ "name": "Ada" }));
+    s3.state.lock().unwrap().fail_next = 1000;
+    assert!(backups.tick(&w.app, &config, now + config.interval).is_err());
+    s3.state.lock().unwrap().fail_next = 0;
+    assert_eq!(verified(&client(&s3)).unwrap(), vec![first.object]);
+    assert!(backups.tick(&w.app, &config, now + config.interval * 2).unwrap().is_some());
+    assert!(backups.tick(&w.app, &config, now + config.interval * 3).unwrap().is_none());
+}
+
+#[test]
+fn a_scheduled_backup_is_due_after_a_day_or_a_restart() {
+    let (w, _) = scheduled_workspace("backup-age");
+    let config = quick(3);
+    let mut backups = ScheduledBackups::default();
+    let now = Instant::now();
+    assert!(backups.tick(&w.app, &config, now).unwrap().is_some());
+    assert!(backups.tick(&w.app, &config, now + MAX_BACKUP_AGE - config.interval).unwrap().is_none());
+    assert!(backups.tick(&w.app, &config, now + MAX_BACKUP_AGE).unwrap().is_some());
+    drop(backups);
+    let mut restarted = ScheduledBackups::default();
+    let after_restart = now + MAX_BACKUP_AGE + config.interval;
+    assert!(restarted.tick(&w.app, &config, after_restart).unwrap().is_some());
+    assert!(restarted.tick(&w.app, &config, after_restart + config.interval).unwrap().is_none());
+}
+
+#[test]
+fn a_write_after_sampling_the_version_is_seen_at_the_next_tick() {
+    let (w, _) = scheduled_workspace("backup-racing-write");
+    let config = quick(3);
+    let mut backups = ScheduledBackups::default();
+    let now = Instant::now();
+    let app = w.app.clone();
+    BEFORE_VACUUM.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            app.store.write(|tx| tx.insert(Table::Users, crate::functions::fields(json!({ "name": "Ada" })))).unwrap();
+        }));
+    });
+    assert!(backups.tick(&w.app, &config, now).unwrap().is_some());
+    assert!(backups.tick(&w.app, &config, now + config.interval).unwrap().is_some());
+    assert!(backups.tick(&w.app, &config, now + config.interval * 2).unwrap().is_none());
 }
 
 /// Two verified backups of one database: the older with Ada alone, the newer with Bob added.
