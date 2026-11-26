@@ -39,6 +39,8 @@
 //! KRNL_BLOB_DELETE_GRACE_SECS, KRNL_MAX_IMPORT_BYTES, KRNL_SHUTDOWN_GRACE_SECS, KRNL_TRUST_PROXY (1),
 //! KRNL_TRUST_PROXY_HEADER, KRNL_TRUSTED_PROXIES (comma separated), KRNL_INIT (1), KRNL_RESTORE (1), KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
 //! (storage_s3.rs).
+//! The server defaults to two Tokio workers and up to 16 blocking threads. Set KRNL_WORKER_THREADS or
+//! TOKIO_WORKER_THREADS to change the worker count, and KRNL_MAX_BLOCKING_THREADS for the blocking pool.
 //!
 //! `--workos-client-id` (with KRNL_WORKOS_API_KEY) has a WorkOS core sign browsers in itself, with WorkOS
 //! AuthKit (remote_auth/authkit.rs): `/auth/sign-in` goes to WorkOS, which comes back to the redirect URI
@@ -81,6 +83,7 @@
 //! KRNL_SHUTDOWN_GRACE_SECS (10), and only then folds the WAL into the database file.
 
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,6 +125,28 @@ fn number(args: &[String], name: &str, env: &str) -> Result<Option<u64>> {
         .transpose()
 }
 
+fn serve_runtime(env: impl Fn(&str) -> Option<String>) -> Result<tokio::runtime::Runtime> {
+    let limit = |name: &str, fallback: Option<&str>, default| {
+        let (name, value) = match env(name) {
+            Some(value) => (name, Some(value)),
+            None => fallback.map_or((name, None), |name| (name, env(name))),
+        };
+        match value {
+            Some(value) => value
+                .trim()
+                .parse::<NonZeroUsize>()
+                .map(NonZeroUsize::get)
+                .with_context(|| format!("{name} must be a positive thread count")),
+            None => Ok(default),
+        }
+    };
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(limit("KRNL_WORKER_THREADS", Some("TOKIO_WORKER_THREADS"), 2)?)
+        .max_blocking_threads(limit("KRNL_MAX_BLOCKING_THREADS", None, 16)?)
+        .enable_all()
+        .build()?)
+}
+
 fn main() -> Result<()> {
     krnl_api::limit_heaps();
     tracing_subscriber::fmt()
@@ -141,7 +166,7 @@ fn main() -> Result<()> {
         (Some("auth"), Some("rebind")) => auth_rebind_email(&args),
         (Some("auth"), Some("sign-ins")) => auth_sign_ins(&args),
         (Some("auth"), other) => bail!("auth takes rebind-owner, rebind or sign-ins, not {other:?}"),
-        _ => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(&args)),
+        _ => serve_runtime(|name| std::env::var(name).ok())?.block_on(serve(&args)),
     }
 }
 
@@ -576,6 +601,25 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_server_runtime_bounds_threads_and_accepts_overrides() {
+        assert_eq!(serve_runtime(|_| None).unwrap().metrics().num_workers(), 2);
+        let runtime = serve_runtime(|name| match name {
+            "KRNL_WORKER_THREADS" => Some("3".into()),
+            "TOKIO_WORKER_THREADS" => Some("4".into()),
+            "KRNL_MAX_BLOCKING_THREADS" => Some("8".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(runtime.metrics().num_workers(), 3);
+        let runtime = serve_runtime(|name| (name == "TOKIO_WORKER_THREADS").then(|| "4".into())).unwrap();
+        assert_eq!(runtime.metrics().num_workers(), 4);
+        for key in ["KRNL_WORKER_THREADS", "TOKIO_WORKER_THREADS", "KRNL_MAX_BLOCKING_THREADS"] {
+            let err = serve_runtime(|name| (key == name).then(|| "0".into())).unwrap_err();
+            assert!(err.to_string().contains(key), "{err:#}");
+        }
     }
 
     fn restore_config() -> S3Config {
