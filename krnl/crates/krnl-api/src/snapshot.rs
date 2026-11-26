@@ -83,7 +83,7 @@ pub const DEFAULT_MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const FETCH_BYTES: u64 = 8 * 1024 * 1024;
 // Bound the maintenance connection's page cache. SQLCipher may write other temporary data in
 // plaintext with temp_store = FILE, so keep temporary storage in memory.
-const MAINTENANCE_PRAGMAS: &str = "pragma main.cache_size = -8192; pragma temp_store = memory;";
+pub(crate) const MAINTENANCE_PRAGMAS: &str = "pragma main.cache_size = -8192; pragma temp_store = memory;";
 
 /// What an export or import made.
 #[derive(Debug, Serialize, PartialEq, Eq)]

@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
@@ -474,6 +475,32 @@ impl S3Client {
         Ok(())
     }
 
+    /// Upload a file with its already computed payload hash, sending one buffer at a time.
+    pub(crate) fn put_file(&self, key: &str, path: &Path, size: u64, sha256: &str) -> Result<()> {
+        let (url, headers) = self.prepare("PUT", key, &[], &[("content-length", size.to_string())], sha256)?;
+        let file = std::fs::File::open(path)?;
+        ensure!(file.metadata()?.len() == size, "the file changed before it was uploaded");
+        blocking(|| async move {
+            // This runtime serves only this exchange. The file is read when hyper asks for bytes.
+            let stream = futures_util::stream::try_unfold((file, size), |(mut file, left)| async move {
+                if left == 0 {
+                    return Ok::<_, std::io::Error>(None);
+                }
+                let mut bytes = vec![0; left.min(64 * 1024) as usize];
+                file.read_exact(&mut bytes)?;
+                let left = left - bytes.len() as u64;
+                Ok(Some((Bytes::from(bytes), (file, left))))
+            });
+            let body = axum::body::Body::from_stream(stream);
+            let response = exchange_body(&url, "PUT", &headers, body).await?;
+            let answer = read_whole(response, 4096).await?;
+            if answer.status / 100 != 2 {
+                return Err(answer.error("upload"));
+            }
+            Ok(())
+        })
+    }
+
     /// Start a multipart upload of `key`: its upload id.
     pub(crate) fn start_multipart(&self, key: &str) -> Result<String> {
         self.check_key(key)?;
@@ -661,6 +688,17 @@ impl S3Client {
     /// a body that stalls for `IDLE`, takes longer than `TIMEOUT` in all, or ends short ends the download
     /// with an error. Runs on the caller's runtime.
     pub async fn stream_range(&self, key: &str, start: u64, end: u64, size: u64) -> Result<axum::body::Body> {
+        self.stream_range_with_fallback(key, start, end, size, false).await
+    }
+
+    pub(crate) async fn stream_range_with_fallback(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+        size: u64,
+        legacy: bool,
+    ) -> Result<axum::body::Body> {
         let (url, headers) =
             self.prepare("GET", key, &[], &[("range", format!("bytes={start}-{end}"))], EMPTY_SHA256)?;
         let response = tokio::time::timeout(TIMEOUT, exchange(&url, "GET", &headers, Bytes::new()))
@@ -671,6 +709,13 @@ impl S3Client {
                 let range = response.headers().get("content-range").and_then(|v| v.to_str().ok());
                 check_content_range(range, start, end, None, Some(size))?;
                 Ok(timed_body(response.into_body(), end - start + 1, IDLE, TIMEOUT))
+            }
+            // Legacy backup downloads accepted a bounded full response from stores that ignored Range.
+            200 if legacy => {
+                let answer = read_whole(response, MAX_RESPONSE).await?;
+                ensure!(answer.body.len() as u64 == size && end < size, "the backup object changed");
+                let bytes = Bytes::from(answer.body).slice(usize::try_from(start)?..=usize::try_from(end)?);
+                Ok(axum::body::Body::from(bytes))
             }
             404 => Err(krnl_core::AppError::app("not_found", "File removed during download").into()),
             _ => Err(read_whole(response, 4096).await?.error("download")),
@@ -824,6 +869,19 @@ pub(crate) async fn exchange(
     headers: &[(String, String)],
     body: Bytes,
 ) -> Result<hyper::Response<Incoming>> {
+    exchange_body(url, method, headers, Full::new(body)).await
+}
+
+async fn exchange_body<B>(
+    url: &Url,
+    method: &str,
+    headers: &[(String, String)],
+    body: B,
+) -> Result<hyper::Response<Incoming>>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let host = url.host_str().context("no host in URL")?.trim_start_matches('[').trim_end_matches(']').to_owned();
     let port = url.port_or_known_default().context("no port for URL")?;
     let tcp =
@@ -846,10 +904,12 @@ pub(crate) async fn exchange(
         };
         builder = builder.header("host", authority);
     }
-    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-length")) && !body.is_empty() {
-        builder = builder.header("content-length", body.len());
+    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-length")) {
+        if let Some(size) = body.size_hint().exact().filter(|&size| size != 0) {
+            builder = builder.header("content-length", size);
+        }
     }
-    let request = builder.body(Full::new(body))?;
+    let request = builder.body(body)?;
     match url.scheme() {
         "https" => {
             let name = ServerName::try_from(host.trim_end_matches('.').to_owned())?;

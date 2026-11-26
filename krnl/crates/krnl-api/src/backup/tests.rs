@@ -20,7 +20,7 @@ thread_local! {
     /// The free bytes a restore on this thread sees beside the database, when set.
     pub(crate) static FREE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Runs once on this thread, in the next backup, after its time is taken and before its copy.
-    pub(crate) static BEFORE_VACUUM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    pub(crate) static BEFORE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -80,11 +80,13 @@ fn a_backup_is_uploaded_checked_and_marked_under_the_workspace_prefix() {
     let s3 = mock_s3();
     let client = client(&s3);
     let info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
-    assert!(info.object.starts_with("vps/ws/backups/") && info.object.ends_with(".krnl-db"), "{info:?}");
-    // The bytes in the bucket are the database's encrypted copy, and the marker says what they are.
+    assert!(info.object.starts_with("vps/ws/backups/") && info.object.ends_with(V2_SUFFIX), "{info:?}");
+    assert_eq!(info.format, 2);
+    assert!(info.database_bytes.unwrap() > info.bytes);
     let stored = s3.object(&info.object).unwrap();
     assert_eq!(stored.len() as u64, info.bytes);
-    assert_ne!(&stored[..16], b"SQLite format 3\0", "a backup left the machine unencrypted");
+    assert!(stored.starts_with(format::MAGIC));
+    assert!(!stored.windows(b"SQLite format 3\0".len()).any(|w| w == b"SQLite format 3\0"));
     let marker: BackupInfo = serde_json::from_slice(&s3.object(&format!("{}.ok", info.object)).unwrap()).unwrap();
     assert_eq!(marker, BackupInfo { pruned: 0, ..info.clone() });
     assert_eq!(verified(&client).unwrap(), vec![info.object.clone()]);
@@ -125,10 +127,12 @@ fn only_the_newest_backups_are_kept() {
     // An upload that never got its marker, older than everything after it: pruned with the old ones.
     let stray = "vps/ws/backups/20000101T000000000Z-00000000.krnl-db".to_owned();
     client.put(&stray, Bytes::from_static(b"half a backup")).unwrap();
-    let mut made = Vec::new();
-    for _ in 0..5 {
-        made.push(backup_to(&db, &KEY, &client, &quick(2)).unwrap());
-        std::thread::sleep(Duration::from_millis(3));
+    let cutoff = jiff::Timestamp::now();
+    let oldest = legacy_backup(&db, &client, &s3, "20000101T000000001Z-old");
+    let mut made = vec![oldest];
+    for second in 0..4 {
+        let at = cutoff.checked_add(jiff::SignedDuration::from_secs(second)).unwrap();
+        made.push(backup_at(&db, &KEY, &client, &quick(2), at).unwrap());
     }
     assert_eq!(made.iter().map(|m| m.pruned).sum::<usize>(), 3);
     let kept = verified(&client).unwrap();
@@ -182,8 +186,132 @@ fn the_newest_backup_restores_whole_and_a_damaged_one_is_refused() {
     s3.state.lock().unwrap().objects.clear();
     backup_to(&db, &KEY, &client, &quick(3)).unwrap();
     let err = restore_latest(&client, &target, &[5; 32], true).unwrap_err();
-    assert!(format!("{err:#}").contains("the staged database does not open with this key"), "{err:#}");
+    assert!(format!("{err:#}").contains("backup authentication failed"), "{err:#}");
     assert_eq!(names(&target), vec!["Kept"]);
+}
+
+/// Publish exactly the v1 SQLCipher file and marker that older builds wrote.
+fn legacy_backup(db: &Path, client: &S3Client, s3: &MockS3, name: &str) -> BackupInfo {
+    let legacy = PrivateFile::new(db, "legacy-test").unwrap();
+    snapshot::vacuum_into(db, &KEY, &legacy.0).unwrap();
+    let checked = snapshot::check(&legacy.0, &KEY).unwrap();
+    let object = format!("{}{name}{V1_SUFFIX}", backups_prefix(client));
+    let marker = json!({
+        "object": object,
+        "bytes": checked.bytes,
+        "sha256": checked.sha256,
+        "userVersion": checked.user_version,
+        "createdAt": 0
+    });
+    let mut mock = s3.state.lock().unwrap();
+    mock.objects.insert(format!("{object}{MARKER}"), serde_json::to_vec(&marker).unwrap());
+    mock.objects.insert(object, fs::read(&legacy.0).unwrap());
+    serde_json::from_value(marker).unwrap()
+}
+
+#[test]
+fn legacy_backups_still_restore() {
+    let source = scratch("legacy");
+    let db = database(source.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let info = legacy_backup(&db, &client, &s3, "20000101T000000001Z-old");
+    s3.state.lock().unwrap().ignore_range = true;
+    let dest = source.path().join("restored.db");
+    assert_eq!(restore_latest(&client, &dest, &KEY, false).unwrap(), info);
+    assert_eq!(info.format, 1);
+    assert_eq!(names(&dest), vec!["Ada"]);
+}
+
+fn publish_object(s3: &MockS3, mut info: BackupInfo, bytes: Vec<u8>) {
+    info.bytes = bytes.len() as u64;
+    info.sha256 = hex::encode(Sha256::digest(&bytes));
+    let mut mock = s3.state.lock().unwrap();
+    mock.objects.insert(format!("{}{MARKER}", info.object), serde_json::to_vec(&info).unwrap());
+    mock.objects.insert(info.object, bytes);
+}
+
+#[test]
+fn v2_refuses_tampering_even_with_a_matching_marker() {
+    let source = scratch("tamper");
+    let db = database(source.path(), &["Ada"]);
+    {
+        let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+        conn.execute_batch(
+            "create table extra (id integer primary key, data blob); insert into extra values (51, zeroblob(3145728));",
+        )
+        .unwrap();
+    }
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    let bytes = s3.object(&info.object).unwrap();
+    let first = format::HEADER;
+    let frame_end = |offset| offset + 4 + u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    let second = frame_end(first);
+    let third = frame_end(second);
+    let mut flipped = bytes.clone();
+    flipped[second + 5] ^= 1;
+    let mut appended = bytes.clone();
+    appended.push(0);
+    let reordered = [&bytes[..first], &bytes[second..third], &bytes[first..second], &bytes[third..]].concat();
+    let target = source.path().join("existing.db");
+    {
+        let store = Store::open(&target, &KEY).unwrap();
+        store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({"name": "Kept"})))).unwrap();
+    }
+    let untouched = fs::read(&target).unwrap();
+    for (case, content, reason) in [
+        ("flipped frame", flipped, "authentication failed"),
+        ("truncated footer", bytes[..bytes.len() - 1].to_vec(), "cut short"),
+        ("appended byte", appended, "extra bytes"),
+        ("reordered frames", reordered, "authentication failed"),
+    ] {
+        publish_object(&s3, info.clone(), content);
+        let err = restore_latest(&client, &target, &KEY, true).unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{case}: {err:#}");
+        assert_eq!(fs::read(&target).unwrap(), untouched, "{case}");
+    }
+    let other = S3Client::new(s3.config("vps/other"));
+    let mut moved = info;
+    moved.object = moved.object.replacen(&backups_prefix(&client), &backups_prefix(&other), 1);
+    publish_object(&s3, moved, bytes);
+    let err = restore_latest(&other, &target, &KEY, true).unwrap_err();
+    assert!(format!("{err:#}").contains("authentication failed"), "{err:#}");
+    assert_eq!(fs::read(&target).unwrap(), untouched);
+    snapshot::check_interrupted(&target).unwrap();
+    assert!(fs::read_dir(source.path()).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+    assert_eq!(names(&target), vec!["Kept"]);
+}
+
+#[test]
+fn v2_keeps_page_identity_and_committed_wal_rows() {
+    let source = scratch("physical");
+    let db = database(source.path(), &["Ada"]);
+    let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+    conn.execute_batch(
+        "pragma journal_mode = wal; pragma wal_autocheckpoint = 0;
+         create table records (value text);
+         insert into records(rowid, value) values (916, 'wal data');",
+    )
+    .unwrap();
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    assert!(Path::new(&wal).metadata().unwrap().len() > 0);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    let dest = source.path().join("restored.db");
+    restore_latest(&client, &dest, &KEY, false).unwrap();
+    let restored = snapshot::open_keyed(&dest, &KEY, snapshot::read_write()).unwrap();
+    assert_eq!(
+        restored.query_row("select rowid from records where value='wal data'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        916
+    );
 }
 
 #[test]
@@ -192,7 +320,7 @@ fn a_backup_with_a_valid_hash_and_a_corrupt_index_is_refused_before_install() {
     let db = database(source.path(), &["Ada"]);
     let s3 = mock_s3();
     let client = client(&s3);
-    let mut info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    let mut info = legacy_backup(&db, &client, &s3, "20000101T000000001Z-old");
     let damaged = source.path().join("damaged.db");
     fs::write(&damaged, &s3.state.lock().unwrap().objects[&info.object]).unwrap();
     {
@@ -236,6 +364,8 @@ fn an_empty_backup_with_a_matching_marker_cannot_replace_a_workspace() {
     let object = format!("{}empty.krnl-db", backups_prefix(&client));
     let info = BackupInfo {
         object: object.clone(),
+        format: 1,
+        database_bytes: None,
         bytes: 0,
         sha256: hex::encode(Sha256::digest([])),
         user_version: 1000,
@@ -396,7 +526,7 @@ fn a_write_after_sampling_the_version_is_seen_at_the_next_tick() {
     let mut backups = ScheduledBackups::default();
     let now = Instant::now();
     let app = w.app.clone();
-    BEFORE_VACUUM.with(|hook| {
+    BEFORE_COPY.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             app.store.write(|tx| tx.insert(Table::Users, crate::functions::fields(json!({ "name": "Ada" })))).unwrap();
         }));
@@ -570,9 +700,9 @@ fn a_forced_restore_counts_the_database_it_replaces_in_the_room_it_needs() {
     let db = database(&dir.join("dest"), &["Live"]);
     let live_size = db.metadata().unwrap().len();
     assert!(live_size > 0);
-    assert_eq!(restore_need(info.bytes, live_size), restore_need(info.bytes, 0) + live_size);
+    let need = restore_need(info.database_bytes.unwrap(), 0) + info.bytes;
     // Room for the download but not for a copy of the database replaced: refused, nothing changed.
-    FREE_BYTES.with(|f| f.set(Some(restore_need(info.bytes, 0) + live_size / 2)));
+    FREE_BYTES.with(|f| f.set(Some(need + live_size / 2)));
     let options = RestoreOptions { force: true, ..RestoreOptions::default() };
     let err = restore(&client, &db, &KEY, &options).unwrap_err();
     assert!(format!("{err:#}").contains("bytes free"), "{err:#}");
@@ -582,7 +712,7 @@ fn a_forced_restore_counts_the_database_it_replaces_in_the_room_it_needs() {
     restore(&client, &empty, &KEY, &RestoreOptions::default()).unwrap();
     assert_eq!(names(&empty), vec!["Backed up".to_owned()]);
     // With the room, the forced restore goes ahead.
-    FREE_BYTES.with(|f| f.set(Some(restore_need(info.bytes, live_size))));
+    FREE_BYTES.with(|f| f.set(Some(need + live_size)));
     restore(&client, &db, &KEY, &options).unwrap();
     assert_eq!(names(&db), vec!["Backed up".to_owned()]);
     FREE_BYTES.with(|f| f.set(None));

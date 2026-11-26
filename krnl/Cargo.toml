@@ -24,7 +24,8 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
-rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+# SQLite 3.50 supports inserting pages through the pager for hosted backup restore.
+rusqlite = { version = "0.38", features = ["bundled-sqlcipher-vendored-openssl", "fallible_uint"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
 axum = { version = "0.8", features = ["ws"] }
 # A websocket client on the version axum's server already uses: krnld's live client, and tests.

@@ -270,3 +270,48 @@ fresh stream. Prefer native catch-up and handoff when a live device survives. Af
 or compromise, retire old devices, rotate scope keys and the backup master key and publish a new
 full verified checkpoint. The previous good checkpoint stays retained while the replacement is
 unfinished. Schedule backup daily and on demand and show the last receipt timestamp and any lag.
+
+## 5. Hosted database backups
+
+This section describes `krnl-serve`'s R2 backups. Sections 1–4 describe the device backup
+protocol under `/api/backup/v1/`.
+
+The hosted core holds a SQLite read transaction while it checks integrity and reads pages in
+order. The snapshot preserves the page layout, including the freelist and committed WAL pages.
+It replaces the SQLCipher reserve bytes on
+each page with zeros. SQLCipher regenerates those IVs and MACs when restoring. Plaintext pages
+stay in memory, with SQLite's temporary storage set to memory. The backup holds one private,
+compressed and encrypted spool file for the upload.
+
+New backups use `<prefix>/backups/<UTC timestamp>-<random>.krnl-db.zenc`. The envelope uses
+unsigned big-endian integers and contains the following fields.
+
+- A 48-byte header with ASCII `KRNLBKP2`, 32 random salt bytes, and the eight-byte
+  uncompressed SQLite image length.
+- One frame per 1 MiB of the image, with a shorter final data frame if needed. Each contains a
+  four-byte ciphertext length (including the 16-byte tag), followed by one independent zstd
+  frame sealed with AES-256-GCM. The writer uses zstd level 1.
+- A final frame with the same length prefix and tag. Its encrypted payload is the eight-byte
+  image length followed by the 32-byte SHA-256 of the uncompressed image. The object ends here.
+
+The key is 32 bytes from HKDF-SHA256 with the header salt, the 32 decoded bytes of
+`KRNL_DB_KEY_HEX` as input key material, and ASCII `KRNL OS hosted backup v2 AES-256-GCM`
+as info. The nonce is four zero bytes followed by the eight-byte frame index starting at zero.
+Each frame authenticates the entire header, a 32-byte object binding, the eight-byte frame
+index, a one-byte footer flag (zero for data and one for the footer), and its four-byte
+ciphertext length in that order. The object binding is SHA-256 of the eight-byte UTF-8 bucket
+name length, the bucket name bytes, and the full UTF-8 object key bytes. Restore uses the same
+bucket and object key, including the workspace prefix.
+
+The `.ok` marker is written after the object store acknowledges the upload and reports the
+expected length. Its `bytes` and `sha256` describe the stored object. v2 also records `format: 2`
+and `databaseBytes`. Older markers have no format or database length and refer to a raw
+SQLCipher `.krnl-db` file. Retention counts marked v1 and v2 objects together.
+
+Restore checks the marker, transport length and digest, then identifies the envelope by its
+header. For v2 it verifies every tag, the decompressed length and digest, and the exact end of
+the object before creating a staged database. It then reads the verified spool again and
+writes pages through SQLCipher into the staged database. Since the copied pages include the
+committed WAL, the staged file starts in rollback-journal mode. Both formats use the same attachment
+checks, workspace preparation, integrity check, atomic install and rollback. See
+[the Fly restore drill](fly.md#restore-drill).

@@ -80,7 +80,7 @@ never in a commit, never pasted into an issue.
 
 | Name | What |
 |---|---|
-| `KRNL_DB_KEY_HEX` | The database key, 64 hex digits. **Backups are encrypted with it.** Without it no backup can be restored, so it must be in VaultOS before the first backup is made |
+| `KRNL_DB_KEY_HEX` | The database key, 64 hex digits. Hosted backups need this key to restore. Keep it in VaultOS before making the first backup |
 | `KRNL_AUTH_TOKENS` | With `KRNL_AUTH_MODE=token` (the image's default): the JSON list of sign-in tokens |
 | `KRNL_AUTH_MODE`, `KRNL_WORKOS_JWKS_URL`, `KRNL_WORKOS_ISSUER`, `KRNL_WORKOS_ORG_ID` | With WorkOS sign-in instead of tokens (see `krnl/Dockerfile.serve`) |
 | `KRNL_ADMIN_TOKEN` | Opens `/api/admin/fence` |
@@ -187,11 +187,16 @@ of the first deploy (`KRNL_RESTORE=1`). Delete `/secure/move*` once the Fly mach
 
 With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, the core checks for changes every
 hour. It makes a backup if data has changed, on the first tick after a restart, or when the last
-verified backup is at least 24 hours old. It verifies the encrypted `VACUUM INTO` copy locally,
-uploads it under `<KRNL_S3_PREFIX>/backups/`, and checks the uploaded size before writing the
-verification marker. The newest 24 verified backups are kept (`KRNL_BACKUP_RETAIN`). A file
-deleted in the app keeps its object in R2 for as long as a kept backup still names it. See
-[backup.rs](../krnl/crates/krnl-api/src/backup.rs).
+verified backup is at least 24 hours old. It checks a consistent SQLite read transaction, then
+streams its pages through zstd and AES-256-GCM. The private temporary file contains the compressed
+ciphertext. The core uploads it as `<KRNL_S3_PREFIX>/backups/<timestamp>-<random>.krnl-db.zenc`
+and checks the uploaded size before writing the `.ok` marker.
+
+Legacy `.krnl-db` backups remain restorable. The newest 24 marked backups across both formats
+are kept (`KRNL_BACKUP_RETAIN`). A file deleted in the app keeps its object in R2 for as long
+as a kept backup still names it. Keep the original bucket and workspace prefix for a v2
+restore. The backup authenticates its object key, including that prefix. See the
+[hosted database backup format](backup-protocol.md#5-hosted-database-backups).
 
 R2 needs nothing special. The client signs with SigV4 for region `auto`, addresses the bucket path
 style (`https://<account>.r2.cloudflarestorage.com/<bucket>/<key>`), signs each payload's SHA-256,
@@ -206,7 +211,8 @@ environment and `KRNL_BLOB_BACKEND=s3`:
 krnl-serve backup list   # verified backups' keys, newest first
 ```
 
-`fly logs` shows a `[backup] BackupInfo {...}` line for each completed backup. A skipped tick logs
+`fly logs` shows a `[backup] BackupInfo {...}` line for each completed backup. For v2,
+`bytes` is the upload size and `database_bytes` is the uncompressed SQLite image size. A skipped tick logs
 `[backup] skipped an unchanged database` at debug level. A failed backup logs
 `[backup] the backup failed` and is tried again on the next tick.
 
@@ -229,8 +235,10 @@ only reads. Anything else the drill core tries in the bucket is refused and logg
    fly volumes create krnl_data --app krnl-os-drill --region sin --size 1 --scheduled-snapshots=false
    ```
 
-   For a larger backup, size the volume using the backup size and the restore's free space
-   requirements.
+   For a larger backup, size the volume using its `.ok` marker. Allow twice `databaseBytes`
+   plus `bytes` and 64 MiB for a v2 restore. For v1, allow twice `bytes` plus 64 MiB.
+   A forced restore also reserves room for the existing database and its WAL.
+   `--max-import-bytes` bounds both the stored object and the uncompressed image.
 
 2. Copy `fly.toml` to a temporary file, `fly.drill.toml`. In the copy, set `app` to `krnl-os-drill`,
    `KRNL_ALLOWED_HOSTS` to `krnl-os-drill.fly.dev`, `KRNL_PUBLIC_ORIGIN` to
@@ -262,7 +270,7 @@ only reads. Anything else the drill core tries in the bucket is refused and logg
 
    - `fly volumes list --app krnl-os-drill` shows the new volume attached to the drill machine.
    - `fly logs --app krnl-os-drill --no-tail` says `restored <prefix>/backups/... onto /data/krnl.db`.
-     Compare the restored key with the first key from
+     Record `backup_format` and compare the restored key with the first key from
      `fly ssh console --app krnl-os-drill --command 'krnl-serve backup list'`.
    - `curl -fsS https://krnl-os-drill.fly.dev/healthz` answers `"ready":true`.
    - Sign in at `https://krnl-os-drill.fly.dev/auth/sign-in` with an admin entry from
@@ -305,7 +313,8 @@ Whatever was written after that backup is lost. With hourly backups that is up t
 
 `backup::tests::the_restore_drill_brings_the_newest_backup_back_onto_a_fresh_volume`
 (`cargo test -p krnl-api restore_drill`) runs these steps in process against the mock S3 in
-`storage_s3/tests.rs`: two backups, a fresh volume refused, `--restore`'s restore of the newest one,
-the data back, and a second start that restores nothing over it. It does not run a real S3 server.
+`storage_s3/tests.rs`: two v2 backups, a fresh volume refused, the newest backup restored,
+and a second start with the restored data. The `legacy_backups_still_restore` test uses the
+original v1 marker and a SQLCipher copy. Both use the in-process object store.
 No MinIO or Docker was available where this was written. A drill against MinIO, with the image, is
 left for the self-hosted Linux CI.

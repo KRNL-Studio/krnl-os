@@ -155,6 +155,7 @@ pub(crate) struct Mock {
     pub complete_with_error: bool,
     /// Answer ranged reads with a Content-Range for other bytes than were asked for.
     pub wrong_range: bool,
+    pub ignore_range: bool,
     /// Answer ranged reads with this many bytes fewer than asked, the range claimed in full.
     pub short_by: usize,
     /// Answer multipart aborts with a 503, everything else as usual.
@@ -363,6 +364,9 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
         }
         ("GET", None, None, false) => {
             let Some(object) = mock.objects.get(&key) else { return s3_error(StatusCode::NOT_FOUND, "NoSuchKey") };
+            if mock.ignore_range {
+                return (StatusCode::OK, object.clone()).into_response();
+            }
             let range =
                 parts.headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|r| r.strip_prefix("bytes="));
             let Some((start, end)) = range.and_then(|r| r.split_once('-')) else {
@@ -1078,9 +1082,8 @@ async fn an_object_a_kept_backup_still_names_is_not_deleted_until_no_backup_does
 fn backup_names(s3: &MockS3, object: &str, key: &[u8; 32], remote: &str) -> bool {
     let dir = test_dir("krnl-s3-backup-");
     let into = dir.path().join("copy.db");
-    std::fs::File::create(&into).unwrap();
     let client = S3Client::new(s3.config("ws"));
-    crate::backup::download(&client, object, &into, u64::MAX).unwrap();
+    crate::backup::download_database_for_test(&client, object, &into, key).unwrap();
     let store = krnl_store::Store::open(&into, key).unwrap();
     let named: i64 = store
         .read(|r| {
@@ -1092,7 +1095,7 @@ fn backup_names(s3: &MockS3, object: &str, key: &[u8; 32], remote: &str) -> bool
 }
 
 fn backup_objects(s3: &MockS3) -> Vec<String> {
-    s3.keys().into_iter().filter(|k| k.ends_with(".krnl-db")).collect()
+    s3.keys().into_iter().filter(|k| k.ends_with(".krnl-db.zenc")).collect()
 }
 
 #[tokio::test]
@@ -1150,7 +1153,7 @@ async fn a_delete_still_open_when_a_backup_starts_is_in_its_copy_or_kept_for_it(
     assert_eq!(offload(&w).uploaded, 1);
     let object = format!("ws/{id}");
     let (app, id2) = (w.app.clone(), id.clone());
-    crate::backup::tests::BEFORE_VACUUM.with(|hook| {
+    crate::backup::tests::BEFORE_COPY.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || app.store.write(|wr| storage::delete(wr, &id2)).unwrap()));
     });
     let info = crate::backup::backup_once(&w.app, &config).unwrap();

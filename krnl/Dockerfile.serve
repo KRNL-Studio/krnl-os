@@ -89,7 +89,7 @@
 # A restore, with the core stopped: of the newest verified backup that passes every check (a newer one
 # damaged, or naming an object the bucket no longer holds, is passed over and said), or of the one
 # --backup-key (KRNL_BACKUP_KEY) names from `krnl-serve backup list`. --max-import-bytes bounds the
-# download, and the disk must have room for twice the backup.
+# object and database sizes. Leave room for the compressed spool and twice the database.
 #   docker run --rm -v krnl-data:/data -e KRNL_DB_KEY_HEX=... -e KRNL_BLOB_BACKEND=s3 -e KRNL_S3_... \
 #     krnl-serve krnl-serve backup restore --db /data/krnl.db --force [--backup-key <prefix>/backups/...]
 # An import or restore that replaces a database is atomic: a crash part way leaves /data/krnl.db.importing,
@@ -121,6 +121,7 @@ ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=2
 WORKDIR /src/krnl
 COPY krnl/ ./
+COPY .cargo/config.toml /src/.cargo/config.toml
 # The one file outside krnl/ the core compiles in (include_str! in
 # crates/krnl-api/src/functions/account_deletion.rs), at the same place relative to it.
 COPY hub/src/pages/localProfileConfirm.txt /src/hub/src/pages/localProfileConfirm.txt

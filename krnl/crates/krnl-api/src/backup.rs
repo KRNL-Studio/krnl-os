@@ -1,10 +1,9 @@
 //! Encrypted backups of a hosted core's database to its object store (krnl-serve `--backup-interval-secs`,
 //! `--backup-retain`), run by the scheduler (`scheduler::start_backups`).
 //!
-//! Each backup is SQLite's `VACUUM INTO` copy of the database, made in a new private file beside it,
-//! encrypted with the database's key, and checked (it opens with the key, passes `integrity_check`, and
-//! does not open without one) before it leaves the machine. It goes up as
-//! `{prefix}/backups/{UTC time to the millisecond}-{random}.krnl-db`; the upload is checked by its size in the bucket, and
+//! Each backup streams a verified SQLite read transaction through zstd and AES-256-GCM into a
+//! private file. Only the compressed, encrypted object goes to
+//! `{prefix}/backups/{UTC time to the millisecond}-{random}.krnl-db.zenc`. The upload is checked by its size in the bucket, and
 //! only then is its marker, `{name}.ok` (its size and SHA-256), written: a backup with no marker is not a
 //! backup, and is never restored or counted. Each step is tried a few times with a growing wait. After
 //! each backup the newest `retain` marked backups are kept and every older one, and every unmarked one
@@ -20,26 +19,32 @@
 //! made (`BackupGc`). A listing it cannot make, or one older than `STATUS_TTL`, keeps every object.
 //!
 //! `restore` downloads a marked backup (`--backup-key`, or the newest), checks its size against the
-//! space and the limit it may take before a byte is written (`max_bytes`), its hash, its integrity and
-//! that every object its rows point at is in the bucket at the size recorded, and installs it in place of
+//! space and the limit it may take before a byte is written (`max_bytes`), and verifies its hash.
+//! It authenticates the v2 envelope before staging a database or uses a v1 SQLCipher file directly.
+//! It checks integrity and that every object its rows point at is in the bucket at the size recorded, then installs it in place of
 //! a database as a snapshot import does (snapshot.rs `install`), its object pointers checked to lie in
 //! this core's bucket and prefix. Without `--backup-key`, a backup that fails any check is passed over
 //! for the next older one, so one damaged copy never blocks a restore.
 
-use std::io::Write as _;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use krnl_store::rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::snapshot;
-use crate::storage_s3::S3Client;
+use crate::storage_s3::{self, S3Client};
 use crate::App;
+
+mod format;
+mod pages;
 
 /// The backup job's settings.
 #[derive(Clone, Debug)]
@@ -71,13 +76,23 @@ impl BackupConfig {
 #[serde(rename_all = "camelCase")]
 pub struct BackupInfo {
     pub object: String,
+    #[serde(default = "legacy_format")]
+    pub format: u32,
+    /// Encoded object bytes and SHA-256 of those bytes.
     pub bytes: u64,
     pub sha256: String,
+    /// Uncompressed SQLite image size. A legacy object is already a database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_bytes: Option<u64>,
     pub user_version: i64,
     pub created_at: i64,
     /// Older backups this one's pruning deleted.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pruned: usize,
+}
+
+fn legacy_format() -> u32 {
+    1
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -94,6 +109,23 @@ pub fn backups_prefix(client: &S3Client) -> String {
 }
 
 const MARKER: &str = ".ok";
+const V1_SUFFIX: &str = ".krnl-db";
+const V2_SUFFIX: &str = ".krnl-db.zenc";
+const TRANSFER_BYTES: u64 = 8 * 1024 * 1024;
+
+struct PrivateFile(PathBuf);
+
+impl PrivateFile {
+    fn new(near: &Path, tag: &str) -> Result<Self> {
+        Ok(Self(snapshot::private_file(near, tag)?))
+    }
+}
+
+impl Drop for PrivateFile {
+    fn drop(&mut self) {
+        snapshot::remove_with_sidecars(&self.0);
+    }
+}
 const MAX_BACKUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// State for one scheduler run. SQLite versions are local to the connection, so the first tick
@@ -207,7 +239,7 @@ impl BackupGc {
     }
 }
 
-/// When a backup object was made, from its name: `{prefix}/backups/{YYYYMMDDTHHMMSSmmm}Z-{nonce}.krnl-db`.
+/// When a v1 or v2 backup object was made, from the timestamp in its name.
 pub fn created_ms(client: &S3Client, object: &str) -> Result<i64> {
     let name = object.strip_prefix(&backups_prefix(client)).context("a backup outside the backups prefix")?;
     let stamp =
@@ -253,14 +285,11 @@ pub(crate) fn with_retry<T>(
     unreachable!("at least one attempt is made")
 }
 
-fn upload_file(client: &S3Client, object: &str, path: &Path, size: u64) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    if size <= client.config.multipart_threshold {
-        let bytes = std::fs::read(path)?;
-        ensure!(bytes.len() as u64 == size, "the backup changed while it was uploaded");
-        return client.put(object, Bytes::from(bytes));
+fn upload_file(client: &S3Client, object: &str, path: &Path, size: u64, sha256: &str) -> Result<()> {
+    if size <= client.config.multipart_threshold.max(client.config.part_bytes) {
+        return client.put_file(object, path, size, sha256);
     }
-    let mut file = std::fs::File::open(path)?;
+    let mut file = File::open(path)?;
     client.put_multipart(
         object,
         size,
@@ -286,7 +315,7 @@ pub fn backup_once(app: &App, config: &BackupConfig) -> Result<BackupInfo> {
     made
 }
 
-/// The time a backup is named for, read under the store's writer lock, before its `VACUUM INTO` begins.
+/// The time a backup is named for, read under the store's writer lock, before its read transaction begins.
 /// A write that removed a file's last row (storage.rs `delete_if_unshared`) reads its own time inside its
 /// transaction, so it either committed before this (its delete is in the copy) or reads a time no
 /// earlier than this one: a delete the copy misses is never taken for one older than the backup.
@@ -308,85 +337,92 @@ pub(crate) fn backup_at(
     config: &BackupConfig,
     now: jiff::Timestamp,
 ) -> Result<BackupInfo> {
-    let staged = snapshot::private_file(db, "backup")?;
-    let made = (|| {
-        // The time in its name is taken before the copy: every row it holds was there by then, so an
-        // object given up before this time may be in it and one given up after cannot be (storage.rs).
-        #[cfg(test)]
-        tests::BEFORE_VACUUM.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().take() {
-                hook();
-            }
-        });
-        snapshot::vacuum_into(db, key, &staged)?;
-        let checked = snapshot::check(&staged, key)?;
-        let mut nonce = [0u8; 4];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
-        // Milliseconds, so backups made close together still sort in the order they were made.
-        let object = format!(
-            "{}{}{:03}Z-{}.krnl-db",
-            backups_prefix(client),
-            now.strftime("%Y%m%dT%H%M%S"),
-            now.subsec_millisecond(),
-            hex::encode(nonce)
-        );
-        with_retry("uploading the backup", config.attempts, config.backoff, || {
-            upload_file(client, &object, &staged, checked.bytes)
-        })?;
-        with_retry("checking the uploaded backup", config.attempts, config.backoff, || {
-            let found = client.head(&object)?;
-            ensure!(
-                found == Some(checked.bytes),
-                "the bucket holds {found:?} bytes of the backup, not {}",
-                checked.bytes
-            );
-            Ok(())
-        })?;
-        let mut info = BackupInfo {
-            object: object.clone(),
-            bytes: checked.bytes,
-            sha256: checked.sha256.clone(),
-            user_version: checked.user_version,
-            created_at: now.as_second(),
-            pruned: 0,
-        };
-        let marker = serde_json::to_vec(&info)?;
-        with_retry("marking the backup verified", config.attempts, config.backoff, || {
-            client.put(&format!("{object}{MARKER}"), Bytes::from(marker.clone()))
-        })?;
-        info.pruned = prune(client, config.retain)?;
-        Ok(info)
-    })();
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = staged.as_os_str().to_owned();
-        name.push(suffix);
-        std::fs::remove_file(PathBuf::from(name)).ok();
-    }
-    made
+    // The offloader takes the timestamp before this read transaction begins.
+    #[cfg(test)]
+    tests::BEFORE_COPY.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    let mut nonce = [0u8; 8];
+    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut nonce)
+        .map_err(|e| anyhow::anyhow!("generating backup name: {e}"))?;
+    let object = format!(
+        "{}{}{:03}Z-{}{V2_SUFFIX}",
+        backups_prefix(client),
+        now.strftime("%Y%m%dT%H%M%S"),
+        now.subsec_millisecond(),
+        hex::encode(nonce)
+    );
+    let spool = PrivateFile::new(db, "backup")?;
+    let mut file = std::fs::OpenOptions::new().write(true).open(&spool.0)?;
+    let source = pages::Source::open(db, key)?;
+    let database_bytes = source.bytes;
+    let user_version = source.user_version;
+    let mut writer = format::Writer::new(&mut file, key, &client.config.bucket, &object, database_bytes)?;
+    source.stream(|chunk| writer.chunk(chunk))?;
+    let (bytes, sha256) = writer.finish()?;
+    drop(file);
+    with_retry("uploading the backup", config.attempts, config.backoff, || {
+        upload_file(client, &object, &spool.0, bytes, &sha256)
+    })?;
+    with_retry("checking the uploaded backup", config.attempts, config.backoff, || {
+        let found = client.head(&object)?;
+        ensure!(found == Some(bytes), "the bucket holds {found:?} bytes of the backup, not {bytes}");
+        Ok(())
+    })?;
+    let mut info = BackupInfo {
+        object,
+        format: 2,
+        bytes,
+        sha256,
+        database_bytes: Some(database_bytes),
+        user_version,
+        created_at: now.as_second(),
+        pruned: 0,
+    };
+    let marker = serde_json::to_vec(&info)?;
+    with_retry("marking the backup verified", config.attempts, config.backoff, || {
+        client.put(&format!("{}{MARKER}", info.object), Bytes::from(marker.clone()))
+    })?;
+    info.pruned = prune(client, config.retain)?;
+    Ok(info)
+}
+
+fn backup_object(object: &str) -> bool {
+    object.ends_with(V1_SUFFIX) || object.ends_with(V2_SUFFIX)
 }
 
 /// The verified backups in the bucket, newest first.
 pub fn verified(client: &S3Client) -> Result<Vec<String>> {
-    let listed = client.list(&backups_prefix(client))?;
-    let mut marked: Vec<String> = listed.iter().filter_map(|l| l.key.strip_suffix(MARKER)).map(str::to_owned).collect();
+    Ok(marked(&client.list(&backups_prefix(client))?))
+}
+
+fn marked(listed: &[crate::storage_s3::Listed]) -> Vec<String> {
+    let mut marked: Vec<String> = listed
+        .iter()
+        .filter_map(|l| l.key.strip_suffix(MARKER))
+        .filter(|key| backup_object(key))
+        .map(str::to_owned)
+        .collect();
     let present: std::collections::HashSet<&str> = listed.iter().map(|l| l.key.as_str()).collect();
     marked.retain(|object| present.contains(object.as_str()));
     marked.sort();
     marked.reverse();
-    Ok(marked)
+    marked
 }
 
 /// Keep the newest `retain` verified backups; delete the older ones, and unmarked uploads older than the
 /// oldest kept. Returns how many backups were deleted.
 pub fn prune(client: &S3Client, retain: usize) -> Result<usize> {
     let listed = client.list(&backups_prefix(client))?;
-    let kept = verified(client)?;
+    let kept = marked(&listed);
     let Some(oldest_kept) = kept.get(retain.saturating_sub(1)).or(kept.last()).cloned() else { return Ok(0) };
     let keep: std::collections::HashSet<&str> = kept.iter().take(retain).map(String::as_str).collect();
     let mut pruned = 0;
     for item in &listed {
         let object = item.key.strip_suffix(MARKER).unwrap_or(&item.key);
-        if keep.contains(object) {
+        if !backup_object(object) || keep.contains(object) {
             continue;
         }
         let marked = kept.iter().any(|k| k == object);
@@ -429,15 +465,18 @@ fn read_marker(client: &S3Client, object: &str) -> Result<BackupInfo> {
     let info: BackupInfo = serde_json::from_slice(&marker).context("the backup's marker is not valid")?;
     ensure!(info.object == object, "the backup's marker names another backup");
     ensure!(
+        matches!((info.format, info.database_bytes), (1, None) | (2, Some(1..))),
+        "the backup's marker has an invalid format or database size"
+    );
+    ensure!(
         info.sha256.len() == 64 && info.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
         "the backup's marker holds no SHA-256"
     );
     Ok(info)
 }
 
-/// Download the verified backup `object` to `into` (a new private file), checking, before a byte is
-/// written, that its size is the one in the bucket and fits `max_bytes` and the free space beside `into`;
-/// then, as it streams, that it never grows past its size; and at the end its hash.
+/// Download the encoded backup object to a private file. Check its size and hash against the marker.
+/// Use `restore` to authenticate a v2 object or open either format as a workspace.
 pub fn download(client: &S3Client, object: &str, into: &Path, max_bytes: u64) -> Result<BackupInfo> {
     download_reserving(client, object, into, max_bytes, 0)
 }
@@ -451,8 +490,8 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     snapshot::available_bytes(dir)
 }
 
-/// What a restore needs free beside the database before it downloads a backup of `backup` bytes: the
-/// download, room for its preparation (a WAL) and the install beside it, and `replaced`, the database
+/// Space for staging, preparation (a WAL) and install of a database of `backup` bytes, and
+/// `replaced`, the database
 /// (and its WAL) a forced restore keeps beside it, which takes its own room again when the rollback
 /// copy cannot be a second name for it (snapshot.rs `install` copies it then).
 pub(crate) fn restore_need(backup: u64, replaced: u64) -> u64 {
@@ -468,10 +507,11 @@ fn download_reserving(
     reserve: u64,
 ) -> Result<BackupInfo> {
     let info = read_marker(client, object)?;
+    let database_bytes = info.database_bytes.unwrap_or(info.bytes);
+    let largest = info.bytes.max(database_bytes);
     ensure!(
-        info.bytes <= max_bytes,
-        "the backup is {} bytes, more than the {max_bytes} a restore takes (--max-import-bytes)",
-        info.bytes
+        largest <= max_bytes,
+        "the backup needs {largest} bytes, more than the {max_bytes} a restore takes (--max-import-bytes)"
     );
     let stored = client.head(&info.object)?.context("the backup's database went away")?;
     ensure!(
@@ -481,7 +521,8 @@ fn download_reserving(
     );
     let dir = into.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_owned);
     if let Some(free) = free_bytes(&dir) {
-        let need = restore_need(info.bytes, reserve);
+        let spool = if info.format == 2 { info.bytes } else { 0 };
+        let need = restore_need(database_bytes, reserve).saturating_add(spool);
         ensure!(free >= need, "{} has {free} bytes free; this restore needs {need}", dir.display());
     }
     let mut out = std::fs::OpenOptions::new().write(true).truncate(true).open(into)?;
@@ -489,12 +530,20 @@ fn download_reserving(
     let mut written = 0u64;
     let mut offset = 0u64;
     while offset < info.bytes {
-        let end = (offset + 8 * 1024 * 1024).min(info.bytes) - 1;
-        let part = client.get_range_of(&info.object, offset, end, Some(info.bytes))?;
-        written = written.saturating_add(part.len() as u64);
-        ensure!(written <= info.bytes && written <= max_bytes, "the backup grew while it was downloaded");
-        hash.update(&part);
-        out.write_all(&part)?;
+        let end = (offset.saturating_add(TRANSFER_BYTES)).min(info.bytes) - 1;
+        storage_s3::blocking(|| async {
+            let mut body =
+                client.stream_range_with_fallback(&info.object, offset, end, info.bytes, info.format == 1).await?;
+            while let Some(frame) = body.frame().await {
+                if let Ok(part) = frame?.into_data() {
+                    written = written.saturating_add(part.len() as u64);
+                    ensure!(written <= info.bytes, "the backup grew while it was downloaded");
+                    hash.update(&part);
+                    out.write_all(&part)?;
+                }
+            }
+            Ok(())
+        })?;
         offset = end + 1;
     }
     out.sync_all()?;
@@ -503,10 +552,46 @@ fn download_reserving(
     Ok(info)
 }
 
-/// Download the newest verified backup to `into`, checking its size and hash against its marker.
+/// Download the newest verified backup object, checking its size and hash against its marker.
 pub fn download_latest(client: &S3Client, into: &Path) -> Result<BackupInfo> {
     let newest = verified(client)?.into_iter().next().context("there is no verified backup in the bucket")?;
     download(client, &newest, into, snapshot::DEFAULT_MAX_IMPORT_BYTES)
+}
+
+/// Verify and stage a backup. A legacy download is already an encrypted SQLite database.
+fn fetch_database(
+    client: &S3Client,
+    object: &str,
+    db: &Path,
+    key: &[u8; 32],
+    max_bytes: u64,
+    replaced: u64,
+) -> Result<(BackupInfo, PrivateFile)> {
+    let spool = PrivateFile::new(db, "backup-read")?;
+    let info = download_reserving(client, object, &spool.0, max_bytes, replaced)?;
+    let mut input = File::open(&spool.0)?;
+    let mut magic = [0; format::MAGIC.len()];
+    if info.bytes >= magic.len() as u64 {
+        input.read_exact(&mut magic)?;
+    }
+    let v2 = &magic == format::MAGIC;
+    ensure!(v2 == (info.format == 2) && v2 == object.ends_with(V2_SUFFIX), "the backup header and format disagree");
+    if !v2 {
+        return Ok((info, spool));
+    }
+    let bytes = info.database_bytes.context("the backup marker has no database size")?;
+    let bucket = &client.config.bucket;
+    format::read(&mut input, key, bucket, object, bytes, |_| Ok(()))?;
+    let staged = PrivateFile::new(db, "restoring")?;
+    pages::stage(&staged.0, key, |consume| format::read(&mut input, key, bucket, object, bytes, consume))?;
+    Ok((info, staged))
+}
+
+#[cfg(test)]
+pub(crate) fn download_database_for_test(client: &S3Client, object: &str, db: &Path, key: &[u8; 32]) -> Result<()> {
+    let (_, staged) = fetch_database(client, object, db, key, u64::MAX, 0)?;
+    std::fs::rename(&staged.0, db)?;
+    Ok(())
 }
 
 /// `restore` with the newest backup that passes every check.
@@ -557,25 +642,16 @@ pub fn restore_locked(
     ensure!(!candidates.is_empty(), "there is no verified backup in the bucket");
     let mut refused = Vec::new();
     for object in &candidates {
-        let staged = snapshot::private_file(db, "restoring")?;
-        let restored = (|| -> Result<BackupInfo> {
-            let info = download_reserving(client, object, &staged, options.max_bytes, replaced)?;
-            snapshot::prepare_backup(&staged, key, client)?;
-            Ok(info)
+        let restored = (|| {
+            let (info, staged) = fetch_database(client, object, db, key, options.max_bytes, replaced)?;
+            snapshot::prepare_backup(&staged.0, key, client)?;
+            Ok::<_, anyhow::Error>((info, staged))
         })();
-        // A backup that passed every check is the one: a failure installing it (rolled back by `install`)
-        // stops the restore, rather than putting an older backup in its place.
+        // Installation errors stop here. The installer has already handled rollback.
         let outcome = match restored {
-            Ok(info) => match snapshot::install(db, &staged, key, has_data) {
-                Ok(installed) => Ok((info, installed)),
-                Err(e) => {
-                    snapshot::remove_with_sidecars(&staged);
-                    return Err(e);
-                }
-            },
+            Ok((info, staged)) => Ok((info, snapshot::install(db, &staged.0, key, has_data)?)),
             Err(e) => Err(e),
         };
-        snapshot::remove_with_sidecars(&staged);
         match outcome {
             Ok((info, installed)) => {
                 let store = match krnl_store::Store::try_open_locked(lock, db, key) {
