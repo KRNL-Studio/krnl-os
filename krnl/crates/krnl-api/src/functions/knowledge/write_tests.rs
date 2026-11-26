@@ -137,6 +137,7 @@ fn stored_source_count(w: &World, source: &str) -> u64 {
 fn shared_source_imports_require_the_authority_and_keep_a_conflicting_candidate() {
     let w = World::new("knowledge-source-authority");
     let peer = pair(&w);
+    assert!(peer.app.store.path().is_file());
     enable_source_authority(&w);
     let input = json!({"workspaceId": w.ws, "title": "Manual", "markdown": "One draft",
         "sourceId": "wiki:manual", "sourceHash": "one"});

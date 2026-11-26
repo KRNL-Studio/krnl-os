@@ -313,7 +313,7 @@ mod tests {
             (Table::Issues, "by_folderId"),
             (Table::IssueActivity, "by_issueId"),
         ];
-        let path = temp_db("export-parent-index-upgrade");
+        let (_path_dir, path) = temp_db("export-parent-index-upgrade");
         let key = [73u8; 32];
         let before;
         let old_migrations;

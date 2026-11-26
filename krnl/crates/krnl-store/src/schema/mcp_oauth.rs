@@ -69,12 +69,6 @@ mod tests {
     use krnl_core::{new_id, Viewer};
     use serde_json::json;
 
-    fn path(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("krnl-mcp-{name}-{}", new_id(Table::Users)));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("krnl.db")
-    }
-
     fn stamps(store: &Store) -> Vec<(String, f64)> {
         store
             .read(|r| {
@@ -90,7 +84,7 @@ mod tests {
     // kept registration. The new migration only adds the table and typed keys; it promotes no rows.
     #[test]
     fn connection_management_named_old_database_preserves_rows_stamps_and_kept_clients() {
-        let path = path("named-old");
+        let (_dir, path) = crate::temp_db("mcp-named-old");
         let key = [42; 32];
         let grant = new_id(Table::McpGrants);
         let token = new_id(Table::McpTokens);
@@ -189,12 +183,11 @@ mod tests {
             kept_doc
         );
         drop(reopened);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn connection_management_fresh_database_has_registered_tables_and_typed_indexes() {
-        let path = path("fresh");
+        let (_dir, path) = crate::temp_db("mcp-fresh");
         let store = Store::open(&path, &[43; 32]).unwrap();
         store
             .read(|r| {
@@ -237,14 +230,13 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     // Named old-db fixture: a database made before 003, with a grant and a token. The new indexes
     // find those rows by the fields they already had, and no row changes.
     #[test]
     fn codes_and_indexes_reach_rows_written_before_them() {
-        let path = path("before-003");
+        let (_dir, path) = crate::temp_db("mcp-before-003");
         let key = [44; 32];
         let (grant, token) = (new_id(Table::McpGrants), new_id(Table::McpTokens));
         let ws = new_id(Table::Workspaces);
@@ -306,6 +298,5 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

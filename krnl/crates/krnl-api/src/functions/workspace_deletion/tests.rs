@@ -309,7 +309,7 @@ async fn closing_is_read_only_and_any_current_human_owner_can_cancel_without_pro
     let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Launch" }));
     let code = w.ok(&w.owner, "rooms:createCode", json!({ "workspaceId": w.ws }));
     let key = w.ok(&w.owner, "keys:create", json!({ "workspaceId": w.ws, "label": "ROG" }));
-    let agent_world = crate::functions::agent_api::tests::World { app: w.app.clone() };
+    let agent_world = crate::functions::agent_api::tests::World { app: w.app.clone(), _dir: None };
     let agent = || {
         agent_world.call(
             &crate::functions::sha256_hex(key["key"].as_str().unwrap()),

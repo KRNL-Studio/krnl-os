@@ -3,6 +3,7 @@
 //! caller for each token, the launch token refused from outside, a forged caller header ignored, the admin
 //! routes, CORS and the host check. Nothing leaves this machine.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -304,16 +305,14 @@ fn a_jwks_url_must_be_https_unless_it_is_this_machine() {
 
 // ----- Through the routes -----
 
-fn hosted_app(name: &str, auth: RemoteAuth, configure: impl FnOnce(&mut App)) -> Arc<App> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-hosted-{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[4u8; 32]).unwrap();
+fn hosted_app(name: &str, auth: RemoteAuth, configure: impl FnOnce(&mut App)) -> (TempDir, Arc<App>) {
+    let dir = test_dir(&format!("krnl-hosted-{name}-"));
+    let store = Store::open(&dir.path().join("krnl.db"), &[4u8; 32]).unwrap();
     let owner = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
     let mut app = App::new(store, owner, None);
     app.install_remote_auth(auth);
     configure(&mut app);
-    Arc::new(app)
+    (dir, Arc::new(app))
 }
 
 struct Answer {
@@ -348,7 +347,7 @@ fn bearer(token: &str) -> String {
 
 #[tokio::test]
 async fn each_hosted_caller_is_answered_as_themselves() {
-    let app = hosted_app("tokens", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("tokens", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
     let alice = bearer(ALICE);
     let bob = bearer(BOB);
     let a = [("authorization", alice.as_str())];
@@ -421,7 +420,7 @@ async fn each_hosted_caller_is_answered_as_themselves() {
 async fn a_workos_caller_signs_in_with_their_access_token() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
-    let app = hosted_app("workos", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let (_app_dir, app) = hosted_app("workos", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
     let token = bearer(&rs256(&k.rsa, "rsa-1", &claims("user_42")));
     let auth = [("authorization", token.as_str())];
     let ensured = rpc(&app, &auth, "mutation", "users:ensure").await;
@@ -440,7 +439,7 @@ async fn a_workos_caller_signs_in_with_their_access_token() {
 async fn browsers_at_allowed_origins_are_answered_and_others_are_not() {
     let cors =
         crate::hosted::Cors::new(["https://app.krnl.studio".to_owned(), "http://localhost:5173/".into()]).unwrap();
-    let app = hosted_app("cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_app_dir, app) = hosted_app("cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_cors(cors);
         app.set_allowed_hosts(vec!["krnl.example.com".into()]);
     });
@@ -520,7 +519,7 @@ async fn browsers_at_allowed_origins_are_answered_and_others_are_not() {
 
 #[tokio::test]
 async fn a_core_for_one_person_is_unchanged() {
-    let app = hosted_app("local", RemoteAuth::default(), |_| {});
+    let (_app_dir, app) = hosted_app("local", RemoteAuth::default(), |_| {});
     assert!(!app.remote_auth.is_remote());
     let launch = bearer(&app.token);
     let req = |host: &str| {
@@ -578,7 +577,7 @@ async fn an_admin_token_from_another_organization_signs_no_one_in() {
     assert!(auth.verify(&rs256(&k.rsa, "rsa-1", &none)).await.is_none());
 
     // Through the routes: Org B's admin cannot fence Org A's workspace, nor call it.
-    let app = hosted_app("org-b-admin", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let (_app_dir, app) = hosted_app("org-b-admin", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
     let b = bearer(&rs256(&k.rsa, "rsa-1", &b_admin));
     for method in [Method::GET, Method::POST] {
         let got = ask(&app, method, "/api/admin/fence", &[("authorization", &b)], json!({ "readOnly": true })).await;
@@ -696,10 +695,9 @@ fn static_tokens_must_be_bearer_tokens() {
 #[tokio::test]
 async fn a_token_limited_to_one_workspace_reaches_no_other() {
     let scoped = "scoped-token-0123456789abcdef0123456789ab";
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-hosted-{}-scope-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("krnl.db");
+
+    let dir = test_dir("krnl-hosted-scope-");
+    let db = dir.path().join("krnl.db");
     let ada = Identity { token_identifier: "token|ada".into(), name: "Ada".into(), email: String::new() };
     // Ada makes two workspaces, signed in with her unlimited token.
     let (first, second, user) = {
@@ -852,7 +850,7 @@ async fn a_token_limited_to_one_workspace_reaches_no_other() {
 async fn a_realtime_pass_ends_when_the_sign_in_does() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
-    let app = hosted_app("pass-cap", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let (_app_dir, app) = hosted_app("pass-cap", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
     let mut short = claims("user_short");
     let exp = now() + 90;
     short["exp"] = json!(exp);
@@ -904,7 +902,7 @@ const JSON: (&str, &str) = ("content-type", "application/json");
 
 #[tokio::test]
 async fn a_browser_signs_in_with_its_token_and_holds_only_a_short_lived_one() {
-    let app = hosted_app("session", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("session", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
     // The page: no script, nothing framed, nothing cached.
     let (status, headers, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
     assert_eq!(status, StatusCode::OK);
@@ -1019,7 +1017,7 @@ async fn a_browser_signs_in_with_its_token_and_holds_only_a_short_lived_one() {
 async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
-    let app = hosted_app("session-exp", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let (_app_dir, app) = hosted_app("session-exp", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
     let mut short = claims("user_short");
     let exp = now() + 120;
     short["exp"] = json!(exp);
@@ -1043,10 +1041,11 @@ async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
 
 #[tokio::test]
 async fn a_hosted_core_tells_the_ui_there_is_a_session_only_when_there_is() {
-    let ui = std::env::temp_dir().join(format!("krnl-ui-hint-{}-{}", std::process::id(), now()));
-    std::fs::create_dir_all(&ui).unwrap();
-    std::fs::write(ui.join("index.html"), "<!doctype html><title>KRNL</title>").unwrap();
-    let hosted = hosted_app("hint", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| app.ui = Some(ui.clone()));
+    let ui = test_dir("krnl-ui-hint-");
+    std::fs::write(ui.path().join("index.html"), "<!doctype html><title>KRNL</title>").unwrap();
+    let (_hosted_dir, hosted) = hosted_app("hint", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        app.ui = Some(ui.path().to_owned())
+    });
     let (status, got, _) = raw(&hosted, Method::GET, "/", &[], "").await;
     assert_eq!(status, StatusCode::OK);
     assert!(cookie_pair(&got, "krnl_signed_in").is_none(), "a visitor who never signed in was sent into the app");
@@ -1059,7 +1058,8 @@ async fn a_hosted_core_tells_the_ui_there_is_a_session_only_when_there_is() {
     let (_, got, _) = raw(&hosted, Method::GET, "/", &[("cookie", fake)], "").await;
     assert!(cookie_pair(&got, "krnl_signed_in").is_none());
     // A core for one person always has its person.
-    let local = hosted_app("hint-local", RemoteAuth::local(None).unwrap(), |app| app.ui = Some(ui.clone()));
+    let (_local_dir, local) =
+        hosted_app("hint-local", RemoteAuth::local(None).unwrap(), |app| app.ui = Some(ui.path().to_owned()));
     local.port.set(0).ok();
     let req = axum::http::Request::builder().uri("/").header("host", "127.0.0.1:0").body(Body::empty()).unwrap();
     let res = crate::router(local.clone()).oneshot(req).await.unwrap();
@@ -1068,7 +1068,7 @@ async fn a_hosted_core_tells_the_ui_there_is_a_session_only_when_there_is() {
 
 #[tokio::test]
 async fn healthz_says_whether_the_core_is_ready_and_stops_saying_so_when_it_stops() {
-    let app = hosted_app("healthz", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("healthz", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     let got = ask(&app, Method::GET, "/healthz", &[], Value::Null).await;
     assert_eq!(got.status, StatusCode::OK);
     assert_eq!((got.body["ok"].clone(), got.body["ready"].clone()), (json!(true), json!(true)), "{}", got.body);
@@ -1101,13 +1101,13 @@ fn file_links_name_the_public_origin_and_never_this_machine_for_a_hosted_core() 
     ] {
         assert!(parse_public_origin(bad).is_err(), "{bad}");
     }
-    let hosted = hosted_app("origin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_hosted_dir, hosted) = hosted_app("origin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     hosted.port.set(8080).ok();
     assert_eq!(crate::storage::public_origin(&hosted), "", "a hosted core named 127.0.0.1 in its links");
     hosted.set_public_origin(parse_public_origin("https://krnl.example.com").unwrap());
     assert_eq!(crate::storage::public_origin(&hosted), "https://krnl.example.com");
     assert_eq!(hosted.public_origin_text().as_deref(), Some("https://krnl.example.com"));
-    let local = hosted_app("origin-local", RemoteAuth::local(None).unwrap(), |_| {});
+    let (_local_dir, local) = hosted_app("origin-local", RemoteAuth::local(None).unwrap(), |_| {});
     local.port.set(4321).ok();
     assert_eq!(crate::storage::public_origin(&local), "http://127.0.0.1:4321");
 }
@@ -1138,7 +1138,7 @@ async fn closed_with(ws: &mut Ws, wait: Duration) -> Option<u16> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_sockets_are_limited_must_sign_in_soon_and_close_when_the_core_stops() {
     use std::sync::atomic::Ordering::Relaxed;
-    let app = hosted_app("sockets", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("sockets", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     app.sockets.per_address.store(1, Relaxed);
     app.sockets.auth_deadline_ms.store(300, Relaxed);
     let listener = crate::bind(0).await.unwrap();
@@ -1195,7 +1195,7 @@ async fn a_presented_token_must_have_a_bearer_tokens_form_even_when_only_its_has
 
 #[tokio::test]
 async fn the_session_cookie_is_host_prefixed_unless_the_core_is_plain_http_and_never_counts_twice() {
-    let https = hosted_app("cookie-https", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_https_dir, https) = hosted_app("cookie-https", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_public_origin(url::Url::parse("https://krnl.example.com").unwrap())
     });
     let (status, got, _) = raw(&https, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
@@ -1220,7 +1220,7 @@ async fn the_session_cookie_is_host_prefixed_unless_the_core_is_plain_http_and_n
     assert_eq!(token(jar.replacen("__Host-", "", 1)).await, StatusCode::UNAUTHORIZED);
 
     // Only a core told it is plain http (local development) uses the unprefixed name, without Secure.
-    let http = hosted_app("cookie-http", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_http_dir, http) = hosted_app("cookie-http", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_public_origin(url::Url::parse("http://127.0.0.1:3000").unwrap())
     });
     let (_, got, _) = raw(&http, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
@@ -1237,7 +1237,7 @@ async fn only_the_configured_dashboard_origin_may_hand_a_browser_a_session_acros
     assert_eq!(session::parse_allowed_origin("https://dashboard.example.com/").unwrap(), dashboard);
     assert!(session::parse_allowed_origin("http://dashboard.example.com").is_err());
     assert!(session::parse_allowed_origin("https://dashboard.example.com/path").is_err());
-    let app = hosted_app("dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_app_dir, app) = hosted_app("dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_session_origin(dashboard.to_owned())
     });
     let body = json!({ "token": ALICE }).to_string();
@@ -1277,14 +1277,14 @@ async fn only_the_configured_dashboard_origin_may_hand_a_browser_a_session_acros
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(got.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none() && set_cookies(&got).is_empty());
     // With none configured, the dashboard is another site like any other.
-    let plain = hosted_app("no-dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_plain_dir, plain) = hosted_app("no-dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     let (status, _, _) = raw(&plain, Method::POST, "/auth/session", &[JSON, ("origin", dashboard)], &body).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn the_uis_own_sign_in_page_sends_a_hosted_browser_to_the_cores_sign_in() {
-    let app = hosted_app("signin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("signin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     for path in ["/signin", "/signin?return=/x"] {
         let (status, got, _) = raw(&app, Method::GET, path, &[], "").await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
@@ -1297,7 +1297,7 @@ async fn a_socket_that_stops_reading_gives_its_place_back_at_the_deadline() {
     use futures_util::SinkExt as _;
     use std::sync::atomic::Ordering::Relaxed;
     use tokio_tungstenite::tungstenite::Message;
-    let app = hosted_app("ws-stall", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("ws-stall", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     app.sockets.auth_deadline_ms.store(500, Relaxed);
     let listener = crate::bind(0).await.unwrap();
     let (port, _task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
@@ -1337,7 +1337,7 @@ async fn the_dashboard_alone_answers_for_auth_session_whatever_the_general_cors_
     // The general CORS allows any origin, and the dashboard's too: neither may answer for /auth/session.
     for allowed in [vec!["*".to_owned()], vec![dashboard.to_owned(), "https://other.example".to_owned()]] {
         let cors = crate::hosted::Cors::new(allowed.clone()).unwrap();
-        let app = hosted_app("dashboard-cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        let (_app_dir, app) = hosted_app("dashboard-cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
             app.set_cors(cors);
             app.set_session_origin(dashboard.to_owned());
         });
@@ -1381,7 +1381,7 @@ async fn the_dashboard_alone_answers_for_auth_session_whatever_the_general_cors_
 #[tokio::test]
 async fn a_dashboard_on_another_site_gets_a_samesite_none_cookie_and_one_on_this_site_a_lax_one() {
     let session_cookie = |public: &'static str, dashboard: Option<&'static str>| async move {
-        let app = hosted_app("samesite", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        let (_app_dir, app) = hosted_app("samesite", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
             app.set_public_origin(url::Url::parse(public).unwrap());
             if let Some(d) = dashboard {
                 app.set_session_origin(d.to_owned());
@@ -1415,19 +1415,17 @@ async fn a_dashboard_on_another_site_gets_a_samesite_none_cookie_and_one_on_this
     let none = session_cookie("https://ws.krnl.example", None).await;
     assert!(none.contains("SameSite=Lax") && !none.contains("SameSite=None"), "{none}");
     // Another scheme is another site, and so is a dashboard with no public origin to tell it by.
-    assert!(session::cross_site_dashboard(&hosted_app(
-        "samesite-scheme",
-        RemoteAuth::tokens(&tokens_json(), None).unwrap(),
-        |app| {
+    let (_scheme_dir, scheme) =
+        hosted_app("samesite-scheme", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
             app.set_public_origin(url::Url::parse("https://krnl.example").unwrap());
             app.set_session_origin("http://krnl.example".into());
-        }
-    )));
-    assert!(session::cross_site_dashboard(&hosted_app(
-        "samesite-unknown",
-        RemoteAuth::tokens(&tokens_json(), None).unwrap(),
-        |app| app.set_session_origin("https://dashboard.krnl.example".into())
-    )));
+        });
+    assert!(session::cross_site_dashboard(&scheme));
+    let (_unknown_dir, unknown) =
+        hosted_app("samesite-unknown", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+            app.set_session_origin("https://dashboard.krnl.example".into());
+        });
+    assert!(session::cross_site_dashboard(&unknown));
 }
 
 #[test]
@@ -1449,7 +1447,7 @@ fn only_plain_http_on_this_machine_drops_the_host_prefixed_cookie() {
 
 #[tokio::test]
 async fn a_core_on_plain_http_elsewhere_still_sets_the_secure_host_prefixed_cookie() {
-    let app = hosted_app("cookie-http-remote", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_app_dir, app) = hosted_app("cookie-http-remote", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_public_origin(url::Url::parse("http://krnl.example.com").unwrap())
     });
     let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
@@ -1457,4 +1455,784 @@ async fn a_core_on_plain_http_elsewhere_still_sets_the_secure_host_prefixed_cook
     let session = cookies.iter().find(|c| c.starts_with("__Host-krnl_session=")).expect("the __Host- cookie");
     assert!(session.contains("Secure"), "{session}");
     assert!(!cookies.iter().any(|c| c.starts_with("krnl_session=")), "{cookies:?}");
+}
+
+// ----- WorkOS AuthKit, run by this core (authkit.rs), and sessions kept across restarts -----
+
+/// WorkOS's authenticate endpoint, played here: it answers what a test queues, in order, and keeps every
+/// request it was sent. With a `gate`, the next answer waits until the test opens it.
+#[derive(Default)]
+struct FakeWorkos {
+    answers: std::sync::Mutex<std::collections::VecDeque<(u16, Value)>>,
+    calls: std::sync::Mutex<Vec<Value>>,
+    gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl FakeWorkos {
+    fn answer(&self, status: u16, body: Value) {
+        self.answers.lock().unwrap().push_back((status, body));
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl authkit::WorkosApi for FakeWorkos {
+    fn authenticate(&self, body: Value) -> authkit::Answer<'_> {
+        self.calls.lock().unwrap().push(body);
+        let next = self.answers.lock().unwrap().pop_front();
+        let gate = self.gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            next.ok_or_else(|| anyhow::anyhow!("nothing queued"))
+        })
+    }
+}
+
+const CLIENT: &str = "client_test";
+const API_KEY: &str = "sk_test_not_a_real_key";
+
+fn authkit_auth(set: &Jwks, fake: &Arc<FakeWorkos>) -> RemoteAuth {
+    let mut config = workos_config(set, REFRESH_AT_MOST_EVERY);
+    config.audience = None;
+    config.authkit = Some(AuthKitConfig { client_id: CLIENT.into(), api_key: API_KEY.into() });
+    let mut auth = RemoteAuth::workos(config, None).unwrap();
+    auth.set_workos_api(fake.clone());
+    auth
+}
+
+fn new_dir(name: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("krnl-authkit-{}-{name}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A hosted core on the database in `dir`, at https://krnl.example.com: what a restart opens again.
+fn core_at(dir: &std::path::Path, auth: RemoteAuth) -> Arc<App> {
+    let store = Store::open(&dir.join("krnl.db"), &[4u8; 32]).unwrap();
+    let owner = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
+    let mut app = App::new(store, owner, None);
+    app.install_remote_auth(auth);
+    app.set_public_origin(Url::parse("https://krnl.example.com").unwrap());
+    Arc::new(app)
+}
+
+/// WorkOS's answer to a sign-in: an access token for `sub` ending at `exp`, and the user it names.
+fn workos_answer(k: &Keys, sub: &str, exp: i64, refresh: &str, email_verified: bool) -> Value {
+    let mut c = claims(sub);
+    c["exp"] = json!(exp);
+    c["sid"] = json!(format!("session_{sub}"));
+    for gone in ["email", "first_name", "last_name"] {
+        c.as_object_mut().unwrap().remove(gone);
+    }
+    json!({
+        "user": { "object": "user", "id": sub, "email": format!("{sub}@example.com"), "email_verified": email_verified,
+                  "first_name": "Grace", "last_name": "Hopper" },
+        "organization_id": ORG_A,
+        "access_token": rs256(&k.rsa, "rsa-1", &c),
+        "refresh_token": refresh,
+    })
+}
+
+/// `GET /auth/sign-in`: where it sends the browser, and the flow cookie's `name=value`.
+async fn start_sign_in(app: &Arc<App>) -> (Url, String) {
+    let (status, got, _) = raw(app, Method::GET, "/auth/sign-in", &[], "").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let to = Url::parse(got[header::LOCATION].to_str().unwrap()).unwrap();
+    (to, cookie_pair(&got, "__Host-krnl_oauth").unwrap())
+}
+
+/// The whole round trip: sign-in, WorkOS answering `answer`, and the callback. The session cookie.
+async fn sign_in_through_workos(app: &Arc<App>, fake: &FakeWorkos, answer: Value) -> String {
+    let (to, flow) = start_sign_in(app).await;
+    let state = to.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    fake.answer(200, answer);
+    let (status, got, page) =
+        raw(app, Method::GET, &format!("/auth/callback?code=code_1&state={state}"), &[("cookie", &flow)], "").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    cookie_pair(&got, "__Host-krnl_session").unwrap()
+}
+
+async fn trade(app: &Arc<App>, jar: &str) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let (status, got, body) = raw(app, Method::POST, "/api/auth/token", &[("cookie", jar), JSON], "{}").await;
+    (status, got, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+struct GithubSetup {
+    callback: String,
+    cookies: String,
+}
+
+impl GithubSetup {
+    async fn start(app: &Arc<App>, jar: &str) -> Self {
+        use crate::functions::github_http::{tests, SETUP_PATH};
+        app.outbound.set_env(&tests::ENV);
+        let (status, _, token) = trade(app, jar).await;
+        assert_eq!(status, StatusCode::OK);
+        let access = bearer(token["accessToken"].as_str().unwrap());
+        let auth = [("authorization", access.as_str()), ("cookie", jar)];
+        let run = |path: &str, args: Value| {
+            let call = json!({ "kind": "mutation", "path": path, "args": args });
+            ask(app, Method::POST, "/api/rpc", &auth, json!({ "calls": [call] }))
+        };
+        let ensured = run("users:ensure", json!({})).await;
+        assert_eq!(ensured.body["results"][0]["status"], "success", "{}", ensured.body);
+        let result = run("workspaces:create", json!({ "name": "KRNL" })).await;
+        let workspace = result.body["results"][0]["value"].as_str().unwrap_or_else(|| panic!("{}", result.body));
+        let result = run("projects:create", json!({ "workspaceId": workspace, "name": "OS" })).await;
+        let project = result.body["results"][0]["value"].as_str().unwrap_or_else(|| panic!("{}", result.body));
+        let result = run("github:connectUrl", json!({ "projectId": project })).await;
+        let url = result.body["results"][0]["value"].as_str().unwrap_or_else(|| panic!("{}", result.body));
+        let url = Url::parse(url).unwrap();
+        let state = url.query().unwrap();
+        let proof = cookie_pair(&result.headers, "krnl_github_setup").unwrap();
+        let callback = format!("{SETUP_PATH}?installation_id={}&code=abc&{state}", tests::INSTALLATION);
+        Self { callback, cookies: format!("{jar}; {proof}") }
+    }
+
+    async fn finish(&self, app: &Arc<App>) -> Answer {
+        ask(app, Method::GET, &self.callback, &[("cookie", &self.cookies)], Value::Null).await
+    }
+}
+
+fn github_installations() -> Value {
+    json!({ "installations": [{ "id": crate::functions::github_http::tests::INSTALLATION }] })
+}
+
+fn saved_installations(app: &App) -> u64 {
+    app.store.read(|r| r.count(krnl_core::Table::GithubInstallations, &[])).unwrap()
+}
+
+#[tokio::test]
+async fn github_setup_refreshes_a_restored_authkit_session_before_saving() {
+    use crate::outbound::{Response, Routes};
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = test_dir("krnl-authkit-github-");
+    let first = core_at(dir.path(), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&first, &fake, workos_answer(&k, "user_5", now() + 300, "refresh_1", true)).await;
+    let setup = GithubSetup::start(&first, &jar).await;
+    drop(first);
+
+    let app = core_at(dir.path(), authkit_auth(&set, &fake));
+    app.outbound.set_env(&crate::functions::github_http::tests::ENV);
+    fake.answer(200, workos_answer(&k, "user_5", now() + 300, "refresh_2", true));
+    let calls = app.outbound.route(
+        Routes::new()
+            .on("POST https://github.com/login/oauth/access_token", move |_| {
+                assert_eq!(fake.calls().last().unwrap()["refresh_token"], "refresh_1");
+                Ok(Response::of_json(200, &json!({ "access_token": "github-test-token" })))
+            })
+            .json("GET https://api.github.com/user/installations", github_installations()),
+    );
+    let answer = setup.finish(&app).await;
+    assert_eq!(answer.status, StatusCode::FOUND);
+    assert!(answer.headers[header::LOCATION].to_str().unwrap().ends_with("?github=connected"));
+    assert_eq!(calls.keys().len(), 2);
+    assert_eq!(saved_installations(&app), 1);
+}
+
+#[tokio::test]
+async fn github_setup_refuses_a_restored_authkit_session_when_workos_refuses() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = test_dir("krnl-authkit-github-refused-");
+    let first = core_at(dir.path(), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&first, &fake, workos_answer(&k, "user_5", now() + 300, "refresh_1", true)).await;
+    let setup = GithubSetup::start(&first, &jar).await;
+    drop(first);
+
+    let app = core_at(dir.path(), authkit_auth(&set, &fake));
+    app.outbound.set_env(&crate::functions::github_http::tests::ENV);
+    let calls = app.outbound.route(crate::outbound::Routes::new());
+    fake.answer(400, json!({ "error": "invalid_grant" }));
+    let answer = setup.finish(&app).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(answer.body, json!({ "user": null, "error": "unauthenticated" }));
+    assert_eq!(fake.calls().last().unwrap()["refresh_token"], "refresh_1");
+    assert!(calls.keys().is_empty());
+    assert_eq!(saved_installations(&app), 0);
+}
+
+#[tokio::test]
+async fn github_setup_does_not_save_if_the_browser_signs_out_while_github_answers() {
+    use crate::outbound::{Response, Routes};
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = test_dir("krnl-authkit-github-signout-");
+    let app = core_at(dir.path(), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_5", now() + 300, "refresh_1", true)).await;
+    let setup = GithubSetup::start(&app, &jar).await;
+    let core = Arc::downgrade(&app);
+    let runtime = tokio::runtime::Handle::current();
+    let calls = app.outbound.route(
+        Routes::new()
+            .json("POST https://github.com/login/oauth/access_token", json!({ "access_token": "github-test-token" }))
+            .on("GET https://api.github.com/user/installations", move |_| {
+                let app = core.upgrade().unwrap();
+                let headers = [("cookie", jar.as_str()), JSON];
+                let sign_out = runtime.block_on(raw(&app, Method::POST, "/api/auth/signout", &headers, "{}"));
+                assert_eq!(sign_out.0, StatusCode::OK);
+                Ok(Response::of_json(200, &github_installations()))
+            }),
+    );
+    let answer = setup.finish(&app).await;
+    assert_eq!(answer.status, StatusCode::FOUND);
+    assert_eq!(answer.headers[header::LOCATION], "/");
+    assert_eq!(calls.keys().len(), 2);
+    assert_eq!(saved_installations(&app), 0);
+}
+
+#[tokio::test]
+async fn a_browser_signs_in_through_workos_authkit_run_by_this_core() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("flow"), authkit_auth(&set, &fake));
+
+    // The sign-in page sends the browser to WorkOS, with PKCE and a state its cookie holds.
+    let (to, flow) = start_sign_in(&app).await;
+    assert_eq!(to.origin().ascii_serialization(), "https://api.workos.com");
+    assert_eq!(to.path(), "/user_management/authorize");
+    let q: HashMap<String, String> = to.query_pairs().into_owned().collect();
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["client_id"], CLIENT);
+    assert_eq!(q["redirect_uri"], "https://krnl.example.com/auth/callback");
+    assert_eq!(q["provider"], "authkit");
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert!(!q.contains_key("client_secret") && !to.as_str().contains(API_KEY));
+    let (_, value) = flow.split_once('=').unwrap();
+    let (state, verifier) = value.split_once('.').unwrap();
+    assert_eq!(q["state"], state);
+    assert_eq!(q["code_challenge"], b64(&Sha256::digest(verifier.as_bytes())));
+    let (_, got, _) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
+    let set_flow = set_cookies(&got).into_iter().find(|c| c.starts_with("__Host-krnl_oauth=")).unwrap();
+    for flag in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=600"] {
+        assert!(set_flow.contains(flag), "{set_flow}");
+    }
+    // Each sign-in has its own state.
+    assert_ne!(cookie_pair(&got, "__Host-krnl_oauth").unwrap(), flow);
+
+    // A callback without this browser's cookie, or with another state, never reaches WorkOS.
+    for (path, headers) in [
+        (format!("/auth/callback?code=c&state={state}"), vec![]),
+        (
+            "/auth/callback?code=c&state=another-state-of-the-same-length-0123456".to_owned(),
+            vec![("cookie", flow.as_str())],
+        ),
+        ("/auth/callback?code=c".to_owned(), vec![("cookie", flow.as_str())]),
+    ] {
+        let (status, got, _) = raw(&app, Method::GET, &path, &headers, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(cookie_pair(&got, "__Host-krnl_session").is_none());
+        assert!(set_cookies(&got).iter().any(|c| c.starts_with("__Host-krnl_oauth=;") && c.contains("Max-Age=0")));
+    }
+    let (status, _, page) =
+        raw(&app, Method::GET, &format!("/auth/callback?error=access_denied&state={state}"), &[("cookie", &flow)], "")
+            .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(page.contains("cancelled") && page.contains(r#"href="/auth/sign-in""#), "{page}");
+    assert!(fake.calls().is_empty());
+
+    // The right one: the code and verifier are exchanged, with the client's key, and a session made.
+    let exp = now() + 300;
+    fake.answer(200, workos_answer(&k, "user_7", exp, "refresh_1", true));
+    let (status, got, page) =
+        raw(&app, Method::GET, &format!("/auth/callback?code=code_1&state={state}"), &[("cookie", &flow)], "").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    assert_eq!(got[header::LOCATION], "/");
+    assert_eq!(
+        fake.calls()[0],
+        json!({ "grant_type": "authorization_code", "code": "code_1", "code_verifier": verifier,
+                "client_id": CLIENT, "client_secret": API_KEY })
+    );
+    let jar = cookie_pair(&got, "__Host-krnl_session").unwrap();
+    assert!(set_cookies(&got).iter().any(|c| c.starts_with("__Host-krnl_oauth=;")));
+    // The person's email and name come from WorkOS's answer; the access tokens end with WorkOS's.
+    let (status, _, body) = trade(&app, &jar).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["id"], "workos|user_7");
+    assert_eq!(body["user"]["email"], "user_7@example.com");
+    assert_eq!(body["user"]["firstName"], "Grace");
+    assert!(body["expiresAt"].as_u64().unwrap() <= exp as u64 * 1000);
+    let access = bearer(body["accessToken"].as_str().unwrap());
+    assert_eq!(rpc(&app, &[("authorization", &access)], "mutation", "users:ensure").await.status, StatusCode::OK);
+    let me = rpc(&app, &[("authorization", &access)], "query", "users:me").await.body;
+    assert_eq!(me["results"][0]["value"]["name"], "Grace Hopper", "{me}");
+
+    // Signing out ends it here and names where WorkOS ends its own session.
+    let (status, _, body) = raw(&app, Method::POST, "/api/auth/signout", &[("cookie", &jar), JSON], "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["logoutUrl"], "https://api.workos.com/user_management/sessions/logout?session_id=session_user_7");
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_authkit_sign_in_is_refused_for_another_person_or_organization() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("refused"), authkit_auth(&set, &fake));
+    let callback = |answers: Vec<(u16, Value)>| {
+        let (app, fake) = (app.clone(), fake.clone());
+        async move {
+            let (to, flow) = start_sign_in(&app).await;
+            let state = to.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+            for (status, body) in answers {
+                fake.answer(status, body);
+            }
+            let path = format!("/auth/callback?code=c&state={state}");
+            let (status, got, _) = raw(&app, Method::GET, &path, &[("cookie", &flow)], "").await;
+            (status, cookie_pair(&got, "__Host-krnl_session"))
+        }
+    };
+    // An access token for someone other than the user WorkOS names.
+    let mut other = workos_answer(&k, "user_1", now() + 300, "r", true);
+    other["user"]["id"] = json!("user_2");
+    assert_eq!(callback(vec![(200, other)]).await, (StatusCode::UNAUTHORIZED, None));
+    // A code WorkOS refuses, and WorkOS failing.
+    assert_eq!(callback(vec![(400, json!({ "error": "invalid_grant" }))]).await, (StatusCode::UNAUTHORIZED, None));
+    assert_eq!(callback(vec![(503, json!({}))]).await, (StatusCode::BAD_GATEWAY, None));
+    // A token for another organization is traded once for this core's, which a member gets ...
+    let mut elsewhere = workos_answer(&k, "user_3", now() + 300, "r_elsewhere", true);
+    elsewhere["organization_id"] = json!(ORG_B);
+    let mut wrong_org = claims("user_3");
+    wrong_org["org_id"] = json!(ORG_B);
+    elsewhere["access_token"] = json!(rs256(&k.rsa, "rsa-1", &wrong_org));
+    let before = fake.calls().len();
+    let (status, jar) =
+        callback(vec![(200, elsewhere.clone()), (200, workos_answer(&k, "user_3", now() + 300, "r_here", true))]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(jar.is_some());
+    let calls = fake.calls();
+    assert_eq!(calls.len(), before + 2);
+    assert_eq!(calls[before + 1]["grant_type"], "refresh_token");
+    assert_eq!(calls[before + 1]["refresh_token"], "r_elsewhere");
+    assert_eq!(calls[before + 1]["organization_id"], ORG_A);
+    // ... and someone outside it does not.
+    let (status, jar) =
+        callback(vec![(200, elsewhere), (400, json!({ "error": "organization_not_authorized" }))]).await;
+    assert_eq!((status, jar), (StatusCode::UNAUTHORIZED, None));
+}
+
+#[tokio::test]
+async fn an_authkit_session_refreshes_at_workos_and_ends_when_workos_refuses() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = new_dir("refresh");
+    let app = core_at(&dir, authkit_auth(&set, &fake));
+    // A WorkOS access token about to run out: the first trade refreshes it, once, however many ask.
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_9", now() + 30, "refresh_1", true)).await;
+    let fresh = now() + 300;
+    fake.answer(200, workos_answer(&k, "user_9", fresh, "refresh_2", true));
+    let (a, b) = tokio::join!(trade(&app, &jar), trade(&app, &jar));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{} {}", a.2, b.2);
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[1],
+        json!({ "grant_type": "refresh_token", "refresh_token": "refresh_1", "organization_id": ORG_A,
+                "client_id": CLIENT, "client_secret": API_KEY })
+    );
+    assert!(a.2["expiresAt"].as_u64().unwrap() > (now() as u64 + 60) * 1000);
+    assert!(a.2["expiresAt"].as_u64().unwrap() <= fresh as u64 * 1000);
+    // Good again: no call to WorkOS.
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::OK);
+    assert_eq!(fake.calls().len(), 2);
+    // The rotated refresh token is what the database keeps, and no session id is in it.
+    let session_id = jar.split_once('=').unwrap().1.to_owned();
+    let rows: Vec<(String, String, Option<String>)> = app
+        .store
+        .read(|r| {
+            let mut stmt = r.conn().prepare("select id_hash, caller, refresh from browserSessions")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, hex::encode(Sha256::digest(session_id.as_bytes())));
+    assert_eq!(rows[0].2.as_deref(), Some("refresh_2"));
+    assert!(!format!("{rows:?}").contains(&session_id));
+
+    // WorkOS failing for a moment keeps the session; WorkOS refusing the refresh token ends it.
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_9", now() + 30, "refresh_3", true)).await;
+    fake.answer(502, json!({}));
+    let (status, _, body) = trade(&app, &jar).await;
+    assert_eq!(status, StatusCode::OK, "the WorkOS token held is still good: {body}");
+    assert!(body["expiresAt"].as_u64().unwrap() <= (now() as u64 + 30) * 1000);
+    let gone = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_9", now() - 10, "refresh_4", true)).await;
+    fake.answer(502, json!({}));
+    assert_eq!(trade(&app, &gone).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    fake.answer(400, json!({ "error": "invalid_grant" }));
+    let (status, got, _) = trade(&app, &jar).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(set_cookies(&got).iter().any(|c| c.starts_with("__Host-krnl_session=;")));
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::UNAUTHORIZED);
+    let left: i64 =
+        app.store.read(|r| Ok(r.conn().query_row("select count(*) from browserSessions", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(left, 2, "the refused session's row is still there");
+}
+
+#[tokio::test]
+async fn only_authkit_sessions_are_kept_across_a_restart_and_only_under_the_rules_as_they_are_then() {
+    // A session made from a token is held in memory only: a restart ends it.
+    let dir = new_dir("restart-token");
+    let first = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    let (status, got, _) = raw(&first, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let jar = cookie_pair(&got, "__Host-krnl_session").unwrap();
+    let (_, _, body) = trade(&first, &jar).await;
+    let access = body["accessToken"].as_str().unwrap().to_owned();
+    drop(first);
+    let second = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    assert_eq!(second.remote_auth.sessions.held(), 0);
+    assert_eq!(trade(&second, &jar).await.0, StatusCode::UNAUTHORIZED);
+    assert!(second.remote_auth.verify(&access).await.is_none());
+
+    // An AuthKit session is kept, but trusted for nothing until WorkOS refreshes it.
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = new_dir("restart-authkit");
+    let first = core_at(&dir, authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&first, &fake, workos_answer(&k, "user_5", now() + 300, "refresh_1", true)).await;
+    let (status, _, body) = trade(&first, &jar).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let access = body["accessToken"].as_str().unwrap().to_owned();
+    drop(first);
+    let second = core_at(&dir, authkit_auth(&set, &fake));
+    assert_eq!(second.remote_auth.sessions.held(), 1);
+    assert!(second.remote_auth.verify(&access).await.is_none(), "an access token from before the restart");
+    fake.answer(200, workos_answer(&k, "user_5", now() + 300, "refresh_2", true));
+    let (status, _, body) = trade(&second, &jar).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["id"], "workos|user_5");
+    assert_eq!(fake.calls().last().unwrap()["refresh_token"], "refresh_1");
+    drop(second);
+
+    // The core now serves another organization: the refreshed token is checked under that rule, and the
+    // session ends.
+    let mut config = workos_config(&set, REFRESH_AT_MOST_EVERY);
+    config.audience = None;
+    config.org_id = Some(ORG_B.into());
+    config.authkit = Some(AuthKitConfig { client_id: CLIENT.into(), api_key: API_KEY.into() });
+    let mut auth = RemoteAuth::workos(config, None).unwrap();
+    auth.set_workos_api(fake.clone());
+    let third = core_at(&dir, auth);
+    assert_eq!(third.remote_auth.sessions.held(), 1);
+    fake.answer(200, workos_answer(&k, "user_5", now() + 300, "refresh_3", true));
+    assert_eq!(trade(&third, &jar).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(third.remote_auth.sessions.held(), 0);
+    drop(third);
+
+    // Ended stays ended.
+    let fourth = core_at(&dir, authkit_auth(&set, &fake));
+    assert_eq!(fourth.remote_auth.sessions.held(), 0);
+    assert_eq!(trade(&fourth, &jar).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_session_signed_out_while_it_refreshes_stays_signed_out() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("refresh-sign-out"), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_4", now() + 30, "refresh_1", true)).await;
+    // WorkOS answers the refresh only once the browser has signed out.
+    let (open, gate) = tokio::sync::oneshot::channel();
+    *fake.gate.lock().unwrap() = Some(gate);
+    fake.answer(200, workos_answer(&k, "user_4", now() + 300, "refresh_2", true));
+    let sign_out = async {
+        while fake.calls().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let (status, _, _) = raw(&app, Method::POST, "/api/auth/signout", &[("cookie", &jar), JSON], "{}").await;
+        open.send(()).unwrap();
+        status
+    };
+    let ((refreshed, _, body), signed_out) = tokio::join!(trade(&app, &jar), sign_out);
+    assert_eq!(signed_out, StatusCode::OK);
+    assert_eq!(refreshed, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(app.remote_auth.sessions.held(), 0);
+    let left: i64 =
+        app.store.read(|r| Ok(r.conn().query_row("select count(*) from browserSessions", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_session_signed_out_while_workos_asks_to_wait_stays_signed_out() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("refresh-429-sign-out"), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_9", now() + 30, "refresh_1", true)).await;
+    // WorkOS says to call again later, but only once the browser has signed out.
+    let (open, gate) = tokio::sync::oneshot::channel();
+    *fake.gate.lock().unwrap() = Some(gate);
+    fake.answer(429, json!({ "error": "rate_limit_exceeded" }));
+    let sign_out = async {
+        while fake.calls().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let (status, _, _) = raw(&app, Method::POST, "/api/auth/signout", &[("cookie", &jar), JSON], "{}").await;
+        open.send(()).unwrap();
+        status
+    };
+    let ((answered, _, body), signed_out) = tokio::join!(trade(&app, &jar), sign_out);
+    assert_eq!(signed_out, StatusCode::OK);
+    assert_eq!(answered, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(app.remote_auth.sessions.held(), 0);
+}
+
+#[tokio::test]
+async fn a_refresh_that_makes_a_session_last_longer_sends_its_cookie_again() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = new_dir("renew");
+    let first = core_at(&dir, authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&first, &fake, workos_answer(&k, "user_6", now() + 30, "refresh_1", true)).await;
+    // Last used ten minutes ago (less than the hour between notes of use), read back by a restart.
+    first
+        .store
+        .write(|w| {
+            w.conn().execute("update browserSessions set seen = ?1", [now() - 600])?;
+            Ok(())
+        })
+        .unwrap();
+    drop(first);
+    let app = core_at(&dir, authkit_auth(&set, &fake));
+    fake.answer(200, workos_answer(&k, "user_6", now() + 300, "refresh_2", true));
+    let (status, got, body) = trade(&app, &jar).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cookie = set_cookies(&got).into_iter().find(|c| c.starts_with(&format!("{jar};"))).expect("the cookie again");
+    let age: u64 = cookie.split("Max-Age=").nth(1).unwrap().parse().unwrap();
+    assert!(age > session::IDLE_SECONDS - 60, "{cookie}");
+}
+
+#[tokio::test]
+async fn workos_asking_to_be_called_less_often_keeps_the_session() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("rate-limited"), authkit_auth(&set, &fake));
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_8", now() + 30, "refresh_1", true)).await;
+    fake.answer(429, json!({ "error": "rate_limit_exceeded" }));
+    let (status, _, body) = trade(&app, &jar).await;
+    assert_eq!(status, StatusCode::OK, "the WorkOS token held is still good: {body}");
+    fake.answer(200, workos_answer(&k, "user_8", now() + 300, "refresh_2", true));
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::OK);
+    assert_eq!(fake.calls().last().unwrap()["refresh_token"], "refresh_1");
+}
+
+#[tokio::test]
+async fn a_fenced_core_makes_no_session_but_answers_the_ones_it_has() {
+    let app = core_at(&new_dir("fenced"), RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
+    let jar = cookie_pair(&got, "__Host-krnl_session").unwrap();
+    app.set_read_only(true).unwrap();
+    let (status, got, page) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={BOB}")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(page.contains("moving") && cookie_pair(&got, "__Host-krnl_session").is_none(), "{page}");
+    let (status, _, _) = raw(&app, Method::POST, "/auth/session", &[JSON], &json!({ "token": BOB }).to_string()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::OK);
+    app.set_read_only(false).unwrap();
+}
+
+#[test]
+fn a_workos_client_needs_its_key_and_says_where_its_keys_are() {
+    let mut config = WorkosConfig::new(Url::parse("https://api.workos.com/sso/jwks/client_1").unwrap(), ISSUER);
+    config.org_id = Some(ORG_A.into());
+    for (client_id, api_key, why) in [
+        ("client_1", "", "KRNL_WORKOS_API_KEY"),
+        ("client 1", "sk", "not a WorkOS client id"),
+        ("", "sk", "not a WorkOS client id"),
+    ] {
+        let mut c = config.clone();
+        c.authkit = Some(AuthKitConfig { client_id: client_id.into(), api_key: api_key.into() });
+        let err = RemoteAuth::workos(c, None).err().unwrap();
+        assert!(err.to_string().contains(why), "{err}");
+    }
+    config.authkit = Some(AuthKitConfig { client_id: "client_1".into(), api_key: "sk_test".into() });
+    assert!(RemoteAuth::workos(config.clone(), None).unwrap().has_authkit());
+    assert!(!format!("{config:?}").contains("sk_test"));
+    assert_eq!(AuthKitConfig::default_jwks_url("client_1"), "https://api.workos.com/sso/jwks/client_1");
+    assert_eq!(AuthKitConfig::default_issuer("client_1"), "https://api.workos.com/user_management/client_1");
+}
+
+// ----- Rebinding members by email -----
+
+/// A person moved from the legacy app: a user row with `email` and an old sign-in, in a workspace.
+fn legacy_member(app: &App, email: &str, token: &str) -> String {
+    app.store
+        .write(|w| {
+            let user = w.insert(
+                krnl_core::Table::Users,
+                crate::functions::fields(json!({ "tokenIdentifier": token, "name": "Cofounder", "email": email })),
+            )?;
+            let ws = w.insert(krnl_core::Table::Workspaces, crate::functions::fields(json!({ "name": "KRNL" })))?;
+            w.insert(
+                krnl_core::Table::Members,
+                crate::functions::fields(
+                    json!({ "workspaceId": ws, "userId": user, "kind": "human", "name": "Cofounder", "role": "member" }),
+                ),
+            )?;
+            Ok(user)
+        })
+        .unwrap()
+}
+
+async fn my_id(app: &Arc<App>, jar: &str) -> String {
+    let (_, _, body) = trade(app, jar).await;
+    let access = bearer(body["accessToken"].as_str().unwrap());
+    let ensured = rpc(app, &[("authorization", &access)], "mutation", "users:ensure").await;
+    ensured.body["results"][0]["value"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_workos_sign_in_with_a_verified_email_keeps_the_one_member_with_it() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("by-email"), authkit_auth(&set, &fake));
+    let legacy = "https://api.workos.com/user_management/client_old|user_old";
+    let cofounder = legacy_member(&app, "User_5@Example.com", legacy);
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_5", now() + 300, "r", true)).await;
+    assert_eq!(my_id(&app, &jar).await, cofounder);
+    let row = app.store.read(|r| r.get(krnl_core::Table::Users, &cofounder)).unwrap().unwrap();
+    assert_eq!(row["tokenIdentifier"], "workos|user_5");
+}
+
+#[tokio::test]
+async fn a_member_is_not_rebound_by_an_unverified_shared_or_already_bound_email() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let app = core_at(&new_dir("by-email-refused"), authkit_auth(&set, &fake));
+    // Unverified: a new account.
+    let unverified = legacy_member(&app, "user_1@example.com", "legacy|1");
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_1", now() + 300, "r", false)).await;
+    assert_ne!(my_id(&app, &jar).await, unverified);
+    // Two people with the email: neither.
+    let (a, b) = (
+        legacy_member(&app, "user_2@example.com", "legacy|2a"),
+        legacy_member(&app, "user_2@example.com", "legacy|2b"),
+    );
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_2", now() + 300, "r", true)).await;
+    let got = my_id(&app, &jar).await;
+    assert!(got != a && got != b);
+    // Already bound to another WorkOS sign-in: kept as it is.
+    let bound = legacy_member(&app, "user_3@example.com", "workos|user_other");
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_3", now() + 300, "r", true)).await;
+    assert_ne!(my_id(&app, &jar).await, bound);
+    // A sign-in already bound is never moved, even by a verified email.
+    let later = legacy_member(&app, "user_1@example.com", "legacy|1b");
+    let jar = sign_in_through_workos(&app, &fake, workos_answer(&k, "user_1", now() + 300, "r", true)).await;
+    assert_ne!(my_id(&app, &jar).await, later);
+}
+
+#[test]
+fn an_admin_rebinds_a_member_by_email_by_hand() {
+    let dir = new_dir("rebind");
+    let app = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    let one = legacy_member(&app, "one@example.com", "legacy|one");
+    legacy_member(&app, "two@example.com", "legacy|two-a");
+    legacy_member(&app, "two@example.com", "legacy|two-b");
+    let three = legacy_member(&app, "three@example.com", "workos|user_three");
+    let store = &app.store;
+    let done = crate::snapshot::rebind_email(store, "ONE@example.com", "workos|user_one").unwrap();
+    assert_eq!((done.user_id.as_str(), done.from.as_str(), done.workspaces), (one.as_str(), "legacy|one", 1));
+    assert_eq!(
+        store.read(|r| krnl_store::sign_in::bound_user(r, "workos|user_one")).unwrap(),
+        krnl_store::sign_in::Binding::Bound { user_id: one.clone(), via: krnl_store::sign_in::Via::Import }
+    );
+    // Again is the same.
+    crate::snapshot::rebind_email(store, "one@example.com", "workos|user_one").unwrap();
+    for (email, to, why) in [
+        ("nobody@example.com", "workos|user_x", "nobody here has"),
+        ("two@example.com", "workos|user_two", "more than one person"),
+        ("three@example.com", "workos|user_one", "already signs in another person"),
+        ("three@example.com", "workos|user_new", "already signs in with workos|user_three"),
+        ("one@example.com", "nonsense", "--to"),
+    ] {
+        let err = crate::snapshot::rebind_email(store, email, to).unwrap_err().to_string();
+        assert!(err.contains(why), "{email} {to}: {err}");
+    }
+    let row = store.read(|r| r.get(krnl_core::Table::Users, &three)).unwrap().unwrap();
+    assert_eq!(row["tokenIdentifier"], "workos|user_three");
+}
+
+#[tokio::test]
+async fn a_snapshot_leaves_the_browser_sessions_behind() {
+    let dir = new_dir("snapshot-sessions");
+    let app = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
+    assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
+    let out = dir.join("out.krnl");
+    crate::snapshot::export(&dir.join("krnl.db"), &[4u8; 32], &out, Default::default()).unwrap();
+    let into = new_dir("snapshot-sessions-into").join("krnl.db");
+    crate::snapshot::import(&out, &into, &[4u8; 32], Default::default()).unwrap();
+    let store = Store::open(&into, &[4u8; 32]).unwrap();
+    let tables: i64 = store
+        .read(|r| {
+            Ok(r.conn().query_row(
+                "select count(*) from sqlite_master where name in ('browserSessions', 'browserSessionKey')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(tables, 0);
+}
+
+// TS: hub/vercel.json:11-17. On the old host, pages move to os.krnl.studio for good; what devices call stays.
+#[tokio::test]
+async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
+    let (_app_dir, app) = hosted_app("old-host", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let at = |host: &'static str, path: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::builder().uri(path).header("host", host).body(Body::empty()).unwrap();
+            let res = crate::router(app).oneshot(req).await.unwrap();
+            (res.status(), res.headers().get(header::LOCATION).map(|l| l.to_str().unwrap().to_owned()))
+        }
+    };
+    for (path, to) in [
+        ("/", "https://os.krnl.studio/"),
+        ("/w/abc/p/def?github=connected", "https://os.krnl.studio/w/abc/p/def?github=connected"),
+        ("/devmode.js", "https://os.krnl.studio/devmode.js"),
+        ("/api", "https://os.krnl.studio/api"),
+        ("/healthzz", "https://os.krnl.studio/healthzz"),
+    ] {
+        assert_eq!(
+            at("atlas.krnl.studio", path).await,
+            (StatusCode::PERMANENT_REDIRECT, Some(to.to_owned())),
+            "{path}"
+        );
+    }
+    assert_eq!(at("ATLAS.krnl.studio:443", "/signin").await.0, StatusCode::PERMANENT_REDIRECT);
+    for path in [
+        "/api/health",
+        "/agent/install.sh",
+        "/.well-known/oauth-authorization-server",
+        "/callback",
+        "/connect/x",
+        "/healthz",
+        "/realtime/v1/websocket",
+    ] {
+        assert_ne!(at("atlas.krnl.studio", path).await.0, StatusCode::PERMANENT_REDIRECT, "{path}");
+    }
+    assert_eq!(at("atlas.krnl.studio", "/api/health").await.0, StatusCode::OK);
+    assert_eq!(at("krnl.example.com", "/w/abc").await.1, None);
 }

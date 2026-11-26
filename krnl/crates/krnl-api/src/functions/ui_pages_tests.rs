@@ -1,6 +1,7 @@
 //! uiPages, uiWidgets and templates:install (ui_pages.rs, ui_templates.rs), through the UI's functions and the
 //! agent API, as the Phase 2A-UI renderer (hub/src/components/intelligent-ui/) and agents use them.
 
+use krnl_store::test_support::test_dir;
 use std::sync::Arc;
 
 use krnl_core::{AppError, Table};
@@ -277,13 +278,11 @@ fn an_agent_key_reaches_only_its_own_workspace() {
 
 /// An app with two workspaces of one person, served to a sign-in limited to the first (remote_auth.rs).
 fn scoped_world(name: &str) -> (World, Identity, String, String, String) {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-ui-{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("krnl.db");
+    let dir = test_dir(&format!("krnl-ui-{name}-"));
+    let db = dir.path().join("krnl.db");
     let ada = Identity { token_identifier: "token|ada".into(), name: "Ada".into(), email: String::new() };
     let (first, second, theirs) = {
-        let w = World { app: Arc::new(App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada.clone(), None)) };
+        let w = World { app: Arc::new(App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada.clone(), None)), _dir: None };
         let one = w.studio("One");
         let two = w.studio("Two");
         let db2 = ledger(&w, &two, None);
@@ -309,7 +308,7 @@ fn scoped_world(name: &str) -> (World, Identity, String, String, String) {
     let mut app = App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada, None);
     app.install_remote_auth(crate::remote_auth::RemoteAuth::tokens(&tokens.to_string(), None).unwrap());
     let one = Identity { token_identifier: "token|ada-one".into(), name: "Ada".into(), email: String::new() };
-    (World { app: Arc::new(app) }, one, first, second, theirs)
+    (World { app: Arc::new(app), _dir: Some(dir) }, one, first, second, theirs)
 }
 
 #[test]

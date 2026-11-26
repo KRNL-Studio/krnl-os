@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::functions::world::{person, World};
+use krnl_store::test_support::test_dir_in;
 
 fn document(w: &World) -> String {
     w.put(Table::Docs, json!({ "workspaceId": w.ws, "createdBy": w.me, "title": "Diary", "revision": 1000 }))
@@ -333,19 +334,14 @@ fn a_duplicate_restore_source_fails_the_protect_transaction() {
 #[test]
 fn a_week_long_200_kib_diary_stays_under_48_mib_and_protects_legacy_restore_sources() {
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     // The wrapper's target directory is on the HDD. Keep this large fixture there too.
     let root = std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let dir = root.join(format!(
-        "revision-diary-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = test_dir_in("krnl-revision-diary-", &root);
     let owner = person("rohit");
-    let store = krnl_store::Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+    let store = krnl_store::Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
     let mut w = World {
+        _dir: Some(dir),
         app: Arc::new(App::new(store, owner.clone(), None)),
         owner,
         ws: String::new(),
@@ -418,5 +414,4 @@ fn a_week_long_200_kib_diary_stays_under_48_mib_and_protects_legacy_restore_sour
     );
     assert_eq!(raw.iter().find(|row| row["revision"] == 100).unwrap()["blocks"], blocks);
     drop(w);
-    std::fs::remove_dir_all(dir).unwrap();
 }

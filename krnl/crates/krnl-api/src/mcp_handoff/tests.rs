@@ -9,9 +9,9 @@ use axum::http::Method;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use futures_util::{stream, StreamExt};
+use krnl_store::test_support::{test_dir, TempDir};
 use krnl_store::Store;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
 
 const ORIGIN: &str = "http://127.0.0.1:12345";
@@ -37,15 +37,9 @@ fn search() -> String {
 
 type Opened = Arc<std::sync::Mutex<Vec<String>>>;
 
-fn core(opener: Option<bool>) -> (Arc<App>, Opened) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "krnl-mcp-handoff-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open_for_test(&dir.join("krnl.db"), &[7; 32]).unwrap();
+fn core(opener: Option<bool>) -> (TempDir, Arc<App>, Opened) {
+    let dir = test_dir("krnl-mcp-handoff-");
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[7; 32]).unwrap();
     let identity =
         Identity { token_identifier: format!("local|{}", store.device()), name: "Native".into(), email: String::new() };
     let mut app = App::new(store, identity, None);
@@ -69,7 +63,7 @@ fn core(opener: Option<bool>) -> (Arc<App>, Opened) {
             std::future::ready(shows)
         });
     }
-    (Arc::new(app), opened)
+    (dir, Arc::new(app), opened)
 }
 
 async fn send(app: &Arc<App>, method: Method, uri: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
@@ -172,7 +166,7 @@ fn is_gone() -> (u16, Value) {
 
 #[tokio::test]
 async fn a_handed_over_request_has_separate_credentials_and_a_repeatable_answer() {
-    let (app, opened) = core(Some(true));
+    let (_app_dir, app, opened) = core(Some(true));
     let id = handed_id(&app).await;
     assert_eq!(id.len(), 43);
     assert!(is_secret(&id, ""), "{id}");
@@ -200,7 +194,7 @@ async fn a_handed_over_request_has_separate_credentials_and_a_repeatable_answer(
 
 #[tokio::test]
 async fn only_a_page_of_the_cores_own_origin_can_hand_a_request_over() {
-    let (app, opened) = core(Some(true));
+    let (_app_dir, app, opened) = core(Some(true));
     let body = json!({ "search": search() }).to_string();
     let forbidden = refused(403, "forbidden", "Open this request from the page KRNL OS showed you.");
     for origin in [
@@ -234,11 +228,11 @@ async fn only_a_page_of_the_cores_own_origin_can_hand_a_request_over() {
 
 #[tokio::test]
 async fn a_core_with_no_window_says_to_open_the_request_in_the_app() {
-    let (app, _) = core(None);
+    let (_app_dir, app, _) = core(None);
     assert_eq!(hand_over(&app, &search()).await, refused(503, "unavailable", NO_SHELL));
     assert_eq!(pending(&app).await, (200, Value::Null));
     // A shell whose window has gone keeps nothing waiting.
-    let (app, opened) = core(Some(false));
+    let (_app_dir, app, opened) = core(Some(false));
     assert_eq!(hand_over(&app, &search()).await, refused(503, "unavailable", NO_WINDOW));
     assert_eq!(opened.lock().unwrap().len(), 1);
     assert_eq!(pending(&app).await, (200, Value::Null));
@@ -246,7 +240,7 @@ async fn a_core_with_no_window_says_to_open_the_request_in_the_app() {
 
 #[tokio::test]
 async fn a_request_the_connect_page_would_refuse_is_refused() {
-    let (app, opened) = core(Some(true));
+    let (_app_dir, app, opened) = core(Some(true));
     let without = |name: &str| {
         let pairs: Vec<(String, String)> =
             url::form_urlencoded::parse(search().as_bytes()).into_owned().filter(|(k, _)| k != name).collect();
@@ -295,16 +289,16 @@ async fn a_request_the_connect_page_would_refuse_is_refused() {
     assert!(opened.lock().unwrap().is_empty());
     // What it may leave out: the state, the scope and the resource.
     for fine in [without("state"), without("scope"), without("resource"), replace_param("resource", "")] {
-        let (app, _) = core(Some(true));
+        let (_app_dir, app, _) = core(Some(true));
         assert_eq!(hand_over(&app, &fine).await.0, 200, "{fine}");
     }
-    let (app, _) = core(Some(true));
+    let (_app_dir, app, _) = core(Some(true));
     assert_eq!(hand_over(&app, &replace_param("state", &"s".repeat(1024))).await.0, 200);
 }
 
 #[tokio::test]
 async fn the_reply_preserves_the_registered_redirect_query_and_long_state() {
-    let (app, _) = core(Some(true));
+    let (_app_dir, app, _) = core(Some(true));
     let redirect = format!("{REDIRECT}?keep=one&code=old&keep=two&state=old&iss=old&error=old&next=%2F");
     patch_registration(&app, json!({ "redirectUris": [redirect] }));
     let long = "ś".repeat(1024);
@@ -336,8 +330,8 @@ async fn the_reply_preserves_the_registered_redirect_query_and_long_state() {
 
 #[tokio::test]
 async fn only_one_authenticated_approval_mints_a_code_for_the_parked_client() {
-    let (app, _) = core(Some(true));
-    let world = World { app: app.clone() };
+    let (_app_dir, app, _) = core(Some(true));
+    let world = World { app: app.clone(), _dir: None };
     let workspace = world.studio("MCP review").ws;
     let (status, registered) = send(
         &app,
@@ -447,7 +441,7 @@ async fn only_one_authenticated_approval_mints_a_code_for_the_parked_client() {
 
 #[tokio::test]
 async fn only_the_apps_own_window_sees_or_answers_the_request() {
-    let (app, _) = core(Some(true));
+    let (_app_dir, app, _) = core(Some(true));
     let id = handed_id(&app).await;
     let review = review_id(&app).await;
     let unauthenticated = refused(401, "unauthenticated", "Authenticate with this app's launch token.");
@@ -472,7 +466,7 @@ async fn only_the_apps_own_window_sees_or_answers_the_request() {
 
 #[tokio::test]
 async fn cross_origin_reads_and_navigations_cannot_read_a_reply() {
-    let (app, _) = core(Some(true));
+    let (_app_dir, app, _) = core(Some(true));
     let id = handed_id(&app).await;
     assert_eq!(deny(&app, &review_id(&app).await).await.0, 200);
     let url = format!("{PATH}/poll");
@@ -514,7 +508,7 @@ async fn cross_origin_reads_and_navigations_cannot_read_a_reply() {
 
 #[tokio::test]
 async fn a_wrong_id_learns_nothing() {
-    let (app, _) = core(Some(true));
+    let (_app_dir, app, _) = core(Some(true));
     let id = handed_id(&app).await;
     let mut near = id.clone();
     near.replace_range(42.., if id.ends_with('A') { "B" } else { "A" });
@@ -527,7 +521,7 @@ async fn a_wrong_id_learns_nothing() {
 
 #[tokio::test]
 async fn a_request_ends_after_ten_minutes() {
-    let (app, _) = core(Some(true));
+    let (_app_dir, app, _) = core(Some(true));
     async fn age(app: &App, by: Duration) {
         let mut slot = app.mcp_handoff.requests.lock().await;
         let pending = slot.waiting.as_mut().unwrap();
@@ -553,7 +547,7 @@ async fn a_request_ends_after_ten_minutes() {
 
 #[tokio::test]
 async fn simultaneously_starting_requests_get_one_review_slot() {
-    let (app, opened) = core(Some(true));
+    let (_app_dir, app, opened) = core(Some(true));
     let search = search();
     let (one, two) = tokio::join!(hand_over(&app, &search), hand_over(&app, &search));
     let (first, busy) = if one.0 == 200 { (one, two) } else { (two, one) };
@@ -571,7 +565,7 @@ async fn simultaneously_starting_requests_get_one_review_slot() {
 
 #[tokio::test]
 async fn monotonic_expiry_releases_the_slot_even_if_the_wall_clock_is_fresh() {
-    let (app, _) = core(Some(true));
+    let (_app_dir, app, _) = core(Some(true));
     let id = handed_id(&app).await;
     app.mcp_handoff.requests.lock().await.waiting.as_mut().unwrap().lifetime.started -= LIFE;
     assert_eq!(poll(&app, &id).await, is_gone());
@@ -580,7 +574,7 @@ async fn monotonic_expiry_releases_the_slot_even_if_the_wall_clock_is_fresh() {
 
 #[tokio::test]
 async fn the_answer_cache_preserves_undelivered_answers_until_they_expire() {
-    let (app, _) = core(Some(true));
+    let (_app_dir, app, _) = core(Some(true));
     let mut ids = Vec::new();
     for _ in 0..MAX_COMPLETED {
         ids.push(handed_id(&app).await);
@@ -598,7 +592,7 @@ async fn the_answer_cache_preserves_undelivered_answers_until_they_expire() {
 
 #[tokio::test]
 async fn discard_admits_a_registered_request_while_unknown_clients_keep_trying() {
-    let (app, opened) = core(Some(true));
+    let (_app_dir, app, opened) = core(Some(true));
     let abandoned = handed_id(&app).await;
     let review = review_id(&app).await;
     let unknown = replace_param("client_id", &format!("atlas_client_{}", "b".repeat(43)));
@@ -634,7 +628,7 @@ async fn discard_admits_a_registered_request_while_unknown_clients_keep_trying()
 
 #[tokio::test]
 async fn the_redirect_must_be_registered_at_start_and_each_delivery() {
-    let (app, opened) = core(Some(true));
+    let (_app_dir, app, opened) = core(Some(true));
     let other = format!("{REDIRECT}?unregistered=yes");
     assert_eq!(hand_over(&app, &replace_param("redirect_uri", &other)).await, refused(400, "bad_request", INVALID));
     assert_eq!(pending(&app).await, (200, Value::Null));
@@ -650,8 +644,8 @@ async fn the_redirect_must_be_registered_at_start_and_each_delivery() {
 
 #[tokio::test]
 async fn a_registration_that_expires_during_review_gets_neither_answer() {
-    let (app, _) = core(Some(true));
-    let workspace = World { app: app.clone() }.studio("MCP review").ws;
+    let (_app_dir, app, _) = core(Some(true));
+    let workspace = World { app: app.clone(), _dir: None }.studio("MCP review").ws;
     for decision in [
         json!({"decision":"deny"}),
         json!({"decision":"approve", "selection":{"workspaceId":workspace, "scope":"read"}}),
@@ -670,8 +664,8 @@ async fn a_registration_that_expires_during_review_gets_neither_answer() {
 
 #[tokio::test]
 async fn a_request_expiring_inside_consent_rolls_back_the_code_and_grant() {
-    let (app, _) = core(Some(true));
-    let workspace = World { app: app.clone() }.studio("MCP review").ws;
+    let (_app_dir, app, _) = core(Some(true));
+    let workspace = World { app: app.clone(), _dir: None }.studio("MCP review").ws;
     let id = handed_id(&app).await;
     let review = review_id(&app).await;
     let approve =
@@ -697,7 +691,7 @@ async fn a_request_expiring_inside_consent_rolls_back_the_code_and_grant() {
 
 #[tokio::test(start_paused = true)]
 async fn stalled_start_bodies_time_out_and_release_their_capacity() {
-    let (app, opened) = core(Some(true));
+    let (_app_dir, app, opened) = core(Some(true));
     let mut stalled = Vec::new();
     for _ in 0..START_READS {
         let stream = stream::iter([Ok::<_, std::io::Error>("{\"search\":\"")]).chain(stream::pending());

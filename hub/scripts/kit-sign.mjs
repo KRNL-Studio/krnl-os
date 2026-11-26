@@ -6,6 +6,11 @@
 //
 //   ATLAS_KIT_SIGNING_KEY=... node scripts/kit-sign.mjs     (vault: Atlas → ATLAS_KIT_SIGNING_KEY)
 //
+// A build that is not `npm run deploy` (krnl-serve's image) signs the kit it built instead, with the key
+// in a file (a BuildKit secret), so the key is in no image layer and no process's environment:
+//
+//   node scripts/kit-sign.mjs --dir dist-desktop/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY
+//
 // The key is base64 of a PKCS8 DER ed25519 private key. It is never printed. Its public half must
 // be the one atlas-kit.mjs pins, or devices would refuse the kit; --rotate skips that check for
 // the one deploy that ships a new pinned key signed by the old private key (docs/go-live.md).
@@ -56,9 +61,27 @@ function fail(message) {
   process.exit(1);
 }
 
+/** The value after `--name`, if it was given. */
+function option(name) {
+  const at = process.argv.indexOf(name);
+  if (at < 0) return undefined;
+  const value = process.argv[at + 1];
+  if (!value || value.startsWith('--')) fail(`${name} needs a value`);
+  return value;
+}
+
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const dir = fileURLToPath(new URL('../public/agent/', import.meta.url));
-  const b64 = process.env.ATLAS_KIT_SIGNING_KEY;
+  const dir = path.resolve(option('--dir') ?? fileURLToPath(new URL('../public/agent/', import.meta.url)));
+  const keyFile = option('--key-file');
+  let b64 = process.env.ATLAS_KIT_SIGNING_KEY;
+  if (keyFile) {
+    try {
+      b64 = fs.readFileSync(keyFile, 'utf8').trim();
+    } catch {
+      fail(`could not read the key file ${keyFile}`);
+    }
+    if (!b64) fail(`the key file ${keyFile} is empty`);
+  }
   if (!b64) fail('ATLAS_KIT_SIGNING_KEY is not set. Inject it from the vault: vault inject Atlas .env.deploy --keys ATLAS_DATABASE_URL,ATLAS_KIT_SIGNING_KEY --format shell');
   let key;
   try {

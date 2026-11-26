@@ -69,7 +69,7 @@ mod tests {
         let key = [31; 32];
         let row = r#"{"kind":"doc","rootId":"root","workspaceId":"workspace"}"#;
         for (present, missing) in [(by_root, by_finished), (by_finished, by_root)] {
-            let path = temp_db("deletion-index-upgrade");
+            let (_path_dir, path) = temp_db("deletion-index-upgrade");
             {
                 let c = connect(&path, &key).unwrap();
                 c.execute_batch("create table migrations(name text primary key,at real not null) without rowid")

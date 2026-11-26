@@ -49,4 +49,11 @@ install -m 755 /run/krnl-ci-seed/listen.sh /usr/local/lib/krnl-ci/listen
 install -m 644 /run/krnl-ci-seed/runner.service /etc/systemd/system/krnl-actions-runner.service
 install -m 644 /run/krnl-ci-seed/95-krnl-ci-port.rules /etc/udev/rules.d/95-krnl-ci-port.rules
 loginctl enable-linger ci
+# Rust and sccache, so jobs need not download them (ci-runner.py bakes an existing image the same way).
+# The 22.04 and 24.04 guests build krnld for arm64 too (krnld-release.yml).
+case "$VERSION_CODENAME" in
+  jammy|noble) rust_targets=(aarch64-unknown-linux-gnu) ;;
+  *) rust_targets=() ;;
+esac
+bash /run/krnl-ci-seed/bake-guest.sh "$(cat /run/krnl-ci-seed/rust-toolchain)" "${rust_targets[@]}"
 apt-get clean

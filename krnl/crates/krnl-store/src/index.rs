@@ -666,7 +666,8 @@ mod tests {
 
     #[test]
     fn every_declared_index_is_built_and_walked_by_it() {
-        let store = Store::open_for_test(&temp_db("index-plan"), &[10u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-plan");
+        let store = Store::open_for_test(&store_path, &[10u8; 32]).unwrap();
         for (schema, index) in SCHEMAS.iter().flat_map(|s| s.indexes.iter().map(move |i| (s, i))) {
             assert!(
                 schema.migrations.iter().any(|m| m.sql.contains(&format!("create index {} on", index.sql_name()))),
@@ -740,7 +741,8 @@ mod tests {
 
     #[test]
     fn a_retained_scope_cursor_resumes_at_the_next_matching_claim() {
-        let store = Store::open_for_test(&temp_db("retained-cursor"), &[10u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("retained-cursor");
+        let store = Store::open_for_test(&store_path, &[10u8; 32]).unwrap();
         let (first, second) = store
             .write(|w| {
                 let fields =
@@ -773,7 +775,8 @@ mod tests {
     /// Convex's order within a column: absent, null, numbers, booleans, strings, then creation order.
     #[test]
     fn walks_in_convex_order() {
-        let store = Store::open_for_test(&temp_db("index-order"), &[11u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-order");
+        let store = Store::open_for_test(&store_path, &[11u8; 32]).unwrap();
         let ranks = [
             json!(2048),
             json!("b"),
@@ -830,7 +833,8 @@ mod tests {
     /// Bounds as Convex reads them: absent sorts below everything, so lt takes it in and gt leaves it out.
     #[test]
     fn bounds_as_convex() {
-        let store = Store::open_for_test(&temp_db("index-bounds"), &[12u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-bounds");
+        let store = Store::open_for_test(&store_path, &[12u8; 32]).unwrap();
         store
             .write(|w| {
                 w.insert(Table::Issues, obj(json!({"projectId": "p", "status": "todo", "title": "none"})))?;
@@ -860,7 +864,8 @@ mod tests {
     /// millisecond in id order, in both orders, and resumed from a cursor as any walk is.
     #[test]
     fn a_walk_starts_after_a_creation_time() {
-        let store = Store::open_for_test(&temp_db("index-created"), &[19u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-created");
+        let store = Store::open_for_test(&store_path, &[19u8; 32]).unwrap();
         let mut rows: Vec<(String, f64, &str)> = Vec::new();
         store
             .write(|w| {
@@ -978,7 +983,8 @@ mod tests {
     /// Convex bounds _creationTime only once every field of the index is equal, and by a number.
     #[test]
     fn a_creation_time_bound_needs_every_field_equal() {
-        let store = Store::open_for_test(&temp_db("index-created-mistakes"), &[20u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-created-mistakes");
+        let store = Store::open_for_test(&store_path, &[20u8; 32]).unwrap();
         let index = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap();
         let board = Index::get(Table::BoardOps, "by_boardId").unwrap();
         for range in [
@@ -995,7 +1001,8 @@ mod tests {
     /// A workspace's channels: those in no project first, then by project, each in creation order.
     #[test]
     fn absent_fields_sort_first_and_match_null() {
-        let store = Store::open_for_test(&temp_db("index-absent"), &[13u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-absent");
+        let store = Store::open_for_test(&store_path, &[13u8; 32]).unwrap();
         store
             .write(|w| {
                 for (name, project) in
@@ -1030,7 +1037,8 @@ mod tests {
     /// that stayed ahead of the cursor is given once, and one that moved ahead of it in its new place.
     #[test]
     fn pages_resume_by_key_while_rows_change() {
-        let store = Store::open_for_test(&temp_db("index-pages"), &[14u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-pages");
+        let store = Store::open_for_test(&store_path, &[14u8; 32]).unwrap();
         let ids: Vec<String> = store
             .write(|w| {
                 (1..=10)
@@ -1081,7 +1089,8 @@ mod tests {
     /// Hundreds of rows with the same rank page in creation order across the store's batches.
     #[test]
     fn ties_page_in_creation_order_across_batches() {
-        let store = Store::open_for_test(&temp_db("index-ties"), &[15u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-ties");
+        let store = Store::open_for_test(&store_path, &[15u8; 32]).unwrap();
         let ids: Vec<String> = store
             .write(|w| {
                 (0..300)
@@ -1128,7 +1137,8 @@ mod tests {
     /// A page bounded by an end cursor stops after it, however many rows follow.
     #[test]
     fn a_page_runs_up_to_its_end_cursor() {
-        let store = Store::open_for_test(&temp_db("index-end"), &[16u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-end");
+        let store = Store::open_for_test(&store_path, &[16u8; 32]).unwrap();
         store
             .write(|w| {
                 for (i, rev) in [3, 1, 2, 5, 4].into_iter().enumerate() {
@@ -1159,7 +1169,8 @@ mod tests {
     // TS: hub/server/engine/floatDigits.test.ts:173-226.
     #[test]
     fn legacy_cursor_bounds_use_the_anchor_or_widen_when_it_is_gone() {
-        let store = Store::open_for_test(&temp_db("index-legacy-cursor"), &[16u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-legacy-cursor");
+        let store = Store::open_for_test(&store_path, &[16u8; 32]).unwrap();
         let base = 1_793_892_337_704.0;
         let entries = [(-0.1, "old"), (0.001, "a"), (0.003, "b"), (0.007, "c"), (0.009, "d"), (0.1, "new")];
         let ids: Vec<String> = store
@@ -1252,7 +1263,8 @@ mod tests {
 
     #[test]
     fn resuming_with_another_prefix_uses_the_whole_index_key() {
-        let store = Store::open_for_test(&temp_db("index-prefix"), &[16u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-prefix");
+        let store = Store::open_for_test(&store_path, &[16u8; 32]).unwrap();
         store
             .write(|w| {
                 for rev in [1, 3] {
@@ -1288,7 +1300,8 @@ mod tests {
     // TS: hub/server/engine/floatDigits.test.ts string index scans and both cursor bounds
     #[test]
     fn string_index_scans_and_cursor_bounds_use_utf8_byte_order() {
-        let store = Store::open_for_test(&temp_db("index-string-order"), &[16u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-string-order");
+        let store = Store::open_for_test(&store_path, &[16u8; 32]).unwrap();
         let index = Index::get(Table::HistorySessions, "by_userId_and_project_and_endedAt").unwrap();
         let owner = index.eq("userId", "test-user");
         store
@@ -1340,7 +1353,8 @@ mod tests {
     /// A walk notes its read as scan does: pinned on an id it is equal to, otherwise row by row.
     #[test]
     fn walks_note_reads_as_scans_do() {
-        let store = Store::open_for_test(&temp_db("index-track"), &[17u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-track");
+        let store = Store::open_for_test(&store_path, &[17u8; 32]).unwrap();
         let (ws, project) = store
             .write(|w| {
                 let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
@@ -1368,7 +1382,8 @@ mod tests {
 
     #[test]
     fn mistakes_in_a_range_are_reported() {
-        let store = Store::open_for_test(&temp_db("index-mistakes"), &[18u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-mistakes");
+        let store = Store::open_for_test(&store_path, &[18u8; 32]).unwrap();
         let index = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap();
         for range in [
             index.eq("status", "todo"),
@@ -1387,7 +1402,8 @@ mod tests {
     }
     #[test]
     fn signed_zero_creation_bounds_and_cursors_compare_numbers_before_ids() {
-        let store = Store::open_for_test(&temp_db("index-zero"), &[25u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-zero");
+        let store = Store::open_for_test(&store_path, &[25u8; 32]).unwrap();
         store
             .write(|w| {
                 for (id, created) in [("before", -1.0), ("a", 0.0), ("b", 0.0), ("after", 1.0)] {
@@ -1455,7 +1471,8 @@ mod tests {
 
     #[test]
     fn decoded_cursor_values_refuse_nul_even_in_the_equal_prefix() {
-        let store = Store::open_for_test(&temp_db("cursor-nul"), &[32u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("cursor-nul");
+        let store = Store::open_for_test(&store_path, &[32u8; 32]).unwrap();
         let index = Index::get(Table::BoardOps, "by_boardId_and_hid").unwrap();
         let valid = index.cursor(&obj(json!({"boardId":"b","hid":"a","_creationTime":0,"_id":"id"})));
         let log = store.ops_since(0, 10000).unwrap();
@@ -1480,7 +1497,8 @@ mod tests {
 
     #[test]
     fn raw_query_values_are_refused_instead_of_storage_normalised() {
-        let store = Store::open_for_test(&temp_db("index-nul-query"), &[26u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("index-nul-query");
+        let store = Store::open_for_test(&store_path, &[26u8; 32]).unwrap();
         let index = Index::get(Table::BoardOps, "by_boardId_and_hid").unwrap();
         for range in [
             index.eq("boardId", "b").eq("hid", "h\u{0}id"),

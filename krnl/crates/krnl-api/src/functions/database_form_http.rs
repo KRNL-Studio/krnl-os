@@ -577,12 +577,13 @@ mod publication_upgrade_tests {
                 Ok(())
             })
             .unwrap();
-        let World { app, owner, ws, general, me } = world;
+        let World { app, owner, ws, general, me, _dir } = world;
         drop(app);
         for _ in 0..2 {
             let app = App::new(Store::open(&path, &[6; 32]).unwrap(), owner.clone(), None);
             app.port.set(46831).unwrap();
             let world = World {
+                _dir: None,
                 app: Arc::new(app),
                 owner: owner.clone(),
                 ws: ws.clone(),
