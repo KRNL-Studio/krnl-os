@@ -7,12 +7,14 @@ from pathlib import Path
 
 import yaml
 
-LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604"}
+LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
 HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}}
 HOSTED_DESKTOP = {"macos-15", "macos-15-intel", "windows-2025"}
 SCHEDULES = {
     "backup.yml": {"17 2 * * *", "47 3 1 * *"},
+    "hub-ci.yml": {"47 18 * * *"},
     "krnl-smoke.yml": {"0 21 * * *"},
+    "side-by-side.yml": {"47 22 * * *"},
 }
 RELEASE_TAGS = {"krnl-release.yml": "app-v", "krnld-release.yml": "krnld-v"}
 MATRIX_RUNNER = "${{ matrix.runner }}"
@@ -93,6 +95,17 @@ def validate(filename, text):
                 errors.append(f"{job_id}: Linux runner label is outside the allowlist")
             if "services" in job or "container" in job:
                 errors.append(f"{job_id}: the isolated runner has no Docker socket")
+        elif runner == ["self-hosted", "macOS", "ARM64", "krnl-mac"]:
+            tag_name = RELEASE_TAGS.get(filename)
+            tag = f"github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/{tag_name}')"
+            release = tag.replace(" && !github.event.deleted", "")
+            gated = f"!github.event.deleted && ( ({release}) || {DISPATCH} )"
+            condition = job.get("if", "")
+            if not tag_name or not isinstance(condition, str) or normalized(condition) not in {tag, gated, f"!cancelled() && {gated}"}:
+                errors.append(f"{job_id}: krnl-mac requires a release tag or manual release rehearsal")
+            timeout = job.get("timeout-minutes", "")
+            if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", timeout) or int(timeout) > 120:
+                errors.append(f"{job_id}: krnl-mac requires a timeout of 1 to 120 minutes")
         elif runner == "ubuntu-latest" and job_id in HOSTED_LINUX.get(filename, ()):
             continue
         elif isinstance(runner, str) and runner in HOSTED_DESKTOP:

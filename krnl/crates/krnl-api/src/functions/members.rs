@@ -852,6 +852,7 @@ mod tests {
     use crate::functions::agent_api::tests::World;
     use crate::functions::world::person;
     use crate::Identity;
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::Store;
 
     fn join(w: &World, workspace: &str, name: &str, options: Value) -> Identity {
@@ -964,11 +965,10 @@ mod tests {
         }
     }
 
-    fn store(name: &str) -> Store {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-members-{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap()
+    fn store(name: &str) -> (TempDir, Store) {
+        let dir = test_dir(&format!("krnl-members-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
+        (dir, store)
     }
 
     fn put(s: &Store, table: Table, v: Value) -> String {
@@ -988,7 +988,7 @@ mod tests {
     /// merged into and then gone; a dry run only counts, and a second run changes nothing.
     #[test]
     fn made_up_names_merge_into_their_device_agent() {
-        let s = store("merge");
+        let (_s_dir, s) = store("merge");
         let ws = put(&s, Table::Workspaces, json!({ "name": "Studio", "color": "#000" }));
         let rohit =
             put(&s, Table::Members, json!({ "workspaceId": ws, "kind": "human", "name": "Rohit", "role": "owner" }));

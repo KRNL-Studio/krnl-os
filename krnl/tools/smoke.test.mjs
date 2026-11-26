@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const smoke = fileURLToPath(new URL('./smoke.mjs', import.meta.url));
+
+test('the failed-start check reads app stderr through xvfb-run', { skip: process.platform !== 'linux' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-smoke-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (name, script) => fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
+
+  // The mock bus runs the failed start and stops when smoke.mjs moves on to the normal launch.
+  write('dbus-run-session', `
+shift 2
+if [ -f "$XDG_DATA_HOME/studio.krnl.os/logs/startup.log" ]; then
+  exit 1
+fi
+exec "$@"`);
+
+  // Ubuntu 24.04 redirects the X client's stderr to its stdout.
+  write('xvfb-run', `shift 3\nexec "$@" 2>&1`);
+  write('mock desktop', `
+set -e
+log="$XDG_DATA_HOME/studio.krnl.os/logs"
+mkdir -p "$log"
+echo 'KRNL OS could not start (LocateDatabase)' >> "$log/startup.log"
+printf "%s\\n" "The folder for your database isn't there" >&"$SMOKE_TEST_FD"
+exit 1`);
+
+  const run = (fd) => {
+    const result = spawnSync(process.execPath, [smoke, '--bin', path.join(dir, 'mock desktop')], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SMOKE_TEST_FD: fd },
+      timeout: 10_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    return result;
+  };
+
+  const onStderr = run('2');
+  assert.match(onStderr.stdout, /a start that fails: exit 1/, onStderr.stderr);
+  assert.match(onStderr.stderr, /the app quit before its first answer \(exit 1\)/);
+
+  const onStdout = run('1');
+  assert.match(onStdout.stderr, /stderr has no "The folder for your database isn't there"/);
+  assert.doesNotMatch(onStdout.stdout, /a start that fails: exit 1/);
+});

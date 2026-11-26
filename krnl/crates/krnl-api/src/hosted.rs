@@ -134,6 +134,12 @@ pub(crate) async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) 
     }
     let mut res = next.run(req).await;
     let h = res.headers_mut();
+    // An answer that is already public to every site (the dev mode scripts) stays that way, without
+    // credentials, whatever this core's own list of origins.
+    if h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_some_and(|v| v == "*") {
+        h.append(header::VARY, HeaderValue::from_static("Origin"));
+        return res;
+    }
     mark(h, app.cors.any);
     h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(EXPOSED));
     res
@@ -141,38 +147,165 @@ pub(crate) async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) 
 
 // ----- Behind a reverse proxy -----
 
-/// The caller a trusted proxy names: the last address of `X-Forwarded-For` (the one the proxy itself
-/// added; any before it were sent by the caller and prove nothing), else `X-Real-IP`.
-pub(crate) fn forwarded_ip(headers: &HeaderMap) -> Option<std::net::IpAddr> {
-    let forwarded = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .rfind(|v| !v.is_empty());
-    let real = || headers.get("x-real-ip").and_then(|v| v.to_str().ok()).map(str::trim);
-    let text = forwarded.or_else(real)?;
+/// The header a trusted proxy names its caller in (krnl-serve `--trust-proxy-header`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyHeader {
+    /// The last `X-Forwarded-For` entry (the one the proxy itself added; any before it were sent by the
+    /// caller and prove nothing), else `X-Real-IP`. For Caddy or nginx in front of the core.
+    XForwardedFor,
+    /// `Fly-Client-IP`, which Fly's proxy sets on every request, overwriting any the caller sent. On
+    /// Fly the last `X-Forwarded-For` entry is the app's own address, not the caller's.
+    FlyClientIp,
+}
+
+impl std::str::FromStr for ProxyHeader {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<ProxyHeader> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "x-forwarded-for" => Ok(ProxyHeader::XForwardedFor),
+            "fly-client-ip" => Ok(ProxyHeader::FlyClientIp),
+            other => anyhow::bail!("--trust-proxy-header must be x-forwarded-for or fly-client-ip, not {other:?}"),
+        }
+    }
+}
+
+/// A block of peer addresses taken as the proxy, written `ADDR/BITS` (or a bare address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyNet {
+    net: std::net::IpAddr,
+    bits: u8,
+}
+
+impl std::str::FromStr for ProxyNet {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<ProxyNet> {
+        let s = s.trim();
+        let (addr, bits) = s.split_once('/').unwrap_or((s, ""));
+        let net: std::net::IpAddr =
+            addr.parse().with_context(|| format!("--trusted-proxy {s:?} is not ADDRESS/BITS"))?;
+        let max = if net.is_ipv4() { 32 } else { 128 };
+        let bits = if bits.is_empty() {
+            max
+        } else {
+            bits.parse::<u8>()
+                .ok()
+                .filter(|b| *b <= max)
+                .with_context(|| format!("--trusted-proxy {s:?}: bad prefix"))?
+        };
+        let net = ProxyNet { net, bits };
+        anyhow::ensure!(
+            net.network() == net.net,
+            "--trusted-proxy {s:?} has bits set past its prefix (did you mean {}/{bits}?)",
+            net.network()
+        );
+        Ok(net)
+    }
+}
+
+impl ProxyNet {
+    /// `ip` with every bit past this block's prefix cleared.
+    fn masked(&self, ip: std::net::IpAddr) -> std::net::IpAddr {
+        use std::net::IpAddr::{V4, V6};
+        let mask = |len: u32| if self.bits == 0 { 0 } else { u128::MAX << (len - u32::from(self.bits)) };
+        match ip {
+            V4(ip) => V4((u32::from(ip) & mask(32) as u32).into()),
+            V6(ip) => V6((u128::from(ip) & mask(128)).into()),
+        }
+    }
+
+    fn network(&self) -> std::net::IpAddr {
+        self.masked(self.net)
+    }
+
+    /// Whether `ip` is in this block. An IPv4 address a dual-stack socket reports as `::ffff:a.b.c.d` is
+    /// taken as the IPv4 address it is.
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        ip.is_ipv4() == self.net.is_ipv4() && self.masked(ip) == self.network()
+    }
+}
+
+/// Which peers are a reverse proxy, and which header of theirs names the caller (krnl-serve
+/// `--trust-proxy`, `--trust-proxy-header`, `--trusted-proxy`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustProxy {
+    pub header: ProxyHeader,
+    pub peers: Vec<ProxyNet>,
+}
+
+impl TrustProxy {
+    /// A proxy on this machine (Caddy), naming its caller in `X-Forwarded-For`: `--trust-proxy` alone.
+    pub fn loopback() -> TrustProxy {
+        TrustProxy {
+            header: ProxyHeader::XForwardedFor,
+            peers: vec!["127.0.0.0/8".parse().expect("a block"), "::1/128".parse().expect("a block")],
+        }
+    }
+
+    fn trusts(&self, peer: std::net::IpAddr) -> bool {
+        self.peers.iter().any(|n| n.contains(peer))
+    }
+}
+
+/// The caller a trusted proxy names in `header`.
+pub(crate) fn forwarded_ip(headers: &HeaderMap, header: ProxyHeader) -> Option<std::net::IpAddr> {
+    let text = match header {
+        ProxyHeader::XForwardedFor => {
+            let forwarded = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .map(str::trim)
+                .rfind(|v| !v.is_empty());
+            let real = || headers.get("x-real-ip").and_then(|v| v.to_str().ok()).map(str::trim);
+            forwarded.or_else(real)?
+        }
+        // Exactly one: Fly's proxy sets it once. Two means something else is in the path.
+        ProxyHeader::FlyClientIp => {
+            let mut all = headers.get_all("fly-client-ip").iter();
+            let (one, None) = (all.next()?, all.next()) else { return None };
+            one.to_str().ok()?.trim()
+        }
+    };
     text.parse::<std::net::IpAddr>()
         .ok()
         .or_else(|| text.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
         .or_else(|| text.trim_start_matches('[').split(']').next().and_then(|t| t.parse().ok()))
 }
 
-/// With `--trust-proxy`, a request from a loopback peer (the proxy on this machine) carries the address
-/// the proxy names as its caller's, so every per-address limit (realtime sockets, rpc, pairing) counts
-/// each caller on their own instead of all of them as the proxy. Any other peer is taken as it is.
+/// With `--trust-proxy`, a request from a trusted peer (the proxy) carries the address the proxy names
+/// as its caller's, so every per-address limit (realtime sockets, rpc, pairing) counts each caller on
+/// their own instead of all of them as the proxy. Any other peer is taken as it is, whatever it sends.
 pub(crate) async fn forwarded_client(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
     use axum::extract::ConnectInfo;
-    if app.trust_proxy.load(Ordering::SeqCst) {
+    if let Some(trust) = app.trust_proxy.get() {
         let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
-        if let Some(peer) = peer.filter(|p| p.ip().is_loopback()) {
-            if let Some(ip) = forwarded_ip(req.headers()) {
+        if let Some(peer) = peer.filter(|p| trust.trusts(p.ip())) {
+            if let Some(ip) = forwarded_ip(req.headers(), trust.header) {
                 req.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::new(ip, peer.port())));
             }
         }
     }
     next.run(req).await
+}
+
+// ----- A new volume -----
+
+/// A hosted core (`hosted`) never makes an empty workspace on its own: a machine that comes up on a
+/// fresh or unmounted volume would otherwise serve a blank one, and its first backup would be of that.
+/// It starts on a database with data, or with no database only when told this is a new workspace
+/// (`init`, krnl-serve `--init` / KRNL_INIT=1). A core for one person makes its database as it always has.
+pub fn check_new_workspace(db: &std::path::Path, hosted: bool, init: bool) -> Result<()> {
+    let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
+    anyhow::ensure!(
+        has_data || !hosted || init,
+        "refusing to start: there is no database at {db}. A hosted core does not make an empty workspace on its own. \
+         If the volume should hold one, check it is mounted there. To bring one back, run `krnl-serve backup restore --db {db}` \
+         or `krnl-serve snapshot import --in FILE --db {db}` first. For a new workspace, start once with --init (KRNL_INIT=1)",
+        db = db.display()
+    );
+    Ok(())
 }
 
 // ----- The fence -----
@@ -515,7 +648,7 @@ mod tests {
         let xff = [("x-forwarded-for", "6.6.6.6, 203.0.113.9")];
         // Not trusted: the proxy's own address, whatever the headers say.
         assert_eq!(seen_as(&app, "127.0.0.1:5000", &xff).await, "127.0.0.1");
-        app.set_trust_proxy(true);
+        app.set_trust_proxy(super::TrustProxy::loopback());
         // Trusted: the last address the proxy added, not one the caller made up before it.
         assert_eq!(seen_as(&app, "127.0.0.1:5000", &xff).await, "203.0.113.9");
         assert_eq!(seen_as(&app, "[::1]:5000", &[("x-real-ip", "2001:db8::7")]).await, "2001:db8::7");
@@ -526,6 +659,72 @@ mod tests {
         let a = app.sockets.take(Some("203.0.113.9".parse().unwrap()), true);
         let b = app.sockets.take(Some("203.0.113.10".parse().unwrap()), true);
         assert!(a.is_some() && b.is_some());
+    }
+
+    #[tokio::test]
+    async fn behind_fly_only_fly_client_ip_from_a_trusted_peer_names_the_caller() {
+        let w = crate::functions::world::World::new("trust-fly");
+        let app = w.app.clone();
+        app.set_trust_proxy(super::TrustProxy {
+            header: "Fly-Client-IP".parse().unwrap(),
+            peers: vec!["172.16.0.0/12".parse().unwrap()],
+        });
+        let fly = [("fly-client-ip", "203.0.113.9"), ("x-forwarded-for", "203.0.113.9, 66.241.124.1")];
+        // From the proxy: Fly-Client-IP, not the last X-Forwarded-For entry (the app's own address).
+        assert_eq!(seen_as(&app, "172.16.3.4:5000", &fly).await, "203.0.113.9");
+        // The same seen through a dual-stack socket.
+        assert_eq!(seen_as(&app, "[::ffff:172.16.3.4]:5000", &fly).await, "203.0.113.9");
+        // From anywhere else the header is ignored: a caller cannot name itself someone else.
+        assert_eq!(seen_as(&app, "198.51.100.4:5000", &fly).await, "198.51.100.4");
+        assert_eq!(seen_as(&app, "[fdaa:0:1::2]:5000", &fly).await, "fdaa:0:1::2");
+        assert_eq!(seen_as(&app, "127.0.0.1:5000", &fly).await, "127.0.0.1");
+        // X-Forwarded-For alone is not read in this mode, and two Fly-Client-IP headers are not believed.
+        assert_eq!(seen_as(&app, "172.16.3.4:5000", &[("x-forwarded-for", "6.6.6.6")]).await, "172.16.3.4");
+        let twice = [("fly-client-ip", "6.6.6.6"), ("fly-client-ip", "203.0.113.9")];
+        assert_eq!(seen_as(&app, "172.16.3.4:5000", &twice).await, "172.16.3.4");
+        assert_eq!(seen_as(&app, "172.16.3.4:5000", &[("fly-client-ip", "junk")]).await, "172.16.3.4");
+    }
+
+    #[test]
+    fn proxy_blocks_and_headers_parse_strictly() {
+        use super::{ProxyHeader, ProxyNet};
+        let net: ProxyNet = "10.1.0.0/16".parse().unwrap();
+        assert!(net.contains("10.1.200.3".parse().unwrap()));
+        assert!(!net.contains("10.2.0.1".parse().unwrap()));
+        assert!(!net.contains("::1".parse().unwrap()));
+        let all: ProxyNet = "0.0.0.0/0".parse().unwrap();
+        assert!(all.contains("198.51.100.4".parse().unwrap()) && all.contains("::ffff:1.2.3.4".parse().unwrap()));
+        assert!(!all.contains("fdaa::2".parse().unwrap()), "an IPv4 block never takes an IPv6 peer");
+        let six: ProxyNet = "fdaa::/16".parse().unwrap();
+        assert!(six.contains("fdaa:0:1::2".parse().unwrap()) && !six.contains("fdab::1".parse().unwrap()));
+        let one: ProxyNet = "192.0.2.7".parse().unwrap();
+        assert!(one.contains("192.0.2.7".parse().unwrap()) && !one.contains("192.0.2.8".parse().unwrap()));
+        for bad in ["10.1.2.3/16", "10.0.0.0/33", "::/129", "nope/8", "10.0.0.0/x", ""] {
+            assert!(bad.parse::<ProxyNet>().is_err(), "{bad}");
+        }
+        assert_eq!("X-Forwarded-For".parse::<ProxyHeader>().unwrap(), ProxyHeader::XForwardedFor);
+        assert_eq!(" fly-client-ip ".parse::<ProxyHeader>().unwrap(), ProxyHeader::FlyClientIp);
+        assert!("forwarded".parse::<ProxyHeader>().is_err());
+    }
+
+    #[test]
+    fn a_hosted_core_does_not_make_an_empty_workspace_unless_told_to() {
+        let dir = std::env::temp_dir().join(format!("krnl-new-volume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("krnl.db");
+        let err = super::check_new_workspace(&db, true, false).unwrap_err().to_string();
+        assert!(err.contains("--init") && err.contains("backup restore") && err.contains("mounted"), "{err}");
+        assert!(!db.exists(), "nothing was made in its place");
+        // An empty file is no better than none.
+        std::fs::write(&db, b"").unwrap();
+        assert!(super::check_new_workspace(&db, true, false).is_err());
+        // Told it is new, or a core for one person: as before.
+        super::check_new_workspace(&db, true, true).unwrap();
+        super::check_new_workspace(&db, false, false).unwrap();
+        // A database with data starts, told or not.
+        std::fs::write(&db, b"data").unwrap();
+        super::check_new_workspace(&db, true, false).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

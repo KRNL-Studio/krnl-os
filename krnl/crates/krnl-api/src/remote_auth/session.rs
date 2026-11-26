@@ -391,6 +391,12 @@ impl Sessions {
         live.get(id_hash).filter(|s| s.until() > now()).cloned()
     }
 
+    /// Whether the session `id_hash` has not ended.
+    pub(crate) fn live(&self, id_hash: &[u8; 32]) -> bool {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.get(id_hash).is_some_and(|s| s.until() > now())
+    }
+
     /// The session a request's cookie names, if it is live, and its id's hash.
     fn by_cookie(&self, headers: &HeaderMap, name: &str) -> Option<([u8; 32], Live)> {
         let id = cookie(headers, name).filter(|v| (20..=100).contains(&v.len()))?;
@@ -799,16 +805,19 @@ fn signed_out(app: &App, headers: &HeaderMap) -> Response {
     }
 }
 
-/// `POST /api/auth/token`: the session's person and a new access token, or `{ user: null }`. An AuthKit
-/// session whose WorkOS access token is about to run out is refreshed at WorkOS first; one WorkOS no
-/// longer refreshes is ended.
-pub(crate) async fn token(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if !own_json(&app, &headers) {
-        return json_answer(StatusCode::FORBIDDEN, json!({ "user": null, "error": "forbidden" }));
-    }
+pub(crate) struct Current {
+    pub(crate) id_hash: [u8; 32],
+    pub(crate) verified: Verified,
+    good_until: u64,
+    until: u64,
+    found_until: u64,
+}
+
+/// Establish a browser's identity from its session cookie, refreshing WorkOS access if due.
+pub(crate) async fn current(app: &Arc<App>, headers: &HeaderMap) -> Result<Current, Response> {
     let sessions = &app.remote_auth.sessions;
-    let Some((id_hash, mut session)) = sessions.by_cookie(&headers, cookie_name(&app)) else {
-        return signed_out(&app, &headers);
+    let Some((id_hash, mut session)) = sessions.by_cookie(headers, cookie_name(app)) else {
+        return Err(signed_out(app, headers));
     };
     // When the session ended as this request found it: the cookie is sent again if that moves.
     let found_until = session.until();
@@ -817,38 +826,56 @@ pub(crate) async fn token(State(app): State<Arc<App>>, headers: HeaderMap) -> Re
         let lock = sessions.refresh_lock(&id_hash);
         let _one = lock.lock().await;
         // Another request may have refreshed it, or ended it, while this one waited.
-        let Some(current) = sessions.by_hash(&id_hash) else { return signed_out(&app, &headers) };
-        session = current;
+        session = sessions.by_hash(&id_hash).ok_or_else(|| signed_out(app, headers))?;
         if due(&session) {
-            match refresh(&app, &id_hash, session.clone()).await {
-                Ok(fresh) => session = fresh,
-                Err(answer) => return answer,
-            }
+            session = refresh(app, &id_hash, session).await?;
         }
     }
     if now().saturating_sub(session.seen) >= SEEN_EVERY && !app.read_only() {
         // Used again: the session lasts longer.
         let seen = now();
-        match blocking(&app, move |app| app.remote_auth.sessions.touch(&app.store, &id_hash, seen)).await {
+        match blocking(app, move |app| app.remote_auth.sessions.touch(&app.store, &id_hash, seen)).await {
             Ok(()) => session.seen = seen,
             Err(e) => tracing::warn!("[auth] could not note a session's use: {e:#}"),
         }
     }
     // Signed out while this request waited on WorkOS or the store: nothing more for it.
-    if sessions.by_hash(&id_hash).is_none() {
-        return signed_out(&app, &headers);
+    if !sessions.live(&id_hash) {
+        return Err(signed_out(app, headers));
     }
-    let (access, exp) = sessions.access_token(&id_hash, session.good_until());
+    let (good_until, until) = (session.good_until(), session.until());
+    if good_until <= now() {
+        return Err(unavailable("unavailable"));
+    }
+    Ok(Current { id_hash, verified: session.verified, good_until, until, found_until })
+}
+
+/// `POST /api/auth/token`: the session's person and a new access token, or `{ user: null }`.
+pub(crate) async fn token(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !own_json(&app, &headers) {
+        return json_answer(StatusCode::FORBIDDEN, json!({ "user": null, "error": "forbidden" }));
+    }
+    let current = match current(&app, &headers).await {
+        Ok(current) => current,
+        Err(answer) => return answer,
+    };
+    let (access, exp) = app.remote_auth.sessions.access_token(&current.id_hash, current.good_until);
     let answer = json_answer(
         StatusCode::OK,
-        json!({ "user": user_json(&session.verified), "accessToken": access, "expiresAt": exp * 1000 }),
+        json!({ "user": user_json(&current.verified), "accessToken": access, "expiresAt": exp * 1000 }),
     );
-    if session.until() > found_until {
-        // A refresh or a use made the session last longer: so does its cookie.
-        let id = cookie(&headers, cookie_name(&app)).unwrap_or_default();
-        return with_cookies(answer, session_cookies(&app, id, session.until()));
+    current.with_renewed_cookie(&app, &headers, answer)
+}
+
+impl Current {
+    pub(crate) fn with_renewed_cookie(&self, app: &App, headers: &HeaderMap, answer: Response) -> Response {
+        if self.until > self.found_until && app.remote_auth.sessions.live(&self.id_hash) {
+            // A refresh or a use made the session last longer: so does its cookie.
+            let id = cookie(headers, cookie_name(app)).unwrap_or_default();
+            return with_cookies(answer, session_cookies(app, id, self.until));
+        }
+        answer
     }
-    answer
 }
 
 /// A new WorkOS access token for `session`, kept before it is used. A refresh WorkOS refuses ends the

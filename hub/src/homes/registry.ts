@@ -4,10 +4,10 @@
    token someone wrote by hand, an older shape) is dropped and the stored list is rewritten without it, and
    an authRef is one home's only.
 
-   The list is shared by every window of the app (localStorage). Which home is open is each window's own
-   (sessionStorage): opening a home in one window leaves the others where they are, and a new window opens
-   the home last chosen in any window. */
+   The list is shared by every window of the app. Each window keeps its own open home across reloads and
+   desktop relaunches. A new window opens the home last chosen in any window. */
 import { normalizeEndpoint } from './endpoint';
+import { desktopWindowLabel } from './native';
 import { HISTORY_HOME, LOCAL_HOME_ID, type HomeAuthMode, type HostType, type WorkspaceHome } from './types';
 
 export const HOMES_KEY = 'krnl.homes.v1';
@@ -131,12 +131,14 @@ export function createHomeRegistry(
     newId = () => randomId('home_'),
     newAuthRef = () => randomId('ref_'),
     session = safeSessionStorage(),
-  }: { now?: () => number; newId?: () => string; newAuthRef?: () => string; session?: Storage | null } = {},
+    windowLabel = desktopWindowLabel(),
+  }: { now?: () => number; newId?: () => string; newAuthRef?: () => string; session?: Storage | null; windowLabel?: string } = {},
 ): HomeRegistry {
   const listeners = new Set<() => void>();
   let remotes: WorkspaceHome[] = [];
   let activeId = LOCAL_HOME_ID;
   let snapshot: readonly WorkspaceHome[] = [LOCAL_HOME];
+  const windowHomeKey = windowLabel ? `${ACTIVE_HOME_KEY}.${windowLabel}` : null;
 
   const read = () => {
     let parsed: unknown = [];
@@ -190,8 +192,12 @@ export function createHomeRegistry(
     snapshot = [LOCAL_HOME, ...remotes];
     notify();
   };
-  const writeActive = () => {
+  const writeWindowHome = () => {
     put(session, ACTIVE_HOME_KEY, activeId);
+    if (windowHomeKey) put(storage, windowHomeKey, activeId);
+  };
+  const writeActive = () => {
+    writeWindowHome();
     put(storage, LAST_HOME_KEY, activeId);
   };
 
@@ -201,10 +207,11 @@ export function createHomeRegistry(
   const known = (id: string | null) => !!id && remotes.some((h) => h.id === id);
 
   read();
-  // This window's home if it has one (a reload), else the one last opened anywhere (a new window).
-  const mine = get(session, ACTIVE_HOME_KEY);
+  // On a desktop relaunch the session is new, but the native label is the same.
+  const mine = get(session, ACTIVE_HOME_KEY) ?? (windowHomeKey && get(storage, windowHomeKey));
   const last = get(storage, LAST_HOME_KEY);
   activeId = known(mine) ? mine! : mine === LOCAL_HOME_ID ? LOCAL_HOME_ID : known(last) ? last! : LOCAL_HOME_ID;
+  if (windowHomeKey) writeWindowHome();
   if (typeof window !== 'undefined' && storage) {
     // Another window added, renamed or removed a home. Which home this window has open is its own, unless
     // that home is gone.
@@ -213,7 +220,7 @@ export function createHomeRegistry(
       read();
       if (!known(activeId) && activeId !== LOCAL_HOME_ID) {
         activeId = LOCAL_HOME_ID;
-        put(session, ACTIVE_HOME_KEY, activeId);
+        writeWindowHome();
         leaveRemovedHome();
       }
       notify();

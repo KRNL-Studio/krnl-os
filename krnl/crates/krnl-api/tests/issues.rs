@@ -2,8 +2,8 @@
 //! project, then files, moves and comments on issues. Answers are compared with what today's TypeScript backend gave
 //! for the same steps (captured traffic), with ids and times put aside as they differ from run to run.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use krnl_api::rpc::{self, Identity};
@@ -71,25 +71,18 @@ fn text(v: &Value) -> String {
 /// One person's device: its store in a folder of its own, removed afterwards.
 struct Local {
     app: Arc<App>,
-    dir: PathBuf,
-}
-
-impl Drop for Local {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).ok();
-    }
+    _dir: TempDir,
 }
 
 fn local() -> Local {
-    let dir = std::env::temp_dir().join(format!("krnl-api-issues-{}-{:x}", std::process::id(), rand::random::<u64>()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
+    let dir = test_dir("krnl-api-issues-");
+    let store = Store::open(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
     let me = Identity {
         token_identifier: "local|verify-owner".into(),
         name: "Verify Owner".into(),
         email: "owner@example.com".into(),
     };
-    Local { app: Arc::new(App::new(store, me, None)), dir }
+    Local { app: Arc::new(App::new(store, me, None)), _dir: dir }
 }
 
 impl Local {

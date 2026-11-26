@@ -1,6 +1,7 @@
 //! Backups against the mock S3 (storage_s3/tests.rs): made, checked and marked; tried again while the
 //! store is down; pruned to the newest few; restored whole; and a damaged one refused.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,11 +23,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-backup-{}-{name}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(name: &str) -> TempDir {
+    test_dir(&format!("krnl-backup-{name}-"))
 }
 
 /// Retries without the real waits.
@@ -76,7 +74,8 @@ fn the_settings_keep_a_backup_job_sane() {
 #[test]
 fn a_backup_is_uploaded_checked_and_marked_under_the_workspace_prefix() {
     let dir = scratch("made");
-    let db = database(&dir, &["Ada"]);
+    let dir = dir.path();
+    let db = database(dir, &["Ada"]);
     let s3 = mock_s3();
     let client = client(&s3);
     let info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
@@ -89,7 +88,7 @@ fn a_backup_is_uploaded_checked_and_marked_under_the_workspace_prefix() {
     assert_eq!(marker, BackupInfo { pruned: 0, ..info.clone() });
     assert_eq!(verified(&client).unwrap(), vec![info.object.clone()]);
     // The staging copy is gone.
-    let left: Vec<_> = fs::read_dir(&dir)
+    let left: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -100,7 +99,8 @@ fn a_backup_is_uploaded_checked_and_marked_under_the_workspace_prefix() {
 #[test]
 fn a_store_that_is_down_for_a_moment_is_tried_again_and_one_that_stays_down_gets_no_marker() {
     let dir = scratch("retry");
-    let db = database(&dir, &["Ada"]);
+    let dir = dir.path();
+    let db = database(dir, &["Ada"]);
     let s3 = mock_s3();
     let client = client(&s3);
     s3.state.lock().unwrap().fail_next = 2;
@@ -117,7 +117,8 @@ fn a_store_that_is_down_for_a_moment_is_tried_again_and_one_that_stays_down_gets
 #[test]
 fn only_the_newest_backups_are_kept() {
     let dir = scratch("prune");
-    let db = database(&dir, &["Ada"]);
+    let dir = dir.path();
+    let db = database(dir, &["Ada"]);
     let s3 = mock_s3();
     let client = client(&s3);
     // An upload that never got its marker, older than everything after it: pruned with the old ones.
@@ -146,23 +147,27 @@ fn only_the_newest_backups_are_kept() {
 #[test]
 fn the_newest_backup_restores_whole_and_a_damaged_one_is_refused() {
     let dir = scratch("restore");
-    let db = database(&dir, &["Ada", "Bob"]);
+    let dir = dir.path();
+    let db = database(dir, &["Ada", "Bob"]);
     let s3 = mock_s3();
     let client = client(&s3);
     let info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
     // Onto a new machine.
-    let fresh = scratch("restore-new").join("data").join("krnl.db");
+    let restore_new_dir = scratch("restore-new");
+    let fresh = restore_new_dir.path().join("data").join("krnl.db");
     let got = restore_latest(&client, &fresh, &KEY, false).unwrap();
     assert_eq!(got.object, info.object);
     assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
     // Over a database with data: only with force, and the old one is kept.
-    let busy = database(&scratch("restore-over"), &["Zed"]);
+    let restore_over_dir = scratch("restore-over");
+    let busy = database(restore_over_dir.path(), &["Zed"]);
     let refused = restore_latest(&client, &busy, &KEY, false).unwrap_err();
     assert!(refused.to_string().contains("--force"), "{refused:#}");
     restore_latest(&client, &busy, &KEY, true).unwrap();
     assert_eq!(names(&busy), vec!["Ada", "Bob"]);
     // Damaged in the bucket: refused by its hash, and the database there is as it was.
-    let target = database(&scratch("restore-damaged"), &["Kept"]);
+    let restore_damaged_dir = scratch("restore-damaged");
+    let target = database(restore_damaged_dir.path(), &["Kept"]);
     {
         let mut mock = s3.state.lock().unwrap();
         let bytes = mock.objects.get_mut(&info.object).unwrap();
@@ -198,7 +203,8 @@ fn a_hosted_core_backs_up_only_with_an_object_store_and_its_key() {
     let app: &Arc<crate::App> = &w.app;
     let info = backup_once(app, &quick(2)).unwrap();
     assert!(info.object.starts_with("app/ws/backups/"));
-    let restored = scratch("app-restore").join("krnl.db");
+    let app_restore_dir = scratch("app-restore");
+    let restored = app_restore_dir.path().join("krnl.db");
     restore_latest(&S3Client::new(s3.config("app/ws")), &restored, &[6; 32], false).unwrap();
     let store = Store::open(&restored, &[6; 32]).unwrap();
     let titles: Vec<String> = store
@@ -232,10 +238,12 @@ fn two_backups(dir: &Path, s3: &MockS3) -> (PathBuf, S3Client, BackupInfo, Backu
 #[test]
 fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
     let s3 = mock_s3();
-    let (_, client, older, newer) = two_backups(&scratch("fallback"), &s3);
+    let fallback_dir = scratch("fallback");
+    let (_, client, older, newer) = two_backups(fallback_dir.path(), &s3);
     // The newest is cut short in the bucket: its size there is not its marker's.
     s3.state.lock().unwrap().objects.get_mut(&newer.object).unwrap().truncate(4096);
-    let fresh = scratch("fallback-new").join("krnl.db");
+    let fallback_new_dir = scratch("fallback-new");
+    let fresh = fallback_new_dir.path().join("krnl.db");
     let got = restore_latest(&client, &fresh, &KEY, false).unwrap();
     assert_eq!(got.object, older.object);
     assert_eq!(names(&fresh), vec!["Ada"]);
@@ -243,7 +251,8 @@ fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
     let mut mock = s3.state.lock().unwrap();
     mock.objects.get_mut(&older.object).unwrap()[1000] ^= 1;
     drop(mock);
-    let target = database(&scratch("fallback-none"), &["Kept"]);
+    let fallback_none_dir = scratch("fallback-none");
+    let target = database(fallback_none_dir.path(), &["Kept"]);
     let err = restore_latest(&client, &target, &KEY, true).unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains(&newer.object) && text.contains(&older.object), "{text}");
@@ -253,8 +262,9 @@ fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
 #[test]
 fn a_backup_naming_an_object_the_bucket_no_longer_holds_is_passed_over() {
     let dir = scratch("gone-object");
+    let dir = dir.path();
     let s3 = mock_s3();
-    let db = database(&dir, &["Ada"]);
+    let db = database(dir, &["Ada"]);
     let client = client(&s3);
     let older = backup_to(&db, &KEY, &client, &quick(5)).unwrap();
     std::thread::sleep(Duration::from_millis(5));
@@ -265,25 +275,30 @@ fn a_backup_naming_an_object_the_bucket_no_longer_holds_is_passed_over() {
         conn.execute("insert into blobObjects values ('k', ?1, 'vps/ws/k', 3, 'x', 0)", [&s3.bucket]).unwrap();
     }
     let newer = backup_to(&db, &KEY, &client, &quick(5)).unwrap();
-    let fresh = scratch("gone-object-new").join("krnl.db");
+    let gone_object_new_dir = scratch("gone-object-new");
+    let fresh = gone_object_new_dir.path().join("krnl.db");
     assert_eq!(restore_latest(&client, &fresh, &KEY, false).unwrap().object, older.object);
     // With the object there at its size, the newest is the one restored.
     s3.state.lock().unwrap().objects.insert("vps/ws/k".into(), vec![1, 2, 3]);
-    let again = scratch("gone-object-again").join("krnl.db");
+    let gone_object_again_dir = scratch("gone-object-again");
+    let again = gone_object_again_dir.path().join("krnl.db");
     assert_eq!(restore_latest(&client, &again, &KEY, false).unwrap().object, newer.object);
 }
 
 #[test]
 fn a_chosen_backup_is_restored_or_refused_and_none_larger_than_allowed_is_downloaded() {
     let s3 = mock_s3();
-    let (_, client, older, newer) = two_backups(&scratch("chosen"), &s3);
+    let chosen_dir = scratch("chosen");
+    let (_, client, older, newer) = two_backups(chosen_dir.path(), &s3);
     // The older one, by its key, over the newer's database.
-    let fresh = scratch("chosen-new").join("krnl.db");
+    let chosen_new_dir = scratch("chosen-new");
+    let fresh = chosen_new_dir.path().join("krnl.db");
     let options = RestoreOptions { backup: Some(older.object.clone()), ..RestoreOptions::default() };
     assert_eq!(restore(&client, &fresh, &KEY, &options).unwrap().object, older.object);
     assert_eq!(names(&fresh), vec!["Ada"]);
     // A key that is no verified backup here is refused, and nothing is touched.
-    let target = database(&scratch("chosen-unknown"), &["Kept"]);
+    let chosen_unknown_dir = scratch("chosen-unknown");
+    let target = database(chosen_unknown_dir.path(), &["Kept"]);
     for wrong in ["vps/ws/backups/nope.krnl-db".to_owned(), format!("{}.ok", newer.object), "other/x".to_owned()] {
         let options = RestoreOptions { force: true, backup: Some(wrong.clone()), ..RestoreOptions::default() };
         let err = restore(&client, &target, &KEY, &options).unwrap_err();
@@ -295,7 +310,8 @@ fn a_chosen_backup_is_restored_or_refused_and_none_larger_than_allowed_is_downlo
     assert!(restore(&client, &target, &KEY, &options).is_err());
     assert_eq!(names(&target), vec!["Kept"]);
     // Larger than a restore takes: refused before a byte is written.
-    let small = scratch("chosen-small").join("krnl.db");
+    let chosen_small_dir = scratch("chosen-small");
+    let small = chosen_small_dir.path().join("krnl.db");
     let options = RestoreOptions { max_bytes: older.bytes - 1, ..RestoreOptions::default() };
     let err = restore(&client, &small, &KEY, &options).unwrap_err();
     assert!(format!("{err:#}").contains("--max-import-bytes"), "{err:#}");
@@ -353,6 +369,7 @@ fn the_offloader_is_told_of_a_backup_in_progress_and_lists_again_after_one() {
 #[test]
 fn a_forced_restore_counts_the_database_it_replaces_in_the_room_it_needs() {
     let dir = scratch("restore-room");
+    let dir = dir.path();
     for d in ["source", "dest"] {
         fs::create_dir_all(dir.join(d)).unwrap();
     }
@@ -380,4 +397,29 @@ fn a_forced_restore_counts_the_database_it_replaces_in_the_room_it_needs() {
     restore(&client, &db, &KEY, &options).unwrap();
     assert_eq!(names(&db), vec!["Backed up".to_owned()]);
     FREE_BYTES.with(|f| f.set(None));
+}
+
+/// The restore drill of docs/fly.md, end to end against the mock S3: a machine on a fresh volume
+/// refuses to start, the newest backup is restored onto it, and then it starts with the data back.
+#[test]
+fn the_restore_drill_brings_the_newest_backup_back_onto_a_fresh_volume() {
+    let s3 = mock_s3();
+    let old_dir = scratch("drill-old");
+    let (_, client, _, newest) = two_backups(old_dir.path(), &s3);
+    let fresh_dir = scratch("drill-fresh");
+    let fresh = fresh_dir.path().join("data").join("krnl.db");
+    let refused = crate::hosted::check_new_workspace(&fresh, true, false).unwrap_err();
+    assert!(refused.to_string().contains("backup restore"), "{refused:#}");
+    // `serve --restore`: the start restores the newest backup, and then starts as usual.
+    let got = restore_if_missing(&client, &fresh, &KEY, &RestoreOptions::default()).unwrap().unwrap();
+    assert_eq!(got.object, newest.object);
+    crate::hosted::check_new_workspace(&fresh, true, false).unwrap();
+    assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
+    // Left set, the next start finds the data there and restores nothing over it.
+    {
+        let store = Store::open(&fresh, &KEY).unwrap();
+        store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Cy" }))).map(|_| ())).unwrap();
+    }
+    assert!(restore_if_missing(&client, &fresh, &KEY, &RestoreOptions::default()).unwrap().is_none());
+    assert_eq!(names(&fresh), vec!["Ada", "Bob", "Cy"]);
 }

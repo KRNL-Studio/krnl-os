@@ -6,6 +6,8 @@ cd -- "$(dirname -- "$0")"
 base=${CI_RUNNER_HOME:-$HOME/krnl-build/ci}
 vol=$base/vol
 release=${1:?Ubuntu label required}
+# The Rust toolchain to bake in: krnl/rust-toolchain.toml's channel.
+toolchain=${2:?Rust toolchain required, as in krnl/rust-toolchain.toml}
 case "$release" in
   2204) version=22.04 ;;
   2404) version=24.04 ;;
@@ -35,6 +37,7 @@ qemu-img resize -f qcow2 "$image" 23G
   printf 'runcmd:\n  - [ bash, -ec, "/usr/local/sbin/krnl-ci-provision && touch /var/lib/krnl-ci-ready" ]\n'
 } > "$config"
 printf 'instance-id: krnl-ci-prepare-%s\nlocal-hostname: krnl-%s\n' "$release" "$release" > "$meta"
+printf '%s\n' "$toolchain" > "$runtime/prepare-$release-toolchain"
 cat > "$network" <<'NETWORK'
 version: 2
 ethernets:
@@ -46,6 +49,7 @@ NETWORK
 xorriso -as mkisofs -quiet -volid CIDATA -joliet -rock -graft-points -output "$seed" \
   "user-data=$config" "meta-data=$meta" "network-config=$network" "job-start.sh=$PWD/job-start.sh" "listen.sh=$PWD/listen.sh" \
   "runner.service=$PWD/runner.service" "95-krnl-ci-port.rules=$PWD/95-krnl-ci-port.rules" \
+  "bake-guest.sh=$PWD/bake-guest.sh" "rust-toolchain=$runtime/prepare-$release-toolchain" \
   "actions-runner-linux-x64-2.338.2.tar.gz=$vol/staging/actions-runner-linux-x64-2.338.2.tar.gz" \
   "node-v22.22.1-linux-x64.tar.xz=$vol/staging/node-v22.22.1-linux-x64.tar.xz"
 
@@ -55,7 +59,7 @@ cleanup() {
     kill -TERM "$runner_pid"
     wait "$runner_pid" || true
   fi
-  for file in "$seed" "$config" "$meta" "$network" "$runtime/prepare-$release-hosts"; do
+  for file in "$seed" "$config" "$meta" "$network" "$runtime/prepare-$release-hosts" "$runtime/prepare-$release-toolchain"; do
     if [ -f "$file" ]; then rm -- "$file"; fi
   done
 }

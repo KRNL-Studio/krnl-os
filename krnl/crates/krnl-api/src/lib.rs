@@ -181,9 +181,9 @@ pub struct App {
     /// The one other origin (a KRNL Cloud dashboard) that may hand a browser a session at
     /// `/auth/session` across origins (`set_session_origin`, session.rs).
     pub(crate) session_origin: std::sync::OnceLock<String>,
-    /// Whether a loopback peer is a reverse proxy whose `X-Forwarded-For` / `X-Real-IP` name the real
-    /// caller (krnl-serve `--trust-proxy`, hosted.rs `forwarded_client`).
-    pub(crate) trust_proxy: std::sync::atomic::AtomicBool,
+    /// Which peers are a reverse proxy, and the header of theirs that names the real caller (krnl-serve
+    /// `--trust-proxy`, hosted.rs `forwarded_client`). None: every peer is taken as it is.
+    pub(crate) trust_proxy: std::sync::OnceLock<hosted::TrustProxy>,
     /// The signal every long-lived part of the core stops on (shutdown.rs).
     pub shutdown: shutdown::Shutdown,
     /// Realtime sockets open, by caller address, for the upgrade limits (`websocket`).
@@ -314,10 +314,10 @@ impl App {
         self.session_origin.set(origin).ok();
     }
 
-    /// Take a loopback peer's `X-Forwarded-For` / `X-Real-IP` as the caller's address, for the per-address
-    /// limits (krnl-serve `--trust-proxy`: a TLS proxy such as Caddy on this machine).
-    pub fn set_trust_proxy(&self, on: bool) {
-        self.trust_proxy.store(on, std::sync::atomic::Ordering::SeqCst);
+    /// Take the address a trusted proxy names as the caller's, for the per-address limits (krnl-serve
+    /// `--trust-proxy`: Caddy on this machine, or Fly's proxy). Set once, before serving.
+    pub fn set_trust_proxy(&self, trust: hosted::TrustProxy) {
+        self.trust_proxy.set(trust).ok();
     }
 
     /// The public origin set with `set_public_origin`, as text.
@@ -594,10 +594,14 @@ async fn rpc(
         let result = &answer["results"][i];
         (result["status"] == "success").then(|| result["value"].as_str()).flatten()
     });
-    let cookie = setup.and_then(|url| functions::github_http::setup_cookie(&app, url));
+    let cookie = match setup {
+        Some(url) => functions::github_http::setup_cookie(&app, url, &headers).await,
+        None => None,
+    };
     let mut response = json_answer(StatusCode::OK, answer);
-    if let Some(cookie) = cookie {
+    if let Some((cookie, browser)) = cookie {
         response.headers_mut().append(header::SET_COOKIE, cookie);
+        response = browser.with_renewed_cookie(&app, &headers, response);
     }
     response
 }
@@ -843,6 +847,24 @@ fn is_versioned_asset(path: &str) -> bool {
     path.starts_with("/assets/") || path.starts_with("/devmode/v/")
 }
 
+/// The loader other sites include, the overlay and frame it loads (`/devmode.js`, `/devmode-overlay.js`,
+/// `/devmode-frame.js`), and the released overlays under `/devmode/v/`.
+fn is_devmode_script(path: &str) -> bool {
+    path.starts_with("/devmode/v/") || matches!(path, "/devmode.js" | "/devmode-overlay.js" | "/devmode-frame.js")
+}
+
+// TS: hub/vercel.json:49-56. Dev mode's unversioned scripts change with each deploy, so a site that
+// includes them waits at most five minutes for a new one.
+fn cache_control(path: &str, immutable: bool) -> &'static str {
+    if immutable {
+        "public, max-age=31536000, immutable"
+    } else if is_devmode_script(path) {
+        "public, max-age=300"
+    } else {
+        "no-store"
+    }
+}
+
 /// The UI: a file if there is one, a 404 for a missing asset or dev mode overlay version (the UI
 /// reloads on it), and the app shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -887,10 +909,12 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     let mut res = Response::new(Body::from(bytes));
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-store" }),
-    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control(path, immutable)));
+    // TS: hub/server/vite.ts:99-100. Other sites add dev mode's scripts with crossorigin="anonymous" and an
+    // integrity hash, which needs this; Vercel sends it for every static file.
+    if is_devmode_script(path) {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
     let hosted_host = app
         .remote_auth
         .is_remote()
@@ -918,6 +942,29 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     res
 }
 
+/// KRNL OS's old name. Its pages moved to `NEW_ORIGIN`; what devices paired before the move call is still
+/// answered there, since a redirect would drop their `Authorization` header (docs/go-live.md, "Domains").
+const OLD_HOST: &str = "atlas.krnl.studio";
+const NEW_ORIGIN: &str = "https://os.krnl.studio";
+
+// TS: hub/vercel.json:11-17, `/((?!api/|agent/|canvas/|assets/|connect/|callback|\.well-known/).*)` on the
+// old host, permanently (308), with the query kept.
+fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
+    if !name.eq_ignore_ascii_case(OLD_HOST) {
+        return None;
+    }
+    let rest = uri.path().strip_prefix('/').unwrap_or(uri.path());
+    // Also kept here, unlike legacy: the realtime socket `/api/config` points devices at, and the health
+    // probe the desktop runs before it trusts a remote home. Both answer the old host directly.
+    let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/", "realtime/"];
+    if rest == "healthz" || kept.iter().any(|p| rest.starts_with(p)) {
+        return None;
+    }
+    let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let location = HeaderValue::from_str(&format!("{NEW_ORIGIN}/{rest}{query}")).ok()?;
+    Some((StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, location)]).into_response())
+}
+
 /// Only this machine, by this port's own name: a web page that rebinds a name to 127.0.0.1 still
 /// sends its own name as the host and is refused.
 async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
@@ -926,10 +973,16 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     if app.remote_auth.is_remote() {
         // A hosted core is reached by its public name, and every caller carries its own sign-in, so the
         // name is checked only against the hosts it was told to answer for, if any.
+        // A platform's health check (Fly's) asks by the machine's own address, so `GET /healthz`, which
+        // says only whether the core is up, is answered by any name.
         let name =
             host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(n, _)| n);
-        if !app.allowed_hosts.is_empty() && !app.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        let probe = matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == "/healthz";
+        if !probe && !app.allowed_hosts.is_empty() && !app.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
             return (StatusCode::FORBIDDEN, "Wrong host").into_response();
+        }
+        if let Some(moved) = old_host_redirect(name, req.uri()) {
+            return moved;
         }
     } else if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return (StatusCode::FORBIDDEN, "Wrong host").into_response();
@@ -1176,13 +1229,13 @@ pub fn serve_on_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krnl_store::test_support::{test_dir, TempDir};
 
-    fn app(name: &str) -> App {
-        let dir = std::env::temp_dir().join(format!("krnl-caller-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
+    fn app(name: &str) -> (TempDir, App) {
+        let dir = test_dir(&format!("krnl-caller-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
-        App::new(store, me, None)
+        (dir, App::new(store, me, None))
     }
 
     fn naming(person: &str) -> HeaderMap {
@@ -1193,13 +1246,13 @@ mod tests {
 
     #[test]
     fn a_request_naming_no_one_is_from_the_apps_own_person() {
-        let app = app("own");
+        let (_app_dir, app) = app("own");
         assert_eq!(caller(&app, &HeaderMap::new()).unwrap().token_identifier, "local|me");
     }
 
     #[test]
     fn a_person_who_is_not_letters_is_answered_as_no_one() {
-        let app = app("letters");
+        let (_app_dir, app) = app("letters");
         for bad in ["", "Bea", "bea1", "b ea", "abcdefghijklmnopqrstu"] {
             assert!(caller(&app, &naming(bad)).is_none(), "{bad:?}");
         }
@@ -1208,7 +1261,8 @@ mod tests {
     #[cfg(not(feature = "test-identities"))]
     #[test]
     fn this_build_answers_no_one_else() {
-        assert!(caller(&app("one"), &naming("bea")).is_none());
+        let (_dir, app) = app("one");
+        assert!(caller(&app, &naming("bea")).is_none());
     }
 
     /// An app being served, whose own person has signed in, so it has a realtime pass to give. It
@@ -1217,6 +1271,7 @@ mod tests {
         app: Arc<App>,
         port: u16,
         task: tokio::task::JoinHandle<()>,
+        _dir: TempDir,
     }
 
     impl Drop for Served {
@@ -1226,7 +1281,8 @@ mod tests {
     }
 
     async fn served(name: &str) -> Served {
-        let app = Arc::new(app(name));
+        let (_dir, app) = app(name);
+        let app = Arc::new(app);
         let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
         app.store
             .write(|w| {
@@ -1235,7 +1291,7 @@ mod tests {
             })
             .unwrap();
         let (port, task) = serve(app.clone(), 0).await.unwrap();
-        Served { app, port, task }
+        Served { app, port, task, _dir }
     }
 
     /// One request, by hand: the status it was answered with, and the body.
@@ -1337,11 +1393,12 @@ mod tests {
         use axum::body::Body;
         use tower::ServiceExt;
 
-        let mut with_ui = app("routes-overlay");
-        let ui = std::env::temp_dir().join(format!("krnl-caller-{}-routes-overlay", std::process::id()));
-        std::fs::write(ui.join("index.html"), "App shell").unwrap();
-        with_ui.ui = Some(ui);
-        for app in [with_ui, app("routes-overlay-headless")] {
+        let (_with_ui_dir, mut with_ui) = app("routes-overlay");
+        let ui = test_dir("krnl-caller-routes-overlay-");
+        std::fs::write(ui.path().join("index.html"), "App shell").unwrap();
+        with_ui.ui = Some(ui.path().to_owned());
+        let (_headless_dir, headless) = app("routes-overlay-headless");
+        for app in [with_ui, headless] {
             let router = router(Arc::new(app));
             for method in [Method::GET, Method::HEAD] {
                 let req = Request::builder()
@@ -1361,13 +1418,83 @@ mod tests {
         }
     }
 
+    // TS: hub/server/vite.ts:85-101 and hub/vercel.json:49-56. A released overlay is the committed file byte for
+    // byte (the hash its loader pins), sent as legacy sends it; the unversioned scripts are cached five minutes.
+    #[tokio::test]
+    async fn devmode_scripts_are_the_committed_bytes_with_legacys_headers() {
+        use axum::body::Body;
+        use base64::Engine as _;
+        use sha2::{Digest, Sha384};
+        use tower::ServiceExt;
+
+        let hub = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../hub");
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(hub.join("src/devmode/releases.json")).unwrap()).unwrap();
+        let versions = manifest["versions"].as_object().unwrap();
+        assert!(!versions.is_empty());
+        let ui_dir = test_dir("krnl-devmode-ui-");
+        let ui = ui_dir.path();
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        std::fs::write(ui.join("devmode.js"), "loader").unwrap();
+        for version in versions.keys() {
+            let to = ui.join("devmode/v").join(version);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::copy(hub.join("public/devmode/v").join(version).join("overlay.js"), to.join("overlay.js"))
+                .unwrap();
+        }
+        let (_app_dir, mut app) = app("devmode-bytes");
+        app.ui = Some(ui.to_path_buf());
+        app.set_cors(crate::hosted::Cors::new(["https://app.krnl.studio".to_owned()]).unwrap());
+        let router = router(Arc::new(app));
+        let get = |path: String| {
+            let router = router.clone();
+            async move {
+                let req = Request::builder().uri(path).header("host", "127.0.0.1:0").body(Body::empty()).unwrap();
+                let res = router.oneshot(req).await.unwrap();
+                let (status, headers) = (res.status(), res.headers().clone());
+                (status, headers, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            }
+        };
+        for (version, release) in versions {
+            let (status, headers, body) = get(format!("/devmode/v/{version}/overlay.js")).await;
+            assert_eq!(status, StatusCode::OK, "{version}");
+            let committed = std::fs::read(hub.join("public/devmode/v").join(version).join("overlay.js")).unwrap();
+            assert_eq!(&body[..], &committed[..], "{version}");
+            let integrity =
+                format!("sha384-{}", base64::engine::general_purpose::STANDARD.encode(Sha384::digest(&body)));
+            assert_eq!(release["integrity"], integrity, "{version}");
+            assert_eq!(headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+            assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        }
+        let (status, headers, body) = get("/devmode.js".into()).await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"loader"[..]));
+        assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=300");
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        // An origin on this core's own list still gets the public answer, without credentials.
+        let req = Request::builder()
+            .uri("/devmode.js")
+            .header("host", "127.0.0.1:0")
+            .header("origin", "https://app.krnl.studio")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(!res.headers().contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        // Nothing else is marked readable by every site.
+        let (_, headers, _) = get("/".into()).await;
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
     // TS: hub/server/handler-platform.test.ts:109,168 (health and the deep check).
     #[tokio::test]
     async fn health_reports_store_reachability_and_requires_the_cron_secret_for_deep_checks() {
         use axum::body::Body;
         use tower::ServiceExt;
 
-        let app = Arc::new(app("routes-health"));
+        let (_dir, app) = app("routes-health");
+        let app = Arc::new(app);
         app.outbound.set_env(&[("CRON_SECRET", "test-cron"), ("VERCEL_GIT_COMMIT_SHA", "test-commit")]);
         let router = router(app);
         let ask = |query: &str, auth: &str| {
@@ -1398,7 +1525,8 @@ mod tests {
     #[tokio::test]
     async fn rewritten_routes_and_early_responses_name_the_request() {
         use tower::ServiceExt;
-        let app = Arc::new(app("rewritten-request-id"));
+        let (_dir, app) = app("rewritten-request-id");
+        let app = Arc::new(app);
         let routes = router(app);
         for (method, target, host, status) in [
             (Method::POST, "/rewritten?__path=mcp%2Ftoken", "localhost:0", None),
@@ -1424,7 +1552,8 @@ mod tests {
     #[tokio::test]
     async fn unauthenticated_deep_health_is_forbidden() {
         use tower::ServiceExt;
-        let routes = router(Arc::new(app("deep-health")));
+        let (_dir, app) = app("deep-health");
+        let routes = router(Arc::new(app));
         for path in ["/api/health?deep=1", "/rewritten?__path=health&deep=1"] {
             let req = Request::builder().uri(path).header(header::HOST, "localhost:0").body(Body::empty()).unwrap();
             let res = routes.clone().oneshot(req).await.unwrap();
@@ -1437,14 +1566,12 @@ mod tests {
     // TS: hub/server/vite.ts serves released overlays as static files with a plain missing response.
     #[tokio::test]
     async fn a_missing_overlay_version_does_not_serve_the_app_shell() {
-        let ui = std::env::temp_dir().join(format!("krnl-overlay-test-{}", std::process::id()));
-        std::fs::create_dir_all(&ui).unwrap();
-        std::fs::write(ui.join("index.html"), "App shell").unwrap();
-        let mut app = app("missing-overlay");
-        app.ui = Some(ui.clone());
+        let ui = test_dir("krnl-overlay-test-");
+        std::fs::write(ui.path().join("index.html"), "App shell").unwrap();
+        let (_app_dir, mut app) = app("missing-overlay");
+        app.ui = Some(ui.path().to_owned());
         let req = Request::builder().uri("/devmode/v/missing/overlay.js").body(Body::empty()).unwrap();
         let response = static_ui(State(Arc::new(app)), req).await;
-        std::fs::remove_dir_all(ui).unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
@@ -1508,12 +1635,11 @@ mod tests {
             widget_sandbox_headers().into_iter().map(|(k, v)| (k.as_str().to_owned(), v)).collect();
         assert_eq!(hubs, ours);
 
-        let ui = std::env::temp_dir().join(format!("krnl-widget-sandbox-{}", std::process::id()));
-        std::fs::create_dir_all(&ui).unwrap();
-        std::fs::write(ui.join("index.html"), "App shell").unwrap();
-        std::fs::write(ui.join("widget-sandbox.html"), &page).unwrap();
-        let mut app = app("widget-sandbox");
-        app.ui = Some(ui.clone());
+        let ui = test_dir("krnl-widget-sandbox-");
+        std::fs::write(ui.path().join("index.html"), "App shell").unwrap();
+        std::fs::write(ui.path().join("widget-sandbox.html"), &page).unwrap();
+        let (_app_dir, mut app) = app("widget-sandbox");
+        app.ui = Some(ui.path().to_owned());
         let (port, task) = serve(Arc::new(app), 0).await.unwrap();
 
         for (method, path) in
@@ -1561,7 +1687,7 @@ mod tests {
         assert!(site[0].contains("frame-src 'self'") && site[0].contains("script-src 'self'"), "{}", site[0]);
         assert_eq!(all(&headers, "x-frame-options"), ["SAMEORIGIN"]);
 
-        std::fs::remove_file(ui.join("widget-sandbox.html")).unwrap();
+        std::fs::remove_file(ui.path().join("widget-sandbox.html")).unwrap();
         let mut missing = vec![];
         for (method, path) in
             [("GET", WIDGET_SANDBOX_PATH), ("HEAD", WIDGET_SANDBOX_PATH), ("GET", "/WIDGET-SANDBOX.HTML")]
@@ -1569,7 +1695,6 @@ mod tests {
             missing.push((method, fetch_as(port, method, path).await));
         }
         task.abort();
-        std::fs::remove_dir_all(ui).unwrap();
         for (method, (status, headers, body)) in missing {
             assert_eq!(status, 404, "{method}");
             assert_eq!(body, if method == "HEAD" { "" } else { "Not found" }, "{method}");
@@ -1652,7 +1777,7 @@ mod tests {
     #[cfg(feature = "test-identities")]
     #[test]
     fn each_person_named_is_a_person_of_their_own() {
-        let app = app("people");
+        let (_app_dir, app) = app("people");
         let bea = caller(&app, &naming("bea")).unwrap();
         assert_eq!((bea.token_identifier.as_str(), bea.name.as_str(), bea.email.as_str()), ("test|bea", "Bea", ""));
         assert_ne!(caller(&app, &naming("cal")).unwrap().token_identifier, bea.token_identifier);

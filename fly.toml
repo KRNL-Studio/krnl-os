@@ -1,0 +1,69 @@
+# KRNL OS on Fly.io: krnl-serve, one machine in sin (Singapore), its database on a volume. See docs/fly.md for the
+# first deploy, backups to R2 and the restore drill.
+#
+# Secrets are set with `fly secrets set`, never here (docs/fly.md lists their names).
+
+app = "krnl-os-next" # in the krnl-studio org
+primary_region = "sin" # Singapore: Fly no longer offers Mumbai (bom)
+# The core folds its WAL in on the way out, after up to KRNL_SHUTDOWN_GRACE_SECS (20) for requests
+# in flight. Give it more than that.
+kill_signal = "SIGTERM"
+kill_timeout = 45
+
+[build]
+  # The context is the repository's root: the image builds both hub/ (the UI) and krnl/ (the core).
+  dockerfile = "krnl/Dockerfile.serve"
+  ignorefile = "krnl/Dockerfile.serve.dockerignore"
+
+[env]
+  KRNL_DB = "/data/krnl.db"
+  # IPv4 only. Fly's proxy reaches the machine over IPv4, and other machines in the org over IPv6
+  # only, so nothing but the proxy can reach the port and send a Fly-Client-IP of its own.
+  KRNL_LISTEN = "0.0.0.0:8080"
+  KRNL_PUBLIC_ORIGIN = "https://next.os.krnl.studio"
+  KRNL_ALLOWED_HOSTS = "next.os.krnl.studio"
+  # Callers' addresses for the per-address limits: Fly-Client-IP, which Fly's proxy sets and
+  # overwrites. Fly does not publish the proxy's peer addresses as stable, so every IPv4 peer counts as
+  # the proxy, which is safe only with the IPv4-only listen above.
+  KRNL_TRUST_PROXY = "1"
+  KRNL_TRUST_PROXY_HEADER = "fly-client-ip"
+  KRNL_TRUSTED_PROXIES = "0.0.0.0/0"
+  # Stored files' bytes and the hourly encrypted backups go to R2 (the KRNL_S3_* secrets).
+  KRNL_BLOB_BACKEND = "s3"
+  KRNL_S3_REGION = "auto"
+  KRNL_BACKUP_INTERVAL_SECS = "3600"
+  KRNL_BACKUP_RETAIN = "24"
+  KRNL_SHUTDOWN_GRACE_SECS = "20"
+  RUST_LOG = "info"
+
+[mounts]
+  source = "krnl_data"
+  destination = "/data"
+  initial_size = "3gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # One machine holding realtime sockets and the database: it never stops for being idle.
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+  [http_service.concurrency]
+    # Requests in flight, realtime sockets included. Below the core's own cap of 2048 sockets.
+    type = "requests"
+    soft_limit = 800
+    hard_limit = 1500
+
+  [[http_service.checks]]
+    # Long enough for a start that first restores a backup (KRNL_RESTORE=1) of a small workspace.
+    grace_period = "60s"
+    interval = "15s"
+    timeout = "5s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  # The smallest size that runs it: an empty workspace's core holds about 30 MB.
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "512mb"

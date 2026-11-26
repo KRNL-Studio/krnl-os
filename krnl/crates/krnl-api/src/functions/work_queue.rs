@@ -997,6 +997,7 @@ fn settle_attempt_run(w: &Write, pin: AuthorityPin, me: &Doc, issue: &Doc, job: 
 /// The agent API case is covered in `agent_api/work_tests.rs`.
 #[cfg(test)]
 mod tests {
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::Store;
 
     use super::*;
@@ -1006,6 +1007,7 @@ mod tests {
 
     struct World {
         app: App,
+        _dir: TempDir,
     }
 
     /// The workspace today's `world()` makes: its owner (the reviewer), a worker and someone else, all let in to every
@@ -1058,11 +1060,9 @@ mod tests {
 
     impl World {
         fn new(name: &str) -> World {
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let dir = std::env::temp_dir().join(format!("krnl-work-queue-{}-{name}-{nanos}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let store = Store::open_for_test(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
-            World { app: App::new(store, person("owner"), None) }
+            let dir = test_dir(&format!("krnl-work-queue-{name}-"));
+            let store = Store::open_for_test(&dir.path().join("krnl.db"), &[5u8; 32]).unwrap();
+            World { _dir: dir, app: App::new(store, person("owner"), None) }
         }
 
         /// One call as `who`, in a context of its own. A refused change is rolled back, as today's.

@@ -537,6 +537,7 @@ mod tests {
     use krnl_core::access::Viewer;
     use krnl_core::new_id;
     use krnl_store::sign_in::{self, Via};
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::Store;
 
     use super::super::run_policy::{notify_refusal, DAY};
@@ -554,14 +555,13 @@ mod tests {
         person: String,
         key: String,
         agent: String,
+        _dir: TempDir,
     }
 
     impl World {
         fn new(name: &str) -> World {
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let dir = std::env::temp_dir().join(format!("krnl-run-limits-{}-{name}-{nanos}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let store = Store::open_for_test(&dir.join("krnl.db"), &[12u8; 32]).unwrap();
+            let dir = test_dir(&format!("krnl-run-limits-{name}-"));
+            let store = Store::open_for_test(&dir.path().join("krnl.db"), &[12u8; 32]).unwrap();
             let rohit = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
             let manmeet =
                 Identity { token_identifier: "test|manmeet".into(), name: "Manmeet".into(), email: String::new() };
@@ -608,7 +608,7 @@ mod tests {
                 json!({ "memberId": agent, "workspaceId": ws, "doing": "idle", "device": "rog", "runner": true,
                         "lastSeen": now_ms() }),
             );
-            World { app, rohit, manmeet, ws, owner, person, key, agent }
+            World { _dir: dir, app, rohit, manmeet, ws, owner, person, key, agent }
         }
 
         fn put(&self, table: Table, v: Value) -> String {
