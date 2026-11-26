@@ -96,6 +96,15 @@ class WorkflowScopeTests(unittest.TestCase):
                         "${{ github.event_name == 'pull_request' }}",
                     )
 
+    def test_desktop_restores_native_build_outputs(self):
+        steps = read_workflow("krnl-ci")["jobs"]["desktop"]["steps"]
+        [cache] = [step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@")]
+        self.assertEqual(cache["with"]["workspaces"], "krnl")
+        self.assertEqual(cache["with"]["save-if"], "${{ github.ref == 'refs/heads/main' }}")
+        for command in ("clippy", "test"):
+            build = next(step for step in steps if step.get("run", "").startswith(f"cargo {command} "))
+            self.assertLess(steps.index(cache), steps.index(build))
+
     def test_parked_crates_have_their_own_suite(self):
         workflow = read_workflow("krnl-ci")
         jobs = workflow["jobs"]
