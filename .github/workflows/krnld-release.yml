@@ -19,8 +19,7 @@ name: krnld release
 on:
   push:
     tags: ['krnld-v*']
-  # A pull request that changes how krnld is packaged or a release laid out. Label it "mac smoke"
-  # before a release-path push to include the Darwin targets, or run the rehearsal manually.
+  # Pull requests check Linux archives. Run a manual rehearsal to include the Mac archives.
   pull_request:
     paths:
       - '.github/workflows/krnld-release.yml'
@@ -104,6 +103,11 @@ jobs:
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - name: Check the runner's Rust homes
+        if: runner.os == 'macOS'
+        run: |
+          test "${RUSTUP_HOME:-}" = "$HOME/actions-runner-krnl/rustup"
+          test "${CARGO_HOME:-}" = "$HOME/actions-runner-krnl/cargo"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
         with:
           toolchain: ${{ steps.rust.outputs.version }}
@@ -112,11 +116,14 @@ jobs:
         with:
           # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
           # limit and evicted main's. This build runs on tags and pull requests, so it saves nothing.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}
           key: ${{ env.TARGET }}
       - name: Build krnld
         run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            df -Pk . | awk 'NR == 2 { exit ($4 < 30 * 1024 * 1024) }' || { echo "The Mac needs at least 30 GiB free before building"; exit 1; }
+          fi
           if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
           fi
@@ -129,6 +136,8 @@ jobs:
           exe=("$built/krnld")
           if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
             exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+          elif [ "$RUNNER_OS/$TARGET" = macOS/x86_64-apple-darwin ]; then
+            exe=(arch -x86_64 "${exe[@]}")
           fi
           says=$("${exe[@]}" version)
           [ "$says" = "krnld $VERSION" ] || { echo "the build says \"$says\", not krnld $VERSION"; exit 1; }
@@ -150,17 +159,19 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The two checks keep their names when the Mac builds are skipped on a PR. Each builds and runs
-  # on its target architecture.
+      - name: Remove Mac build output
+        if: always() && runner.os == 'macOS'
+        run: rm -rf target
+
+  # The Apple silicon runner cross-compiles the Intel build and runs it under Rosetta.
   build-mac-arm64:
     name: build (aarch64-apple-darwin)
     if: &include_mac >-
       ${{ !github.event.deleted && (
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke'))
+      github.event_name == 'workflow_dispatch'
       ) }}
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 90
     env:
       TARGET: aarch64-apple-darwin
@@ -170,7 +181,7 @@ jobs:
   build-mac-intel:
     name: build (x86_64-apple-darwin)
     if: *include_mac
-    runs-on: macos-15-intel
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 90
     env:
       TARGET: x86_64-apple-darwin
@@ -236,7 +247,7 @@ jobs:
   # under QEMU with the target Ubuntu release's arm64 libc.
   check:
     name: run (${{ matrix.target }}, ${{ matrix.check_label }})
-    needs: &release_builds [build, build-mac-arm64, build-mac-intel]
+    needs: [build, build-mac-arm64, build-mac-intel]
     # Each target's runs go ahead once the builds have ended, whichever failed: a target whose build
     # failed has no archive, and its runs fail on that. Publishing still needs every one to pass.
     if: ${{ !cancelled() && !github.event.deleted }}
@@ -264,9 +275,6 @@ jobs:
         with:
           name: krnld-${{ env.TARGET }}
           path: archive
-      - name: Install Rosetta, for the Intel build on an Apple silicon Mac
-        if: env.TARGET == 'x86_64-apple-darwin'
-        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
       - name: Unpack it and run krnld
         run: |
           archive=$(ls archive/krnld-*-"$TARGET".tar.gz)
@@ -288,21 +296,25 @@ jobs:
           exe=(unpacked/krnld)
           if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
             exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+          elif [ "$RUNNER_OS/$TARGET" = macOS/x86_64-apple-darwin ]; then
+            exe=(arch -x86_64 "${exe[@]}")
           fi
           says=$("${exe[@]}" version)
           [ "$says" = "krnld $version" ] || { echo "krnld says \"$says\", not krnld $version"; exit 1; }
           echo "$says"
+      - name: Remove Mac check output
+        if: always() && runner.os == 'macOS'
+        run: rm -rf archive unpacked by-tar
 
   check-mac-arm64:
     name: run (aarch64-apple-darwin, blacksmith-6vcpu-macos-15)
-    needs: *release_builds
+    needs: build-mac-arm64
     if: &check_mac >-
       ${{ !cancelled() && !github.event.deleted && (
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke'))
+      github.event_name == 'workflow_dispatch'
       ) }}
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 20
     env:
       TARGET: aarch64-apple-darwin
@@ -310,9 +322,9 @@ jobs:
 
   check-mac-intel:
     name: run (x86_64-apple-darwin, blacksmith-6vcpu-macos-15)
-    needs: *release_builds
+    needs: build-mac-intel
     if: *check_mac
-    runs-on: macos-15-intel
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 20
     env:
       TARGET: x86_64-apple-darwin
