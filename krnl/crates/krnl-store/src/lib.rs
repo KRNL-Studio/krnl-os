@@ -778,30 +778,48 @@ const SYNC_MIGRATIONS: &[&schema::Migration] = &[
     &docs::OUTBOX_PLAN_MIGRATION,
 ];
 
-/// Runs every migration this database has not run yet, each with its record in one transaction.
-fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "create table if not exists migrations (name text primary key, at real not null) without rowid",
-    )?;
+/// Return the schema version if this build understands the migrations the database has run.
+/// This also works on a read-only snapshot before the backup is published.
+pub fn check_schema_compatibility(conn: &Connection) -> Result<i64> {
+    schema_state(conn).map(|(version, _)| version)
+}
+
+fn schema_state(conn: &Connection) -> Result<(i64, HashSet<String>)> {
     let version: i64 = conn.query_row("pragma user_version", [], |r| r.get(0))?;
-    match version {
-        0 | NAMED => {}
-        // Made before migrations had names: it ran the first `version` of the slice's.
-        1..=3 => {
-            conn.execute_batch("begin immediate")?;
-            let counted = schema::counted().iter().take(version as usize);
-            for m in counted {
-                conn.execute("insert or ignore into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
-            }
-            conn.execute_batch(&format!("pragma user_version = {NAMED}; commit"))?;
-        }
-        _ => bail!("{WRITTEN_BY_NEWER} (schema {version})"),
+    if !matches!(version, 0..=3 | NAMED) {
+        bail!("{WRITTEN_BY_NEWER} (schema {version})");
+    }
+    let named: bool = conn.query_row(
+        "select exists (select 1 from sqlite_schema where type = 'table' and name = 'migrations' collate nocase)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !named {
+        return Ok((version, HashSet::new()));
     }
     let ran: HashSet<String> =
         conn.prepare("select name from migrations")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let known: HashSet<&str> = schema::migrations().chain(SYNC_MIGRATIONS.iter().copied()).map(|m| m.name).collect();
     if let Some(name) = ran.iter().find(|n| !known.contains(n.as_str())) {
         bail!("{WRITTEN_BY_NEWER} (it has run {name}, which this build does not know)");
+    }
+    Ok((version, ran))
+}
+
+/// Runs every migration this database has not run yet, each with its record in one transaction.
+fn migrate(conn: &Connection) -> Result<()> {
+    let (version, mut ran) = schema_state(conn)?;
+    conn.execute_batch(
+        "create table if not exists migrations (name text primary key, at real not null) without rowid",
+    )?;
+    // Made before migrations had names: it ran the first `version` of the slice's.
+    if (1..=3).contains(&version) {
+        conn.execute_batch("begin immediate")?;
+        for m in schema::counted().iter().take(version as usize) {
+            conn.execute("insert or ignore into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
+            ran.insert(m.name.to_owned());
+        }
+        conn.execute_batch(&format!("pragma user_version = {NAMED}; commit"))?;
     }
     for m in schema::migrations().filter(|m| !ran.contains(m.name)) {
         conn.execute_batch("begin immediate")?;

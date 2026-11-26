@@ -383,6 +383,33 @@ fn bundled_sqlcipher_includes_the_wal_reset_fix() {
 }
 
 #[test]
+fn the_path_based_producer_refuses_a_newer_schema_without_pruning() {
+    let dir = scratch("newer-schema");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let cfg = quick(1);
+    let older = backup_at(&db, &KEY, &client, &cfg, jiff::Timestamp::UNIX_EPOCH).unwrap();
+    let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+    let before = s3.keys();
+    let requests = s3.log();
+    for (sql, detail) in [
+        ("pragma user_version = 1001", "schema 1001"),
+        ("pragma user_version = 1000; insert into migrations values ('future/new-schema', 0)", "future/new-schema"),
+    ] {
+        conn.execute_batch(sql).unwrap();
+        let err = backup_to(&db, &KEY, &client, &cfg).unwrap_err();
+        let reason = format!("{err:#}");
+        assert!(reason.contains(krnl_store::WRITTEN_BY_NEWER) && reason.contains(detail), "{reason}");
+        assert_eq!(s3.log(), requests);
+        assert_eq!(s3.keys(), before);
+    }
+    let restored = dir.path().join("restored.db");
+    assert_eq!(restore_latest(&client, &restored, &KEY, false).unwrap().object, older.object);
+    assert_eq!(names(&restored), vec!["Ada"]);
+}
+
+#[test]
 fn v2_refuses_tampering_even_with_a_matching_marker() {
     let source = scratch("tamper");
     let db = database(source.path(), &["Ada"]);

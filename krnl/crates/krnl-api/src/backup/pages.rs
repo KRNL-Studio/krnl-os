@@ -41,7 +41,7 @@ impl Source {
         conn.execute_batch("begin")?;
         let integrity: String = conn.query_row("pragma integrity_check", [], |row| row.get(0))?;
         ensure!(integrity == "ok", "{} fails integrity_check: {integrity}", db.display());
-        let user_version = conn.query_row("pragma user_version", [], |row| row.get(0))?;
+        let user_version = krnl_store::check_schema_compatibility(&conn)?;
         let page_size = cipher_page_size(&conn)?;
         let page_count: u64 = conn.query_row("pragma page_count", [], |row| row.get(0))?;
         ensure!((512..=65536).contains(&page_size) && page_size.is_power_of_two(), "invalid SQLite page size");
