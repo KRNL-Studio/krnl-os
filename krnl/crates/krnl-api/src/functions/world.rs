@@ -129,3 +129,17 @@ impl World {
         )
     }
 }
+
+pub(crate) fn prune_legacy_history(app: &mut Arc<App>) {
+    let store = &mut Arc::get_mut(app).unwrap().store;
+    store.stop_recording_legacy_ops().unwrap();
+    let mut deleted = 0;
+    loop {
+        let batch = store.prune_legacy_ops_batch(true).unwrap();
+        if batch.deleted == 0 {
+            break;
+        }
+        deleted += batch.deleted;
+    }
+    assert!(deleted > 0);
+}

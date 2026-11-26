@@ -54,7 +54,7 @@ impl<'a> Exporter<'a> {
             .conn()
             .query_row(
                 "select created, doc from importedRows where tbl = ?1 and id = ?2 and workspaceId = ?3
-                   and not exists(select 1 from ops where ops.id = importedRows.id and field = '_deleted')",
+                   and not exists(select 1 from deleted_rows where deleted_rows.id = importedRows.id)",
                 params![table.name(), id, str_of(&self.me, "workspaceId")],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

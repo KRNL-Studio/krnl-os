@@ -120,6 +120,38 @@ fn a_backup_is_uploaded_checked_and_marked_under_the_workspace_prefix() {
 }
 
 #[test]
+fn a_v2_backup_waits_for_a_running_backfill_chunk() {
+    let dir = scratch("copy-mid-backfill");
+    let db = database(dir.path(), &["Ada"]);
+    let store = Store::open(&db, &KEY).unwrap();
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let chunk = snapshot::try_backfill_lock(store.path()).unwrap().unwrap();
+    let (ready, wait) = std::sync::mpsc::channel();
+    let info = std::thread::scope(|scope| {
+        let backup = scope.spawn(|| {
+            snapshot::COPY_WAITING_FOR_BACKFILL.with(|signal| signal.set(Some(ready)));
+            backup_to(&db, &KEY, &client, &quick(3))
+        });
+        let reached = wait.recv_timeout(Duration::from_secs(10));
+        let offline_refused = snapshot::copy_lock(store.path(), true).is_err();
+        let written = store.write(|w| {
+            w.insert(Table::Users, crate::functions::fields(json!({ "name": "Grace" })))?;
+            Ok(())
+        });
+        drop(chunk);
+        reached.unwrap();
+        assert!(offline_refused);
+        written.unwrap();
+        backup.join().unwrap().unwrap()
+    });
+    assert_eq!(info.format, 2);
+    let restored = dir.path().join("restored.db");
+    assert_eq!(restore_latest(&client, &restored, &KEY, false).unwrap().object, info.object);
+    assert_eq!(names(&restored), ["Ada", "Grace"]);
+}
+
+#[test]
 fn a_changed_multipart_upload_does_not_get_a_marker_or_prune_the_last_complete_backup() {
     let dir = scratch("changed-multipart");
     let db = database(dir.path(), &["Ada"]);
@@ -1049,16 +1081,18 @@ fn remote_verification_releases_the_wal_reader_and_retries_one_object_at_a_time(
         mock.fail_head_once = Some(second.into());
         let (db, checkpoint) = (db.clone(), checkpoint.clone());
         mock.before_head = Some(Box::new(move || {
+            let can_backfill = snapshot::try_backfill_lock(&db).unwrap().is_some();
             let writer = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
             writer.execute_batch("create table written_during_remote_check (n integer)").unwrap();
             let frames: (i64, i64) =
                 writer.query_row("pragma wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(1)?, r.get(2)?))).unwrap();
-            *checkpoint.lock().unwrap() = Some(frames);
+            *checkpoint.lock().unwrap() = Some((can_backfill, frames));
         }));
     }
     let config = BackupConfig { attempts: 2, ..quick(1) };
     backup_at(&db, &KEY, &client, &config, jiff::Timestamp::UNIX_EPOCH).unwrap();
-    let (wal, folded) = checkpoint.lock().unwrap().unwrap();
+    let (can_backfill, (wal, folded)) = checkpoint.lock().unwrap().unwrap();
+    assert!(can_backfill, "backup held the copy lock during remote verification");
     assert!(wal > 0);
     assert_eq!(wal, folded, "backup reader stopped the WAL checkpoint");
     let requests = s3.log();
@@ -1227,10 +1261,37 @@ fn the_restore_drill_brings_the_newest_backup_back_onto_a_fresh_volume() {
     // `serve --restore` keeps the lock in the store it starts with.
     fs::create_dir_all(fresh.parent().unwrap()).unwrap();
     let lock = krnl_store::DbLock::take(&fresh).unwrap();
-    let (got, store) = restore_locked(&client, lock, &fresh, &KEY, &RestoreOptions::default()).unwrap();
+    let (got, store) = restore_locked(&client, lock, &fresh, &KEY, &RestoreOptions::default(), true).unwrap();
     assert_eq!(got.object, newest.object);
+    assert!(store.records_legacy_ops());
     assert!(krnl_store::DbLock::take(&fresh).is_err());
     crate::hosted::check_new_workspace(&fresh, true, false).unwrap();
     drop(store);
     assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
+}
+
+#[test]
+fn restore_for_serving_keeps_legacy_history_pending_until_the_worker_runs() {
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let home = scratch("defer-history-source");
+    let source = home.path().join("krnl.db");
+    let store = Store::open_with_legacy_ops(&source, &KEY).unwrap();
+    let issue = store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+    store.write(|w| w.delete(Table::Issues, &issue)).unwrap();
+    drop(store);
+    crate::hosted::confirm_workspace_single_writer(&source, &KEY).unwrap();
+    let lock = krnl_store::DbLock::take(&source).unwrap();
+    drop(Store::open_for_serving(lock, &source, &KEY, true).unwrap());
+    backup_to(&source, &KEY, &client, &quick(3)).unwrap();
+
+    let dest = scratch("defer-history-target");
+    let db = dest.path().join("krnl.db");
+    let lock = krnl_store::DbLock::take(&db).unwrap();
+    let (_, store) = restore_locked(&client, lock, &db, &KEY, &RestoreOptions::default(), true).unwrap();
+    assert!(store.legacy_history_pending().unwrap());
+    assert!(store.read(|r| r.tombstoned(&issue)).unwrap());
+    assert!(store.backfill_legacy_history_batch().unwrap());
+    assert!(!store.legacy_history_pending().unwrap());
+    assert!(store.read(|r| r.tombstoned(&issue)).unwrap());
 }

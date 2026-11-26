@@ -3531,12 +3531,15 @@ dependencies = [
  "anyhow",
  "hex",
  "krnl-core",
+ "krnl-keys",
+ "libc",
  "rand 0.8.8",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

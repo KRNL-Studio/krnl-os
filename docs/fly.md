@@ -187,10 +187,12 @@ of the first deploy (`KRNL_RESTORE=1`). Delete `/secure/move*` once the Fly mach
 
 With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, the core checks for changes every
 hour. It makes a backup if data has changed, on the first tick after a restart, or when the last
-verified backup is at least 24 hours old. It checks integrity and captures the attachment inventory
-in one SQLite read transaction, then streams its pages through zstd and AES-256-GCM. It checks remote
-attachments after releasing that reader. The private temporary
-file contains the compressed ciphertext. The core uploads it as
+verified backup is at least 24 hours old. Backups and snapshot exports wait for the current
+history backfill chunk to finish. Backfill yields while either takes its local copy. A backup
+checks integrity and captures the attachment inventory in one SQLite read transaction, then
+streams its pages through zstd and AES-256-GCM. It checks remote attachments after releasing
+the reader and the copy lock. The private temporary file contains the compressed ciphertext.
+The core uploads it as
 `<KRNL_S3_PREFIX>/backups/<timestamp>-<random>.krnl-db.zenc`
 and reads it back to check the size and SHA-256 before writing the `.ok` marker.
 
@@ -231,6 +233,56 @@ though it cannot restore them. Its next scheduled backup can prune the last rest
    credentials to restore and verify a fresh volume. Clear `KRNL_RESTORE` and `KRNL_BACKUP_KEY` before
    switching images.
 3. Re-enable the backup schedule once the v2-capable image is back in service.
+
+## Reclaim space from the old sync log
+
+Hosted `krnl-serve` can save deletion, import and template records separately. New hosted
+workspaces start in compact mode. Existing unclassified workspaces keep their full v1 log.
+Desktop and local serving keep recording. A hosted open refuses a known sync profile or peer
+database. Older v1 profiles can keep a peer database elsewhere without leaving a marker.
+
+**Existing Fly pilot workspace.** Stop every release of the core and wait for standalone snapshot
+exports to finish. Verify that the workspace has always had a single writer and has never had a
+sync profile, including one with its peer database in another directory. Run this once with the
+workspace's usual key. The command records the confirmation. Then start hosted serving normally.
+
+```sh
+krnl-serve maintenance confirm-single-writer --db /data/krnl.db
+```
+
+Hosted serving, including startup with `--restore`, takes requests while backfill runs and logs
+`legacy history backfill complete` when it finishes. A restored backup made before confirmation
+keeps its full log until confirmed.
+
+To prune, stop every release of the core again and wait for any standalone snapshot export.
+Prune requires a confirmed workspace that has run in hosted compact mode. Any local open after
+confirmation permanently disables prune. The next hosted open then keeps recording.
+Prune also refuses when the retained journal ends below its saved backfill cursor.
+It completes any pending backfill before deleting the old operations.
+If interrupted, rerun the command to continue from the last committed batch.
+
+```sh
+krnl-serve maintenance prune-ops --db /data/krnl.db --confirm-single-writer
+```
+
+Prune frees pages inside the database. V2 backups preserve its page layout, so run vacuum
+while the core remains stopped to shrink the database file and future backups. Vacuum estimates
+the output as the number of occupied SQLite pages times the page size, and adds 64 MiB for
+working space. It reserves space for a full rollback copy only if the filesystem cannot hard-link
+the old database. Vacuum rechecks free space and verifies the encrypted copy's integrity
+before installing it. It reports the file size before and after.
+
+```sh
+krnl-serve maintenance vacuum --db /data/krnl.db
+```
+
+Maintenance commands refuse open or fenced workspaces and files with multiple hard links. Vacuum
+works on a stopped local workspace too. If vacuum is interrupted, rerun vacuum with the usual
+key. It resolves its own `.importing` marker and cleans up the private staging directory. Keep
+the workspace stopped while an import or restore marker is present and follow its rollback
+instructions. Ordinary opens, including desktop and JSONL import, refuse the database while
+the marker remains. If the installed candidate is empty and vacuum still refuses, keep the
+core stopped. The marker names the retained rollback file. Preserve both for manual recovery.
 
 ## Restore drill
 

@@ -49,6 +49,7 @@ pub struct BatchRepairEntryV2 {
 impl Read<'_> {
     /// A local audit sequence for committed changes of effective batch eligibility.
     pub fn repair_audit_v2(&self, after: i64, limit: u32) -> Result<Vec<BatchRepairEntryV2>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&MIGRATION)? {
             return Ok(Vec::new());
         }
@@ -249,9 +250,9 @@ mod tests {
 
         let key = [2; 32];
         let (_path_dir, path) = temp_db("sync-repair-late");
-        let late = Store::open(&path, &key).unwrap();
+        let late = Store::open_with_legacy_ops(&path, &key).unwrap();
         let (_early_dir, early_path) = temp_db("sync-repair-early");
-        let early = Store::open(&early_path, &key).unwrap();
+        let early = Store::open_with_legacy_ops(&early_path, &key).unwrap();
         for store in [&late, &early] {
             store
                 .write(|w| {
@@ -297,6 +298,8 @@ mod tests {
         assert!(attempted.is_err());
         drop(late);
         let late = Store::open(&path, &key).unwrap();
+        assert!(late.records_legacy_ops());
+        assert!(late.prune_legacy_ops_batch(true).is_err());
         assert_eq!(late.read(|r| r.sync_row_state_v2(&parent)).unwrap(), pre_cut_state);
         assert!(late.read(|r| r.pending_sync_dirty_v2(50)).unwrap().is_empty());
         assert!(late.read(|r| r.repair_audit_v2(0, 50)).unwrap().is_empty());

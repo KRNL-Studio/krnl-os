@@ -116,7 +116,8 @@ fn calls(kind: &str, path: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn a_fenced_workspace_moves_whole_and_takes_no_writes_meanwhile() {
-    let w = World::new("snapshot-move");
+    let mut w = World::new("snapshot-move");
+    Arc::get_mut(&mut w.app).unwrap().store.stop_recording_legacy_ops().unwrap();
     w.app.install_maintenance(LIVE_KEY).unwrap();
     let live = w.app.store.path().to_owned();
     let doc = w.put(
@@ -473,7 +474,7 @@ fn a_failed_open_keeps_the_destination_locked_during_rollback() {
     open_keyed(&staged, &LIVE_KEY, read_write()).unwrap().execute_batch("pragma user_version = 2147483647").unwrap();
     let (target, lock) = lock_destination(&target).unwrap();
     let installed = install(&target, &staged, &LIVE_KEY, false).unwrap();
-    let (lock, err) = Store::try_open_locked(lock, &target, &LIVE_KEY).err().unwrap();
+    let (lock, err) = installed.open(lock, &LIVE_KEY, false).err().unwrap();
     assert!(err.to_string().contains(krnl_store::WRITTEN_BY_NEWER), "{err:#}");
     assert!(DbLock::take(&target).is_err(), "the open error released the lock");
     installed.roll_back();
@@ -907,7 +908,7 @@ fn an_export_or_import_missing_a_listed_files_bytes_is_refused() {
     let (format, _) = stage(&bundle, &staged, u64::MAX).unwrap();
     sql(&staged, "delete from fileChunks where id = ?1", [&key]);
     sql(&staged, "delete from _snapshotBlobs where key = ?1", [&key]);
-    let err = prepare(&staged, &LIVE_KEY, format, &Pointers::None, None).unwrap_err();
+    let err = prepare(&staged, &LIVE_KEY, format, &Pointers::None, None, false).unwrap_err();
     assert!(format!("{err:#}").contains("missing a stored file's bytes"), "{err:#}");
     // The bundle as exported imports, its file whole.
     let info = import(&bundle, &dir.join("whole-in.db"), &LIVE_KEY, im(None, false)).unwrap();
@@ -939,6 +940,10 @@ fn an_export_onto_the_database_or_a_file_beside_it_is_refused_even_with_force() 
     let err = export(&db, &LIVE_KEY, &link, ExportOptions { force: true, ..ex(None) }).unwrap_err();
     assert!(format!("{err:#}").contains("the database being exported"), "{err:#}");
     assert_eq!(fingerprint(&db, &LIVE_KEY), before, "the source database changed");
+    let aside = dir.join("hard-linked-source.krnl");
+    let err = export(&db, &LIVE_KEY, &aside, ex(None)).unwrap_err();
+    assert!(format!("{err:#}").contains("multiple hard links"), "{err:#}");
+    fs::remove_file(&link).unwrap();
     // The database named through a symbolic link: the files named after the link (its `.krnl-lock`,
     // and an import's `.importing`) and those named after its target are all refused.
     #[cfg(unix)]
@@ -1147,7 +1152,7 @@ fn a_snapshot_whose_parts_are_not_the_width_a_download_reads_is_refused() {
             at += len;
         }
         assert_eq!(at, bytes.len());
-        prepare(&staged, &LIVE_KEY, format, &Pointers::None, None)
+        prepare(&staged, &LIVE_KEY, format, &Pointers::None, None, false)
     };
     let small: Vec<u8> = (0..5000).map(|i| (i % 241) as u8).collect();
     let err = rechunk("split", &small, &[2500, 2500]).unwrap_err();

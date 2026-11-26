@@ -215,7 +215,7 @@ mod tests {
     fn an_upgrade_adopts_all_unique_locally_written_tokens_once() {
         let (_path_dir, path) = temp_db("adopt-sign-ins");
         let key = [9u8; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         let token = format!("local|{}", store.device());
         let (a, b, remote, overwritten, missing) = store
             .write(|w| {
@@ -284,7 +284,7 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         store
             .read(|r| {
                 assert_eq!(bound_user(r, &token)?, Binding::Bound { user_id: a.clone(), via: Via::Ensure });
@@ -319,7 +319,7 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         assert_eq!(binding_row(&store, &token), first);
         assert_eq!(binding_row(&store, "test|bea"), second);
         assert_eq!(store.read(|r| bound_user(r, "test|after-upgrade")).unwrap(), Binding::Unbound);
@@ -331,7 +331,7 @@ mod tests {
         // database it opened has the table, perhaps some bindings, and people never adopted.
         let (_path_dir, path) = temp_db("adopt-after-first-round");
         let key = [9u8; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         let token = format!("local|{}", store.device());
         let (me, bea) = store
             .write(|w| {
@@ -351,7 +351,7 @@ mod tests {
         let logged = store.ops_since(0, 1000).unwrap();
         drop(store);
 
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         store
             .read(|r| {
                 assert_eq!(bound_user(r, &token)?, Binding::Bound { user_id: me.clone(), via: Via::Ensure });
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(store.ops_since(0, 1000).unwrap(), logged);
         let mine = binding_row(&store, &token);
         drop(store);
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         assert_eq!(binding_row(&store, &token), mine);
         assert_eq!(store.read(|r| r.count(Table::DeviceSignIns, &[])).unwrap(), 2);
     }
@@ -373,7 +373,7 @@ mod tests {
     fn adoption_replays_clears_reassignments_and_deletions_without_fallback() {
         let (_path_dir, path) = temp_db("adopt-replay");
         let key = [9u8; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         let moved_to = store
             .write(|w| {
                 w.conn().execute("delete from migrations where name glob 'deviceSignIns/00[23]-*'", [])?;
@@ -405,7 +405,7 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         store
             .read(|r| {
                 assert_eq!(bound_user(r, "test|cleared")?, Binding::Unbound);
@@ -422,7 +422,7 @@ mod tests {
     fn audit_preserves_bindings_and_flags_only_unprovable_adoptions() {
         let (_path_dir, path) = temp_db("audit-adoption");
         let key = [9u8; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         let user = new_id(Table::Users);
         store
             .write(|w| {
@@ -446,7 +446,7 @@ mod tests {
         let ambiguous = binding_row(&store, "test|ambiguous");
         drop(store);
         for _ in 0..2 {
-            let store = Store::open(&path, &key).unwrap();
+            let store = Store::open_with_legacy_ops(&path, &key).unwrap();
             store
                 .read(|r| {
                     assert!(needs_shared_reselection(r, "test|ambiguous")?);
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn a_new_database_adopts_no_one() {
         let (_dir, path) = temp_db("adopt-new");
-        let store = Store::open(&path, &[7; 32]).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &[7; 32]).unwrap();
         store
             .read(|r| {
                 assert_eq!(r.count(Table::DeviceSignIns, &[])?, 0);
@@ -489,7 +489,7 @@ mod tests {
     fn an_upgrade_binds_a_person_an_earlier_import_signed_in_as_via_import() {
         let (_path_dir, path) = temp_db("adopt-imported");
         let key = [9u8; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         let token = format!("local|{}", store.device());
         let me = new_id(Table::Users);
         store
@@ -517,7 +517,7 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         assert_eq!(
             store.read(|r| bound_user(r, &token)).unwrap(),
             Binding::Bound { user_id: me.clone(), via: Via::Import }

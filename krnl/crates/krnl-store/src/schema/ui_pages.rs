@@ -105,6 +105,12 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index uiPages_by_workspaceId_and_legacyTemplate on uiPages",
             " (ix_workspaceId_t, ix_workspaceId_v, ix_legacyTemplate_t, created, id);\n",
         ),
+    },
+    Migration {
+        name: "uiPages/006-legacy-history-index",
+        sql: "create index uiPages_legacy_history on uiPages(id)
+              where json_type(doc, '$.template') = 'object'
+                and (json_type(doc, '$.template.source') is null or coalesce(doc ->> '$.installKey', '') = '');",
     }],
     indexes: &[
         Index::new(Table::UiPages, "by_workspaceId", &["workspaceId"]),

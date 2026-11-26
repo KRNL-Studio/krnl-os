@@ -30,12 +30,37 @@ fn main() -> Result<()> {
         }
     }
     let (Some(db), Some(source), Some(email), Some(file)) = (db, source, email, file) else { bail!(USAGE) };
-    // As the desktop opens it: the real path for the lock, the key and the store.
-    let db = krnl_keys::real_path(&db)?;
-    let lock = DbLock::take(&db)?;
-    let key = krnl_keys::database_key_for(&source, &db)?;
-    let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
-    let report = krnl_import::import(&store, Path::new(&file), &email)?;
+    let report = import_file(&db, &source, &file, &email)?;
     print!("{report}");
     Ok(())
+}
+
+fn import_file(db: &Path, source: &KeySource, file: &Path, email: &str) -> Result<krnl_import::Report> {
+    // As the desktop opens it: the real path for the lock, the key and the store.
+    let lock = DbLock::take(db)?;
+    lock.check_interrupted()?;
+    let db = lock.path().to_owned();
+    let key = krnl_keys::database_key_for(source, &db)?;
+    let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
+    krnl_import::import(&store, file, email)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krnl_store::test_support::test_dir;
+
+    #[test]
+    fn import_refuses_an_interrupted_replacement_before_opening_sqlite() {
+        let dir = test_dir("krnl-jsonl-interrupted-");
+        let db = dir.path().join("workspace.db");
+        let key = [1; 32];
+        drop(Store::open(&db, &key).unwrap());
+        let before = std::fs::read(&db).unwrap();
+        std::fs::write(krnl_store::import_sentinel(&db), b"{}").unwrap();
+        let source = KeySource::Hex("01".repeat(32));
+        let error = import_file(&db, &source, &dir.path().join("missing.jsonl"), "test@example.test").err().unwrap();
+        assert!(error.to_string().contains("was interrupted"), "{error:#}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
 }

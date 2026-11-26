@@ -379,6 +379,8 @@ pub(crate) fn backup_at(
         now.subsec_millisecond(),
         hex::encode(nonce)
     );
+    let (db, copy_guard) = snapshot::lock_copy_source(db)?;
+    let db = db.as_path();
     let spool = PrivateFile::new(db, "backup")?;
     let mut file = std::fs::OpenOptions::new().write(true).open(&spool.0)?;
     let source = pages::Source::open(db, key)?;
@@ -389,7 +391,8 @@ pub(crate) fn backup_at(
     source.stream(|chunk| writer.chunk(chunk))?;
     let (bytes, sha256) = writer.finish()?;
     drop(file);
-    // Streaming consumed the pinned reader. The backup guard still protects the captured objects
+    drop(copy_guard);
+    // Streaming consumed the pinned reader. The scheduled job still protects the captured objects
     // from the offloader while the bucket is checked.
     for (object, size) in attachments {
         with_retry("checking a backup attachment", config.attempts, config.backoff, || {
@@ -653,17 +656,33 @@ pub fn restore_latest(client: &S3Client, db: &Path, key: &[u8; 32], force: bool)
 /// documentation). A database with data there is replaced only with `force`, and kept beside it.
 pub fn restore(client: &S3Client, db: &Path, key: &[u8; 32], options: &RestoreOptions) -> Result<BackupInfo> {
     let (db, lock) = snapshot::lock_destination(db)?;
-    restore_locked(client, lock, &db, key, options).map(|(info, _store)| info)
+    restore_inner(client, lock, &db, key, options, false).map(|(info, _store)| info)
 }
 
-/// Restore while holding the database lock. The open store keeps the lock for the caller.
+/// Restore for serving. The open store keeps the lock and backfills after the listener binds.
 pub fn restore_locked(
     client: &S3Client,
     lock: krnl_store::DbLock,
     db: &Path,
     key: &[u8; 32],
     options: &RestoreOptions,
+    hosted: bool,
 ) -> Result<(BackupInfo, krnl_store::Store)> {
+    restore_inner(client, lock, db, key, options, hosted)
+}
+
+fn restore_inner(
+    client: &S3Client,
+    lock: krnl_store::DbLock,
+    db: &Path,
+    key: &[u8; 32],
+    options: &RestoreOptions,
+    defer_backfill: bool,
+) -> Result<(BackupInfo, krnl_store::Store)> {
+    let resolved = lock.path().to_owned();
+    ensure!(krnl_keys::real_path(db)? == resolved, "the database path does not match its lock");
+    lock.check_interrupted()?;
+    let db = resolved.as_path();
     let has_data = !krnl_keys::database_is_new(db)?;
     if has_data && !options.force {
         bail!("{} has data already: pass --force to replace it (it is kept beside it)", db.display());
@@ -697,7 +716,7 @@ pub fn restore_locked(
     for object in &candidates {
         let restored = (|| {
             let (info, staged) = fetch_database(client, object, db, key, options.max_bytes, replaced)?;
-            snapshot::prepare_backup(&staged.0, key, client)?;
+            snapshot::prepare_backup(&staged.0, key, client, defer_backfill)?;
             Ok::<_, anyhow::Error>((info, staged))
         })();
         // Installation errors stop here. The installer has already handled rollback.
@@ -707,7 +726,7 @@ pub fn restore_locked(
         };
         match outcome {
             Ok((info, installed)) => {
-                let store = match krnl_store::Store::try_open_locked(lock, db, key) {
+                let store = match installed.open(lock, key, defer_backfill) {
                     Ok(store) => store,
                     Err((lock, e)) => {
                         installed.roll_back();

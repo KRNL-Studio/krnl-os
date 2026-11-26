@@ -33,12 +33,13 @@ impl Store {
     /// Use `Store::open` to exercise production migrations or durability.
     pub fn open_for_test(path: &Path, key: &[u8; 32]) -> Result<Self> {
         let lock = DbLock::take(path)?;
+        lock.check_interrupted()?;
         let fresh = !path.try_exists()?;
         if fresh {
             let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             tempfile::NamedTempFile::new_in(directory)?.persist_noclobber(path)?;
         }
-        let opened = Self::try_open_with(lock, path, key, SyncMode::Off, || {
+        let opened = Self::try_open_with(lock, key, SyncMode::Off, super::JournalMode::Full, false, |path| {
             let mut conn = connect_with_sync(path, key, SyncMode::Off)?;
             if fresh {
                 copy_template(&mut conn)?;

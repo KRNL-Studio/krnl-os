@@ -174,7 +174,7 @@ fn kept_batch(
     }
     if export_map::native(hop.table).is_some() {
         sql.push_str(&format!(" and not exists(select 1 from {} live where live.id = importedRows.id)", hop.table));
-        sql.push_str(" and not exists(select 1 from ops where ops.id = importedRows.id and field = '_deleted')");
+        sql.push_str(" and not exists(select 1 from deleted_rows where deleted_rows.id = importedRows.id)");
     }
     sql.push_str(&format!(" order by {sort} limit {BATCH}"));
     let mut stmt = r.conn().prepare_cached(&sql).map_err(anyhow::Error::from)?;
@@ -342,7 +342,7 @@ fn resume_anchor(r: &Read, hop: &Hop, parent: &Doc, from: &Pos) -> AppResult<Doc
             .conn()
             .query_row(
                 "select created, doc from importedRows where id = ?1 and tbl = ?2 and workspaceId = ?3
-             and not exists(select 1 from ops where ops.id = importedRows.id and field = '_deleted')",
+             and not exists(select 1 from deleted_rows where deleted_rows.id = importedRows.id)",
                 krnl_store::rusqlite::params![id, hop.table, stamp],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -482,6 +482,46 @@ pub(crate) fn page_of(
 mod tests {
     use super::*;
     use crate::functions::{fields, world::World};
+
+    #[test]
+    fn hosted_pruning_keeps_deleted_imports_out_of_exports_and_resume_cursors() {
+        let mut w = World::new("export-hosted-prune");
+        let kept = krnl_core::new_id(Table::Projects);
+        let dead = w.put(Table::Projects, json!({"workspaceId":w.ws,"order":0}));
+        let hop = Hop {
+            table: "projects",
+            index: "by_workspaceId_and_order",
+            eq: vec![("workspaceId", "_id")],
+            extra: Some("order"),
+            membership: false,
+        };
+        let previous = w.app.store.read(|r| r.get(Table::Projects, &dead)).unwrap().unwrap();
+        w.app
+            .store
+            .write(|tx| {
+                for (id, time) in [(&dead, created(&previous)), (&kept, 1.0)] {
+                    tx.conn().execute(
+                        "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'projects', ?2, ?3, ?4)",
+                        krnl_store::rusqlite::params![id, time, json!({"workspaceId":w.ws,"order":0}).to_string(), w.ws],
+                    )?;
+                }
+                tx.delete(Table::Projects, &dead)?;
+                Ok(())
+            })
+            .unwrap();
+        let store = &mut std::sync::Arc::get_mut(&mut w.app).unwrap().store;
+        store.stop_recording_legacy_ops().unwrap();
+        assert!(store.prune_legacy_ops_batch(true).unwrap().deleted > 0);
+        let root = store.read(|r| r.get(Table::Workspaces, &w.ws)).unwrap().unwrap();
+        store
+            .read(|r| {
+                let rows = take_children(r, &hop, &root, 10)?;
+                assert_eq!(rows.iter().map(|row| str_of(row, "_id")).collect::<Vec<_>>(), [kept.as_str()]);
+                assert!(resume_anchor(r, &hop, &root, &pos_of(&hop, &previous)).is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
 
     // TS: hub/convex/exports.test.ts:28
     #[test]

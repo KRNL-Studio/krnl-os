@@ -221,7 +221,41 @@ fn sql_count(store: &Store, sql: &str) -> i64 {
 }
 
 fn ops(store: &Store) -> usize {
-    store.ops_since(0, 10_000_000).unwrap().0.len()
+    sql_count(store, "select count(*) from ops").try_into().unwrap()
+}
+
+#[test]
+fn a_hosted_store_imports_without_legacy_ops_and_refuses_a_removed_workspace_again() {
+    let t = Temp::new("compact-history");
+    let fixture = sample();
+    let file = t.file(&fixture.lines);
+    let path = t.0.path().join("krnl.db");
+    let store = Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &KEY, true).unwrap();
+    import(&store, &file, "verify@atlas.test").unwrap();
+    assert_eq!(ops(&store), 0);
+    store
+        .write(|w| {
+            assert_eq!(w.get(Table::Issues, &fixture.issue)?.unwrap()["title"], "Venue");
+            // Remove every materialised or held row so the history alone has to refuse replay.
+            for table in Table::ALL {
+                w.conn().execute(&format!("delete from {}", table.name()), [])?;
+            }
+            w.conn().execute_batch("delete from importedRows; delete from importedFiles;")?;
+            Ok(())
+        })
+        .unwrap();
+    let error = import(&store, &file, "verify@atlas.test").unwrap_err();
+    assert!(format!("{error:#}").contains("a workspace moves in once"));
+    assert_eq!(ops(&store), 0);
+
+    // Once brought back locally, the workspace can still accept a validated archive.
+    // Ordinary opens resume writing the v1 log without reopening the old journal to sync.
+    drop(store);
+    let local = Store::open(&path, &KEY).unwrap();
+    let next = sample();
+    import(&local, &t.file(&next.lines), "verify@atlas.test").unwrap();
+    assert!(ops(&local) > 0);
+    assert!(local.ops_since(0, 10).unwrap_err().to_string().contains("legacy journal is incomplete"));
 }
 
 fn binding_row(store: &Store, token: &str) -> krnl_store::Doc {
