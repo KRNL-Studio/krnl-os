@@ -1,6 +1,5 @@
-use std::io::Write;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use anyhow::{ensure, Result};
 use rusqlite::backup::{Backup, StepResult};
@@ -26,9 +25,7 @@ fn make_test_dir(prefix: &str, root: &Path, keep: bool) -> TempDir {
     tempfile::Builder::new().prefix(prefix).disable_cleanup(keep).tempdir_in(root).expect("create test directory")
 }
 
-const TEMPLATE_KEY: [u8; 32] = [6; 32];
-static TEMPLATE_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-static BACKUP_TEMPLATE: Mutex<Option<Connection>> = Mutex::new(None);
+static TEMPLATE: Mutex<Option<Connection>> = Mutex::new(None);
 
 impl Store {
     /// Open a disposable fixture using the supplied encryption key and without disk syncs.
@@ -37,16 +34,14 @@ impl Store {
     pub fn open_for_test(path: &Path, key: &[u8; 32]) -> Result<Self> {
         let lock = DbLock::take(path)?;
         let fresh = !path.try_exists()?;
-        let use_cached_template = key == &TEMPLATE_KEY;
         if fresh {
-            create_fixture_file(path, use_cached_template)?;
+            let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            tempfile::NamedTempFile::new_in(directory)?.persist_noclobber(path)?;
         }
         let opened = Self::try_open_with(lock, path, key, SyncMode::Off, || {
             let mut conn = connect_with_sync(path, key, SyncMode::Off)?;
             if fresh {
-                if !use_cached_template {
-                    backup_template(&mut conn, &mut BACKUP_TEMPLATE.lock().unwrap())?;
-                }
+                copy_template(&mut conn)?;
                 conn.execute("insert into productSealingKey values (1, randomblob(32))", [])?;
             } else {
                 migrate(&conn)?;
@@ -63,38 +58,8 @@ impl Store {
     }
 }
 
-fn create_fixture_file(path: &Path, use_cached_template: bool) -> Result<()> {
-    let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    if use_cached_template {
-        file.write_all(template_bytes(directory)?)?;
-    }
-    file.persist_noclobber(path)?;
-    Ok(())
-}
-
-fn template_bytes(directory: &Path) -> Result<&'static [u8]> {
-    if let Some(bytes) = TEMPLATE_BYTES.get() {
-        return Ok(bytes);
-    }
-    // Only the first default-key fixture needs a backup. A failed setup can be retried.
-    let mut template = BACKUP_TEMPLATE.lock().unwrap();
-    if let Some(bytes) = TEMPLATE_BYTES.get() {
-        return Ok(bytes);
-    }
-    let path = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
-    let mut conn = connect_with_sync(&path, &TEMPLATE_KEY, SyncMode::Off)?;
-    backup_template(&mut conn, &mut template)?;
-    // Put every page in the main file, leaving it ready to open in WAL mode.
-    let (busy, pages, written): (i64, i64, i64) =
-        conn.query_row("pragma wal_checkpoint(truncate)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-    ensure!(busy == 0 && pages == written, "test database template still has uncheckpointed WAL frames");
-    conn.close().map_err(|(_, error)| error)?;
-    let bytes = std::fs::read(&path)?;
-    Ok(TEMPLATE_BYTES.get_or_init(|| bytes))
-}
-
-fn backup_template(dest: &mut Connection, template: &mut Option<Connection>) -> Result<()> {
+fn copy_template(dest: &mut Connection) -> Result<()> {
+    let mut template = TEMPLATE.lock().unwrap();
     if template.is_none() {
         let conn = Connection::open_in_memory()?;
         // SQLCipher needs the same page size and codec reserve on both sides of a page copy.
@@ -135,25 +100,6 @@ mod tests {
 
     fn sealing_key(store: &Store) -> [u8; 32] {
         store.read(|r| Ok(r.conn().query_row("select secret from productSealingKey", [], |row| row.get(0))?)).unwrap()
-    }
-
-    #[test]
-    fn the_cached_template_copies_exactly_and_uses_the_default_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let raw_path = dir.path().join("template.db");
-        create_fixture_file(&raw_path, true).unwrap();
-        assert_eq!(std::fs::read(&raw_path).unwrap(), template_bytes(dir.path()).unwrap());
-        assert!(connect_with_sync(&raw_path, &[7; 32], SyncMode::Off).is_err());
-        let raw = connect_with_sync(&raw_path, &TEMPLATE_KEY, SyncMode::Off).unwrap();
-        assert_eq!(raw.query_row("select count(*) from productSealingKey", [], |row| row.get::<_, u32>(0)).unwrap(), 0);
-
-        // Each fixture makes its own device id and sealing key.
-        let first_path = dir.path().join("first.db");
-        let second_path = dir.path().join("second.db");
-        let first = Store::open_for_test(&first_path, &TEMPLATE_KEY).unwrap();
-        let second = Store::open_for_test(&second_path, &TEMPLATE_KEY).unwrap();
-        assert_ne!(first.device(), second.device());
-        assert_ne!(sealing_key(&first), sealing_key(&second));
     }
 
     #[test]
