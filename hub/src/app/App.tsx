@@ -211,7 +211,8 @@ function Home() {
   if (pendingDevmode) return <Navigate to={pendingDevmode} replace />;
   if (pending) return <Navigate to={`/join/${pending}`} replace />;
   if (me === undefined || mine === undefined) return <Loading />;
-  if (!mine.length) return <Navigate to="/welcome" replace />;
+  // Stay subscribed while the welcome screen is open. Another window may create the first workspace.
+  if (!mine.length) return <Welcome />;
   const last = mine.find((w) => w._id === me?.lastWorkspaceId) ?? mine[0];
   return <Navigate to={`/w/${last._id}/inbox`} replace />;
 }
