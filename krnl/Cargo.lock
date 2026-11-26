@@ -3524,6 +3524,7 @@ dependencies = [
  "hex",
  "krnl-core",
  "krnl-keys",
+ "libc",
  "rand 0.8.8",
  "rusqlite",
  "serde",

@@ -49,11 +49,7 @@ impl IdentityLock {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let file = if before.is_some() {
-            File::open(path)?
-        } else {
-            OpenOptions::new().read(true).write(true).create_new(true).open(path)?
-        };
+        let file = OpenOptions::new().read(true).write(true).create_new(before.is_none()).open(path)?;
         let (id, _) = info(&file)?;
         ensure!(before.is_none_or(|expected| expected == id), "{} changed while it was locked", path.display());
         match lock(&file) {
@@ -91,13 +87,33 @@ fn unix_info(meta: std::fs::Metadata) -> (DatabaseFileId, u64) {
     (DatabaseFileId { volume: meta.dev(), index: meta.ino() }, meta.nlink())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn lock(file: &File) -> io::Result<bool> {
     // flock is independent of SQLite's POSIX byte-range locks.
     match file.try_lock() {
         Ok(()) => Ok(true),
         Err(std::fs::TryLockError::WouldBlock) => Ok(false),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn lock(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    // On Darwin flock conflicts with SQLite's low byte-range locks. An open-file-description
+    // lock on a high byte leaves those alone and survives closes of SQLite's descriptors.
+    let range =
+        libc::flock { l_start: 1 << 62, l_len: 1, l_pid: 0, l_type: libc::F_WRLCK as _, l_whence: libc::SEEK_SET as _ };
+    // The descriptor and range both remain valid for this synchronous call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN)) {
+        Ok(false)
+    } else {
+        Err(error)
     }
 }
 
