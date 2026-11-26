@@ -17,6 +17,9 @@
 //!   krnl-serve backup restore --db PATH (--keychain PROFILE | --key-hex HEX) [--force] [--backup-key KEY]
 //!              [--max-import-bytes N]
 //!   krnl-serve backup list
+//!   krnl-serve maintenance prune-ops --listen HOST:PORT [--host ALLOWED_HOST]
+//!   krnl-serve maintenance prune-ops --db PATH (--keychain PROFILE | --key-hex HEX)
+//!   krnl-serve maintenance vacuum --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth sign-ins --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
 //!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO
@@ -137,6 +140,13 @@ fn main() -> Result<()> {
         (Some("backup"), Some("restore")) => backup_restore(&args),
         (Some("backup"), Some("list")) => backup_list(),
         (Some("backup"), other) => bail!("backup takes restore or list, not {other:?}"),
+        (Some("maintenance"), Some("prune-ops")) => prune_ops(&args),
+        (Some("maintenance"), Some("vacuum")) => {
+            let (before, after) = krnl_api::hosted::vacuum_workspace(&db_path(&args)?, &database_key(&args, false)?)?;
+            println!("{}", serde_json::json!({ "beforeBytes": before, "afterBytes": after }));
+            Ok(())
+        }
+        (Some("maintenance"), _) => bail!("maintenance takes prune-ops or vacuum"),
         (Some("auth"), Some("rebind-owner")) => auth_rebind(&args),
         (Some("auth"), Some("rebind")) => auth_rebind_email(&args),
         (Some("auth"), Some("sign-ins")) => auth_sign_ins(&args),
@@ -227,6 +237,47 @@ fn backup_restore(args: &[String]) -> Result<()> {
 fn backup_list() -> Result<()> {
     let client = blob_client()?.context("backup list needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
     println!("{}", serde_json::to_string(&krnl_api::backup::verified(&client)?)?);
+    Ok(())
+}
+
+fn prune_ops(args: &[String]) -> Result<()> {
+    if flag(args, "--db") {
+        ensure!(!flag(args, "--listen") && !flag(args, "--port"), "choose --db or the live core's listen address");
+        let key = database_key(args, false)?;
+        let (db, lock) = krnl_api::snapshot::lock_destination(&db_path(args)?)?;
+        ensure!(!krnl_keys::database_is_new(&db)?, "no workspace database at {}", db.display());
+        let store = Store::open_locked(lock, &db, &key)?;
+        let mut deleted = 0;
+        loop {
+            let batch = store.prune_legacy_ops_batch()?;
+            if batch.deleted == 0 {
+                break;
+            }
+            deleted += batch.deleted;
+        }
+        println!("{}", serde_json::json!({ "deletedOps": deleted }));
+        return Ok(());
+    }
+    ensure!(
+        args[3..].chunks(2).all(|pair| matches!(pair, [name, value]
+            if matches!(name.as_str(), "--listen" | "--port" | "--host") && !value.starts_with("--"))),
+        "usage: krnl-serve maintenance prune-ops --listen HOST:PORT [--host ALLOWED_HOST]"
+    );
+    let mut addr = listen_addr(args)?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let host = arg(args, "--host", None).unwrap_or_else(|| addr.to_string());
+    let token = std::env::var("KRNL_ADMIN_TOKEN").context("prune-ops needs KRNL_ADMIN_TOKEN")?;
+    let deleted = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(krnl_api::hosted::prune_ops(addr, &host, token.trim()))?;
+    println!("{}", serde_json::json!({ "deletedOps": deleted }));
     Ok(())
 }
 

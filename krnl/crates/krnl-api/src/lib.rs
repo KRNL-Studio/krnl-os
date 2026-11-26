@@ -1152,6 +1152,9 @@ pub fn router(app: Arc<App>) -> Router {
             .route(session::SESSION, any(session::session))
             .route(session::TOKEN, post(session::token))
             .route(session::SIGN_OUT, post(session::sign_out));
+        if !app.store.records_legacy_ops() {
+            routes = routes.route(hosted::ADMIN_PRUNE_OPS, post(hosted::admin_prune_ops));
+        }
     }
     // Outermost last: request ids, CORS (so a preflight is answered as it is), the host check, the hosted
     // sign-in, the writer fence, then the path normalization the routes see.

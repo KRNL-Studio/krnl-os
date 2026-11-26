@@ -2008,7 +2008,16 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
 //    creates duplicate databases even if the widget is later archived).
 #[test]
 fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
-    let f = Fixture::new("ui-template-renamed-pre002-burn");
+    renamed_pre_002_burn_tracker_upgrade(false);
+}
+
+#[test]
+fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_after_hosted_pruning() {
+    renamed_pre_002_burn_tracker_upgrade(true);
+}
+
+fn renamed_pre_002_burn_tracker_upgrade(hosted: bool) {
+    let mut f = Fixture::new("ui-template-renamed-pre002-burn");
     let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let page = v1["pages"][0]["id"].as_str().unwrap().to_owned();
     let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
@@ -2033,6 +2042,19 @@ fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
             Ok(())
         })
         .unwrap();
+    if hosted {
+        let store = &mut Arc::get_mut(&mut f.w.app).unwrap().store;
+        store.stop_recording_legacy_ops().unwrap();
+        let mut deleted = 0;
+        loop {
+            let batch = store.prune_legacy_ops_batch().unwrap();
+            if batch.deleted == 0 {
+                break;
+            }
+            deleted += batch.deleted;
+        }
+        assert!(deleted > 0);
+    }
     let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
     assert_eq!(up["pages"][0]["id"], page);

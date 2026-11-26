@@ -224,6 +224,30 @@ fn ops(store: &Store) -> usize {
     store.ops_since(0, 10_000_000).unwrap().0.len()
 }
 
+#[test]
+fn a_default_store_imports_without_legacy_ops_and_refuses_a_removed_workspace_again() {
+    let t = Temp::new("compact-history");
+    let sample = sample();
+    let file = t.file(&sample.lines);
+    let store = Store::open(&t.0.path().join("krnl.db"), &KEY).unwrap();
+    import(&store, &file, "verify@atlas.test").unwrap();
+    assert_eq!(ops(&store), 0);
+    store
+        .write(|w| {
+            assert_eq!(w.get(Table::Issues, &sample.issue)?.unwrap()["title"], "Venue");
+            // Remove every materialised or held row so the history alone has to refuse replay.
+            for table in Table::ALL {
+                w.conn().execute(&format!("delete from {}", table.name()), [])?;
+            }
+            w.conn().execute_batch("delete from importedRows; delete from importedFiles;")?;
+            Ok(())
+        })
+        .unwrap();
+    let error = import(&store, &file, "verify@atlas.test").unwrap_err();
+    assert!(format!("{error:#}").contains("a workspace moves in once"));
+    assert_eq!(ops(&store), 0);
+}
+
 fn binding_row(store: &Store, token: &str) -> krnl_store::Doc {
     store.read(|r| Ok(r.first(Table::DeviceSignIns, &[("tokenIdentifier", json!(token))])?.unwrap())).unwrap()
 }

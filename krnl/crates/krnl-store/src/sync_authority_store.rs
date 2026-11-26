@@ -593,7 +593,7 @@ mod tests {
     #[test]
     fn effect_failure_rolls_back_receipt_fence_and_app_rows() {
         let (_store_dir, store_path) = temp_db("authority-rollback");
-        let store = Store::open(&store_path, &KEY).unwrap();
+        let store = Store::open_with_legacy_ops(&store_path, &KEY).unwrap();
         store.write(|tx| tx.activate_authority(PIN, PIN.device)).unwrap();
         let request = command(1, 4, Action::Reserve { expected_generation: 0 });
         store
@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn drain_waits_for_a_definitive_finish_and_retirement_survives_reopen() {
         let (_path_dir, path) = temp_db("authority-drain");
-        let store = Store::open(&path, &KEY).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &KEY).unwrap();
         store.write(|tx| tx.activate_authority(PIN, PIN.device)).unwrap();
         let successor = AuthorityPin { device: [9; 32], epoch: 2, ..PIN };
         let reserved = perform(&store, PIN, 1, 4, Action::Reserve { expected_generation: 0 }).unwrap();
@@ -627,13 +627,13 @@ mod tests {
         refuses(perform(&store, PIN, 3, 4, Action::Control), Refusal::Unavailable);
         refuses(store.write(|tx| tx.retire_authority(PIN, successor)), Refusal::Busy);
         drop(store);
-        let store = Store::open(&path, &KEY).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &KEY).unwrap();
         assert!(perform(&store, PIN, 2, 4, Action::Start(fence)).unwrap().replayed);
         refuses(store.write(|tx| tx.retire_authority(PIN, successor)), Refusal::Busy);
         perform(&store, PIN, 4, 4, Action::FinishConfirmed(fence)).unwrap();
         store.write(|tx| tx.retire_authority(PIN, successor)).unwrap();
         drop(store);
-        let store = Store::open(&path, &KEY).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &KEY).unwrap();
         store.write(|tx| tx.retire_authority(PIN, successor)).unwrap();
         refuses(
             store.write(|tx| tx.retire_authority(PIN, AuthorityPin { device: [7; 32], ..successor })),
@@ -644,7 +644,7 @@ mod tests {
         refuses(perform(&store, PIN, 40, 4, Action::Control), Refusal::Unavailable);
 
         let (_next_dir, next_path) = temp_db("authority-successor");
-        let next = Store::open(&next_path, &KEY).unwrap();
+        let next = Store::open_with_legacy_ops(&next_path, &KEY).unwrap();
         refuses(next.write(|tx| tx.activate_authority(successor, successor.device)), Refusal::Unavailable);
         let transfer = store.write(|tx| tx.authority_transfer(PIN, successor)).unwrap();
         next.write(|tx| tx.accept_authority_transfer(PIN, successor, successor.device, &transfer)).unwrap();

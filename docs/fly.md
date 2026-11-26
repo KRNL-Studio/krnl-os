@@ -210,6 +210,35 @@ krnl-serve backup list   # verified backups' keys, newest first
 `[backup] skipped an unchanged database` at debug level. A failed backup logs
 `[backup] the backup failed` and is tried again on the next tick.
 
+### Reclaim space from the old sync log
+
+The core saves deletion, import and template records separately on open. A database already
+enrolled in sync keeps its full log. Pruning is manual. Run it on the core's machine with
+`KRNL_ADMIN_TOKEN` in the environment and the host the core is configured to answer. The core
+stays up and releases its writer between batches. If the command is interrupted, run it again.
+Each committed deletion stays done. A backup made before pruning can recover the full sync log.
+
+```sh
+krnl-serve maintenance prune-ops --listen 127.0.0.1:8080 --host next.os.krnl.studio
+```
+
+With the core or desktop app stopped, use the database path and its usual key instead.
+
+```sh
+krnl-serve maintenance prune-ops --db /data/krnl.db
+```
+
+The next encrypted backup omits the freed pages from its compacted copy. To shrink the live
+database file, stop the core and run the command below with its usual database key. It writes a
+verified encrypted copy beside the database and swaps it in under the database lock. Allow twice
+the current database file size plus 64 MiB free on that volume. This covers the staged copy, a
+rollback copy on a file system without hard links, and working space. The command reports the
+file size before and after and refuses a database that is still open.
+
+```sh
+krnl-serve maintenance vacuum --db /data/krnl.db
+```
+
 ## Restore drill
 
 Do this once before the cutover, then every month. It restores the newest backup onto a fresh

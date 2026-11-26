@@ -21,6 +21,10 @@ use serde_json::Value;
 use crate::docs::{local_write_table, refuse_nul, row_to_doc, strip_nul, Doc};
 use crate::{track, Read, Store, Write};
 
+mod legacy_history;
+pub use legacy_history::PrunedOpsBatch;
+pub(crate) use legacy_history::{backfill_legacy_history, compact_clock, remember_clock};
+
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
 pub const TOMBSTONE: &str = "_deleted";
 
@@ -354,7 +358,7 @@ impl Read<'_> {
         if field <= "workspaceId" {
             let create_hlc: Option<String> = self
                 .conn()
-                .prepare_cached("select min(hlc) from ops where tbl = ?1 and id = ?2 and field = '_creationTime'")?
+                .prepare_cached("select min(hlc) from template_field_history where tbl = ?1 and id = ?2 and field = '_creationTime'")?
                 .query_row(params![table.number(), id], |r| r.get(0))
                 .optional()?
                 .flatten();
@@ -362,7 +366,7 @@ impl Read<'_> {
                 let end_hlc: Option<String> = self
                     .conn()
                     .prepare_cached(
-                        "select min(hlc) from ops where tbl = ?1 and id = ?2 and field = 'workspaceId' and hlc >= ?3",
+                        "select min(hlc) from template_field_history where tbl = ?1 and id = ?2 and field = 'workspaceId' and hlc >= ?3",
                     )?
                     .query_row(params![table.number(), id, &create_hlc], |r| r.get(0))
                     .optional()?
@@ -371,7 +375,7 @@ impl Read<'_> {
                     let encoded: Option<String> = self
                         .conn()
                         .prepare_cached(
-                            "select o.value from ops o \
+                            "select o.value from template_field_history o \
                              where o.tbl = ?1 and o.id = ?2 and o.field = ?3 and o.value is not null \
                                and o.hlc >= ?4 and o.hlc <= ?5 \
                              order by o.hlc asc limit 1",
@@ -429,9 +433,9 @@ impl Read<'_> {
             let encoded: Option<String> = self
                 .conn()
                 .prepare_cached(
-                    "select o.value from ops o \
+                    "select o.value from template_field_history o \
                      where o.tbl = ?1 and o.id = ?2 and o.field = ?3 and o.value is not null \
-                       and exists (select 1 from ops c where c.tbl = ?1 and c.id = ?2 and c.field = '_creationTime') \
+                       and exists (select 1 from template_field_history c where c.tbl = ?1 and c.id = ?2 and c.field = '_creationTime') \
                      order by o.hlc asc limit 1",
                 )?
                 .query_row(params![table.number(), id, field], |r| r.get(0))
@@ -788,7 +792,10 @@ impl Read<'_> {
     pub fn tombstoned(&self, id: &str) -> Result<bool> {
         Ok(self
             .conn
-            .prepare_cached("select 1 from merge_ops where id = ?1 and field = ?2 limit 1")?
+            .prepare_cached(
+                "select 1 from legacy_row_history where id = ?1 and merged_delete
+                  union all select 1 from merge_ops where id = ?1 and field = ?2 limit 1",
+            )?
             .query_row([id, TOMBSTONE], |_| Ok(()))
             .optional()?
             .is_some())
@@ -810,6 +817,7 @@ impl<'c> Write<'c> {
     /// Apply changes from another device. Returns how many changed a row here.
     pub fn apply(&self, ops: &[Op]) -> Result<usize> {
         if !ops.is_empty() {
+            anyhow::ensure!(self.records_legacy_ops(), "applying legacy changes needs a complete sync log");
             self.ensure_baseline_writable_v2()?;
         }
         let mut changed = 0;
@@ -1324,9 +1332,8 @@ mod tests {
             drop(store);
 
             let store = Store::open(&path, &key).unwrap();
-            store.write(|w| w.insert(Table::Issues, crate::ops::tests::obj(json!({"title": "local"})))).unwrap();
-            let op = store.ops_since(0, 1).unwrap().0.pop().unwrap();
-            assert!(Hlc::decode(&op.hlc).unwrap() > future.hlc);
+            assert!(store.write(|w| Ok(w.tick())).unwrap() > future.hlc);
+            assert!(store.ops_since(0, 1).unwrap().0.is_empty());
         }
     }
 

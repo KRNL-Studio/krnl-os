@@ -2639,7 +2639,7 @@ mod v2_tests {
 
         fn open(&self) -> Arc<Profile> {
             std::fs::create_dir_all(&self.dir).unwrap();
-            let store = Store::open(&self.dir.join("krnl.db"), &self.key).unwrap();
+            let store = Store::open_with_legacy_ops(&self.dir.join("krnl.db"), &self.key).unwrap();
             Arc::new(Profile::open(&self.dir, DeviceRoot::from_bytes(*self.root), store).unwrap())
         }
 

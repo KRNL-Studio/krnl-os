@@ -327,10 +327,7 @@ impl<'a, 'c> Run<'a, 'c> {
         let name = text(&h["workspace"], "name")?.to_owned();
         ensure!(table_number_of(&workspace) == Some(Table::Workspaces.number()), "{workspace} is not a workspace id");
         // Anything of it here, its own row or a row that names it, arrived by sync or not.
-        let as_value = Value::String(workspace.clone()).to_string();
         let mut checks = vec![
-            ("select 1 from ops where id = ?1 limit 1".to_owned(), &workspace),
-            ("select 1 from ops where field = 'workspaceId' and value = ?1 limit 1".to_owned(), &as_value),
             ("select 1 from workspaces where id = ?1".to_owned(), &workspace),
             ("select 1 from importedRows where workspaceId = ?1 limit 1".to_owned(), &workspace),
             ("select 1 from importedFiles where workspaceId = ?1 limit 1".to_owned(), &workspace),
@@ -340,7 +337,7 @@ impl<'a, 'c> Run<'a, 'c> {
             checks.push((sql, &workspace));
         }
         let conn = self.w.conn();
-        let mut before = false;
+        let mut before = self.w.workspace_in_history(&workspace)?;
         for (sql, param) in &checks {
             before |= conn.prepare_cached(sql)?.query_row([param], |_| Ok(())).optional()?.is_some();
         }
@@ -519,15 +516,19 @@ impl<'a, 'c> Run<'a, 'c> {
             }
             Place::Store(t) => {
                 ensure!(table_number_of(id) == Some(t.number()), "{name} {id} is not an id of that table");
-                let mut ops = vec![self.op(t, id, "_creationTime", Value::from(created))];
-                for (field, value) in doc {
-                    ops.push(self.op(t, id, &field, value));
-                }
                 if person_here {
+                    self.seq += doc.len() as u64 + 1;
                     self.people_here += 1;
                     self.reused_people.insert(id.to_owned());
-                } else {
+                } else if self.w.records_legacy_ops() {
+                    let mut ops = vec![self.op(t, id, "_creationTime", Value::from(created))];
+                    for (field, value) in doc {
+                        ops.push(self.op(t, id, &field, value));
+                    }
                     self.w.apply(&ops)?;
+                } else {
+                    self.seq += doc.len() as u64 + 1;
+                    self.w.insert_moved(t, id, created, doc)?;
                 }
             }
             Place::Kept => self.keep(id, name, created, &doc)?,
@@ -539,10 +540,12 @@ impl<'a, 'c> Run<'a, 'c> {
     /// log, or kept aside by an earlier import.
     fn here(&self, id: &str) -> Result<bool> {
         let mut queries = vec![
-            "select 1 from ops where id = ?1 limit 1".to_owned(),
             "select 1 from importedRows where id = ?1".to_owned(),
             "select 1 from importedFiles where id = ?1".to_owned(),
         ];
+        if self.w.row_in_legacy_history(id)? {
+            return Ok(true);
+        }
         if let Some(t) = table_number_of(id).and_then(Table::from_number) {
             queries.push(format!("select 1 from {} where id = ?1", t.name()));
         }

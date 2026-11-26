@@ -116,7 +116,8 @@ fn calls(kind: &str, path: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn a_fenced_workspace_moves_whole_and_takes_no_writes_meanwhile() {
-    let w = World::new("snapshot-move");
+    let mut w = World::new("snapshot-move");
+    Arc::get_mut(&mut w.app).unwrap().store.stop_recording_legacy_ops().unwrap();
     w.app.install_maintenance(LIVE_KEY).unwrap();
     let live = w.app.store.path().to_owned();
     let doc = w.put(

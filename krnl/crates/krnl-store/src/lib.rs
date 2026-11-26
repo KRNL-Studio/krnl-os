@@ -43,7 +43,7 @@ pub use numbers::{
     ASSIGNMENT as ISSUE_NUMBER_ASSIGNMENT, ISSUED as ISSUE_NUMBER_ISSUED, REDIRECT as ISSUE_NUMBER_REDIRECT,
 };
 use ops::V2Record;
-pub use ops::{AcceptedV2Operation, Op, V2Apply, TOMBSTONE};
+pub use ops::{AcceptedV2Operation, Op, PrunedOpsBatch, V2Apply, TOMBSTONE};
 pub use rusqlite;
 pub use schema::{kept_field, KEPT_FIELDS};
 pub use search::{SearchIndex, SearchQuery, SEARCH_LIMIT};
@@ -52,6 +52,7 @@ pub use track::Scopes;
 /// A read-only snapshot of the database.
 pub struct Read<'c> {
     conn: &'c Connection,
+    record_legacy_ops: bool,
     reads: RefCell<Scopes>,
     /// The first error a walk met (a row it could not load), which ended that walk. The read or
     /// write then fails with it, so nothing acts on a walk that stopped short (`Tracked`).
@@ -59,8 +60,8 @@ pub struct Read<'c> {
 }
 
 impl<'c> Read<'c> {
-    fn new(conn: &'c Connection) -> Read<'c> {
-        Read { conn, reads: RefCell::default(), broken: RefCell::default() }
+    fn new(conn: &'c Connection, record_legacy_ops: bool) -> Read<'c> {
+        Read { conn, record_legacy_ops, reads: RefCell::default(), broken: RefCell::default() }
     }
 
     pub fn conn(&self) -> &Connection {
@@ -168,6 +169,7 @@ pub struct Write<'c> {
     committed: std::cell::Cell<bool>,
     sync_transaction: std::cell::OnceCell<TransactionId>,
     local_projection: std::cell::Cell<bool>,
+    last_hlc: std::cell::Cell<Option<Hlc>>,
 }
 
 impl Drop for Write<'_> {
@@ -430,7 +432,11 @@ impl<'c> Write<'c> {
     }
 
     fn tick(&self) -> Hlc {
-        self.store.clock.lock().unwrap().now()
+        let clock = self.store.clock.lock().unwrap().now();
+        if !self.records_legacy_ops() {
+            self.last_hlc.set(Some(clock));
+        }
+        clock
     }
 
     /// A creation time later than every one this device has given, in milliseconds.
@@ -488,6 +494,7 @@ pub struct Store {
     path: PathBuf,
     key: [u8; 32],
     sync_mode: SyncMode,
+    record_legacy_ops: bool,
     device: String,
     clock: Mutex<Clock>,
     last_created: Mutex<f64>,
@@ -513,6 +520,11 @@ impl Store {
         Store::open_locked(DbLock::take(path)?, path, key)
     }
 
+    /// Open a store with the full journal for the parked sync protocol and its fixtures.
+    pub fn open_with_legacy_ops(path: &Path, key: &[u8; 32]) -> Result<Store> {
+        Self::try_open_recording(DbLock::take(path)?, path, key, true).map_err(|(_lock, e)| e)
+    }
+
     /// Open the database whose lock the caller already holds.
     pub fn open_locked(lock: DbLock, path: &Path, key: &[u8; 32]) -> Result<Store> {
         Self::try_open_locked(lock, path, key).map_err(|(_lock, e)| e)
@@ -524,7 +536,16 @@ impl Store {
         path: &Path,
         key: &[u8; 32],
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        Self::try_open_with(lock, path, key, SyncMode::Full, || {
+        Self::try_open_recording(lock, path, key, false)
+    }
+
+    fn try_open_recording(
+        lock: DbLock,
+        path: &Path,
+        key: &[u8; 32],
+        record_legacy_ops: bool,
+    ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        Self::try_open_with(lock, path, key, SyncMode::Full, record_legacy_ops, || {
             let writer = connect(path, key)?;
             migrate(&writer)?;
             Ok(writer)
@@ -536,16 +557,25 @@ impl Store {
         path: &Path,
         key: &[u8; 32],
         sync_mode: SyncMode,
+        record_legacy_ops: bool,
         connect_writer: impl FnOnce() -> Result<Connection>,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
         let open = || -> Result<_> {
             let writer = connect_writer()?;
+            // Databases already enrolled on the parked sync branch still need the full journal.
+            let record_legacy_ops = record_legacy_ops || Read::new(&writer, false).sync_capture_device_v2()?.is_some();
+            if !record_legacy_ops {
+                ops::backfill_legacy_history(&writer)?;
+            }
             let device = device_id(&writer)?;
             let device_number = u64::from_str_radix(&device, 16)?;
             let mut clock = Clock::new(device_number);
             // Never hand out a clock reading below one already in the log (the wall clock may have gone back).
             let newest: Option<String> = writer.query_row("select max(hlc) from ops", [], |r| r.get(0))?;
             if let Some(h) = newest.as_deref().and_then(Hlc::decode) {
+                clock.observe(h);
+            }
+            if let Some(h) = ops::compact_clock(&writer)? {
                 clock.observe(h);
             }
             if let Some(h) = ops::sync_clock_v2(&writer)? {
@@ -560,9 +590,9 @@ impl Store {
             let last_created: f64 = writer
                 .query_row(&format!("select max(c) from ({union})"), [], |r| r.get::<_, Option<f64>>(0))?
                 .unwrap_or(0.0);
-            Ok((writer, device, clock, last_created))
+            Ok((writer, device, clock, last_created, record_legacy_ops))
         };
-        let (writer, device, clock, last_created) = match open() {
+        let (writer, device, clock, last_created, record_legacy_ops) = match open() {
             Ok(opened) => opened,
             Err(e) => return Err((lock, e)),
         };
@@ -571,6 +601,7 @@ impl Store {
             path: path.to_owned(),
             key: *key,
             sync_mode,
+            record_legacy_ops,
             device,
             clock: Mutex::new(clock),
             last_created: Mutex::new(last_created),
@@ -623,7 +654,7 @@ impl Store {
             None => connect_with_sync(&self.path, &self.key, self.sync_mode)?,
         };
         conn.execute_batch("begin deferred")?;
-        let read = Read::new(&conn);
+        let read = Read::new(&conn, self.record_legacy_ops);
         let out = f(&read);
         let reads = read.reads.into_inner();
         let out = match read.broken.into_inner() {
@@ -669,15 +700,19 @@ impl Store {
         }
         conn.execute_batch("begin immediate")?;
         let w = Write {
-            read: Read::new(&conn),
+            read: Read::new(&conn, self.record_legacy_ops),
             store: self,
             writes: RefCell::default(),
             undo: RefCell::default(),
             committed: std::cell::Cell::new(false),
             sync_transaction: std::cell::OnceCell::new(),
             local_projection: std::cell::Cell::new(false),
+            last_hlc: std::cell::Cell::new(None),
         };
         let ran = f(&w).and_then(|value| {
+            if let Some(hlc) = w.last_hlc.get() {
+                ops::remember_clock(&conn, &hlc.encode())?;
+            }
             if let (Some(id), Some(check)) = (w.sync_transaction.get(), self.sync_write_check.lock().unwrap().clone()) {
                 if let Some((seq, rows)) = w.sync_outbox_transaction_v2(*id)? {
                     check(&w, seq, rows)?;

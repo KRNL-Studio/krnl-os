@@ -63,9 +63,12 @@ fn links(r: &Read, workspace: &str, project: Option<&str>, limit: usize) -> AppR
     let mut sql = format!(
         "select id, created, doc from importedRows
          where tbl = 'whatsTrueLinks' and workspaceId = ?1 and {} = ?1
-         and not exists (select 1 from ops where ops.id = importedRows.id)",
+         and not exists (select 1 from known_rows where known_rows.id = importedRows.id)",
         kept_field("workspaceId")
     );
+    if !r.records_legacy_ops() {
+        sql.push_str(" and not exists (select 1 from whatsTrueLinks where whatsTrueLinks.id = importedRows.id)");
+    }
     let limit = limit as i64;
     let mut bindings: Vec<&dyn ToSql> = vec![&workspace, &limit];
     if let Some(p) = project.as_ref() {

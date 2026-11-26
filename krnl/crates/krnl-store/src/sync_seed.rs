@@ -798,7 +798,7 @@ mod tests {
     #[test]
     fn signed_pages_resume_after_rollback_and_reject_changed_content_or_plan() {
         let (_source_dir, source_path) = temp_db("seed-page-source");
-        let source = Store::open(&source_path, &[3; 32]).unwrap();
+        let source = Store::open_with_legacy_ops(&source_path, &[3; 32]).unwrap();
         let (workspace, document) = source
             .write(|w| {
                 let workspace =
@@ -829,7 +829,7 @@ mod tests {
         tampered.rows[0].operations[0].change = Change::Delete;
         let (_path_dir, path) = temp_db("seed-page-resume");
         let key = [4; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         let initial = store
             .write(|w| {
                 assert!(w.begin_baseline_v2(id, &incompatible, BaselineTargetV2::Replica, test_hash).is_err());
@@ -852,7 +852,7 @@ mod tests {
         assert!(stopped.is_err());
         drop(store);
 
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         assert_eq!(store.read(|r| r.baseline_progress_v2()).unwrap(), Some(first));
         store
             .write(|w| {
