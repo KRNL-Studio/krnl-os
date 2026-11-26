@@ -3,8 +3,9 @@
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 
+use aes_gcm::{aead::Nonce, AeadInOut, Aes256Gcm, KeyInit};
 use anyhow::{anyhow, ensure, Context, Result};
-use ring::{aead, hkdf, rand};
+use ring::{hkdf, rand};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -17,7 +18,7 @@ const TAG: usize = 16;
 const FOOTER: usize = 40;
 
 struct FrameKey {
-    key: aead::LessSafeKey,
+    key: Aes256Gcm,
     header: [u8; HEADER],
     binding: [u8; 32],
 }
@@ -27,20 +28,20 @@ impl FrameKey {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &header[8..40]);
         let prk = salt.extract(key);
         let info = [DOMAIN];
-        let okm = prk.expand(&info, &aead::AES_256_GCM).map_err(|_| anyhow!("deriving the backup key"))?;
+        let okm = prk.expand(&info, hkdf::HKDF_SHA256).map_err(|_| anyhow!("deriving the backup key"))?;
         let mut raw = Zeroizing::new([0u8; 32]);
         okm.fill(&mut raw[..]).map_err(|_| anyhow!("deriving the backup key"))?;
-        let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw[..]).map_err(|_| anyhow!("opening the backup key"))?;
+        let key = Aes256Gcm::new((&*raw).into());
         let binding = Sha256::new()
             .chain_update((bucket.len() as u64).to_be_bytes())
             .chain_update(bucket)
             .chain_update(object)
             .finalize()
             .into();
-        Ok(Self { key: aead::LessSafeKey::new(key), header, binding })
+        Ok(Self { key, header, binding })
     }
 
-    fn frame(&self, index: u64, footer: bool, size: [u8; 4]) -> (aead::Nonce, aead::Aad<[u8; 93]>) {
+    fn frame(&self, index: u64, footer: bool, size: [u8; 4]) -> (Nonce<Aes256Gcm>, [u8; 93]) {
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&index.to_be_bytes());
         let mut aad = [0u8; 93];
@@ -49,7 +50,7 @@ impl FrameKey {
         aad[80..88].copy_from_slice(&index.to_be_bytes());
         aad[88] = u8::from(footer);
         aad[89..].copy_from_slice(&size);
-        (aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad))
+        (nonce.into(), aad)
     }
 }
 
@@ -111,7 +112,7 @@ impl<'a> Writer<'a> {
         let (nonce, aad) = self.cipher.frame(index, footer, size);
         self.cipher
             .key
-            .seal_in_place_append_tag(nonce, aad, &mut *self.compressed)
+            .encrypt_in_place(&nonce, &aad, &mut *self.compressed)
             .map_err(|_| anyhow!("encrypting a backup frame"))?;
         self.out.write_all(&size)?;
         self.out.write_all(&self.compressed)?;
@@ -152,11 +153,8 @@ fn read_frame<'a>(
     encrypted.resize(length, 0);
     input.read_exact(encrypted).context("the backup frame is cut short")?;
     let (nonce, aad) = cipher.frame(index, footer, size);
-    cipher
-        .key
-        .open_in_place(nonce, aad, encrypted)
-        .map(|opened| &*opened)
-        .map_err(|_| anyhow!("backup authentication failed"))
+    cipher.key.decrypt_in_place(&nonce, &aad, encrypted).map_err(|_| anyhow!("backup authentication failed"))?;
+    Ok(encrypted)
 }
 
 /// Authenticate and decompress all frames. Pass a no-op consumer to verify before creating a database.
@@ -204,6 +202,49 @@ pub(super) fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_backup_cipher_has_a_zeroising_drop() {
+        fn require_zeroising_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let frame = FrameKey::new([0; HEADER], &[0; 32], "bucket", "object").unwrap();
+        require_zeroising_drop(&frame.key);
+    }
+
+    #[test]
+    fn frames_are_compatible_with_the_previous_ring_cipher() {
+        use ring::aead;
+
+        let mut header = [7; HEADER];
+        header[..8].copy_from_slice(MAGIC);
+        let input_key = [5; 32];
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &header[8..40]);
+        let prk = salt.extract(&input_key);
+        let info = [DOMAIN];
+        let mut legacy_key = [0; 32];
+        prk.expand(&info, &aead::AES_256_GCM).unwrap().fill(&mut legacy_key).unwrap();
+        let legacy = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &legacy_key).unwrap());
+
+        let plaintext = b"compressed page bytes";
+        let size = ((plaintext.len() + TAG) as u32).to_be_bytes();
+        let index = 9u64;
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&index.to_be_bytes());
+        let binding = Sha256::new().chain_update(6u64.to_be_bytes()).chain_update(b"bucket").chain_update(b"object");
+        let aad = [header.as_slice(), &binding.finalize(), &index.to_be_bytes(), &[0], &size].concat();
+        let mut stored = plaintext.to_vec();
+        legacy
+            .seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad), &mut stored)
+            .unwrap();
+
+        let cipher = FrameKey::new(header, &input_key, "bucket", "object").unwrap();
+        let (nonce, aad) = cipher.frame(index, false, size);
+        let mut sealed = plaintext.to_vec();
+        cipher.key.encrypt_in_place(&nonce, &aad, &mut sealed).unwrap();
+        assert_eq!(sealed, stored);
+        let encoded = [size.as_slice(), &stored].concat();
+        let mut read = Vec::new();
+        assert_eq!(read_frame(&mut encoded.as_slice(), &cipher, index, false, &mut read).unwrap(), plaintext);
+    }
 
     #[test]
     fn the_writer_refuses_empty_images_and_exhausted_frame_counters() {

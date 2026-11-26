@@ -47,7 +47,7 @@ url = "2"
 ring = "0.17"
 # Tokens sealed to a project (lib/whatChanged.ts and lib/whatsTrue.ts seal/unseal): AES-256-GCM, the
 # version krnl-sync uses.
-aes-gcm = "0.11"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 # Compress hosted database backups in bounded frames.
 zstd = { version = "0.13", default-features = false }
 zeroize = "1"

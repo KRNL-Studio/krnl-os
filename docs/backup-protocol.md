@@ -276,10 +276,11 @@ unfinished. Schedule backup daily and on demand and show the last receipt timest
 This section describes `krnl-serve`'s R2 backups. Sections 1–4 describe the device backup
 protocol under `/api/backup/v1/`.
 
-The hosted core holds a SQLite read transaction while it checks integrity and reads pages in
-order. The snapshot preserves the page layout, including the freelist and committed WAL pages.
-It replaces the SQLCipher reserve bytes on
-each page with zeros. SQLCipher regenerates those IVs and MACs when restoring. Plaintext pages
+The hosted core holds a SQLite read transaction while it checks integrity and attachments and reads
+pages in order. It checks the source header against the page size and reserve of a freshly keyed
+restore target. It refuses layouts that target cannot restore. The snapshot preserves the freelist
+and committed WAL pages and replaces the SQLCipher reserve bytes on each page with zeros.
+SQLCipher regenerates those IVs and MACs when restoring. Plaintext pages
 stay in memory, with SQLite's temporary storage set to memory. The backup holds one private,
 compressed and encrypted spool file for the upload.
 
@@ -302,19 +303,24 @@ index, a one-byte footer flag (zero for data and one for the footer), and its fo
 ciphertext length in that order. The object binding is SHA-256 of the eight-byte UTF-8 bucket
 name length, the bucket name bytes, and the full UTF-8 object key bytes. Restore uses the same
 bucket and object key, including the workspace prefix.
+The AES-GCM implementation clears its expanded key on drop. The raw HKDF output is zeroised
+after initialising the cipher.
 
-The `.ok` marker is written after the object store acknowledges the upload and reports the
-expected length. Its `bytes` and `sha256` describe the stored object. v2 also records `format: 2`
-and `databaseBytes`. Older markers have no format or database length and refer to a raw
-SQLCipher `.krnl-db` file. Retention counts marked v1 and v2 objects together.
+The writer streams the uploaded object back through the restore download path and checks its
+length and SHA-256 before writing the `.ok` marker. Markers record `bytes` and `sha256`. v2 also
+records `format: 2` and `databaseBytes`. New markers carry `recoveryChecked: true` after the
+attachment and object checks pass. Retention waits until there are enough such recovery points
+in this workspace's backup directory before deleting older objects. Legacy `.krnl-db` backups
+and early v2 backups remain eligible for restore.
 
 A binary older than PR #456 counts v2 markers towards retention even though it cannot restore
 their objects. Its pruning can remove the last usable v1 backups. Before rolling back, disable
 scheduled backups and keep both formats in place. Use a v2-capable binary for any recovery,
 and resume backups when that version is back in service. [Fly rollback procedure](fly.md#rolling-back-the-image-after-v2-backups-exist).
 
-Restore checks the marker, transport length and digest, then identifies the envelope by its
-header. For v2 it verifies every tag, the decompressed length and digest, and the exact end of
+Restore checks that the local build supports the SQLite pager module before downloading any
+candidate when v2 is eligible. It checks the marker, transport length and digest, then identifies
+the envelope by its header. For v2 it verifies every tag, the decompressed length and digest, and the exact end of
 the object before creating a staged database. It then reads the verified spool again and
 writes pages through SQLCipher into the staged database. Since the copied pages include the
 committed WAL, the staged file starts in rollback-journal mode. Both formats use the same attachment

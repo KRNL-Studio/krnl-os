@@ -187,13 +187,15 @@ of the first deploy (`KRNL_RESTORE=1`). Delete `/secure/move*` once the Fly mach
 
 With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, the core checks for changes every
 hour. It makes a backup if data has changed, on the first tick after a restart, or when the last
-verified backup is at least 24 hours old. It checks a consistent SQLite read transaction, then
-streams its pages through zstd and AES-256-GCM. The private temporary file contains the compressed
-ciphertext. The core uploads it as `<KRNL_S3_PREFIX>/backups/<timestamp>-<random>.krnl-db.zenc`
-and checks the uploaded size before writing the `.ok` marker.
+verified backup is at least 24 hours old. It checks integrity and attachment availability in one
+SQLite read transaction, then streams its pages through zstd and AES-256-GCM. The private temporary
+file contains the compressed ciphertext. The core uploads it as
+`<KRNL_S3_PREFIX>/backups/<timestamp>-<random>.krnl-db.zenc`
+and reads it back to check the size and SHA-256 before writing the `.ok` marker.
 
-Legacy `.krnl-db` backups remain restorable. The newest 24 marked backups across both formats
-are kept (`KRNL_BACKUP_RETAIN`). A file deleted in the app keeps its object in R2 for as long
+Legacy `.krnl-db` backups remain eligible for restore. Pruning waits for 24 checked recovery
+points with `recoveryChecked: true` (`KRNL_BACKUP_RETAIN`) before deleting earlier backups.
+A file deleted in the app keeps its object in R2 for as long
 as a kept backup still names it. Keep the original bucket and workspace prefix for a v2
 restore. The backup authenticates its object key, including that prefix. See the
 [hosted database backup format](backup-protocol.md#5-hosted-database-backups).
