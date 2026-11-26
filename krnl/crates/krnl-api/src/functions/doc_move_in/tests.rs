@@ -10,7 +10,7 @@ use krnl_docs::pm::transform::Transform;
 use krnl_store::rusqlite::params;
 use serde_json::{json, Value};
 
-use super::{check_rows, doc_content, get_steps, live_document, move_in, DELTAS, SNAPSHOTS};
+use super::{check_rows, doc_content, get_steps, live_document, move_in, move_in_page, DELTAS, SNAPSHOTS};
 use crate::functions::now_ms;
 use crate::functions::world::World;
 
@@ -41,6 +41,52 @@ fn imported(w: &World, table: &str, doc: Value) {
 
 fn snapshot(w: &World, page: &str, version: i64, content: &str) {
     imported(w, SNAPSHOTS, json!({ "id": page, "version": version, "content": content }));
+}
+
+#[test]
+fn moving_one_page_does_not_scan_other_pages_editor_rows() {
+    use krnl_store::rusqlite::ffi::sqlite3_progress_handler;
+    use std::cell::Cell;
+    use std::ffi::{c_int, c_void};
+
+    thread_local! { static HUNDREDS_OF_STEPS: Cell<u32> = const { Cell::new(0) }; }
+    unsafe extern "C" fn count_steps(_: *mut c_void) -> c_int {
+        HUNDREDS_OF_STEPS.with(|count| count.set(count.get() + 1));
+        0
+    }
+
+    let w = World::new("doc-move-in-index");
+    let id = page(&w);
+    let original = content("Imported");
+    snapshot(&w, &id, 1, &original);
+    let edit = insertion(3, "New ");
+    delta(&w, &id, 2, std::slice::from_ref(&edit), json!("test"));
+    w.app
+        .store
+        .write(|t| {
+            t.conn().execute(
+                "with recursive filler(n) as (select 1 union all select n + 1 from filler where n < 2000)
+                 insert into importedRows (id, tbl, created, doc, workspaceId)
+                 select tbl || n, tbl, n, json_object('id', 'other-' || n), ?3
+                 from filler cross join (select ?1 as tbl union all select ?2)",
+                params![SNAPSHOTS, DELTAS, w.ws],
+            )?;
+            HUNDREDS_OF_STEPS.set(0);
+            // The writer owns the connection here and the callback uses only thread-local state.
+            let conn = unsafe { t.conn().handle() };
+            unsafe { sqlite3_progress_handler(conn, 100, Some(count_steps), std::ptr::null_mut()) };
+            let moved = move_in_page(t, &id);
+            unsafe { sqlite3_progress_handler(conn, 0, None, std::ptr::null_mut()) };
+            Ok(moved?)
+        })
+        .unwrap();
+
+    let (moved, version) = live(&w, &id);
+    assert_eq!(moved.to_json_string(), apply(&original, &[edit]).to_json_string());
+    assert_eq!(version, 2);
+    assert!(held(&w, &id).is_empty());
+    let steps = HUNDREDS_OF_STEPS.get() * 100;
+    assert!(steps < 10_000, "moving one page took at least {steps} SQLite VM steps");
 }
 
 fn delta(w: &World, page: &str, version: i64, steps: &[String], client_id: Value) {
