@@ -12,6 +12,9 @@ on:
       - '.github/workflows/hub-ci.yml'
       - '.github/workflows/uptime.yml'
       - '!**/*.md'
+      - 'hub/src/pages/legal/*.md'
+      - 'SECURITY.md'
+      - 'docs/self-hosting.md'
   schedule:
     - cron: '47 18 * * *'
   workflow_dispatch:

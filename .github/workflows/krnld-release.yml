@@ -30,6 +30,7 @@ on:
       - 'krnl/tools/krnld-archive.mjs'
       - 'krnl/tools/krnld-assets.mjs'
       - 'krnl/tools/release-assets.mjs'
+      - 'krnl/tools/release-files-test.sh'
       - 'krnl/tools/release-signature.mjs'
       - 'krnl/tools/release-publish.sh'
       - '!krnl/crates/krnld/**/tests/**'
@@ -164,7 +165,7 @@ jobs:
           # This target's archive alone, by its name: nothing else the build left there.
           path: ${{ runner.temp }}/out/krnld-${{ steps.version.outputs.version }}-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
-          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
+          retention-days: 1
 
       - name: Remove Mac build output
         if: always() && runner.os == 'macOS'

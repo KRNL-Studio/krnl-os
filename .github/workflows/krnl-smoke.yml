@@ -1,7 +1,7 @@
 name: Desktop smoke
 
 # Launches the desktop app on the real UI, waits for its first answer, writes, restarts it and reads
-# the writes back (krnl/tools/smoke.mjs). PRs run it on core changes. Main also runs it on UI changes.
+# the writes back (krnl/tools/smoke.mjs). PRs run it on core and desktop bundle changes.
 on:
   pull_request:
     # labeled: adding the "mac smoke" label runs the Mac job. A label event runs nothing else, and no
@@ -9,8 +9,22 @@ on:
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
-      - '!krnl/**/*.md'
+      - 'hub/desktop/**'
+      - 'hub/src/**'
+      - 'hub/shared/**'
+      - 'hub/public/**'
+      - 'hub/convex/_generated/**'
+      - 'hub/index.html'
+      - 'hub/package.json'
+      - 'hub/package-lock.json'
+      - 'hub/tsconfig*.json'
+      - 'hub/vite.desktop.config.ts'
+      - 'hub/vite.config.ts'
+      - 'hub/server/vite.ts'
+      - 'hub/server/devmodeBundle.ts'
       - '.github/workflows/krnl-smoke.yml'
+      - '!**/*.md'
+      - 'hub/src/pages/legal/*.md'
   push:
     branches: [main]
     paths:

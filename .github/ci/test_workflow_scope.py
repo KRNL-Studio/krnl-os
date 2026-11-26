@@ -9,7 +9,8 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 DESKTOP = "krnl-release"
 RUNNER = "krnld-release"
 HUB = "hub-ci"
-CORE_WORKFLOWS = {"krnl-ci", "krnl-smoke"}
+SMOKE = "krnl-smoke"
+CORE_WORKFLOWS = {"krnl-ci", SMOKE}
 SCOPED = [HUB, *sorted(CORE_WORKFLOWS), DESKTOP, RUNNER]
 WILDCARDS = {"**/": r"(?:.*/)?", "**": r".*", "*": r"[^/]*"}
 
@@ -34,19 +35,33 @@ class WorkflowScopeTests(unittest.TestCase):
     def test_pr_paths(self):
         filters = {name: read_workflow(name)["on"]["pull_request"]["paths"] for name in SCOPED}
         for path, expected in {
-            "hub/src/App.tsx": {HUB},
+            "hub/src/app/App.tsx": {HUB, SMOKE},
+            "hub/desktop/authkit.tsx": {HUB, SMOKE},
+            "hub/shared/legal.ts": {HUB, SMOKE},
+            "hub/public/theme-init.js": {HUB, SMOKE},
+            "hub/convex/_generated/api.js": {HUB, SMOKE},
             "hub/convex/schema.ts": {HUB},
-            "hub/vite.desktop.config.ts": {HUB, DESKTOP},
+            "hub/vite.desktop.config.ts": {HUB, DESKTOP, SMOKE},
+            "hub/vite.config.ts": {HUB, SMOKE},
+            "hub/server/devmodeBundle.ts": {HUB, SMOKE},
+            "hub/index.html": {HUB, SMOKE},
+            "hub/package-lock.json": {HUB, SMOKE},
+            "hub/tsconfig.app.json": {HUB, SMOKE},
+            "hub/src/pages/legal/privacy.md": {HUB, SMOKE},
             "krnl/crates/krnl-mcp/src/tools.json": CORE_WORKFLOWS,
             "krnl/crates/krnl-desktop/tauri.conf.json": CORE_WORKFLOWS | {DESKTOP},
             "krnl/crates/krnl-desktop/src/main.rs": CORE_WORKFLOWS | {DESKTOP},
             "krnl/crates/krnl-desktop/src/remote_homes/tests.rs": CORE_WORKFLOWS,
             "krnl/crates/krnld/src/main.rs": CORE_WORKFLOWS | {RUNNER},
             "krnl/crates/krnld/tests/update.rs": CORE_WORKFLOWS,
-            "krnl/tools/update-test.sh": CORE_WORKFLOWS,
+            "krnl/tools/update-test.sh": CORE_WORKFLOWS | {DESKTOP},
+            "krnl/tools/verify-linux-deletion-packages.sh": CORE_WORKFLOWS | {DESKTOP},
+            "krnl/tools/smoke.mjs": CORE_WORKFLOWS | {DESKTOP},
+            "krnl/tools/release-files-test.sh": CORE_WORKFLOWS | {RUNNER},
             "krnl/Cargo.lock": CORE_WORKFLOWS | {DESKTOP, RUNNER},
             "docs/release-notes/0.1.0.md": set(),
-            "docs/self-hosting.md": set(),
+            "docs/self-hosting.md": {HUB},
+            "SECURITY.md": {HUB},
             "hub/AGENTS.md": set(),
             "krnl/README.md": set(),
             ".github/workflows/krnl-release.yml": {DESKTOP},
