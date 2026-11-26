@@ -178,6 +178,7 @@ impl Profile {
     /// root, which the app keeps in the OS keychain through krnl-keys; `store` is the app database
     /// this device's changes are read from and applied to.
     pub fn open(dir: &Path, root: DeviceRoot, store: Store) -> Result<Profile> {
+        store.require_sync_writer()?;
         std::fs::create_dir_all(dir)?;
         let device = DeviceKeys::from_root(root);
         let db = Arc::new(SyncDb::open(&dir.join("sync.db"), &device.sync_database_key())?);
@@ -2653,6 +2654,19 @@ mod v2_tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.dir).unwrap();
         }
+    }
+
+    #[test]
+    fn an_incomplete_workspace_refuses_a_sync_profile_before_creating_its_db() {
+        let disk = Disk::new();
+        std::fs::create_dir_all(&disk.dir).unwrap();
+        let path = disk.dir.join("app.db");
+        let peer = disk.dir.join("refused-peer");
+        let store = Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &disk.key).unwrap();
+        store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+        let error = Profile::open(&peer, DeviceRoot::from_bytes(*disk.root), store).err().unwrap();
+        assert!(error.to_string().contains("legacy journal is incomplete"), "{error:#}");
+        assert!(!peer.exists());
     }
 
     #[test]

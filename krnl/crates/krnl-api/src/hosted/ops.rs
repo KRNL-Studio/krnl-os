@@ -1,6 +1,8 @@
 //! Fill legacy history after bind. Prune and compact under the offline database lock.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(test)]
+use std::fs;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,56 +17,103 @@ impl App {
     pub fn start_legacy_history_backfill(self: &Arc<Self>) {
         let app = self.clone();
         self.shutdown.track(tokio::spawn(async move {
-            let start = Instant::now();
-            let mut batches = 0;
-            while !app.shutdown.is_set() {
+            if let Err(err) = run_backfill(&app.shutdown, || {
                 let worker = app.clone();
-                let result = tokio::task::spawn_blocking(move || -> Result<Option<bool>> {
-                    let _work = worker.shutdown.blocking_work();
-                    let Some(_permit) = worker.shutdown.write_permit() else { return Ok(Some(false)) };
-                    let _transition = worker.fence.transition.lock().unwrap_or_else(|e| e.into_inner());
-                    if !worker.store.legacy_history_pending()? {
-                        return Ok(Some(false));
-                    }
-                    if worker.read_only() {
-                        return Ok(None);
-                    }
-                    worker.store.backfill_legacy_history_batch().map(Some)
-                })
-                .await;
-                match result {
-                    Ok(Ok(Some(true))) => {
-                        batches += 1;
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(Ok(Some(false))) => {
-                        if batches != 0 && !app.shutdown.is_set() {
-                            tracing::info!(
-                                batches,
-                                elapsed_ms = start.elapsed().as_millis(),
-                                "legacy history backfill complete"
-                            );
-                        }
-                        break;
-                    }
-                    Ok(Ok(None)) => tokio::select! {
-                        () = app.shutdown.signaled() => break,
-                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                    },
-                    other => {
-                        tracing::error!("could not backfill legacy history: {other:?}");
-                        break;
-                    }
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let _work = worker.shutdown.blocking_work();
+                        let Some(_permit) = worker.shutdown.write_permit() else { return Ok(Some(false)) };
+                        let _transition = worker.fence.transition.lock().unwrap_or_else(|e| e.into_inner());
+                        backfill_chunk(&worker.store, worker.read_only())
+                    })
+                    .await?
                 }
+            })
+            .await
+            {
+                tracing::error!("could not backfill legacy history: {err:#}");
             }
         }));
     }
 }
 
+fn backfill_chunk(store: &Store, read_only: bool) -> Result<Option<bool>> {
+    if !store.legacy_history_pending()? {
+        return Ok(Some(false));
+    }
+    if read_only {
+        return Ok(None);
+    }
+    // The pending check's read transaction has ended. Pause while a copy pins the WAL.
+    let Some(_copy_guard) = snapshot::try_copy_lock(store.path(), true)? else { return Ok(None) };
+    store.backfill_legacy_history_batch().map(Some)
+}
+
+async fn run_backfill<Fut: std::future::Future<Output = Result<Option<bool>>> + Send>(
+    shutdown: &crate::shutdown::Shutdown,
+    mut next: impl FnMut() -> Fut,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut batches = 0;
+    let initial = Duration::from_secs(1);
+    let mut retry = initial;
+    while !shutdown.is_set() {
+        let wait = match next().await {
+            Ok(Some(true)) => {
+                batches += 1;
+                retry = initial;
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Ok(Some(false)) => {
+                if batches != 0 && !shutdown.is_set() {
+                    tracing::info!(
+                        batches,
+                        elapsed_ms = start.elapsed().as_millis(),
+                        "legacy history backfill complete"
+                    );
+                }
+                break;
+            }
+            Ok(None) => initial,
+            Err(err) if temporary_storage_error(&err) => {
+                let wait = retry;
+                retry = (retry * 2).min(Duration::from_secs(30));
+                tracing::warn!(seconds = wait.as_secs(), "retrying legacy history backfill: {err:#}");
+                wait
+            }
+            Err(err) => return Err(err),
+        };
+        tokio::select! {
+            () = shutdown.signaled() => break,
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+    Ok(())
+}
+
+fn temporary_storage_error(err: &anyhow::Error) -> bool {
+    use krnl_store::rusqlite::{Error, ErrorCode};
+    use std::io::{Error as IoError, ErrorKind};
+
+    err.chain().any(|err| {
+        matches!(
+            err.downcast_ref::<Error>(),
+            Some(Error::SqliteFailure(code, _))
+                if matches!(code.code, ErrorCode::DiskFull | ErrorCode::SystemIoFailure | ErrorCode::CannotOpen
+                    | ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        ) || err.downcast_ref::<IoError>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::StorageFull | ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+            )
+        })
+    })
+}
+
 /// Both offline commands use the same lock and check the original and resolved marker names.
 fn lock_offline(db: &Path) -> Result<(PathBuf, DbLock, File)> {
     let lock = DbLock::take(db)?;
-    lock.check_interrupted()?;
     let resolved = lock.path().to_owned();
     ensure!(
         !super::fence_path(db).try_exists()? && !super::fence_path(&resolved).try_exists()?,
@@ -79,6 +128,8 @@ fn lock_offline(db: &Path) -> Result<(PathBuf, DbLock, File)> {
 pub fn prune_workspace_ops(db: &Path, key: &[u8; 32], confirm_single_writer: bool) -> Result<u64> {
     ensure!(confirm_single_writer, "prune-ops requires --confirm-single-writer");
     let (db, lock, _copies) = lock_offline(db)?;
+    lock.check_interrupted()?;
+    krnl_store::require_single_database_link(&db)?;
     let store = Store::open_locked(lock, &db, key)?;
     let mut deleted = 0;
     loop {
@@ -96,22 +147,20 @@ pub fn prune_workspace_ops(db: &Path, key: &[u8; 32], confirm_single_writer: boo
 
 /// Repack a stopped workspace. Keep temporary SQLite data in memory for SQLCipher.
 pub fn vacuum_workspace(db: &Path, key: &[u8; 32]) -> Result<(u64, u64)> {
-    let (db, lock, _copies) = lock_offline(db)?;
+    let requested = db;
+    let (db, mut lock, _copies) = lock_offline(db)?;
+    if requested != db {
+        snapshot::check_interrupted(requested)?;
+    }
+    let mut stage = snapshot::compaction::Stage::take(&db, &mut lock, key)?;
     let dir = db.parent().context("the database has no parent directory")?;
     let conn = snapshot::open_keyed(&db, key, snapshot::read_write())?;
     conn.execute_batch("pragma synchronous = FULL; pragma main.cache_size = -8192; pragma temp_store = memory;")?;
     snapshot::checkpoint_checked(&conn)?;
     let before = db.metadata()?.len();
 
-    let stage = CompactionStage::take(&db)?;
-    let staged = &stage.file;
-    // A link costs no additional data blocks. Otherwise the install needs room for a copy.
-    let rollback = if fs::hard_link(&db, staged).is_ok() {
-        fs::remove_file(staged)?;
-        0
-    } else {
-        before
-    };
+    let use_link = stage.can_link()?;
+    let rollback = if use_link { 0 } else { before };
     let page_count: u64 = conn.query_row("pragma page_count", [], |row| row.get(0))?;
     let free_pages: u64 = conn.query_row("pragma freelist_count", [], |row| row.get(0))?;
     // SQLCipher returns its page size as text.
@@ -126,83 +175,12 @@ pub fn vacuum_workspace(db: &Path, key: &[u8; 32]) -> Result<(u64, u64)> {
     file.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-    drop(file.open(staged)?);
-    let placed = (|| -> Result<u64> {
-        conn.execute("vacuum into ?1", [staged.to_str().context("the staged path is not UTF-8")?])?;
-        drop(conn);
-        File::open(staged)?.sync_all()?;
-        let installed = snapshot::install_compacted(&db, staged, key)?;
-        let _lock = match installed.open(lock, key, true) {
-            Ok(store) => store.into_lock(),
-            Err((_lock, err)) => {
-                installed.roll_back();
-                return Err(err.context("the compacted file could not be opened as a workspace and was rolled back"));
-            }
-        };
-        if let Some(old) = installed.commit()? {
-            fs::remove_file(&old).with_context(|| format!("removing {}", old.display()))?;
-            snapshot::sync_dir(dir)?;
-        }
-        Ok(db.metadata()?.len())
-    })();
-    Ok((before, placed?))
-}
-
-/// A workspace-specific staging directory. Only a directory this command owns may be reaped.
-struct CompactionStage {
-    dir: PathBuf,
-    owner: PathBuf,
-    file: PathBuf,
-}
-
-impl CompactionStage {
-    fn take(db: &Path) -> Result<Self> {
-        let dir = snapshot::sibling(db, ".krnl-compacting");
-        let owner = dir.join("krnl-os-vacuum-v1");
-        let file = dir.join("workspace.db");
-        #[cfg(unix)]
-        let created = std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&dir);
-        #[cfg(not(unix))]
-        let created = fs::create_dir(&dir);
-        match created {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                ensure!(dir.symlink_metadata()?.is_dir(), "{} is not a compaction directory", dir.display());
-            }
-            Err(e) => return Err(e.into()),
-        }
-        if owner.try_exists()? {
-            ensure!(
-                owner.symlink_metadata()?.is_dir() && fs::read_dir(&owner)?.next().is_none(),
-                "{} is not a compaction directory",
-                dir.display()
-            );
-        } else {
-            // A process may have stopped immediately after making the empty directory.
-            ensure!(fs::read_dir(&dir)?.next().is_none(), "{} is not an empty compaction directory", dir.display());
-            fs::create_dir(&owner)?;
-            snapshot::sync_dir(&dir)?;
-            snapshot::sync_dir(db.parent().context("the database has no parent directory")?)?;
-        }
-        let stage = Self { dir, owner, file };
-        for suffix in ["", "-wal", "-journal", "-shm"] {
-            snapshot::remove_if_there(&snapshot::sibling(&stage.file, suffix))?;
-        }
-        Ok(stage)
-    }
-}
-
-impl Drop for CompactionStage {
-    fn drop(&mut self) {
-        snapshot::remove_with_sidecars(&self.file);
-        // Leave the marker in place if the staged file or a SQLite sidecar could not be removed.
-        if fs::read_dir(&self.dir)
-            .is_ok_and(|mut entries| entries.all(|entry| entry.is_ok_and(|entry| entry.path() == self.owner)))
-            && fs::remove_dir(&self.owner).is_ok()
-        {
-            fs::remove_dir(&self.dir).ok();
-        }
-    }
+    drop(file.open(stage.path())?);
+    conn.execute("vacuum into ?1", [stage.path().to_str().context("the staged path is not UTF-8")?])?;
+    drop(conn);
+    stage.install(&mut lock, key, use_link)?;
+    let _lock = stage.finish(lock, key)?;
+    Ok((before, db.metadata()?.len()))
 }
 
 #[cfg(test)]
@@ -339,5 +317,146 @@ mod tests {
         fs::write(&other, b"other workspace").unwrap();
         assert!(vacuum_workspace(&db, &key).is_err());
         assert_eq!(fs::read(&other).unwrap(), b"other workspace");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn offline_maintenance_cannot_open_an_inode_held_through_a_hard_link() {
+        let dir = test_dir("vacuum-hardlink-");
+        let db = dir.path().join("workspace.db");
+        let alias = dir.path().join("alias.db");
+        let key = [6; 32];
+        drop(Store::open(&db, &key).unwrap());
+        fs::hard_link(&db, &alias).unwrap();
+        let writer = Store::open(&alias, &key).unwrap();
+        for error in [vacuum_workspace(&db, &key).unwrap_err(), prune_workspace_ops(&db, &key, true).unwrap_err()] {
+            assert!(error.to_string().contains(krnl_store::ALREADY_OPEN), "{error:#}");
+        }
+        let copy = dir.path().join("copy.db");
+        assert!(snapshot::vacuum_into(&db, &key, &copy).unwrap_err().to_string().contains("multiple hard links"));
+        assert!(compaction_child_process(&db, "busy").success());
+        writer.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
+        drop(writer);
+        for error in [vacuum_workspace(&db, &key).unwrap_err(), prune_workspace_ops(&db, &key, true).unwrap_err()] {
+            assert!(error.to_string().contains("multiple hard links"), "{error:#}");
+        }
+        assert!(krnl_store::DatabaseFileId::read(&db).unwrap() == krnl_store::DatabaseFileId::read(&alias).unwrap());
+    }
+
+    #[test]
+    fn compaction_child() {
+        let Some(path) = std::env::var_os("KRNL_TEST_COMPACTION_CHILD_DB") else { return };
+        let result = vacuum_workspace(Path::new(&path), &[6; 32]);
+        if snapshot::compaction::cut_is("busy") {
+            assert!(result.unwrap_err().to_string().contains(krnl_store::ALREADY_OPEN));
+        } else if snapshot::compaction::cut_is("rename-error") {
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains("injected disk space error before rename"), "{error:#}");
+        } else {
+            panic!("child passed the requested point: {result:?}");
+        }
+    }
+
+    #[test]
+    fn vacuum_recovers_after_process_death_during_publication_and_rollback() {
+        for point in [
+            "copy-in-progress",
+            "rollback-temporary",
+            "rollback-durable",
+            "marker-published",
+            "marker-durable",
+            "replacement-named",
+            "replacement-durable",
+            "rollback-named",
+            "rollback-rename",
+            "marker-unlinked",
+        ] {
+            let dir = test_dir("vacuum-crash-");
+            let db = dir.path().join("workspace.db");
+            let key = [6; 32];
+            let store = Store::open(&db, &key).unwrap();
+            let id = store.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
+            drop(store);
+            let status = compaction_child_process(&db, point);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(status.signal(), Some(nix::libc::SIGKILL), "{point}: {status}");
+            }
+            #[cfg(not(unix))]
+            assert_eq!(status.code(), Some(77), "{point}: {status}");
+            vacuum_workspace(&db, &key).unwrap_or_else(|err| panic!("{point}: {err:#}"));
+            assert!(!snapshot::import_sentinel(&db).exists(), "{point}");
+            assert!(!snapshot::sibling(&db, ".krnl-compacting").exists(), "{point}");
+            let store = Store::open(&db, &key).unwrap();
+            assert!(store.read(|r| r.get(krnl_core::Table::Issues, &id)).unwrap().is_some(), "{point}");
+        }
+    }
+
+    fn compaction_child_process(db: &Path, point: &str) -> std::process::ExitStatus {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hosted::ops::tests::compaction_child", "--nocapture"])
+            .env("KRNL_TEST_COMPACTION_CHILD_DB", db)
+            .env("KRNL_TEST_COMPACTION_CUT", point)
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn vacuum_keeps_the_original_inode_on_a_linkless_rename_error() {
+        let dir = test_dir("vacuum-space-");
+        let db = dir.path().join("workspace.db");
+        let key = [6; 32];
+        drop(Store::open(&db, &key).unwrap());
+        let before = fs::read(&db).unwrap();
+        let identity = krnl_store::DatabaseFileId::read(&db).unwrap();
+        assert!(compaction_child_process(&db, "rename-error").success());
+        assert!(identity == krnl_store::DatabaseFileId::read(&db).unwrap());
+        assert_eq!(fs::read(&db).unwrap(), before);
+        assert!(!snapshot::import_sentinel(&db).exists());
+        assert!(!snapshot::sibling(&db, ".krnl-compacting").exists());
+        drop(Store::open(&db, &key).unwrap());
+    }
+
+    #[test]
+    fn backfill_releases_read_transactions_and_waits_for_snapshot_copies() {
+        let dir = test_dir("hosted-backfill-copy-");
+        let db = dir.path().join("workspace.db");
+        let key = [6; 32];
+        let store = Store::open_with_legacy_ops(&db, &key).unwrap();
+        store.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
+        drop(store);
+        let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key).unwrap();
+        let copy = snapshot::copy_lock(&db, false).unwrap();
+        assert!(store.legacy_history_pending().unwrap());
+        assert_eq!(backfill_chunk(&store, false).unwrap(), None);
+        assert!(store.legacy_history_pending().unwrap());
+        drop(copy);
+        assert_eq!(backfill_chunk(&store, false).unwrap(), Some(true));
+        // The next owner can copy, and a checkpoint can truncate the WAL while the worker is idle.
+        let _copy = snapshot::copy_lock(&db, false).unwrap();
+        let conn = snapshot::open_keyed(&db, &key, snapshot::read_write()).unwrap();
+        snapshot::checkpoint_checked(&conn).unwrap();
+        assert_eq!(backfill_chunk(&store, false).unwrap(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn backfill_retries_a_transient_sqlite_disk_full_error() {
+        let shutdown = crate::shutdown::Shutdown::default();
+        let mut attempts = 0;
+        run_backfill(&shutdown, || {
+            attempts += 1;
+            use krnl_store::rusqlite::{ffi, Error};
+            let attempt = attempts;
+            async move {
+                match attempt {
+                    1 => Err(Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_FULL), None).into()),
+                    2 => Ok(Some(true)),
+                    _ => Ok(Some(false)),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 3);
     }
 }

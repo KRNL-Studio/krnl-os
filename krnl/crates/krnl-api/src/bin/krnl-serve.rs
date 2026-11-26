@@ -842,7 +842,7 @@ mod tests {
         }
         std::fs::remove_file(marker).unwrap();
         maintenance(&command(db_arg), true).unwrap();
-        assert!(Store::open(&db, &key).unwrap().ops_since(0, 10).unwrap().0.is_empty());
+        assert!(Store::open(&db, &key).unwrap().retained_ops_for_test(0, 10).unwrap().0.is_empty());
     }
 
     #[test]

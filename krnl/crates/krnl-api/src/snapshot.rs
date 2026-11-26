@@ -392,6 +392,7 @@ pub(crate) fn vacuum_into(db: &Path, key: &[u8; 32], into: &Path) -> Result<()> 
     let _copy_lock = copy_lock(&resolved, false)?;
     check_interrupted(db)?;
     check_interrupted(&resolved)?;
+    krnl_store::require_single_database_link(&resolved)?;
     let conn = open_keyed(&resolved, key, read_write())?;
     let target = into.to_str().context("the snapshot path is not UTF-8")?;
     conn.execute("vacuum into ?1", [target]).context("VACUUM INTO")?;
@@ -400,12 +401,17 @@ pub(crate) fn vacuum_into(db: &Path, key: &[u8; 32], into: &Path) -> Result<()> 
 
 /// Serialise offline maintenance with the read transaction that makes a snapshot copy.
 pub(crate) fn copy_lock(db: &Path, exclusive: bool) -> Result<fs::File> {
+    try_copy_lock(db, exclusive)?
+        .with_context(|| format!("a snapshot copy or offline maintenance is using {}", db.display()))
+}
+
+pub(crate) fn try_copy_lock(db: &Path, exclusive: bool) -> Result<Option<fs::File>> {
     let path = sibling(db, ".krnl-copy-lock");
     let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
     let locked = if exclusive { file.try_lock() } else { file.try_lock_shared() };
     match locked {
-        Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => bail!("a snapshot copy or offline maintenance is using {}", db.display()),
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(err)) => Err(err).with_context(|| format!("locking {}", path.display())),
     }
 }
@@ -1165,8 +1171,14 @@ fn restore_copy(db: &Path, kept: &Path) -> Result<()> {
 /// while it stays in place; then `staged` is renamed over it and checked. Any failure after the copy
 /// exists puts it back. The caller opens the result, then commits or rolls back.
 pub(crate) fn install(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -> Result<Installed> {
-    install_inner(db, staged, key, replace, false)
+    check_interrupted(db)?;
+    if replace {
+        krnl_store::require_single_database_link(db)?;
+    }
+    install_inner(db, staged, key, replace)
 }
+
+pub(crate) mod compaction;
 
 pub(crate) fn check_compaction_space(dir: &Path, additional: u64, free: Option<u64>) -> Result<()> {
     if let Some(free) = free {
@@ -1176,20 +1188,9 @@ pub(crate) fn check_compaction_space(dir: &Path, additional: u64, free: Option<u
     Ok(())
 }
 
-pub(crate) fn install_compacted(db: &Path, staged: &Path, key: &[u8; 32]) -> Result<Installed> {
-    install_inner(db, staged, key, true, true)
-}
-
-fn install_inner(db: &Path, staged: &Path, key: &[u8; 32], replace: bool, compacted: bool) -> Result<Installed> {
-    check_interrupted(db)?;
+fn install_inner(db: &Path, staged: &Path, key: &[u8; 32], replace: bool) -> Result<Installed> {
     let dir = dir_of(db);
-    let want = if compacted {
-        let checked = check(staged, key)?;
-        check_compaction_space(&dir, 0, available_bytes(&dir))?;
-        checked.sha256
-    } else {
-        file_sha256(staged)?.1
-    };
+    let want = file_sha256(staged)?.1;
     if !replace {
         let placed = (|| {
             for suffix in ["-wal", "-shm", "-journal"] {
@@ -1223,9 +1224,6 @@ fn install_inner(db: &Path, staged: &Path, key: &[u8; 32], replace: bool, compac
     // The rollback copy, made while the database stays where it is: a second name for the same file (a
     // rename over the database leaves that file as it was), or a copy where links cannot be made.
     if fs::hard_link(db, &kept).is_err() {
-        if compacted {
-            check_compaction_space(&dir, db.metadata()?.len(), available_bytes(&dir))?;
-        }
         let copied = fs::copy(db, &kept).map(drop).map_err(anyhow::Error::from).and_then(|()| fsync_file(&kept));
         if let Err(e) = copied {
             remove_if_there(&kept).ok();
@@ -1246,29 +1244,14 @@ fn install_inner(db: &Path, staged: &Path, key: &[u8; 32], replace: bool, compac
         if tests::FAIL_INSTALL_RENAME.with(|f| f.replace(false)) {
             bail!("the rename into place failed (test)");
         }
-        // The WAL was emptied by the checkpoint: its files go, and nothing else may be beside it.
-        let wal = sibling(db, "-wal");
-        if let Ok(meta) = fs::metadata(&wal) {
-            ensure!(meta.len() == 0, "{} still has frames in its WAL", db.display());
-            remove_if_there(&wal)?;
-        }
-        remove_if_there(&sibling(db, "-shm"))?;
-        ensure!(!sibling(db, "-journal").exists(), "{} has a -journal file left beside it", db.display());
-        // One atomic rename: the database is the old one or the new one, never missing.
-        fs::rename(staged, db).with_context(|| format!("naming {}", db.display()))?;
-        sync_dir(&dir)?;
-        if compacted {
-            sync_dir(&dir_of(staged))?;
-        }
+        name_replacement(db, staged)?;
         #[cfg(test)]
         if tests::FAIL_INSTALL_CHECK.with(|f| f.replace(false)) {
             bail!("the installed database failed its check (test)");
         }
         let (_, got) = file_sha256(db)?;
         ensure!(got == want, "the installed database differs from the one checked");
-        if !compacted {
-            check(db, key)?;
-        }
+        check(db, key)?;
         Ok(())
     })();
     if let Err(e) = placed {
@@ -1276,6 +1259,25 @@ fn install_inner(db: &Path, staged: &Path, key: &[u8; 32], replace: bool, compac
         return Err(e.context("the import was rolled back: the database there before is in place again"));
     }
     Ok(installed)
+}
+
+/// Publish a replacement after the original's WAL has been checkpointed and closed.
+fn name_replacement(db: &Path, staged: &Path) -> Result<()> {
+    let wal = sibling(db, "-wal");
+    if let Ok(meta) = fs::metadata(&wal) {
+        ensure!(meta.len() == 0, "{} still has frames in its WAL", db.display());
+        remove_if_there(&wal)?;
+    }
+    remove_if_there(&sibling(db, "-shm"))?;
+    ensure!(!sibling(db, "-journal").exists(), "{} has a -journal file left beside it", db.display());
+    fs::rename(staged, db).with_context(|| format!("naming {}", db.display()))?;
+    #[cfg(test)]
+    compaction::cut("replacement-named");
+    sync_dir(&dir_of(db))?;
+    if dir_of(staged) != dir_of(db) {
+        sync_dir(&dir_of(staged))?;
+    }
+    Ok(())
 }
 
 /// Put the snapshot `input` in place as the database at `db`, encrypted with `key` (the module's

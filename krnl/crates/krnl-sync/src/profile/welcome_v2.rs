@@ -172,6 +172,7 @@ impl<'a> WelcomeOnboarding<'a> {
         local: LocalWorkspace<'_>,
         confirm_enrollment: impl FnOnce(&State) -> Result<()>,
     ) -> Result<Onboarding> {
+        self.store.require_sync_writer()?;
         ensure!(welcome.workspace == workspace, "welcome names another workspace");
         if let Some(existing) = self.db.kv_get("workspace")? {
             ensure!(
@@ -388,6 +389,7 @@ impl<'a> WelcomeOnboarding<'a> {
 
 /// Reject mixing historical workspaces, including one whose row is now deleted.
 fn check_workspace(read: &Read<'_>, own: Option<&str>) -> Result<()> {
+    read.require_complete_journal()?;
     let other = read
         .conn()
         .query_row(

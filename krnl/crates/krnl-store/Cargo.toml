@@ -22,6 +22,9 @@ rand.workspace = true
 tracing.workspace = true
 tempfile = { version = "3", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }
+
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["backup"] }
 tempfile = "3"

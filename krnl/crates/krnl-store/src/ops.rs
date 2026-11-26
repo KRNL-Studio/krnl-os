@@ -266,6 +266,7 @@ impl Read<'_> {
     /// Admitted history ordered by local sequence, including operations waiting for a creation.
     /// The caller can use transport receipts to filter it before replaying.
     pub fn accepted_operations_v2(&self, row: &TypedRowId) -> Result<Vec<AcceptedV2Operation>> {
+        self.require_complete_journal()?;
         let mut stmt = self.conn().prepare_cached(
             "select seq, op_id, transaction_id from sync_journal_v2 where tbl = ?1 and id = ?2 order by seq",
         )?;
@@ -586,6 +587,7 @@ impl Write<'_> {
     }
 
     fn apply_v2_mutation(&self, mutation: &RowMutation, seed: bool) -> Result<V2Apply> {
+        self.require_sync_writer()?;
         self.ensure_baseline_writable_v2()?;
         self.sync_atomic(|| {
             self.install_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)?;
@@ -820,8 +822,7 @@ impl<'c> Write<'c> {
     /// Apply changes from another device. Returns how many changed a row here.
     pub fn apply(&self, ops: &[Op]) -> Result<usize> {
         if !ops.is_empty() {
-            anyhow::ensure!(self.records_legacy_ops(), "applying legacy changes needs a complete sync log");
-            ensure_complete_legacy_history(self.conn())?;
+            self.require_sync_writer()?;
             self.ensure_baseline_writable_v2()?;
         }
         let mut changed = 0;
@@ -973,34 +974,45 @@ impl Store {
     /// This device's changes after `seq` in its log, oldest first, and the last seq returned.
     pub fn ops_since(&self, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)> {
         self.read(|r| {
-            let mut stmt = r.conn().prepare_cached(
-                "select seq, hlc, tbl, id, field, value from ops where seq > ?1 order by seq limit ?2",
-            )?;
-            let mut last = seq;
-            let ops = stmt
-                .query_map(rusqlite::params![seq, limit as i64], |row| {
-                    let value: Option<String> = row.get(5)?;
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        Op {
-                            hlc: row.get(1)?,
-                            table: row.get(2)?,
-                            id: row.get(3)?,
-                            field: row.get(4)?,
-                            value: value.and_then(|v| serde_json::from_str(&v).ok()),
-                        },
-                    ))
-                })?
-                .map(|r| {
-                    r.map(|(s, op)| {
-                        last = s;
-                        op
-                    })
-                })
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((ops, last))
+            r.require_complete_journal()?;
+            read_ops_since(r, seq, limit)
         })
     }
+
+    /// Inspect retained rows in a fixture without presenting them as a complete sync log.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn retained_ops_for_test(&self, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)> {
+        self.read(|r| read_ops_since(r, seq, limit))
+    }
+}
+
+fn read_ops_since(r: &Read<'_>, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)> {
+    let mut stmt = r
+        .conn()
+        .prepare_cached("select seq, hlc, tbl, id, field, value from ops where seq > ?1 order by seq limit ?2")?;
+    let mut last = seq;
+    let ops = stmt
+        .query_map(rusqlite::params![seq, limit as i64], |row| {
+            let value: Option<String> = row.get(5)?;
+            Ok((
+                row.get::<_, i64>(0)?,
+                Op {
+                    hlc: row.get(1)?,
+                    table: row.get(2)?,
+                    id: row.get(3)?,
+                    field: row.get(4)?,
+                    value: value.and_then(|v| serde_json::from_str(&v).ok()),
+                },
+            ))
+        })?
+        .map(|r| {
+            r.map(|(s, op)| {
+                last = s;
+                op
+            })
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((ops, last))
 }
 
 #[cfg(test)]

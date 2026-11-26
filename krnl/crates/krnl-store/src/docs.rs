@@ -440,6 +440,7 @@ impl<'c> Read<'c> {
 
     /// Page by committed transaction so a cursor can never split a multi-row write.
     pub fn sync_outbox_v2(&self, after: i64, limit: u32) -> Result<BTreeMap<i64, Vec<CapturedV2Mutation>>> {
+        self.require_complete_journal()?;
         if self.sync_capture_device_v2()?.is_none() {
             return Ok(BTreeMap::new());
         }
@@ -457,6 +458,10 @@ impl<'c> Read<'c> {
     }
 
     pub fn sync_outbox_transaction_v2(&self, id: TransactionId) -> Result<Option<(i64, Vec<CapturedV2Mutation>)>> {
+        self.require_complete_journal()?;
+        if self.sync_capture_device_v2()?.is_none() {
+            return Ok(None);
+        }
         let seq: Option<i64> = self
             .conn
             .prepare_cached("select seq from sync_outbox_v2 where transaction_id = ?1")?
@@ -697,8 +702,7 @@ impl<'c> Write<'c> {
     }
 
     pub(crate) fn enable_sync_capture_after_baseline_v2(&self, device: [u8; 32]) -> Result<()> {
-        ensure!(self.records_legacy_ops(), "sync capture needs the full legacy log");
-        crate::ops::ensure_complete_legacy_history(self.conn())?;
+        self.require_sync_writer()?;
         if let Some(previous) = self.sync_capture_device_v2()? {
             ensure!(previous == device, "sync capture is already bound to a different device");
         } else {

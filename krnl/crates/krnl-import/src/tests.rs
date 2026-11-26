@@ -221,7 +221,7 @@ fn sql_count(store: &Store, sql: &str) -> i64 {
 }
 
 fn ops(store: &Store) -> usize {
-    store.ops_since(0, 10_000_000).unwrap().0.len()
+    sql_count(store, "select count(*) from ops")
 }
 
 #[test]

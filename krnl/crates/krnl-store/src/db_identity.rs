@@ -1,0 +1,147 @@
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{bail, ensure, Context, Result};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DatabaseFileId {
+    pub volume: u64,
+    pub index: u64,
+}
+
+impl DatabaseFileId {
+    pub fn read(path: &Path) -> Result<Self> {
+        Ok(path_info(path)?.0)
+    }
+}
+
+/// An atomic replacement cannot update the other names of an inode.
+pub fn require_single_database_link(path: &Path) -> Result<()> {
+    let (_, links) = path_info(path)?;
+    ensure!(links == 1, "{} has multiple hard links", path.display());
+    Ok(())
+}
+
+pub(crate) struct IdentityLock {
+    pub id: DatabaseFileId,
+    handle: Option<File>,
+}
+
+// On Unix, closing any descriptor on an inode releases this process's SQLite POSIX locks.
+// Detect a same-process alias before opening a competing descriptor.
+static ACTIVE: Mutex<BTreeSet<DatabaseFileId>> = Mutex::new(BTreeSet::new());
+
+impl IdentityLock {
+    pub fn take(path: &Path, create: bool, protected: &[Self]) -> Result<Option<Self>> {
+        let mut active = ACTIVE.lock().unwrap();
+        let before = match path_info(path) {
+            Ok((id, _)) => {
+                if protected.iter().any(|lock| lock.id == id) {
+                    return Ok(None);
+                }
+                ensure!(!active.contains(&id), "{} {}", path.display(), crate::ALREADY_OPEN);
+                Some(id)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let file = if before.is_some() {
+            File::open(path)?
+        } else {
+            OpenOptions::new().read(true).write(true).create_new(true).open(path)?
+        };
+        let (id, _) = info(&file)?;
+        ensure!(before.is_none_or(|expected| expected == id), "{} changed while it was locked", path.display());
+        match lock(&file) {
+            Ok(true) => {
+                active.insert(id);
+                Ok(Some(Self { id, handle: Some(file) }))
+            }
+            Ok(false) => bail!("{} {}", path.display(), crate::ALREADY_OPEN),
+            Err(error) => Err(error).with_context(|| format!("locking the file at {}", path.display())),
+        }
+    }
+}
+
+impl Drop for IdentityLock {
+    fn drop(&mut self) {
+        let mut active = ACTIVE.lock().unwrap();
+        drop(self.handle.take());
+        active.remove(&self.id);
+    }
+}
+
+#[cfg(unix)]
+fn info(file: &File) -> io::Result<(DatabaseFileId, u64)> {
+    Ok(unix_info(file.metadata()?))
+}
+
+#[cfg(unix)]
+fn path_info(path: &Path) -> io::Result<(DatabaseFileId, u64)> {
+    Ok(unix_info(path.metadata()?))
+}
+
+#[cfg(unix)]
+fn unix_info(meta: std::fs::Metadata) -> (DatabaseFileId, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (DatabaseFileId { volume: meta.dev(), index: meta.ino() }, meta.nlink())
+}
+
+#[cfg(unix)]
+fn lock(file: &File) -> io::Result<bool> {
+    // flock is independent of SQLite's POSIX byte-range locks.
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn info(file: &File) -> io::Result<(DatabaseFileId, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut data = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // The handle lives for the call and Win32 fills the structure on success.
+    let success = unsafe { GetFileInformationByHandle(file.as_raw_handle(), data.as_mut_ptr()) };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let data = unsafe { data.assume_init() };
+    let index = (u64::from(data.nFileIndexHigh) << 32) | u64::from(data.nFileIndexLow);
+    Ok((DatabaseFileId { volume: u64::from(data.dwVolumeSerialNumber), index }, u64::from(data.nNumberOfLinks)))
+}
+
+#[cfg(windows)]
+fn path_info(path: &Path) -> io::Result<(DatabaseFileId, u64)> {
+    info(&File::open(path)?)
+}
+
+#[cfg(windows)]
+fn lock(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY};
+    use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+    // One byte well above SQLite's locking range and maximum database size.
+    let mut range = OVERLAPPED {
+        Anonymous: OVERLAPPED_0 { Anonymous: OVERLAPPED_0_0 { Offset: 0, OffsetHigh: 1 << 30 } },
+        ..Default::default()
+    };
+    let success = unsafe {
+        LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut range)
+    };
+    if success != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}

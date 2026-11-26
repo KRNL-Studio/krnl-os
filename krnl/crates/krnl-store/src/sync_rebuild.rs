@@ -49,6 +49,7 @@ pub struct BatchRepairEntryV2 {
 impl Read<'_> {
     /// A local audit sequence for committed changes of effective batch eligibility.
     pub fn repair_audit_v2(&self, after: i64, limit: u32) -> Result<Vec<BatchRepairEntryV2>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&MIGRATION)? {
             return Ok(Vec::new());
         }

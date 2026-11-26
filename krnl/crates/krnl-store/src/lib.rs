@@ -15,6 +15,7 @@
 //! its own order (`Read::walk`, `index`), or a search index's matches best first (`Read::search`,
 //! `search`).
 
+mod db_identity;
 mod docs;
 mod index;
 mod numbers;
@@ -37,6 +38,7 @@ use krnl_core::sync_types::{ApplyReceipt, BatchProvenance, Change, Operation, Ro
 use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+pub use db_identity::{require_single_database_link, DatabaseFileId};
 pub use docs::{refuse_nul, strip_nul, CapturedV2Mutation, Doc, Order, Page, Tracked};
 pub use index::{held_run, Cursor, Index, IndexRange};
 pub use numbers::{
@@ -82,6 +84,7 @@ impl<'c> Read<'c> {
     }
 
     pub fn apply_receipt_v2(&self, hash: &[u8; 32]) -> Result<Option<ApplyReceipt>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&SYNC_CAPTURE_MIGRATION)? {
             return Ok(None);
         }
@@ -94,6 +97,7 @@ impl<'c> Read<'c> {
     }
 
     pub fn pending_sync_dirty_v2(&self, limit: u32) -> Result<Vec<(i64, TypedRowId)>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&SYNC_CAPTURE_MIGRATION)? {
             return Ok(Vec::new());
         }
@@ -226,6 +230,7 @@ impl<'c> Write<'c> {
     }
 
     fn install_v2_migration(&self, migration: &schema::Migration) -> Result<()> {
+        self.require_sync_writer()?;
         if !self.has_v2_migration(migration)? {
             self.conn().execute_batch(migration.sql)?;
             self.conn().execute("insert into migrations (name, at) values (?1, ?2)", (migration.name, now_ms()))?;
@@ -236,6 +241,7 @@ impl<'c> Write<'c> {
     /// Commit verified mutations, their signed batch provenance and dirty keys together.
     /// Operations waiting for a creation remain in the journal and have no app-row effect.
     pub fn apply_batch_v2(&self, batch: &BatchProvenance, mutations: &[RowMutation]) -> Result<ApplyReceipt> {
+        self.require_sync_writer()?;
         batch.scope.validate()?;
         self.ensure_baseline_receivable_v2(&batch.scope.workspace)?;
         if let Some(receipt) = self.apply_receipt_v2(&batch.batch_hash)? {
@@ -458,13 +464,12 @@ pub const ALREADY_OPEN: &str = "is already open in another KRNL OS window or pro
 /// app tells the person by these words, so they change only together with it.
 pub const WRITTEN_BY_NEWER: &str = "this database was written by a newer KRNL OS";
 
-/// One process's hold on the database's resolved file, through `<db>.krnl-lock`. A second process
-/// that asks for the same file is
-/// refused, so two launches never make two keys for one database, and never hand out the same
-/// clock stamps from two clocks. Take it before the key: the key is made on first launch.
+/// Hold the resolved name through swaps and first creation, then hold the actual database file
+/// against hard-link aliases. Take the name lock before making a key on first launch.
 pub struct DbLock {
     path: PathBuf,
     requested: PathBuf,
+    identity: Vec<db_identity::IdentityLock>,
     // Held only for its lock, which the OS releases when the file closes.
     _file: std::fs::File,
     _alias: Option<std::fs::File>,
@@ -481,7 +486,11 @@ impl DbLock {
         } else {
             None
         };
-        Ok(DbLock { path, requested: db.to_owned(), _file: file, _alias: alias })
+        let mut lock = DbLock { path, requested: db.to_owned(), identity: Vec::new(), _file: file, _alias: alias };
+        if let Some(file) = db_identity::IdentityLock::take(lock.path(), false, &lock.identity)? {
+            lock.identity.push(file);
+        }
+        Ok(lock)
     }
 
     fn take_file(db: &Path) -> Result<std::fs::File> {
@@ -503,6 +512,14 @@ impl DbLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Hold the current file after a replacement too, keeping the old inode protected until close.
+    pub fn protect_replacement(&mut self) -> Result<()> {
+        if let Some(file) = db_identity::IdentityLock::take(self.path(), true, &self.identity)? {
+            self.identity.push(file);
+        }
+        Ok(())
     }
 
     /// Refuse a writable open under either name until an interrupted install is resolved.
@@ -649,13 +666,16 @@ impl Store {
     }
 
     fn try_open_with(
-        lock: DbLock,
+        mut lock: DbLock,
         key: &[u8; 32],
         sync_mode: SyncMode,
         record_legacy_ops: bool,
         defer_backfill: bool,
         connect_writer: impl FnOnce(&Path) -> Result<Connection>,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        if let Err(error) = lock.protect_replacement() {
+            return Err((lock, error));
+        }
         let path = lock.path();
         let open = || -> Result<_> {
             let writer = connect_writer(path)?;

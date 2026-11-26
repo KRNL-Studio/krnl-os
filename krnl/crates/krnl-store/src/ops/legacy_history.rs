@@ -271,6 +271,17 @@ fn forget_unreferenced_templates(conn: &Connection, targets: &BTreeMap<(u32, Str
 }
 
 impl Read<'_> {
+    /// Sync protocols must never interpret missing journal history as an empty result.
+    pub fn require_complete_journal(&self) -> Result<()> {
+        ensure_complete_legacy_history(self.conn())
+    }
+
+    pub(crate) fn require_sync_writer(&self) -> Result<()> {
+        self.require_complete_journal()?;
+        ensure!(self.records_legacy_ops(), "sync needs a store opened with the full legacy journal");
+        Ok(())
+    }
+
     pub fn records_legacy_ops(&self) -> bool {
         self.record_legacy_ops
     }
@@ -356,12 +367,16 @@ impl Store {
 
     /// Bind the journal to a sync profile even when the peer database lives elsewhere.
     pub fn register_sync_profile(&self) -> Result<()> {
-        ensure!(self.records_legacy_ops(), "sync attachment needs a store opened with the full legacy journal");
         self.write(|w| {
-            ensure_complete_legacy_history(w.conn())?;
+            w.require_sync_writer()?;
             w.conn().execute("insert or ignore into meta values ('sync_profile_attached', '1')", [])?;
             Ok(())
         })
+    }
+
+    /// Preflight sync setup before creating or mutating a separate peer database.
+    pub fn require_sync_writer(&self) -> Result<()> {
+        self.read(|r| r.require_sync_writer())
     }
 
     pub fn legacy_history_pending(&self) -> Result<bool> {
@@ -524,7 +539,7 @@ mod tests {
             })
             .unwrap();
         assert!(!writes.is_empty());
-        assert!(store.ops_since(before, 10_000).unwrap().0.is_empty());
+        assert!(store.retained_ops_for_test(before, 10_000).unwrap().0.is_empty());
         let page_before = store.read(|r| r.get(table, &page)).unwrap();
         let first = store.prune_legacy_ops_batch(true).unwrap();
         assert_eq!(first.deleted as i64, BATCH_SIZE);
@@ -533,7 +548,7 @@ mod tests {
         let store = Store::open(&path, &[9; 32]).unwrap();
         assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted, 4);
         assert_eq!(store.prune_legacy_ops_batch(true).unwrap().deleted, 0);
-        assert!(store.ops_since(0, 10_000).unwrap().0.is_empty());
+        assert!(store.retained_ops_for_test(0, 10_000).unwrap().0.is_empty());
         store
             .write(|w| {
                 assert!(w.moved_in_already(&issue)?);
@@ -701,9 +716,9 @@ mod tests {
 
         let store = Store::open(&path, &key).unwrap();
         assert!(store.prune_legacy_ops_batch(false).is_err());
-        assert!(!store.ops_since(0, 10).unwrap().0.is_empty());
+        assert!(!store.retained_ops_for_test(0, 10).unwrap().0.is_empty());
         assert!(store.prune_legacy_ops_batch(true).unwrap().deleted > 0);
-        assert!(store.ops_since(0, 10).unwrap().0.is_empty());
+        assert!(store.retained_ops_for_test(0, 10).unwrap().0.is_empty());
         drop(store);
         let replay = Store::open_with_legacy_ops(&path, &key).and_then(|store| store.write(|w| w.apply(&[update])));
         assert!(replay.unwrap_err().to_string().contains("legacy journal is incomplete"));
@@ -790,6 +805,6 @@ mod tests {
         let store = Store::open(&path, &key).unwrap();
         let next = store.write(|w| Ok(w.tick())).unwrap();
         assert!(next > written);
-        assert!(store.ops_since(0, 10).unwrap().0.is_empty());
+        assert!(store.retained_ops_for_test(0, 10).unwrap().0.is_empty());
     }
 }
