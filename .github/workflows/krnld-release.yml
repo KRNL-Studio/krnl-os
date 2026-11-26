@@ -110,6 +110,9 @@ jobs:
           targets: ${{ env.TARGET }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
+          # limit and evicted main's. This build runs on tags and pull requests, so it saves nothing.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
           key: ${{ env.TARGET }}
       - name: Build krnld
@@ -145,7 +148,7 @@ jobs:
           # This target's archive alone, by its name: nothing else the build left there.
           path: ${{ runner.temp }}/out/krnld-${{ steps.version.outputs.version }}-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
 
   # The two checks keep their names when the Mac builds are skipped on a PR. Each builds and runs
   # on its target architecture.

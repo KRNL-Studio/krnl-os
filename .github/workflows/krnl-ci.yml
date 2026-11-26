@@ -9,6 +9,8 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+      - '.github/ci/side-by-side-tests.py'
+      - '.github/ci/test-with-temp.py'
       - 'docs/release-notes/**'
       - 'hub/package.json'
       # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
@@ -28,6 +30,8 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+      - '.github/ci/side-by-side-tests.py'
+      - '.github/ci/test-with-temp.py'
       - 'docs/release-notes/**'
       - 'hub/package.json'
       # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
@@ -88,6 +92,9 @@ jobs:
         run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
+          # evicting main's, which every pull request restores from.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
           # Each guest runs a different Ubuntu release and links against its libraries.
           shared-key: core-checks-${{ runner.name }}
@@ -125,6 +132,9 @@ jobs:
         run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
+          # evicting main's, which every pull request restores from.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
           # Reuse the default API shard's cache across this one target directory.
           shared-key: core-tests-api-lib-1
@@ -132,11 +142,13 @@ jobs:
         run: |
           # Run both configurations even when one fails. A second Cargo invocation keeps
           # test-identities out of the production-feature tests and reuses common dependencies.
+          # The second runs only the krnl-api tests the feature can change (side-by-side-tests.py
+          # says which and why): the other 2,000 or so run the same code either way.
           # The guest's /tmp is RAM-backed. Keep fixtures on its quota disk and release them
           # between invocations, while both test builds continue to share the Cargo target.
           result=0
           python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --features krnl-identity/testkit --locked --no-fail-fast || result=$?
-          python3 ../.github/ci/test-with-temp.py cargo test -p krnl-api --lib --features test-identities --locked || result=$?
+          python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/side-by-side-tests.py --locked || result=$?
           exit "$result"
 
   core:
@@ -173,12 +185,16 @@ jobs:
           toolchain: ${{ steps.rust.outputs.version }}
           # Both, as rust-toolchain.toml lists them, so rustup has nothing to fetch inside krnl/.
           components: rustfmt, clippy
+      # The CI guests' images have them (.github/ci/runner/provision-guest.sh), so this only checks.
       - name: Install WebKitGTK and GTK
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
+          packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config)
+          dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get update -q && sudo apt-get install -y -q "${packages[@]}"; }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
+          # evicting main's, which every pull request restores from.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
           key: ${{ runner.name }}
       # The app bundles the built UI from hub/dist-desktop. Checking the code does not need it built,
