@@ -1,3 +1,4 @@
+use krnl_store::test_support::{test_dir_in, TempDir};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,22 +21,19 @@ struct Served {
     app: Arc<App>,
     port: u16,
     task: tokio::task::JoinHandle<()>,
-    dir: PathBuf,
+    _dir: TempDir,
 }
 
 impl Drop for Served {
     fn drop(&mut self) {
         self.task.abort();
-        std::fs::remove_dir_all(&self.dir).unwrap();
     }
 }
 
 async fn served(name: &str, limits: Option<Limits>) -> Served {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let dir = root.join("storage-tests").join(format!("{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[8; 32]).unwrap();
+    let dir = test_dir_in(&format!("krnl-storage-{name}-"), &root);
+    let store = Store::open(&dir.path().join("krnl.db"), &[8; 32]).unwrap();
     let identity = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
     let app = Arc::new(App::new(store, identity, None));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -54,7 +52,7 @@ async fn served(name: &str, limits: Option<Limits>) -> Served {
             .with_state(app.clone()),
     };
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Served { app, port, task, dir }
+    Served { app, port, task, _dir: dir }
 }
 
 fn grant(workspace: &str) -> UploadGrant {

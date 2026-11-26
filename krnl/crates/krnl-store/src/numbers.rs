@@ -474,7 +474,8 @@ mod tests {
     /// A project imported or synced with issues 1 to 7 and nextIssueNumber 8, and no blocks here.
     #[test]
     fn numbers_continue_after_the_ones_a_project_used() {
-        let store = Store::open_for_test(&temp_db("numbers-floor"), &[9u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("numbers-floor");
+        let store = Store::open_for_test(&store_path, &[9u8; 32]).unwrap();
         let project = store
             .write(|w| {
                 let p = w.insert(Table::Projects, obj(json!({"key": "LAU", "nextIssueNumber": 8})))?;
@@ -507,7 +508,8 @@ mod tests {
 
     #[test]
     fn one_device_numbers_without_gaps() {
-        let store = Store::open_for_test(&temp_db("numbers"), &[9u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("numbers");
+        let store = Store::open_for_test(&store_path, &[9u8; 32]).unwrap();
         let got: Vec<i64> = store.write(|w| (0..130).map(|_| w.next_issue_number("p")).collect()).unwrap();
         assert_eq!(got, (1..=130).collect::<Vec<_>>());
         let other: i64 = store.write(|w| w.next_issue_number("q")).unwrap();
@@ -517,8 +519,9 @@ mod tests {
     #[test]
     fn two_offline_blocks_converge_and_the_loser_stops_using_its_block() {
         use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope, TypedRowId};
-        let a = Store::open_for_test(&temp_db("numbers-v2-a"), &[9; 32]).unwrap();
-        let b_path = temp_db("numbers-v2-b");
+        let (_a_dir, a_path) = temp_db("numbers-v2-a");
+        let a = Store::open_for_test(&a_path, &[9; 32]).unwrap();
+        let (_b_path_dir, b_path) = temp_db("numbers-v2-b");
         let b = Store::open_for_test(&b_path, &[9; 32]).unwrap();
         let (workspace, project) = a
             .write(|w| {

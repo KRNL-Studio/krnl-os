@@ -1214,13 +1214,13 @@ pub fn serve_on_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krnl_store::test_support::{test_dir, TempDir};
 
-    fn app(name: &str) -> App {
-        let dir = std::env::temp_dir().join(format!("krnl-caller-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
+    fn app(name: &str) -> (TempDir, App) {
+        let dir = test_dir(&format!("krnl-caller-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
-        App::new(store, me, None)
+        (dir, App::new(store, me, None))
     }
 
     fn naming(person: &str) -> HeaderMap {
@@ -1231,13 +1231,13 @@ mod tests {
 
     #[test]
     fn a_request_naming_no_one_is_from_the_apps_own_person() {
-        let app = app("own");
+        let (_app_dir, app) = app("own");
         assert_eq!(caller(&app, &HeaderMap::new()).unwrap().token_identifier, "local|me");
     }
 
     #[test]
     fn a_person_who_is_not_letters_is_answered_as_no_one() {
-        let app = app("letters");
+        let (_app_dir, app) = app("letters");
         for bad in ["", "Bea", "bea1", "b ea", "abcdefghijklmnopqrstu"] {
             assert!(caller(&app, &naming(bad)).is_none(), "{bad:?}");
         }
@@ -1246,7 +1246,8 @@ mod tests {
     #[cfg(not(feature = "test-identities"))]
     #[test]
     fn this_build_answers_no_one_else() {
-        assert!(caller(&app("one"), &naming("bea")).is_none());
+        let (_dir, app) = app("one");
+        assert!(caller(&app, &naming("bea")).is_none());
     }
 
     /// An app being served, whose own person has signed in, so it has a realtime pass to give. It
@@ -1255,6 +1256,7 @@ mod tests {
         app: Arc<App>,
         port: u16,
         task: tokio::task::JoinHandle<()>,
+        _dir: TempDir,
     }
 
     impl Drop for Served {
@@ -1264,7 +1266,8 @@ mod tests {
     }
 
     async fn served(name: &str) -> Served {
-        let app = Arc::new(app(name));
+        let (_dir, app) = app(name);
+        let app = Arc::new(app);
         let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
         app.store
             .write(|w| {
@@ -1273,7 +1276,7 @@ mod tests {
             })
             .unwrap();
         let (port, task) = serve(app.clone(), 0).await.unwrap();
-        Served { app, port, task }
+        Served { app, port, task, _dir }
     }
 
     /// One request, by hand: the status it was answered with, and the body.
@@ -1375,11 +1378,12 @@ mod tests {
         use axum::body::Body;
         use tower::ServiceExt;
 
-        let mut with_ui = app("routes-overlay");
-        let ui = std::env::temp_dir().join(format!("krnl-caller-{}-routes-overlay", std::process::id()));
-        std::fs::write(ui.join("index.html"), "App shell").unwrap();
-        with_ui.ui = Some(ui);
-        for app in [with_ui, app("routes-overlay-headless")] {
+        let (_with_ui_dir, mut with_ui) = app("routes-overlay");
+        let ui = test_dir("krnl-caller-routes-overlay-");
+        std::fs::write(ui.path().join("index.html"), "App shell").unwrap();
+        with_ui.ui = Some(ui.path().to_owned());
+        let (_headless_dir, headless) = app("routes-overlay-headless");
+        for app in [with_ui, headless] {
             let router = router(Arc::new(app));
             for method in [Method::GET, Method::HEAD] {
                 let req = Request::builder()
@@ -1413,8 +1417,8 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(hub.join("src/devmode/releases.json")).unwrap()).unwrap();
         let versions = manifest["versions"].as_object().unwrap();
         assert!(!versions.is_empty());
-        let ui = std::env::temp_dir().join(format!("krnl-devmode-ui-{}", std::process::id()));
-        std::fs::create_dir_all(&ui).unwrap();
+        let ui_dir = test_dir("krnl-devmode-ui-");
+        let ui = ui_dir.path();
         std::fs::write(ui.join("index.html"), "App shell").unwrap();
         std::fs::write(ui.join("devmode.js"), "loader").unwrap();
         for version in versions.keys() {
@@ -1423,8 +1427,8 @@ mod tests {
             std::fs::copy(hub.join("public/devmode/v").join(version).join("overlay.js"), to.join("overlay.js"))
                 .unwrap();
         }
-        let mut app = app("devmode-bytes");
-        app.ui = Some(ui.clone());
+        let (_app_dir, mut app) = app("devmode-bytes");
+        app.ui = Some(ui.to_path_buf());
         app.set_cors(crate::hosted::Cors::new(["https://app.krnl.studio".to_owned()]).unwrap());
         let router = router(Arc::new(app));
         let get = |path: String| {
@@ -1466,7 +1470,6 @@ mod tests {
         let (_, headers, _) = get("/".into()).await;
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
-        std::fs::remove_dir_all(ui).unwrap();
     }
 
     // TS: hub/server/handler-platform.test.ts:109,168 (health and the deep check).
@@ -1475,7 +1478,8 @@ mod tests {
         use axum::body::Body;
         use tower::ServiceExt;
 
-        let app = Arc::new(app("routes-health"));
+        let (_dir, app) = app("routes-health");
+        let app = Arc::new(app);
         app.outbound.set_env(&[("CRON_SECRET", "test-cron"), ("VERCEL_GIT_COMMIT_SHA", "test-commit")]);
         let router = router(app);
         let ask = |query: &str, auth: &str| {
@@ -1506,7 +1510,8 @@ mod tests {
     #[tokio::test]
     async fn rewritten_routes_and_early_responses_name_the_request() {
         use tower::ServiceExt;
-        let app = Arc::new(app("rewritten-request-id"));
+        let (_dir, app) = app("rewritten-request-id");
+        let app = Arc::new(app);
         let routes = router(app);
         for (method, target, host, status) in [
             (Method::POST, "/rewritten?__path=mcp%2Ftoken", "localhost:0", None),
@@ -1532,7 +1537,8 @@ mod tests {
     #[tokio::test]
     async fn unauthenticated_deep_health_is_forbidden() {
         use tower::ServiceExt;
-        let routes = router(Arc::new(app("deep-health")));
+        let (_dir, app) = app("deep-health");
+        let routes = router(Arc::new(app));
         for path in ["/api/health?deep=1", "/rewritten?__path=health&deep=1"] {
             let req = Request::builder().uri(path).header(header::HOST, "localhost:0").body(Body::empty()).unwrap();
             let res = routes.clone().oneshot(req).await.unwrap();
@@ -1545,14 +1551,12 @@ mod tests {
     // TS: hub/server/vite.ts serves released overlays as static files with a plain missing response.
     #[tokio::test]
     async fn a_missing_overlay_version_does_not_serve_the_app_shell() {
-        let ui = std::env::temp_dir().join(format!("krnl-overlay-test-{}", std::process::id()));
-        std::fs::create_dir_all(&ui).unwrap();
-        std::fs::write(ui.join("index.html"), "App shell").unwrap();
-        let mut app = app("missing-overlay");
-        app.ui = Some(ui.clone());
+        let ui = test_dir("krnl-overlay-test-");
+        std::fs::write(ui.path().join("index.html"), "App shell").unwrap();
+        let (_app_dir, mut app) = app("missing-overlay");
+        app.ui = Some(ui.path().to_owned());
         let req = Request::builder().uri("/devmode/v/missing/overlay.js").body(Body::empty()).unwrap();
         let response = static_ui(State(Arc::new(app)), req).await;
-        std::fs::remove_dir_all(ui).unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
@@ -1616,12 +1620,11 @@ mod tests {
             widget_sandbox_headers().into_iter().map(|(k, v)| (k.as_str().to_owned(), v)).collect();
         assert_eq!(hubs, ours);
 
-        let ui = std::env::temp_dir().join(format!("krnl-widget-sandbox-{}", std::process::id()));
-        std::fs::create_dir_all(&ui).unwrap();
-        std::fs::write(ui.join("index.html"), "App shell").unwrap();
-        std::fs::write(ui.join("widget-sandbox.html"), &page).unwrap();
-        let mut app = app("widget-sandbox");
-        app.ui = Some(ui.clone());
+        let ui = test_dir("krnl-widget-sandbox-");
+        std::fs::write(ui.path().join("index.html"), "App shell").unwrap();
+        std::fs::write(ui.path().join("widget-sandbox.html"), &page).unwrap();
+        let (_app_dir, mut app) = app("widget-sandbox");
+        app.ui = Some(ui.path().to_owned());
         let (port, task) = serve(Arc::new(app), 0).await.unwrap();
 
         for (method, path) in
@@ -1669,7 +1672,7 @@ mod tests {
         assert!(site[0].contains("frame-src 'self'") && site[0].contains("script-src 'self'"), "{}", site[0]);
         assert_eq!(all(&headers, "x-frame-options"), ["SAMEORIGIN"]);
 
-        std::fs::remove_file(ui.join("widget-sandbox.html")).unwrap();
+        std::fs::remove_file(ui.path().join("widget-sandbox.html")).unwrap();
         let mut missing = vec![];
         for (method, path) in
             [("GET", WIDGET_SANDBOX_PATH), ("HEAD", WIDGET_SANDBOX_PATH), ("GET", "/WIDGET-SANDBOX.HTML")]
@@ -1677,7 +1680,6 @@ mod tests {
             missing.push((method, fetch_as(port, method, path).await));
         }
         task.abort();
-        std::fs::remove_dir_all(ui).unwrap();
         for (method, (status, headers, body)) in missing {
             assert_eq!(status, 404, "{method}");
             assert_eq!(body, if method == "HEAD" { "" } else { "Not found" }, "{method}");
@@ -1760,7 +1762,7 @@ mod tests {
     #[cfg(feature = "test-identities")]
     #[test]
     fn each_person_named_is_a_person_of_their_own() {
-        let app = app("people");
+        let (_app_dir, app) = app("people");
         let bea = caller(&app, &naming("bea")).unwrap();
         assert_eq!((bea.token_identifier.as_str(), bea.name.as_str(), bea.email.as_str()), ("test|bea", "Bea", ""));
         assert_ne!(caller(&app, &naming("cal")).unwrap().token_identifier, bea.token_identifier);

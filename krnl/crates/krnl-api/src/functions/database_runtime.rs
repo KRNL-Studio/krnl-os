@@ -487,33 +487,23 @@ pub(crate) fn finish_property_conversion(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::Store;
     use serde_json::json;
 
     struct Fixture {
         store: Store,
-        dir: std::path::PathBuf,
+        _dir: TempDir,
         workspace: String,
         database: String,
     }
 
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.dir).ok();
-        }
-    }
-
     fn fixture(name: &str) -> Fixture {
-        let dir = std::env::temp_dir().join(format!(
-            "krnl-database-runtime-{}-{name}-{}",
-            std::process::id(),
-            krnl_core::new_id(Table::Users)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[12u8; 32]).unwrap();
+        let dir = test_dir(&format!("krnl-database-runtime-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[12u8; 32]).unwrap();
         Fixture {
             store,
-            dir,
+            _dir: dir,
             workspace: krnl_core::new_id(Table::Workspaces),
             database: krnl_core::new_id(Table::Databases),
         }

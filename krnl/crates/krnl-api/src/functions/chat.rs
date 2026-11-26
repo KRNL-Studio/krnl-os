@@ -1060,6 +1060,7 @@ mod tests {
     //! folders with `t.run` (folders.security.test.ts, handoffs.test.ts).
 
     use krnl_store::sign_in::{self, Via};
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::Store;
 
     use super::*;
@@ -1068,6 +1069,7 @@ mod tests {
 
     struct World {
         app: App,
+        _dir: TempDir,
     }
 
     /// A workspace with an owner (the app's person), a member, a project, the owner's device key and an
@@ -1084,12 +1086,10 @@ mod tests {
 
     impl World {
         fn new(name: &str) -> World {
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let dir = std::env::temp_dir().join(format!("krnl-chat-{}-{name}-{nanos}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let store = Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+            let dir = test_dir(&format!("krnl-chat-{name}-"));
+            let store = Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
             let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-            World { app: App::new(store, me, None) }
+            World { _dir: dir, app: App::new(store, me, None) }
         }
 
         fn put(&self, table: Table, v: Value) -> String {

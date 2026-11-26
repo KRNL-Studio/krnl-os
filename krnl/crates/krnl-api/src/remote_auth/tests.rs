@@ -3,6 +3,7 @@
 //! caller for each token, the launch token refused from outside, a forged caller header ignored, the admin
 //! routes, CORS and the host check. Nothing leaves this machine.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -304,16 +305,14 @@ fn a_jwks_url_must_be_https_unless_it_is_this_machine() {
 
 // ----- Through the routes -----
 
-fn hosted_app(name: &str, auth: RemoteAuth, configure: impl FnOnce(&mut App)) -> Arc<App> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-hosted-{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[4u8; 32]).unwrap();
+fn hosted_app(name: &str, auth: RemoteAuth, configure: impl FnOnce(&mut App)) -> (TempDir, Arc<App>) {
+    let dir = test_dir(&format!("krnl-hosted-{name}-"));
+    let store = Store::open(&dir.path().join("krnl.db"), &[4u8; 32]).unwrap();
     let owner = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
     let mut app = App::new(store, owner, None);
     app.install_remote_auth(auth);
     configure(&mut app);
-    Arc::new(app)
+    (dir, Arc::new(app))
 }
 
 struct Answer {
@@ -348,7 +347,7 @@ fn bearer(token: &str) -> String {
 
 #[tokio::test]
 async fn each_hosted_caller_is_answered_as_themselves() {
-    let app = hosted_app("tokens", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("tokens", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
     let alice = bearer(ALICE);
     let bob = bearer(BOB);
     let a = [("authorization", alice.as_str())];
@@ -421,7 +420,7 @@ async fn each_hosted_caller_is_answered_as_themselves() {
 async fn a_workos_caller_signs_in_with_their_access_token() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
-    let app = hosted_app("workos", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let (_app_dir, app) = hosted_app("workos", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
     let token = bearer(&rs256(&k.rsa, "rsa-1", &claims("user_42")));
     let auth = [("authorization", token.as_str())];
     let ensured = rpc(&app, &auth, "mutation", "users:ensure").await;
@@ -440,7 +439,7 @@ async fn a_workos_caller_signs_in_with_their_access_token() {
 async fn browsers_at_allowed_origins_are_answered_and_others_are_not() {
     let cors =
         crate::hosted::Cors::new(["https://app.krnl.studio".to_owned(), "http://localhost:5173/".into()]).unwrap();
-    let app = hosted_app("cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_app_dir, app) = hosted_app("cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_cors(cors);
         app.set_allowed_hosts(vec!["krnl.example.com".into()]);
     });
@@ -507,7 +506,7 @@ async fn browsers_at_allowed_origins_are_answered_and_others_are_not() {
 
 #[tokio::test]
 async fn a_core_for_one_person_is_unchanged() {
-    let app = hosted_app("local", RemoteAuth::default(), |_| {});
+    let (_app_dir, app) = hosted_app("local", RemoteAuth::default(), |_| {});
     assert!(!app.remote_auth.is_remote());
     let launch = bearer(&app.token);
     let req = |host: &str| {
@@ -565,7 +564,7 @@ async fn an_admin_token_from_another_organization_signs_no_one_in() {
     assert!(auth.verify(&rs256(&k.rsa, "rsa-1", &none)).await.is_none());
 
     // Through the routes: Org B's admin cannot fence Org A's workspace, nor call it.
-    let app = hosted_app("org-b-admin", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let (_app_dir, app) = hosted_app("org-b-admin", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
     let b = bearer(&rs256(&k.rsa, "rsa-1", &b_admin));
     for method in [Method::GET, Method::POST] {
         let got = ask(&app, method, "/api/admin/fence", &[("authorization", &b)], json!({ "readOnly": true })).await;
@@ -683,10 +682,9 @@ fn static_tokens_must_be_bearer_tokens() {
 #[tokio::test]
 async fn a_token_limited_to_one_workspace_reaches_no_other() {
     let scoped = "scoped-token-0123456789abcdef0123456789ab";
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-hosted-{}-scope-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("krnl.db");
+
+    let dir = test_dir("krnl-hosted-scope-");
+    let db = dir.path().join("krnl.db");
     let ada = Identity { token_identifier: "token|ada".into(), name: "Ada".into(), email: String::new() };
     // Ada makes two workspaces, signed in with her unlimited token.
     let (first, second, user) = {
@@ -839,7 +837,7 @@ async fn a_token_limited_to_one_workspace_reaches_no_other() {
 async fn a_realtime_pass_ends_when_the_sign_in_does() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
-    let app = hosted_app("pass-cap", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let (_app_dir, app) = hosted_app("pass-cap", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
     let mut short = claims("user_short");
     let exp = now() + 90;
     short["exp"] = json!(exp);
@@ -891,7 +889,7 @@ const JSON: (&str, &str) = ("content-type", "application/json");
 
 #[tokio::test]
 async fn a_browser_signs_in_with_its_token_and_holds_only_a_short_lived_one() {
-    let app = hosted_app("session", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("session", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
     // The page: no script, nothing framed, nothing cached.
     let (status, headers, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
     assert_eq!(status, StatusCode::OK);
@@ -1006,7 +1004,7 @@ async fn a_browser_signs_in_with_its_token_and_holds_only_a_short_lived_one() {
 async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
-    let app = hosted_app("session-exp", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
+    let (_app_dir, app) = hosted_app("session-exp", workos(&set, REFRESH_AT_MOST_EVERY), |_| {});
     let mut short = claims("user_short");
     let exp = now() + 120;
     short["exp"] = json!(exp);
@@ -1030,10 +1028,11 @@ async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
 
 #[tokio::test]
 async fn a_hosted_core_tells_the_ui_there_is_a_session_only_when_there_is() {
-    let ui = std::env::temp_dir().join(format!("krnl-ui-hint-{}-{}", std::process::id(), now()));
-    std::fs::create_dir_all(&ui).unwrap();
-    std::fs::write(ui.join("index.html"), "<!doctype html><title>KRNL</title>").unwrap();
-    let hosted = hosted_app("hint", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| app.ui = Some(ui.clone()));
+    let ui = test_dir("krnl-ui-hint-");
+    std::fs::write(ui.path().join("index.html"), "<!doctype html><title>KRNL</title>").unwrap();
+    let (_hosted_dir, hosted) = hosted_app("hint", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        app.ui = Some(ui.path().to_owned())
+    });
     let (status, got, _) = raw(&hosted, Method::GET, "/", &[], "").await;
     assert_eq!(status, StatusCode::OK);
     assert!(cookie_pair(&got, "krnl_signed_in").is_none(), "a visitor who never signed in was sent into the app");
@@ -1046,7 +1045,8 @@ async fn a_hosted_core_tells_the_ui_there_is_a_session_only_when_there_is() {
     let (_, got, _) = raw(&hosted, Method::GET, "/", &[("cookie", fake)], "").await;
     assert!(cookie_pair(&got, "krnl_signed_in").is_none());
     // A core for one person always has its person.
-    let local = hosted_app("hint-local", RemoteAuth::local(None).unwrap(), |app| app.ui = Some(ui.clone()));
+    let (_local_dir, local) =
+        hosted_app("hint-local", RemoteAuth::local(None).unwrap(), |app| app.ui = Some(ui.path().to_owned()));
     local.port.set(0).ok();
     let req = axum::http::Request::builder().uri("/").header("host", "127.0.0.1:0").body(Body::empty()).unwrap();
     let res = crate::router(local.clone()).oneshot(req).await.unwrap();
@@ -1055,7 +1055,7 @@ async fn a_hosted_core_tells_the_ui_there_is_a_session_only_when_there_is() {
 
 #[tokio::test]
 async fn healthz_says_whether_the_core_is_ready_and_stops_saying_so_when_it_stops() {
-    let app = hosted_app("healthz", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("healthz", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     let got = ask(&app, Method::GET, "/healthz", &[], Value::Null).await;
     assert_eq!(got.status, StatusCode::OK);
     assert_eq!((got.body["ok"].clone(), got.body["ready"].clone()), (json!(true), json!(true)), "{}", got.body);
@@ -1088,13 +1088,13 @@ fn file_links_name_the_public_origin_and_never_this_machine_for_a_hosted_core() 
     ] {
         assert!(parse_public_origin(bad).is_err(), "{bad}");
     }
-    let hosted = hosted_app("origin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_hosted_dir, hosted) = hosted_app("origin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     hosted.port.set(8080).ok();
     assert_eq!(crate::storage::public_origin(&hosted), "", "a hosted core named 127.0.0.1 in its links");
     hosted.set_public_origin(parse_public_origin("https://krnl.example.com").unwrap());
     assert_eq!(crate::storage::public_origin(&hosted), "https://krnl.example.com");
     assert_eq!(hosted.public_origin_text().as_deref(), Some("https://krnl.example.com"));
-    let local = hosted_app("origin-local", RemoteAuth::local(None).unwrap(), |_| {});
+    let (_local_dir, local) = hosted_app("origin-local", RemoteAuth::local(None).unwrap(), |_| {});
     local.port.set(4321).ok();
     assert_eq!(crate::storage::public_origin(&local), "http://127.0.0.1:4321");
 }
@@ -1125,7 +1125,7 @@ async fn closed_with(ws: &mut Ws, wait: Duration) -> Option<u16> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_sockets_are_limited_must_sign_in_soon_and_close_when_the_core_stops() {
     use std::sync::atomic::Ordering::Relaxed;
-    let app = hosted_app("sockets", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("sockets", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     app.sockets.per_address.store(1, Relaxed);
     app.sockets.auth_deadline_ms.store(300, Relaxed);
     let listener = crate::bind(0).await.unwrap();
@@ -1182,7 +1182,7 @@ async fn a_presented_token_must_have_a_bearer_tokens_form_even_when_only_its_has
 
 #[tokio::test]
 async fn the_session_cookie_is_host_prefixed_unless_the_core_is_plain_http_and_never_counts_twice() {
-    let https = hosted_app("cookie-https", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_https_dir, https) = hosted_app("cookie-https", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_public_origin(url::Url::parse("https://krnl.example.com").unwrap())
     });
     let (status, got, _) = raw(&https, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
@@ -1207,7 +1207,7 @@ async fn the_session_cookie_is_host_prefixed_unless_the_core_is_plain_http_and_n
     assert_eq!(token(jar.replacen("__Host-", "", 1)).await, StatusCode::UNAUTHORIZED);
 
     // Only a core told it is plain http (local development) uses the unprefixed name, without Secure.
-    let http = hosted_app("cookie-http", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_http_dir, http) = hosted_app("cookie-http", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_public_origin(url::Url::parse("http://127.0.0.1:3000").unwrap())
     });
     let (_, got, _) = raw(&http, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
@@ -1224,7 +1224,7 @@ async fn only_the_configured_dashboard_origin_may_hand_a_browser_a_session_acros
     assert_eq!(session::parse_allowed_origin("https://dashboard.example.com/").unwrap(), dashboard);
     assert!(session::parse_allowed_origin("http://dashboard.example.com").is_err());
     assert!(session::parse_allowed_origin("https://dashboard.example.com/path").is_err());
-    let app = hosted_app("dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_app_dir, app) = hosted_app("dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_session_origin(dashboard.to_owned())
     });
     let body = json!({ "token": ALICE }).to_string();
@@ -1264,14 +1264,14 @@ async fn only_the_configured_dashboard_origin_may_hand_a_browser_a_session_acros
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(got.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none() && set_cookies(&got).is_empty());
     // With none configured, the dashboard is another site like any other.
-    let plain = hosted_app("no-dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_plain_dir, plain) = hosted_app("no-dashboard", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     let (status, _, _) = raw(&plain, Method::POST, "/auth/session", &[JSON, ("origin", dashboard)], &body).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn the_uis_own_sign_in_page_sends_a_hosted_browser_to_the_cores_sign_in() {
-    let app = hosted_app("signin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("signin", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     for path in ["/signin", "/signin?return=/x"] {
         let (status, got, _) = raw(&app, Method::GET, path, &[], "").await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
@@ -1284,7 +1284,7 @@ async fn a_socket_that_stops_reading_gives_its_place_back_at_the_deadline() {
     use futures_util::SinkExt as _;
     use std::sync::atomic::Ordering::Relaxed;
     use tokio_tungstenite::tungstenite::Message;
-    let app = hosted_app("ws-stall", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("ws-stall", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     app.sockets.auth_deadline_ms.store(500, Relaxed);
     let listener = crate::bind(0).await.unwrap();
     let (port, _task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
@@ -1324,7 +1324,7 @@ async fn the_dashboard_alone_answers_for_auth_session_whatever_the_general_cors_
     // The general CORS allows any origin, and the dashboard's too: neither may answer for /auth/session.
     for allowed in [vec!["*".to_owned()], vec![dashboard.to_owned(), "https://other.example".to_owned()]] {
         let cors = crate::hosted::Cors::new(allowed.clone()).unwrap();
-        let app = hosted_app("dashboard-cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        let (_app_dir, app) = hosted_app("dashboard-cors", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
             app.set_cors(cors);
             app.set_session_origin(dashboard.to_owned());
         });
@@ -1368,7 +1368,7 @@ async fn the_dashboard_alone_answers_for_auth_session_whatever_the_general_cors_
 #[tokio::test]
 async fn a_dashboard_on_another_site_gets_a_samesite_none_cookie_and_one_on_this_site_a_lax_one() {
     let session_cookie = |public: &'static str, dashboard: Option<&'static str>| async move {
-        let app = hosted_app("samesite", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        let (_app_dir, app) = hosted_app("samesite", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
             app.set_public_origin(url::Url::parse(public).unwrap());
             if let Some(d) = dashboard {
                 app.set_session_origin(d.to_owned());
@@ -1402,19 +1402,17 @@ async fn a_dashboard_on_another_site_gets_a_samesite_none_cookie_and_one_on_this
     let none = session_cookie("https://ws.krnl.example", None).await;
     assert!(none.contains("SameSite=Lax") && !none.contains("SameSite=None"), "{none}");
     // Another scheme is another site, and so is a dashboard with no public origin to tell it by.
-    assert!(session::cross_site_dashboard(&hosted_app(
-        "samesite-scheme",
-        RemoteAuth::tokens(&tokens_json(), None).unwrap(),
-        |app| {
+    let (_scheme_dir, scheme) =
+        hosted_app("samesite-scheme", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
             app.set_public_origin(url::Url::parse("https://krnl.example").unwrap());
             app.set_session_origin("http://krnl.example".into());
-        }
-    )));
-    assert!(session::cross_site_dashboard(&hosted_app(
-        "samesite-unknown",
-        RemoteAuth::tokens(&tokens_json(), None).unwrap(),
-        |app| app.set_session_origin("https://dashboard.krnl.example".into())
-    )));
+        });
+    assert!(session::cross_site_dashboard(&scheme));
+    let (_unknown_dir, unknown) =
+        hosted_app("samesite-unknown", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+            app.set_session_origin("https://dashboard.krnl.example".into());
+        });
+    assert!(session::cross_site_dashboard(&unknown));
 }
 
 #[test]
@@ -1436,7 +1434,7 @@ fn only_plain_http_on_this_machine_drops_the_host_prefixed_cookie() {
 
 #[tokio::test]
 async fn a_core_on_plain_http_elsewhere_still_sets_the_secure_host_prefixed_cookie() {
-    let app = hosted_app("cookie-http-remote", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+    let (_app_dir, app) = hosted_app("cookie-http-remote", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
         app.set_public_origin(url::Url::parse("http://krnl.example.com").unwrap())
     });
     let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
@@ -1449,7 +1447,7 @@ async fn a_core_on_plain_http_elsewhere_still_sets_the_secure_host_prefixed_cook
 // TS: hub/vercel.json:11-17. On the old host, pages move to os.krnl.studio for good; what devices call stays.
 #[tokio::test]
 async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
-    let app = hosted_app("old-host", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let (_app_dir, app) = hosted_app("old-host", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     let at = |host: &'static str, path: &'static str| {
         let app = app.clone();
         async move {

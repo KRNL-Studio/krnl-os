@@ -18,8 +18,8 @@
 //! The last three tests are not in folders.test.ts: filing several at once (knowledgeBulk.test.ts, pages only),
 //! queue work held in its folder (workQueue.test.ts) and arguments and outsiders.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 use krnl_api::functions::{find, job, Job, Run};
 use krnl_api::rpc::{Ctx, Identity};
@@ -53,22 +53,14 @@ fn person(name: &str) -> Identity {
 
 struct Local {
     app: App,
-    dir: PathBuf,
-}
-
-impl Drop for Local {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).ok();
-    }
+    _dir: TempDir,
 }
 
 fn local(name: &str) -> Local {
-    let dir =
-        std::env::temp_dir().join(format!("krnl-folders-{}-{name}-{:x}", std::process::id(), rand::random::<u64>()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+    let dir = test_dir(&format!("krnl-folders-{name}-"));
+    let store = Store::open(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
     let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-    Local { app: App::new(store, me, None), dir }
+    Local { app: App::new(store, me, None), _dir: dir }
 }
 
 impl Local {
