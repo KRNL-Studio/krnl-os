@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 testkit = ["dep:tempfile", "rusqlite/backup"]
+vendored-openssl = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
 
 [dependencies]
 krnl-core.workspace = true
@@ -20,6 +21,11 @@ hex.workspace = true
 rand.workspace = true
 tracing.workspace = true
 tempfile = { version = "3", optional = true }
+
+# macOS uses CommonCrypto and Linux links system libcrypto. Keep the existing
+# vendored provider on Windows and any other targets.
+[target.'cfg(not(any(target_os = "macos", target_os = "linux")))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["backup"] }
