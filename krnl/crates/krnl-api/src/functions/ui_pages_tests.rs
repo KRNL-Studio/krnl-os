@@ -2043,17 +2043,7 @@ fn renamed_pre_002_burn_tracker_upgrade(hosted: bool) {
         })
         .unwrap();
     if hosted {
-        let store = &mut Arc::get_mut(&mut f.w.app).unwrap().store;
-        store.stop_recording_legacy_ops().unwrap();
-        let mut deleted = 0;
-        loop {
-            let batch = store.prune_legacy_ops_batch().unwrap();
-            if batch.deleted == 0 {
-                break;
-            }
-            deleted += batch.deleted;
-        }
-        assert!(deleted > 0);
+        crate::functions::world::prune_legacy_history(&mut f.w.app);
     }
     let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
@@ -3099,7 +3089,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
 
     // 17. Round 25 P1-1: A Phase 2B custom copy of `burn-tracker@v1` created WITHOUT `icon`, and
     //     edited LATER to add `icon: "🔥"`, MUST NOT qualify as built-in on `burn-tracker@v2`.
-    let f17 = Fixture::new("ui-template-p2b-later-icon-edit");
+    let mut f17 = Fixture::new("ui-template-p2b-later-icon-edit");
     let t17 = f17.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let t17_orig = t17["pages"][0]["id"].as_str().unwrap().to_owned();
     let t17_wid = t17["widgets"][0]["id"].as_str().unwrap().to_owned();
@@ -3132,6 +3122,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             Ok(())
         })
         .unwrap();
+    crate::functions::world::prune_legacy_history(&mut f17.w.app);
     let err17 = f17
         .w
         .call(&f17.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))

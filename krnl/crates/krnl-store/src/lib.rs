@@ -522,12 +522,17 @@ impl Store {
 
     /// Open a store with the full journal for the parked sync protocol and its fixtures.
     pub fn open_with_legacy_ops(path: &Path, key: &[u8; 32]) -> Result<Store> {
-        Self::try_open_recording(DbLock::take(path)?, path, key, true).map_err(|(_lock, e)| e)
+        Self::try_open_recording(DbLock::take(path)?, path, key, true, false).map_err(|(_lock, e)| e)
     }
 
     /// Open the database whose lock the caller already holds.
     pub fn open_locked(lock: DbLock, path: &Path, key: &[u8; 32]) -> Result<Store> {
         Self::try_open_locked(lock, path, key).map_err(|(_lock, e)| e)
+    }
+
+    /// Open for serving. Until backfill completes, readers can still use the old journal.
+    pub fn open_for_serving(lock: DbLock, path: &Path, key: &[u8; 32]) -> Result<Store> {
+        Self::try_open_recording(lock, path, key, false, true).map_err(|(_lock, e)| e)
     }
 
     /// Open the database, returning the lock on failure so the caller can roll back under it.
@@ -536,7 +541,7 @@ impl Store {
         path: &Path,
         key: &[u8; 32],
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        Self::try_open_recording(lock, path, key, false)
+        Self::try_open_recording(lock, path, key, false, false)
     }
 
     fn try_open_recording(
@@ -544,8 +549,9 @@ impl Store {
         path: &Path,
         key: &[u8; 32],
         record_legacy_ops: bool,
+        defer_backfill: bool,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        Self::try_open_with(lock, path, key, SyncMode::Full, record_legacy_ops, || {
+        Self::try_open_with(lock, path, key, SyncMode::Full, record_legacy_ops, defer_backfill, || {
             let writer = connect(path, key)?;
             migrate(&writer)?;
             Ok(writer)
@@ -558,21 +564,21 @@ impl Store {
         key: &[u8; 32],
         sync_mode: SyncMode,
         record_legacy_ops: bool,
+        defer_backfill: bool,
         connect_writer: impl FnOnce() -> Result<Connection>,
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
         let open = || -> Result<_> {
             let writer = connect_writer()?;
             // Databases already enrolled on the parked sync branch still need the full journal.
-            let record_legacy_ops = record_legacy_ops || Read::new(&writer, false).sync_capture_device_v2()?.is_some();
-            if !record_legacy_ops {
+            let record_legacy_ops = record_legacy_ops || ops::has_sync_enrollment(&writer, path)?;
+            if !record_legacy_ops && !defer_backfill {
                 ops::backfill_legacy_history(&writer)?;
             }
             let device = device_id(&writer)?;
             let device_number = u64::from_str_radix(&device, 16)?;
             let mut clock = Clock::new(device_number);
             // Never hand out a clock reading below one already in the log (the wall clock may have gone back).
-            let newest: Option<String> = writer.query_row("select max(hlc) from ops", [], |r| r.get(0))?;
-            if let Some(h) = newest.as_deref().and_then(Hlc::decode) {
+            if let Some(h) = ops::latest_legacy_clock(&writer)? {
                 clock.observe(h);
             }
             if let Some(h) = ops::compact_clock(&writer)? {
@@ -711,7 +717,7 @@ impl Store {
         };
         let ran = f(&w).and_then(|value| {
             if let Some(hlc) = w.last_hlc.get() {
-                ops::remember_clock(&conn, &hlc.encode())?;
+                ops::remember_clock(&conn, hlc)?;
             }
             if let (Some(id), Some(check)) = (w.sync_transaction.get(), self.sync_write_check.lock().unwrap().clone()) {
                 if let Some((seq, rows)) = w.sync_outbox_transaction_v2(*id)? {

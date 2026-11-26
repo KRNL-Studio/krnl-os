@@ -358,6 +358,14 @@ def without_ops(snapshot, excluded):
 
 def storage_delta(before, after, migrations, *, independent_boot=False):
     old, new = dict(before), dict(after)
+    journal_keys = {text_cell(key) for key in (
+        "compact_ops_backfill", "compact_ops_backfill_seq", "compact_ops_hlc",
+    )}
+    for snapshot in (old, new):
+        if "meta" in snapshot:
+            meta = snapshot["meta"]
+            key = meta["columns"].index("key")
+            snapshot["meta"] = {**meta, "records": [row for row in meta["records"] if row[key] not in journal_keys]}
     justified = {}
     skip_old, skip_new = set(), set()
     if RELATION in migrations and not independent_boot:

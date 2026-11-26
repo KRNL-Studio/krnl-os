@@ -829,7 +829,7 @@ mod tests {
         tampered.rows[0].operations[0].change = Change::Delete;
         let (_path_dir, path) = temp_db("seed-page-resume");
         let key = [4; 32];
-        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
+        let store = Store::open(&path, &key).unwrap();
         let initial = store
             .write(|w| {
                 assert!(w.begin_baseline_v2(id, &incompatible, BaselineTargetV2::Replica, test_hash).is_err());
@@ -843,6 +843,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(initial.next_page, 0);
+        assert!(store.prune_legacy_ops_batch().unwrap_err().to_string().contains("baseline activation"));
         let first = store.write(|w| w.install_baseline_page_v2(id, &pages[0], test_hash)).unwrap();
         assert_eq!(first.next_page, 1);
         let stopped: Result<()> = store.write(|w| {
@@ -852,7 +853,9 @@ mod tests {
         assert!(stopped.is_err());
         drop(store);
 
-        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
+        let store = Store::open(&path, &key).unwrap();
+        assert!(store.records_legacy_ops());
+        assert!(store.prune_legacy_ops_batch().is_err());
         assert_eq!(store.read(|r| r.baseline_progress_v2()).unwrap(), Some(first));
         store
             .write(|w| {

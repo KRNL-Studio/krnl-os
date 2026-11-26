@@ -243,17 +243,24 @@ fn backup_list() -> Result<()> {
 fn prune_ops(args: &[String]) -> Result<()> {
     if flag(args, "--db") {
         ensure!(!flag(args, "--listen") && !flag(args, "--port"), "choose --db or the live core's listen address");
-        let key = database_key(args, false)?;
-        let (db, lock) = krnl_api::snapshot::lock_destination(&db_path(args)?)?;
+        let requested = db_path(args)?;
+        let (db, lock) = krnl_api::snapshot::lock_destination(&requested)?;
+        ensure!(
+            !krnl_api::hosted::fence_path(&requested).try_exists()?
+                && !krnl_api::hosted::fence_path(&db).try_exists()?,
+            "the workspace is fenced"
+        );
         ensure!(!krnl_keys::database_is_new(&db)?, "no workspace database at {}", db.display());
+        let key = database_key(args, false)?;
         let store = Store::open_locked(lock, &db, &key)?;
         let mut deleted = 0;
         loop {
             let batch = store.prune_legacy_ops_batch()?;
+            krnl_api::hosted::log_prune_progress(deleted, deleted + batch.deleted as u64);
             if batch.deleted == 0 {
                 break;
             }
-            deleted += batch.deleted;
+            deleted += batch.deleted as u64;
         }
         println!("{}", serde_json::json!({ "deletedOps": deleted }));
         return Ok(());
@@ -430,7 +437,7 @@ fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Con
         tracing::info!("--restore: {} has data already, so nothing was restored", db.display());
     }
     let key = database_key(args, new)?;
-    Ok((Store::open_locked(lock, &db, &key)?, key))
+    Ok((Store::open_for_serving(lock, &db, &key)?, key))
 }
 
 async fn serve(args: &[String]) -> Result<()> {
@@ -497,6 +504,7 @@ async fn serve(args: &[String]) -> Result<()> {
     let (port, mut task) = krnl_api::serve_on_until(app.clone(), listener, async {
         stopped.await.ok();
     })?;
+    app.start_legacy_history_backfill();
     let url = match app.public_origin_text() {
         Some(origin) => origin,
         None => {
@@ -802,6 +810,36 @@ mod tests {
         let err = open_workspace(&args(&["--init"]), &db, true, None).err().unwrap().to_string();
         assert!(err.contains("interrupted") && err.contains("/data/krnl.db.replaced-1-ab"), "{err}");
         assert!(!db.exists(), "an empty database was made in its place");
+    }
+
+    #[test]
+    fn offline_prune_refuses_to_open_a_fenced_database() {
+        let dir = test_dir("krnl-prune-fenced-");
+        let db = dir.path().join("workspace.db");
+        let key = [3; 32];
+        let store = Store::open_with_legacy_ops(&db, &key).unwrap();
+        store.write(|w| w.insert(krnl_core::Table::Workspaces, Default::default())).unwrap();
+        drop(store);
+        let before = std::fs::read(&db).unwrap();
+        let marker = krnl_api::hosted::fence_path(&db);
+        std::fs::write(&marker, b"{}").unwrap();
+        let db_arg = db.to_str().unwrap();
+        let key_hex = hex::encode(key);
+        let command =
+            |name: &str| args(&["krnl-serve", "maintenance", "prune-ops", "--db", name, "--key-hex", &key_hex]);
+        let error = prune_ops(&command(db_arg)).unwrap_err().to_string();
+        assert!(error.contains("workspace is fenced"), "{error}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias.db");
+            std::os::unix::fs::symlink(&db, &alias).unwrap();
+            let error = prune_ops(&command(alias.to_str().unwrap())).unwrap_err().to_string();
+            assert!(error.contains("workspace is fenced"), "{error}");
+        }
+        std::fs::remove_file(marker).unwrap();
+        prune_ops(&command(db_arg)).unwrap();
+        assert!(Store::open(&db, &key).unwrap().ops_since(0, 10).unwrap().0.is_empty());
     }
 
     #[cfg(unix)]

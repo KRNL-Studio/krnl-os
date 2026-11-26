@@ -188,7 +188,7 @@ fn remove_if_there(path: &Path) -> Result<()> {
 }
 
 /// A file and the SQLite and lock files that go with it.
-fn remove_with_sidecars(path: &Path) {
+pub(crate) fn remove_with_sidecars(path: &Path) {
     remove_database_files(path);
     remove_if_there(&sibling(path, ".krnl-lock")).ok();
 }

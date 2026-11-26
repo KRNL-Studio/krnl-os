@@ -23,7 +23,9 @@ use crate::{track, Read, Store, Write};
 
 mod legacy_history;
 pub use legacy_history::PrunedOpsBatch;
-pub(crate) use legacy_history::{backfill_legacy_history, compact_clock, remember_clock};
+pub(crate) use legacy_history::{
+    backfill_legacy_history, compact_clock, has_sync_enrollment, latest_legacy_clock, remember_clock,
+};
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
 pub const TOMBSTONE: &str = "_deleted";
@@ -808,8 +810,12 @@ impl<'c> Write<'c> {
         if local_write_table(table) {
             return Ok(());
         }
+        // A legacy opt-in after pruning must continue above the previous backfill cursor.
         self.conn
-            .prepare_cached("insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, ?4, ?5)")?
+            .prepare_cached("insert into ops (seq, hlc, tbl, id, field, value)
+                values (max(coalesce((select max(seq) from ops), 0),
+                            coalesce((select cast(value as integer) from meta where key = 'compact_ops_backfill_seq'), 0)) + 1,
+                        ?1, ?2, ?3, ?4, ?5)")?
             .execute(rusqlite::params![hlc.encode(), table.number(), id, field, value.map(|v| v.to_string())])?;
         Ok(())
     }

@@ -212,10 +212,12 @@ krnl-serve backup list   # verified backups' keys, newest first
 
 ### Reclaim space from the old sync log
 
-The core saves deletion, import and template records separately on open. A database already
+The core saves deletion, import and template records separately. It can serve requests while the
+backfill runs and logs `legacy history backfill complete` when it finishes. A database already
 enrolled in sync keeps its full log. Pruning is manual. Run it on the core's machine with
 `KRNL_ADMIN_TOKEN` in the environment and the host the core is configured to answer. The core
-stays up and releases its writer between batches. If the command is interrupted, run it again.
+stays up and releases its writer between batches. Pruning can start once backfill is complete.
+If a backup is running or the command is interrupted, run it again when the core is ready.
 Each committed deletion stays done. A backup made before pruning can recover the full sync log.
 
 ```sh

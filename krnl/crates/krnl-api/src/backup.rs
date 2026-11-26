@@ -278,6 +278,7 @@ fn upload_file(client: &S3Client, object: &str, path: &Path, size: u64) -> Resul
 pub fn backup_once(app: &App, config: &BackupConfig) -> Result<BackupInfo> {
     let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
     let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
+    let _backup = app.backup_or_prune.lock().unwrap_or_else(|e| e.into_inner());
     // Known to be running from before its time is taken: the offloader keeps every object given up
     // since (`BackupGc`).
     app.backup_gc.began(jiff::Timestamp::now().as_millisecond());

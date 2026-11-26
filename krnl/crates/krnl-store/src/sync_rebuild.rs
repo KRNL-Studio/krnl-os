@@ -296,7 +296,9 @@ mod tests {
         });
         assert!(attempted.is_err());
         drop(late);
-        let late = Store::open_with_legacy_ops(&path, &key).unwrap();
+        let late = Store::open(&path, &key).unwrap();
+        assert!(late.records_legacy_ops());
+        assert!(late.prune_legacy_ops_batch().is_err());
         assert_eq!(late.read(|r| r.sync_row_state_v2(&parent)).unwrap(), pre_cut_state);
         assert!(late.read(|r| r.pending_sync_dirty_v2(50)).unwrap().is_empty());
         assert!(late.read(|r| r.repair_audit_v2(0, 50)).unwrap().is_empty());
@@ -322,7 +324,7 @@ mod tests {
         assert!(search(&late, &workspace, "transient").is_empty());
 
         drop(late);
-        let late = Store::open_with_legacy_ops(&path, &key).unwrap();
+        let late = Store::open(&path, &key).unwrap();
         let dirty = late.read(|r| r.pending_sync_dirty_v2(50)).unwrap();
         let excluded = late.read(|r| r.repair_audit_v2(0, 50)).unwrap();
         assert_eq!(excluded.len(), 2);

@@ -994,13 +994,15 @@ impl<'c> Write<'c> {
     fn log_new_row(&self, table: Table, id: &str, created: f64, body: &Doc) -> Result<()> {
         if !self.local_projection.get() {
             if !self.records_legacy_ops() {
-                if table == Table::Workspaces {
-                    self.remember_workspace(id)?;
+                if !local_write_table(table) {
+                    if table == Table::Workspaces {
+                        self.remember_workspace(id)?;
+                    }
+                    if let Some(workspace) = body.get("workspaceId").and_then(Value::as_str) {
+                        self.remember_workspace(workspace)?;
+                    }
                 }
-                if let Some(workspace) = body.get("workspaceId").and_then(Value::as_str) {
-                    self.remember_workspace(workspace)?;
-                }
-                return self.remember_template_creation(table, id, &created_value(created), body);
+                return Ok(());
             }
             self.log(&self.tick(), table, id, "_creationTime", Some(&created_value(created)))?;
             for (key, value) in body {
@@ -1151,7 +1153,7 @@ impl<'c> Write<'c> {
         after: Option<&Value>,
     ) -> Result<()> {
         if !self.records_legacy_ops() {
-            if field == "workspaceId" {
+            if field == "workspaceId" && !local_write_table(table) {
                 if let Some(workspace) = after.and_then(Value::as_str) {
                     self.remember_workspace(workspace)?;
                 }
@@ -1194,6 +1196,7 @@ impl<'c> Write<'c> {
                     self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
                 } else {
                     self.remember_deleted_row(table, id)?;
+                    self.forget_deleted_template(table, id, &before)?;
                 }
             }
             // remove_row already tracks the before image.

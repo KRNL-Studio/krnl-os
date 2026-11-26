@@ -176,6 +176,8 @@ pub struct App {
     pub(crate) backups: std::sync::OnceLock<backup::BackupConfig>,
     /// What the offloader knows of the backups before it deletes an object (backup.rs `BackupGc`).
     pub(crate) backup_gc: backup::BackupGc,
+    /// Keeps pruning out of the interval when a backup can still be reading from the WAL.
+    pub(crate) backup_or_prune: std::sync::Mutex<()>,
     /// The origin a hosted core is reached at (`set_public_origin`), for the links it makes.
     pub(crate) public_origin: std::sync::OnceLock<url::Url>,
     /// The one other origin (a KRNL Cloud dashboard) that may hand a browser a session at
@@ -291,6 +293,7 @@ impl App {
             blob_delete_grace_ms: std::sync::atomic::AtomicU64::new(storage::DEFAULT_DELETE_GRACE.as_millis() as u64),
             backups: Default::default(),
             backup_gc: Default::default(),
+            backup_or_prune: Default::default(),
             public_origin: Default::default(),
             session_origin: Default::default(),
             trust_proxy: Default::default(),

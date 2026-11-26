@@ -627,13 +627,15 @@ mod tests {
         refuses(perform(&store, PIN, 3, 4, Action::Control), Refusal::Unavailable);
         refuses(store.write(|tx| tx.retire_authority(PIN, successor)), Refusal::Busy);
         drop(store);
-        let store = Store::open_with_legacy_ops(&path, &KEY).unwrap();
+        let store = Store::open(&path, &KEY).unwrap();
+        assert!(store.records_legacy_ops());
+        assert!(store.prune_legacy_ops_batch().is_err());
         assert!(perform(&store, PIN, 2, 4, Action::Start(fence)).unwrap().replayed);
         refuses(store.write(|tx| tx.retire_authority(PIN, successor)), Refusal::Busy);
         perform(&store, PIN, 4, 4, Action::FinishConfirmed(fence)).unwrap();
         store.write(|tx| tx.retire_authority(PIN, successor)).unwrap();
         drop(store);
-        let store = Store::open_with_legacy_ops(&path, &KEY).unwrap();
+        let store = Store::open(&path, &KEY).unwrap();
         store.write(|tx| tx.retire_authority(PIN, successor)).unwrap();
         refuses(
             store.write(|tx| tx.retire_authority(PIN, AuthorityPin { device: [7; 32], ..successor })),

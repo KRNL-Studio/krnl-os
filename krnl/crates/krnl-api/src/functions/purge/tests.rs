@@ -22,6 +22,25 @@ use crate::functions::{find, job, now_ms, Job};
 
 type Rows = BTreeMap<String, (Table, Value)>;
 
+#[test]
+fn a_pruned_tombstone_still_overrides_an_imported_media_claim() {
+    let mut w = World::new("purge-pruned-media-claim");
+    let document = w.put(Table::Docs, json!({"workspaceId":w.ws, "title":"document"}));
+    let claim = crate::functions::fields(json!({"workspaceId":w.ws, "docId":document}));
+    let media = w.put(Table::DocMedia, Value::Object(claim.clone()));
+    let verify = |world: &World, id: &str| {
+        world
+            .app
+            .store
+            .read(|r| verified_kept_claim(r, Table::DocMedia, id, &world.ws, &claim).map_err(Into::into))
+            .unwrap()
+    };
+    assert!(verify(&w, &krnl_core::new_id(Table::DocMedia)));
+    w.app.store.write(|tx| tx.delete(Table::DocMedia, &media)).unwrap();
+    crate::functions::world::prune_legacy_history(&mut w.app);
+    assert!(!verify(&w, &media));
+}
+
 // TS: hub/convex/lib/purge.ts children. Project issues follow status and rank before creation.
 #[test]
 fn a_partial_project_purge_takes_issues_in_the_hosted_index_order() {

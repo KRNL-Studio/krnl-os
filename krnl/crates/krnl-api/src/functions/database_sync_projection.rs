@@ -453,7 +453,8 @@ mod tests {
         receive(&target, 2);
         assert!(target.read(|r| Ok(assert_current(r).is_err())).unwrap());
         drop(target);
-        target = Store::open_with_legacy_ops(&target_path, &[8; 32]).unwrap();
+        target = Store::open(&target_path, &[8; 32]).unwrap();
+        assert!(target.records_legacy_ops());
         refresh(&target);
         assert_eq!(value(&target), (Some(1.0), Some(1.0)));
 

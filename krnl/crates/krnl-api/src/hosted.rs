@@ -37,7 +37,7 @@ use crate::{json_answer, App};
 
 mod ops;
 pub(crate) use ops::{admin_prune_ops, ADMIN_PRUNE_OPS};
-pub use ops::{prune_ops, vacuum_workspace};
+pub use ops::{log_prune_progress, prune_ops, vacuum_workspace};
 
 // ----- CORS -----
 

@@ -1,5 +1,8 @@
 //! The facts that live product features still need from the retired v1 journal.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
 use anyhow::{ensure, Result};
 use krnl_core::{Hlc, Table};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -22,79 +25,240 @@ pub struct PrunedOpsBatch {
 }
 
 pub(crate) fn compact_clock(conn: &Connection) -> Result<Option<Hlc>> {
-    let saved: Option<String> =
-        conn.query_row("select value from meta where key = 'compact_ops_hlc'", [], |r| r.get(0)).optional()?;
+    let saved: Option<String> = conn
+        .prepare_cached("select value from meta where key = 'compact_ops_hlc'")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
     Ok(saved.as_deref().and_then(Hlc::decode))
 }
 
-pub(crate) fn remember_clock(conn: &Connection, hlc: &str) -> Result<()> {
-    conn.execute(
-        "insert into meta values ('compact_ops_hlc', ?1)
-          on conflict(key) do update set value = excluded.value where value < excluded.value",
-        [hlc],
-    )?;
+pub(crate) fn remember_clock(conn: &Connection, hlc: Hlc) -> Result<()> {
+    if Some(hlc) > compact_clock(conn)? {
+        conn.prepare_cached("insert or replace into meta values ('compact_ops_hlc', ?1)")?.execute([hlc.encode()])?;
+    }
     Ok(())
 }
 
-/// Run after the old schema's adoption and scrub migrations have used the full journal.
+/// The optional sync tables are installed by the sync APIs. The journal and origins tables
+/// are in the base schema, so their contents, not their existence, identify a replica.
+pub(crate) fn has_sync_enrollment(conn: &Connection, path: &Path) -> Result<bool> {
+    let enrolled: bool = conn
+        .prepare_cached(
+            "select exists(select 1 from meta where key = 'sync_capture_v2'
+                 union all select 1 from migrations where name >= 'sync/' and name < 'sync0'
+                 union all select 1 from sync_journal_v2
+                 union all select 1 from sync_origins_v2)",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if enrolled {
+        return Ok(true);
+    }
+    let peer_db = path.with_file_name("sync.db");
+    if path == peer_db {
+        return Ok(false);
+    }
+    // A v1 profile opens its peer database beside the workspace database.
+    match peer_db.metadata() {
+        Ok(meta) => Ok(meta.is_file() && meta.len() != 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) fn latest_legacy_clock(conn: &Connection) -> Result<Option<Hlc>> {
+    let mut stmt = conn.prepare_cached("select hlc from ops order by hlc desc")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(clock) = Hlc::decode(row.get_ref(0)?.as_str()?) {
+            return Ok(Some(clock));
+        }
+    }
+    Ok(None)
+}
+
+const BACKFILL_ROWS: i64 = 50_000;
+const CURSOR: &str = "compact_ops_backfill_seq";
+
+fn backfill_cursor(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .prepare_cached("select cast(value as integer) from meta where key = ?1")?
+        .query_row([CURSOR], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn backfill_pending(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("select exists(select 1 from ops where seq > ?1)")?
+        .query_row([backfill_cursor(conn)?], |r| r.get(0))?)
+}
+
+/// Run after adoption and scrub migrations have read the original journal.
 pub(crate) fn backfill_legacy_history(conn: &Connection) -> Result<()> {
-    let (last_seq, newest): (Option<i64>, Option<String>) =
-        conn.query_row("select (select max(seq) from ops), (select max(hlc) from ops)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-    let Some(newest) = newest else { return Ok(()) };
-    // A legacy opt-in may have received a new entry with an older HLC.
-    let cursor = format!("{}:{newest}", last_seq.unwrap_or(0));
-    let previous: Option<String> =
-        conn.query_row("select value from meta where key = 'compact_ops_backfill'", [], |r| r.get(0)).optional()?;
-    if previous.as_ref() == Some(&cursor) {
-        return Ok(());
+    while backfill_batch(conn, BACKFILL_ROWS)? {}
+    Ok(())
+}
+
+fn backfill_batch(conn: &Connection, limit: i64) -> Result<bool> {
+    #[derive(Default)]
+    struct History {
+        deleted: bool,
+        merged_change: bool,
+        merged_delete: bool,
+    }
+
+    if !backfill_pending(conn)? {
+        return Ok(false);
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    // Some old callers read raw ops and some read merge_ops, which ignores malformed keys.
-    tx.execute_batch(
-        "insert into legacy_row_history
-           select id, 1, max(field = '_deleted'), max(ignored.hlc is null),
-                  max(field = '_deleted' and ignored.hlc is null)
-             from ops left join ignored_nul_ops ignored using (hlc) group by id
-           on conflict(id) do update set
-             saw_change = 1, saw_delete = max(saw_delete, excluded.saw_delete),
-             merged_change = max(merged_change, excluded.merged_change),
-             merged_delete = max(merged_delete, excluded.merged_delete);",
-    )?;
-    tx.execute(
-        "insert or ignore into known_workspaces select id from ops where tbl = ?1",
-        [Table::Workspaces.number()],
-    )?;
-    tx.execute_batch(
-        "insert or ignore into known_workspaces
-           select case when json_valid(value) then value ->> '$' end
-             from ops where field = 'workspaceId';",
-    )?;
-    for &(table, fields) in TEMPLATE_FIELDS {
-        let fields = fields.iter().map(|field| format!("'{field}'")).collect::<Vec<_>>().join(", ");
-        tx.execute(
-            &format!(
-                "insert or ignore into template_creation
-                   select o.tbl, o.id, o.field, o.hlc, o.value from ops o
-                    where o.tbl = ?1 and o.field in ('_creationTime', 'workspaceId', {fields})
-                      and o.hlc = (
-                          select min(f.hlc) from ops f
-                           where f.id = o.id and f.tbl = o.tbl and f.field = o.field
-                             and (f.field = '_creationTime' or f.hlc >= (
-                                  select min(c.hlc) from ops c
-                                   where c.id = o.id and c.tbl = o.tbl and c.field = '_creationTime'))
-                             and (f.field in ('_creationTime', 'workspaceId') or f.value is not null)
-                      )"
-            ),
-            [table.number()],
+    let after = backfill_cursor(&tx)?;
+    let mut last = after;
+    let mut clock = None;
+    let mut facts = BTreeMap::<String, History>::new();
+    let mut workspaces = BTreeSet::new();
+    {
+        // Read by rowid once. Large field values are needed only for workspace references.
+        let mut select = tx.prepare_cached(
+            "select o.seq, o.hlc, o.tbl, o.id, o.field, case when o.field = 'workspaceId' then o.value end,
+                    ignored.hlc is null
+               from ops o left join ignored_nul_ops ignored using (hlc)
+              where o.seq > ?1 order by o.seq limit ?2",
         )?;
+        let mut rows = select.query((after, limit))?;
+        while let Some(row) = rows.next()? {
+            last = row.get(0)?;
+            clock = clock.max(Hlc::decode(row.get_ref(1)?.as_str()?));
+            let table: u32 = row.get(2)?;
+            let id: String = row.get(3)?;
+            let field = row.get_ref(4)?.as_str()?;
+            let merged: bool = row.get(6)?;
+            if table == Table::Workspaces.number() {
+                workspaces.insert(id.clone());
+            }
+            if field == "workspaceId" {
+                if let Some(value) = row.get::<_, Option<String>>(5)? {
+                    if let Ok(workspace) = serde_json::from_str::<String>(&value) {
+                        workspaces.insert(workspace);
+                    }
+                }
+            }
+            let history = facts.entry(id).or_default();
+            history.deleted |= field == crate::TOMBSTONE;
+            history.merged_change |= merged;
+            history.merged_delete |= field == crate::TOMBSTONE && merged;
+        }
     }
-    if Hlc::decode(&newest).is_some() {
-        remember_clock(&tx, &newest)?;
+    {
+        let mut remember = tx.prepare_cached(
+            "insert into legacy_row_history values (?1, 1, ?2, ?3, ?4)
+             on conflict(id) do update set saw_change = 1, saw_delete = max(saw_delete, excluded.saw_delete),
+                  merged_change = max(merged_change, excluded.merged_change),
+                  merged_delete = max(merged_delete, excluded.merged_delete)",
+        )?;
+        for (id, history) in facts {
+            remember.execute((id, history.deleted, history.merged_change, history.merged_delete))?;
+        }
+        let mut remember = tx.prepare_cached("insert or ignore into known_workspaces values (?1)")?;
+        for workspace in workspaces {
+            remember.execute([workspace])?;
+        }
     }
-    tx.execute("insert or replace into meta values ('compact_ops_backfill', ?1)", [cursor])?;
+    if let Some(clock) = clock {
+        remember_clock(&tx, clock)?;
+    }
+    tx.execute("insert or replace into meta values (?1, ?2)", (CURSOR, last.to_string()))?;
+    if !backfill_pending(&tx)? {
+        backfill_template_proofs(&tx)?;
+    }
     tx.commit()?;
+    Ok(true)
+}
+
+// A source-less built-in still needs every proof. Custom installs only need the original slug.
+fn template_targets(conn: &Connection) -> Result<BTreeMap<(u32, String), bool>> {
+    let mut targets = BTreeMap::new();
+    let mut stmt = conn.prepare_cached(
+        "select id, doc -> '$.template' from uiPages
+          where json_type(doc, '$.template') = 'object'
+            and (json_type(doc, '$.template.source') is null or coalesce(doc ->> '$.installKey', '') = '')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let page: String = row.get(0)?;
+        let template: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        let builtin = template.get("source").is_none() && template["id"] == "burn-tracker@v1";
+        let first = template.pointer("/pages/0").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(&page);
+        targets.entry((Table::UiPages.number(), first.to_owned())).or_insert(false);
+        if builtin {
+            targets.insert((Table::UiPages.number(), page), true);
+            for (table, key) in [(Table::Databases, "databases"), (Table::UiWidgets, "widgets")] {
+                for item in template[key].as_array().into_iter().flatten() {
+                    if let Some(id) = item["id"].as_str().filter(|id| krnl_core::id::is_id_of(id, table)) {
+                        targets.insert((table.number(), id.to_owned()), true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
+fn backfill_template_proofs(conn: &Connection) -> Result<()> {
+    let targets = template_targets(conn)?;
+    forget_unreferenced_templates(conn, &targets)?;
+    // Indexed per-row seeks, limited to surviving legacy installs and their referenced rows.
+    let mut creation = conn.prepare_cached(
+        "select min(hlc) from template_field_history where tbl = ?1 and id = ?2 and field = '_creationTime'",
+    )?;
+    let mut end = conn.prepare_cached(
+        "select min(hlc) from template_field_history where tbl = ?1 and id = ?2 and field = 'workspaceId' and hlc >= ?3",
+    )?;
+    let mut first = conn.prepare_cached(
+        "select hlc, value from template_field_history
+          where tbl = ?1 and id = ?2 and field = ?3 and hlc between ?4 and ?5
+            and (field in ('_creationTime', 'workspaceId') or value is not null)
+          order by hlc limit 1",
+    )?;
+    let mut clear = conn.prepare_cached("delete from template_creation where tbl = ?1 and id = ?2")?;
+    let mut save = conn.prepare_cached("insert into template_creation values (?1, ?2, ?3, ?4, ?5)")?;
+    for ((table, id), full) in targets {
+        let Some(start) = creation.query_row((table, &id), |row| row.get::<_, Option<String>>(0))? else { continue };
+        let Some(last) = end.query_row((table, &id, &start), |row| row.get::<_, Option<String>>(0))? else { continue };
+        let fields = if full {
+            TEMPLATE_FIELDS.iter().find(|(t, _)| t.number() == table).map_or(&[][..], |(_, names)| *names)
+        } else {
+            &["slug"][..]
+        };
+        let mut proofs = Vec::new();
+        for field in ["_creationTime", "workspaceId"].into_iter().chain(fields.iter().copied()) {
+            let row = first
+                .query_row((table, &id, field, &start, &last), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .optional()?;
+            if let Some((hlc, value)) = row {
+                proofs.push((field, hlc, value));
+            }
+        }
+        clear.execute((table, &id))?;
+        for (field, hlc, value) in proofs {
+            save.execute((table, &id, field, hlc, value))?;
+        }
+    }
+    Ok(())
+}
+
+fn forget_unreferenced_templates(conn: &Connection, targets: &BTreeMap<(u32, String), bool>) -> Result<()> {
+    let existing = conn
+        .prepare_cached("select distinct tbl, id from template_creation")?
+        .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut delete = conn.prepare_cached("delete from template_creation where tbl = ?1 and id = ?2")?;
+    for key in existing {
+        if !targets.contains_key(&key) {
+            delete.execute((key.0, &key.1))?;
+        }
+    }
     Ok(())
 }
 
@@ -111,7 +275,10 @@ impl Read<'_> {
             .prepare_cached(
                 "select exists(select 1 from known_workspaces where id = ?1
                    union all select 1 from known_rows where id = ?1
-                   union all select 1 from ops where ?3 and field = 'workspaceId' and value = ?2)",
+                   union all select 1 from ops where field = 'workspaceId' and value = ?2
+                      and seq > case when ?3 then 0 else coalesce(
+                        (select cast(value as integer) from meta where key = 'compact_ops_backfill_seq'), 0)
+                      end)",
             )?
             .query_row(params![id, encoded, self.records_legacy_ops()], |r| r.get(0))?)
     }
@@ -125,25 +292,22 @@ impl Read<'_> {
 }
 
 impl Write<'_> {
-    /// Remember the immutable inputs that a legacy template install uses to prove its origin.
-    pub(crate) fn remember_template_creation(
-        &self,
-        table: Table,
-        id: &str,
-        created: &Value,
-        doc: &crate::Doc,
-    ) -> Result<()> {
-        let Some((_, fields)) = TEMPLATE_FIELDS.iter().find(|(t, _)| *t == table) else { return Ok(()) };
-        let mut insert = self.conn.prepare_cached("insert into template_creation values (?1, ?2, ?3, ?4, ?5)")?;
-        let mut record = |field: &str, value: &Value| -> Result<()> {
-            insert.execute(params![table.number(), id, field, self.tick().encode(), value.to_string()])?;
-            Ok(())
-        };
-        record("_creationTime", created)?;
-        for field in fields.iter().copied().chain(["workspaceId"]) {
-            if let Some(value) = doc.get(field) {
-                record(field, value)?;
+    pub(crate) fn forget_deleted_template(&self, table: Table, id: &str, before: &crate::Doc) -> Result<()> {
+        if table == Table::UiPages {
+            self.conn
+                .prepare_cached("delete from template_creation where tbl = ?1 and id = ?2")?
+                .execute((table.number(), id))?;
+            if before.get("template").is_some_and(Value::is_object) {
+                forget_unreferenced_templates(self.conn, &template_targets(self.conn)?)?;
             }
+        } else if matches!(table, Table::Databases | Table::UiWidgets)
+            && self
+                .conn
+                .prepare_cached("select exists(select 1 from template_creation where tbl = ?1 and id = ?2)")?
+                .query_row((table.number(), id), |row| row.get::<_, bool>(0))?
+        {
+            // A surviving legacy page can still need the provenance of a deleted row.
+            forget_unreferenced_templates(self.conn, &template_targets(self.conn)?)?;
         }
         Ok(())
     }
@@ -171,20 +335,46 @@ impl Store {
         self.record_legacy_ops
     }
 
+    pub fn legacy_history_pending(&self) -> Result<bool> {
+        if self.records_legacy_ops() {
+            return Ok(false);
+        }
+        self.read(|r| backfill_pending(r.conn()))
+    }
+
     #[cfg(any(test, feature = "testkit"))]
     pub fn stop_recording_legacy_ops(&mut self) -> Result<()> {
-        ensure!(self.read(|r| r.sync_capture_device_v2())?.is_none(), "sync capture needs the full journal");
+        ensure!(!self.read(|r| has_sync_enrollment(r.conn(), self.path()))?, "sync enrollment needs the full journal");
         let conn = self.writer.get_mut().unwrap();
         backfill_legacy_history(conn)?;
         self.record_legacy_ops = false;
         Ok(())
     }
 
-    /// Release the writer between batches. Backfill ran before this store opened for use.
+    /// Finish one durable chunk while the core serves using the still-present old journal.
+    pub fn backfill_legacy_history_batch(&self) -> Result<bool> {
+        let conn = self.writer.lock().unwrap_or_else(|err| err.into_inner());
+        if self.records_legacy_ops() || self.writes_closed() || !backfill_pending(&conn)? {
+            return Ok(false);
+        }
+        if has_sync_enrollment(&conn, self.path())? {
+            return Ok(false);
+        }
+        let processed = backfill_batch(&conn, BACKFILL_ROWS)?;
+        if let Some(clock) = compact_clock(&conn)? {
+            self.clock.lock().unwrap().observe(clock);
+        }
+        Ok(processed)
+    }
+
+    /// Release the writer between batches. Readers keep the old journal until backfill finishes.
     /// A retry picks up the remaining rows. This only changes the old log.
     pub fn prune_legacy_ops_batch(&self) -> Result<PrunedOpsBatch> {
         ensure!(!self.records_legacy_ops(), "the workspace is still recording the full legacy log");
         self.write(|w| {
+            w.ensure_baseline_writable_v2()?;
+            ensure!(!has_sync_enrollment(w.conn(), self.path())?, "sync enrollment needs the full journal");
+            ensure!(!backfill_pending(w.conn())?, "legacy history backfill is still running");
             let mut select = w.conn.prepare_cached("select seq, octet_length(value) from ops order by seq limit ?1")?;
             let mut batch = select.query([BATCH_SIZE])?;
             let mut cutoff = None;
@@ -197,10 +387,11 @@ impl Store {
                 cutoff = Some(row.get::<_, i64>(0)?);
             }
             drop(batch);
-            let deleted = match cutoff {
-                Some(last) => w.conn.prepare_cached("delete from ops where seq <= ?1")?.execute([last])?,
-                None => 0,
-            };
+            let deleted = cutoff
+                .map_or(Ok(0), |last| w.conn.prepare_cached("delete from ops where seq <= ?1")?.execute([last]))?;
+            if !w.conn.prepare_cached("select exists(select 1 from ops)")?.query_row([], |row| row.get::<_, bool>(0))? {
+                w.conn.prepare_cached("delete from ignored_nul_ops")?.execute([])?;
+            }
             Ok(PrunedOpsBatch { deleted })
         })
     }
@@ -267,8 +458,12 @@ mod tests {
         let table = Table::UiPages;
         let page = store
             .write(|w| {
-                let page =
-                    w.insert(table, json!({"slug":"original","workspaceId":"home"}).as_object().unwrap().clone())?;
+                let page = w.insert(
+                    table,
+                    doc(json!({
+                        "slug":"original", "workspaceId":"home", "template":{"id":"custom@v1"}
+                    })),
+                )?;
                 for i in 0..BATCH_SIZE {
                     w.patch(table, &page, json!({"editedAt":i}).as_object().unwrap().clone())?;
                 }
@@ -303,7 +498,7 @@ mod tests {
         // Stop after one transaction and resume on the same workspace.
         drop(store);
         let store = Store::open(&path, &[9; 32]).unwrap();
-        assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted, 3);
+        assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted, 4);
         assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted, 0);
         assert!(store.ops_since(0, 10_000).unwrap().0.is_empty());
         store
@@ -314,6 +509,8 @@ mod tests {
                 assert_eq!(w.get(table, &page)?, page_before);
                 assert_eq!(w.created_field(table, &page, "slug")?, Some(Value::from("original")));
                 assert_eq!(w.created_initial_field(table, &page, "icon")?, Some(None));
+                w.delete(table, &page)?;
+                assert_eq!(w.created_field(table, &page, "slug")?, None);
                 Ok(())
             })
             .unwrap();
@@ -328,6 +525,159 @@ mod tests {
         let store = Store::open(&path, &[9; 32]).unwrap();
         assert!(store.records_legacy_ops());
         assert!(store.prune_legacy_ops_batch().is_err());
+    }
+
+    #[test]
+    fn journal_and_origins_independently_require_legacy_recording() {
+        let key = [9; 32];
+        let table = Table::Issues;
+        let id = new_id(table);
+        for seed in [
+            "insert into sync_journal_v2 (op_id,tbl,id,transaction_id) values (x'01',?1,?2,zeroblob(16))",
+            "insert into sync_origins_v2 (tbl,id,origin) values (?1,?2,'replica')",
+        ] {
+            let (_dir, path) = temp_db("sync-present-without-capture");
+            let store = Store::open(&path, &key).unwrap();
+            assert!(!store.records_legacy_ops());
+            store.write(|w| Ok(w.conn().execute(seed, (table.number(), &id))?)).unwrap();
+            assert!(store.prune_legacy_ops_batch().unwrap_err().to_string().contains("sync enrollment"));
+            drop(store);
+            let store = Store::open(&path, &key).unwrap();
+            assert!(store.records_legacy_ops());
+            assert!(store.prune_legacy_ops_batch().is_err());
+            store.write(|w| w.insert(Table::Workspaces, Default::default())).unwrap();
+            assert_eq!(store.ops_since(0, 10).unwrap().0.len(), 1);
+        }
+    }
+
+    fn doc(value: Value) -> crate::Doc {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn backfill_resumes_by_sequence_and_survives_pruning_out_of_order_clocks() {
+        let (_dir, path) = temp_db("compact-resume");
+        let key = [9; 32];
+        let table = Table::Issues;
+        let id = new_id(table);
+        let ignored = new_id(table);
+        let highest = Hlc { millis: 4_102_444_800_000, counter: 1, device: 1 };
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
+        store
+            .write(|w| {
+                let mut insert =
+                    w.conn().prepare_cached("insert into ops (hlc,tbl,id,field,value) values (?1,?2,?3,?4,?5)")?;
+                insert.execute((highest.encode(), table.number(), &id, "workspaceId", "\"first\""))?;
+                insert.execute(("broken HLC", table.number(), &id, "workspaceId", "\"second\""))?;
+                for i in 0..BATCH_SIZE {
+                    let clock = Hlc { millis: 1, counter: i as u32, device: 1 }.encode();
+                    let (row, field, value) = match i {
+                        0 => (&ignored, TOMBSTONE, "true"),
+                        1 => (&id, "workspaceId", "42"),
+                        2 => (&id, "workspaceId", "{"),
+                        _ => (&id, "title", "\"same\""),
+                    };
+                    insert.execute((&clock, table.number(), row, field, value))?;
+                    if i == 0 {
+                        w.conn().execute("insert into ignored_nul_ops values (?1)", [&clock])?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let lock = store.into_lock();
+        let store = Store::open_for_serving(lock, &path, &key).unwrap();
+        assert!(store.legacy_history_pending().unwrap());
+        assert!(store.prune_legacy_ops_batch().is_err());
+        assert!(store.read(|r| r.workspace_in_history("second")).unwrap());
+        {
+            let conn = store.writer.lock().unwrap();
+            assert!(backfill_batch(&conn, 1).unwrap());
+            assert_eq!(backfill_cursor(&conn).unwrap(), 1);
+            assert_eq!(compact_clock(&conn).unwrap(), Some(highest));
+        }
+        let lock = store.into_lock();
+        let store = Store::open_for_serving(lock, &path, &key).unwrap();
+        assert!(store.legacy_history_pending().unwrap());
+        assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), 1);
+        assert!(store.backfill_legacy_history_batch().unwrap());
+        assert!(!store.backfill_legacy_history_batch().unwrap());
+        store
+            .write(|w| {
+                assert!(w.workspace_in_history("first")?);
+                assert!(w.workspace_in_history("second")?);
+                assert!(!w.workspace_in_history("42")?);
+                assert!(w.row_in_legacy_history(&ignored)?);
+                assert!(!w.moved_in_already(&ignored)?);
+                assert!(!w.tombstoned(&ignored)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted as i64, BATCH_SIZE);
+        let cursor = store.read(|r| backfill_cursor(r.conn())).unwrap();
+        store
+            .write(|w| {
+                w.conn().execute_batch(
+                    "create trigger forbid_rescan before insert on legacy_row_history
+                 begin select raise(abort, 'backfill unexpectedly ran again'); end;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), cursor);
+        assert_eq!(store.prune_legacy_ops_batch().unwrap().deleted, 2);
+        store
+            .write(|w| {
+                assert!(w.row_in_legacy_history(&ignored)?);
+                assert!(!w.moved_in_already(&ignored)?);
+                assert!(!w.tombstoned(&ignored)?);
+                assert!(w.conn().query_row(
+                    "select exists(select 1 from deleted_rows where id=?1)",
+                    [&ignored],
+                    |r| r.get::<_, bool>(0)
+                )?);
+                assert_eq!(w.conn().query_row("select count(*) from ignored_nul_ops", [], |r| r.get::<_, u64>(0))?, 0);
+                w.conn().execute_batch("drop trigger forbid_rescan")?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        let written = store.write(|w| Ok(w.tick())).unwrap();
+        assert!(written > highest);
+        drop(store);
+
+        let legacy = Store::open_with_legacy_ops(&path, &key).unwrap();
+        legacy.write(|w| w.insert(Table::Workspaces, Default::default())).unwrap();
+        assert_eq!(legacy.ops_since(cursor, 10).unwrap().1, cursor + 1);
+        drop(legacy);
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(store.read(|r| backfill_cursor(r.conn())).unwrap(), cursor + 1);
+        assert!(store.write(|w| Ok(w.tick())).unwrap() > written);
+    }
+
+    #[test]
+    fn compact_writes_keep_no_new_template_payloads_or_local_workspace_references() {
+        let (_dir, path) = temp_db("compact-creation");
+        let store = Store::open(&path, &[9; 32]).unwrap();
+        store
+            .write(|w| {
+                w.insert(Table::UiPages, doc(json!({"workspaceId":"shared", "spec":{"name":"page"}})))?;
+                w.insert(Table::UiWidgets, doc(json!({"workspaceId":"shared", "htmlBundle":"html"})))?;
+                let local = w.insert(Table::DatabaseRelationEdges, doc(json!({"workspaceId":"local"})))?;
+                w.patch(Table::DatabaseRelationEdges, &local, doc(json!({"workspaceId":"edited"})))?;
+                assert!(w.workspace_in_history("shared")?);
+                assert!(!w.workspace_in_history("local")?);
+                assert!(!w.workspace_in_history("edited")?);
+                assert_eq!(
+                    w.conn().query_row("select count(*) from template_creation", [], |r| r.get::<_, u64>(0))?,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

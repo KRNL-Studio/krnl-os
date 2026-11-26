@@ -38,7 +38,7 @@ impl Store {
             let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             tempfile::NamedTempFile::new_in(directory)?.persist_noclobber(path)?;
         }
-        let opened = Self::try_open_with(lock, path, key, SyncMode::Off, true, || {
+        let opened = Self::try_open_with(lock, path, key, SyncMode::Off, true, false, || {
             let mut conn = connect_with_sync(path, key, SyncMode::Off)?;
             if fresh {
                 copy_template(&mut conn)?;
