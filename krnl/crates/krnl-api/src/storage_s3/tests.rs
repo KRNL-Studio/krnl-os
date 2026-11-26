@@ -153,6 +153,8 @@ pub(crate) struct Mock {
     pub fail_next: usize,
     /// Answer multipart completions 200 with an error document in the body.
     pub complete_with_error: bool,
+    /// Change a byte of the completed object while preserving its length.
+    pub corrupt_completion: bool,
     /// Answer ranged reads with a Content-Range for other bytes than were asked for.
     pub wrong_range: bool,
     pub ignore_range: bool,
@@ -343,7 +345,10 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
                 return (StatusCode::OK, "<?xml version=\"1.0\"?><Error><Code>InternalError</Code></Error>")
                     .into_response();
             }
-            let whole: Vec<u8> = parts.into_values().flatten().collect();
+            let mut whole: Vec<u8> = parts.into_values().flatten().collect();
+            if mock.corrupt_completion {
+                *whole.first_mut().unwrap() ^= 1;
+            }
             mock.objects.insert(key, whole);
             (
                 StatusCode::OK,

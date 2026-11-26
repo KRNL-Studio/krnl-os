@@ -3,8 +3,8 @@
 //!
 //! Each backup streams a verified SQLite read transaction through zstd and AES-256-GCM into a
 //! private file. Only the compressed, encrypted object goes to
-//! `{prefix}/backups/{UTC time to the millisecond}-{random}.krnl-db.zenc`. The upload is checked by its size in the bucket, and
-//! only then is its marker, `{name}.ok` (its size and SHA-256), written: a backup with no marker is not a
+//! `{prefix}/backups/{UTC time to the millisecond}-{random}.krnl-db.zenc`. The upload is read back
+//! through the restore download path to check its size and SHA-256 before writing `{name}.ok`: a backup with no marker is not a
 //! backup, and is never restored or counted. Each step is tried a few times with a growing wait. After
 //! each backup, only markers written after checking the pinned database's attachments count towards
 //! `retain`. Once there are that many, older backups and uploads can be deleted. Earlier markers
@@ -91,7 +91,7 @@ pub struct BackupInfo {
     pub database_bytes: Option<u64>,
     pub user_version: i64,
     pub created_at: i64,
-    /// The writer checked the pinned database's attachments before marking this object.
+    /// The writer checked the pinned database's attachments and read back this object before marking it.
     #[serde(default)]
     recovery_checked: bool,
     /// Older backups this one's pruning deleted.
@@ -393,9 +393,8 @@ pub(crate) fn backup_at(
         upload_file(client, &object, &spool.0, bytes, &sha256)
     })?;
     with_retry("checking the uploaded backup", config.attempts, config.backoff, || {
-        let found = client.head(&object)?;
-        ensure!(found == Some(bytes), "the bucket holds {found:?} bytes of the backup, not {bytes}");
-        Ok(())
+        check_object_size(client, &object, bytes)?;
+        read_object(client, &object, bytes, &sha256, &mut std::io::sink())
     })?;
     let mut info = BackupInfo {
         object,
@@ -546,12 +545,7 @@ fn download_reserving(
         largest <= max_bytes,
         "the backup needs {largest} bytes, more than the {max_bytes} a restore takes (--max-import-bytes)"
     );
-    let stored = client.head(&info.object)?.context("the backup's database went away")?;
-    ensure!(
-        stored == info.bytes,
-        "the bucket holds {stored} bytes of the backup, not the {} its marker says",
-        info.bytes
-    );
+    check_object_size(client, &info.object, info.bytes)?;
     let dir = into.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_owned);
     if let Some(free) = free_bytes(&dir) {
         let spool = if info.format == 2 { info.bytes } else { 0 };
@@ -559,17 +553,30 @@ fn download_reserving(
         ensure!(free >= need, "{} has {free} bytes free; this restore needs {need}", dir.display());
     }
     let mut out = std::fs::OpenOptions::new().write(true).truncate(true).open(into)?;
+    read_object(client, &info.object, info.bytes, &info.sha256, &mut out)?;
+    out.sync_all()?;
+    Ok(info)
+}
+
+fn check_object_size(client: &S3Client, object: &str, bytes: u64) -> Result<()> {
+    let stored = client.head(object)?.context("the backup's database went away")?;
+    ensure!(stored == bytes, "the bucket holds {stored} bytes of the backup, not the {bytes} expected");
+    Ok(())
+}
+
+/// Stream the exact bytes the restore path sees, without keeping a second copy on disk for the writer.
+fn read_object(client: &S3Client, object: &str, bytes: u64, sha256: &str, out: &mut (impl Write + Send)) -> Result<()> {
     let mut hash = Sha256::new();
     let mut written = 0u64;
     let mut offset = 0u64;
-    while offset < info.bytes {
-        let end = (offset.saturating_add(TRANSFER_BYTES)).min(info.bytes) - 1;
+    while offset < bytes {
+        let end = offset.saturating_add(TRANSFER_BYTES).min(bytes) - 1;
         let received = storage_s3::blocking(|| async {
-            let (mut body, expected) = client.stream_backup_range(&info.object, offset, end, info.bytes).await?;
+            let (mut body, expected) = client.stream_backup_range(object, offset, end, bytes).await?;
             while let Some(frame) = body.frame().await {
                 if let Ok(part) = frame?.into_data() {
                     written = written.saturating_add(part.len() as u64);
-                    ensure!(written <= info.bytes, "the backup grew while it was downloaded");
+                    ensure!(written <= bytes, "the backup grew while it was downloaded");
                     hash.update(&part);
                     out.write_all(&part)?;
                 }
@@ -578,10 +585,9 @@ fn download_reserving(
         })?;
         offset += received;
     }
-    out.sync_all()?;
-    ensure!(written == info.bytes, "the downloaded backup is {written} bytes, not {}", info.bytes);
-    ensure!(hex::encode(hash.finalize()) == info.sha256, "the downloaded backup does not match its hash");
-    Ok(info)
+    ensure!(written == bytes, "the downloaded backup is {written} bytes, not {bytes}");
+    ensure!(hex::encode(hash.finalize()) == sha256, "the downloaded backup does not match its hash");
+    Ok(())
 }
 
 /// Download the newest verified backup object, checking its size and hash against its marker.

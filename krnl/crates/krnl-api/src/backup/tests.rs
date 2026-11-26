@@ -100,6 +100,30 @@ fn a_backup_is_uploaded_checked_and_marked_under_the_workspace_prefix() {
 }
 
 #[test]
+fn a_changed_multipart_upload_does_not_get_a_marker_or_prune_the_last_complete_backup() {
+    let dir = scratch("changed-multipart");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let mut config = s3.config("vps/ws");
+    config.multipart_threshold = 256;
+    config.part_bytes = 256;
+    let client = S3Client::new(config);
+    let older = legacy_backup(&db, &client, &s3, "19691231T235959000Z-00000000");
+    s3.state.lock().unwrap().corrupt_completion = true;
+    let keep_one = BackupConfig { attempts: 1, ..quick(1) };
+    let err = backup_at(&db, &KEY, &client, &keep_one, jiff::Timestamp::UNIX_EPOCH).unwrap_err();
+    assert!(format!("{err:#}").contains("does not match its hash"), "{err:#}");
+    assert!(s3.log().iter().any(|request| request.starts_with("POST ") && request.contains("?uploadId=")));
+    let uploaded = s3.keys().into_iter().find(|object| object.ends_with(V2_SUFFIX)).unwrap();
+    assert!(s3.object(&format!("{uploaded}{MARKER}")).is_none());
+    assert_eq!(verified(&client).unwrap(), vec![older.object.clone()]);
+    let destination = scratch("changed-multipart-restore");
+    let target = destination.path().join("krnl.db");
+    assert_eq!(restore_latest(&client, &target, &KEY, false).unwrap().object, older.object);
+    assert_eq!(names(&target), vec!["Ada"]);
+}
+
+#[test]
 fn a_store_that_is_down_for_a_moment_is_tried_again_and_one_that_stays_down_gets_no_marker() {
     let dir = scratch("retry");
     let dir = dir.path();
