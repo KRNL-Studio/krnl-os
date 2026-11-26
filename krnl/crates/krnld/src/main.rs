@@ -330,7 +330,7 @@ mod unix {
     }
 
     /// `krnld update`: KRNL's newest release in place of this krnld, then the service that runs
-    /// this krnld, if one does, restarted on it through the new krnld's own `service install`.
+    /// this krnld, if one does, restarted on it.
     /// Like `service install`, it refuses to replace a krnld running sessions unless `--force`,
     /// and that krnld starts none meanwhile. Nothing changes until the release is checked.
     async fn update(a: &Args) -> anyhow::Result<()> {
@@ -347,6 +347,7 @@ mod unix {
         }
         let exe = this_krnld()?;
         let name = a.flag("--name").unwrap_or("krnld");
+        let _one = cfg!(target_os = "macos").then(lock_service).transpose()?;
         let service = krnld::service::Service::new(name, exe.clone(), &Dirs::for_user()?)?;
         let installed = service.installed()?;
         let force = a.has("--force");
@@ -361,8 +362,8 @@ mod unix {
             }
             None => None,
         };
-        // The service's krnld is held, and checked to be the one the service manager runs, before
-        // anything is fetched. `service install` checks it again just before it restarts it.
+        // Hold the service's krnld and check it is the one the service manager runs before
+        // fetching the binary.
         let _held = match &restart {
             Some((socket, _)) => {
                 let held = hold(&[PathBuf::from(socket)], force).await?;
@@ -378,6 +379,13 @@ mod unix {
         tokio::task::spawn_blocking(move || krnld::update::put(&to, &binary, &version)).await??;
         println!("krnld {} is at {}.", release.version, exe.display());
         match (restart, installed) {
+            (Some((socket, _)), _) if cfg!(target_os = "macos") => {
+                let (previous, note) = service.restart_launchd().with_context(|| {
+                    format!("could not restart the {name} service; run krnld service install --name {name} --force")
+                })?;
+                print_notes(note);
+                wait_for_service(&service, Path::new(&socket), previous).await?;
+            }
             (Some((socket, state)), _) => {
                 let mut args = vec!["service", "install", "--name", name, "--socket", &socket, "--state", &state];
                 if force {
@@ -422,6 +430,19 @@ mod unix {
                         dirs.socket.display()
                     );
                 }
+                // Older updaters hand off to the new binary with both paths from the plist.
+                // Keep that definition and restart even on the first update to this version.
+                let update_handoff = cfg!(target_os = "macos")
+                    && a.flag("--socket").is_some()
+                    && a.flag("--state").is_some()
+                    && s.installed()?.is_some_and(|d| d.program == s.program && d.args == s.args);
+                let s = if update_handoff { s } else { s.with_terminal_path() };
+                let unchanged = cfg!(target_os = "macos") && (update_handoff || s.launchd_install_is_noop()?);
+                // The SSH installer also puts a binary at the stable program path.
+                let restart = force || update_handoff || std::env::var("KRNLD_RESTART_SERVICE").as_deref() == Ok("1");
+                if unchanged && !restart {
+                    return wait_for_service(&s, &dirs.socket, None).await;
+                }
                 // The krnld the service runs now, and any at the new folder, stop starting
                 // sessions until this ends: it has replaced them, or failed and left them be.
                 let mut sockets = vec![dirs.socket.clone()];
@@ -431,30 +452,15 @@ mod unix {
                 if let (Some(socket), false) = (&serves, force) {
                     runs_at(&s, name, socket).await?;
                 }
-                let s = s.with_terminal_path();
-                for note in s.install()? {
-                    eprintln!("krnld: {note}");
-                }
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-                loop {
-                    let pid = s.status()?.pid;
-                    if pid.is_some() && krnld::client::connect_local(&dirs.socket).await.is_ok() {
-                        println!("krnld is running as a service ({}), pid {}.", s.file()?.display(), pid.unwrap_or(0));
-                        return Ok(());
-                    }
-                    if std::time::Instant::now() > deadline {
-                        let log = if cfg!(target_os = "macos") {
-                            format!("~/Library/Logs/KRNL/{name}.log")
-                        } else {
-                            format!("journalctl --user -u {name}")
-                        };
-                        bail!(
-                            "the service was started but krnld is not answering at {}; see {log}",
-                            dirs.socket.display()
-                        );
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
+                let previous = if unchanged {
+                    let (previous, note) = s.restart_launchd()?;
+                    print_notes(note);
+                    previous
+                } else {
+                    print_notes(s.install()?);
+                    None
+                };
+                wait_for_service(&s, &dirs.socket, previous).await
             }
             Some("uninstall") => {
                 let _held = hold(&serving(&s)?.into_iter().collect::<Vec<_>>(), force).await?;
@@ -475,6 +481,34 @@ mod unix {
                 Ok(())
             }
             _ => bail!("service takes install, uninstall or status"),
+        }
+    }
+
+    fn print_notes(notes: impl IntoIterator<Item = String>) {
+        for note in notes {
+            eprintln!("krnld: {note}");
+        }
+    }
+
+    async fn wait_for_service(s: &krnld::service::Service, socket: &Path, previous: Option<u32>) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(pid) = s.status()?.pid.filter(|&pid| Some(pid) != previous) {
+                if krnld::client::connect_local(socket).await.is_ok() {
+                    println!("krnld is running as a service ({}), pid {pid}.", s.file()?.display());
+                    return Ok(());
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                let name = &s.name;
+                let log = if cfg!(target_os = "macos") {
+                    format!("~/Library/Logs/KRNL/{name}.log")
+                } else {
+                    format!("journalctl --user -u {name}")
+                };
+                bail!("krnld is not answering at {}; see {log}", socket.display());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
 
