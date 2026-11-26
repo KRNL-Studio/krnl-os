@@ -26,6 +26,7 @@ use super::github_lib::{
 use super::github_management::managed;
 use super::js::{js_number_text, js_slice};
 use super::{now_ms, str_of, Functions, Run};
+use crate::remote_auth::session;
 use crate::rpc::Ctx;
 use crate::storage::encode_component;
 use crate::App;
@@ -75,59 +76,69 @@ fn connect_url(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 // TS: hub/convex/lib/github.ts:93 (githubSetupCookie). `headers` are the connectUrl request's.
-pub(crate) fn setup_cookie(app: &App, url: &str, headers: &HeaderMap) -> Option<HeaderValue> {
+pub(crate) async fn setup_cookie(app: &Arc<App>, url: &str, headers: &HeaderMap) -> Option<(HeaderValue, Browser)> {
     let c = hosted_config(app)?;
     let url = url::Url::parse(url).ok()?;
     let (_, raw) = url.query_pairs().find(|(key, _)| key == "state")?;
     let state = read_state(&c.webhook_secret, Some(&raw), now_ms())?;
     state.nonce.as_ref()?;
-    let browser = browser(app, headers)?;
+    let browser = browser(app, headers).await.ok()?;
     // The caller connectUrl answered must be the one the session cookie names.
-    if app.remote_auth.is_remote()
-        && crate::remote_auth::verified_caller(headers).map(|v| v.identity.token_identifier).as_ref()
-            != browser.token_identifier.as_ref()
-    {
-        return None;
+    if let Browser::Hosted(current) = &browser {
+        if crate::remote_auth::verified_caller(headers)
+            .is_none_or(|v| v.identity.token_identifier != current.verified.identity.token_identifier)
+        {
+            return None;
+        }
     }
     let session = app.store.read(|r| setup_session(app, r, &state, &browser)).ok()??;
     let proof = setup_cookie_value(&c.webhook_secret, &raw, &session);
     // TS: `secure`, which is every origin but plain http on this machine.
-    let secure =
-        if app.remote_auth.is_remote() && !crate::remote_auth::session::insecure(app) { "; Secure" } else { "" };
-    format!("{SETUP_COOKIE}={proof}; Path={SETUP_PATH}; Max-Age=3600; HttpOnly; SameSite=Lax{secure}").parse().ok()
+    let secure = if app.remote_auth.is_remote() && !session::insecure(app) { "; Secure" } else { "" };
+    let cookie = format!("{SETUP_COOKIE}={proof}; Path={SETUP_PATH}; Max-Age=3600; HttpOnly; SameSite=Lax{secure}")
+        .parse()
+        .ok()?;
+    Some((cookie, browser))
 }
 
 /// The sign-in a browser holds: the desktop's own, or, on a hosted core, the session its cookie names and who
 /// that session is for.
-pub(crate) struct Browser {
-    /// None on the desktop, where it is the App's one person.
-    token_identifier: Option<String>,
-    session: Option<[u8; 32]>,
+pub(crate) enum Browser {
+    Local,
+    Hosted(session::Current),
 }
 
-fn browser(app: &App, headers: &HeaderMap) -> Option<Browser> {
-    if !app.remote_auth.is_remote() {
-        return Some(Browser { token_identifier: None, session: None });
+impl Browser {
+    pub(crate) fn with_renewed_cookie(&self, app: &App, headers: &HeaderMap, answer: Response) -> Response {
+        match self {
+            Self::Local => answer,
+            Self::Hosted(current) => current.with_renewed_cookie(app, headers, answer),
+        }
     }
-    let name = crate::remote_auth::session::cookie_name(app);
-    let (id_hash, verified, _) = app.remote_auth.sessions.by_cookie(headers, name)?;
-    Some(Browser { token_identifier: Some(verified.identity.token_identifier), session: Some(id_hash) })
+}
+
+async fn browser(app: &Arc<App>, headers: &HeaderMap) -> Result<Browser, Response> {
+    if !app.remote_auth.is_remote() {
+        return Ok(Browser::Local);
+    }
+    session::current(app, headers).await.map(Browser::Hosted)
 }
 
 // The local sign-in replaces WorkOS's session. On the desktop the binding row changes on sign-in replacement, and
 // the launch token changes whenever the App restarts. On a hosted core it is the browser's session, which ends at
 // sign-out.
 fn setup_session(app: &App, r: &Read, state: &Sent, browser: &Browser) -> anyhow::Result<Option<String>> {
-    let (user_id, session) = match (&browser.token_identifier, &browser.session) {
-        (Some(token_identifier), Some(session)) => {
+    let (user_id, session) = match browser {
+        Browser::Hosted(current) => {
+            let token_identifier = &current.verified.identity.token_identifier;
             let Some(user) = crate::access::unique(r, Table::Users, &[("tokenIdentifier", json!(token_identifier))])
                 .map_err(|e| anyhow::anyhow!("{e}"))?
             else {
                 return Ok(None);
             };
-            (json!(str_of(&user, "_id")), format!("{token_identifier}:{}", hex::encode(session)))
+            (json!(str_of(&user, "_id")), format!("{token_identifier}:{}", hex::encode(current.id_hash)))
         }
-        _ => {
+        Browser::Local => {
             let token = &app.identity.token_identifier;
             let Some(binding) = r.first(Table::DeviceSignIns, &[("tokenIdentifier", json!(token))])? else {
                 return Ok(None);
@@ -203,8 +214,16 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 /// connect; without it anyone could claim one.
 // TS: http.ts:215-256
 async fn setup(app: Arc<App>, req: Request) -> Response {
-    let query = req.uri().query().unwrap_or_default().to_owned();
-    let browser = browser(&app, req.headers());
+    let query = req.uri().query().unwrap_or_default();
+    // `url.searchParams.get(name)`: the first, decoded.
+    let param = |name: &str| {
+        url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
+    };
+    let (Some(c), Some(raw)) = (hosted_config(&app), param("state")) else { return redirect("/") };
+    // A change on GitHub's side or a stale link has no setup to finish.
+    let Some(state) = read_state(&c.webhook_secret, Some(&raw), now_ms()).filter(|s| s.nonce.is_some()) else {
+        return redirect("/");
+    };
     let cookie = req
         .headers()
         .get_all(header::COOKIE)
@@ -215,36 +234,48 @@ async fn setup(app: Arc<App>, req: Request) -> Response {
         .find_map(|(key, value)| (key == SETUP_COOKIE).then_some(value))
         .unwrap_or_default()
         .to_owned();
+    if cookie.is_empty() {
+        return redirect("/");
+    }
+    let browser = match browser(&app, req.headers()).await {
+        Ok(browser) => browser,
+        Err(_) if !app.remote_auth.has_authkit() => return redirect("/"),
+        Err(answer) => return answer,
+    };
+    // `Number(url.searchParams.get('installation_id'))`: Number(null) is 0.
+    let installation_id = param("installation_id").map_or(0.0, |s| string_to_number(&s));
+    let code = param("code").filter(|c| !c.is_empty());
     // Asking GitHub blocks, as every outbound call here does.
-    match tokio::task::spawn_blocking(move || setup_answer(&app, &query, &cookie, browser)).await {
-        Ok(res) => res,
+    let core = app.clone();
+    match tokio::task::spawn_blocking(move || {
+        let answer = setup_answer(&core, c, state, (&raw, &cookie), &browser, installation_id, code);
+        (answer, browser)
+    })
+    .await
+    {
+        Ok((answer, browser)) => browser.with_renewed_cookie(&app, req.headers(), answer),
         Err(e) => server_error(e),
     }
 }
 
-fn setup_answer(app: &App, query: &str, cookie: &str, browser: Option<Browser>) -> Response {
-    // `url.searchParams.get(name)`: the first, decoded.
-    let param = |name: &str| {
-        url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
-    };
-    let c = hosted_config(app);
-    let raw = param("state");
-    let state = c.as_ref().and_then(|c| read_state(&c.webhook_secret, raw.as_deref(), now_ms()));
-    // Changed on GitHub's side (a repository added or removed), or a stale link: nothing to do here.
-    let (Some(c), Some(state), Some(raw), Some(browser)) = (c, state, raw, browser) else { return redirect("/") };
-    let session = app.store.read(|r| setup_session(app, r, &state, &browser)).ok().flatten();
-    let Some(session) = session
-        .filter(|session| state.nonce.is_some() && verify_setup_cookie(&c.webhook_secret, &raw, session, cookie))
-    else {
+fn setup_answer(
+    app: &App,
+    c: GitHubConfig,
+    state: Sent,
+    proof: (&str, &str),
+    browser: &Browser,
+    installation_id: f64,
+    code: Option<String>,
+) -> Response {
+    let (raw, cookie) = proof;
+    let session = app.store.read(|r| setup_session(app, r, &state, browser)).ok().flatten();
+    let Some(session) = session.filter(|session| verify_setup_cookie(&c.webhook_secret, raw, session, cookie)) else {
         return redirect("/");
     };
     let back = |outcome: &str| redirect(&format!("/w/{}/p/{}/changelog?github={outcome}", state.w, state.p));
-    // `Number(url.searchParams.get('installation_id'))`: Number(null) is 0.
-    let installation_id = param("installation_id").map_or(0.0, |s| string_to_number(&s));
-    let code = param("code").filter(|c| !c.is_empty());
     let safe = installation_id.fract() == 0.0 && installation_id.abs() <= 9_007_199_254_740_991.0;
     let Some(code) = code.filter(|_| safe && installation_id > 0.0) else { return back("failed") };
-    match connect(app, &c, &state, &browser, &session, installation_id, &code) {
+    match connect(app, &c, &state, browser, &session, installation_id, &code) {
         Ok("signed-out") => redirect("/"),
         Ok(outcome) => back(outcome),
         Err(e) => {
@@ -311,7 +342,10 @@ fn connect(
         .store
         .write_tracked(|w| {
             // TS: githubSessionActive, asked again before saving.
-            let live = browser.session.is_none_or(|id_hash| app.remote_auth.sessions.live(&id_hash));
+            let live = match browser {
+                Browser::Local => true,
+                Browser::Hosted(current) => app.remote_auth.sessions.live(&current.id_hash),
+            };
             if !live || setup_session(app, w, state, browser)?.as_deref() != Some(session) {
                 return Ok(false);
             }
