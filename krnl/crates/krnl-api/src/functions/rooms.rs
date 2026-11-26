@@ -367,6 +367,7 @@ pub fn enter(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krnl_store::test_support::test_dir;
 
     #[test]
     fn codes_are_read_however_they_were_copied() {
@@ -408,10 +409,8 @@ mod tests {
     /// given back, as TS's bucket row rolls back with the mutation. One that commits is kept.
     #[test]
     fn a_try_taken_by_a_write_that_fails_is_given_back() {
-        let dir =
-            std::env::temp_dir().join(format!("krnl-rooms-tries-{}-{:x}", std::process::id(), rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = krnl_store::Store::open_for_test(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
+        let dir = test_dir("krnl-rooms-tries-");
+        let store = krnl_store::Store::open_for_test(&dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
         let who = krnl_core::new_id(Table::Users);
         for i in 0..20 {
             let failed: anyhow::Result<()> = store.write(|w| {
@@ -432,6 +431,5 @@ mod tests {
         assert_eq!(store.write(|w| Ok(take_try_in(w, &who, 1_000.0))).unwrap(), Ok(()), "the tenth");
         assert!(store.write(|w| Ok(take_try_in(w, &who, 1_000.0))).unwrap().is_err());
         drop(store);
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

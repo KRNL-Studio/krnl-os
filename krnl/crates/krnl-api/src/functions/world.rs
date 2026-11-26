@@ -1,6 +1,7 @@
 //! A workspace to test functions in, as today's tests make one with `setup()` and `signIn`: Rohit,
 //! his workspace and its #general, with calls made the way `/api/rpc` makes them.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::Arc;
 
 use krnl_core::access::Visible;
@@ -20,6 +21,7 @@ pub(crate) struct World {
     pub ws: String,
     pub general: String,
     pub me: String,
+    pub(crate) _dir: Option<TempDir>,
 }
 
 pub(crate) fn person(letters: &str) -> Identity {
@@ -33,13 +35,11 @@ pub(crate) fn person(letters: &str) -> Identity {
 impl World {
     /// As inbox.test.ts `world()`: Rohit, his workspace and its #general.
     pub(crate) fn new(name: &str) -> World {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-world-{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+        let dir = test_dir(&format!("krnl-world-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
         let owner = person("rohit");
         let app = Arc::new(App::new(store, owner.clone(), None));
-        let mut w = World { app, owner, ws: String::new(), general: String::new(), me: String::new() };
+        let mut w = World { _dir: Some(dir), app, owner, ws: String::new(), general: String::new(), me: String::new() };
         let me = w.owner.clone();
         w.call(&me, "users:ensure", json!({})).unwrap();
         w.ws = w.call(&me, "workspaces:create", json!({ "name": "KRNL" })).unwrap().as_str().unwrap().into();

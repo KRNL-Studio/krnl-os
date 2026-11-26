@@ -1553,7 +1553,7 @@ fn timed_out_authority_send_survives_restart_without_retry() {
     let identity = f.w.owner.clone();
     let workspace = f.w.ws.clone();
     let project = f.project.clone();
-    drop(f);
+    drop(f.w.app);
 
     let restarted = crate::App::new(Store::open_for_test(&path, &[6; 32]).unwrap(), identity, None);
     let sealing = STANDARD.encode([8u8; 32]);
