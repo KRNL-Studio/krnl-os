@@ -35,6 +35,7 @@ mod macos;
 mod menu;
 mod native_auth;
 mod remote_homes;
+mod save_file;
 mod startup;
 mod update;
 mod window_theme;
@@ -339,6 +340,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
     }
+    if let Err(error) = save_file::install(&handle, &origin) {
+        tracing::warn!(%error, "could not enable saving files");
+    }
     if let Err(error) = remote_homes::install(&handle, &profile, &origin) {
         tracing::warn!(%error, "could not enable remote homes");
     }
@@ -402,6 +406,7 @@ fn main() -> Result<()> {
             remote_homes::remote_home_socket_next,
             remote_homes::remote_home_socket_send,
             remote_homes::remote_home_socket_close,
+            save_file::save_core_file,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
