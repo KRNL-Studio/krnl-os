@@ -1,4 +1,6 @@
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -93,6 +95,76 @@ class WorkflowScopeTests(unittest.TestCase):
                         concurrency["cancel-in-progress"],
                         "${{ github.event_name == 'pull_request' }}",
                     )
+
+    def test_parked_crates_have_their_own_suite(self):
+        workflow = read_workflow("krnl-ci")
+        jobs = workflow["jobs"]
+        self.assertIn("schedule", workflow["on"])
+        self.assertIn("github.event_name == 'schedule'", jobs["sync-tests"]["if"])
+        self.assertIn("needs.core-checks.outputs.sync == 'true'", jobs["sync-tests"]["if"])
+        for job in ("core-checks", "core-tests"):
+            self.assertIn("github.event_name != 'schedule'", jobs[job]["if"])
+            command = next(step["run"] for step in jobs[job]["steps"] if "--workspace" in step.get("run", ""))
+            for crate in ("krnl-sync", "krnl-identity"):
+                self.assertIn(f"--exclude {crate}", command)
+        for command in ("clippy", "test"):
+            self.assertTrue(any(
+                f"cargo {command} -p krnl-identity -p krnl-sync --features krnl-identity/testkit" in step.get("run", "")
+                for step in jobs["sync-tests"]["steps"]
+            ))
+
+    def test_core_change_detector_covers_parked_crates_and_dependencies(self):
+        workflow = read_workflow("krnl-ci")
+        detect = next(step["run"] for step in workflow["jobs"]["core-checks"]["steps"] if step.get("id") == "scope")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                subprocess.run([
+                    "git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args,
+                ], cwd=root, check=True)
+
+            git("init", "-q", "--template=")
+            git("commit", "-qm", "Base", "--allow-empty")
+            for path, needs_sync in {
+                "krnl/crates/krnl-sync/src/lib.rs": True,
+                "krnl/crates/krnl-identity/src/lib.rs": True,
+                "krnl/crates/krnl-core/src/lib.rs": True,
+                "krnl/crates/krnl-store/src/lib.rs": True,
+                "krnl/Cargo.toml": True,
+                "krnl/Cargo.lock": True,
+                "krnl/.cargo/config.toml": True,
+                "krnl/rust-toolchain.toml": True,
+                "krnl/crates/krnl-api/src/lib.rs": False,
+            }.items():
+                with self.subTest(path=path):
+                    self.assertTrue(matches_paths(path, workflow["on"]["pull_request"]["paths"]))
+                    file = root / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("fixture\n")
+                    git("add", "--", path)
+                    git("commit", "-qm", "Change one file")
+                    output = root / "output"
+                    output.write_text("")
+                    subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", detect],
+                        cwd=root, env={"GITHUB_OUTPUT": str(output)}, check=True,
+                    )
+                    self.assertEqual(output.read_text(), "sync=true\n" if needs_sync else "")
+
+    def test_hub_app_and_legacy_use_their_own_runners(self):
+        jobs = read_workflow(HUB)["jobs"]
+        self.assertEqual(jobs["changes"]["runs-on"][-1], "krnl-linux")
+        for suite, runner in (("app", "krnl-linux"), ("legacy", "krnl-2604")):
+            with self.subTest(suite=suite):
+                job = jobs[f"test-{suite}"]
+                self.assertEqual(job["runs-on"][-1], runner)
+                self.assertEqual(job["if"], f"needs.changes.outputs.{suite} == 'true'")
+                commands = [step.get("run", "") for step in job["steps"]]
+                self.assertTrue(any(f"--project={suite}" in command for command in commands))
+                self.assertEqual(any("postgres.sh start" in command for command in commands), suite == "legacy")
+        self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
 
 
 if __name__ == "__main__":
