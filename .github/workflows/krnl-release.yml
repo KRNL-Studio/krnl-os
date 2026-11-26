@@ -15,14 +15,14 @@ name: Desktop release
 # on a fresh runner where nothing of the build runs, and the publish job puts the packages, their
 # signatures and app.json on a release of that tag in the public repository KRNL-Studio/krnl-os-releases
 # (krnl/tools/release-assets.mjs, release-publish.sh), and app.json at `updates/app.json` on its main branch,
-# which installed apps read (GATE-RELEASES). Then the update-live jobs check that an installed older
+# which installed apps read (GATE-RELEASES). Then update-live-linux checks that an installed older
 # build updates itself from that release. No job that builds or runs anything built ever has the
 # release key or the token that publishes.
 # krnld's releases are tagged krnld-vX.Y.Z (krnld-release.yml) and published there the same way.
 on:
   push:
     tags: ['app-v*']
-  # Pull requests check Linux packaging. Run a manual rehearsal to include the Mac packages.
+  # Pull requests exercise the Linux updater fixture. A tag or rehearsal builds the release packages.
   pull_request:
     paths:
       - '.github/workflows/krnl-release.yml'
@@ -145,7 +145,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
-          # limit and evicted main's. This build runs on tags and pull requests, so it saves nothing.
+          # limit and evicted main's. Only a rehearsal on main can save here.
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
       - uses: actions/setup-node@v4
@@ -158,6 +158,7 @@ jobs:
       # The update packages are the .deb and the AppImage themselves. Their signatures, by this
       # runner's own key, are left out: the sign job signs the packages again with the release key.
       - name: Build the .deb and the AppImage
+        if: github.event_name != 'pull_request'
         working-directory: krnl/crates/krnl-desktop
         env:
           # The AppImage tools are AppImages themselves, and a runner has no FUSE to mount them.
@@ -176,9 +177,11 @@ jobs:
           done
           exit 1
       - name: Check the Linux deletion policy payloads
+        if: github.event_name != 'pull_request'
         run: bash tools/verify-linux-deletion-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
       - uses: actions/upload-artifact@v4
         id: packages
+        if: github.event_name != 'pull_request'
         with:
           name: linux-packages
           path: |
@@ -196,10 +199,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: update-test-linux
-          # The JSON overlays are only used while building the test versions.
-          path: |
-            ${{ runner.temp }}/update-test/
-            ${{ github.event_name == 'pull_request' && format('!{0}/update-test/*.json', runner.temp) || '' }}
+          path: ${{ runner.temp }}/update-test/
           if-no-files-found: error
           retention-days: 1
       # On a tag, one more: 0.0.1 as people get it, with the pinned key and the real release channel,
@@ -279,7 +279,7 @@ jobs:
             krnl/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
           if-no-files-found: error
           retention-days: 1
-      # The update test's two builds for Apple silicon, as on Linux (the update-mac job).
+      # The release runbook uses these artifacts on a disposable Mac with a clean login keychain.
       - name: Build the update test's two versions
         run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
       - uses: actions/upload-artifact@v4
@@ -288,7 +288,7 @@ jobs:
           path: ${{ runner.temp }}/update-test/
           if-no-files-found: error
           retention-days: 1
-      # The live update test's old version for Apple silicon, as on Linux (the update-live-mac job).
+      # The runbook uses the live fixture after publication.
       - name: Build the live update test's old version
         if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
         run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
@@ -299,6 +299,8 @@ jobs:
           path: ${{ runner.temp }}/update-live/
           if-no-files-found: error
           retention-days: 7
+      - name: Report where to run the Mac update checks
+        run: echo "::notice::Run the Mac updater fixtures on a disposable Mac or VM as described in docs/release-runbook.md."
       - name: Remove Mac build output
         if: always()
         run: rm -rf target "$GITHUB_WORKSPACE/hub/dist-desktop" "$RUNNER_TEMP/build-only.key" "$RUNNER_TEMP/build-only.key.pub"
@@ -307,8 +309,7 @@ jobs:
   # opens them without a warning. In a job of its own for the reason the release key is (see sign,
   # below): the certificate's key could sign anything as KRNL Studio, so it never reaches a job where
   # build scripts or the bundler run. This job runs only Apple's own tools on the built packages.
-  # With no Developer ID in this repository's secrets (a fork's pull request has none) it signs nothing
-  # and passes the build's ad hoc packages on.
+  # With no Developer ID in this repository's secrets it passes the build's ad hoc packages on.
   #   APPLE_CERTIFICATE           the Developer ID Application certificate and key, a .p12 in base64
   #   APPLE_CERTIFICATE_PASSWORD  the .p12's password
   #   APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_PRIVATE_KEY
@@ -474,6 +475,7 @@ jobs:
   open-linux:
     name: open (${{ matrix.package }}, ${{ matrix.check_label }})
     needs: linux
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -534,7 +536,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: mkdir -p shots && node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
       - uses: actions/upload-artifact@v4
-        if: always() && github.event_name != 'pull_request'
+        if: always()
         with:
           name: shot-${{ matrix.package }}-${{ matrix.check_label }}
           path: shots/
@@ -668,16 +670,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
-  update-mac:
-    name: update (app, blacksmith-6vcpu-macos-15)
-    needs: mac
-    if: *app_mac
-    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
-    timeout-minutes: 45
-    steps:
-      - name: Report the skipped fixture update check
-        run: echo "::warning::Mac fixture updater check (reject bad updates, install and relaunch) skipped on krnl-mac because the installed app uses the login keychain. Run update-test.sh run on a disposable Mac or VM."
-
   # A tag's update packages, signed for its version with the release key, once every package has been
   # built and checked above: only the artifacts those runs checked are signed, taken by the
   # IDs the builds uploaded them under. Not in a build, where build scripts, Tauri's bundler and its
@@ -691,7 +683,7 @@ jobs:
   sign:
     name: sign
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
-    needs: [linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, update-mac]
+    needs: [linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux]
     runs-on: [self-hosted, linux, x64, krnl-2404]
     # The signatures' artifact by ID, for publish.
     outputs:
@@ -762,7 +754,7 @@ jobs:
   publish:
     name: publish
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
-    needs: [releases-token, linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, update-mac, sign]
+    needs: [releases-token, linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, sign]
     runs-on: [self-hosted, linux, x64, krnl-2404]
     # Both publish jobs write the public repository's main branch. Let one finish before the other
     # switches its channel. GitHub keeps one waiting job, so finish the pair before pushing more tags.
@@ -840,7 +832,7 @@ jobs:
 
   # An installed older build, as people get it (the pinned key, the real release channel), updates
   # itself from the release just published, and then starts as it and finds itself up to date
-  # (krnl/tools/update-test.sh live): the AppImage on a clean Linux runner, the .app on a clean Mac.
+  # (krnl/tools/update-test.sh live). Run the Mac live fixture separately using the release runbook.
   update-live-linux:
     name: update from the release (appimage, blacksmith-2vcpu-ubuntu-2404)
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
@@ -875,13 +867,3 @@ jobs:
           path: ${{ runner.temp }}/update-live/shots/
           if-no-files-found: warn
           retention-days: 1
-
-  update-live-mac:
-    name: update from the release (app, blacksmith-6vcpu-macos-15)
-    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
-    needs: publish
-    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
-    timeout-minutes: 45
-    steps:
-      - name: Report the skipped live update check
-        run: echo "::warning::Mac live updater check (install from the public feed and relaunch) skipped on krnl-mac because the installed app uses the login keychain. Run update-test.sh live on a disposable Mac or VM."

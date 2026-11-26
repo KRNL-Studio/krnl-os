@@ -16,7 +16,7 @@
 #
 # `run` installs 0.0.1 where a person would keep it (an AppImage in a folder of theirs, a .app in an
 # Applications folder), serves a release channel from DIR/serve, and opens the app with
-# krnl/tools/smoke.mjs --installed three times:
+# krnl/tools/smoke.mjs --installed:
 #   1. the channel offers 0.0.2, but the package is 0.0.1's, signed with the pinned key for 0.0.1 as a
 #      real release of it would be: the app refuses it, and its files are unchanged;
 #   2. it offers 0.0.2 signed with the pinned key but for no version: refused, and unchanged (this
@@ -124,16 +124,18 @@ if [ "$step" = build ]; then
   mv "$dir/other-signed.sig" "$dir/other.sig"
   rm "$dir/other-signed"
   # $old's own package, signed with the pinned key for $old: a real old release, to pass off as $new.
-  cp "$dir/$old_package" "$dir/serve/replay-$package"
-  tauri signer sign --private-key-path "$dir/keys/pinned.key" --password '' --app-version "$old" "$dir/serve/replay-$package" > /dev/null
-  mv "$dir/serve/replay-$package.sig" "$dir/replay.sig"
+  cp "$dir/$old_package" "$dir/replay-$package"
+  tauri signer sign --private-key-path "$dir/keys/pinned.key" --password '' --app-version "$old" "$dir/replay-$package" > /dev/null
+  mv "$dir/replay-$package.sig" "$dir/replay.sig"
+  rm "$dir/replay-$package"
   # $new's package signed with the pinned key, but for no version.
   cp "$update" "$dir/unversioned-signed"
   tauri signer sign --private-key-path "$dir/keys/pinned.key" --password '' "$dir/unversioned-signed" > /dev/null
   mv "$dir/unversioned-signed.sig" "$dir/unversioned.sig"
   rm "$dir/unversioned-signed"
-  # The private keys stay on this machine: `run` needs only the signatures.
+  # The private keys and build overlays stay on this machine.
   rm -r "$dir/keys"
+  rm "$dir/$old.json" "$dir/$new.json"
   echo "built $old and $new for $platform in $dir"
   exit 0
 fi
@@ -174,6 +176,8 @@ offer() {
 }
 server=
 if [ "$step" = run ]; then
+  # Serve the same old package used for the install. Upload it only once.
+  cp "$dir/$old_package" "$dir/serve/replay-$package"
   python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dir/serve" > "$dir/server.log" 2>&1 &
   server=$!
 fi
