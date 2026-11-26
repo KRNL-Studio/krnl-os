@@ -678,6 +678,10 @@ pub fn restore_locked(
         None => marked,
     };
     ensure!(!candidates.is_empty(), "there is no verified backup in the bucket");
+    // A missing local capability says nothing about which backup is healthy.
+    if candidates.iter().any(|object| object.ends_with(V2_SUFFIX)) {
+        check_dbpage()?;
+    }
     let mut refused = Vec::new();
     for object in &candidates {
         let restored = (|| {

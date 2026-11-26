@@ -19,6 +19,8 @@ const KEY: [u8; 32] = [4; 32];
 thread_local! {
     /// The free bytes a restore on this thread sees beside the database, when set.
     pub(crate) static FREE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Simulate a binary compiled without the pager module.
+    pub(super) static MISSING_DBPAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Runs once on this thread, in the next backup, after its time is taken and before its copy.
     pub(crate) static BEFORE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -272,6 +274,32 @@ fn legacy_backups_still_restore() {
     assert_eq!(restore_latest(&client, &dest, &KEY, false).unwrap(), info);
     assert_eq!(info.format, 1);
     assert_eq!(names(&dest), vec!["Ada"]);
+}
+
+#[test]
+fn restore_without_the_pager_refuses_v2_before_downloading_or_falling_back() {
+    let dir = scratch("missing-pager");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let legacy = legacy_backup(&db, &client, &s3, "19691231T235959000Z-00000000");
+    backup_at(&db, &KEY, &client, &quick(2), jiff::Timestamp::UNIX_EPOCH).unwrap();
+    let before_restore = s3.log().len();
+    let target = dir.path().join("restored.db");
+    MISSING_DBPAGE.set(true);
+    let auto = restore_latest(&client, &target, &KEY, false);
+    MISSING_DBPAGE.set(false);
+    let err = auto.unwrap_err();
+    assert!(format!("{err:#}").contains("SQLITE_ENABLE_DBPAGE_VTAB"), "{err:#}");
+    assert!(!target.exists());
+    let list = format!("GET /{}?", s3.bucket);
+    assert!(s3.log()[before_restore..].iter().all(|entry| entry.starts_with(&list) && entry.contains("list-type=2")));
+    let options = RestoreOptions { backup: Some(legacy.object.clone()), ..RestoreOptions::default() };
+    MISSING_DBPAGE.set(true);
+    let chosen = restore(&client, &target, &KEY, &options);
+    MISSING_DBPAGE.set(false);
+    assert_eq!(chosen.unwrap().object, legacy.object);
+    assert_eq!(names(&target), vec!["Ada"]);
 }
 
 #[test]

@@ -18,6 +18,8 @@ const PENDING_BYTE: u64 = 1 << 30;
 pub(super) fn require_dbpage(conn: &Connection) -> Result<()> {
     let enabled: bool =
         conn.query_row("select sqlite_compileoption_used('ENABLE_DBPAGE_VTAB')", [], |row| row.get(0))?;
+    #[cfg(test)]
+    let enabled = enabled && !super::tests::MISSING_DBPAGE.get();
     ensure!(enabled, "hosted backups need SQLITE_ENABLE_DBPAGE_VTAB. Build from the krnl workspace directory");
     Ok(())
 }
