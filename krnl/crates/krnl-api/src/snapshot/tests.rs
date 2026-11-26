@@ -27,8 +27,8 @@ const LIVE_KEY: [u8; 32] = [6; 32];
 thread_local! {
     /// Makes the next install on this thread fail just before its rename into place.
     pub(crate) static FAIL_INSTALL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Makes the next install on this thread fail just after its rename into place.
-    pub(crate) static FAIL_INSTALL_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes the next install on this thread fail when syncing its rename.
+    pub(crate) static FAIL_INSTALL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Every table's rows, hashed in rowid order, read with a connection of its own.
@@ -461,29 +461,6 @@ fn a_checkpoint_that_cannot_finish_stops_the_import() {
     assert!(format!("{err:#}").contains("busy") || format!("{err:#}").contains("frames"), "{err:#}");
     reader.execute_batch("commit").unwrap();
     checkpoint_checked(&checker).unwrap();
-}
-
-#[test]
-fn an_install_that_fails_its_check_puts_the_old_database_back() {
-    let dir = scratch("rollback");
-    let dir = dir.path();
-    let target = dir.join("live.db");
-    let store = Store::open(&target, &LIVE_KEY).unwrap();
-    store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Live" }))).map(|_| ())).unwrap();
-    drop(store);
-    let live = fingerprint(&target, &LIVE_KEY);
-    // A staged file that will not open with the target's key, as if it were damaged on the way in.
-    let staged = private_file(&target, "importing").unwrap();
-    fs::write(&staged, b"SQLite format 3\0 but not really").unwrap();
-    let err = install(&target, &staged, &LIVE_KEY, true).unwrap_err();
-    assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
-    assert_eq!(fingerprint(&target, &LIVE_KEY), live);
-    let replaced: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains("replaced-"))
-        .collect();
-    assert!(replaced.is_empty(), "the rollback left a copy behind");
 }
 
 #[test]
@@ -1037,7 +1014,7 @@ fn a_forced_import_cut_short_at_any_step_leaves_the_old_database_and_no_sentinel
     store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Live" }))).map(|_| ())).unwrap();
     drop(store);
     let live = fingerprint(&target, &LIVE_KEY);
-    for (step, flag) in [("before the rename", &FAIL_INSTALL_RENAME), ("after the rename", &FAIL_INSTALL_CHECK)] {
+    for (step, flag) in [("before the rename", &FAIL_INSTALL_RENAME), ("after the rename", &FAIL_INSTALL_SYNC)] {
         flag.with(|f| f.set(true));
         let err = import(&bundle, &target, &LIVE_KEY, im(None, true)).unwrap_err();
         assert!(format!("{err:#}").contains("rolled back"), "{step}: {err:#}");

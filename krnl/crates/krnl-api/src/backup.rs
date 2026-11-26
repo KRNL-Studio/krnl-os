@@ -509,14 +509,6 @@ pub fn download_latest(client: &S3Client, into: &Path) -> Result<BackupInfo> {
     download(client, &newest, into, snapshot::DEFAULT_MAX_IMPORT_BYTES)
 }
 
-fn remove_staged(staged: &Path) {
-    for suffix in ["", "-wal", "-shm", "-journal", ".krnl-lock"] {
-        let mut name = staged.as_os_str().to_owned();
-        name.push(suffix);
-        std::fs::remove_file(PathBuf::from(name)).ok();
-    }
-}
-
 /// `restore` with the newest backup that passes every check.
 pub fn restore_latest(client: &S3Client, db: &Path, key: &[u8; 32], force: bool) -> Result<BackupInfo> {
     restore(client, db, key, &RestoreOptions { force, ..RestoreOptions::default() })
@@ -568,7 +560,6 @@ pub fn restore_locked(
         let staged = snapshot::private_file(db, "restoring")?;
         let restored = (|| -> Result<BackupInfo> {
             let info = download_reserving(client, object, &staged, options.max_bytes, replaced)?;
-            snapshot::check(&staged, key).context("the backup does not open with this database key")?;
             snapshot::prepare_backup(&staged, key, client)?;
             Ok(info)
         })();
@@ -578,13 +569,13 @@ pub fn restore_locked(
             Ok(info) => match snapshot::install(db, &staged, key, has_data) {
                 Ok(installed) => Ok((info, installed)),
                 Err(e) => {
-                    remove_staged(&staged);
+                    snapshot::remove_with_sidecars(&staged);
                     return Err(e);
                 }
             },
             Err(e) => Err(e),
         };
-        remove_staged(&staged);
+        snapshot::remove_with_sidecars(&staged);
         match outcome {
             Ok((info, installed)) => {
                 let store = match krnl_store::Store::try_open_locked(lock, db, key) {

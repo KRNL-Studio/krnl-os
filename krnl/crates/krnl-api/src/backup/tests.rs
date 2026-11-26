@@ -181,8 +181,102 @@ fn the_newest_backup_restores_whole_and_a_damaged_one_is_refused() {
     // Under another key: refused before anything is replaced.
     s3.state.lock().unwrap().objects.clear();
     backup_to(&db, &KEY, &client, &quick(3)).unwrap();
-    assert!(restore_latest(&client, &target, &[5; 32], true).is_err());
+    let err = restore_latest(&client, &target, &[5; 32], true).unwrap_err();
+    assert!(format!("{err:#}").contains("the staged database does not open with this key"), "{err:#}");
     assert_eq!(names(&target), vec!["Kept"]);
+}
+
+#[test]
+fn a_backup_with_a_valid_hash_and_a_corrupt_index_is_refused_before_install() {
+    let source = scratch("corrupt-index");
+    let db = database(source.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let mut info = backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    let damaged = source.path().join("damaged.db");
+    fs::write(&damaged, &s3.state.lock().unwrap().objects[&info.object]).unwrap();
+    {
+        let conn = snapshot::open_keyed(&damaged, &KEY, snapshot::read_write()).unwrap();
+        conn.execute_batch(
+            "create table fixture (a, b);
+             insert into fixture values ('in the index', 'missing from the index');
+             create index fixture_index on fixture(a);
+             pragma writable_schema = on;
+             update sqlite_schema set sql = 'create index fixture_index on fixture(b)' where name = 'fixture_index';",
+        )
+        .unwrap();
+    }
+    // The database opens with its key and only a full check detects the mismatched index.
+    let conn = snapshot::open_keyed(&damaged, &KEY, snapshot::read_write()).unwrap();
+    let quick: String = conn.query_row("pragma quick_check", [], |row| row.get(0)).unwrap();
+    assert_eq!(quick, "ok");
+    drop(conn);
+    let bytes = fs::read(damaged).unwrap();
+    info.bytes = bytes.len() as u64;
+    info.sha256 = hex::encode(Sha256::digest(&bytes));
+    {
+        let mut mock = s3.state.lock().unwrap();
+        mock.objects.insert(format!("{}{MARKER}", info.object), serde_json::to_vec(&info).unwrap());
+        mock.objects.insert(info.object, bytes);
+    }
+    let destination = scratch("keep-live");
+    let target = database(destination.path(), &["Kept"]);
+    let before = fs::read(&target).unwrap();
+    let err = restore_latest(&client, &target, &KEY, true).unwrap_err();
+    assert!(format!("{err:#}").contains("fails integrity_check"), "{err:#}");
+    assert_eq!(fs::read(&target).unwrap(), before);
+    assert_eq!(names(&target), vec!["Kept"]);
+    snapshot::check_interrupted(&target).unwrap();
+}
+
+#[test]
+fn an_empty_backup_with_a_matching_marker_cannot_replace_a_workspace() {
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let object = format!("{}empty.krnl-db", backups_prefix(&client));
+    let info = BackupInfo {
+        object: object.clone(),
+        bytes: 0,
+        sha256: hex::encode(Sha256::digest([])),
+        user_version: 1000,
+        created_at: 0,
+        pruned: 0,
+    };
+    {
+        let mut mock = s3.state.lock().unwrap();
+        mock.objects.insert(format!("{object}{MARKER}"), serde_json::to_vec(&info).unwrap());
+        mock.objects.insert(object, Vec::new());
+    }
+    let destination = scratch("empty-target");
+    let target = database(destination.path(), &["Kept"]);
+    let err = restore_latest(&client, &target, &KEY, true).unwrap_err();
+    assert!(format!("{err:#}").contains("opens without a key"), "{err:#}");
+    assert_eq!(names(&target), vec!["Kept"]);
+}
+
+#[test]
+fn failure_after_the_rename_rolls_back_a_fresh_or_forced_restore() {
+    let source = scratch("rollback-source");
+    let db = database(source.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    backup_to(&db, &KEY, &client, &quick(3)).unwrap();
+    for force in [false, true] {
+        let destination = scratch("rollback-target");
+        let target = if force { database(destination.path(), &["Kept"]) } else { destination.path().join("krnl.db") };
+        snapshot::tests::FAIL_INSTALL_SYNC.with(|f| f.set(true));
+        let err = restore_latest(&client, &target, &KEY, force).unwrap_err();
+        assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
+        if force {
+            assert_eq!(names(&target), vec!["Kept"]);
+        } else {
+            assert!(!target.exists());
+        }
+        snapshot::check_interrupted(&target).unwrap();
+        assert!(fs::read_dir(destination.path())
+            .unwrap()
+            .all(|entry| matches!(entry.unwrap().file_name().to_str(), Some("krnl.db" | "krnl.db.krnl-lock"))));
+    }
 }
 
 #[test]
@@ -350,6 +444,7 @@ fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
     let err = restore_latest(&client, &target, &KEY, true).unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains(&newer.object) && text.contains(&older.object), "{text}");
+    assert!(text.contains("bytes of the backup, not the") && text.contains("does not match its hash"), "{text}");
     assert_eq!(names(&target), vec!["Kept"]);
 }
 
