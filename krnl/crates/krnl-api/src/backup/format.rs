@@ -6,6 +6,7 @@ use std::io::{Read, Seek, Write};
 use anyhow::{anyhow, ensure, Context, Result};
 use ring::{aead, hkdf, rand};
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 pub(super) const MAGIC: &[u8; 8] = b"KRNLBKP2";
 pub(super) const CHUNK: usize = 1024 * 1024;
@@ -27,9 +28,9 @@ impl FrameKey {
         let prk = salt.extract(key);
         let info = [DOMAIN];
         let okm = prk.expand(&info, &aead::AES_256_GCM).map_err(|_| anyhow!("deriving the backup key"))?;
-        let mut raw = [0u8; 32];
-        okm.fill(&mut raw).map_err(|_| anyhow!("deriving the backup key"))?;
-        let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).map_err(|_| anyhow!("opening the backup key"))?;
+        let mut raw = Zeroizing::new([0u8; 32]);
+        okm.fill(&mut raw[..]).map_err(|_| anyhow!("deriving the backup key"))?;
+        let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw[..]).map_err(|_| anyhow!("opening the backup key"))?;
         let binding = Sha256::new()
             .chain_update((bucket.len() as u64).to_be_bytes())
             .chain_update(bucket)
@@ -61,7 +62,7 @@ pub(super) struct Writer<'a> {
     database_hash: Sha256,
     object_hash: Sha256,
     compressor: zstd::bulk::Compressor<'static>,
-    compressed: Vec<u8>,
+    compressed: Zeroizing<Vec<u8>>,
 }
 
 impl<'a> Writer<'a> {
@@ -72,6 +73,7 @@ impl<'a> Writer<'a> {
         object: &str,
         database_bytes: u64,
     ) -> Result<Self> {
+        ensure!(database_bytes > 0, "the backup database is empty");
         let mut header = [0u8; HEADER];
         header[..8].copy_from_slice(MAGIC);
         rand::SecureRandom::fill(&rand::SystemRandom::new(), &mut header[8..40])
@@ -88,7 +90,7 @@ impl<'a> Writer<'a> {
             database_hash: Sha256::new(),
             object_hash: Sha256::new().chain_update(header),
             compressor: zstd::bulk::Compressor::new(LEVEL)?,
-            compressed: Vec::with_capacity(zstd::zstd_safe::compress_bound(CHUNK) + TAG),
+            compressed: Zeroizing::new(Vec::with_capacity(zstd::zstd_safe::compress_bound(CHUNK) + TAG)),
         })
     }
 
@@ -98,22 +100,23 @@ impl<'a> Writer<'a> {
         self.database_hash.update(data);
         self.written += expected;
         self.compressed.clear();
-        self.compressor.compress_to_buffer(data, &mut self.compressed)?;
+        self.compressor.compress_to_buffer(data, &mut *self.compressed)?;
         self.write_frame(false)
     }
 
     fn write_frame(&mut self, footer: bool) -> Result<()> {
         let size = u32::try_from(self.compressed.len() + TAG)?.to_be_bytes();
-        let (nonce, aad) = self.cipher.frame(self.frames, footer, size);
+        let index = self.frames;
+        self.frames = index.checked_add(1).context("too many backup frames")?;
+        let (nonce, aad) = self.cipher.frame(index, footer, size);
         self.cipher
             .key
-            .seal_in_place_append_tag(nonce, aad, &mut self.compressed)
+            .seal_in_place_append_tag(nonce, aad, &mut *self.compressed)
             .map_err(|_| anyhow!("encrypting a backup frame"))?;
         self.out.write_all(&size)?;
         self.out.write_all(&self.compressed)?;
         self.object_hash.update(size);
         self.object_hash.update(&self.compressed);
-        self.frames += 1;
         Ok(())
     }
 
@@ -145,6 +148,7 @@ fn read_frame<'a>(
             "the backup frame has an invalid length"
         );
     }
+    encrypted.as_mut_slice().zeroize();
     encrypted.resize(length, 0);
     input.read_exact(encrypted).context("the backup frame is cut short")?;
     let (nonce, aad) = cipher.frame(index, footer, size);
@@ -173,8 +177,8 @@ pub(super) fn read(
         "the backup database length differs from its marker"
     );
     let cipher = FrameKey::new(header, key, bucket, object)?;
-    let mut encrypted = Vec::with_capacity(zstd::zstd_safe::compress_bound(CHUNK) + TAG);
-    let mut data = vec![0; CHUNK];
+    let mut encrypted = Zeroizing::new(Vec::with_capacity(zstd::zstd_safe::compress_bound(CHUNK) + TAG));
+    let mut data = Zeroizing::new(vec![0; CHUNK]);
     let mut decompressor = zstd::bulk::Decompressor::new()?;
     let mut hash = Sha256::new();
     let mut remaining = database_bytes;
@@ -186,6 +190,7 @@ pub(super) fn read(
         ensure!(actual == expected, "the decompressed backup frame has an invalid length");
         hash.update(&data[..actual]);
         consume(&data[..actual])?;
+        data[..actual].zeroize();
         remaining -= actual as u64;
         index += 1;
     }
@@ -194,4 +199,24 @@ pub(super) fn read(
     ensure!(footer[8..] == hash.finalize()[..], "the backup database does not match its authenticated hash");
     ensure!(input.read(&mut [0])? == 0, "there are extra bytes after the backup footer");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_writer_refuses_empty_images_and_exhausted_frame_counters() {
+        let dir = krnl_store::test_support::test_dir("krnl-backup-frame-counter-");
+        let mut out = File::create(dir.path().join("backup")).unwrap();
+        let key = [5; 32];
+        let err = Writer::new(&mut out, &key, "bucket", "object", 0).err().unwrap();
+        assert!(err.to_string().contains("empty"), "{err:#}");
+        assert_eq!(out.metadata().unwrap().len(), 0);
+        let mut writer = Writer::new(&mut out, &key, "bucket", "object", 1).unwrap();
+        writer.frames = u64::MAX;
+        let err = writer.chunk(&[0]).unwrap_err();
+        assert!(err.to_string().contains("too many backup frames"), "{err:#}");
+        assert_eq!(writer.out.metadata().unwrap().len(), HEADER as u64);
+    }
 }

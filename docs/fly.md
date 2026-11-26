@@ -216,6 +216,19 @@ krnl-serve backup list   # verified backups' keys, newest first
 `[backup] skipped an unchanged database` at debug level. A failed backup logs
 `[backup] the backup failed` and is tried again on the next tick.
 
+### Rolling back the image after v2 backups exist
+
+An image older than PR #456 counts marked `.krnl-db.zenc` objects towards retention, even
+though it cannot restore them. Its next scheduled backup can prune the last restorable v1 copies.
+
+1. Disable scheduled backups before starting the old image. Set `KRNL_BACKUP_INTERVAL_SECS=0`
+   and remove any `--backup-interval-secs` override. Keep both backup formats in the original bucket
+   and prefix.
+2. If the volume needs recovery, use a v2-capable image with backups disabled and read-only R2
+   credentials to restore and verify a fresh volume. Clear `KRNL_RESTORE` and `KRNL_BACKUP_KEY` before
+   switching images.
+3. Re-enable the backup schedule once the v2-capable image is back in service.
+
 ## Restore drill
 
 Do this once before the cutover, then every month. It restores the newest backup onto a fresh

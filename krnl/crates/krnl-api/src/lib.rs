@@ -339,6 +339,7 @@ impl App {
     pub fn install_backups(&self, config: backup::BackupConfig) -> anyhow::Result<()> {
         anyhow::ensure!(self.blobs.get().is_some(), "backups need an object store (KRNL_BLOB_BACKEND=s3)");
         anyhow::ensure!(self.maintenance_key().is_some(), "backups need the database key");
+        backup::check_dbpage()?;
         self.backups.set(config).ok();
         Ok(())
     }

@@ -46,6 +46,10 @@ use crate::App;
 mod format;
 mod pages;
 
+pub(crate) fn check_dbpage() -> Result<()> {
+    pages::require_dbpage(&Connection::open_in_memory()?)
+}
+
 /// The backup job's settings.
 #[derive(Clone, Debug)]
 pub struct BackupConfig {

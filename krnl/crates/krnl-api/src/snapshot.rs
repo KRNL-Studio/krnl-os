@@ -164,10 +164,10 @@ impl Default for ImportOptions<'_> {
 
 pub(crate) fn open_keyed(path: &Path, key: &[u8; 32], flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))?;
+    conn.execute_batch("pragma busy_timeout = 10000;")?;
     conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
     conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0))
         .with_context(|| format!("the key does not open {}", path.display()))?;
-    conn.execute_batch("pragma busy_timeout = 10000;")?;
     Ok(conn)
 }
 

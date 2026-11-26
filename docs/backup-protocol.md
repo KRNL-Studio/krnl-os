@@ -308,6 +308,11 @@ expected length. Its `bytes` and `sha256` describe the stored object. v2 also re
 and `databaseBytes`. Older markers have no format or database length and refer to a raw
 SQLCipher `.krnl-db` file. Retention counts marked v1 and v2 objects together.
 
+A binary older than PR #456 counts v2 markers towards retention even though it cannot restore
+their objects. Its pruning can remove the last usable v1 backups. Before rolling back, disable
+scheduled backups and keep both formats in place. Use a v2-capable binary for any recovery,
+and resume backups when that version is back in service. [Fly rollback procedure](fly.md#rolling-back-the-image-after-v2-backups-exist).
+
 Restore checks the marker, transport length and digest, then identifies the envelope by its
 header. For v2 it verifies every tag, the decompressed length and digest, and the exact end of
 the object before creating a staged database. It then reads the verified spool again and

@@ -121,7 +121,6 @@ ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=2
 WORKDIR /src/krnl
 COPY krnl/ ./
-COPY .cargo/config.toml /src/.cargo/config.toml
 # The one file outside krnl/ the core compiles in (include_str! in
 # crates/krnl-api/src/functions/account_deletion.rs), at the same place relative to it.
 COPY hub/src/pages/localProfileConfirm.txt /src/hub/src/pages/localProfileConfirm.txt

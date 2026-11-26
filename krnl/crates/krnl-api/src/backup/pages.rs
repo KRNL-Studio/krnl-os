@@ -4,13 +4,21 @@
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use krnl_store::rusqlite::{params, Connection, OpenFlags};
+use krnl_store::rusqlite::{ffi, params, Connection, OpenFlags};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::format::CHUNK;
 use crate::snapshot;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const PENDING_BYTE: u64 = 1 << 30;
+
+pub(super) fn require_dbpage(conn: &Connection) -> Result<()> {
+    let enabled: bool =
+        conn.query_row("select sqlite_compileoption_used('ENABLE_DBPAGE_VTAB')", [], |row| row.get(0))?;
+    ensure!(enabled, "hosted backups need SQLITE_ENABLE_DBPAGE_VTAB. Build from the krnl workspace directory");
+    Ok(())
+}
 
 pub(super) struct Source {
     conn: Connection,
@@ -22,6 +30,7 @@ pub(super) struct Source {
 impl Source {
     pub(super) fn open(db: &Path, key: &[u8; 32]) -> Result<Self> {
         let conn = snapshot::open_keyed(db, key, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        require_dbpage(&conn)?;
         conn.execute_batch(snapshot::MAINTENANCE_PRAGMAS)?;
         // The first read pins a snapshot including every committed WAL page it can see.
         conn.execute_batch("begin")?;
@@ -39,7 +48,7 @@ impl Source {
     pub(super) fn stream(self, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let mut stmt = self.conn.prepare("select pgno, data from sqlite_dbpage order by pgno")?;
         let mut rows = stmt.query([])?;
-        let mut chunk = Vec::with_capacity(CHUNK);
+        let mut chunk = Zeroizing::new(Vec::with_capacity(CHUNK));
         let mut pages = 0u64;
         let mut reserve = 0;
         while let Some(row) = rows.next()? {
@@ -52,13 +61,15 @@ impl Source {
             }
             // SQLCipher will generate fresh IVs and MACs on restore. The reserve area is not SQLite data.
             chunk.extend_from_slice(&page[..self.page_size - reserve]);
-            chunk.resize(chunk.len() + reserve, 0);
+            let page_end = chunk.len() + reserve;
+            chunk.resize(page_end, 0);
             if chunk.len() == CHUNK {
                 consume(&chunk)?;
+                chunk.as_mut_slice().zeroize();
                 chunk.clear();
             }
         }
-        ensure!(pages * self.page_size as u64 == self.bytes, "the SQLite page count changed");
+        ensure!(pages.checked_mul(self.page_size as u64) == Some(self.bytes), "the SQLite page count changed");
         if !chunk.is_empty() {
             consume(&chunk)?;
         }
@@ -78,28 +89,50 @@ fn cipher_page_size(conn: &Connection) -> Result<usize> {
     size.parse().context("invalid SQLCipher page size")
 }
 
+fn cipher_reserve_bytes(conn: &Connection) -> Result<usize> {
+    let mut reserve: std::ffi::c_int = -1;
+    // The connection stays open for the call. A negative input queries the current reserve
+    // without setting it. SQLite writes the result into this int before returning.
+    let result = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_RESERVE_BYTES,
+            std::ptr::from_mut(&mut reserve).cast(),
+        )
+    };
+    ensure!(result == ffi::SQLITE_OK, "reading the SQLCipher reserve size failed with SQLite code {result}");
+    Ok(usize::from(u8::try_from(reserve).context("invalid SQLCipher reserve size")?))
+}
+
 pub(super) fn stage(
     path: &Path,
     key: &[u8; 32],
     stream: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
     let conn = snapshot::open_keyed(path, key, snapshot::read_write())?;
+    require_dbpage(&conn)?;
     conn.execute_batch(snapshot::MAINTENANCE_PRAGMAS)?;
     // Only the new private file is written. It is removed on failure, so it needs no rollback log.
     conn.execute_batch("pragma journal_mode = off; pragma synchronous = off; begin exclusive;")?;
     let page_size = cipher_page_size(&conn)?;
+    let reserve = cipher_reserve_bytes(&conn)?;
     let mut insert = conn.prepare("insert into sqlite_dbpage (pgno, data) values (?1, ?2)")?;
-    let mut first = Vec::new();
+    let mut first = Zeroizing::new(Vec::with_capacity(page_size));
     let mut number = 0u64;
     stream(&mut |data| {
         ensure!(data.len() % page_size == 0, "the backup contains a partial SQLite page");
         for page in data.chunks_exact(page_size) {
             number += 1;
             if number == 1 {
-                reserve_bytes(page)?;
+                ensure!(reserve_bytes(page)? == reserve, "the backup uses a different SQLCipher reserve size");
                 let stored_size = u16::from_be_bytes([page[16], page[17]]);
                 let stored_size = if stored_size == 1 { 65536 } else { usize::from(stored_size) };
                 ensure!(stored_size == page_size, "the backup uses a different SQLCipher page size");
+                ensure!(
+                    matches!(page[18], 1 | 2) && matches!(page[19], 1 | 2),
+                    "the backup has invalid SQLite file format versions"
+                );
                 first.extend_from_slice(page);
             } else if number != PENDING_BYTE / page_size as u64 + 1 {
                 // SQLite reserves the page containing its file-lock byte. It is never written.
@@ -111,7 +144,9 @@ pub(super) fn stage(
     ensure!(!first.is_empty(), "the backup has no SQLite header");
     // The source may have been in WAL mode. These pages include its committed WAL contents.
     first[18..20].fill(1);
-    insert.execute(params![1, first])?;
+    // SQLite updates the change counter on commit, which makes this size field authoritative.
+    first[28..32].copy_from_slice(&u32::try_from(number)?.to_be_bytes());
+    insert.execute(params![1, first.as_slice()])?;
     drop(insert);
     conn.execute_batch("commit")?;
     Ok(())
