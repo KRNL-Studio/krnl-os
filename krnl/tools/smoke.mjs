@@ -41,6 +41,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -431,14 +432,17 @@ async function failedStart() {
   const entries = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split(' could not start ').length - 1 : 0);
   const before = entries();
   const app = [BIN, '--db', path.join(dir, 'not-there', 'krnl.db')];
-  const [cmd, ...args] = ['dbus-run-session', `--config-file=${busConfig()}`, '--', 'xvfb-run', '-a', '-s', '-screen 0 1440x900x24', ...app];
+  // Ubuntu 24.04's xvfb-run sends the app's stderr to stdout. Save it on fd 4 and restore it
+  // when launching the app. Newer xvfb-run scripts use fd 3 for their own logging.
+  const inside = `exec xvfb-run -a -s '-screen 0 1440x900x24' sh -c 'exec "$@" 2>&4 4>&-' sh "$@" 4>&2`;
+  const args = [`--config-file=${busConfig()}`, '--', 'sh', '-c', inside, 'sh', ...app];
   const started = Date.now();
-  const child = spawn(cmd, args, { env: environment(), stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  const child = spawn('dbus-run-session', args, { env: environment(), stdio: ['ignore', 'ignore', 'pipe'], detached: true });
   let stderr = '';
   child.stderr.on('data', (chunk) => (stderr += chunk));
   const timer = setTimeout(() => kill(-child.pid, 'SIGKILL'), 30_000);
-  const [code, signal] = await new Promise((resolve) => child.on('exit', (...ended) => resolve(ended)));
-  clearTimeout(timer);
+  // The child's exit can arrive before its stderr has been read in full.
+  const [code, signal] = await once(child, 'close').finally(() => clearTimeout(timer));
   const took = Date.now() - started;
   const problems = [];
   if (code !== 1) problems.push(`it ended with ${signal ?? `exit ${code}`}, not exit 1`);

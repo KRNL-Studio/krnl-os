@@ -168,7 +168,13 @@ function startCore() {
     if (stopped) return;
     stopped = true;
     child.kill('SIGTERM');
-    fs.rmSync(dir, { recursive: true, force: true });
+    // The core may still be writing its database as it exits, so the folder can be refilled while it
+    // is removed (ENOTEMPTY). Retry, and never let cleanup lose the report written after it.
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (e) {
+      console.warn(`could not remove ${dir}: ${e.message}`);
+    }
   };
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {

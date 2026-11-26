@@ -87,12 +87,16 @@ jobs:
       # The app's libraries, and what the test runs it in: a private D-Bus session (dbus-run-session,
       # dbus-send), a GNOME keyring and Xvfb.
       - name: Install WebKitGTK, a keyring and a virtual display
+        # The CI guests' images have them (.github/ci/runner/provision-guest.sh), so this only checks.
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config \
-            dbus-daemon dbus-bin gnome-keyring xvfb xauth
+          packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
+            dbus-daemon dbus-bin gnome-keyring xvfb xauth)
+          dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get update -q && sudo apt-get install -y -q "${packages[@]}"; }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
+          # evicting main's, which every pull request restores from.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
       - uses: actions/setup-node@v4
         with:
@@ -105,7 +109,9 @@ jobs:
       - name: Build the app, with the smoke feature
         run: cargo build -p krnl-desktop --features smoke --locked
       - name: Smoke test
-        run: node tools/smoke.mjs --bin target/debug/krnl-desktop
+        run: |
+          node --test tools/smoke.test.mjs
+          node tools/smoke.mjs --bin target/debug/krnl-desktop
       # A machine with no Secret Service: the app keeps its database key as a systemd credential
       # (krnl-keys' Linux fallback), then opens the database with it after a restart. Ubuntu 26.04's
       # systemd is new enough (256 or newer), so these run here rather than being skipped.

@@ -1,50 +1,93 @@
 name: Hub CI
 
+# The repository-wide checks run in repo-policy.yml on every pull request.
 on:
   pull_request:
+    paths:
+      - 'hub/**'
+      - 'packages/**'
+      - 'krnl/crates/krnl-mcp/**'
+      - '.claude/skills/verify/**'
+      - 'docs/self-hosting.md'
+      - 'SECURITY.md'
+      - '.github/ci/**'
+      - '.github/workflows/backup.yml'
+      - '.github/workflows/hub-ci.yml'
+      - '.github/workflows/uptime.yml'
+  schedule:
+    - cron: '47 18 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 # A new push to a pull request replaces its run still in progress.
 concurrency:
-  group: hub-ci-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: hub-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
+  changes:
     runs-on: [self-hosted, linux, x64, krnl-2604]
+    outputs:
+      app: ${{ steps.tests.outputs.app }}
+      legacy: ${{ steps.tests.outputs.legacy }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Choose the test groups
+        id: tests
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" != pull_request ]]; then
+            echo 'legacy=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Compare the PR merge commit to its base parent. Count both sides of a rename.
+          app=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            hub/ .github/workflows/backup.yml .github/workflows/uptime.yml)
+          legacy_tests=()
+          while IFS= read -r test; do
+            legacy_tests+=("hub/$test")
+          done < hub/vitest.legacy-files.txt
+          # Include the client code, test helpers and fixtures that the legacy suites use.
+          legacy=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            hub/server/ hub/convex/ hub/shared/ hub/scripts/ hub/vitest.legacy-files.txt \
+            hub/tests/setup.ts hub/tests/cost.ts hub/tests/exportSecrets.ts hub/tests/htmlSinks.ts hub/tests/helpers/ \
+            hub/src/backend/ hub/src/auth/ hub/src/chat/ hub/src/devmode/embed/ hub/src/export/ hub/src/history/import/ \
+            hub/src/agents/ConnectMcp.tsx hub/src/agents/mcpRequest.ts hub/src/components/intelligent-ui/ \
+            hub/src/databases/clipboard.ts hub/src/knowledge/webMcp.ts hub/src/shell/projectPages.ts hub/src/shell/workspace.tsx \
+            hub/public/agent/ hub/public/canvas/ hub/public/devmode/ hub/public/theme-init.js hub/index.html hub/vercel.json \
+            hub/verify/ hub/vite.verify.config.ts hub/vite.preview.config.ts \
+            packages/devmode/ .claude/skills/verify/ docs/self-hosting.md SECURITY.md \
+            "${legacy_tests[@]}")
+          if [[ -n "$app" ]]; then echo 'app=true' >> "$GITHUB_OUTPUT"; fi
+          if [[ -n "$legacy" ]]; then echo 'legacy=true' >> "$GITHUB_OUTPUT"; fi
+
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
         working-directory: hub
     steps:
       - uses: actions/checkout@v4
-      - name: Enforce the CI runner cost policy
+      - name: Test the Hub change detector
         working-directory: .
-        run: |
-          python3 -B -m unittest discover -s .github/ci -p test_runner_cost.py
-          python3 -B .github/ci/check-runner-cost.py
-      # Git for Windows refuses to check out a repository holding a name Windows reserves (CON, PRN,
-      # AUX, NUL, COM1 to COM9, LPT1 to LPT9, with any extension), a character it forbids, or a name
-      # ending in a dot or space. One such file kept the repository from cloning there (KOB-194).
-      - name: Every path can be checked out on Windows
-        working-directory: .
-        run: |
-          bad=$(git ls-files | awk -F/ '{ for (i = 1; i <= NF; i++) { n = tolower($i); sub(/\..*/, "", n); if (n ~ /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/ || $i ~ /[<>:"|?*\\]/ || $i ~ /[ .]$/) { print; next } } }')
-          if [ -n "$bad" ]; then printf 'Windows cannot check out these paths:\n%s\n' "$bad"; exit 1; fi
-      # Macs and Windows do not tell a name's case apart, so an import of ./BoardPreview finds
-      # boardPreview.ts there before BoardPreview.tsx, and the build fails only there (KOB-200).
-      - name: No two files differ only in case
-        working-directory: .
-        run: |
-          same=$(git ls-files | sed -E 's/\.(tsx|ts|jsx|js|mjs|cjs|mts|cts|json|css)$//' | sort -u | awk '{ k = tolower($0); if ((k in seen) && seen[k] != $0) print seen[k] " and " $0; else seen[k] = $0 }')
-          if [ -n "$same" ]; then printf 'These differ only in case, so on a Mac or Windows one is found for the other:\n%s\n' "$same"; exit 1; fi
+        run: python3 -B -m unittest discover -s .github/ci -p test_hub_test_groups.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
+      - name: Check Vitest discovers every test file once
+        run: node scripts/check-vitest-files.mjs
       # The core's MCP server lists and checks calls against a copy of the kit's tool catalog
       # (krnl/crates/krnl-mcp/src/tools.json), so a change to atlas-tools.mjs must regenerate it.
       - name: The core's tool catalog matches the kit's
@@ -62,7 +105,8 @@ jobs:
         run: node scripts/smoke.mjs
 
   devmode-package:
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
         working-directory: packages/devmode
@@ -78,6 +122,10 @@ jobs:
         run: npm run check
 
   test:
+    needs: changes
+    # Expand the matrix even when there are no tests to run, so every shard reports its check.
+    if: ${{ !cancelled() }}
+    # The 22.04 guest does not have the PostgreSQL 17 binaries these shards use.
     runs-on: [self-hosted, linux, x64, krnl-2604]
     # Split the suite by test file to keep each job bounded.
     strategy:
@@ -89,23 +137,40 @@ jobs:
       run:
         working-directory: hub
     env:
-      ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
+      RUN_TESTS: ${{ needs.changes.outputs.app == 'true' || needs.changes.outputs.legacy == 'true' }}
       # The runner's systemd scope tests run here (the runner user has a systemd user manager); this
       # makes a run where they would be skipped fail instead.
       ATLAS_REQUIRE_SCOPES: '1'
     steps:
-      - uses: actions/checkout@v4
-      - name: Start the guest's PostgreSQL 17
+      - name: Require a successful change check
+        if: needs.changes.result != 'success'
+        run: exit 1
         working-directory: .
-        run: bash .github/ci/postgres.sh start
+      - uses: actions/checkout@v4
+        if: env.RUN_TESTS == 'true'
       - uses: actions/setup-node@v4
+        if: env.RUN_TESTS == 'true'
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
-      - run: npx vitest run --shard=${{ matrix.shard }}/3
+        id: install
+        if: env.RUN_TESTS == 'true'
+      - name: Run app tests
+        if: needs.changes.outputs.app == 'true'
+        run: npx vitest run --project=app --shard=${{ matrix.shard }}/3
+      - name: Start the guest's PostgreSQL 17
+        id: postgres
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.legacy == 'true' }}
+        working-directory: .
+        run: bash .github/ci/postgres.sh start
+      - name: Run legacy backend tests
+        if: ${{ !cancelled() && steps.postgres.outcome == 'success' }}
+        run: npx vitest run --project=legacy --project=long-transactions --project=database-performance --shard=${{ matrix.shard }}/3
+        env:
+          ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
       - name: Stop PostgreSQL
-        if: always()
+        if: always() && steps.postgres.outcome && steps.postgres.outcome != 'skipped'
         working-directory: .
         run: bash .github/ci/postgres.sh stop
