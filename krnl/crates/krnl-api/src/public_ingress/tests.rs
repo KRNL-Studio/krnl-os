@@ -1,5 +1,7 @@
 use super::*;
+use crate::functions::world::World;
 use axum::http::Request as HttpRequest;
+use krnl_store::test_support::{test_dir, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -7,24 +9,17 @@ use tokio::sync::mpsc;
 pub(crate) const HOST: &str = "forms.example.test";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-pub(crate) struct Directory(PathBuf);
+pub(crate) struct Directory(TempDir);
 
 impl Directory {
     pub(crate) fn new() -> Self {
-        use std::os::unix::fs::DirBuilderExt;
-        let path = std::env::temp_dir().join(format!("ki-{:016x}", rand::random::<u64>()));
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(path)
+        let dir = test_dir("ki-");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        Self(dir)
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        self.0.path()
     }
 }
 
@@ -53,14 +48,13 @@ pub(crate) async fn connector(
     (parts.status.as_u16(), parts.headers, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-fn fake<F, Fut>(directory: &Directory, dispatch: F) -> PublicIngress
+fn fake<F, Fut>(directory: &Directory, world: &World, dispatch: F) -> PublicIngress
 where
     F: Fn(Arc<App>, Request) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
 {
-    let app = crate::functions::world::World::new("public-ingress");
-    let mut ingress = PublicIngress::bind_with(directory.path(), HOST, &app.ws, dispatch).unwrap();
-    ingress.set_profile(Some(app.app));
+    let mut ingress = PublicIngress::bind_with(directory.path(), HOST, &world.ws, dispatch).unwrap();
+    ingress.set_profile(Some(world.app.clone()));
     ingress
 }
 
@@ -108,7 +102,9 @@ async fn private_socket_has_one_owner_and_refuses_unsafe_bindings() {
 #[tokio::test]
 async fn only_the_connector_address_crosses_the_boundary() {
     let directory = Directory::new();
-    let ingress = fake(&directory, |_, request| async move {
+    let world = World::new("public-ingress");
+    let ingress = fake(&directory, &world, |app, request| async move {
+        assert!(app.store.path().is_file());
         assert_eq!(request.headers().len(), 1);
         assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
         request.extensions().get::<RequestContext>().unwrap().client().to_string().into_response()
@@ -149,7 +145,8 @@ async fn only_the_connector_address_crosses_the_boundary() {
 #[tokio::test]
 async fn host_path_and_method_are_exact() {
     let directory = Directory::new();
-    let ingress = fake(&directory, |_, _| async { panic!("Rejected request reached the controller") });
+    let world = World::new("public-ingress");
+    let ingress = fake(&directory, &world, |_, _| async { panic!("Rejected request reached the controller") });
     let path = format!("{FORM_PREFIX}{TOKEN}");
     for host in [
         "",
@@ -207,7 +204,8 @@ async fn host_path_and_method_are_exact() {
 #[tokio::test]
 async fn every_private_route_is_refused_before_dispatch() {
     let directory = Directory::new();
-    let ingress = fake(&directory, |_, _| async { panic!("Private route reached the controller") });
+    let world = World::new("public-ingress");
+    let ingress = fake(&directory, &world, |_, _| async { panic!("Private route reached the controller") });
     // Inventory of the explicit app routes and merged routers in crate::router, plus the SPA
     // fallback, native handoffs and MCP paths dispatched by normalisation middleware.
     for path in [
@@ -265,7 +263,8 @@ async fn every_private_route_is_refused_before_dispatch() {
 #[tokio::test]
 async fn declared_and_streamed_body_caps_apply_before_dispatch() {
     let directory = Directory::new();
-    let ingress = fake(&directory, |_, req| async move {
+    let world = World::new("public-ingress");
+    let ingress = fake(&directory, &world, |_, req| async move {
         let body = to_bytes(req.into_body(), FORM_BODY_LIMIT).await.unwrap();
         assert!(body.len() == FORM_BODY_LIMIT);
         StatusCode::OK.into_response()
@@ -314,7 +313,8 @@ async fn waiting_for_body(ingress: &PublicIngress) -> UnixStream {
 #[tokio::test]
 async fn slow_body_uses_the_same_deadline_and_profile_removal_interrupts_body() {
     let directory = Directory::new();
-    let mut ingress = fake(&directory, |_, _| async { panic!("Incomplete request reached the controller") });
+    let world = World::new("public-ingress");
+    let mut ingress = fake(&directory, &world, |_, _| async { panic!("Incomplete request reached the controller") });
     let slow = waiting_for_body(&ingress).await;
     // Pause only after the wire-level acknowledgement, so the request already owns its deadline.
     time::pause();
@@ -334,7 +334,8 @@ async fn slow_body_uses_the_same_deadline_and_profile_removal_interrupts_body() 
 #[tokio::test]
 async fn per_address_and_hostname_budgets_are_sliding_and_canonical() {
     let directory = Directory::new();
-    let ingress = fake(&directory, |_, _| async { StatusCode::OK.into_response() });
+    let world = World::new("public-ingress");
+    let ingress = fake(&directory, &world, |_, _| async { StatusCode::OK.into_response() });
     for subnet in 1..=5 {
         let ip = format!("192.0.2.{subnet}");
         for _ in 0..PER_ADDRESS {
@@ -363,7 +364,8 @@ async fn per_address_and_hostname_budgets_are_sliding_and_canonical() {
 async fn sixteen_slots_and_controller_deadline_bound_in_flight_requests() {
     let directory = Directory::new();
     let (entered, mut entering) = mpsc::unbounded_channel();
-    let ingress = fake(&directory, move |_, _| {
+    let world = World::new("public-ingress");
+    let ingress = fake(&directory, &world, move |_, _| {
         let entered = entered.clone();
         async move {
             entered.send(()).unwrap();

@@ -391,8 +391,8 @@ mod tests {
 
     #[test]
     fn archive_validation_and_provenance_commit_with_live_and_kept_rows() {
-        let dir = std::env::temp_dir().join(new_id(Table::Workspaces));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = krnl_store::test_support::test_dir("krnl-import-origin-");
+        let dir = dir.path();
         let workspace = new_id(Table::Workspaces);
         let user = new_id(Table::Users);
         let member = new_id(Table::Members);
@@ -465,6 +465,5 @@ mod tests {
             }).unwrap();
         }
         drop((a, b));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

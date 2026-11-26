@@ -20,7 +20,7 @@ mod tests {
 
     #[test]
     fn upgrade_records_release_boundary_without_rewriting_old_workspace() {
-        let path = temp_db("release-boundary-upgrade");
+        let (_path_dir, path) = temp_db("release-boundary-upgrade");
         let key = [67u8; 32];
         let id = krnl_core::id::new_id(Table::Workspaces);
         let doc = r#"{"name":"Pre-release workspace","color":"blue"}"#;

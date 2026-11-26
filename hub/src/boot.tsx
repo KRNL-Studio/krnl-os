@@ -10,7 +10,7 @@ import { ConfirmHost } from '@/components/ConfirmDialog';
 import { App } from './app/App';
 
 export function boot() {
-  // The window's own home's last place (src/homes): each home keeps its own.
+  // Restore this window's last place in its open home.
   restoreDesktopPlace(homesEnabled() ? pageHomes().registry.active().id : undefined);
 
   // No <StrictMode>: BlockNote's editor does not support it under React 19.

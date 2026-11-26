@@ -173,8 +173,10 @@ mod tests {
     use super::*;
     use crate::{temp_db, Doc, Op, Store, TOMBSTONE};
 
-    fn store(name: &str) -> Store {
-        Store::open_for_test(&temp_db(name), &[9u8; 32]).unwrap()
+    fn store(name: &str) -> (crate::test_support::TempDir, Store) {
+        let (dir, path) = temp_db(name);
+        let store = Store::open_for_test(&path, &[9u8; 32]).unwrap();
+        (dir, store)
     }
 
     fn binding_row(store: &Store, token: &str) -> Doc {
@@ -183,7 +185,7 @@ mod tests {
 
     #[test]
     fn a_binding_names_its_person_and_how_they_signed_in() {
-        let store = store("bound-user");
+        let (_dir, store) = store("bound-user");
         let user = new_id(Table::Users);
         store.write(|w| bind(w, "local|one", &user, Via::Import)).unwrap();
         assert_eq!(
@@ -203,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_missing_binding_is_unbound_with_or_without_other_bindings() {
-        let store = store("unbound-user");
+        let (_dir, store) = store("unbound-user");
         assert_eq!(store.read(|r| bound_user(r, "local|one")).unwrap(), Binding::Unbound);
         store.write(|w| bind(w, "local|two", &new_id(Table::Users), Via::Ensure)).unwrap();
         assert_eq!(store.read(|r| bound_user(r, "local|one")).unwrap(), Binding::Unbound);
@@ -211,7 +213,7 @@ mod tests {
 
     #[test]
     fn an_upgrade_adopts_all_unique_locally_written_tokens_once() {
-        let path = temp_db("adopt-sign-ins");
+        let (_path_dir, path) = temp_db("adopt-sign-ins");
         let key = [9u8; 32];
         let store = Store::open(&path, &key).unwrap();
         let token = format!("local|{}", store.device());
@@ -327,7 +329,7 @@ mod tests {
     fn a_database_that_ran_the_table_migration_before_adoption_still_adopts_once() {
         // PR #304's first round (e30988d) shipped deviceSignIns/001-table without adoption, so a
         // database it opened has the table, perhaps some bindings, and people never adopted.
-        let path = temp_db("adopt-after-first-round");
+        let (_path_dir, path) = temp_db("adopt-after-first-round");
         let key = [9u8; 32];
         let store = Store::open(&path, &key).unwrap();
         let token = format!("local|{}", store.device());
@@ -369,7 +371,7 @@ mod tests {
 
     #[test]
     fn adoption_replays_clears_reassignments_and_deletions_without_fallback() {
-        let path = temp_db("adopt-replay");
+        let (_path_dir, path) = temp_db("adopt-replay");
         let key = [9u8; 32];
         let store = Store::open(&path, &key).unwrap();
         let moved_to = store
@@ -418,7 +420,7 @@ mod tests {
 
     #[test]
     fn audit_preserves_bindings_and_flags_only_unprovable_adoptions() {
-        let path = temp_db("audit-adoption");
+        let (_path_dir, path) = temp_db("audit-adoption");
         let key = [9u8; 32];
         let store = Store::open(&path, &key).unwrap();
         let user = new_id(Table::Users);
@@ -467,7 +469,7 @@ mod tests {
 
     #[test]
     fn a_new_database_adopts_no_one() {
-        let store = store("adopt-new");
+        let (_dir, store) = store("adopt-new");
         store
             .read(|r| {
                 assert_eq!(r.count(Table::DeviceSignIns, &[])?, 0);
@@ -484,7 +486,7 @@ mod tests {
 
     #[test]
     fn an_upgrade_binds_a_person_an_earlier_import_signed_in_as_via_import() {
-        let path = temp_db("adopt-imported");
+        let (_path_dir, path) = temp_db("adopt-imported");
         let key = [9u8; 32];
         let store = Store::open(&path, &key).unwrap();
         let token = format!("local|{}", store.device());
@@ -525,7 +527,7 @@ mod tests {
 
     #[test]
     fn an_ensure_binding_gives_way_in_a_new_row_at_a_later_time() {
-        let store = store("replace-ensure");
+        let (_dir, store) = store("replace-ensure");
         let (earlier, me) = (new_id(Table::Users), new_id(Table::Users));
         store.write(|w| bind(w, "local|one", &earlier, Via::Ensure)).unwrap();
         let before = binding_row(&store, "local|one");
@@ -546,7 +548,7 @@ mod tests {
 
     #[test]
     fn an_import_or_sync_binding_never_gives_way_to_another_person() {
-        let store = store("refuse-rebinding");
+        let (_dir, store) = store("refuse-rebinding");
         for (token, via) in [("local|import", Via::Import), ("local|sync", Via::Sync)] {
             store.write(|w| bind(w, token, &new_id(Table::Users), via)).unwrap();
             let before = binding_row(&store, token);
@@ -561,7 +563,7 @@ mod tests {
 
     #[test]
     fn binding_the_same_person_again_changes_nothing() {
-        let store = store("same-binding");
+        let (_dir, store) = store("same-binding");
         let user = new_id(Table::Users);
         for (token, via) in [("local|ensure", Via::Ensure), ("local|import", Via::Import), ("local|sync", Via::Sync)] {
             store.write(|w| bind(w, token, &user, via)).unwrap();
@@ -576,7 +578,7 @@ mod tests {
 
     #[test]
     fn the_unique_index_refuses_a_second_row_even_outside_bind() {
-        let store = store("binding-unique");
+        let (_dir, store) = store("binding-unique");
         let user = new_id(Table::Users);
         // One token starts through bind, the other through a direct insert before bind.
         store
@@ -605,7 +607,7 @@ mod tests {
 
     #[test]
     fn bindings_write_nothing_to_the_change_log() {
-        let store = store("binding-log");
+        let (_dir, store) = store("binding-log");
         store.write(|w| bind(w, "local|one", &new_id(Table::Users), Via::Ensure)).unwrap();
         store.write(|w| bind(w, "local|one", &new_id(Table::Users), Via::Import)).unwrap();
         assert!(store.ops_since(0, 100).unwrap().0.is_empty());
@@ -613,7 +615,7 @@ mod tests {
 
     #[test]
     fn incoming_changes_to_table_41000_are_dropped() {
-        let store = store("binding-apply");
+        let (_dir, store) = store("binding-apply");
         let me = new_id(Table::Users);
         store.write(|w| bind(w, "local|one", &me, Via::Import)).unwrap();
         let before = binding_row(&store, "local|one");

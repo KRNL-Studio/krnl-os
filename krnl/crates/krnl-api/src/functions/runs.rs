@@ -1250,6 +1250,7 @@ fn agent_spoke_since(r: &Read, channel_id: &str, run: &Doc) -> AppResult<bool> {
 #[cfg(test)]
 mod tests {
     use krnl_core::new_id;
+    use krnl_store::test_support::{test_dir, TempDir};
     use krnl_store::Store;
 
     use super::super::js::js_len;
@@ -1275,14 +1276,13 @@ mod tests {
         agent: String,
         other: String,
         status: String,
+        _dir: TempDir,
     }
 
     impl World {
         fn new(name: &str) -> World {
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let dir = std::env::temp_dir().join(format!("krnl-runs-{}-{name}-{nanos}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let store = Store::open_for_test(&dir.join("krnl.db"), &[12u8; 32]).unwrap();
+            let dir = test_dir(&format!("krnl-runs-{name}-"));
+            let store = Store::open_for_test(&dir.path().join("krnl.db"), &[12u8; 32]).unwrap();
             let who = |token: &str, name: &str| Identity {
                 token_identifier: token.into(),
                 name: name.into(),
@@ -1342,7 +1342,7 @@ mod tests {
                 json!({ "memberId": agent, "workspaceId": ws, "doing": "idle", "device": "rog", "runner": true,
                         "lastSeen": now_ms() }),
             );
-            World { app, rohit, priya, stranger, ws, owner, person, project, key, agent, other, status }
+            World { _dir: dir, app, rohit, priya, stranger, ws, owner, person, project, key, agent, other, status }
         }
 
         fn put(&self, table: Table, v: Value) -> String {

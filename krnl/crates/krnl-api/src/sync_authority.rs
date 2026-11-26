@@ -118,6 +118,7 @@ impl Retired {
 
 #[cfg(test)]
 mod tests {
+    use krnl_store::test_support::{test_dir, TempDir};
     use super::*;
     use krnl_core::Table;
     use krnl_store::sync_authority_store::Phase;
@@ -126,10 +127,10 @@ mod tests {
     const PIN: AuthorityPin = AuthorityPin { workspace: [2; 32], device: [3; 32], epoch: 1 };
     static EMPTY: Value = Value::Null;
 
-    fn test_store() -> Store {
-        let dir = std::env::temp_dir().join(format!("krnl-authority-{}", krnl_core::new_id(Table::Users)));
-        std::fs::create_dir_all(&dir).unwrap();
-        Store::open_for_test(&dir.join("krnl.db"), &[8; 32]).unwrap()
+    fn test_store() -> (TempDir, Store) {
+        let dir = test_dir("krnl-authority-");
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[8; 32]).unwrap();
+        (dir, store)
     }
 
     fn request(n: u8, action: Action) -> Request<'static> {
@@ -153,7 +154,7 @@ mod tests {
 
     #[test]
     fn a_lost_reply_recovers_the_same_run_and_only_one_start_permit() {
-        let store = test_store();
+        let (_store_dir, store) = test_store();
         store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
         let reserve = || request(1, Action::Reserve { expected_generation: 0 });
         let first = execute(&store, PIN.device, reserve(), allow, permit, |tx, _| {
@@ -186,7 +187,7 @@ mod tests {
 
     #[test]
     fn current_rights_gate_receipt_replay_and_offline_editing_still_works() {
-        let store = test_store();
+        let (_store_dir, store) = test_store();
         store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap();
         execute(&store, PIN.device, request(1, Action::Control), allow, permit, |_, _| Ok(Value::Null)).unwrap();
         let denied = execute(
@@ -206,7 +207,7 @@ mod tests {
 
     #[test]
     fn a_deleted_target_can_recover_its_reply_using_the_original_scope() {
-        let store = test_store();
+        let (_store_dir, store) = test_store();
         let target = store
             .write(|w| {
                 w.activate_authority(PIN, PIN.device)?;

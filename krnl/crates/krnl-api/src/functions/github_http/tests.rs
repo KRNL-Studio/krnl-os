@@ -90,7 +90,7 @@ fn setup_at(app: &Arc<App>, id: i64, state: &str) -> Answer {
 
 fn cookie_for_state(app: &App, state: &str) -> String {
     let url = format!("https://github.com/setup?state={}", encode_component(state, false));
-    super::setup_cookie(app, &url)
+    super::setup_cookie(app, &url, &axum::http::HeaderMap::new())
         .and_then(|header| header.to_str().ok()?.split(';').next().map(str::to_owned))
         .unwrap_or_default()
 }
@@ -456,4 +456,143 @@ fn github_setup_refuses_the_rpc_cookie_after_the_native_sign_in_ends() {
         .unwrap();
     assert_eq!(setup_in_browser(app, INSTALLATION, &state, &proof).location.as_deref(), Some("/"));
     assert_eq!(routes.keys().len(), 2);
+}
+
+// ----- On a hosted core (krnl-serve --auth-mode token, --public-origin https://...) -----
+
+const ALICE: &str = "alice-token-0123456789abcdef0123456789";
+const BOB: &str = "bob-token-0123456789abcdef0123456789abcd";
+
+/// A hosted core with Alice and Bob's tokens and the App configured, reached at https://krnl.example.com.
+fn hosted(name: &str) -> Arc<App> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("krnl-github-hosted-{}-{name}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = krnl_store::Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+    let owner = crate::Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
+    let mut app = App::new(store, owner, None);
+    let tokens = json!([
+        { "token": ALICE, "id": "alice", "name": "Alice" },
+        { "token": BOB, "id": "bob", "name": "Bob" },
+    ]);
+    app.install_remote_auth(crate::remote_auth::RemoteAuth::tokens(&tokens.to_string(), None).unwrap());
+    app.set_public_origin(url::Url::parse("https://krnl.example.com").unwrap());
+    app.outbound.set_env(&ENV);
+    Arc::new(app)
+}
+
+/// One request through every layer, as a browser at the public origin sends it.
+async fn browse(
+    app: &Arc<App>,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> axum::response::Response {
+    let mut req = HttpRequest::builder().method(method).uri(uri).header("host", "krnl.example.com");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    crate::router(app.clone()).oneshot(req.body(Body::from(body.to_owned())).unwrap()).await.unwrap()
+}
+
+/// `name=value` of each cookie a response set whose name starts with `prefix`.
+fn set_cookie(res: &axum::response::Response, prefix: &str) -> Option<String> {
+    res.headers().get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_owned()).find(|c| c.starts_with(prefix))
+}
+
+/// Signing in at /auth/sign-in: the session cookie, and an access token traded for it, as the UI does.
+async fn sign_in(app: &Arc<App>, token: &str) -> (String, String) {
+    let same = [("origin", "https://krnl.example.com"), ("sec-fetch-site", "same-origin")];
+    let form = [same[0], same[1], ("content-type", "application/x-www-form-urlencoded")];
+    let res = browse(app, "POST", "/auth/sign-in", &form, &format!("token={token}")).await;
+    let jar = set_cookie(&res, "__Host-krnl_session=").unwrap().split(';').next().unwrap().to_owned();
+    let traded = [("cookie", jar.as_str()), ("content-type", "application/json"), same[1]];
+    let res = browse(app, "POST", "/api/auth/token", &traded, "{}").await;
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    (jar, body["accessToken"].as_str().unwrap().to_owned())
+}
+
+async fn call(
+    app: &Arc<App>,
+    cookie: &str,
+    access: &str,
+    kind: &str,
+    path: &str,
+    args: Value,
+) -> (Value, Option<String>) {
+    let auth = format!("Bearer {access}");
+    let headers = [("authorization", auth.as_str()), ("cookie", cookie), ("content-type", "application/json")];
+    let body = json!({ "calls": [{ "kind": kind, "path": path, "args": args }] }).to_string();
+    let res = browse(app, "POST", "/api/rpc", &headers, &body).await;
+    let cookie = set_cookie(&res, "krnl_github_setup=");
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let result = &body["results"][0];
+    assert_eq!(result["status"], "success", "{path}: {body}");
+    (result["value"].clone(), cookie)
+}
+
+async fn back_from_github(app: &Arc<App>, state: &str, cookies: &[&str]) -> Option<String> {
+    let uri = format!(
+        "{SETUP_PATH}?installation_id={INSTALLATION}&setup_action=install&code=abc&state={}",
+        encode_component(state, false)
+    );
+    let cookie = cookies.join("; ");
+    let res = browse(app, "GET", &uri, &[("cookie", &cookie)], "").await;
+    assert_eq!(res.status(), 302);
+    res.headers().get("location").map(|l| l.to_str().unwrap().to_owned())
+}
+
+// The setup flow on a hosted core: the setup cookie is bound to the browser session of whoever asked for the link,
+// and only that session, while it lasts and while they are an admin there, connects the installation.
+#[tokio::test]
+async fn a_hosted_core_connects_github_for_the_browser_session_that_asked() {
+    let app = hosted("connect");
+    let (alice_jar, alice) = sign_in(&app, ALICE).await;
+    call(&app, &alice_jar, &alice, "mutation", "users:ensure", json!({})).await;
+    let (ws, _) = call(&app, &alice_jar, &alice, "mutation", "workspaces:create", json!({ "name": "KRNL" })).await;
+    let args = json!({ "workspaceId": ws, "name": "Atlas" });
+    let (project, _) = call(&app, &alice_jar, &alice, "mutation", "projects:create", args).await;
+    let project = project.as_str().unwrap().to_owned();
+    let ws = ws.as_str().unwrap().to_owned();
+
+    let (url, setup) =
+        call(&app, &alice_jar, &alice, "mutation", "github:connectUrl", json!({ "projectId": project })).await;
+    let setup = setup.expect("a setup cookie for a hosted browser");
+    assert!(setup.ends_with("Path=/api/github/setup; Max-Age=3600; HttpOnly; SameSite=Lax; Secure"), "{setup}");
+    let setup = setup.split(';').next().unwrap().to_owned();
+    let state = state_of(url.as_str().unwrap());
+
+    let calls = app.outbound.route(
+        Routes::new()
+            .json("POST https://github.com/login/oauth/access_token", json!({ "access_token": "user-token" }))
+            .json(
+                "GET https://api.github.com/user/installations",
+                json!({ "installations": [{ "id": INSTALLATION, "account": { "login": "krnl", "type": "Organization" } }] }),
+            ),
+    );
+    // Without the session, with another person's, or with the setup cookie alone: sent home, and GitHub not asked.
+    let (bob_jar, bob) = sign_in(&app, BOB).await;
+    call(&app, &bob_jar, &bob, "mutation", "users:ensure", json!({})).await;
+    assert_eq!(back_from_github(&app, &state, &[&setup]).await.as_deref(), Some("/"));
+    assert_eq!(back_from_github(&app, &state, &[&setup, &bob_jar]).await.as_deref(), Some("/"));
+    assert_eq!(back_from_github(&app, &state, &[&alice_jar]).await.as_deref(), Some("/"));
+    assert!(calls.keys().is_empty());
+
+    let back = |outcome: &str| format!("/w/{ws}/p/{project}/changelog?github={outcome}");
+    assert_eq!(back_from_github(&app, &state, &[&setup, &alice_jar]).await, Some(back("connected")));
+    let (found, _) =
+        call(&app, &alice_jar, &alice, "query", "github:forProject", json!({ "projectId": project })).await;
+    assert_eq!(found["installations"][0]["account"], "krnl", "{found}");
+
+    // A session that has ended connects nothing, even with its setup cookie.
+    let (url, again) =
+        call(&app, &alice_jar, &alice, "mutation", "github:connectUrl", json!({ "projectId": project })).await;
+    let again = again.unwrap().split(';').next().unwrap().to_owned();
+    let headers = [("cookie", alice_jar.as_str()), ("content-type", "application/json")];
+    assert_eq!(browse(&app, "POST", "/api/auth/signout", &headers, "{}").await.status(), 200);
+    let state = state_of(url.as_str().unwrap());
+    assert_eq!(back_from_github(&app, &state, &[&again, &alice_jar]).await.as_deref(), Some("/"));
 }

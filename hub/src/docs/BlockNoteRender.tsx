@@ -2,7 +2,12 @@ import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import { useConvex } from 'convex/react';
 import { toast } from 'sonner';
 import { BlockNoteView } from '@blocknote/shadcn';
-import { getDefaultReactSlashMenuItems, SuggestionMenuController } from '@blocknote/react';
+import {
+  FormattingToolbar,
+  FormattingToolbarController,
+  getDefaultReactSlashMenuItems,
+  SuggestionMenuController,
+} from '@blocknote/react';
 import { addRowAfter, addColumnAfter, deleteRow, deleteColumn } from '@tiptap/pm/tables';
 import { Database, LayoutGrid, Link2, Plus, Redo2, Undo2 } from 'lucide-react';
 import { useTheme } from '@/lib/theme';
@@ -17,12 +22,8 @@ import {
 import { filterSuggestionItems } from '@blocknote/core';
 import { errorText } from '@/lib/errors';
 import type { Id } from '../../convex/_generated/dataModel';
-import {
-  createInlineDatabase,
-  DatabaseBlockContext,
-  insertDatabaseBlock,
-  type DocumentEditor,
-} from './databaseBlock';
+import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type DocumentEditor } from './databaseBlock';
+import { documentToolbarItems } from './documentToolbar';
 import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
 import './editor.css';
 
@@ -377,9 +378,14 @@ export function BlockNoteRender({
         editable={editable}
         theme={resolvedTheme === 'dark' ? 'dark' : 'light'}
         slashMenu={false}
+        formattingToolbar={false}
         sideMenu={!mobile}
         tableHandles={!mobile}
       >
+        {/* BlockNote's toolbar, with a file download that works in the desktop app (documentToolbar.tsx). */}
+        <FormattingToolbarController
+          formattingToolbar={() => <FormattingToolbar>{documentToolbarItems()}</FormattingToolbar>}
+        />
         <SuggestionMenuController
           triggerCharacter="/"
           getItems={async (query) => filterSuggestionItems(documentSlashItems(instance, createDatabase), query)}
