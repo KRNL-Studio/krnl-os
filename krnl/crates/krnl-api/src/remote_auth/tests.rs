@@ -1443,3 +1443,44 @@ async fn a_core_on_plain_http_elsewhere_still_sets_the_secure_host_prefixed_cook
     assert!(session.contains("Secure"), "{session}");
     assert!(!cookies.iter().any(|c| c.starts_with("krnl_session=")), "{cookies:?}");
 }
+
+// TS: hub/vercel.json:11-17. On the old host, pages move to os.krnl.studio for good; what devices call stays.
+#[tokio::test]
+async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
+    let (_app_dir, app) = hosted_app("old-host", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let at = |host: &'static str, path: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::builder().uri(path).header("host", host).body(Body::empty()).unwrap();
+            let res = crate::router(app).oneshot(req).await.unwrap();
+            (res.status(), res.headers().get(header::LOCATION).map(|l| l.to_str().unwrap().to_owned()))
+        }
+    };
+    for (path, to) in [
+        ("/", "https://os.krnl.studio/"),
+        ("/w/abc/p/def?github=connected", "https://os.krnl.studio/w/abc/p/def?github=connected"),
+        ("/devmode.js", "https://os.krnl.studio/devmode.js"),
+        ("/api", "https://os.krnl.studio/api"),
+        ("/healthzz", "https://os.krnl.studio/healthzz"),
+    ] {
+        assert_eq!(
+            at("atlas.krnl.studio", path).await,
+            (StatusCode::PERMANENT_REDIRECT, Some(to.to_owned())),
+            "{path}"
+        );
+    }
+    assert_eq!(at("ATLAS.krnl.studio:443", "/signin").await.0, StatusCode::PERMANENT_REDIRECT);
+    for path in [
+        "/api/health",
+        "/agent/install.sh",
+        "/.well-known/oauth-authorization-server",
+        "/callback",
+        "/connect/x",
+        "/healthz",
+        "/realtime/v1/websocket",
+    ] {
+        assert_ne!(at("atlas.krnl.studio", path).await.0, StatusCode::PERMANENT_REDIRECT, "{path}");
+    }
+    assert_eq!(at("atlas.krnl.studio", "/api/health").await.0, StatusCode::OK);
+    assert_eq!(at("krnl.example.com", "/w/abc").await.1, None);
+}

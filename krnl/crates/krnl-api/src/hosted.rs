@@ -134,6 +134,12 @@ pub(crate) async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) 
     }
     let mut res = next.run(req).await;
     let h = res.headers_mut();
+    // An answer that is already public to every site (the dev mode scripts) stays that way, without
+    // credentials, whatever this core's own list of origins.
+    if h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_some_and(|v| v == "*") {
+        h.append(header::VARY, HeaderValue::from_static("Origin"));
+        return res;
+    }
     mark(h, app.cors.any);
     h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(EXPOSED));
     res
