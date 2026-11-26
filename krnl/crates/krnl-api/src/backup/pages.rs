@@ -53,8 +53,8 @@ impl Source {
         Ok(Self { conn, user_version, bytes, page_size, restore_layout })
     }
 
-    pub(super) fn check_attachments(&self, client: &S3Client) -> Result<()> {
-        snapshot::check_backup_attachments(&self.conn, client)
+    pub(super) fn attachments(&self, client: &S3Client) -> Result<snapshot::AttachmentChecks> {
+        snapshot::backup_attachments(&self.conn, client)
     }
 
     pub(super) fn stream(self, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {

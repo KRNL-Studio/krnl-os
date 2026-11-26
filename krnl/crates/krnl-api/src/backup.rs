@@ -382,15 +382,20 @@ pub(crate) fn backup_at(
     let spool = PrivateFile::new(db, "backup")?;
     let mut file = std::fs::OpenOptions::new().write(true).open(&spool.0)?;
     let source = pages::Source::open(db, key)?;
-    with_retry("checking the backup's stored files", config.attempts, config.backoff, || {
-        source.check_attachments(client)
-    })?;
+    let attachments = source.attachments(client)?;
     let database_bytes = source.bytes;
     let user_version = source.user_version;
     let mut writer = format::Writer::new(&mut file, key, &client.config.bucket, &object, database_bytes)?;
     source.stream(|chunk| writer.chunk(chunk))?;
     let (bytes, sha256) = writer.finish()?;
     drop(file);
+    // Streaming consumed the pinned reader. The backup guard still protects the captured objects
+    // from the offloader while the bucket is checked.
+    for (object, size) in attachments {
+        with_retry("checking a backup attachment", config.attempts, config.backoff, || {
+            snapshot::check_attachment(client, &object, size)
+        })?;
+    }
     with_retry("uploading the backup", config.attempts, config.backoff, || {
         upload_file(client, &object, &spool.0, bytes, &sha256)
     })?;

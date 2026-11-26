@@ -158,6 +158,8 @@ pub(crate) struct Mock {
     /// Answer ranged reads with a Content-Range for other bytes than were asked for.
     pub wrong_range: bool,
     pub ignore_range: bool,
+    pub before_head: Option<Box<dyn FnOnce() + Send>>,
+    pub fail_head_once: Option<String>,
     /// Answer ranged reads with this many bytes fewer than asked, the range claimed in full.
     pub short_by: usize,
     /// Answer multipart aborts with a 503, everything else as usual.
@@ -388,10 +390,19 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
             body.truncate(body.len().saturating_sub(mock.short_by));
             (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_RANGE, claimed)], body).into_response()
         }
-        ("HEAD", None, None, false) => match mock.objects.get(&key) {
-            Some(object) => (StatusCode::OK, [(header::CONTENT_LENGTH, object.len().to_string())]).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        },
+        ("HEAD", None, None, false) => {
+            if let Some(before) = mock.before_head.take() {
+                before();
+            }
+            if mock.fail_head_once.as_deref() == Some(key.as_str()) {
+                mock.fail_head_once = None;
+                return s3_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
+            }
+            match mock.objects.get(&key) {
+                Some(object) => (StatusCode::OK, [(header::CONTENT_LENGTH, object.len().to_string())]).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
         ("DELETE", None, None, false) => {
             mock.objects.remove(&key);
             StatusCode::NO_CONTENT.into_response()

@@ -970,13 +970,10 @@ pub(crate) enum Pointers<'a> {
     Within(&'a S3Client),
 }
 
-/// Checks the object pointers a restored database holds are ones it may hold (`allowed`); a backup's
-/// offloaded files are looked up in the bucket, each at the size recorded. Returns those files' keys and
-/// sizes.
-fn check_pointers(conn: &Connection, allowed: &Pointers) -> Result<std::collections::HashMap<String, u64>> {
-    let mut remote = std::collections::HashMap::new();
+/// Checks that every live pointer and pending deletion is scoped to this workspace.
+fn check_pointers(conn: &Connection, allowed: &Pointers) -> Result<()> {
     if !table_exists(conn, "blobObjects")? {
-        return Ok(remote);
+        return Ok(());
     }
     let sql = if table_exists(conn, "blobDeletes")? {
         "select bucket, object from blobObjects union select bucket, object from blobDeletes"
@@ -999,38 +996,34 @@ fn check_pointers(conn: &Connection, allowed: &Pointers) -> Result<std::collecti
                 ensure!(bucket == &client.config.bucket, "the backup names objects in another bucket");
                 client.check_key(object)?;
             }
-            // Every object a stored file's bytes are in must be in the bucket, whole: a backup whose
-            // objects went is not restored.
-            let offloaded: Vec<(String, String, i64)> = {
-                let mut stmt = conn.prepare("select key, object, size from blobObjects order by key")?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                rows.collect::<krnl_store::rusqlite::Result<_>>()?
-            };
-            let mut sizes: std::collections::HashMap<String, Option<u64>> = std::collections::HashMap::new();
-            for (key, object, size) in offloaded {
-                let size = u64::try_from(size).context("an offloaded file's size is negative")?;
-                let found = match sizes.get(&object) {
-                    Some(found) => *found,
-                    None => {
-                        let found = client.head(&object)?;
-                        sizes.insert(object.clone(), found);
-                        found
-                    }
-                };
-                ensure!(
-                    found == Some(size),
-                    "the backup names an object the bucket {}: it cannot be restored whole",
-                    if found.is_none() { "no longer holds".to_owned() } else { format!("holds at another size ({found:?})") }
-                );
-                remote.insert(key, size);
-            }
         }
     }
-    Ok(remote)
+    Ok(())
 }
 
-fn check_attachments(conn: &Connection, format: u32, pointers: &Pointers) -> Result<(u64, u64)> {
-    let mut remote = check_pointers(conn, pointers)?;
+pub(crate) type AttachmentChecks = std::collections::BTreeMap<String, u64>;
+
+fn record_attachment(checks: &mut AttachmentChecks, object: String, size: u64) -> Result<()> {
+    let expected = checks.entry(object).or_insert(size);
+    ensure!(*expected == size, "two stored files record different sizes for the same object");
+    Ok(())
+}
+
+pub(crate) fn check_attachment(client: &S3Client, object: &str, size: u64) -> Result<()> {
+    let found = client
+        .head(object)?
+        .with_context(|| format!("the backup names object {object:?} the bucket no longer holds"))?;
+    ensure!(
+        found == size,
+        "the backup names object {object:?} the bucket holds at another size ({found}, expected {size})"
+    );
+    Ok(())
+}
+
+fn attachments(conn: &Connection, format: u32, pointers: &Pointers) -> Result<(u64, u64, AttachmentChecks)> {
+    check_pointers(conn, pointers)?;
+    let mut remote = std::collections::HashMap::new();
+    let mut checks = AttachmentChecks::new();
     let mut files = stored_files(conn)?;
     match pointers {
         Pointers::None => {
@@ -1042,15 +1035,19 @@ fn check_attachments(conn: &Connection, format: u32, pointers: &Pointers) -> Res
         }
         // A backup of this host: a legacy row is restored only bound to this bucket, its object there.
         Pointers::Within(client) => {
+            if table_exists(conn, "blobObjects")? {
+                let mut stmt = conn.prepare("select key, object, size from blobObjects order by key")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let size = u64::try_from(row.get::<_, i64>(2)?).context("an offloaded file's size is negative")?;
+                    record_attachment(&mut checks, row.get(1)?, size)?;
+                    remote.insert(row.get(0)?, size);
+                }
+            }
             for file in files.iter_mut().filter(|f| f.legacy) {
                 let key = file.key.clone().with_context(|| format!("stored file {} names no bytes", file.id))?;
                 let object = client.legacy_object(file.bucket.as_deref(), &key)?;
-                let found = client.head(&object)?;
-                ensure!(
-                    found == Some(file.size),
-                    "the backup's legacy stored file {} is not in the bucket whole",
-                    file.id
-                );
+                record_attachment(&mut checks, object, file.size)?;
                 remote.insert(key, file.size);
                 file.legacy = false;
             }
@@ -1058,12 +1055,13 @@ fn check_attachments(conn: &Connection, format: u32, pointers: &Pointers) -> Res
     }
     let (count, total, digests) = verify_carried(conn, format, &files)?;
     check_inventory(&files, &digests, &remote).context("the snapshot is missing a stored file's bytes")?;
-    Ok((count, total))
+    Ok((count, total, checks))
 }
 
-/// Run the restore attachment checks against the read transaction that is being backed up.
-pub(crate) fn check_backup_attachments(conn: &Connection, client: &S3Client) -> Result<()> {
-    check_attachments(conn, 1, &Pointers::Within(client)).map(|_| ())
+/// Check local attachments and capture remote references from the snapshot about to be copied.
+pub(crate) fn backup_attachments(conn: &Connection, client: &S3Client) -> Result<AttachmentChecks> {
+    let (_, _, checks) = attachments(conn, 1, &Pointers::Within(client))?;
+    Ok(checks)
 }
 
 /// Make `staged` (encrypted with `key`) ready to install: its stored files checked, no foreign object
@@ -1076,10 +1074,10 @@ fn prepare(
     pointers: &Pointers,
     rebind: Option<&Rebind>,
 ) -> Result<(u64, u64, Option<Rebound>)> {
-    let carried = {
+    let (count, bytes, checks) = {
         let conn = open_keyed(staged, key, read_write()).context("the staged database does not open with this key")?;
         conn.execute_batch(MAINTENANCE_PRAGMAS)?;
-        let carried = check_attachments(&conn, format, pointers)?;
+        let (count, bytes, checks) = attachments(&conn, format, pointers)?;
         conn.execute_batch("drop table if exists _snapshotBlobs")?;
         if matches!(pointers, Pointers::None) {
             conn.execute_batch(
@@ -1087,8 +1085,13 @@ fn prepare(
                  drop table if exists browserSessions; drop table if exists browserSessionKey;",
             )?;
         }
-        carried
+        (count, bytes, checks)
     };
+    if let Pointers::Within(client) = pointers {
+        for (object, size) in checks {
+            check_attachment(client, &object, size)?;
+        }
+    }
     let rebound = {
         let store = Store::open(staged, key).context("the snapshot does not open as a workspace")?;
         let rebound = rebind.map(|r| rebind_owner(&store, r)).transpose()?;
@@ -1098,7 +1101,7 @@ fn prepare(
     remove_if_there(&sibling(staged, ".krnl-lock"))?;
     single_file(staged, key)?;
     check_database(staged, key)?;
-    Ok((carried.0, carried.1, rebound))
+    Ok((count, bytes, rebound))
 }
 
 /// Make a downloaded backup (backup.rs) ready to install: as `prepare`, its object pointers allowed only

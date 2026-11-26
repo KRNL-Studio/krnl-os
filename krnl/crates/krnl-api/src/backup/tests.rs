@@ -996,6 +996,61 @@ fn invalid_local_chunk_layouts_cannot_displace_a_readable_attachment() {
 }
 
 #[test]
+fn remote_verification_releases_the_wal_reader_and_retries_one_object_at_a_time() {
+    let dir = scratch("remote-checkpoint");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let first = "vps/ws/first";
+    let second = "vps/ws/second";
+    let digest = hex::encode(Sha256::digest(b"abc"));
+    {
+        let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+        conn.execute_batch(storage::REMOTE_TABLES).unwrap();
+        for (key, object) in [("first", first), ("second", second)] {
+            conn.execute(
+                "insert into blobObjects values (?1, ?2, ?3, 3, ?4, 0)",
+                params![key, s3.bucket, object, digest],
+            )
+            .unwrap();
+            client.put(object, Bytes::from_static(b"abc")).unwrap();
+        }
+    }
+    let checkpoint = Arc::new(Mutex::new(None));
+    {
+        let mut mock = s3.state.lock().unwrap();
+        mock.fail_head_once = Some(second.into());
+        let (db, checkpoint) = (db.clone(), checkpoint.clone());
+        mock.before_head = Some(Box::new(move || {
+            let writer = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+            writer.execute_batch("create table written_during_remote_check (n integer)").unwrap();
+            let frames: (i64, i64) =
+                writer.query_row("pragma wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(1)?, r.get(2)?))).unwrap();
+            *checkpoint.lock().unwrap() = Some(frames);
+        }));
+    }
+    let config = BackupConfig { attempts: 2, ..quick(1) };
+    backup_at(&db, &KEY, &client, &config, jiff::Timestamp::UNIX_EPOCH).unwrap();
+    let (wal, folded) = checkpoint.lock().unwrap().unwrap();
+    assert!(wal > 0);
+    assert_eq!(wal, folded, "backup reader stopped the WAL checkpoint");
+    let requests = s3.log();
+    for (key, count) in [(first, 1), (second, 2)] {
+        let head = format!("HEAD /{}/{key}", s3.bucket);
+        assert_eq!(requests.iter().filter(|request| **request == head).count(), count);
+    }
+    let restored = dir.path().join("restored.db");
+    restore_latest(&client, &restored, &KEY, false).unwrap();
+    let conn = snapshot::open_keyed(&restored, &KEY, snapshot::read_write()).unwrap();
+    let changed: bool = conn
+        .query_row("select exists (select 1 from sqlite_schema where name = 'written_during_remote_check')", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(!changed);
+}
+
+#[test]
 fn old_markers_do_not_count_as_checked_recovery_points() {
     let dir = scratch("unchecked-markers");
     let db = database(dir.path(), &["Ada"]);

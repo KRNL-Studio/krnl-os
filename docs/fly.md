@@ -187,8 +187,9 @@ of the first deploy (`KRNL_RESTORE=1`). Delete `/secure/move*` once the Fly mach
 
 With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, the core checks for changes every
 hour. It makes a backup if data has changed, on the first tick after a restart, or when the last
-verified backup is at least 24 hours old. It checks integrity and attachment availability in one
-SQLite read transaction, then streams its pages through zstd and AES-256-GCM. The private temporary
+verified backup is at least 24 hours old. It checks integrity and captures the attachment inventory
+in one SQLite read transaction, then streams its pages through zstd and AES-256-GCM. It checks remote
+attachments after releasing that reader. The private temporary
 file contains the compressed ciphertext. The core uploads it as
 `<KRNL_S3_PREFIX>/backups/<timestamp>-<random>.krnl-db.zenc`
 and reads it back to check the size and SHA-256 before writing the `.ok` marker.

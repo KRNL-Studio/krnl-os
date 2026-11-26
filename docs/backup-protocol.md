@@ -276,8 +276,9 @@ unfinished. Schedule backup daily and on demand and show the last receipt timest
 This section describes `krnl-serve`'s R2 backups. Sections 1–4 describe the device backup
 protocol under `/api/backup/v1/`.
 
-The hosted core holds a SQLite read transaction while it checks integrity and attachments and reads
-pages in order. It checks the source header against the page size and reserve of a freshly keyed
+The hosted core holds a SQLite read transaction while it checks integrity and local attachments,
+records remote references, and reads pages in order. It releases the reader before checking those
+remote objects. It checks the source header against the page size and reserve of a freshly keyed
 restore target. It refuses layouts that target cannot restore. The snapshot preserves the freelist
 and committed WAL pages and replaces the SQLCipher reserve bytes on each page with zeros.
 SQLCipher regenerates those IVs and MACs when restoring. Plaintext pages
