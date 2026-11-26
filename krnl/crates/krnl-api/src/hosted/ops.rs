@@ -149,7 +149,11 @@ pub fn prune_workspace_ops(db: &Path, key: &[u8; 32], confirm_single_writer: boo
 pub fn vacuum_workspace(db: &Path, key: &[u8; 32]) -> Result<(u64, u64)> {
     let requested = db;
     let (db, mut lock, _copies) = lock_offline(db)?;
-    if requested != db {
+    let requested_parent = requested.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let requested_name = requested.file_name().context("the database has no file name")?;
+    // Relative paths and symlinked directories can name the same marker. An alias to the
+    // database file can have a separate marker of its own, which still blocks recovery.
+    if krnl_keys::real_path(requested_parent)?.join(requested_name) != db {
         snapshot::check_interrupted(requested)?;
     }
     let mut stage = snapshot::compaction::Stage::take(&db, &mut lock, key)?;
