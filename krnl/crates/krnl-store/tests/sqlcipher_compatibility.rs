@@ -9,7 +9,10 @@ const KEY: [u8; 32] = [0x42; 32];
 const VENDORED_DB: &[u8] = include_bytes!("fixtures/vendored-openssl.db");
 
 fn assert_cipher_format(conn: &Connection) -> Result<()> {
+    let provider =
+        if cfg!(all(target_os = "macos", not(feature = "vendored-openssl"))) { "commoncrypto" } else { "openssl" };
     for (setting, expected) in [
+        ("cipher_provider", provider),
         ("cipher", "aes-256-cbc"),
         ("cipher_page_size", "4096"),
         ("kdf_iter", "256000"),

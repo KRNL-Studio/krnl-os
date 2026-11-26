@@ -607,6 +607,22 @@ jobs:
           lipo -verify_arch arm64 "$bin"
           lipo -verify_arch x86_64 "$bin"
           echo "checking as $(uname -m); the app holds: $(lipo -archs "$bin")"
+          # Check both architectures of every Mach-O shipped in the app.
+          while IFS= read -r -d '' shipped; do
+            kind=$(file -b "$shipped")
+            [[ "$kind" == Mach-O* ]] || continue
+            otool -arch all -L "$shipped" | awk -v binary="$shipped" '
+              /^[[:space:]]/ {
+                sub(/^[[:space:]]+/, "")
+                sub(/ \(compatibility version .*$/, "")
+                if ($0 ~ /(^|\/)lib(crypto|ssl)(\.[^\/]+)?\.dylib$/ && $0 !~ /^\/(usr\/lib|System\/Library)\//) {
+                  print binary " links non-system OpenSSL: " $0 > "/dev/stderr"
+                  bad = 1
+                }
+              }
+              END { exit bad }
+            '
+          done < <(find "$app" -type f -print0)
           codesign --verify --deep --strict "$app"
           codesign -dv "$app" 2>&1
           # Signed with the Developer ID (the apple job had one): notarised, its ticket stapled, and
