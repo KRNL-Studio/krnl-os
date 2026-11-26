@@ -32,14 +32,18 @@ pub fn remove_soon(dir: &std::path::Path) {
     }
 }
 
-/// Whether this machine's service manager takes a service from this user, so the service tests
-/// can run, saying why not when it does not. A CI Mac has to: it is where launchd is proven.
+/// Whether the tests may use this machine's service manager and it answers. A CI Mac must
+/// exercise launchd. On other Macs, these tests need an opt-in to avoid background item alerts.
 pub fn service_manager_here() -> bool {
+    let mac_ci = cfg!(target_os = "macos") && std::env::var_os("CI").is_some();
+    if cfg!(target_os = "macos") && !mac_ci && std::env::var("KRNL_TEST_LAUNCHD").as_deref() != Ok("1") {
+        eprintln!("Skipping the launchd service test. Set KRNL_TEST_LAUNCHD=1 to run it.");
+        return false;
+    }
     match krnld::service::manager() {
         Ok(()) => true,
         Err(e) => {
-            let must = cfg!(target_os = "macos") && std::env::var_os("CI").is_some();
-            assert!(!must, "the Mac runner has to prove the launchd service, but launchd does not answer: {e:#}");
+            assert!(!mac_ci, "the Mac runner has to prove the launchd service, but launchd does not answer: {e:#}");
             eprintln!("this machine's service manager does not answer, so the service tests do not run: {e:#}");
             false
         }

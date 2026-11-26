@@ -1,8 +1,8 @@
 //! krnld as a real service on this machine's own service manager (systemd --user on Linux,
 //! launchd on macOS), installed by `krnld service install` under a name and a folder of its own,
 //! so the machine's own krnld, if it has one, is never touched; and uninstalled when the test
-//! ends, pass or fail. It runs where the service manager takes a service from this user and says
-//! why it does not elsewhere, except on a CI Mac, which has to prove the launchd service.
+//! ends, pass or fail. On macOS it runs in CI or with `KRNL_TEST_LAUNCHD=1`. A CI Mac must prove
+//! the launchd service. Elsewhere it skips if the service manager does not answer.
 #![cfg(unix)]
 
 mod common;
@@ -45,6 +45,26 @@ fn pid(name: &str) -> Option<u32> {
 
 async fn answers(socket: &Path) -> bool {
     krnld::client::connect_local(socket).await.is_ok()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launchd_service_tests_skip_without_opt_in() {
+    let home = temp_dir("launchd-skip");
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "krnld_runs_as_a_service_that_comes_back_when_killed_and_goes_when_uninstalled",
+            "--nocapture",
+        ])
+        .env_remove("CI")
+        .env_remove("KRNL_TEST_LAUNCHD")
+        .env("HOME", &home)
+        .env("PATH", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("KRNL_TEST_LAUNCHD=1"), "{}", said(&out));
 }
 
 #[tokio::test(flavor = "multi_thread")]
