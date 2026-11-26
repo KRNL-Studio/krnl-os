@@ -489,6 +489,21 @@ pub fn restore_latest(client: &S3Client, db: &Path, key: &[u8; 32], force: bool)
     restore(client, db, key, &RestoreOptions { force, ..RestoreOptions::default() })
 }
 
+/// A start that is a restore (krnl-serve `serve --restore`): with no database at `db`, restore one as
+/// `restore` does, an import cut short first stopping it; with a database there, nothing (None).
+pub fn restore_if_missing(
+    client: &S3Client,
+    db: &Path,
+    key: &[u8; 32],
+    options: &RestoreOptions,
+) -> Result<Option<BackupInfo>> {
+    if db.metadata().is_ok_and(|m| m.len() > 0) {
+        return Ok(None);
+    }
+    snapshot::check_interrupted(db)?;
+    restore(client, db, key, options).map(Some)
+}
+
 /// Put a verified backup in place of the database at `db` (no core may have it open), encrypted with
 /// `key`: the one `options.backup` names, or the newest that passes every check (the module's
 /// documentation). A database with data there is replaced only with `force`, and kept beside it.

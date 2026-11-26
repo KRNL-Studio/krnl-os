@@ -398,3 +398,26 @@ fn a_forced_restore_counts_the_database_it_replaces_in_the_room_it_needs() {
     assert_eq!(names(&db), vec!["Backed up".to_owned()]);
     FREE_BYTES.with(|f| f.set(None));
 }
+
+/// The restore drill of docs/fly.md, end to end against the mock S3: a machine on a fresh volume
+/// refuses to start, the newest backup is restored onto it, and then it starts with the data back.
+#[test]
+fn the_restore_drill_brings_the_newest_backup_back_onto_a_fresh_volume() {
+    let s3 = mock_s3();
+    let (_, client, _, newest) = two_backups(&scratch("drill-old"), &s3);
+    let fresh = scratch("drill-fresh").join("data").join("krnl.db");
+    let refused = crate::hosted::check_new_workspace(&fresh, true, false).unwrap_err();
+    assert!(refused.to_string().contains("backup restore"), "{refused:#}");
+    // `serve --restore`: the start restores the newest backup, and then starts as usual.
+    let got = restore_if_missing(&client, &fresh, &KEY, &RestoreOptions::default()).unwrap().unwrap();
+    assert_eq!(got.object, newest.object);
+    crate::hosted::check_new_workspace(&fresh, true, false).unwrap();
+    assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
+    // Left set, the next start finds the data there and restores nothing over it.
+    {
+        let store = Store::open(&fresh, &KEY).unwrap();
+        store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Cy" }))).map(|_| ())).unwrap();
+    }
+    assert!(restore_if_missing(&client, &fresh, &KEY, &RestoreOptions::default()).unwrap().is_none());
+    assert_eq!(names(&fresh), vec!["Ada", "Bob", "Cy"]);
+}
