@@ -482,9 +482,9 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
-    fn legacy_opt_in_writes_the_same_fields_values_and_clocks() {
+    fn local_open_writes_the_same_fields_values_and_clocks() {
         let (_dir, path) = temp_db("desktop-ops");
-        let store = Store::open_for_test(&path, &[9; 32]).unwrap();
+        let store = Store::open(&path, &[9; 32]).unwrap();
         let device = u64::from_str_radix(store.device(), 16).unwrap();
         let millis = 4_102_444_800_000; // Pin the HLC above the wall clock.
         store.clock.lock().unwrap().observe(Hlc { millis, counter: 0, device });
