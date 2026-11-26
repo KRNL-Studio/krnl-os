@@ -53,7 +53,7 @@ fn mime(i: usize) -> &'static str {
 
 fn fixture() -> Fixture {
     let dir = test_dir("krnl-promotion-");
-    let store = Store::open(&dir.path().join("krnl.db"), &[71; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[71; 32]).unwrap();
     let (ws, user, me, project, board, doc, issue) = (
         new_id(Table::Workspaces),
         new_id(Table::Users),
@@ -627,7 +627,7 @@ fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
 /// The same export imported into a store of its own, as a second device would import it.
 fn import_again(fx: &Fixture) -> World {
     let dir = test_dir("krnl-promotion-");
-    let store = Store::open(&dir.path().join("krnl.db"), &[73; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[73; 32]).unwrap();
     krnl_import::import(&store, &fx.dir.path().join("synthetic.jsonl.gz"), "promotion@example.test").unwrap();
     let owner = Identity {
         token_identifier: format!("local|{}", store.device()),

@@ -469,7 +469,8 @@ mod tests {
 
     #[test]
     fn a_new_database_adopts_no_one() {
-        let (_dir, store) = store("adopt-new");
+        let (_dir, path) = temp_db("adopt-new");
+        let store = Store::open(&path, &[7; 32]).unwrap();
         store
             .read(|r| {
                 assert_eq!(r.count(Table::DeviceSignIns, &[])?, 0);

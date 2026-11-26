@@ -19,7 +19,7 @@ name: krnld release
 on:
   push:
     tags: ['krnld-v*']
-  # Pull requests check Linux archives. Run a manual rehearsal to include the Mac archives.
+  # Pull requests test the release files. A tag or rehearsal builds and runs the release archives.
   pull_request:
     paths:
       - '.github/workflows/krnld-release.yml'
@@ -78,7 +78,11 @@ jobs:
           echo "KRNL_RELEASES_TOKEN may publish in $RELEASES_REPO"
 
   build:
-    if: ${{ !github.event.deleted }}
+    if: &release_build >-
+      ${{ !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      github.event_name == 'workflow_dispatch'
+      ) }}
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -123,7 +127,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
-          # limit and evicted main's. This build runs on tags and pull requests, so it saves nothing.
+          # limit and evicted main's. Only a Linux rehearsal on main can save here.
           workspaces: krnl
           save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}
           key: ${{ env.TARGET }}
@@ -174,11 +178,7 @@ jobs:
   # The Apple silicon runner cross-compiles the Intel build and runs it under Rosetta.
   build-mac-arm64:
     name: build (aarch64-apple-darwin)
-    if: &include_mac >-
-      ${{ !github.event.deleted && (
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
-      github.event_name == 'workflow_dispatch'
-      ) }}
+    if: *release_build
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 90
     env:
@@ -188,7 +188,7 @@ jobs:
 
   build-mac-intel:
     name: build (x86_64-apple-darwin)
-    if: *include_mac
+    if: *release_build
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 90
     env:
@@ -252,25 +252,27 @@ jobs:
   # it as krnld's update reads it (krnld-archive.mjs: one POSIX tar member, krnld, with nothing in
   # it a tar reader could read differently), the system's tar must find the same, and that krnld
   # runs and says its version. Check the supported Ubuntu releases, including the arm64 archives
-  # under QEMU with the target Ubuntu release's arm64 libc.
+  # under QEMU with the target Ubuntu release's arm64 libc. The two architectures share one
+  # clean guest per Ubuntu release.
   check:
-    name: run (${{ matrix.target }}, ${{ matrix.check_label }})
-    needs: [build, build-mac-arm64, build-mac-intel]
-    # Each target's runs go ahead once the builds have ended, whichever failed: a target whose build
-    # failed has no archive, and its runs fail on that. Publishing still needs every one to pass.
-    if: ${{ !cancelled() && !github.event.deleted }}
+    name: run (${{ matrix.runner }})
+    needs: build
+    if: &release_check >-
+      ${{ !cancelled() && !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      github.event_name == 'workflow_dispatch'
+      ) }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2204, runner: krnl-2204 }
-          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2404, runner: krnl-2404 }
-          - { target: x86_64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2604, runner: krnl-2604 }
-          - { target: aarch64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2204-arm, runner: krnl-2204 }
-          - { target: aarch64-unknown-linux-gnu, check_label: blacksmith-2vcpu-ubuntu-2404-arm, runner: krnl-2404 }
+          - { runner: krnl-2204, targets: 'x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu', archives: 'krnld-*-unknown-linux-gnu' }
+          - { runner: krnl-2404, targets: 'x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu', archives: 'krnld-*-unknown-linux-gnu' }
+          - { runner: krnl-2604, targets: x86_64-unknown-linux-gnu, archives: krnld-x86_64-unknown-linux-gnu }
     runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
     env:
-      TARGET: ${{ matrix.target }}
+      CHECK_TARGETS: ${{ matrix.targets }}
+      CHECK_ARCHIVES: ${{ matrix.archives }}
     steps: &check_steps
       - uses: actions/checkout@v4
         with:
@@ -281,61 +283,65 @@ jobs:
           node-version: '22'
       - uses: actions/download-artifact@v4
         with:
-          name: krnld-${{ env.TARGET }}
-          path: archive
+          pattern: ${{ env.CHECK_ARCHIVES }}
+          path: ${{ runner.temp }}/check-archives
       - name: Unpack it and run krnld
+        shell: bash
         run: |
-          archive=$(ls archive/krnld-*-"$TARGET".tar.gz)
-          [ "$(ls -A archive)" = "${archive#archive/}" ] || { echo "the artifact holds: $(ls -A archive | xargs)"; exit 1; }
-          version=${archive#archive/krnld-}
-          version=${version%-$TARGET.tar.gz}
-          mkdir unpacked by-tar
-          node krnl/tools/krnld-archive.mjs "$archive" unpacked/krnld
-          tar -xzf "$archive" -C by-tar
-          [ "$(ls -A by-tar)" = krnld ] || { echo "the system's tar unpacks: $(ls -A by-tar)"; exit 1; }
-          cmp unpacked/krnld by-tar/krnld
-          echo "this machine: $(uname -sm); krnld: $(file unpacked/krnld)"
-          # A Mac runs an archive only of its target's kind (under Rosetta for Intel), so a build of
-          # the wrong kind fails here rather than running natively.
-          if [ "$(uname -s)" = Darwin ]; then
-            want=${TARGET%%-*}; [ "$want" = aarch64 ] && want=arm64
-            [ "$(lipo -archs unpacked/krnld)" = "$want" ] || { echo "krnld holds $(lipo -archs unpacked/krnld), not $want"; exit 1; }
-          fi
-          exe=(unpacked/krnld)
-          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
-            exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
-          elif [ "$RUNNER_OS/$TARGET" = macOS/x86_64-apple-darwin ]; then
-            exe=(arch -x86_64 "${exe[@]}")
-          fi
-          says=$("${exe[@]}" version)
-          [ "$says" = "krnld $version" ] || { echo "krnld says \"$says\", not krnld $version"; exit 1; }
-          echo "$says"
+          for target in $CHECK_TARGETS; do
+            artifact="$RUNNER_TEMP/check-archives/krnld-$target"
+            archive=$(ls "$artifact"/krnld-*-"$target".tar.gz)
+            name=${archive##*/}
+            [ "$(ls -A "$artifact")" = "$name" ] || { echo "the artifact holds: $(ls -A "$artifact" | xargs)"; exit 1; }
+            version=${name#krnld-}
+            version=${version%-$target.tar.gz}
+            unpacked="$RUNNER_TEMP/check-archives/$target/unpacked"
+            by_tar="$RUNNER_TEMP/check-archives/$target/by-tar"
+            mkdir -p "$unpacked" "$by_tar"
+            node krnl/tools/krnld-archive.mjs "$archive" "$unpacked/krnld"
+            tar -xzf "$archive" -C "$by_tar"
+            [ "$(ls -A "$by_tar")" = krnld ] || { echo "the system's tar unpacks: $(ls -A "$by_tar")"; exit 1; }
+            cmp "$unpacked/krnld" "$by_tar/krnld"
+            echo "this machine: $(uname -sm); krnld: $(file "$unpacked/krnld")"
+            # Refuse a Mac archive of the wrong architecture even if it can run on this host.
+            if [ "$RUNNER_OS" = macOS ]; then
+              want=${target%%-*}; [ "$want" = aarch64 ] && want=arm64
+              [ "$(lipo -archs "$unpacked/krnld")" = "$want" ] || { echo "krnld holds $(lipo -archs "$unpacked/krnld"), not $want"; exit 1; }
+            fi
+            exe=("$unpacked/krnld")
+            if [ "$RUNNER_OS/$target" = Linux/aarch64-unknown-linux-gnu ]; then
+              exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+            elif [ "$RUNNER_OS/$target" = macOS/x86_64-apple-darwin ]; then
+              exe=(arch -x86_64 "${exe[@]}")
+            fi
+            says=$("${exe[@]}" version)
+            [ "$says" = "krnld $version" ] || { echo "$target says \"$says\", not krnld $version"; exit 1; }
+            echo "$target says $says"
+          done
       - name: Remove Mac check output
         if: always() && runner.os == 'macOS'
-        run: rm -rf archive unpacked by-tar
+        run: rm -rf "$RUNNER_TEMP/check-archives"
 
   check-mac-arm64:
     name: run (aarch64-apple-darwin, blacksmith-6vcpu-macos-15)
     needs: build-mac-arm64
-    if: &check_mac >-
-      ${{ !cancelled() && !github.event.deleted && (
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
-      github.event_name == 'workflow_dispatch'
-      ) }}
+    if: *release_check
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 20
     env:
-      TARGET: aarch64-apple-darwin
+      CHECK_TARGETS: aarch64-apple-darwin
+      CHECK_ARCHIVES: krnld-aarch64-apple-darwin
     steps: *check_steps
 
   check-mac-intel:
     name: run (x86_64-apple-darwin, blacksmith-6vcpu-macos-15)
     needs: build-mac-intel
-    if: *check_mac
+    if: *release_check
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 20
     env:
-      TARGET: x86_64-apple-darwin
+      CHECK_TARGETS: x86_64-apple-darwin
+      CHECK_ARCHIVES: krnld-x86_64-apple-darwin
     steps: *check_steps
 
   # The scripts that lay out a release, krnld's and the desktop app's: what they lay out, and each

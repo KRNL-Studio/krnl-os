@@ -46,7 +46,7 @@ fn local() -> Local {
 
 fn local_as(me: Identity) -> Local {
     let dir = test_dir("krnl-api-people-");
-    let store = Store::open(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
     Local { app: Arc::new(App::new(store, me, None)), _dir: dir }
 }
 

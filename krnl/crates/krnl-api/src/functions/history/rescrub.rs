@@ -143,6 +143,7 @@ fn message_cursor(m: &Doc) -> String {
 /// text limit, and always holds at least one row, so a walk always moves on. TS: history.ts:457
 fn rescrub_page(
     (cursor, limit): (Option<String>, f64),
+    char_budget: usize,
     read: impl Fn(Option<&str>, usize) -> AppResult<Vec<Doc>>,
     cursor_of: fn(&Doc) -> String,
     weigh: impl Fn(&Doc) -> usize,
@@ -161,7 +162,7 @@ fn rescrub_page(
             if scrub_row(row)? {
                 changed += 1;
             }
-            if scanned >= rows || chars >= RESCRUB_CHARS {
+            if scanned >= rows || chars >= char_budget {
                 return Ok(json!({ "scanned": scanned, "changed": changed, "nextCursor": last }));
             }
         }
@@ -197,12 +198,17 @@ struct RescrubArgs {
 /// counts and writes nothing. A session counts as changed when the session, its map row or any of its
 /// decisions was. TS: history.ts:488 rescrub
 pub(super) fn rescrub(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    rescrub_with_budget(w, a, RESCRUB_CHARS)
+}
+
+pub(super) fn rescrub_with_budget(w: &Write, a: Value, char_budget: usize) -> AppResult<Value> {
     let RescrubArgs { table, cursor, limit, dry_run } = args(a)?;
     let page = (cursor, limit);
     let dry = dry_run.unwrap_or(false);
     match table {
         Stored::Sessions => rescrub_page(
             page,
+            char_budget,
             |after, n| sessions_after(w, after, n),
             session_cursor,
             |s| {
@@ -214,6 +220,7 @@ pub(super) fn rescrub(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
         ),
         Stored::Messages => rescrub_page(
             page,
+            char_budget,
             |after, n| messages_after(w, after, n),
             message_cursor,
             |m| js_len(str_of(m, "text")),

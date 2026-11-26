@@ -76,7 +76,7 @@ struct Local {
 
 fn local() -> Local {
     let dir = test_dir("krnl-api-issues-");
-    let store = Store::open(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
     let me = Identity {
         token_identifier: "local|verify-owner".into(),
         name: "Verify Owner".into(),

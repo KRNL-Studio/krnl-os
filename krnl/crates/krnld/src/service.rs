@@ -165,14 +165,14 @@ impl Service {
         }
     }
 
-    /// Whether launchd already has the requested definition registered.
+    /// Whether launchd is already running the requested definition.
     pub fn launchd_install_is_noop(&self) -> anyhow::Result<bool> {
-        Ok(self.plist_matches(&self.file()?, &self.launchd_log()?)? && self.printed()?.is_some())
+        Ok(self.plist_matches(&self.file()?, &self.launchd_log()?)? && self.main_pid()?.is_some())
     }
 
     /// Installs the definition and starts the service. A matching launchd job stays loaded.
     /// Returns notes for the person.
-    pub fn install(&self) -> anyhow::Result<Vec<String>> {
+    pub fn install(&self, force: bool) -> anyhow::Result<Vec<String>> {
         let file = self.file()?;
         self.installed()?;
         std::fs::create_dir_all(file.parent().context("no folder for the service file")?)?;
@@ -180,15 +180,18 @@ impl Service {
         if cfg!(target_os = "macos") {
             let log = self.launchd_log()?;
             std::fs::create_dir_all(log.parent().context("no folder for the log")?)?;
-            if self.plist_matches(&file, &log)? {
-                if self.printed()?.is_some() {
+            if !force && self.plist_matches(&file, &log)? {
+                if let Some((domain, said)) = self.printed()? {
+                    if launchd_pid(&said)?.is_none() {
+                        run("launchctl", &["kickstart", &format!("{domain}/{}", self.label())])?;
+                    }
                     return Ok(notes);
                 }
             } else {
                 // Leave the old definition on disk until launchd has let it go. A failed
                 // bootout can then be retried without treating the old job as current.
                 self.boot_out()?;
-                write_if_changed(&file, &self.plist(&log))?;
+                write_definition(&file, &self.plist(&log), force)?;
             }
             notes.extend(bootstrap(&file)?);
         } else {
@@ -200,7 +203,7 @@ impl Service {
                     self.unit_name()
                 );
             }
-            write_if_changed(&file, &self.unit())?;
+            write_definition(&file, &self.unit(), false)?;
             run("systemctl", &["--user", "daemon-reload"])?;
             run("systemctl", &["--user", "enable", &self.unit_name()])?;
             run("systemctl", &["--user", "restart", &self.unit_name()])?;
@@ -484,12 +487,12 @@ fn home() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty()).context("HOME is not set")?))
 }
 
-/// Puts `text` in `file` unless it holds it already: written to a new file of its own beside
+/// Puts `text` in `file` if it changed or the write is forced. Written to a new file beside
 /// it (never one that is there, nor where a link points), then renamed over it.
-fn write_if_changed(file: &Path, text: &str) -> anyhow::Result<()> {
+fn write_definition(file: &Path, text: &str, force: bool) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    if std::fs::read_to_string(file).ok().as_deref() == Some(text) {
+    if !force && std::fs::read_to_string(file).ok().as_deref() == Some(text) {
         return Ok(());
     }
     let name = file.file_name().context("no name for the service file")?.to_string_lossy();
@@ -698,8 +701,8 @@ mod tests {
         let other = dir.join("report");
         std::fs::write(&other, "keep").unwrap();
         std::os::unix::fs::symlink(&other, dir.join("krnld.krnld-tmp")).unwrap();
-        write_if_changed(&file, "one").unwrap();
-        write_if_changed(&file, "two").unwrap();
+        write_definition(&file, "one", false).unwrap();
+        write_definition(&file, "two", false).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
         let mut left: Vec<String> =

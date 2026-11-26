@@ -13,6 +13,7 @@ HOSTED_DESKTOP = {"macos-15", "macos-15-intel", "windows-2025"}
 SCHEDULES = {
     "backup.yml": {"17 2 * * *", "47 3 1 * *"},
     "hub-ci.yml": {"47 18 * * *"},
+    "krnl-ci.yml": {"23 19 * * *"},
     "krnl-smoke.yml": {"0 21 * * *"},
     "side-by-side.yml": {"47 22 * * *"},
 }

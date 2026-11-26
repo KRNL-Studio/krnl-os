@@ -35,7 +35,7 @@ const DELIVERED: &[&str] = &["id", "nobodyTold", "notTold"];
 
 fn open(name: &str) -> (TempDir, Arc<App>) {
     let dir = test_dir(&format!("krnl-chat-test-{name}-"));
-    let store = Store::open(&dir.path().join("krnl.db"), &[5u8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[5u8; 32]).unwrap();
     let me = Identity {
         token_identifier: "local|owner".into(),
         name: "Verify Owner".into(),

@@ -64,15 +64,16 @@ mod tests {
         let before;
         let name = "people/002-grants-workspace-project-index";
         {
-            let conn = connect(&path, &key).unwrap();
-            conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
                 .unwrap();
-            conn.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for migration in schema::migrations().filter(|m| m.name != name) {
-                conn.execute_batch(migration.sql).unwrap();
-                conn.execute("insert into migrations values (?1, 0)", [migration.name]).unwrap();
+                tx.execute_batch(migration.sql).unwrap();
+                tx.execute("insert into migrations values (?1, 0)", [migration.name]).unwrap();
             }
-            conn.execute_batch(
+            tx.execute_batch(
                 r#"insert into grants(id,created,doc) values
                 ('workspace',3,'{"workspaceId":"ws","memberId":"m"}'),
                 ('project',2,'{"workspaceId":"ws","memberId":"m","projectId":"p"}'),
@@ -80,13 +81,14 @@ mod tests {
                 ('foreign',0,'{"workspaceId":"other","memberId":"m","projectId":"p"}');"#,
             )
             .unwrap();
-            before = conn
+            before = tx
                 .prepare("select id,created,doc from grants order by id")
                 .unwrap()
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?)))
                 .unwrap()
                 .collect::<crate::rusqlite::Result<Vec<_>>>()
                 .unwrap();
+            tx.commit().unwrap();
         }
         let store = Store::open(&path, &key).unwrap();
         let at = store
@@ -128,18 +130,19 @@ mod tests {
         let key = [29u8; 32];
         let before;
         {
-            let conn = connect(&path, &key).unwrap();
-            conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
                 .unwrap();
-            conn.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             // Model the named schema before these two unshipped module migrations existed.
             for migration in schema::migrations()
                 .filter(|m| !m.name.starts_with("people/") && !m.name.starts_with("database_imports/"))
             {
-                conn.execute_batch(migration.sql).unwrap();
-                conn.execute("insert into migrations values (?1, 0)", [migration.name]).unwrap();
+                tx.execute_batch(migration.sql).unwrap();
+                tx.execute("insert into migrations values (?1, 0)", [migration.name]).unwrap();
             }
-            conn.execute_batch(
+            tx.execute_batch(
                 "insert into members (id, created, doc) values
                 ('human-late', 4, '{\"workspaceId\":\"ws\",\"kind\":\"human\",\"name\":\"Late\"}'),
                 ('human-early', 1, '{\"workspaceId\":\"ws\",\"kind\":\"human\",\"name\":\"Early\"}'),
@@ -148,13 +151,14 @@ mod tests {
                 ('other', 0, '{\"workspaceId\":\"other\",\"kind\":\"human\"}');",
             )
             .unwrap();
-            before = conn
+            before = tx
                 .prepare("select id, created, doc from members order by id")
                 .unwrap()
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?)))
                 .unwrap()
                 .collect::<crate::rusqlite::Result<Vec<_>>>()
                 .unwrap();
+            tx.commit().unwrap();
         }
         let store = Store::open(&path, &key).unwrap();
         let at = store
@@ -222,18 +226,20 @@ mod user_workspace_tests {
             ("firstmade", 1.0, json!({ "userId": "u", "workspaceId": "z" })),
         ];
         {
-            let conn = connect(&path, &key).unwrap();
-            conn.execute_batch(&format!(
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(&format!(
                 "create table migrations (name text primary key, at real not null) without rowid; pragma user_version = {NAMED};"
             )).unwrap();
             for m in schema::migrations().filter(|m| m.name != MIGRATION) {
-                conn.execute_batch(m.sql).unwrap();
-                conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, old_at)).unwrap();
+                tx.execute_batch(m.sql).unwrap();
+                tx.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, old_at)).unwrap();
             }
             for (id, at, body) in &rows {
-                conn.execute("insert into members (id, created, doc) values (?1, ?2, ?3)", (id, at, body.to_string()))
+                tx.execute("insert into members (id, created, doc) values (?1, ?2, ?3)", (id, at, body.to_string()))
                     .unwrap();
             }
+            tx.commit().unwrap();
         }
         let range = Index::get(Table::Members, "by_userId_and_workspaceId").unwrap().eq("userId", "u");
         let mut migration_stamps = Vec::new();

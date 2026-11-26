@@ -1345,7 +1345,7 @@ mod tests {
     #[test]
     fn sync_capture_rolls_back_rows_origins_and_outbox_and_stays_off_by_default() {
         let (_store_dir, store_path) = temp_db("sync-capture-rollback");
-        let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
+        let store = Store::open(&store_path, &[2; 32]).unwrap();
         let legacy = store.write(|w| w.insert(Table::Issues, obj(json!({"title":"standalone"})))).unwrap();
         let legacy_history = store.ops_since(0, 100).unwrap();
         assert!(store.read(|r| r.sync_outbox_v2(0, 10)).unwrap().is_empty());
@@ -1380,7 +1380,7 @@ mod tests {
     fn sync_capture_groups_concurrent_writes_and_retains_their_origins_after_restart() {
         let (_path_dir, path) = temp_db("sync-capture-restart");
         let key = [2; 32];
-        let store = Store::open_for_test(&path, &key).unwrap();
+        let store = Store::open(&path, &key).unwrap();
         store.write(|w| w.enable_sync_capture_v2([5; 32])).unwrap();
         std::thread::scope(|scope| {
             for label in ["first", "second"] {
@@ -1398,7 +1398,7 @@ mod tests {
             }
         });
         drop(store);
-        let store = Store::open_for_test(&path, &key).unwrap();
+        let store = Store::open(&path, &key).unwrap();
         let mut transactions = std::collections::BTreeSet::new();
         let mut after = 0;
         let mut edit = None;
@@ -1472,7 +1472,7 @@ mod tests {
         let (_path_dir, path) = temp_db("sync-capture-receipt");
         let key = [2; 32];
         let (_source_dir, source_path) = temp_db("sync-capture-sender");
-        let source = Store::open_for_test(&source_path, &key).unwrap();
+        let source = Store::open(&source_path, &key).unwrap();
         source
             .write(|w| {
                 w.enable_sync_capture_v2([5; 32])?;
@@ -1497,7 +1497,7 @@ mod tests {
             sequence: 1,
             batch_hash: [9; 32],
         };
-        let target = Store::open_for_test(&path, &key).unwrap();
+        let target = Store::open(&path, &key).unwrap();
         let mut invalid = mutation.clone();
         invalid.row = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
         invalid.operations[0].change = Change::Set { field: Field::Column("_reserved".into()), value: Value::Null };
@@ -1514,7 +1514,7 @@ mod tests {
         let receipt = target.write(|w| w.apply_batch_v2(&batch, std::slice::from_ref(&mutation))).unwrap();
         assert_eq!(receipt.dirty_rows.as_slice(), std::slice::from_ref(&mutation.row));
         drop(target);
-        let target = Store::open_for_test(&path, &key).unwrap();
+        let target = Store::open(&path, &key).unwrap();
         let (retry, writes) =
             target.write_tracked(|w| w.apply_batch_v2(&batch, std::slice::from_ref(&mutation))).unwrap();
         assert_eq!(retry, receipt);
@@ -1591,7 +1591,7 @@ mod tests {
     #[test]
     fn sync_capture_caught_tracking_error_rolls_back_the_mutation() {
         let (_store_dir, store_path) = temp_db("sync-capture-tracking");
-        let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
+        let store = Store::open(&store_path, &[2; 32]).unwrap();
         let issue = store.write(|w| w.insert(Table::Issues, obj(json!({"workspaceId": 42})))).unwrap();
         let legacy = store.ops_since(0, 100).unwrap();
         let (_, writes) = store
@@ -1771,10 +1771,10 @@ mod tests {
     fn data_survives_a_restart() {
         let (_path_dir, path) = temp_db("restart");
         let id = {
-            let store = Store::open_for_test(&path, &[3u8; 32]).unwrap();
+            let store = Store::open(&path, &[3u8; 32]).unwrap();
             store.write(|w| w.insert(Table::Users, obj(json!({"name": "Rohit", "email": "r@example.com"})))).unwrap()
         };
-        let store = Store::open_for_test(&path, &[3u8; 32]).unwrap();
+        let store = Store::open(&path, &[3u8; 32]).unwrap();
         let found = store.read(|r| r.first(Table::Users, &[("email", json!("r@example.com"))])).unwrap().unwrap();
         assert_eq!(found["_id"], id.as_str());
     }

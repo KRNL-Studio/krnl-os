@@ -124,10 +124,19 @@ async fn reinstall_and_binary_update_keep_the_launchd_registration() {
         &launchctl,
         "#!/bin/sh\ncase \"$1\" in\n\
          print) case \"$2\" in gui/*) exit 125;; esac;\n\
+           if [ -f \"$HOME/launchctl-unloaded\" ]; then exit 113; fi;\n\
+           if [ -f \"$HOME/launchctl-stopped\" ]; then printf '\\tstate = not running\\n'; exit 0; fi;\n\
            pid=$KRNL_TEST_FAKE_LAUNCHD_PID;\n\
            if [ -f \"$HOME/launchctl-changes\" ]; then pid=$((pid + 1)); fi;\n\
            printf '\\tstate = running\\n\\tpid = %s\\n' \"$pid\";;\n\
          kill) printf '%s %s %s\\n' \"$1\" \"$2\" \"$3\" >> \"$HOME/launchctl-changes\";;\n\
+         kickstart) printf '%s %s\\n' \"$1\" \"$2\" >> \"$HOME/launchctl-changes\";\n\
+           rm \"$HOME/launchctl-stopped\";;\n\
+         bootout) printf '%s %s\\n' \"$1\" \"$2\" >> \"$HOME/launchctl-changes\";\n\
+           touch \"$HOME/launchctl-unloaded\";;\n\
+         bootstrap) case \"$2\" in gui/*) exit 125;; esac;\n\
+           printf '%s %s\\n' \"$1\" \"$2\" >> \"$HOME/launchctl-changes\";\n\
+           rm \"$HOME/launchctl-unloaded\";;\n\
          *) printf '%s\\n' \"$1\" >> \"$HOME/launchctl-changes\"; exit 1;;\n\
          esac\n",
     )
@@ -140,6 +149,7 @@ async fn reinstall_and_binary_update_keep_the_launchd_registration() {
             .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
             .env("KRNL_TEST_FAKE_LAUNCHD_PID", std::process::id().to_string())
             .env_remove("SHELL")
+            .env_remove("KRNL_TEST_LAUNCHD")
             .env_remove("KRNLD_RESTART_SERVICE");
         cmd
     };
@@ -151,6 +161,15 @@ async fn reinstall_and_binary_update_keep_the_launchd_registration() {
     assert!(!changes.exists());
     let uid = krnld::paths::uid();
     let restart = format!("kill SIGTERM user/{uid}/studio.krnl.krnld\n");
+
+    // A stopped job starts again with its existing registration and search order.
+    fs::write(home.join("launchctl-stopped"), "").unwrap();
+    let out = child(&exe, &["service", "install", "--dir", home.join("k").to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(fs::read_to_string(&changes).unwrap(), format!("kickstart user/{uid}/studio.krnl.krnld\n"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), plist);
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+    fs::remove_file(&changes).unwrap();
 
     // The previous version updates the executable and invokes this command on the new one.
     let out = child(
@@ -187,6 +206,24 @@ async fn reinstall_and_binary_update_keep_the_launchd_registration() {
     assert_eq!(fs::read_to_string(&file).unwrap(), plist);
     assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
     assert_eq!(fs::read_to_string(&changes).unwrap(), restart);
+    fs::remove_file(&changes).unwrap();
+
+    // Force applies the new search order. It also rewrites an already identical definition.
+    fs::copy(env!("CARGO_BIN_EXE_krnld"), &exe).unwrap();
+    service.path_env = format!("{}:/usr/bin:/bin", home.display());
+    let forced = service.plist(&home.join("Library/Logs/KRNL/krnld.log"));
+    let registration = format!("bootout user/{uid}/studio.krnl.krnld\nbootstrap user/{uid}\n");
+    for _ in 0..2 {
+        let before = fs::metadata(&file).unwrap().ino();
+        let out = child(&exe, &["service", "install", "--force", "--dir", home.join("k").to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        assert_eq!(fs::read_to_string(&changes).unwrap(), registration);
+        assert_eq!(fs::read_to_string(&file).unwrap(), forced);
+        assert_ne!(fs::metadata(&file).unwrap().ino(), before);
+        fs::remove_file(&changes).unwrap();
+    }
     serving.abort();
     remove_soon(&home);
 }
