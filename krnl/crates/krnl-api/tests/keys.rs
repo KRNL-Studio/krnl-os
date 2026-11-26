@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 fn open(name: &str) -> (TempDir, Arc<App>) {
     let dir = test_dir(&format!("krnl-keys-test-{name}-"));
-    let store = Store::open(&dir.path().join("krnl.db"), &[8u8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[8u8; 32]).unwrap();
     let me = Identity {
         token_identifier: "local|owner".into(),
         name: "Verify Owner".into(),

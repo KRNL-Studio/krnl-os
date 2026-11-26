@@ -58,7 +58,7 @@ struct Local {
 
 fn local(name: &str) -> Local {
     let dir = test_dir(&format!("krnl-folders-{name}-"));
-    let store = Store::open(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
     let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
     Local { app: App::new(store, me, None), _dir: dir }
 }

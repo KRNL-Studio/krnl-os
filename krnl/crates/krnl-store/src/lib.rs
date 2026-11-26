@@ -35,7 +35,7 @@ use std::sync::Mutex;
 use anyhow::{bail, ensure, Context, Result};
 use krnl_core::sync_types::{ApplyReceipt, BatchProvenance, Change, Operation, RowMutation, TransactionId, TypedRowId};
 use krnl_core::{Clock, Hlc, Table};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 pub use docs::{refuse_nul, strip_nul, CapturedV2Mutation, Doc, Order, Page, Tracked};
 pub use index::{held_run, Cursor, Index, IndexRange};
@@ -487,6 +487,7 @@ pub struct Store {
     _lock: DbLock,
     path: PathBuf,
     key: [u8; 32],
+    sync_mode: SyncMode,
     device: String,
     clock: Mutex<Clock>,
     last_created: Mutex<f64>,
@@ -523,9 +524,22 @@ impl Store {
         path: &Path,
         key: &[u8; 32],
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
-        let open = || -> Result<_> {
+        Self::try_open_with(lock, path, key, SyncMode::Full, || {
             let writer = connect(path, key)?;
             migrate(&writer)?;
+            Ok(writer)
+        })
+    }
+
+    fn try_open_with(
+        lock: DbLock,
+        path: &Path,
+        key: &[u8; 32],
+        sync_mode: SyncMode,
+        connect_writer: impl FnOnce() -> Result<Connection>,
+    ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
+        let open = || -> Result<_> {
+            let writer = connect_writer()?;
             let device = device_id(&writer)?;
             let device_number = u64::from_str_radix(&device, 16)?;
             let mut clock = Clock::new(device_number);
@@ -556,6 +570,7 @@ impl Store {
             _lock: lock,
             path: path.to_owned(),
             key: *key,
+            sync_mode,
             device,
             clock: Mutex::new(clock),
             last_created: Mutex::new(last_created),
@@ -605,7 +620,7 @@ impl Store {
     pub fn read_tracked<T>(&self, f: impl FnOnce(&Read) -> Result<T>) -> Result<(T, Scopes)> {
         let conn = match self.readers.lock().unwrap().pop() {
             Some(c) => c,
-            None => connect(&self.path, &self.key)?,
+            None => connect_with_sync(&self.path, &self.key, self.sync_mode)?,
         };
         conn.execute_batch("begin deferred")?;
         let read = Read::new(&conn);
@@ -692,25 +707,45 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SyncMode {
+    Full,
+    #[cfg(any(test, feature = "testkit"))]
+    Off,
+}
+
 fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
+    connect_with_sync(path, key, SyncMode::Full)
+}
+
+fn connect_with_sync(path: &Path, key: &[u8; 32], sync_mode: SyncMode) -> Result<Connection> {
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    configure_connection(&conn, key, sync_mode)?;
+    Ok(conn)
+}
+
+fn configure_connection(conn: &Connection, key: &[u8; 32], sync_mode: SyncMode) -> Result<()> {
     // A raw key (x'..'): no passphrase derivation, the key from the keychain is already random.
     conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
     // Any read fails here when the key is wrong ("file is not a database").
     conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0))
         .context("the database key does not open this file")?;
-    // `synchronous = full` syncs the log on every commit: a write the UI was told succeeded survives
-    // a power cut.
+    // Production syncs the log on every commit so an acknowledged write survives a power cut.
+    let synchronous = match sync_mode {
+        SyncMode::Full => "full",
+        #[cfg(any(test, feature = "testkit"))]
+        SyncMode::Off => "off",
+    };
+    conn.pragma_update(None, "synchronous", synchronous)?;
     conn.execute_batch(
         "pragma journal_mode = wal;
-         pragma synchronous = full;
          pragma foreign_keys = on;
          pragma busy_timeout = 5000;
          pragma temp_store = memory;",
     )?;
     // The search indexes' triggers call it on every write (search.rs).
-    search::register(&conn)?;
-    Ok(conn)
+    search::register(conn)?;
+    Ok(())
 }
 
 /// `user_version` once migrations are recorded by name. A build from before that counted them in
@@ -778,7 +813,7 @@ const SYNC_MIGRATIONS: &[&schema::Migration] = &[
     &docs::OUTBOX_PLAN_MIGRATION,
 ];
 
-/// Runs every migration this database has not run yet, each with its record in one transaction.
+/// Batch the schema of a fresh database. Upgrades commit each migration with its record.
 fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "create table if not exists migrations (name text primary key, at real not null) without rowid",
@@ -803,30 +838,48 @@ fn migrate(conn: &Connection) -> Result<()> {
     if let Some(name) = ran.iter().find(|n| !known.contains(n.as_str())) {
         bail!("{WRITTEN_BY_NEWER} (it has run {name}, which this build does not know)");
     }
-    for m in schema::migrations().filter(|m| !ran.contains(m.name)) {
-        conn.execute_batch("begin immediate")?;
-        let done = (|| -> Result<()> {
-            conn.execute_batch(schema::deletions::sql(conn, m)?)?;
-            sign_in::adopt(conn, m.name, !ran.is_empty())?;
-            match m.name {
-                schema::normalize_text::NAME => schema::normalize_text::run(conn)?,
-                schema::normalize_text::SKIP_KEYS => ops::ignore_legacy_nul_keys(conn)?,
-                schema::alert_keys::SCOPED => schema::alert_keys::forget_journal(conn)?,
-                _ => {}
-            }
-            conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
-            Ok(())
-        })();
-        if let Err(e) = done {
-            conn.execute_batch("rollback")?;
-            return Err(e).with_context(|| format!("migration {}", m.name));
+    // Counted databases and databases with an existing schema keep the upgrade path.
+    let fresh = version == 0
+        && ran.is_empty()
+        && conn.query_row(
+            "select not exists(select 1 from sqlite_schema where type in ('table', 'view') and name <> 'migrations')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if fresh {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        for m in schema::migrations() {
+            apply_migration(&tx, m, false)?;
         }
-        conn.execute_batch("commit")?;
+        tx.pragma_update(None, "user_version", NAMED)?;
+        tx.commit()?;
+        return Ok(());
+    }
+    for m in schema::migrations().filter(|m| !ran.contains(m.name)) {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        apply_migration(&tx, m, !ran.is_empty())?;
+        tx.commit()?;
     }
     if version != NAMED {
-        conn.execute_batch(&format!("pragma user_version = {NAMED}"))?;
+        conn.pragma_update(None, "user_version", NAMED)?;
     }
     Ok(())
+}
+
+fn apply_migration(conn: &Connection, m: &schema::Migration, existing: bool) -> Result<()> {
+    (|| -> Result<()> {
+        conn.execute_batch(schema::deletions::sql(conn, m)?)?;
+        sign_in::adopt(conn, m.name, existing)?;
+        match m.name {
+            schema::normalize_text::NAME => schema::normalize_text::run(conn)?,
+            schema::normalize_text::SKIP_KEYS => ops::ignore_legacy_nul_keys(conn)?,
+            schema::alert_keys::SCOPED => schema::alert_keys::forget_journal(conn)?,
+            _ => {}
+        }
+        conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
+        Ok(())
+    })()
+    .with_context(|| format!("migration {}", m.name))
 }
 
 fn now_ms() -> f64 {
@@ -1061,6 +1114,35 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_fresh_migration_rolls_back_the_entire_schema() {
+        let (_dir, path) = temp_db("fresh-migration-rollback");
+        let key = [6; 32];
+        let latest = schema::migrations().last().unwrap().name;
+        let conn = connect(&path, &key).unwrap();
+        conn.execute_batch(&format!(
+            "create table migrations (name text primary key, at real not null) without rowid;
+             create trigger fail_migration before insert on migrations when new.name = '{latest}'
+             begin select raise(abort, 'test migration failure'); end;"
+        ))
+        .unwrap();
+        drop(conn);
+
+        let error = Store::open(&path, &key).err().unwrap();
+        assert_eq!(error.to_string(), format!("migration {latest}"));
+        let conn = connect(&path, &key).unwrap();
+        let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("pragma user_version"), 0);
+        assert_eq!(count("select count(*) from migrations"), 0);
+        assert_eq!(count("select count(*) from sqlite_schema where type = 'table'"), 1);
+        conn.execute_batch("drop trigger fail_migration").unwrap();
+        drop(conn);
+
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(ran(&store), every_migration());
+        assert_eq!(user_version(&store), NAMED);
+    }
+
+    #[test]
     fn a_profile_from_either_sync_branch_can_install_the_other_branchs_migration() {
         for first in [&SYNC_PROJECTION_MIGRATION, &docs::OUTBOX_PLAN_MIGRATION] {
             let (_path_dir, path) = temp_db("sync-merge-migrations");
@@ -1111,7 +1193,7 @@ mod tests {
     #[test]
     fn a_failed_write_leaves_nothing() {
         let (_store_dir, store_path) = temp_db("rollback");
-        let store = Store::open_for_test(&store_path, &[1u8; 32]).unwrap();
+        let store = Store::open(&store_path, &[1u8; 32]).unwrap();
         store.write(|w| Ok(w.conn().execute("create table t (x)", [])?)).unwrap();
         let r: Result<()> = store.write(|w| {
             w.conn().execute("insert into t values (1)", [])?;
@@ -1125,7 +1207,7 @@ mod tests {
     #[test]
     fn what_a_write_asks_to_undo_runs_only_when_it_does_not_commit_last_first() {
         let (_store_dir, store_path) = temp_db("on-rollback");
-        let store = Store::open_for_test(&store_path, &[1u8; 32]).unwrap();
+        let store = Store::open(&store_path, &[1u8; 32]).unwrap();
         let undone = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let note = |what: &'static str| {
             let undone = std::sync::Arc::clone(&undone);

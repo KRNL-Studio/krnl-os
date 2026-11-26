@@ -249,9 +249,9 @@ mod tests {
 
         let key = [2; 32];
         let (_path_dir, path) = temp_db("sync-repair-late");
-        let late = Store::open_for_test(&path, &key).unwrap();
+        let late = Store::open(&path, &key).unwrap();
         let (_early_dir, early_path) = temp_db("sync-repair-early");
-        let early = Store::open_for_test(&early_path, &key).unwrap();
+        let early = Store::open(&early_path, &key).unwrap();
         for store in [&late, &early] {
             store
                 .write(|w| {
@@ -296,7 +296,7 @@ mod tests {
         });
         assert!(attempted.is_err());
         drop(late);
-        let late = Store::open_for_test(&path, &key).unwrap();
+        let late = Store::open(&path, &key).unwrap();
         assert_eq!(late.read(|r| r.sync_row_state_v2(&parent)).unwrap(), pre_cut_state);
         assert!(late.read(|r| r.pending_sync_dirty_v2(50)).unwrap().is_empty());
         assert!(late.read(|r| r.repair_audit_v2(0, 50)).unwrap().is_empty());
@@ -322,7 +322,7 @@ mod tests {
         assert!(search(&late, &workspace, "transient").is_empty());
 
         drop(late);
-        let late = Store::open_for_test(&path, &key).unwrap();
+        let late = Store::open(&path, &key).unwrap();
         let dirty = late.read(|r| r.pending_sync_dirty_v2(50)).unwrap();
         let excluded = late.read(|r| r.repair_audit_v2(0, 50)).unwrap();
         assert_eq!(excluded.len(), 2);

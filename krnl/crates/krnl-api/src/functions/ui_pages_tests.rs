@@ -282,7 +282,10 @@ fn scoped_world(name: &str) -> (World, Identity, String, String, String) {
     let db = dir.path().join("krnl.db");
     let ada = Identity { token_identifier: "token|ada".into(), name: "Ada".into(), email: String::new() };
     let (first, second, theirs) = {
-        let w = World { app: Arc::new(App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada.clone(), None)), _dir: None };
+        let w = World {
+            app: Arc::new(App::new(Store::open_for_test(&db, &[6u8; 32]).unwrap(), ada.clone(), None)),
+            _dir: None,
+        };
         let one = w.studio("One");
         let two = w.studio("Two");
         let db2 = ledger(&w, &two, None);
@@ -305,7 +308,7 @@ fn scoped_world(name: &str) -> (World, Identity, String, String, String) {
         { "token": "ada-token-0123456789abcdef0123456789abcd", "id": "ada" },
         { "token": "ada-one-token-0123456789abcdef01234567", "id": "ada-one", "workspace_id": first },
     ]);
-    let mut app = App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada, None);
+    let mut app = App::new(Store::open_for_test(&db, &[6u8; 32]).unwrap(), ada, None);
     app.install_remote_auth(crate::remote_auth::RemoteAuth::tokens(&tokens.to_string(), None).unwrap());
     let one = Identity { token_identifier: "token|ada-one".into(), name: "Ada".into(), email: String::new() };
     (World { app: Arc::new(app), _dir: Some(dir) }, one, first, second, theirs)

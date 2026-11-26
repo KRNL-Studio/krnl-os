@@ -76,7 +76,7 @@ mod tests {
 
     fn app(name: &str) -> (TempDir, Arc<App>) {
         let dir = test_dir(&format!("krnl-sbs-{name}-"));
-        let store = Store::open(&dir.path().join("krnl.db"), &[4u8; 32]).unwrap();
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[4u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
         (dir, Arc::new(App::new(store, me, None)))
     }

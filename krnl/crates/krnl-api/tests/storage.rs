@@ -33,7 +33,7 @@ impl Drop for Served {
 async fn served(name: &str, limits: Option<Limits>) -> Served {
     let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let dir = test_dir_in(&format!("krnl-storage-{name}-"), &root);
-    let store = Store::open(&dir.path().join("krnl.db"), &[8; 32]).unwrap();
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[8; 32]).unwrap();
     let identity = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
     let app = Arc::new(App::new(store, identity, None));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
