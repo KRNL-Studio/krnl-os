@@ -119,13 +119,18 @@ separate database. Leave the mode unset to keep billing disabled.
 
 Register `POST /webhooks/dodo` on the dashboard origin. Use distinct monthly USD
 products with a 14-day free trial and leave “Start the trial without a card” unchecked.
+Enable “Prevent Trial Misuse” under Settings → Subscriptions. Disable Adaptive
+Currency in the Dodo dashboard. Verify checkout charges USD with a non-US billing
+address before opening paid signup.
 Keep “Allow Subscription Updates” in the Customer Portal off while seat changes are
 unavailable. Set Dodo's retry and grace period for the launch terms. The local cap is
-seven days. Checkout quotes
-show the recurring amount before tax and estimate the first charge date from the
-day the owner completes checkout.
+seven days. Checkout shows the recurring amount before tax and the estimated first
+charge date if the owner qualifies for a trial. Dodo shows any amount due immediately
+before the owner confirms.
 
 An interrupted checkout stays on hold while the worker looks for its provider records.
 If Dodo supplies neither a session ID nor a matching subscription and payment,
-an operator must verify the outcome before releasing the hold. The worker queues
-provisioning once and leaves the job for the provisioning step.
+an operator must verify the outcome before releasing the hold. The control database's
+`billing_review` table lists non-USD payments and conflicts with multiple matching
+subscriptions. Use the provider references to review the affected charges in Dodo.
+The worker queues provisioning once and leaves the job for the provisioning step.

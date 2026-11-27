@@ -9,7 +9,7 @@ use krnl_store::rusqlite::{params, Connection, OptionalExtension, Row, Transacti
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{queue, Billing, DAY};
+use super::{dodo::CheckoutCreation, queue, Billing, DAY};
 use crate::db::Plan;
 use crate::policy::{SOLO_MONTHLY_USD_CENTS, TEAM_MONTHLY_USD_CENTS_PER_SEAT, TRIAL_DAYS};
 use crate::{db_result, now, page, session_digest, Dashboard, HttpResult};
@@ -27,6 +27,7 @@ pub(super) struct Attempt {
     pub amount: i64,
     pub trial_days: u32,
     pub customer: Option<String>,
+    pub verified_email: Option<String>,
     pub created_at: i64,
     pub session: Option<String>,
     pub url: Option<String>,
@@ -41,7 +42,7 @@ impl Attempt {
 
 const ATTEMPT_COLUMNS: &str = "
     SELECT id, workspace_id, owner_id, generation, product_id, quantity, amount,
-           trial_days, expected_customer, created_at, session_id, checkout_url, state
+           trial_days, expected_customer, created_at, session_id, checkout_url, state, verified_email
       FROM checkout_attempts WHERE environment = ?1";
 
 fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
@@ -59,6 +60,7 @@ fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
         session: row.get(10)?,
         url: row.get(11)?,
         state: row.get(12)?,
+        verified_email: row.get(13)?,
     })
 }
 
@@ -155,7 +157,7 @@ fn offer(conn: &Connection, billing: &Billing, owner: &str, workspace: &str, clo
 }
 
 enum Start {
-    New(Attempt),
+    New(Box<Attempt>),
     Resume(String),
     Pending,
 }
@@ -172,6 +174,11 @@ fn start(
     let Some(owner) = crate::db::session_owner(&tx, digest, clock)? else {
         return Ok(Err(StatusCode::UNAUTHORIZED));
     };
+    let email: Option<String> =
+        tx.query_row("SELECT verified_email FROM dashboard_sessions WHERE digest = ?1", [digest], |row| row.get(0))?;
+    let Some(email) = email.as_deref().and_then(crate::invites::normalise_email) else {
+        return Ok(Err(StatusCode::FORBIDDEN));
+    };
     let offer = match offer(&tx, billing, &owner, workspace, clock)? {
         Ok(offer) => offer,
         Err(status) => return Ok(Err(status)),
@@ -181,7 +188,9 @@ fn start(
     }
     let env = billing.environment;
     if let Some(attempt) = open_attempt(&tx, env, workspace)? {
-        let resume = attempt.url.filter(|_| clock < attempt.created_at + SESSION_TTL);
+        let resume = attempt
+            .url
+            .filter(|_| attempt.verified_email.as_ref() == Some(&email) && clock < attempt.created_at + SESSION_TTL);
         return Ok(Ok(resume.map_or(Start::Pending, Start::Resume)));
     }
     // Until an owner has a bound customer, only one checkout may create one for that owner.
@@ -203,6 +212,7 @@ fn start(
         amount: offer.amount,
         trial_days: offer.trial_days,
         customer: offer.customer,
+        verified_email: Some(email),
         created_at: clock,
         session: None,
         url: None,
@@ -210,8 +220,8 @@ fn start(
     };
     tx.execute(
         "INSERT INTO checkout_attempts (id, workspace_id, owner_id, environment, generation, product_id,
-                                        quantity, amount, trial_days, expected_customer, created_at, state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open')",
+                                        quantity, amount, trial_days, expected_customer, created_at, state, verified_email)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12)",
         params![
             attempt.id,
             attempt.workspace,
@@ -223,7 +233,8 @@ fn start(
             attempt.amount,
             attempt.trial_days,
             attempt.customer,
-            clock
+            clock,
+            attempt.verified_email
         ],
     )?;
     if attempt.trial_days != 0 {
@@ -235,7 +246,7 @@ fn start(
     queue::enqueue(&tx, env, "checkout", &attempt.id, Some((&attempt.workspace, attempt.generation)), clock + 30)?;
     crate::db::audit(&tx, &attempt.owner, Some(&attempt.workspace), "billing.checkout_started", clock)?;
     tx.commit()?;
-    Ok(Ok(Start::New(attempt)))
+    Ok(Ok(Start::New(Box::new(attempt))))
 }
 
 #[derive(Deserialize)]
@@ -262,13 +273,21 @@ pub(super) async fn quote(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .strftime("%d %b %Y");
     let amount = format!("${}.{:02}", offer.amount / 100, offer.amount % 100);
-    let trial = if offer.trial_days == 0 { "" } else { "<p>Your 14-day trial requires a card.</p>" };
+    let terms = if offer.trial_days == 0 {
+        format!("<p>If you complete checkout today, your estimated first charge is {estimated} UTC.</p>")
+    } else {
+        format!(
+            "<p>The 14-day trial requires a card. Estimated first charge if you qualify is {estimated} UTC. \
+             Dodo Payments checks eligibility and shows the amount before you confirm. \
+             If you have already used this product's trial, the first charge is due today.</p>"
+        )
+    };
     let csrf = state.csrf_token(&digest);
     let seat = if offer.quantity == 1 { "seat" } else { "seats" };
     Ok(page(&format!(
         r#"<h1>Confirm your subscription</h1>
 <p>{amount} USD per month before tax for {quantity} {seat}, including the owner.</p>
-<p>Estimated first charge if you complete checkout today: {estimated} UTC.</p>{trial}
+{terms}
 <form action="/workspaces/{workspace}/checkout" method="post">
 <input type="hidden" name="csrf_token" value="{csrf}">
 <input type="hidden" name="quantity" value="{quantity}">
@@ -306,17 +325,25 @@ pub(super) async fn submit(
             quantity: attempt.quantity,
             trial_days: attempt.trial_days,
             customer: attempt.customer.as_deref(),
+            verified_email: attempt.verified_email.as_deref().ok_or(StatusCode::FORBIDDEN)?,
             metadata: attempt.metadata(),
             return_url: &billing.return_url,
         })
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .await;
+    let env = billing.environment;
+    let checkout = match checkout {
+        Ok(CheckoutCreation::Created(checkout)) => checkout,
+        Ok(CheckoutCreation::Rejected) => {
+            db_result(state.db.run(move |conn| reject(conn, env, &attempt)).await)?;
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
     if !super::valid_id(&checkout.session_id) {
         return Err(StatusCode::BAD_GATEWAY);
     }
     let url = checkout.checkout_url.as_deref().and_then(|url| billing.provider_link(url, "checkout").ok());
     let stored = url.as_ref().map(ToString::to_string);
-    let env = billing.environment;
     let saved = db_result(
         state
             .db
@@ -333,6 +360,26 @@ pub(super) async fn submit(
         return Ok(Redirect::to("/"));
     }
     Ok(Redirect::to(url.ok_or(StatusCode::BAD_GATEWAY)?.as_str()))
+}
+
+fn reject(conn: &mut Connection, env: &str, attempt: &Attempt) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let closed = tx.execute(
+        "UPDATE checkout_attempts SET state = 'closed', checkout_url = NULL
+          WHERE environment = ?1 AND id = ?2 AND state = 'open' AND session_id IS NULL",
+        params![env, attempt.id],
+    )?;
+    if closed == 1 {
+        tx.execute("DELETE FROM owner_trials WHERE attempt_id = ?1 AND consumed = 0", [&attempt.id])?;
+        tx.execute("DELETE FROM slug_reservations WHERE workspace_id = ?1", [&attempt.workspace])?;
+        tx.execute(
+            "DELETE FROM jobs WHERE environment = ?1 AND action = 'checkout' AND reference = ?2",
+            params![env, attempt.id],
+        )?;
+        crate::db::audit(&tx, &attempt.owner, Some(&attempt.workspace), "billing.checkout_rejected", now())?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(super) async fn portal(

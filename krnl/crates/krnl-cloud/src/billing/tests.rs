@@ -31,6 +31,9 @@ struct FakeState {
     payments: HashMap<String, Value>,
     refunds: HashMap<String, Value>,
     portals: Vec<String>,
+    customers: HashMap<String, String>,
+    reject_checkout: bool,
+    unlisted_payments: Vec<String>,
     lose_checkout_response: bool,
     unavailable: bool,
 }
@@ -48,6 +51,9 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
     }
     let answer = match (parts.method, segments.as_slice()) {
         (Method::POST, ["checkouts"]) => {
+            if std::mem::take(&mut state.reject_checkout) {
+                return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+            }
             let request: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["product_cart"].as_array().unwrap().len(), 1);
             assert_eq!(request["return_url"], format!("{ORIGIN}/"));
@@ -82,8 +88,13 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
             }).collect::<Vec<_>>() }))
         }
         (Method::GET, ["payments"]) => Some(json!({
-            "items": state.payments.values().filter(|item| item["subscription_id"] == query["subscription_id"].as_ref()).collect::<Vec<_>>()
+            "items": state.payments.values().filter(|item| item["subscription_id"] == query["subscription_id"].as_ref() && !state.unlisted_payments.iter().any(|id| item["payment_id"] == *id)).collect::<Vec<_>>()
         })),
+        (Method::GET, ["customers", id]) => state.customers.get(*id).map(|email| {
+            json!({
+                "customer_id": id, "email": email
+            })
+        }),
         (Method::POST, ["customers", id, "customer-portal", "session"]) => {
             assert_eq!(query["send_email"], "false");
             assert_eq!(query["return_url"], format!("{ORIGIN}/"));
@@ -151,6 +162,10 @@ impl Fixture {
     }
 
     fn owner(&self, owner: &str) -> (String, String) {
+        self.owner_with_email(owner, Some(&format!("{owner}@example.test")))
+    }
+
+    fn owner_with_email(&self, owner: &str, email: Option<&str>) -> (String, String) {
         let token = crate::random_token();
         let digest = crate::keyed_hash(&self.state.session_key, token.as_bytes());
         self.conn(|db| {
@@ -159,9 +174,9 @@ impl Fixture {
                 params![owner, self.since],
             ).unwrap();
             db.execute(
-                "INSERT INTO dashboard_sessions (digest, account_id, refresh_ciphertext, expires_at, workos_sid, access_until)
-                 VALUES (?1, ?2, x'00', ?3, 'session_fixture', ?3)",
-                params![digest, owner, self.since + DAY],
+                "INSERT INTO dashboard_sessions (digest, account_id, refresh_ciphertext, expires_at, workos_sid, access_until, verified_email)
+                 VALUES (?1, ?2, x'00', ?3, 'session_fixture', ?3, ?4)",
+                params![digest, owner, self.since + DAY, email],
             ).unwrap();
         });
         (format!("{SESSION_COOKIE}={token}"), self.state.csrf_token(&digest))
@@ -223,8 +238,24 @@ impl Fixture {
         let cart = &request["product_cart"][0];
         let seats = cart["quantity"].as_i64().unwrap();
         let price = if cart["product_id"] == "pdt_solo" { 1900 } else { 2500 * seats };
-        let trial = request["subscription_data"]["trial_period_days"].as_i64().unwrap();
-        let date = created + trial * DAY;
+        let email = state
+            .customers
+            .get(customer)
+            .cloned()
+            .unwrap_or_else(|| request["customer"]["email"].as_str().unwrap_or("unbound@example.test").to_owned());
+        let mailbox = |email: &str| {
+            let (local, domain) = email.split_once('@').unwrap();
+            format!("{}@{}", local.split('+').next().unwrap(), domain).to_ascii_lowercase()
+        };
+        let used_trial = state.subscriptions.values().any(|sub| {
+            sub["product_id"] == cart["product_id"]
+                && sub["trial_period_days"] == 14
+                && mailbox(sub["customer"]["email"].as_str().unwrap()) == mailbox(&email)
+        });
+        let trial =
+            request["subscription_data"]["trial_period_days"].as_i64().unwrap_or(if used_trial { 0 } else { 14 });
+        let date = created + if trial == 0 { 30 * DAY } else { trial * DAY };
+        state.customers.insert(customer.into(), email.clone());
         let payment = format!("pay_initial_{index}");
         let periods = if trial == 0 {
             json!([{ "subscription_id": subscription, "starts_at": stamp(created),
@@ -238,7 +269,7 @@ impl Fixture {
             subscription.into(),
             json!({
                 "subscription_id": subscription, "status": "active", "metadata": request["metadata"],
-                "customer": { "customer_id": customer }, "product_id": cart["product_id"], "quantity": seats,
+                "customer": { "customer_id": customer, "email": email }, "product_id": cart["product_id"], "quantity": seats,
                 "currency": "USD", "recurring_pre_tax_amount": price, "payment_frequency_count": 1,
                 "payment_frequency_interval": "Month", "created_at": stamp(created), "next_billing_date": stamp(date),
                 "trial_period_days": trial, "payment_method_id": "pm_card", "cancel_at_next_billing_date": false
@@ -247,9 +278,9 @@ impl Fixture {
         state.payments.insert(
             payment.clone(),
             json!({
-                "payment_id": payment, "customer": { "customer_id": customer }, "status": "succeeded",
+                "payment_id": payment, "customer": { "customer_id": customer, "email": email }, "status": "succeeded",
                 "subscription_id": subscription, "checkout_session_id": session, "payment_method": "card",
-                "total_amount": if trial == 0 { price } else { 0 }, "currency": "USD",
+                "total_amount": if trial == 0 { price } else { 0 }, "currency": "USD", "created_at": stamp(created),
                 "service_periods": periods, "metadata": request["metadata"], "invoice_id": null
             }),
         );
@@ -270,11 +301,30 @@ impl Fixture {
             json!({
                 "payment_id": id, "customer": customer, "status": status, "subscription_id": sub,
                 "currency": "USD", "total_amount": price, "invoice_id": "inv_renewal",
-                "service_periods": [{ "subscription_id": sub, "starts_at": stamp(start),
-                                      "ends_at": stamp(end), "proration_factor": "1.00" }]
+                "created_at": stamp(start), "charge_type": "renewal",
+                "service_periods": if status == "succeeded" {
+                    json!([{ "subscription_id": sub, "starts_at": stamp(start),
+                             "ends_at": stamp(end), "proration_factor": "1.00" }])
+                } else {
+                    json!([])
+                }
             }),
         );
         end
+    }
+
+    async fn refund(&self, id: &str, payment: &str, amount: i64, at: i64) {
+        self.fake.lock().unwrap().refunds.insert(
+            id.into(),
+            json!({
+                "refund_id": id, "payment_id": payment, "customer": { "customer_id": "cus_alice" },
+                "status": "succeeded", "amount": amount, "currency": "USD"
+            }),
+        );
+        assert_eq!(
+            self.event(id, "refund.succeeded", at, json!({"refund_id": id, "payment_id": payment})).await,
+            StatusCode::NO_CONTENT
+        );
     }
 
     async fn event(&self, delivery: &str, kind: &str, at: i64, data: Value) -> StatusCode {
@@ -426,10 +476,11 @@ async fn failed_collection_expires_grace_and_sets_retention() {
     );
     fixture.drain(grace_end - 1).await;
     assert_eq!(fixture.workspace(&id).1, "active");
-    fixture.drain(grace_end).await;
+    fixture.fake.lock().unwrap().subscriptions.get_mut("sub_first").unwrap()["status"] = json!("on_hold");
+    fixture.drain(grace_end + DAY).await;
     assert_eq!(
         fixture.workspace(&id),
-        ("past_due".into(), "suspended".into(), "unprovisioned".into(), Some(grace_end), Some(grace_end + 30 * DAY))
+        ("on_hold".into(), "suspended".into(), "unprovisioned".into(), None, Some(grace_end + 30 * DAY))
     );
 }
 
@@ -448,7 +499,11 @@ async fn cancellation_honours_the_paid_period_and_recovery_has_no_trial() {
     fixture.drain(until).await;
     assert_eq!(fixture.workspace(&id).1, "suspended");
     assert_eq!(fixture.checkout(&owner, &id, "1", "0").await, StatusCode::SEE_OTHER);
-    assert_eq!(fixture.fake.lock().unwrap().checkouts[1]["customer"]["customer_id"], "cus_alice");
+    {
+        let fake = fixture.fake.lock().unwrap();
+        assert_eq!(fake.checkouts[1]["customer"]["customer_id"], "cus_alice");
+        assert_eq!(fake.checkouts[1]["feature_flags"]["allow_customer_editing_email"], false);
+    }
     fixture.activate(1, "sub_recovery", "cus_alice", until);
     assert_eq!(
         fixture.event("msg_recovered", "subscription.active", until, json!({"subscription_id": "sub_recovery"})).await,
@@ -469,37 +524,62 @@ async fn cancellation_honours_the_paid_period_and_recovery_has_no_trial() {
 }
 
 #[tokio::test]
-async fn refunds_record_once_without_changing_access_even_when_provider_status_differs() {
+async fn full_refund_and_immediate_cancellation_end_access_at_provider_time() {
     let fixture = Fixture::new().await;
     let (id, _, due) = fixture.start_trial().await;
-    let until = fixture.renewal("sub_first", "pay_renewal", due, "succeeded");
+    let paid_through = fixture.renewal("sub_first", "pay_renewal", due, "succeeded");
     fixture.drain(due).await;
+    fixture.refund("ref_partial", "pay_renewal", 900, due + DAY).await;
+    fixture.drain(due + DAY).await;
+    assert_eq!(fixture.workspace(&id).3, Some(paid_through));
+
+    let cancelled = due + 2 * DAY;
     {
         let mut fake = fixture.fake.lock().unwrap();
-        fake.subscriptions.get_mut("sub_first").unwrap()["status"] = json!("on_hold");
-        for (id, status) in [("ref_done", "succeeded"), ("ref_failed", "failed")] {
-            fake.refunds.insert(
-                id.into(),
-                json!({
-                    "refund_id": id, "payment_id": "pay_renewal", "customer": { "customer_id": "cus_alice" },
-                    "status": status, "amount": 1900, "currency": "USD"
-                }),
-            );
-        }
+        let sub = fake.subscriptions.get_mut("sub_first").unwrap();
+        sub["status"] = json!("cancelled");
+        sub["cancelled_at"] = json!(stamp(cancelled));
     }
-    for (msg, id, kind) in [
-        ("msg_refund", "ref_done", "refund.succeeded"),
-        ("msg_refund_retry", "ref_done", "refund.succeeded"),
-        ("msg_refund_failed", "ref_failed", "refund.failed"),
-    ] {
-        assert_eq!(
-            fixture.event(msg, kind, due, json!({"refund_id": id, "payment_id": "pay_renewal"})).await,
-            StatusCode::NO_CONTENT
-        );
+    fixture.refund("ref_balance", "pay_renewal", 1000, cancelled).await;
+    fixture
+        .event(
+            "refund_replayed",
+            "refund.succeeded",
+            cancelled,
+            json!({"refund_id": "ref_balance", "payment_id": "pay_renewal"}),
+        )
+        .await;
+    fixture.drain(cancelled + DAY).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM billing_refunds"), 2);
+    assert_eq!(
+        fixture.workspace(&id),
+        ("cancelled".into(), "suspended".into(), "unprovisioned".into(), Some(cancelled), Some(cancelled + 30 * DAY))
+    );
+}
+
+#[tokio::test]
+async fn refund_before_a_metadata_free_renewal_is_retried() {
+    let fixture = Fixture::new().await;
+    let (_, _, due) = fixture.start_trial().await;
+    fixture.renewal("sub_first", "pay_renewal", due, "succeeded");
+    {
+        let mut fake = fixture.fake.lock().unwrap();
+        fake.unlisted_payments.push("pay_renewal".into());
+        fake.payments.get_mut("pay_renewal").unwrap()["status"] = json!("processing");
     }
+    fixture.refund("ref_early", "pay_renewal", 100, due).await;
     fixture.drain(due).await;
-    assert_eq!(fixture.count("SELECT count(*) FROM billing_refunds WHERE payment_id = 'pay_renewal'"), 2);
-    assert_eq!(fixture.workspace(&id), ("paid".into(), "active".into(), "unprovisioned".into(), Some(until), None));
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM webhook_inbox WHERE delivery_id = 'ref_early' AND result = 'pending'"),
+        1
+    );
+    fixture.fake.lock().unwrap().payments.get_mut("pay_renewal").unwrap()["status"] = json!("succeeded");
+    fixture.drain(due + 15).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM billing_refunds WHERE refund_id = 'ref_early'"), 1);
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM webhook_inbox WHERE delivery_id = 'ref_early' AND result = 'reconciled'"),
+        1
+    );
 }
 
 #[tokio::test]
@@ -744,4 +824,206 @@ async fn failed_initial_mandate_releases_the_attempt_without_consuming_the_trial
     assert_eq!(fixture.count("SELECT count(*) FROM owner_trials"), 0);
     assert_eq!(fixture.count("SELECT count(*) FROM jobs WHERE action = 'provision'"), 0);
     assert_eq!(fixture.checkout(&owner, &id, "1", "14").await, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn checkout_enforces_verified_email_and_dodo_product_trial_protection() {
+    let fixture = Fixture::new().await;
+    let missing = fixture.owner_with_email("missing", None);
+    let id = fixture.reserve("missing", "solo", 1);
+    assert_eq!(fixture.checkout(&missing, &id, "1", "14").await, StatusCode::FORBIDDEN);
+
+    let first = fixture.owner_with_email("first", Some("alice+first@example.test"));
+    let second = fixture.owner_with_email("second", Some("alice+second@example.test"));
+    let first_id = fixture.reserve("first", "solo", 1);
+    let second_id = fixture.reserve("second", "solo", 1);
+    for (index, (owner, workspace, sub, customer, email)) in [
+        (&first, &first_id, "sub_one", "cus_one", "alice+first@example.test"),
+        (&second, &second_id, "sub_two", "cus_two", "alice+second@example.test"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(fixture.checkout(owner, workspace, "1", "14").await, StatusCode::SEE_OTHER);
+        {
+            let fake = fixture.fake.lock().unwrap();
+            let body = &fake.checkouts[index];
+            assert_eq!(body["customer"]["email"], email);
+            assert_eq!(body["feature_flags"]["allow_customer_editing_email"], false);
+            assert!(body.get("subscription_data").is_none());
+            assert_eq!(body["billing_currency"], "USD");
+            assert_eq!(body["feature_flags"]["allow_currency_selection"], false);
+        }
+        fixture.activate(index, sub, customer, fixture.since);
+        fixture.event(sub, "subscription.active", fixture.since, json!({"subscription_id": sub})).await;
+        fixture.drain(fixture.last_delivery()).await;
+    }
+    assert_eq!(fixture.workspace(&first_id).0, "trialing");
+    assert_eq!(fixture.workspace(&second_id).0, "paid");
+    assert_eq!(fixture.count("SELECT count(*) FROM owner_trials WHERE consumed = 1"), 2);
+}
+
+#[tokio::test]
+async fn non_usd_charge_is_held_for_refund_review() {
+    let fixture = Fixture::new().await;
+    let (_, owner, _) = fixture.start_trial().await;
+    let id = fixture.reserve("owner_alice", "solo", 1);
+    assert_eq!(fixture.checkout(&owner, &id, "1", "0").await, StatusCode::SEE_OTHER);
+    fixture.activate(1, "sub_wrong_currency", "cus_alice", fixture.since);
+    {
+        let mut fake = fixture.fake.lock().unwrap();
+        let sub = fake.subscriptions.get_mut("sub_wrong_currency").unwrap();
+        sub["currency"] = json!("CAD");
+        sub["recurring_pre_tax_amount"] = json!(2600);
+        let payment = fake.payments.get_mut("pay_initial_1").unwrap();
+        payment["currency"] = json!("CAD");
+        payment["total_amount"] = json!(2600);
+    }
+    fixture
+        .event(
+            "msg_cad",
+            "payment.succeeded",
+            fixture.since,
+            json!({"subscription_id": "sub_wrong_currency", "payment_id": "pay_initial_1"}),
+        )
+        .await;
+    fixture.drain(fixture.last_delivery()).await;
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM webhook_inbox WHERE delivery_id = 'msg_cad' AND result = 'refund_review'"),
+        1
+    );
+    assert_eq!(fixture.workspace(&id).1, "pending_checkout");
+    assert_eq!(fixture.count(
+        "SELECT count(*) FROM billing_review WHERE reason = 'non_usd_payment' AND provider_reference = 'pay_initial_1'"
+    ), 1);
+}
+
+#[tokio::test]
+async fn boundary_polls_for_late_settlement_and_suspends_only_after_the_window() {
+    let fixture = Fixture::new().await;
+    let (id, _, trial_end) = fixture.start_trial().await;
+    let due = fixture.renewal("sub_first", "pay_first", trial_end, "succeeded");
+    fixture.drain(trial_end).await;
+    fixture.drain(due).await;
+    assert_eq!(fixture.workspace(&id).1, "active");
+    assert_eq!(fixture.count("SELECT run_after FROM jobs WHERE action = 'subscription'"), due + 900);
+    let next = fixture.renewal("sub_first", "pay_late", due, "succeeded");
+    fixture.drain(due + 900).await;
+    assert_eq!(fixture.workspace(&id).3, Some(next));
+
+    fixture.drain(next).await;
+    fixture.drain(next + 7200 + DAY).await;
+    assert_eq!(fixture.workspace(&id).1, "suspended");
+    assert_eq!(fixture.workspace(&id).4, Some(next + 7200 + 30 * DAY));
+}
+
+#[tokio::test]
+async fn delayed_outage_processing_counts_retention_from_the_access_deadline() {
+    let fixture = Fixture::new().await;
+    let (id, _, due) = fixture.start_trial().await;
+    fixture.fake.lock().unwrap().unavailable = true;
+    fixture.drain(due + 5 * DAY).await;
+    assert_eq!(fixture.workspace(&id).4, Some(due + 30 * DAY));
+    assert_eq!(fixture.count("SELECT suspended_at FROM workspaces"), due);
+}
+
+#[tokio::test]
+async fn definitive_checkout_rejection_releases_the_attempt_trial_and_slug() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.owner("owner_alice");
+    let id = fixture.reserve("owner_alice", "solo", 1);
+    fixture.fake.lock().unwrap().reject_checkout = true;
+    assert_eq!(fixture.checkout(&owner, &id, "1", "14").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.count("SELECT count(*) FROM checkout_attempts WHERE state = 'closed'"), 1);
+    assert_eq!(fixture.count("SELECT count(*) FROM owner_trials"), 0);
+    assert_eq!(fixture.count("SELECT count(*) FROM slug_reservations"), 0);
+    assert_eq!(fixture.count("SELECT count(*) FROM jobs"), 0);
+    let second = fixture.reserve("owner_alice", "solo", 1);
+    assert_eq!(fixture.checkout(&owner, &second, "1", "14").await, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn ambiguous_checkout_with_two_matching_subscriptions_stays_in_conflict() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.owner("owner_alice");
+    let id = fixture.reserve("owner_alice", "solo", 1);
+    fixture.fake.lock().unwrap().lose_checkout_response = true;
+    assert_eq!(fixture.checkout(&owner, &id, "1", "14").await, StatusCode::SERVICE_UNAVAILABLE);
+    fixture.activate(0, "sub_one", "cus_alice", fixture.since);
+    {
+        let mut fake = fixture.fake.lock().unwrap();
+        let mut duplicate = fake.subscriptions["sub_one"].clone();
+        duplicate["subscription_id"] = json!("sub_duplicate");
+        fake.subscriptions.insert("sub_duplicate".into(), duplicate);
+    }
+    fixture.drain(fixture.since + 90).await;
+    fixture.event("msg_one", "subscription.active", fixture.since, json!({"subscription_id": "sub_one"})).await;
+    fixture.drain(fixture.since + 105).await;
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM webhook_inbox WHERE delivery_id = 'msg_one' AND result = 'refund_review'"),
+        1
+    );
+    assert_eq!(fixture.count("SELECT count(*) FROM owner_trials"), 1);
+    assert_eq!(fixture.count("SELECT count(*) FROM slug_reservations"), 1);
+    assert_eq!(fixture.workspace(&id).1, "pending_checkout");
+    assert_eq!(
+        fixture.count(
+            "SELECT count(*) FROM billing_review WHERE reason = 'checkout_subscription_conflict'
+          AND provider_reference IN ('sub_one', 'sub_duplicate')"
+        ),
+        2
+    );
+}
+
+#[tokio::test]
+async fn reordered_past_due_update_keeps_the_shorter_provider_deadline() {
+    let fixture = Fixture::new().await;
+    let (id, _, due) = fixture.start_trial().await;
+    let deadline = due + 2 * DAY;
+    fixture
+        .event(
+            "msg_update_first",
+            "subscription.updated",
+            due + 60,
+            json!({"subscription_id": "sub_first", "status": "past_due", "next_billing_date": stamp(due),
+               "past_due_ends_at": stamp(deadline)}),
+        )
+        .await;
+    fixture.drain(due + 60).await;
+    assert_eq!(fixture.workspace(&id).3, Some(deadline));
+    fixture.fake.lock().unwrap().subscriptions.get_mut("sub_first").unwrap()["status"] = json!("past_due");
+    fixture
+        .event(
+            "msg_entry_late",
+            "subscription.past_due",
+            due,
+            json!({"subscription_id": "sub_first", "status": "past_due", "next_billing_date": stamp(due)}),
+        )
+        .await;
+    fixture.drain(due + DAY).await;
+    assert_eq!(fixture.workspace(&id).3, Some(deadline));
+}
+
+#[tokio::test]
+async fn checkout_checks_provider_email_on_binding_and_before_reusing_a_customer() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.owner("owner_alice");
+    let id = fixture.reserve("owner_alice", "solo", 1);
+    assert_eq!(fixture.checkout(&owner, &id, "1", "14").await, StatusCode::SEE_OTHER);
+    fixture.activate(0, "sub_first", "cus_alice", fixture.since);
+    fixture.fake.lock().unwrap().subscriptions.get_mut("sub_first").unwrap()["customer"]["email"] =
+        json!("shared@example.test");
+    fixture.event("msg_shared", "subscription.active", fixture.since, json!({"subscription_id": "sub_first"})).await;
+    fixture.drain(fixture.last_delivery()).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM subscriptions"), 0);
+    fixture.fake.lock().unwrap().subscriptions.get_mut("sub_first").unwrap()["customer"]["email"] =
+        json!("owner_alice@example.test");
+    fixture.event("msg_verified", "subscription.active", fixture.since, json!({"subscription_id": "sub_first"})).await;
+    fixture.drain(fixture.last_delivery()).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM subscriptions"), 1);
+
+    let other = fixture.reserve("owner_alice", "team", 2);
+    fixture.fake.lock().unwrap().customers.insert("cus_alice".into(), "shared@example.test".into());
+    assert_eq!(fixture.checkout(&owner, &other, "2", "0").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.fake.lock().unwrap().checkouts.len(), 1);
 }

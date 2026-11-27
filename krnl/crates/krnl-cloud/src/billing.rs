@@ -161,6 +161,8 @@ struct WebhookData {
     payment_id: Option<String>,
     refund_id: Option<String>,
     past_due_ends_at: Option<jiff::Timestamp>,
+    status: Option<String>,
+    next_billing_date: Option<jiff::Timestamp>,
 }
 
 // Store the minimum needed to bind a delivery and verify it against the API.
@@ -176,6 +178,8 @@ struct Event {
     payment: Option<String>,
     refund: Option<String>,
     grace_end: Option<i64>,
+    subscription_status: Option<String>,
+    next_billing: Option<i64>,
 }
 
 async fn webhook(State(state): State<Arc<Dashboard>>, headers: HeaderMap, body: Bytes) -> HttpResult<StatusCode> {
@@ -205,6 +209,8 @@ async fn webhook(State(state): State<Arc<Dashboard>>, headers: HeaderMap, body: 
         payment: data.payment_id,
         refund: data.refund_id,
         grace_end: data.past_due_ends_at.map(|date| date.as_second()),
+        subscription_status: data.status,
+        next_billing: data.next_billing_date.map(|date| date.as_second()),
     };
     db_result(
         state

@@ -24,6 +24,7 @@ impl Metadata {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Customer {
     pub customer_id: String,
+    pub email: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -45,6 +46,7 @@ pub(super) struct CheckoutRequest<'a> {
     pub quantity: u32,
     pub trial_days: u32,
     pub customer: Option<&'a str>,
+    pub verified_email: &'a str,
     pub metadata: Metadata,
     pub return_url: &'a Url,
 }
@@ -69,6 +71,7 @@ pub(super) struct Subscription {
     pub payment_frequency_interval: String,
     pub created_at: Timestamp,
     pub next_billing_date: Timestamp,
+    pub cancelled_at: Option<Timestamp>,
     pub trial_period_days: u32,
     pub payment_method_id: Option<String>,
     pub cancel_at_next_billing_date: bool,
@@ -119,6 +122,9 @@ pub(super) struct Payment {
     pub checkout_session_id: Option<String>,
     pub invoice_id: Option<String>,
     pub total_amount: i64,
+    pub charge_type: Option<String>,
+    pub created_at: Option<Timestamp>,
+    pub refund_status: Option<String>,
     pub currency: String,
     pub status: Option<String>,
     pub payment_method: Option<String>,
@@ -146,7 +152,7 @@ pub(super) struct Refund {
 
 #[async_trait]
 pub(super) trait Dodo: Send + Sync {
-    async fn create_checkout(&self, request: CheckoutRequest<'_>) -> Result<Checkout>;
+    async fn create_checkout(&self, request: CheckoutRequest<'_>) -> Result<CheckoutCreation>;
     async fn checkout(&self, id: &str) -> Result<CheckoutStatus>;
     async fn find_subscriptions(&self, since: i64, product: &str, metadata: &Metadata) -> Result<Vec<SubscriptionRef>>;
     async fn subscription(&self, id: &str) -> Result<Subscription>;
@@ -154,6 +160,11 @@ pub(super) trait Dodo: Send + Sync {
     async fn payment(&self, id: &str) -> Result<Payment>;
     async fn refund(&self, id: &str) -> Result<Refund>;
     async fn portal(&self, customer: &str, return_url: &Url) -> Result<String>;
+}
+
+pub(super) enum CheckoutCreation {
+    Created(Checkout),
+    Rejected,
 }
 
 pub(super) struct HttpDodo {
@@ -215,20 +226,46 @@ impl HttpDodo {
 
 #[async_trait]
 impl Dodo for HttpDodo {
-    async fn create_checkout(&self, request: CheckoutRequest<'_>) -> Result<Checkout> {
+    async fn create_checkout(&self, request: CheckoutRequest<'_>) -> Result<CheckoutCreation> {
         let mut body = json!({
             "product_cart": [{ "product_id": request.product, "quantity": request.quantity }],
             "metadata": request.metadata,
             "return_url": request.return_url.as_str(),
-            "subscription_data": { "trial_period_days": request.trial_days },
+            "billing_currency": "USD",
             "allowed_payment_method_types": ["credit", "debit"],
             "feature_flags": { "allow_currency_selection": false, "allow_discount_code": false,
+                               "allow_customer_editing_email": false,
                                "always_create_new_customer": request.customer.is_none() },
         });
-        if let Some(id) = request.customer {
-            body["customer"] = json!({ "customer_id": id });
+        if request.trial_days == 0 {
+            body["subscription_data"] = json!({ "trial_period_days": 0 });
         }
-        self.send(self.request(Method::POST, &["checkouts"])?.json(&body)).await
+        body["customer"] = if let Some(id) = request.customer {
+            // Dodo's existing-customer request accepts an ID only and prefills that customer's email.
+            let Ok(customer): Result<Customer> = self.send(self.request(Method::GET, &["customers", id])?).await else {
+                return Ok(CheckoutCreation::Rejected);
+            };
+            if customer.customer_id != id
+                || customer.email.as_deref().and_then(crate::invites::normalise_email).as_deref()
+                    != Some(request.verified_email)
+            {
+                return Ok(CheckoutCreation::Rejected);
+            }
+            json!({ "customer_id": id })
+        } else {
+            json!({ "email": request.verified_email })
+        };
+        match self.send(self.request(Method::POST, &["checkouts"])?.json(&body)).await {
+            Ok(checkout) => Ok(CheckoutCreation::Created(checkout)),
+            // The create endpoint documents 422 as rejection of the request parameters.
+            Err(error)
+                if error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
+                    == Some(reqwest::StatusCode::UNPROCESSABLE_ENTITY) =>
+            {
+                Ok(CheckoutCreation::Rejected)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn checkout(&self, id: &str) -> Result<CheckoutStatus> {
@@ -240,6 +277,8 @@ impl Dodo for HttpDodo {
         let mut items: Vec<SubscriptionRef> =
             self.list("subscriptions", &[("created_at_gte", &since), ("product_id", product)]).await?;
         items.retain(|item| &item.metadata == metadata);
+        items.sort_unstable_by(|a, b| a.subscription_id.cmp(&b.subscription_id));
+        items.dedup_by(|a, b| a.subscription_id == b.subscription_id);
         Ok(items)
     }
 

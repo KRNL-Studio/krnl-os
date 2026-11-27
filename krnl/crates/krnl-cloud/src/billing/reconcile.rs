@@ -12,6 +12,7 @@ pub(super) enum Work {
     Retry,
     Done(&'static str),
     CheckoutOpen(i64),
+    CheckoutConflict(String, Vec<String>),
     Subscription(Box<Verification>),
     Refund(Box<(Refund, Payment)>),
 }
@@ -31,6 +32,8 @@ pub(super) struct Verification {
 
 const QUARANTINED: Work = Work::Done("quarantined");
 const IGNORED: Work = Work::Done("ignored");
+const RENEWAL_POLL: i64 = 15 * 60;
+const RENEWAL_WINDOW: i64 = 2 * 60 * 60;
 
 pub(super) async fn fetch(db: &ControlDb, billing: &Billing, job: &Job) -> Result<Work> {
     let env = billing.environment;
@@ -70,10 +73,11 @@ async fn recover_checkout(db: &ControlDb, billing: &Billing, attempt: Attempt) -
         // exists, use the exact metadata and its attributed checkout payment to recover it.
         let matches =
             provider.find_subscriptions(attempt.created_at - 60, &attempt.product, &attempt.metadata()).await?;
-        if matches.len() != 1 {
-            return Ok(Work::Retry);
-        }
-        return verify_subscription(db, billing, &matches[0].subscription_id, None, None).await;
+        return match matches.as_slice() {
+            [] => Ok(Work::Retry),
+            [matched] => verify_subscription(db, billing, &matched.subscription_id, None, None).await,
+            _ => Ok(Work::CheckoutConflict(attempt.id, matches.into_iter().map(|sub| sub.subscription_id).collect())),
+        };
     };
     let checkout = provider.checkout(id).await?;
     if &checkout.id != id {
@@ -105,8 +109,10 @@ async fn verify_event(db: &ControlDb, billing: &Billing, event: Event) -> Result
         if !valid_id(refund_id) || !valid_id(payment_id) {
             return Ok(QUARANTINED);
         }
-        let refund = provider.refund(refund_id).await?;
-        let payment = provider.payment(payment_id).await?;
+        // Refund and payment records can become visible at different times.
+        let (Ok(refund), Ok(payment)) = tokio::join!(provider.refund(refund_id), provider.payment(payment_id)) else {
+            return Ok(Work::Retry);
+        };
         if &refund.refund_id != refund_id
             || &refund.payment_id != payment_id
             || &payment.payment_id != payment_id
@@ -181,14 +187,27 @@ async fn verify_subscription(
         || attempt.customer.as_ref().is_some_and(|expected| expected != customer)
         || attempt.product != sub.product_id
         || attempt.quantity != sub.quantity
-        || sub.currency != "USD"
-        || sub.recurring_pre_tax_amount != attempt.amount
         || sub.payment_frequency_count != 1
         || sub.payment_frequency_interval != "Month"
-        || sub.trial_period_days != attempt.trial_days
+        || (sub.trial_period_days != 0 && sub.trial_period_days != attempt.trial_days)
         || sub.created_at.as_second() < attempt.created_at - 60
     {
         return Ok(QUARANTINED);
+    }
+    if attempt.session.is_none() && attempt.state == "open" && event.is_some() {
+        let matches =
+            provider.find_subscriptions(attempt.created_at - 60, &attempt.product, &attempt.metadata()).await?;
+        match matches.as_slice() {
+            [] => return Ok(Work::Retry),
+            [matched] if matched.subscription_id == id => (),
+            [_] => return Ok(QUARANTINED),
+            _ => {
+                return Ok(Work::CheckoutConflict(
+                    attempt.id,
+                    matches.into_iter().map(|sub| sub.subscription_id).collect(),
+                ))
+            }
+        }
     }
     let mut payments = provider.payments(id).await?;
     payments.retain(|p| valid_id(&p.payment_id) && p.belongs_to(&sub));
@@ -217,8 +236,14 @@ pub(super) fn apply(conn: &Connection, env: &str, job: &Job, work: Work, now: i6
             close_attempt(conn, &attempt)?;
             Outcome::Done("expired")
         }
+        Work::CheckoutConflict(attempt, subscriptions) => {
+            for id in subscriptions.iter().filter(|id| valid_id(id)).map(String::as_str).chain([attempt.as_str()]) {
+                review(conn, env, "checkout_subscription_conflict", id, &attempt)?;
+            }
+            Outcome::Done("refund_review")
+        }
         Work::Subscription(verified) => apply_subscription(conn, env, job, *verified, now)?,
-        Work::Refund(record) => record_refund(conn, env, job, &record.0, &record.1)?,
+        Work::Refund(record) => record_refund(conn, env, job, &record.0, &record.1, now)?,
     };
     Ok(result)
 }
@@ -229,18 +254,11 @@ pub(super) fn expire_unverified(conn: &Connection, env: &str, job: &Job, now: i6
     }
     conn.execute(
         "UPDATE workspaces SET access_state = 'suspended',
-            retention_deadline = coalesce(retention_deadline, ?5)
+            suspended_at = billing_access_until, retention_deadline = billing_access_until + ?5
           WHERE id = ?1 AND generation = ?2 AND access_state = 'active' AND billing_access_until <= ?3
             AND EXISTS (SELECT 1 FROM subscriptions WHERE workspace_id = workspaces.id AND environment = ?4
                    AND subscription_id = ?6 AND current = 1)",
-        params![
-            job.workspace,
-            job.generation,
-            now,
-            env,
-            now + i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY,
-            job.reference
-        ],
+        params![job.workspace, job.generation, now, env, i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY, job.reference],
     )?;
     Ok(())
 }
@@ -260,11 +278,13 @@ struct Workspace {
     access: String,
     slug: Option<String>,
     reservation: Option<String>,
+    access_until: Option<i64>,
+    suspended_at: Option<i64>,
 }
 
 fn workspace(conn: &Connection, id: &str) -> Result<Workspace> {
     Ok(conn.query_row(
-        "SELECT w.generation, w.owner_id, w.access_state, w.slug, r.slug FROM workspaces w
+        "SELECT w.generation, w.owner_id, w.access_state, w.slug, r.slug, w.billing_access_until, w.suspended_at FROM workspaces w
           LEFT JOIN slug_reservations r ON r.workspace_id = w.id WHERE w.id = ?1",
         [id],
         |r| {
@@ -274,6 +294,8 @@ fn workspace(conn: &Connection, id: &str) -> Result<Workspace> {
                 access: r.get(2)?,
                 slug: r.get(3)?,
                 reservation: r.get(4)?,
+                access_until: r.get(5)?,
+                suspended_at: r.get(6)?,
             })
         },
     )?)
@@ -305,12 +327,14 @@ fn binding(conn: &Connection, attempt: &Attempt) -> Result<Option<Bound>> {
         .optional()?)
 }
 
+fn checkout_payment_matches(attempt: &Attempt, payment: &Payment) -> bool {
+    payment.metadata.matches(&attempt.workspace, &attempt.id)
+        && payment.checkout_session_id.as_deref().is_some_and(valid_id)
+        && attempt.session.as_ref().is_none_or(|id| payment.checkout_session_id.as_ref() == Some(id))
+}
+
 fn original_payment<'a>(attempt: &Attempt, payments: &'a [Payment]) -> Option<&'a Payment> {
-    let mut candidates = payments.iter().filter(|payment| {
-        payment.metadata.matches(&attempt.workspace, &attempt.id)
-            && payment.checkout_session_id.as_deref().is_some_and(valid_id)
-            && attempt.session.as_ref().is_none_or(|id| payment.checkout_session_id.as_ref() == Some(id))
-    });
+    let mut candidates = payments.iter().filter(|payment| checkout_payment_matches(attempt, payment));
     let first = candidates.next()?;
     // Retries may produce several payment IDs within a single session. Never choose between sessions.
     let mut best = first;
@@ -350,7 +374,12 @@ fn bind_initial(
     }
     let mandate =
         sub.payment_method_id.as_deref().is_some_and(valid_id) && payment.payment_method.as_deref() == Some("card");
-    if attempt.trial_days != 0 && !mandate {
+    if (sub.trial_period_days != 0 && !mandate)
+        || attempt.verified_email.as_ref().is_none_or(|email| {
+            sub.customer.email.as_deref().and_then(crate::invites::normalise_email).as_ref() != Some(email)
+        })
+        || (attempt.trial_days != 0 && sub.trial_period_days == 0 && payment.total_amount < attempt.amount)
+    {
         return Ok(Outcome::Done("quarantined"));
     }
     let existing: Option<(String, Option<i64>)> = conn
@@ -386,8 +415,8 @@ fn bind_initial(
     {
         return Ok(Outcome::Done("quarantined"));
     }
-    let trial_end = (attempt.trial_days != 0).then(|| {
-        let local = sub.created_at.as_second() + i64::from(attempt.trial_days) * DAY;
+    let trial_end = (sub.trial_period_days != 0).then(|| {
+        let local = sub.created_at.as_second() + i64::from(sub.trial_period_days) * DAY;
         local.min(sub.next_billing_date.as_second())
     });
     conn.execute(
@@ -407,6 +436,25 @@ fn bind_initial(
         params![attempt.id, payment.checkout_session_id],
     )?;
     Ok(Outcome::Done("bound"))
+}
+
+fn review(conn: &Connection, env: &str, reason: &str, reference: &str, attempt: &str) -> Result<()> {
+    if conn.execute(
+        "INSERT INTO billing_review (environment, reason, provider_reference, attempt_id)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+        params![env, reason, reference, attempt],
+    )? != 0
+    {
+        tracing::warn!(attempt_id = attempt, reason, "billing needs refund review");
+    }
+    Ok(())
+}
+
+fn checkout_conflict(conn: &Connection, attempt_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM billing_review WHERE attempt_id = ?1 AND reason = 'checkout_subscription_conflict')",
+        [attempt_id], |r| r.get(0),
+    )?)
 }
 
 fn apply_subscription(conn: &Connection, env: &str, job: &Job, verified: Verification, now: i64) -> Result<Outcome> {
@@ -436,7 +484,28 @@ fn apply_subscription(conn: &Connection, env: &str, job: &Job, verified: Verific
             return Ok(Outcome::Done("quarantined"));
         }
     }
-    let mut bound = match binding(conn, attempt)? {
+    let existing = binding(conn, attempt)?;
+    let mut refund_review = false;
+    for payment in &verified.payments {
+        if payment.status.as_deref() == Some("succeeded")
+            && (payment.currency != "USD" || sub.currency != "USD")
+            && (existing.as_ref().is_some_and(|bound| bound.id == *id) || checkout_payment_matches(attempt, payment))
+        {
+            review(conn, env, "non_usd_payment", &payment.payment_id, &attempt.id)?;
+            refund_review = true;
+        }
+    }
+    if checkout_conflict(conn, &attempt.id)?
+        || (refund_review
+            && (existing.is_none() || sub.currency != "USD" || sub.recurring_pre_tax_amount != attempt.amount))
+    {
+        // Let the last verified deadline expire if a bound subscription changes currency.
+        return Ok(if job.action == "subscription" { Outcome::Retry } else { Outcome::Done("refund_review") });
+    }
+    if sub.currency != "USD" || sub.recurring_pre_tax_amount != attempt.amount {
+        return Ok(if job.action == "subscription" { Outcome::Retry } else { Outcome::Done("quarantined") });
+    }
+    let mut bound = match existing {
         Some(bound) if bound.id == *id => bound,
         Some(_) => return Ok(Outcome::Done("quarantined")),
         None => match bind_initial(conn, env, &verified, &workspace, now)? {
@@ -453,14 +522,56 @@ fn apply_subscription(conn: &Connection, env: &str, job: &Job, verified: Verific
     if !bound.current {
         return Ok(Outcome::Done("superseded"));
     }
-    let paid: Option<i64> = conn.query_row(
-        "SELECT max(period_end) FROM billing_payments WHERE environment = ?1
-           AND subscription_id = ?2 AND period_start <= ?3",
-        params![env, id, now],
-        |r| r.get(0),
+    let cancelled_at =
+        sub.cancelled_at.map(|date| date.as_second()).filter(|&date| date >= sub.created_at.as_second() && date <= now);
+    let (paid, revoked): (Option<i64>, bool) = conn.query_row(
+        "WITH periods AS (
+            SELECT period_start, period_end, (p.fully_refunded OR p.amount <= coalesce((
+                SELECT sum(r.amount) FROM billing_refunds r
+                 WHERE r.environment = p.environment AND r.payment_id = p.payment_id
+                   AND r.state = 'succeeded' AND r.currency = p.currency AND r.amount > 0
+            ), 0)) AS revoked
+              FROM billing_payments p WHERE p.environment = ?1 AND p.subscription_id = ?2
+                AND p.period_start <= ?3
+         )
+         SELECT max(CASE WHEN NOT revoked THEN period_end END),
+                coalesce(max(revoked AND period_start <= ?4 AND period_end > ?4), 0)
+           FROM periods",
+        params![env, id, now, cancelled_at.unwrap_or(now)],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     bound.trial_end = bound.trial_end.map(|end| end.min(sub.next_billing_date.as_second()));
-    let access = entitlement(&verified, &bound, paid, now);
+    let mut access = entitlement(&verified, &bound, paid, now);
+    let due = bound.trial_end.max(paid);
+    let mut next = now + DAY;
+    let revoked_access = revoked && paid.is_none_or(|end| end <= now);
+    if revoked_access {
+        let cutoff = if sub.status == Status::Cancelled && !sub.cancel_at_next_billing_date {
+            cancelled_at.unwrap_or(now)
+        } else {
+            now
+        };
+        access = Entitlement { billing: sub.status.name(), until: Some(cutoff), grace_due: None, grace_end: None };
+    } else if sub.status == Status::Active && !sub.cancel_at_next_billing_date && access.until == due {
+        if let Some(due) = due.filter(|&due| {
+            now >= due
+                && !verified.payments.iter().any(|p| {
+                    p.status.as_deref() == Some("succeeded")
+                        && p.currency != "USD"
+                        && p.created_at.is_none_or(|date| date.as_second() >= due)
+                })
+        }) {
+            let cutoff = due + RENEWAL_WINDOW;
+            if now < cutoff {
+                next = (now + RENEWAL_POLL).min(cutoff);
+                if workspace.access == "active" {
+                    access.until = Some(cutoff);
+                }
+            } else if workspace.access_until == Some(cutoff) {
+                access.until = Some(cutoff);
+            }
+        }
+    }
     conn.execute(
         "UPDATE subscriptions SET state = ?3, paid_through = ?4, grace_due = ?5, grace_end = ?6, trial_end = ?7
           WHERE environment = ?1 AND subscription_id = ?2",
@@ -470,36 +581,48 @@ fn apply_subscription(conn: &Connection, env: &str, job: &Job, verified: Verific
         access.until.is_some_and(|end| end > now) && (workspace.slug.is_some() || workspace.reservation.is_some());
     let desired = if qualifies { "active" } else { "suspended" };
     let first_provision = qualifies && workspace.slug.is_none();
+    let suspended_at = (!qualifies).then(|| {
+        // The last stored gate includes any access granted while a renewal was pending.
+        let closed = workspace.suspended_at.unwrap_or(workspace.access_until.unwrap_or(now).min(now));
+        // A verified provider deadline can close access earlier than the stored gate.
+        let cutoff = if revoked_access { access.until } else { access.grace_end };
+        cutoff.map_or(closed, |end| end.min(closed))
+    });
     conn.execute(
         "UPDATE workspaces SET billing_state = ?2, access_state = ?3, billing_access_until = ?4,
-            retention_deadline = CASE WHEN ?3 = 'active' THEN NULL ELSE coalesce(retention_deadline, ?5) END,
-            slug = coalesce(slug, ?6)
+            suspended_at = ?5, retention_deadline = ?5 + ?8, slug = coalesce(slug, ?6)
           WHERE id = ?1 AND generation = ?7",
         params![
             attempt.workspace,
             access.billing,
             desired,
             access.until,
-            now + i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY,
+            suspended_at,
             first_provision.then_some(workspace.reservation).flatten(),
-            workspace.generation
+            workspace.generation,
+            i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY
         ],
     )?;
     if first_provision {
         conn.execute("DELETE FROM slug_reservations WHERE workspace_id = ?1", [&attempt.workspace])?;
         enqueue(conn, env, "provision", &attempt.workspace, Some((&attempt.workspace, workspace.generation)), now)?;
     }
-    let next = access.until.filter(|&end| end > now).map_or(now + DAY, |end| end.min(now + DAY));
+    let next = access.until.filter(|&end| end > now).map_or(next, |end| end.min(next));
     if job.action == "subscription" {
         return Ok(Outcome::At(next));
     }
-    enqueue(conn, env, "subscription", id, Some((&attempt.workspace, workspace.generation)), next)?;
+    schedule_subscription(conn, env, id, (&attempt.workspace, workspace.generation), next)?;
+    Ok(Outcome::Done(if refund_review { "refund_review" } else { "reconciled" }))
+}
+
+fn schedule_subscription(conn: &Connection, env: &str, id: &str, workspace: (&str, i64), at: i64) -> Result<()> {
     conn.execute(
-        "UPDATE jobs SET run_after = min(run_after, ?3)
-          WHERE environment = ?1 AND action = 'subscription' AND reference = ?2",
-        params![env, id, next],
+        "INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after)
+         VALUES (?1, 'subscription', ?2, ?3, ?4, ?5)
+         ON CONFLICT(environment, action, reference) DO UPDATE SET run_after = min(run_after, excluded.run_after)",
+        params![env, id, workspace.0, workspace.1, at],
     )?;
-    Ok(Outcome::Done("reconciled"))
+    Ok(())
 }
 
 struct Entitlement {
@@ -514,35 +637,39 @@ fn entitlement(verified: &Verification, bound: &Bound, paid: Option<i64>, now: i
     let trial = bound.trial_end;
     let due = trial.max(paid);
     let mut result = Entitlement { billing: sub.status.name(), until: None, grace_due: None, grace_end: None };
-    let failed_collection = |due| {
-        verified.payments.iter().any(|p| {
-            p.status.as_deref() == Some("failed")
-                && p.currency == "USD"
-                && p.service_periods.iter().any(|period| {
-                    period.subscription_id == sub.reference.subscription_id && period.starts_at.as_second() == due
-                })
-        })
-    };
-    match sub.status {
-        Status::PastDue | Status::Active
-            if due.is_some_and(|due| sub.status == Status::PastDue || (due <= now && failed_collection(due))) =>
-        {
-            let due = due.expect("guard requires a known entitlement deadline");
-            let local = due + i64::from(FAILED_PAYMENT_READ_ONLY_AFTER_DAYS) * DAY;
-            let remembered = (bound.grace_due == Some(due)).then_some(bound.grace_end).flatten();
-            let reported = verified.event.as_ref().and_then(|event| {
-                (event.kind == "subscription.past_due" && event.occurred_at >= due && event.occurred_at <= now + 300)
-                    .then_some(event.grace_end)
-                    .flatten()
-                    .filter(|end| *end >= due)
-            });
-            let end = remembered.into_iter().chain(reported).fold(local, i64::min);
+    if let Some(due) = due.filter(|&due| due <= now) {
+        let cap = due + i64::from(FAILED_PAYMENT_READ_ONLY_AFTER_DAYS) * DAY;
+        let remembered = bound.grace_end.filter(|_| bound.grace_due == Some(due));
+        let reported = verified.event.as_ref().and_then(|event| {
+            let matching_cycle = event.kind.starts_with("subscription.")
+                && event.subscription_status.as_deref() == Some("past_due")
+                && event.next_billing == Some(sub.next_billing_date.as_second());
+            let legacy_entry = event.kind == "subscription.past_due"
+                && sub.status == Status::PastDue
+                && event.subscription_status.is_none()
+                && event.next_billing.is_none();
+            event.grace_end.filter(|&end| {
+                (matching_cycle || legacy_entry)
+                    && event.occurred_at >= due
+                    && event.occurred_at <= now + 300
+                    && end >= event.occurred_at
+            })
+        });
+        let known_end = remembered.into_iter().chain(reported).min();
+        let in_grace = sub.status == Status::PastDue
+            || (sub.status == Status::Active
+                && !sub.cancel_at_next_billing_date
+                && (known_end.is_some() || failed_renewal(verified, due, cap, now)));
+        result.grace_end = known_end.or(in_grace.then_some(cap)).map(|end| end.min(cap));
+        result.grace_due = result.grace_end.map(|_| due);
+        if in_grace {
             result.billing = "past_due";
-            result.until = Some(end);
-            result.grace_due = Some(due);
-            result.grace_end = Some(end);
+            result.until = result.grace_end;
+            return result;
         }
-        Status::Active => {
+    }
+    match sub.status {
+        Status::Active | Status::PastDue => {
             result.until =
                 due.map(
                     |end| {
@@ -565,6 +692,20 @@ fn entitlement(verified: &Verification, bound: &Bound, paid: Option<i64>, now: i
         _ => (),
     }
     result
+}
+
+fn failed_renewal(verified: &Verification, due: i64, cap: i64, now: i64) -> bool {
+    // Dodo does not attach service periods to failed payments.
+    verified.payments.iter().any(|payment| {
+        payment.status.as_deref() == Some("failed")
+            && payment.currency == "USD"
+            && payment.charge_type.as_deref() == Some("renewal")
+            && payment.total_amount >= verified.attempt.amount
+            && payment.created_at.is_some_and(|date| {
+                let at = date.as_second();
+                at >= due && at <= now && at < cap
+            })
+    })
 }
 
 fn record_payment(conn: &Connection, env: &str, subscription: &str, price: i64, p: &Payment) -> Result<()> {
@@ -591,30 +732,43 @@ fn record_payment(conn: &Connection, env: &str, subscription: &str, price: i64, 
         None
     };
     conn.execute(
-        "INSERT INTO billing_payments (environment, payment_id, subscription_id, invoice_id, amount, currency, period_start, period_end)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO billing_payments (environment, payment_id, subscription_id, invoice_id, amount, currency, period_start, period_end, fully_refunded)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(environment, payment_id) DO UPDATE SET
             invoice_id = coalesce(billing_payments.invoice_id, excluded.invoice_id),
             period_start = coalesce(billing_payments.period_start, excluded.period_start),
-            period_end = coalesce(billing_payments.period_end, excluded.period_end)
-         WHERE billing_payments.amount = excluded.amount AND billing_payments.currency = excluded.currency",
+            period_end = coalesce(billing_payments.period_end, excluded.period_end),
+            fully_refunded = max(billing_payments.fully_refunded, excluded.fully_refunded)
+         WHERE billing_payments.subscription_id = excluded.subscription_id
+           AND billing_payments.amount = excluded.amount AND billing_payments.currency = excluded.currency",
         params![env, p.payment_id, subscription, p.invoice_id, p.total_amount, p.currency,
-                period.map(|period| period.starts_at.as_second()), period.map(|period| period.ends_at.as_second())],
+                period.map(|period| period.starts_at.as_second()), period.map(|period| period.ends_at.as_second()),
+                p.refund_status.as_deref() == Some("full")],
     )?;
     Ok(())
 }
 
-fn record_refund(conn: &Connection, env: &str, job: &Job, refund: &Refund, payment: &Payment) -> Result<Outcome> {
+fn record_refund(
+    conn: &Connection,
+    env: &str,
+    job: &Job,
+    refund: &Refund,
+    payment: &Payment,
+    now: i64,
+) -> Result<Outcome> {
     let Some(subscription) = payment.subscription_id.as_deref() else { return Ok(Outcome::Done("quarantined")) };
-    let ledger: bool = conn.query_row(
-        "SELECT EXISTS (
-           SELECT 1 FROM billing_payments p JOIN subscriptions s USING (environment, subscription_id)
-            WHERE p.environment = ?1 AND p.payment_id = ?2 AND p.subscription_id = ?3 AND s.customer_id = ?4
-         )",
-        params![env, payment.payment_id, subscription, payment.customer.customer_id],
-        |r| r.get(0),
-    )?;
-    if !ledger {
+    let binding: Option<(String, i64, i64, String, bool)> = conn
+        .query_row(
+            "SELECT s.workspace_id, a.generation, a.amount, a.id,
+                EXISTS (SELECT 1 FROM billing_payments p WHERE p.environment = s.environment
+                 AND p.subscription_id = s.subscription_id AND p.payment_id = ?2)
+           FROM subscriptions s JOIN checkout_attempts a ON a.id = s.attempt_id
+          WHERE s.environment = ?1 AND s.subscription_id = ?3 AND s.customer_id = ?4",
+            params![env, payment.payment_id, subscription, payment.customer.customer_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((workspace, generation, price, attempt, ledger)) = binding else {
         if let Some(attempt_id) = &payment.metadata.checkout_attempt_id {
             if checkout::attempt(conn, env, attempt_id)?
                 .is_some_and(|a| a.state != "closed" && payment.metadata.matches(&a.workspace, &a.id))
@@ -623,9 +777,26 @@ fn record_refund(conn: &Connection, env: &str, job: &Job, refund: &Refund, payme
             }
         }
         return Ok(Outcome::Done("quarantined"));
-    }
+    };
     if !matches!(refund.status.as_str(), "succeeded" | "failed") {
         return Ok(Outcome::Retry);
+    }
+    if !ledger {
+        if payment.status.as_deref() != Some("succeeded") {
+            return Ok(Outcome::Retry);
+        }
+        let conflict: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM billing_payments WHERE environment = ?1 AND payment_id = ?2)",
+            params![env, payment.payment_id],
+            |r| r.get(0),
+        )?;
+        if conflict {
+            return Ok(Outcome::Done("quarantined"));
+        }
+    }
+    record_payment(conn, env, subscription, price, payment)?;
+    if payment.currency != "USD" {
+        review(conn, env, "non_usd_payment", &payment.payment_id, &attempt)?;
     }
     let changed = conn.execute(
         "INSERT INTO billing_refunds (environment, refund_id, payment_id, state, amount, currency)
@@ -636,8 +807,11 @@ fn record_refund(conn: &Connection, env: &str, job: &Job, refund: &Refund, payme
             AND billing_refunds.state <> excluded.state",
         params![env, refund.refund_id, refund.payment_id, refund.status, refund.amount, refund.currency],
     )?;
-    if changed != 0 && refund.status == "failed" {
-        tracing::warn!(job_id = job.id, "a Dodo refund failed");
+    if changed != 0 {
+        if refund.status == "failed" {
+            tracing::warn!(job_id = job.id, "a Dodo refund failed");
+        }
+        schedule_subscription(conn, env, subscription, (&workspace, generation), now)?;
     }
     Ok(Outcome::Done("reconciled"))
 }
