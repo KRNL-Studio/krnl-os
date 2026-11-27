@@ -1,5 +1,6 @@
 //! The KRNL Cloud dashboard and its SQLCipher control records.
 
+mod billing;
 mod db;
 mod gateway;
 mod invites;
@@ -54,6 +55,7 @@ pub struct Config {
     logout_return: Url,
     auth: DashboardAuth,
     database: DatabaseConfig,
+    billing: Option<Arc<billing::Billing>>,
     cookie_key: Zeroizing<[u8; 32]>,
 }
 
@@ -69,6 +71,7 @@ impl Config {
         ensure!(database.key != cookie_key, "the cloud database and cookie keys must be different");
         let callback = parse_callback(&required("KRNL_CLOUD_CALLBACK_URL")?)?;
         let logout_return = parse_logout_return(&required("KRNL_CLOUD_LOGOUT_RETURN_URL")?, &callback)?;
+        let billing = billing::Billing::read(&get, &callback)?;
         let gateway = gateway::Config::new(
             required("KRNL_CLOUD_BASE_DOMAIN")?,
             &callback,
@@ -90,6 +93,7 @@ impl Config {
                 required("KRNL_CLOUD_WORKOS_ISSUER")?,
             )?,
             database,
+            billing,
             cookie_key,
         })
     }
@@ -160,6 +164,7 @@ type RefreshLocks = Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>;
 
 struct Dashboard {
     db: ControlDb,
+    billing: Option<Arc<billing::Billing>>,
     gateway: gateway::Gateway,
     auth: DashboardAuth,
     callback: Url,
@@ -176,8 +181,13 @@ impl Dashboard {
     fn new(config: Config) -> Result<Self> {
         let derive = |purpose: &str| Zeroizing::new(keyed_hash(&config.cookie_key, purpose.as_bytes()));
         let refresh_key = derive("krnl-cloud refresh/v1");
+        let db = config.database.open()?;
+        if let Some(billing) = &config.billing {
+            billing.pin_environment(&db)?;
+        }
         Ok(Self {
-            db: config.database.open()?,
+            db,
+            billing: config.billing,
             gateway: gateway::Gateway::new(config.gateway),
             origin: config.callback.origin().ascii_serialization(),
             callback: config.callback,
@@ -294,6 +304,15 @@ pub fn require_fresh_sign_in(authenticated_at: Option<i64>, now: i64, max_age: D
 
 pub fn router(config: Config) -> Result<Router> {
     let state = Arc::new(Dashboard::new(config)?);
+    if let Some(billing) = &state.billing {
+        tokio::runtime::Handle::try_current()
+            .context("KRNL Cloud billing requires a Tokio runtime")?
+            .spawn(billing.clone().run(state.db.clone()));
+    }
+    Ok(dashboard_router(state))
+}
+
+fn dashboard_router(state: Arc<Dashboard>) -> Router {
     let dashboard = Router::new()
         .route("/", get(dashboard))
         .route("/invite", get(invite_landing))
@@ -307,9 +326,10 @@ pub fn router(config: Config) -> Result<Router> {
         .route("/workspaces/{id}/open", get(gateway::open_workspace).post(gateway::issue_handoff))
         .route("/workspace-open.js", get(gateway::open_script))
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .merge(billing::routes())
         .layer(middleware::from_fn_with_state(state.clone(), dashboard_boundary))
         .with_state(state.clone());
-    Ok(Router::new().fallback_service(dashboard).layer(middleware::from_fn_with_state(state, gateway::route_host)))
+    Router::new().fallback_service(dashboard).layer(middleware::from_fn_with_state(state, gateway::route_host))
 }
 
 async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, next: Next) -> Response {
@@ -326,10 +346,21 @@ async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, n
     let referrer =
         if matches!(req.uri().path(), "/signup" | "/login" | CALLBACK) { "no-referrer" } else { "same-origin" };
     // Chromium checks form-action again on the redirect from the sign-out form.
-    let csp = match req.uri().path() {
+    let path = req.uri().path();
+    let csp = match path {
         "/" => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://api.workos.com/user_management/sessions/logout",
         "/invite" => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; connect-src 'self'",
         _ => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    };
+    let service = match path {
+        "/" => Some("customer"),
+        path if path.starts_with("/workspaces/") && path.ends_with("/checkout") => Some("checkout"),
+        _ => None,
+    };
+    let csp = match (state.billing.as_ref(), service) {
+        (Some(billing), Some(service)) => HeaderValue::from_str(&format!("{csp}{}", billing.form_targets(service)))
+            .expect("billing form targets are validated origins"),
+        _ => HeaderValue::from_static(csp),
     };
     let mut res = if allowed { next.run(req).await } else { StatusCode::MISDIRECTED_REQUEST.into_response() };
     if res.status() == StatusCode::SERVICE_UNAVAILABLE && res.body().is_end_stream() {
@@ -339,7 +370,7 @@ async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, n
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static(referrer));
-    headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(csp));
+    headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(csp);
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     res
 }
@@ -705,13 +736,28 @@ async fn dashboard(
     for workspace in workspaces {
         let name = escape_html(&workspace.display_name);
         let slug = escape_html(workspace.slug.as_deref().unwrap_or_default());
+        let provisioning = workspace.billing_provision_pending;
         let status = match workspace.status.as_str() {
+            "active" if provisioning => "Provisioning queued",
             "pending_checkout" => "Pending checkout",
             "reservation_expired" => "Reservation expired",
             other => other,
         };
         let status = escape_html(status);
-        let action = gateway::open_link(&workspace);
+        let mut action = if provisioning { String::new() } else { gateway::open_link(&workspace) };
+        if state.billing.is_some() && workspace.checkout_available {
+            write!(action, r#" <a href="/workspaces/{}/checkout">Review checkout</a>"#, workspace.id)
+                .expect("writing to a string");
+        }
+        if state.billing.is_some() && workspace.billing_portal_available {
+            write!(
+                action,
+                r#"<form action="/workspaces/{}/billing-portal" method="post">
+<input type="hidden" name="csrf_token" value="{csrf}"><button type="submit">Manage billing</button></form>"#,
+                workspace.id
+            )
+            .expect("writing to a string");
+        }
         write!(list, r#"<li><a href="/workspaces/{}/status">{name}</a> {slug} · {status}{action}</li>"#, workspace.id)
             .expect("writing to a string");
     }
