@@ -1,7 +1,8 @@
 use krnl_core::id::new_id;
+use krnl_store::Order;
 
 use super::*;
-use crate::functions::{fields, now_ms, world::World};
+use crate::functions::{fields, world::World};
 
 #[test]
 fn import_skips_whole_rows_and_leaves_existing_notices_alone() {
@@ -57,7 +58,7 @@ fn import_skips_whole_rows_and_leaves_existing_notices_alone() {
             notices: vec![
                 row(existing.clone(), &w.me, json!({})),
                 row(imported.clone(), &w.me, json!({ "channelId": w.general, "readAt": 20.5 })),
-                row(snoozed.clone(), &w.me, json!({ "snoozedUntil": until })),
+                row(snoozed.clone(), &w.me, json!({ "snoozedUntil": until, "readAt": 20.5, "returnedAt": 12.5 })),
                 row(new_id(Table::Notifications), &w.me, json!({ "channelId": other_channel })),
                 row(new_id(Table::Notifications), &w.me, json!({ "issueIds": [new_id(Table::Issues)] })),
                 row(new_id(Table::Notifications), &w.me, json!({ "actorId": broken_actor })),
@@ -72,7 +73,6 @@ fn import_skips_whole_rows_and_leaves_existing_notices_alone() {
     let second = import(store, archive()).unwrap();
     assert_eq!((second.imported, second.already_present), (0, 3));
 
-    crate::scheduler::run_due(&w.app, now_ms()).unwrap();
     store
         .read(|r| {
             let get = |id| r.get(Table::Notifications, id).map(|n| n.unwrap());
@@ -81,6 +81,7 @@ fn import_skips_whole_rows_and_leaves_existing_notices_alone() {
             assert_eq!(get(&imported)?["readAt"], 20.5);
             let since_wake = get(&snoozed)?;
             assert_eq!(since_wake["returnedAt"], until);
+            assert_eq!(since_wake["readAt"], 20.5);
             assert!(!since_wake.contains_key("snoozedUntil"));
             Ok(())
         })
@@ -88,4 +89,68 @@ fn import_skips_whole_rows_and_leaves_existing_notices_alone() {
 
     store.write(|w| w.delete(Table::Notifications, &imported)).unwrap();
     assert_eq!(import(store, archive()).unwrap().imported, 0);
+}
+
+#[test]
+fn import_returns_expired_snoozes_and_batches_future_wakes() {
+    let w = World::new("import-inbox-snoozes");
+    let owner = w.ok(&w.owner, "users:me", json!({}))["_id"].as_str().unwrap().to_owned();
+    let email = "owner@example.test";
+    w.patch(Table::Users, &owner, json!({ "email": email }));
+    let expired = new_id(Table::Notifications);
+    let future: Vec<_> = (0..=BULK_LIMIT).map(|_| new_id(Table::Notifications)).collect();
+    let later = new_id(Table::Notifications);
+    let deadline = now_ms() + 86_400_000.0;
+    let later_deadline = deadline + 0.5;
+    let archive = || {
+        let notice = |id: &String, until| Notice {
+            id: id.clone(),
+            creation_time: 12.25,
+            doc: fields(json!({
+                "workspaceId": w.ws, "recipientId": w.me, "title": "Legacy", "kind": "mention",
+                "snoozedUntil": until,
+            })),
+        };
+        let mut notices = vec![notice(&expired, 1000.0), notice(&later, later_deadline)];
+        notices.extend(future.iter().map(|id| notice(id, deadline)));
+        Archive {
+            format: "krnl-os-inbox".into(),
+            version: 1,
+            workspace_id: w.ws.clone(),
+            members: vec![Member {
+                id: w.me.clone(),
+                kind: "human".into(),
+                user_id: Some(owner.clone()),
+                email: Some(email.into()),
+            }],
+            notices,
+        }
+    };
+
+    let store = &w.app.store;
+    let badge = || w.ok(&w.owner, "inbox:unreadCount", json!({ "workspaceId": w.ws }));
+    let check_jobs = || {
+        store
+            .read(|r| {
+                let jobs = r.scan(Table::ScheduledFunctions, &[("name", json!("inbox:wake"))], Order::Asc, None)?;
+                let jobs = crate::access::take(jobs, usize::MAX, |_| true);
+                assert_eq!(jobs.len(), 3);
+                assert!(jobs.iter().all(|job| job["state"]["kind"] == "pending"));
+                let has_job =
+                    |until, ids| jobs.iter().any(|job| job["scheduledTime"] == until && job["args"][0]["ids"] == ids);
+                assert!(has_job(deadline, json!(&future[..BULK_LIMIT])));
+                assert!(has_job(deadline, json!(&future[BULK_LIMIT..])));
+                assert!(has_job(later_deadline, json!([&later])));
+                assert_eq!(r.get(Table::Notifications, &future[0])?.unwrap()["snoozedUntil"], deadline);
+                Ok(())
+            })
+            .unwrap();
+    };
+    assert_eq!(badge(), 0);
+    assert_eq!(import(store, archive()).unwrap().imported, future.len() + 2);
+    assert_eq!(badge(), 1);
+    check_jobs();
+    assert_eq!(import(store, archive()).unwrap().imported, 0);
+    check_jobs();
+    assert_eq!(badge(), 1);
 }

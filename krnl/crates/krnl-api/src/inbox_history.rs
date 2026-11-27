@@ -1,7 +1,7 @@
 //! Move private inbox history into a workspace that has already moved from the legacy app.
 //! The workspace import keeps row IDs. Rebinding a sign-in keeps the user and membership IDs too.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -12,6 +12,8 @@ use krnl_core::{id::is_id_of, Table};
 use krnl_store::{Doc, Read, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::functions::{inbox::BULK_LIMIT, now_ms};
 
 const TARGETS: &[(&str, Table)] = &[
     ("issueId", Table::Issues),
@@ -163,7 +165,9 @@ fn import(store: &Store, archive: Archive) -> Result<Report> {
             ensure!(people.insert(m.id, row).is_none(), "duplicate member in inbox archive");
         }
         let mut report = Report { exported: archive.notices.len(), ..Default::default() };
-        for n in archive.notices {
+        let now = now_ms();
+        let mut wakes = BTreeMap::<u64, Vec<String>>::new();
+        for mut n in archive.notices {
             if w.moved_in_already(&n.id)? || w.get(Table::Notifications, &n.id)?.is_some() {
                 report.already_present += 1;
                 continue;
@@ -185,12 +189,23 @@ fn import(store: &Store, archive: Archive) -> Result<Report> {
                 report.missing_target += 1;
                 continue;
             }
-            let until = n.doc.get("snoozedUntil").and_then(Value::as_f64);
-            w.insert_moved(Table::Notifications, &n.id, n.creation_time, n.doc)?;
-            if let Some(until) = until {
-                crate::scheduler::run_at(w, until, "inbox:wake", json!({ "ids": [n.id] }))?;
+            if let Some(deadline) = n.doc.get("snoozedUntil").cloned() {
+                let until = deadline.as_f64().expect("validated snooze deadline");
+                if until <= now {
+                    // Match inbox:wake and keep the original deadline and read state.
+                    n.doc.remove("snoozedUntil");
+                    n.doc.insert("returnedAt".into(), deadline);
+                } else {
+                    wakes.entry(until.to_bits()).or_default().push(n.id.clone());
+                }
             }
+            w.insert_moved(Table::Notifications, &n.id, n.creation_time, n.doc)?;
             report.imported += 1;
+        }
+        for (deadline, ids) in wakes {
+            for batch in ids.chunks(BULK_LIMIT) {
+                crate::scheduler::run_at(w, f64::from_bits(deadline), "inbox:wake", json!({ "ids": batch }))?;
+            }
         }
         Ok(report)
     })
