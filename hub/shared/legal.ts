@@ -1,6 +1,6 @@
 // The legal and trust pages (KOB-16), and which version of the Terms a person must have accepted.
 
-/** Off until Rohit approves the text and fills in its [confirm: …] facts. While off, production has no
+/** Controls whether the pages and Terms acceptance are live in production. While off, production has no
  *  pages, no footer links and no Terms to accept; local development and verification show the pages. */
 export const LEGAL_LIVE = false;
 
