@@ -29,10 +29,7 @@ impl Transport for Https {
             request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
         let mut response = request.send().await.map_err(|_| Error::Uncertain)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(if status.is_server_error() { Error::Uncertain } else { Error::Http(status.as_u16()) });
-        }
+        check_status(response.status())?;
         let mut body = Zeroizing::new(Vec::new());
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Uncertain)? {
             if body.len() + chunk.len() > MAX_BODY {
@@ -41,6 +38,16 @@ impl Transport for Https {
             body.extend_from_slice(&chunk);
         }
         Ok(body)
+    }
+}
+
+pub(super) fn check_status(status: reqwest::StatusCode) -> Result<()> {
+    if status.is_success() {
+        Ok(())
+    } else if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        Err(Error::Uncertain)
+    } else {
+        Err(Error::Http(status.as_u16()))
     }
 }
 

@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use reqwest::Method;
+use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use super::http::Http;
 use super::r2::Allocation;
 use super::secrets::{KeyEscrow, WorkspaceSecrets};
-use super::{ensure, one, recorded_id, required, resource_name, CreationJournal, Error, Resource, Result};
+use super::{ensure, one, recorded_id, required, resource_name, Creation, CreationJournal, Error, Resource, Result};
 
 const BASE: &str = "https://api.machines.dev/v1";
 const REGION: &str = "sin";
@@ -71,9 +71,19 @@ impl MachineState {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum WorkosIdentity<'a> {
+    Solo(&'a str),
+    Team(&'a str),
+}
+
 pub struct MachineSettings<'a> {
     /// The canonical workspace hostname chosen by the worker.
     pub host: &'a str,
+    pub identity: WorkosIdentity<'a>,
+    pub workos_issuer: &'a str,
+    pub workos_jwks_url: &'a str,
+    pub workos_allowed_origin: &'a str,
     /// Set only for a recorded new workspace.
     pub initialise: bool,
 }
@@ -83,10 +93,16 @@ pub trait Fly: Send + Sync {
     async fn ensure_app(&self, workspace: Uuid) -> Result<App>;
     async fn ensure_flycast(&self, workspace: Uuid) -> Result<Ipv6Addr>;
     async fn ensure_volume(&self, workspace: Uuid) -> Result<Volume>;
-    async fn stage_secrets(&self, workspace: Uuid, escrow: &dyn KeyEscrow, storage: Option<&Allocation>) -> Result<()>;
+    async fn stage_secrets(
+        &self,
+        workspace: Uuid,
+        settings: MachineSettings<'_>,
+        escrow: &dyn KeyEscrow,
+        storage: &Allocation,
+    ) -> Result<()>;
     async fn ensure_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
     async fn update_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
-    async fn start_machine(&self, workspace: Uuid) -> Result<()>;
+    async fn start_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()>;
     async fn stop_machine(&self, workspace: Uuid) -> Result<()>;
     async fn wait_for_machine(&self, workspace: Uuid, state: MachineState) -> Result<()>;
     async fn list_apps(&self, workspace: Uuid) -> Result<Vec<App>>;
@@ -247,30 +263,39 @@ impl Client {
     }
 
     async fn find_machine(&self, app: &App, workspace: Uuid, volume: &Volume) -> Result<Option<Machine>> {
-        let machines = self.machines(app).await?;
-        let machine = one(machines, |machine: &Machine| {
-            machine.name == app.name
-                && machine.region == REGION
-                && machine.config["metadata"]["krnl_workspace_id"] == workspace.to_string()
-                && machine.config["mounts"].as_array().is_some_and(|mounts| {
-                    mounts.len() == 1 && mounts[0]["volume"] == volume.id && mounts[0]["path"] == "/data"
-                })
-                && volume.attached_machine_id.as_ref().is_none_or(|id| id == &machine.id)
-        })?;
-        Ok(machine)
+        one(self.machines(app).await?, |machine| bound_machine(machine, app, workspace, volume))
     }
 
-    async fn machine(&self, app: &App, workspace: Uuid) -> Result<Machine> {
+    async fn machine(&self, app: &App, workspace: Uuid) -> Result<(Machine, Volume)> {
         let volume = self.volume(app, workspace).await?;
-        self.check_record(workspace, Resource::Machine, self.find_machine(app, workspace, &volume).await?, |m| &m.id)
+        let machine = self
+            .check_record(workspace, Resource::Machine, self.find_machine(app, workspace, &volume).await?, |m| &m.id)
             .await?
-            .ok_or(Error::OperatorReview("recorded Fly machine is missing"))
+            .ok_or(Error::OperatorReview("recorded Fly machine is missing"))?;
+        Ok((machine, volume))
     }
 
     fn machine_config(&self, workspace: Uuid, volume: &Volume, settings: &MachineSettings<'_>) -> Result<Value> {
         if !settings.host.contains('.') || !settings.host.split('.').all(label) {
             return Err(Error::Config("workspace hostname"));
         }
+        let (identity_key, identity) = match settings.identity {
+            WorkosIdentity::Solo(subject) => ("KRNL_WORKOS_SUBJECT", subject),
+            WorkosIdentity::Team(org_id) => ("KRNL_WORKOS_ORG_ID", org_id),
+        };
+        if identity.trim().is_empty() || identity.trim() != identity {
+            return Err(Error::Config(identity_key));
+        }
+        if settings.workos_issuer.trim().is_empty() || settings.workos_issuer.trim() != settings.workos_issuer {
+            return Err(Error::Config("KRNL_WORKOS_ISSUER"));
+        }
+        if !Url::parse(settings.workos_jwks_url).is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some()) {
+            return Err(Error::Config("KRNL_WORKOS_JWKS_URL"));
+        }
+        let workos_origin = krnl_api::remote_auth::parse_allowed_origin(settings.workos_allowed_origin)
+            .ok()
+            .filter(|origin| origin.starts_with("https://"))
+            .ok_or(Error::Config("KRNL_WORKOS_ALLOWED_ORIGIN"))?;
         let mut config = json!({
             "image": self.image,
             "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 512},
@@ -281,8 +306,14 @@ impl Client {
                 "KRNL_LISTEN": "0.0.0.0:8080",
                 "KRNL_PUBLIC_ORIGIN": format!("https://{}", settings.host),
                 "KRNL_ALLOWED_HOSTS": settings.host,
+                "KRNL_AUTH_MODE": "workos",
+                "KRNL_WORKOS_ISSUER": settings.workos_issuer,
+                "KRNL_WORKOS_JWKS_URL": settings.workos_jwks_url,
+                "KRNL_WORKOS_ALLOWED_ORIGIN": workos_origin,
                 "KRNL_BLOB_BACKEND": "s3",
                 "KRNL_S3_REGION": "auto",
+                "KRNL_S3_PREFIX": format!("workspaces/{workspace}"),
+                "KRNL_BACKUP_INTERVAL_SECS": "3600",
             },
             "services": [{
                 "protocol": "tcp", "internal_port": 8080,
@@ -290,6 +321,7 @@ impl Client {
                 "autostart": false, "autostop": "off",
             }],
         });
+        config["env"][identity_key] = json!(identity);
         if settings.initialise {
             config["env"]["KRNL_INIT"] = json!("1");
         }
@@ -338,7 +370,7 @@ impl Fly for Client {
                         }),
                     )
                     .await?;
-                Ok(Some(reply.id))
+                Ok(reply.id)
             },
         )
         .await
@@ -368,7 +400,7 @@ impl Fly for Client {
                         }),
                     )
                     .await?;
-                Ok(Some(response.ip.to_string()))
+                Ok(response.ip.to_string())
             },
         )
         .await?;
@@ -397,15 +429,21 @@ impl Fly for Client {
                         }),
                     )
                     .await?;
-                Ok(Some(response.id))
+                Ok(response.id)
             },
         )
         .await
     }
 
-    async fn stage_secrets(&self, workspace: Uuid, escrow: &dyn KeyEscrow, storage: Option<&Allocation>) -> Result<()> {
+    async fn stage_secrets(
+        &self,
+        workspace: Uuid,
+        settings: MachineSettings<'_>,
+        escrow: &dyn KeyEscrow,
+        storage: &Allocation,
+    ) -> Result<()> {
         let app = self.app(workspace).await?;
-        if storage.is_some_and(|allocation| allocation.workspace() != workspace) {
+        if storage.workspace() != workspace {
             return Err(Error::OperatorReview("R2 credentials belong to another workspace"));
         }
         let secrets =
@@ -414,23 +452,31 @@ impl Fly for Client {
         if *secrets.db_key() == [0; 32] || secrets.admin_token().is_empty() || *db_key == secrets.admin_token() {
             return Err(Error::Escrow);
         }
-        let mut values = std::collections::BTreeMap::from([
+        let values = std::collections::BTreeMap::from([
             ("KRNL_DB_KEY_HEX", db_key.as_str()),
             ("KRNL_ADMIN_TOKEN", secrets.admin_token()),
+            ("KRNL_S3_BUCKET", storage.bucket()),
+            ("KRNL_S3_ENDPOINT", storage.endpoint()),
+            ("KRNL_S3_ACCESS_KEY_ID", storage.credentials().access_key_id()),
+            ("KRNL_S3_SECRET_ACCESS_KEY", storage.credentials().secret_access_key()),
         ]);
-        let prefix = format!("workspaces/{workspace}");
-        if let Some(storage) = storage {
-            values.extend([
-                ("KRNL_S3_BUCKET", storage.bucket()),
-                ("KRNL_S3_ENDPOINT", storage.endpoint()),
-                ("KRNL_S3_PREFIX", &prefix),
-                ("KRNL_S3_ACCESS_KEY_ID", storage.credentials().access_key_id()),
-                ("KRNL_S3_SECRET_ACCESS_KEY", storage.credentials().secret_access_key()),
-            ]);
-        }
         #[derive(serde::Serialize)]
         struct Body<'a> {
             values: std::collections::BTreeMap<&'a str, &'a str>,
+        }
+        let machines = self.machines(&app).await?;
+        let recorded = self.journal.read(workspace, Resource::Machine).await?;
+        match (machines.as_slice(), recorded.as_ref()) {
+            ([], None) => {}
+            ([], Some(Creation::Rejected(status))) if *status != 409 => {}
+            ([machine], Some(Creation::Recorded(id))) if machine.id == *id => {
+                let volume = self.volume(&app, workspace).await?;
+                if !bound_machine(machine, &app, workspace, &volume) {
+                    return Err(Error::OperatorReview("unexpected machine binding for Fly secret staging"));
+                }
+                verify_config(machine, &self.machine_config(workspace, &volume, &settings)?)?;
+            }
+            _ => return Err(Error::OperatorReview("unexpected machine inventory for Fly secret staging")),
         }
         let body = serde_json::to_vec(&Body { values }).map_err(|_| Error::Uncertain)?;
         tracing::info!(%workspace, "Staging escrowed workspace secrets");
@@ -449,9 +495,7 @@ impl Fly for Client {
             || async {
                 let machine = self.find_machine(&app, workspace, &volume).await?;
                 if let Some(machine) = &machine {
-                    if !matches_config(&machine.config, &config) {
-                        return Err(Error::OperatorReview("unexpected Fly machine configuration"));
-                    }
+                    verify_config(machine, &config)?;
                 }
                 Ok(machine)
             },
@@ -468,7 +512,7 @@ impl Fly for Client {
                         }),
                     )
                     .await?;
-                Ok(Some(response.id))
+                Ok(response.id)
             },
         )
         .await?;
@@ -480,8 +524,7 @@ impl Fly for Client {
             return Err(Error::OperatorReview("cannot initialise an existing Fly machine"));
         }
         let app = self.app(workspace).await?;
-        let volume = self.volume(&app, workspace).await?;
-        let before = self.machine(&app, workspace).await?;
+        let (before, volume) = self.machine(&app, workspace).await?;
         let config = self.machine_config(workspace, &volume, &settings)?;
         let machine: Machine = self
             .http
@@ -492,15 +535,17 @@ impl Fly for Client {
                 }),
             )
             .await?;
-        if machine.id != before.id || !matches_config(&machine.config, &config) {
+        if machine.id != before.id || !bound_machine(&machine, &app, workspace, &volume) {
             return Err(Error::OperatorReview("Fly did not update the recorded machine"));
         }
+        verify_config(&machine, &config)?;
         Ok(machine)
     }
 
-    async fn start_machine(&self, workspace: Uuid) -> Result<()> {
+    async fn start_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()> {
         let app = self.app(workspace).await?;
-        let machine = self.machine(&app, workspace).await?;
+        let (machine, volume) = self.machine(&app, workspace).await?;
+        verify_config(&machine, &self.machine_config(workspace, &volume, &settings)?)?;
         self.verify_private_ingress(&app, workspace).await?;
         if machine.state == "started" {
             return Ok(());
@@ -510,7 +555,7 @@ impl Fly for Client {
 
     async fn stop_machine(&self, workspace: Uuid) -> Result<()> {
         let app = self.app(workspace).await?;
-        let machine = self.machine(&app, workspace).await?;
+        let (machine, _) = self.machine(&app, workspace).await?;
         if machine.state == "stopped" {
             return Ok(());
         }
@@ -590,7 +635,7 @@ impl Fly for Client {
         if self.machines(&app).await?.is_empty() {
             return Ok(());
         }
-        let machine = self.machine(&app, workspace).await?;
+        let (machine, _) = self.machine(&app, workspace).await?;
         self.http.command(Method::DELETE, &["apps", &app.name, "machines", &machine.id], &[], None).await
     }
 
@@ -618,27 +663,42 @@ impl Fly for Client {
     }
 }
 
-fn matches_config(actual: &Value, expected: &Value) -> bool {
-    let image_digest = |config: &Value| {
-        config["image"].as_str().and_then(|image| image.rsplit_once('@')).map(|(_, digest)| digest.to_owned())
-    };
-    let ports = &actual["services"][0]["ports"];
-    image_digest(actual) == image_digest(expected)
-        && actual["mounts"].as_array().is_some_and(|mounts| mounts.len() == 1)
-        && actual["mounts"][0]["volume"] == expected["mounts"][0]["volume"]
-        && actual["mounts"][0]["path"] == "/data"
-        && actual["guest"]["cpu_kind"] == "shared"
-        && actual["guest"]["cpus"] == 1
-        && actual["guest"]["memory_mb"] == 512
-        && actual["metadata"]["krnl_workspace_id"] == expected["metadata"]["krnl_workspace_id"]
-        && actual["env"] == expected["env"]
-        && actual["services"].as_array().is_some_and(|services| services.len() == 1)
-        && actual["services"][0]["internal_port"] == 8080
-        && actual["services"][0]["protocol"] == "tcp"
-        && actual["services"][0]["autostart"] == false
-        && (actual["services"][0]["autostop"] == false || actual["services"][0]["autostop"] == "off")
-        && ports.as_array().is_some_and(|ports| ports.len() == 1)
-        && ports[0]["port"] == 80
-        && ports[0]["handlers"] == json!(["http"])
-        && ports[0]["force_https"].as_bool() != Some(true)
+fn bound_machine(machine: &Machine, app: &App, workspace: Uuid, volume: &Volume) -> bool {
+    machine.name == app.name
+        && machine.region == REGION
+        && machine.config["metadata"]["krnl_workspace_id"] == workspace.to_string()
+        && machine.config["mounts"]
+            .as_array()
+            .is_some_and(|mounts| mounts.len() == 1 && mounts[0]["volume"] == volume.id && mounts[0]["path"] == "/data")
+        && volume.attached_machine_id.as_ref().is_none_or(|id| id == &machine.id)
+}
+
+fn verify_config(machine: &Machine, expected: &Value) -> Result<()> {
+    let actual = &machine.config;
+    let digest = actual["image"].as_str().and_then(|image| image.rsplit_once('@')).map(|(_, digest)| digest);
+    let expected_digest = expected["image"].as_str().and_then(|image| image.rsplit_once('@')).map(|(_, digest)| digest);
+
+    let mut services = actual["services"].clone();
+    if services[0]["autostop"] == false {
+        services[0]["autostop"] = json!("off");
+    }
+    if let Some(port) = services.pointer_mut("/0/ports/0").and_then(Value::as_object_mut) {
+        port.entry("force_https").or_insert(json!(false));
+    }
+
+    let no_overrides = ["containers", "processes", "container", "entrypoint", "cmd", "exec", "files", "statics"]
+        .iter()
+        .all(|key| actual[key].is_null() || actual[key].as_array().is_some_and(Vec::is_empty))
+        && (actual["init"].is_null() || actual["init"].as_object().is_some_and(serde_json::Map::is_empty));
+    if digest != expected_digest
+        || actual["guest"] != expected["guest"]
+        || actual["mounts"] != expected["mounts"]
+        || actual["env"] != expected["env"]
+        || services != expected["services"]
+        || !no_overrides
+        || !matches!(machine.state.as_str(), "created" | "stopped" | "started")
+    {
+        return Err(Error::OperatorReview("unexpected Fly machine configuration or state"));
+    }
+    Ok(())
 }

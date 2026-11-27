@@ -44,6 +44,7 @@ pub enum Resource {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Creation {
     Pending,
+    Rejected(u16),
     Recorded(String),
 }
 
@@ -53,10 +54,14 @@ pub enum Creation {
 pub trait CreationJournal: Send + Sync {
     async fn read(&self, workspace: Uuid, resource: Resource) -> Result<Option<Creation>>;
 
-    /// Atomically write Pending only if no row exists. Return true only after commit.
+    /// Atomically write Pending if no row exists or the last create was rejected without a collision.
+    /// The caller must first check for an empty inventory. Return true only after commit.
     async fn claim(&self, workspace: Uuid, resource: Resource) -> Result<bool>;
 
-    /// Replace Pending with the observed ID, or keep the same ID on replay.
+    /// Atomically replace Pending with a definitive HTTP rejection.
+    async fn reject(&self, workspace: Uuid, resource: Resource, status: u16) -> Result<()>;
+
+    /// Replace Pending with an ID proved by the create response, or keep the same ID on replay.
     /// Reject a missing claim or a different recorded ID.
     async fn record(&self, workspace: Uuid, resource: Resource, id: &str) -> Result<()>;
 }
@@ -96,39 +101,54 @@ where
     Find: Fn() -> Observe,
     Observe: Future<Output = Result<Option<T>>>,
     Create: FnOnce() -> Submit,
-    Submit: Future<Output = Result<Option<String>>>,
+    Submit: Future<Output = Result<String>>,
 {
     let state = journal.read(workspace, resource).await?;
+    if matches!(state, Some(Creation::Rejected(409))) {
+        return Err(Error::OperatorReview("provider create collided with an existing resource"));
+    }
     let existing = find().await?;
-    let (item, observed_id) = match (state.as_ref(), existing) {
-        (Some(_), Some(item)) => (item, recorded_id(state.as_ref()).map(str::to_owned)),
-        (None, Some(_)) => return Err(Error::OperatorReview("provider resource has no creation claim")),
-        (Some(_), None) => return Err(Error::OperatorReview("claimed provider resource is missing")),
-        (None, None) => {
-            if !journal.claim(workspace, resource).await? {
-                return Err(Error::OperatorReview("provider create already claimed"));
+    match (state, existing) {
+        (Some(Creation::Recorded(expected)), item) => return verify_id(item, &expected, id),
+        (Some(Creation::Pending), item) => return Err(unproved_create(item.is_some())),
+        (_, Some(_)) => return Err(Error::OperatorReview("provider resource has no proved creation")),
+        (_, None) => {}
+    }
+
+    if !journal.claim(workspace, resource).await? {
+        return Err(Error::OperatorReview("provider create already claimed"));
+    }
+    tracing::info!(%workspace, ?resource, "Submitting provider create");
+    let created = match create().await {
+        Ok(id) if !id.is_empty() => id,
+        Ok(_) | Err(Error::Uncertain) => return Err(unproved_create(find().await?.is_some())),
+        Err(Error::Http(status @ 400..=499)) => {
+            journal.reject(workspace, resource, status).await?;
+            if status == 409 {
+                return Err(Error::OperatorReview("provider create collided with an existing resource"));
             }
-            tracing::info!(%workspace, ?resource, "Submitting provider create");
-            let created = match create().await {
-                Ok(id) => id,
-                Err(Error::Uncertain | Error::Http(409)) => None,
-                Err(error) => return Err(error),
-            };
-            if let Some(id) = &created {
-                if id.is_empty() {
-                    return Err(Error::OperatorReview("provider returned an empty resource ID"));
-                }
-                journal.record(workspace, resource, id).await?;
-            }
-            let item = find().await?.ok_or(Error::OperatorReview("claimed provider resource is missing"))?;
-            (item, created)
+            return Err(Error::Http(status));
         }
+        Err(error) => return Err(error),
     };
-    if id(&item).is_empty() || observed_id.is_some_and(|expected| expected != id(&item)) {
+    journal.record(workspace, resource, &created).await?;
+    verify_id(find().await?, &created, id)
+}
+
+fn verify_id<T>(item: Option<T>, expected: &str, id: impl FnOnce(&T) -> &str) -> Result<T> {
+    let item = item.ok_or(Error::OperatorReview("recorded provider resource is missing"))?;
+    if expected.is_empty() || id(&item) != expected {
         return Err(Error::OperatorReview("provider resource ID differs from the recorded ID"));
     }
-    journal.record(workspace, resource, id(&item)).await?;
     Ok(item)
+}
+
+fn unproved_create(found: bool) -> Error {
+    Error::OperatorReview(if found {
+        "provider resource exists but its creation is unproved"
+    } else {
+        "provider create is unresolved and the resource is missing"
+    })
 }
 
 #[cfg(test)]

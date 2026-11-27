@@ -9,13 +9,14 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::http::Http;
-use super::{ensure, one, recorded_id, required, resource_name, CreationJournal, Error, Resource, Result};
+use super::{ensure, one, recorded_id, required, resource_name, Creation, CreationJournal, Error, Resource, Result};
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 const ACCOUNT_ENV: &str = "KRNL_CLOUD_CLOUDFLARE_ACCOUNT_ID";
 const TOKEN_ENV: &str = "KRNL_CLOUD_CLOUDFLARE_TOKEN";
 const BUCKET_SCOPE: &str = "com.cloudflare.edge.r2.bucket";
 const ITEM_WRITE: &str = "Workers R2 Storage Bucket Item Write";
+const TOKEN_PAGE_SIZE: usize = 50;
 
 pub struct Credentials {
     access_key_id: String,
@@ -77,6 +78,7 @@ pub struct Bucket {
 pub struct BucketListing {
     pub name: String,
     jurisdiction: Option<String>,
+    creation_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +142,7 @@ impl<T> Envelope<T> {
 
 #[derive(Deserialize)]
 struct PageInfo {
+    count: Option<usize>,
     cursor: Option<String>,
     page: Option<usize>,
     per_page: Option<usize>,
@@ -258,6 +261,18 @@ impl Client {
         Ok(Some(detail))
     }
 
+    async fn confirm_token_absent(&self, id: &str) -> Result<()> {
+        if !hex_id(id) {
+            return Err(Error::OperatorReview("invalid recorded R2 token ID"));
+        }
+        let response: Result<Envelope<Token>> = self.http.get(&["accounts", &self.account, "tokens", id], &[]).await;
+        match response {
+            Err(Error::Http(404)) => Ok(()),
+            Ok(_) => Err(Error::OperatorReview("could not confirm revocation of the recorded R2 token")),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn delete(&self, path: &[&str]) -> Result<()> {
         let response: Option<Envelope<Value>> = self.http.delete_json(path).await?;
         if response.is_some_and(|response| !response.success) {
@@ -282,13 +297,29 @@ impl R2 for Client {
             |bucket: &Bucket| &bucket.id,
             || self.find_bucket(workspace),
             || async {
-                let result: Envelope<Value> =
+                let result: Envelope<BucketListing> =
                     self.http.post(&["accounts", &self.account, "r2", "buckets"], json!({"name": name})).await?;
-                if result.result()?["name"] != name {
+                let created = result.result()?;
+                let date = created.creation_date.filter(|date| date.parse::<jiff::Timestamp>().is_ok());
+                if created.name != name || date.is_none() {
                     return Err(Error::Uncertain);
                 }
-                // The create response does not carry the bucket ID.
-                Ok(None)
+                // The create reply lacks an ID. Read the private ID, then confirm its creation timestamp.
+                let after_create = |error| match error {
+                    Error::Http(_) => Error::Uncertain,
+                    error => error,
+                };
+                let id = self.private_bucket_id(&name).await.map_err(after_create)?;
+                let observed: Envelope<BucketListing> = self
+                    .http
+                    .get(&["accounts", &self.account, "r2", "buckets", &name], &[])
+                    .await
+                    .map_err(after_create)?;
+                let observed = observed.result()?;
+                if observed.name != name || observed.creation_date != date {
+                    return Err(Error::OperatorReview("R2 bucket does not match the successful create reply"));
+                }
+                Ok(id)
             },
         )
         .await
@@ -307,6 +338,7 @@ impl R2 for Client {
                 #[derive(Deserialize)]
                 struct Created {
                     id: String,
+                    #[serde(default)]
                     value: String,
                 }
                 let entry = self.bucket_resource(workspace);
@@ -321,13 +353,18 @@ impl R2 for Client {
                 let reply: Envelope<Created> = self.http.post(&["accounts", &self.account, "tokens"], body).await?;
                 let Created { id, value } = reply.result()?;
                 let value = Zeroizing::new(value);
-                if !hex_id(&id) || value.is_empty() {
+                if !hex_id(&id) {
                     return Err(Error::Uncertain);
+                }
+                // Keep the ID for revocation even if escrow fails or the one-time value is missing.
+                self.journal.record(workspace, Resource::BucketToken, &id).await?;
+                if value.is_empty() {
+                    return Err(Error::OperatorReview("R2 token reply has no one-time secret"));
                 }
                 let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(value.as_bytes())));
                 let credentials = Credentials::from_escrow(id.clone(), Zeroizing::new(hex::encode(hash.as_slice())));
                 escrow.store(workspace, &credentials).await.map_err(|_| Error::Escrow)?;
-                Ok(Some(id))
+                Ok(id)
             },
         )
         .await?;
@@ -371,21 +408,35 @@ impl R2 for Client {
     async fn list_tokens(&self, workspace: Uuid) -> Result<Vec<Token>> {
         let name = resource_name(workspace);
         let scope = self.bucket_resource(workspace);
-        let mut page = 1usize;
         let mut tokens = Vec::new();
         let mut seen = HashSet::new();
+        let mut total = None;
+        let per_page = TOKEN_PAGE_SIZE.to_string();
+        let mut page = 1usize;
         loop {
             let result: Envelope<Vec<Token>> = self
                 .http
-                .get(&["accounts", &self.account, "tokens"], &[("page", &page.to_string()), ("per_page", "100")])
+                .get(&["accounts", &self.account, "tokens"], &[("page", &page.to_string()), ("per_page", &per_page)])
                 .await?;
-            let next =
-                result.result_info.as_ref().and_then(|info| Some((info.page?, info.per_page?, info.total_count?)));
+            let info = result.result_info.as_ref();
+            let at = info.and_then(|info| info.page);
+            let size = info.and_then(|info| info.per_page);
+            let count = info.and_then(|info| info.count);
+            if let Some(reported) = info.and_then(|info| info.total_count) {
+                if total.replace(reported).is_some_and(|previous| previous != reported) {
+                    return Err(Error::Uncertain);
+                }
+            }
             let list = result.result()?;
-            if list.iter().any(|token| !seen.insert(token.id.clone())) {
+            let page_len = list.len();
+            if at.is_some_and(|at| at != page)
+                || size.is_some_and(|size| size != TOKEN_PAGE_SIZE)
+                || count.is_some_and(|count| count != page_len)
+                || page_len > TOKEN_PAGE_SIZE
+                || list.iter().any(|token| !hex_id(&token.id) || !seen.insert(token.id.clone()))
+            {
                 return Err(Error::Uncertain);
             }
-            let page_len = list.len();
             tokens.extend(list.into_iter().filter(|token| {
                 token.name == name
                     || token
@@ -393,30 +444,30 @@ impl R2 for Client {
                         .as_ref()
                         .is_some_and(|policies| policies.iter().any(|policy| policy.resources.contains_key(&scope)))
             }));
-            match next {
-                Some((at, size, total)) if at == page && size > 0 => {
-                    if page.saturating_mul(size) >= total {
-                        return Ok(tokens);
-                    }
-                }
-                None if page_len < 100 => return Ok(tokens),
-                _ => return Err(Error::Uncertain),
+            match total {
+                Some(total) if seen.len() == total => return Ok(tokens),
+                Some(total) if seen.len() > total || page_len < TOKEN_PAGE_SIZE => return Err(Error::Uncertain),
+                None if page_len < TOKEN_PAGE_SIZE => return Ok(tokens),
+                _ => page += 1,
             }
-            page += 1;
         }
     }
 
     async fn delete_token(&self, workspace: Uuid) -> Result<()> {
-        let name = resource_name(workspace);
-        let Some(token) = one(self.list_tokens(workspace).await?, |token| token.name == name && hex_id(&token.id))?
-        else {
-            return Ok(());
-        };
         let recorded = self.journal.read(workspace, Resource::BucketToken).await?;
-        if recorded_id(recorded.as_ref()) != Some(&token.id) {
-            return Err(Error::OperatorReview("unexpected R2 token ID"));
+        if let Some(id) = recorded_id(recorded.as_ref()) {
+            if !hex_id(id) {
+                return Err(Error::OperatorReview("invalid recorded R2 token ID"));
+            }
+            match self.delete(&["accounts", &self.account, "tokens", id]).await {
+                Ok(()) | Err(Error::Uncertain) => return self.confirm_token_absent(id).await,
+                Err(error) => return Err(error),
+            }
         }
-        self.delete(&["accounts", &self.account, "tokens", &token.id]).await
+        if matches!(recorded, Some(Creation::Pending)) || !self.list_tokens(workspace).await?.is_empty() {
+            return Err(Error::OperatorReview("R2 token creation is unresolved or has an unexpected ID"));
+        }
+        Ok(())
     }
 
     async fn delete_bucket(&self, workspace: Uuid) -> Result<()> {
@@ -424,6 +475,11 @@ impl R2 for Client {
         let recorded = self.journal.read(workspace, Resource::Bucket).await?;
         if recorded_id(recorded.as_ref()) != Some(&bucket.id) {
             return Err(Error::OperatorReview("unexpected R2 bucket ID"));
+        }
+        match self.journal.read(workspace, Resource::BucketToken).await? {
+            Some(Creation::Recorded(id)) => self.confirm_token_absent(&id).await?,
+            Some(Creation::Pending) => return Err(Error::OperatorReview("R2 token creation is unresolved")),
+            _ => {}
         }
         if !self.list_tokens(workspace).await?.is_empty() {
             return Err(Error::OperatorReview("R2 bucket still has a workspace token"));

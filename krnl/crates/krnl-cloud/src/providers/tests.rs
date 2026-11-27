@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::fly::{self, Fly, MachineSettings, MachineState};
-use super::http::Transport;
+use super::fly::{self, Fly, MachineSettings, MachineState, WorkosIdentity};
+use super::http::{check_status, Transport};
 use super::r2::{self, CredentialEscrow, Credentials, R2};
 use super::secrets::{KeyEscrow, WorkspaceSecrets};
 use super::*;
@@ -17,6 +17,7 @@ const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PERMISSION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TOKEN_ID: &str = "cccccccccccccccccccccccccccccccc";
 const BUCKET_ID: &str = "dddddddddddddddddddddddddddddddd";
+const FOREIGN_BUCKET_ID: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const ADDRESS: &str = "fdaa:0:1::3";
 
 #[derive(Default)]
@@ -30,12 +31,20 @@ impl CreationJournal for Journal {
 
     async fn claim(&self, workspace: Uuid, resource: Resource) -> Result<bool> {
         let mut entries = self.0.lock().unwrap();
-        if let std::collections::hash_map::Entry::Vacant(entry) = entries.entry((workspace, resource)) {
-            entry.insert(Creation::Pending);
-            Ok(true)
-        } else {
-            Ok(false)
+        match entries.get(&(workspace, resource)) {
+            None => {}
+            Some(Creation::Rejected(status)) if *status != 409 => {}
+            _ => return Ok(false),
         }
+        entries.insert((workspace, resource), Creation::Pending);
+        Ok(true)
+    }
+
+    async fn reject(&self, workspace: Uuid, resource: Resource, status: u16) -> Result<()> {
+        let mut entries = self.0.lock().unwrap();
+        let entry = entries.get_mut(&(workspace, resource)).filter(|state| **state == Creation::Pending);
+        *entry.ok_or(Error::Journal)? = Creation::Rejected(status);
+        Ok(())
     }
 
     async fn record(&self, workspace: Uuid, resource: Resource, id: &str) -> Result<()> {
@@ -102,6 +111,10 @@ fn copy_keys(keys: &Credentials) -> Credentials {
 enum Fault {
     BeforeWrite,
     LostResponse,
+    LostHttpResponse(u16),
+    Rejected(u16),
+    RejectedWithForeignBucket(u16),
+    ReplacedBucket,
 }
 
 #[derive(Default)]
@@ -111,7 +124,11 @@ struct Cloud {
     faults: HashMap<Resource, Fault>,
     staged: Vec<Value>,
     public_bucket: bool,
+    foreign_bucket: bool,
     raw_r2_token: String,
+    bucket_lists: usize,
+    token_pages: Vec<Value>,
+    retain_deleted_token: bool,
 }
 
 impl Cloud {
@@ -122,13 +139,26 @@ impl Cloud {
     fn add(&mut self, resource: Resource, row: Value, answer: Value) -> Result<Value> {
         let fault = self.faults.remove(&resource);
         *self.creates.entry(resource).or_default() += 1;
-        if fault != Some(Fault::BeforeWrite) {
-            self.resources.entry(resource).or_default().push(row);
+        let mut row = row;
+        match fault {
+            Some(Fault::BeforeWrite) => return Err(Error::Uncertain),
+            Some(Fault::Rejected(status)) => {
+                check_status(reqwest::StatusCode::from_u16(status).unwrap())?;
+            }
+            Some(Fault::RejectedWithForeignBucket(_) | Fault::ReplacedBucket) => {
+                row["creation_date"] = json!("2025-01-01T00:00:00Z");
+                self.foreign_bucket = true;
+            }
+            _ => {}
         }
-        if fault.is_some() {
-            Err(Error::Uncertain)
-        } else {
-            Ok(answer)
+        self.resources.entry(resource).or_default().push(row);
+        match fault {
+            Some(Fault::LostResponse) => Err(Error::Uncertain),
+            Some(Fault::LostHttpResponse(status) | Fault::RejectedWithForeignBucket(status)) => {
+                check_status(reqwest::StatusCode::from_u16(status).unwrap())?;
+                Ok(answer)
+            }
+            _ => Ok(answer),
         }
     }
 
@@ -238,25 +268,38 @@ impl Cloud {
         Ok(response)
     }
 
-    fn r2(&mut self, method: Method, path: &[&str], body: Value) -> Result<Value> {
+    fn r2(&mut self, method: Method, path: &[&str], url: &Url, body: Value) -> Result<Value> {
         let name = resource_name(WORKSPACE);
         let response = match (method, path) {
-            (Method::GET, ["r2", "buckets"]) => json!({"buckets": self.rows(Resource::Bucket)}),
+            (Method::GET, ["r2", "buckets"]) => {
+                self.bucket_lists += 1;
+                json!({"buckets": self.rows(Resource::Bucket)})
+            }
             (Method::POST, ["r2", "buckets"]) => {
                 assert_eq!(body, json!({"name": name}));
                 let bucket = json!({"name": name, "jurisdiction": "default", "creation_date": "2026-11-28T12:01:02Z"});
                 return self.add(Resource::Bucket, bucket.clone(), envelope(bucket));
             }
+            (Method::GET, ["r2", "buckets", bucket]) if *bucket == name => {
+                self.rows(Resource::Bucket).pop().ok_or(Error::Http(404))?
+            }
             (Method::GET, ["r2", "buckets", bucket, "domains", "managed"]) if *bucket == name => {
-                json!({"bucketId": BUCKET_ID, "enabled": self.public_bucket})
+                let id = if self.foreign_bucket { FOREIGN_BUCKET_ID } else { BUCKET_ID };
+                json!({"bucketId": id, "enabled": self.public_bucket})
             }
             (Method::GET, ["r2", "buckets", bucket, "domains", "custom"]) if *bucket == name => json!({"domains": []}),
             (Method::GET, ["tokens", "permission_groups"]) => json!([{
                 "name": "Workers R2 Storage Bucket Item Write", "id": PERMISSION, "is_selectable": true,
                 "scopes": ["com.cloudflare.edge.r2.bucket"],
             }]),
+            (Method::GET, ["tokens"]) if !self.token_pages.is_empty() => {
+                let query: HashMap<_, _> = url.query_pairs().collect();
+                assert_eq!(query["per_page"], "50");
+                let page: usize = query["page"].parse().unwrap();
+                return Ok(self.token_pages.get(page - 1).cloned().unwrap_or_else(|| envelope(json!([]))));
+            }
             (Method::GET, ["tokens"]) => json!(self.rows(Resource::BucketToken)),
-            (Method::GET, ["tokens", TOKEN_ID]) => self.rows(Resource::BucketToken).pop().unwrap(),
+            (Method::GET, ["tokens", TOKEN_ID]) => self.rows(Resource::BucketToken).pop().ok_or(Error::Http(404))?,
             (Method::POST, ["tokens"]) => {
                 let scope = format!("com.cloudflare.edge.r2.bucket.{ACCOUNT}_default_{name}");
                 assert_eq!(
@@ -278,7 +321,9 @@ impl Cloud {
                 return self.add(Resource::BucketToken, record, envelope(answer));
             }
             (Method::DELETE, ["tokens", TOKEN_ID]) => {
-                self.resources.remove(&Resource::BucketToken);
+                if !self.retain_deleted_token {
+                    self.resources.remove(&Resource::BucketToken);
+                }
                 json!({"id": TOKEN_ID})
             }
             (Method::DELETE, ["r2", "buckets", bucket]) if *bucket == name => {
@@ -307,7 +352,7 @@ impl Transport for TestTransport {
         let response = match (url.host_str(), path.as_slice()) {
             (Some("api.machines.dev"), ["v1", tail @ ..]) => cloud.fly(method, tail, &url, body),
             (Some("api.cloudflare.com"), ["client", "v4", "accounts", ACCOUNT, tail @ ..]) => {
-                cloud.r2(method, tail, body)
+                cloud.r2(method, tail, &url, body)
             }
             _ => panic!("unexpected provider base URL"),
         }?;
@@ -351,7 +396,14 @@ impl Harness {
 }
 
 fn settings() -> MachineSettings<'static> {
-    MachineSettings { host: "workspace.krnlcloud.test", initialise: true }
+    MachineSettings {
+        host: "workspace.krnlcloud.test",
+        identity: WorkosIdentity::Solo("user_solo"),
+        workos_issuer: "https://auth.krnlcloud.test",
+        workos_jwks_url: "https://api.workos.test/sso/jwks/client",
+        workos_allowed_origin: "https://cloud.krnlcloud.test",
+        initialise: true,
+    }
 }
 
 fn review<T>(result: Result<T>) {
@@ -359,18 +411,15 @@ fn review<T>(result: Result<T>) {
 }
 
 #[tokio::test]
-async fn fly_creates_once_and_adopts_after_lost_responses() {
+async fn fly_creates_once_and_replays_recorded_resources() {
     let h = Harness::new();
-    for kind in [Resource::App, Resource::Flycast, Resource::Volume, Resource::Machine] {
-        h.fault(kind, Fault::LostResponse);
-    }
     let first = h.fly_resources().await;
     assert_eq!(h.fly_resources().await, first);
     for kind in [Resource::App, Resource::Flycast, Resource::Volume, Resource::Machine] {
         assert_eq!(h.creates(kind), 1);
     }
 
-    h.fly.start_machine(WORKSPACE).await.unwrap();
+    h.fly.start_machine(WORKSPACE, settings()).await.unwrap();
     h.fly.wait_for_machine(WORKSPACE, MachineState::Started).await.unwrap();
     h.fly.stop_machine(WORKSPACE).await.unwrap();
     h.fly.wait_for_machine(WORKSPACE, MachineState::Stopped).await.unwrap();
@@ -437,7 +486,6 @@ async fn fly_requires_operator_review_for_duplicates_wrong_network_and_wrong_mou
 #[tokio::test]
 async fn r2_allocates_one_private_bucket_and_one_scoped_token() {
     let h = Harness::new();
-    h.fault(Resource::Bucket, Fault::LostResponse);
     let a = h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
     let b = h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
     let expected = {
@@ -465,8 +513,8 @@ async fn lost_r2_token_value_requires_review_without_another_token() {
     review(h.r2.allocate(WORKSPACE, &h.escrow).await);
     review(h.r2.allocate(WORKSPACE, &h.escrow).await);
     assert_eq!(h.r2.list_tokens(WORKSPACE).await.unwrap().len(), 1);
-    h.r2.delete_token(WORKSPACE).await.unwrap();
-    review(h.r2.allocate(WORKSPACE, &h.escrow).await);
+    review(h.r2.delete_token(WORKSPACE).await);
+    review(h.r2.delete_bucket(WORKSPACE).await);
     assert_eq!(h.creates(Resource::BucketToken), 1);
 }
 
@@ -508,13 +556,15 @@ async fn provisioning_keeps_secrets_out_of_logs_and_waits_for_escrow() {
         .with_writer(move || Capture(capture.clone()))
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    // Concurrent tests can register these callsites. Keep both dispatchers in the interest cache.
+    let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     h.fly.ensure_app(WORKSPACE).await.unwrap();
     let storage = h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
     let unavailable = Escrow { fail: true, ..Default::default() };
-    assert!(matches!(h.fly.stage_secrets(WORKSPACE, &unavailable, Some(&storage)).await, Err(Error::Escrow)));
+    assert!(matches!(h.fly.stage_secrets(WORKSPACE, settings(), &unavailable, &storage).await, Err(Error::Escrow)));
     assert!(h.api.0.lock().unwrap().staged.is_empty());
     for _ in 0..2 {
-        h.fly.stage_secrets(WORKSPACE, &h.escrow, Some(&storage)).await.unwrap();
+        h.fly.stage_secrets(WORKSPACE, settings(), &h.escrow, &storage).await.unwrap();
     }
     let cloud = h.api.0.lock().unwrap();
     let values = &cloud.staged[0]["values"];
@@ -530,4 +580,277 @@ async fn provisioning_keeps_secrets_out_of_logs_and_waits_for_escrow() {
     for secret in [db, admin, storage.credentials().secret_access_key(), &cloud.raw_r2_token] {
         assert!(!log.contains(secret));
     }
+}
+
+#[tokio::test]
+async fn fly_stages_no_secrets_if_an_unrecorded_machine_is_in_the_app() {
+    let h = Harness::new();
+    let app = h.fly.ensure_app(WORKSPACE).await.unwrap();
+    let volume = h.fly.ensure_volume(WORKSPACE).await.unwrap();
+    let storage = h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
+    h.api.0.lock().unwrap().resources.insert(
+        Resource::Machine,
+        vec![json!({
+            "id": "other-machine", "name": app.name, "region": "sin", "state": "stopped",
+            "config": {
+                "metadata": {"krnl_workspace_id": Uuid::nil().to_string()},
+                "mounts": [{"volume": volume.id, "path": "/data"}],
+            },
+        })],
+    );
+
+    let staged = h.fly.stage_secrets(WORKSPACE, settings(), &h.escrow, &storage).await;
+    assert!(h.api.0.lock().unwrap().staged.is_empty());
+    review(staged);
+}
+
+#[tokio::test]
+async fn fly_rejects_drift_on_the_recorded_machine_before_start_or_acceptance() {
+    let cases = [
+        ("/image", json!(format!("registry.fly.io/krnl-serve@sha256:{}", "b".repeat(64)))),
+        ("/guest/memory_mb", json!(1024)),
+        ("/mounts/0/path", json!("/other")),
+        ("/services/0/ports/0/start_port", json!(80)),
+        ("/env/KRNL_ALLOWED_HOSTS", json!("foreign.example.com")),
+        ("/env/KRNL_INIT", json!("0")),
+        ("/containers", json!([{"image": "other-image"}])),
+        ("/init", json!({"entrypoint": ["/other"]})),
+        ("/init", json!({"cmd": ["/other"]})),
+        ("/processes", json!([{"exec": ["/other"]}])),
+    ];
+    for (path, value) in cases {
+        let h = Harness::new();
+        h.fly_resources().await;
+        {
+            let mut cloud = h.api.0.lock().unwrap();
+            let machine = &mut cloud.resources.get_mut(&Resource::Machine).unwrap()[0];
+            machine["state"] = json!("stopped");
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            machine["config"].pointer_mut(parent).unwrap()[key] = value;
+        }
+        let start = h.fly.start_machine(WORKSPACE, settings()).await;
+        assert!(matches!(start, Err(Error::OperatorReview(_))), "stopped machine drift at {path}");
+        {
+            let mut cloud = h.api.0.lock().unwrap();
+            let machine = &mut cloud.resources.get_mut(&Resource::Machine).unwrap()[0];
+            assert_eq!(machine["state"], "stopped");
+            machine["state"] = json!("started");
+        }
+        let start = h.fly.start_machine(WORKSPACE, settings()).await;
+        assert!(matches!(start, Err(Error::OperatorReview(_))), "started machine drift at {path}");
+        review(h.fly.ensure_machine(WORKSPACE, settings()).await);
+    }
+}
+
+#[tokio::test]
+async fn r2_rejected_create_never_claims_a_foreign_bucket() {
+    for status in [409, 403] {
+        let h = Harness::new();
+        h.fault(Resource::Bucket, Fault::RejectedWithForeignBucket(status));
+        assert!(h.r2.allocate(WORKSPACE, &h.escrow).await.is_err());
+        review(h.r2.allocate(WORKSPACE, &h.escrow).await);
+        assert_eq!(h.journal.read(WORKSPACE, Resource::Bucket).await.unwrap(), Some(Creation::Rejected(status)));
+        assert_eq!(h.creates(Resource::Bucket), 1);
+        assert_eq!(h.creates(Resource::BucketToken), 0);
+    }
+}
+
+#[tokio::test]
+async fn r2_requires_the_bucket_creation_timestamp_from_the_successful_reply() {
+    let h = Harness::new();
+    h.fault(Resource::Bucket, Fault::ReplacedBucket);
+    review(h.r2.allocate(WORKSPACE, &h.escrow).await);
+    assert_eq!(h.creates(Resource::BucketToken), 0);
+}
+
+async fn r2_ambiguous_create_checks_inventory_without_claiming_an_unproven_bucket(fault: Fault) {
+    let h = Harness::new();
+    h.fault(Resource::Bucket, fault);
+    review(h.r2.allocate(WORKSPACE, &h.escrow).await);
+    assert!(h.api.0.lock().unwrap().bucket_lists >= 2);
+    review(h.r2.allocate(WORKSPACE, &h.escrow).await);
+    assert!(recorded_id(h.journal.read(WORKSPACE, Resource::Bucket).await.unwrap().as_ref()).is_none());
+    assert_eq!(h.creates(Resource::Bucket), 1);
+    assert_eq!(h.creates(Resource::BucketToken), 0);
+}
+
+#[tokio::test]
+async fn r2_reconciles_transport_failure() {
+    r2_ambiguous_create_checks_inventory_without_claiming_an_unproven_bucket(Fault::LostResponse).await;
+}
+
+#[tokio::test]
+async fn r2_reconciles_http_408() {
+    r2_ambiguous_create_checks_inventory_without_claiming_an_unproven_bucket(Fault::LostHttpResponse(408)).await;
+}
+
+#[tokio::test]
+async fn r2_reconciles_http_429() {
+    r2_ambiguous_create_checks_inventory_without_claiming_an_unproven_bucket(Fault::LostHttpResponse(429)).await;
+}
+
+#[tokio::test]
+async fn r2_reconciles_http_503() {
+    r2_ambiguous_create_checks_inventory_without_claiming_an_unproven_bucket(Fault::LostHttpResponse(503)).await;
+}
+
+#[tokio::test]
+async fn r2_retries_a_permission_rejection_after_an_empty_inventory() {
+    let h = Harness::new();
+    // Cloudflare AccessDenied is a pre-write rejection for insufficient permissions.
+    h.fault(Resource::Bucket, Fault::Rejected(403));
+    assert!(matches!(h.r2.ensure_bucket(WORKSPACE).await, Err(Error::Http(403))));
+    h.r2.ensure_bucket(WORKSPACE).await.unwrap();
+    assert_eq!(h.creates(Resource::Bucket), 2);
+}
+
+#[tokio::test]
+async fn r2_finds_the_workspace_token_on_page_two_without_pagination_metadata() {
+    let h = Harness::new();
+    h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
+    {
+        let mut cloud = h.api.0.lock().unwrap();
+        let unrelated: Vec<_> = (0..50).map(|i| json!({"id": format!("{i:032x}"), "name": "unrelated"})).collect();
+        cloud.token_pages = vec![envelope(json!(unrelated)), envelope(json!(cloud.rows(Resource::BucketToken)))];
+    }
+    let tokens = h.r2.list_tokens(WORKSPACE).await.unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].id, TOKEN_ID);
+    h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
+    assert_eq!(h.creates(Resource::BucketToken), 1);
+}
+
+#[tokio::test]
+async fn r2_revokes_the_recorded_token_even_if_it_is_renamed_and_has_no_list_policy() {
+    let h = Harness::new();
+    h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
+    {
+        let mut cloud = h.api.0.lock().unwrap();
+        let token = &mut cloud.resources.get_mut(&Resource::BucketToken).unwrap()[0];
+        token["name"] = json!("renamed");
+        token.as_object_mut().unwrap().remove("policies");
+    }
+    h.r2.delete_token(WORKSPACE).await.unwrap();
+    assert!(h.api.0.lock().unwrap().rows(Resource::BucketToken).is_empty());
+    h.r2.delete_token(WORKSPACE).await.unwrap();
+}
+
+#[tokio::test]
+async fn r2_revocation_confirms_absence_after_delete() {
+    let h = Harness::new();
+    h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
+    h.api.0.lock().unwrap().retain_deleted_token = true;
+    review(h.r2.delete_token(WORKSPACE).await);
+}
+
+#[tokio::test]
+async fn r2_incomplete_inventory_does_not_establish_revocation() {
+    let h = Harness::new();
+    h.api.0.lock().unwrap().token_pages = vec![json!({
+        "success": true, "result": [],
+        "result_info": {"page": 1, "per_page": 50, "total_count": 20},
+    })];
+    assert!(matches!(h.r2.delete_token(WORKSPACE).await, Err(Error::Uncertain)));
+}
+
+#[tokio::test]
+async fn fly_template_supplies_krnl_serve_startup_settings() {
+    use krnl_api::backup::BackupConfig;
+    use krnl_api::remote_auth::{parse_allowed_origin, AuthMode, RemoteAuth, WorkosConfig};
+    use krnl_api::storage::{parse_public_origin, DEFAULT_DELETE_GRACE};
+    use krnl_api::storage_s3::S3Config;
+    use std::time::Duration;
+
+    let h = Harness::new();
+    let storage = h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
+    h.fly.ensure_app(WORKSPACE).await.unwrap();
+    h.fly.ensure_volume(WORKSPACE).await.unwrap();
+    h.fly.stage_secrets(WORKSPACE, settings(), &h.escrow, &storage).await.unwrap();
+    h.fly.ensure_machine(WORKSPACE, settings()).await.unwrap();
+    let cloud = h.api.0.lock().unwrap();
+    let env = &cloud.resources[&Resource::Machine][0]["config"]["env"];
+    let secrets = &cloud.staged[0]["values"];
+    let get = |name: &str| env[name].as_str().or_else(|| secrets[name].as_str());
+    let mode: AuthMode = get("KRNL_AUTH_MODE").unwrap().parse().unwrap();
+    assert!(mode == AuthMode::Workos);
+    let mut auth =
+        WorkosConfig::new(get("KRNL_WORKOS_JWKS_URL").unwrap().parse().unwrap(), get("KRNL_WORKOS_ISSUER").unwrap());
+    auth.subject = get("KRNL_WORKOS_SUBJECT").map(str::to_owned);
+    auth.org_id = get("KRNL_WORKOS_ORG_ID").map(str::to_owned);
+    assert_eq!(auth.subject.as_deref(), Some("user_solo"));
+    assert!(auth.org_id.is_none());
+    RemoteAuth::workos(auth, get("KRNL_ADMIN_TOKEN")).unwrap();
+    let origin = parse_public_origin(get("KRNL_PUBLIC_ORIGIN").unwrap()).unwrap();
+    assert_eq!(origin.host_str(), get("KRNL_ALLOWED_HOSTS"));
+    assert_eq!(
+        parse_allowed_origin(get("KRNL_WORKOS_ALLOWED_ORIGIN").unwrap()).unwrap(),
+        "https://cloud.krnlcloud.test",
+    );
+    assert!(S3Config::from_env(|name| get(name).map(str::to_owned)).unwrap().is_some());
+    assert_eq!(get("KRNL_S3_PREFIX"), Some(format!("workspaces/{WORKSPACE}").as_str()));
+    let interval = get("KRNL_BACKUP_INTERVAL_SECS").unwrap().parse().unwrap();
+    let backups = BackupConfig::new(Duration::from_secs(interval), 24).unwrap();
+    assert_eq!(interval, 3600);
+    assert!(DEFAULT_DELETE_GRACE >= backups.window());
+    assert_eq!(get("KRNL_INIT"), Some("1"));
+    assert_eq!(get("KRNL_DB_KEY_HEX").unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn fly_does_not_adopt_an_app_after_an_uncertain_create() {
+    let h = Harness::new();
+    h.fault(Resource::App, Fault::LostResponse);
+    review(h.fly.ensure_app(WORKSPACE).await);
+    review(h.fly.ensure_app(WORKSPACE).await);
+    assert_eq!(h.fly.list_apps(WORKSPACE).await.unwrap().len(), 1);
+    assert_eq!(h.journal.read(WORKSPACE, Resource::App).await.unwrap(), Some(Creation::Pending));
+    assert_eq!(h.creates(Resource::App), 1);
+}
+
+#[tokio::test]
+async fn fly_only_stages_secrets_to_the_verified_recorded_machine() {
+    let h = Harness::new();
+    h.fly_resources().await;
+    let storage = h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
+    h.fly.stage_secrets(WORKSPACE, settings(), &h.escrow, &storage).await.unwrap();
+    {
+        let mut cloud = h.api.0.lock().unwrap();
+        let machines = cloud.resources.get_mut(&Resource::Machine).unwrap();
+        let mut other = machines[0].clone();
+        other["id"] = json!("other-machine");
+        machines.push(other);
+    }
+    review(h.fly.stage_secrets(WORKSPACE, settings(), &h.escrow, &storage).await);
+    {
+        let mut cloud = h.api.0.lock().unwrap();
+        let machines = cloud.resources.get_mut(&Resource::Machine).unwrap();
+        machines.pop();
+        machines[0]["config"]["init"] = json!({"entrypoint": ["/other"]});
+    }
+    review(h.fly.stage_secrets(WORKSPACE, settings(), &h.escrow, &storage).await);
+    assert_eq!(h.api.0.lock().unwrap().staged.len(), 1);
+}
+
+#[tokio::test]
+async fn r2_can_revoke_a_created_token_even_when_escrow_fails() {
+    let h = Harness::new();
+    let unavailable = Escrow { fail: true, ..Default::default() };
+    assert!(matches!(h.r2.allocate(WORKSPACE, &unavailable).await, Err(Error::Escrow)));
+    h.r2.delete_token(WORKSPACE).await.unwrap();
+    assert!(h.api.0.lock().unwrap().rows(Resource::BucketToken).is_empty());
+}
+
+#[tokio::test]
+async fn fly_team_template_binds_the_organisation() {
+    let h = Harness::new();
+    h.fly.ensure_app(WORKSPACE).await.unwrap();
+    h.fly.ensure_volume(WORKSPACE).await.unwrap();
+    h.fly
+        .ensure_machine(WORKSPACE, MachineSettings { identity: WorkosIdentity::Team("org_team"), ..settings() })
+        .await
+        .unwrap();
+    let cloud = h.api.0.lock().unwrap();
+    let env = &cloud.resources[&Resource::Machine][0]["config"]["env"];
+    assert_eq!(env["KRNL_WORKOS_ORG_ID"], "org_team");
+    assert!(env.get("KRNL_WORKOS_SUBJECT").is_none());
 }
