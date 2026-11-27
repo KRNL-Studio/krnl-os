@@ -164,6 +164,8 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn("schedule", workflow["on"])
         self.assertIn("github.event_name == 'schedule'", jobs["sync-tests"]["if"])
         self.assertIn("needs.core-checks.outputs.sync == 'true'", jobs["sync-tests"]["if"])
+        self.assertEqual(jobs["sync-tests"]["runs-on"][-1], "krnl-2204")
+        self.assertEqual(jobs["core-tests"]["runs-on"][-1], "krnl-2604")
         for job in ("core-checks", "core-tests"):
             self.assertIn("github.event_name != 'schedule'", jobs[job]["if"])
             command = next(step["run"] for step in jobs[job]["steps"] if "--workspace" in step.get("run", ""))
@@ -218,7 +220,7 @@ class WorkflowScopeTests(unittest.TestCase):
     def test_hub_app_and_legacy_use_their_own_runners(self):
         jobs = read_workflow(HUB)["jobs"]
         self.assertEqual(jobs["changes"]["runs-on"][-1], "krnl-linux")
-        for suite, runner in (("app", "krnl-linux"), ("legacy", "krnl-2604")):
+        for suite, runner in (("app", "krnl-linux"), ("legacy", "krnl-2404")):
             with self.subTest(suite=suite):
                 job = jobs[f"test-{suite}"]
                 self.assertEqual(job["runs-on"][-1], runner)

@@ -57,6 +57,7 @@ jobs:
     name: desktop smoke (linux)
     # Labelling a pull request leaves its code as it was, already tested here.
     if: github.event.action != 'labeled'
+    # The no-keyring tests below need systemd 256 or newer.
     runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
@@ -95,7 +96,7 @@ jobs:
         working-directory: hub
         run: npm ci && npm run build:desktop
       - name: Build the app, with the smoke feature
-        run: cargo build -p krnl-desktop --features smoke --locked
+        run: bash ../.github/ci/with-memory-report.sh cargo build -p krnl-desktop --features smoke --locked
       - name: Smoke test
         run: |
           node --test tools/smoke.test.mjs
