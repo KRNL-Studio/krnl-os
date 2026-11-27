@@ -114,6 +114,9 @@ jobs:
     name: core tests
     if: github.event_name != 'schedule' && github.event.action != 'labeled'
     runs-on: [self-hosted, linux, x64, krnl-2604] # The workspace tests need this guest's larger memory allocation.
+    env:
+      # The workspace tests can outlast the compiler cache server's idle timeout.
+      SCCACHE_IDLE_TIMEOUT: '0'
     defaults:
       run:
         working-directory: krnl
@@ -155,7 +158,12 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
-          if [[ "${RUSTC_WRAPPER:-}" == */sccache ]]; then "$RUSTC_WRAPPER" --show-stats; fi
+          if [[ "${RUSTC_WRAPPER:-}" != */sccache ]]; then
+            echo 'sccache is unavailable on this guest'
+            exit 0
+          fi
+          "$RUSTC_WRAPPER" --show-stats
+          if [[ -n "${SCCACHE_DIR:-}" ]]; then df -h -- "$SCCACHE_DIR"; fi
 
   sync-tests:
     name: sync and identity (clippy, test)
