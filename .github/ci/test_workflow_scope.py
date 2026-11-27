@@ -1,4 +1,5 @@
 import re
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -229,6 +230,50 @@ class WorkflowScopeTests(unittest.TestCase):
                 self.assertTrue(any(f"--project={suite}" in command for command in commands))
                 self.assertEqual(any("postgres.sh start" in command for command in commands), suite == "legacy")
         self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
+
+    def test_side_by_side_scope_covers_both_backends_and_parity_gate(self):
+        workflow = read_workflow("side-by-side")
+        self.assertIn("schedule", workflow["on"])
+        self.assertIn("workflow_dispatch", workflow["on"])
+        paths = workflow["on"]["pull_request"]["paths"]
+        for path in (
+            "krnl/crates/krnl-api/src/lib.rs",
+            "krnl/crates/krnl-store/src/lib.rs",
+            "krnl/crates/krnl-import/src/lib.rs",
+            "krnl/Cargo.lock",
+            "krnl/tools/side-by-side/gate/known.json",
+            "hub/convex/issues.ts",
+            "hub/server/handler.ts",
+            "hub/shared/databaseFormHtml.ts",
+            "hub/src/pages/legal/privacy.md",
+            "hub/vite.verify.config.ts",
+            "packages/devmode/src/pass.ts",
+            ".claude/skills/verify/atlas-verify.mjs",
+            ".github/ci/postgres.sh",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(matches_paths(path, paths))
+        for path in ("README.md", "krnl/crates/krnl-desktop/src/main.rs", "hub/convex/issues.test.ts"):
+            with self.subTest(path=path):
+                self.assertFalse(matches_paths(path, paths))
+
+    def test_side_by_side_only_repeats_the_snapshot_test_with_the_health_request(self):
+        ci = WORKFLOWS.parent / "ci"
+        selector = runpy.run_path(str(ci / "side-by-side-tests.py"))
+        chosen = selector["chosen"]
+        health = selector["SNAPSHOT_HEALTH_TEST"]
+        sibling = "snapshot::tests::a_fenced_core_reads_no_body_from_a_caller_who_is_not_signed_in"
+        source = WORKFLOWS.parents[1] / "krnl/crates/krnl-api/src/snapshot/tests.rs"
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            chosen.__globals__["CRATE"] = crate
+            fixture = crate / "snapshot/tests.rs"
+            fixture.parent.mkdir()
+            fixture.write_text(source.read_text())
+            self.assertEqual(chosen([health, sibling]), [health])
+            with fixture.open("a") as file:
+                file.write("\n// Also uses x-krnl-person\n")
+            self.assertEqual(chosen([health, sibling]), [health, sibling])
 
 
 if __name__ == "__main__":
