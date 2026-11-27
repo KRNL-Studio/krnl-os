@@ -9,6 +9,20 @@ use crate::{configure_connection, connect_with_sync, migrate, DbLock, Store, Syn
 
 pub use tempfile::TempDir;
 
+/// Disable SQLite's allocation statistics in a unit test executable. The counters take a
+/// process-wide mutex on allocation and free, even for tests using separate database files.
+///
+/// # Safety
+///
+/// Call during process startup, before SQLite is initialised and before any thread can use it.
+pub unsafe fn disable_sqlite_memory_accounting() {
+    use rusqlite::ffi::{sqlite3_config, SQLITE_CONFIG_MEMSTATUS, SQLITE_OK};
+
+    // SAFETY: The caller guarantees exclusive access before SQLite starts. MEMSTATUS takes an int.
+    let status = unsafe { sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0) };
+    assert_eq!(status, SQLITE_OK, "configure SQLite allocation statistics before initialisation");
+}
+
 /// Create a test directory that is removed on drop. Set KRNL_KEEP_TEST_DIRS=1 to inspect it afterwards.
 pub fn test_dir(prefix: &str) -> TempDir {
     test_dir_in(prefix, &std::env::temp_dir())
@@ -78,6 +92,22 @@ fn copy_template(dest: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    ctor::declarative::ctor! {
+        #[ctor(unsafe)]
+        fn configure_sqlite_for_unit_tests() {
+            // SAFETY: This runs in the unit test executable before the test harness.
+            unsafe { disable_sqlite_memory_accounting() };
+        }
+    }
+
+    #[test]
+    fn unit_tests_disable_sqlite_allocation_statistics() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("create table fixture (id integer primary key)").unwrap();
+        // SAFETY: SQLite supports querying its allocation count concurrently.
+        assert_eq!(unsafe { rusqlite::ffi::sqlite3_memory_used() }, 0);
+    }
 
     #[test]
     fn test_directories_are_removed_during_unwind_and_can_be_kept() {

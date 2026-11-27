@@ -3364,6 +3364,7 @@ dependencies = [
  "base64 0.22.1",
  "brotli-decompressor",
  "bytes",
+ "ctor",
  "flate2",
  "futures-util",
  "hex",
@@ -3529,6 +3530,7 @@ name = "krnl-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ctor",
  "hex",
  "krnl-core",
  "krnl-keys",
