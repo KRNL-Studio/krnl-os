@@ -2,6 +2,7 @@
 
 mod db;
 mod gateway;
+mod invites;
 pub mod policy;
 
 use std::collections::HashMap;
@@ -28,15 +29,20 @@ use krnl_api::remote_auth::{AuthKitConfig, DashboardAuth, DashboardAuthError, CA
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use url::{Position, Url};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use db::{ControlDb, NewSession, NewWorkspace, Plan, Reservation};
+use db::{AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
+
+pub use invites::run_invite_command;
 
 const FLOW_COOKIE: &str = "__Host-krnl_cloud_flow";
 const SESSION_COOKIE: &str = "__Host-krnl_cloud_session";
 const COOKIE_ATTRS: &str = "Path=/; Secure; SameSite=Lax";
 const FLOW_SECS: u64 = 10 * 60;
 const SESSION_SECS: u64 = 24 * 60 * 60;
+const INVITE_ONLY: &str = "KRNL Cloud is invite-only for now";
+const CONTACT_SUPPORT: &str = r#"<p>Contact <a href="mailto:support@krnl.studio">support@krnl.studio</a>.</p>"#;
 
 type HttpResult<T> = std::result::Result<T, StatusCode>;
 
@@ -46,8 +52,7 @@ pub struct Config {
     callback: Url,
     logout_return: Url,
     auth: DashboardAuth,
-    db_path: PathBuf,
-    db_key: Zeroizing<[u8; 32]>,
+    database: DatabaseConfig,
     cookie_key: Zeroizing<[u8; 32]>,
 }
 
@@ -57,18 +62,10 @@ impl Config {
     }
 
     fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let required = |name| get(name).filter(|v| !v.is_empty()).with_context(|| format!("{name} is required"));
-        let key = |name| -> Result<Zeroizing<[u8; 32]>> {
-            let text = Zeroizing::new(required(name)?);
-            let mut key = Zeroizing::new([0; 32]);
-            hex::decode_to_slice(text.as_bytes(), key.as_mut())
-                .map_err(|_| anyhow::anyhow!("{name} needs 32 random bytes in hex"))?;
-            ensure!(*key != [0; 32], "{name} needs 32 random bytes in hex");
-            Ok(key)
-        };
-        let db_key = key("KRNL_CLOUD_DB_KEY_HEX")?;
-        let cookie_key = key("KRNL_CLOUD_COOKIE_KEY_HEX")?;
-        ensure!(db_key != cookie_key, "the cloud database and cookie keys must be different");
+        let required = |name| required(&get, name);
+        let database = DatabaseConfig::read(&get)?;
+        let cookie_key = config_key(&get, "KRNL_CLOUD_COOKIE_KEY_HEX")?;
+        ensure!(database.key != cookie_key, "the cloud database and cookie keys must be different");
         let callback = parse_callback(&required("KRNL_CLOUD_CALLBACK_URL")?)?;
         let logout_return = parse_logout_return(&required("KRNL_CLOUD_LOGOUT_RETURN_URL")?, &callback)?;
         let gateway = gateway::Config::new(
@@ -84,14 +81,44 @@ impl Config {
             gateway,
             callback,
             logout_return,
-            auth: DashboardAuth::new(AuthKitConfig {
-                client_id: required("KRNL_CLOUD_WORKOS_CLIENT_ID")?,
-                api_key: required("KRNL_WORKOS_API_KEY")?,
-            })?,
-            db_path: required("KRNL_CLOUD_DB_PATH")?.into(),
-            db_key,
+            auth: DashboardAuth::new(
+                AuthKitConfig {
+                    client_id: required("KRNL_CLOUD_WORKOS_CLIENT_ID")?,
+                    api_key: required("KRNL_WORKOS_API_KEY")?,
+                },
+                required("KRNL_CLOUD_WORKOS_ISSUER")?,
+            )?,
+            database,
             cookie_key,
         })
+    }
+}
+
+fn required(get: impl Fn(&str) -> Option<String>, name: &str) -> Result<String> {
+    get(name).filter(|v| !v.is_empty()).with_context(|| format!("{name} is required"))
+}
+
+fn config_key(get: impl Fn(&str) -> Option<String>, name: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let text = Zeroizing::new(required(get, name)?);
+    let mut key = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(text.as_bytes(), key.as_mut())
+        .map_err(|_| anyhow::anyhow!("{name} needs 32 random bytes in hex"))?;
+    ensure!(*key != [0; 32], "{name} needs 32 random bytes in hex");
+    Ok(key)
+}
+
+struct DatabaseConfig {
+    path: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl DatabaseConfig {
+    fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        Ok(Self { path: required(&get, "KRNL_CLOUD_DB_PATH")?.into(), key: config_key(get, "KRNL_CLOUD_DB_KEY_HEX")? })
+    }
+
+    fn open(self) -> Result<ControlDb> {
+        ControlDb::open(&self.path, &self.key)
     }
 }
 
@@ -149,7 +176,7 @@ impl Dashboard {
         let derive = |purpose: &str| Zeroizing::new(keyed_hash(&config.cookie_key, purpose.as_bytes()));
         let refresh_key = derive("krnl-cloud refresh/v1");
         Ok(Self {
-            db: ControlDb::open(&config.db_path, &config.db_key)?,
+            db: config.database.open()?,
             gateway: gateway::Gateway::new(config.gateway),
             origin: config.callback.origin().ascii_serialization(),
             callback: config.callback,
@@ -176,10 +203,8 @@ impl Dashboard {
             return Ok(session.account);
         }
         let refresh = self.refresh_session(digest, session).await?;
-        db_result(
-            self.db.run(move |conn| db::keep_refresh(conn, digest, refresh.access_until, refresh.ciphertext)).await,
-        )?
-        .ok_or(StatusCode::UNAUTHORIZED)
+        db_result(self.db.run(move |conn| db::keep_refresh(conn, digest, refresh.session)).await)?
+            .ok_or(StatusCode::UNAUTHORIZED)
     }
 
     fn refresh_lock(&self, digest: [u8; 32]) -> HttpResult<Arc<tokio::sync::Mutex<()>>> {
@@ -210,8 +235,11 @@ impl Dashboard {
             }
             let ciphertext = self.seal_refresh(&digest, refresh.as_bytes())?;
             Ok(gateway::Refresh {
-                access_until: identity.access_until,
-                ciphertext,
+                session: db::RefreshedSession {
+                    access_until: identity.access_until,
+                    ciphertext,
+                    verified_email: identity.verified_email.as_deref().and_then(invites::normalise_email),
+                },
                 access_token: identity.access_token,
             })
         }
@@ -267,7 +295,9 @@ pub fn router(config: Config) -> Result<Router> {
     let state = Arc::new(Dashboard::new(config)?);
     let dashboard = Router::new()
         .route("/", get(dashboard))
-        .route("/signup", get(signup))
+        .route("/invite", get(invite_landing))
+        .route("/invite.js", get(invite_script))
+        .route("/signup", get(signup).post(invited_signup))
         .route("/login", get(login))
         .route(CALLBACK, get(callback))
         .route("/logout", post(logout))
@@ -295,10 +325,10 @@ async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, n
     let referrer =
         if matches!(req.uri().path(), "/signup" | "/login" | CALLBACK) { "no-referrer" } else { "same-origin" };
     // Chromium checks form-action again on the redirect from the sign-out form.
-    let csp = if req.uri().path() == "/" {
-        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://api.workos.com/user_management/sessions/logout"
-    } else {
-        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    let csp = match req.uri().path() {
+        "/" => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://api.workos.com/user_management/sessions/logout",
+        "/invite" => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; connect-src 'self'",
+        _ => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     };
     let mut res = if allowed { next.run(req).await } else { StatusCode::MISDIRECTED_REQUEST.into_response() };
     if res.status() == StatusCode::SERVICE_UNAVAILABLE && res.body().is_end_stream() {
@@ -335,33 +365,65 @@ fn session_digest(state: &Dashboard, headers: &HeaderMap) -> HttpResult<[u8; 32]
 }
 
 async fn signup(State(state): State<Arc<Dashboard>>, method: Method) -> HttpResult<Response> {
-    start_sign_in(&state, method, true).await
+    redirect_to_sign_in(&state, method, true).await
 }
 
 async fn login(State(state): State<Arc<Dashboard>>, method: Method) -> HttpResult<Response> {
-    start_sign_in(&state, method, false).await
+    redirect_to_sign_in(&state, method, false).await
 }
 
-async fn start_sign_in(state: &Dashboard, method: Method, signup: bool) -> HttpResult<Response> {
+async fn invite_landing() -> Html<String> {
+    page(&format!(
+        r#"<h1>KRNL Cloud invitation</h1><p id="invite-status" role="status">Opening your invitation…</p>
+{CONTACT_SUPPORT}<noscript><p>Enable JavaScript to open this invitation.</p></noscript>
+<script src="/invite.js" defer></script>"#
+    ))
+}
+
+async fn invite_script() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("invite.js"))
+}
+
+#[derive(Deserialize)]
+struct InviteForm {
+    invite: String,
+}
+
+async fn invited_signup(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    Json(form): Json<InviteForm>,
+) -> HttpResult<Response> {
+    if !headers.contains_key(header::ORIGIN) || !request_origin_allowed(&headers, |origin| origin == state.origin) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let invite = invites::digest(&form.invite).ok_or(StatusCode::BAD_REQUEST)?;
+    let (url, cookie) = start_sign_in(&state, true, Some(invite)).await?;
+    Ok(([(header::SET_COOKIE, cookie)], Json(url.as_str())).into_response())
+}
+
+async fn redirect_to_sign_in(state: &Dashboard, method: Method, signup: bool) -> HttpResult<Response> {
     if method != Method::GET {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
+    let (url, cookie) = start_sign_in(state, signup, None).await?;
+    let mut response = Redirect::to(url.as_str()).into_response();
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    Ok(response)
+}
+
+async fn start_sign_in(
+    state: &Dashboard,
+    signup: bool,
+    invite_digest: Option<[u8; 32]>,
+) -> HttpResult<(Url, HeaderValue)> {
     let token = random_token();
     let digest = keyed_hash(&state.flow_key, token.as_bytes());
     let (oauth_state, verifier) = (random_token(), random_token());
     let url = state.auth.authorization_url(&state.callback, &oauth_state, &verifier, signup);
-    db_result(
-        state
-            .db
-            .run(move |conn| {
-                let now = now();
-                db::start_flow(conn, digest, oauth_state, verifier, now, now + FLOW_SECS as i64)
-            })
-            .await,
-    )?;
-    let mut response = Redirect::to(url.as_str()).into_response();
-    response.headers_mut().insert(header::SET_COOKIE, http_only_cookie(FLOW_COOKIE, &token, COOKIE_ATTRS, FLOW_SECS));
-    Ok(response)
+    let flow = AuthFlow { verifier, invite_digest };
+    db_result(state.db.run(move |conn| db::start_flow(conn, digest, oauth_state, flow, now())).await)?;
+    Ok((url, http_only_cookie(FLOW_COOKIE, &token, COOKIE_ATTRS, FLOW_SECS)))
 }
 
 #[derive(Deserialize)]
@@ -382,13 +444,13 @@ async fn callback(
     let flow = async {
         let digest = cookie_digest(&headers, FLOW_COOKIE, &state.flow_key).ok_or(StatusCode::BAD_REQUEST)?;
         let Query(CallbackQuery { code, state: oauth_state }) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
-        let verifier = db_result(state.db.run(move |conn| db::consume_flow(conn, digest, &oauth_state)).await)?
+        let flow = db_result(state.db.run(move |conn| db::consume_flow(conn, digest, &oauth_state)).await)?
             .ok_or(StatusCode::BAD_REQUEST)?;
-        Ok((code, verifier))
+        Ok((code, flow))
     }
     .await;
     let (result, consumed) = match flow {
-        Ok((code, verifier)) => (finish_sign_in(&state, &headers, code.as_deref(), &verifier).await, true),
+        Ok((code, flow)) => (finish_sign_in(&state, &headers, code.as_deref(), flow).await, true),
         Err(status) => (Err(status), false),
     };
     let mut response = match result {
@@ -407,10 +469,10 @@ async fn finish_sign_in(
     state: &Dashboard,
     headers: &HeaderMap,
     code: Option<&str>,
-    verifier: &str,
+    flow: AuthFlow,
 ) -> HttpResult<Response> {
     let code = code.filter(|code| (1..=1024).contains(&code.len())).ok_or(StatusCode::BAD_REQUEST)?;
-    let identity = state.auth.exchange(code, verifier).await.map_err(|error| match error {
+    let identity = state.auth.exchange(code, &flow.verifier).await.map_err(|error| match error {
         DashboardAuthError::Refused => StatusCode::UNAUTHORIZED,
         DashboardAuthError::Unavailable => StatusCode::BAD_GATEWAY,
     })?;
@@ -426,6 +488,8 @@ async fn finish_sign_in(
                 let now = now();
                 let session = NewSession {
                     digest,
+                    invite_digest: flow.invite_digest,
+                    verified_email: identity.verified_email.as_deref().and_then(invites::normalise_email),
                     sid: identity.sid,
                     access_until: identity.access_until,
                     refresh_ciphertext: ciphertext,
@@ -472,48 +536,89 @@ struct WorkspaceRequest {
     plan: Plan,
     seats: u32,
     csrf_token: Option<String>,
+    invite: Option<String>,
 }
 
 async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request) -> HttpResult<Response> {
     let headers = request.headers().clone();
     let digest = session_digest(&state, &headers)?;
-    state.account(digest).await?;
     let is_form = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.split(';').next() == Some("application/x-www-form-urlencoded"));
-    let payload = if is_form {
-        let Form(form) =
-            Form::<WorkspaceRequest>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST)?;
-        state.check_csrf(&digest, &headers, form.csrf_token.as_deref())?;
-        form
+    if is_form {
+        if !request_origin_allowed(&headers, |origin| origin == state.origin) {
+            return Err(StatusCode::FORBIDDEN);
+        }
     } else {
         state.check_csrf(&digest, &headers, headers.get("x-csrf-token").and_then(|v| v.to_str().ok()))?;
-        Json::<WorkspaceRequest>::from_request(request, &state).await.map_err(|error| error.status())?.0
-    };
-    let result = reserve_workspace(&state, digest, payload).await;
-    if !is_form {
-        return result.map(|workspace| (StatusCode::CREATED, Json(workspace)).into_response());
     }
-    Ok(match result {
-        Ok(_) => Redirect::to("/").into_response(),
-        Err(status) => {
-            let message = match status {
-                StatusCode::CONFLICT => "That slug is taken.",
-                StatusCode::UNPROCESSABLE_ENTITY => "Check the display name, slug and number of seats.",
-                _ => "The workspace reservation failed.",
-            };
-            (status, page(&format!(r#"<h1>{message}</h1><p><a href="/">Back to your workspaces</a></p>"#)))
-                .into_response()
+    state.account(digest).await?;
+    let payload = if is_form {
+        Form::<WorkspaceRequest>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST).and_then(
+            |Form(form)| {
+                state.check_csrf(&digest, &headers, form.csrf_token.as_deref())?;
+                Ok(form)
+            },
+        )
+    } else {
+        Json::<WorkspaceRequest>::from_request(request, &state)
+            .await
+            .map(|Json(body)| body)
+            .map_err(|error| error.status())
+    };
+    let invite = payload.as_ref().map_or(InviteSource::Unusable, |payload| match payload.invite.as_deref() {
+        Some(secret) => invites::digest(secret).map_or(InviteSource::Unusable, InviteSource::Provided),
+        None => InviteSource::Session,
+    });
+    let attempt = db_result(state.db.run(move |conn| db::record_workspace_attempt(conn, digest, invite, now)).await)?;
+    let invited = match attempt {
+        WorkspaceAttempt::Allowed => true,
+        WorkspaceAttempt::InviteRequired => false,
+        WorkspaceAttempt::SignedOut => return Err(StatusCode::UNAUTHORIZED),
+        WorkspaceAttempt::Limited => {
+            return Ok(workspace_error(
+                is_form,
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many reservation attempts. Try again in a minute.",
+            ));
         }
+    };
+    let result = match new_workspace(payload?) {
+        Ok(new) if invited => {
+            db_result(state.db.run(move |conn| db::reserve_workspace(conn, digest, invite, new)).await)
+        }
+        Ok(_) => Ok(Reservation::InviteRequired),
+        Err(status) => Err(status),
+    };
+    Ok(match result {
+        Ok(Reservation::Created(_)) if is_form => Redirect::to("/").into_response(),
+        Ok(Reservation::Created(workspace)) => (StatusCode::CREATED, Json(workspace)).into_response(),
+        Ok(Reservation::Taken) => workspace_error(is_form, StatusCode::CONFLICT, "That slug is taken."),
+        Ok(Reservation::HoldLimit) => {
+            workspace_error(is_form, StatusCode::CONFLICT, "You already have three active workspace holds.")
+        }
+        Ok(Reservation::SignedOut) => workspace_error(is_form, StatusCode::UNAUTHORIZED, "Sign in to continue."),
+        Ok(Reservation::InviteRequired) => workspace_error(is_form, StatusCode::FORBIDDEN, INVITE_ONLY),
+        Err(StatusCode::UNPROCESSABLE_ENTITY) => workspace_error(
+            is_form,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Check the display name, slug and number of seats.",
+        ),
+        Err(status) => workspace_error(is_form, status, "The workspace reservation failed."),
     })
 }
 
-async fn reserve_workspace(
-    state: &Dashboard,
-    digest: [u8; 32],
-    payload: WorkspaceRequest,
-) -> HttpResult<db::Workspace> {
+fn workspace_error(is_form: bool, status: StatusCode, message: &str) -> Response {
+    if !is_form {
+        return status.into_response();
+    }
+    let support = if status == StatusCode::FORBIDDEN { CONTACT_SUPPORT } else { "" };
+    (status, page(&format!(r#"<h1>{message}</h1>{support}<p><a href="/">Back to your workspaces</a></p>"#)))
+        .into_response()
+}
+
+fn new_workspace(payload: WorkspaceRequest) -> HttpResult<NewWorkspace> {
     let display_name = payload.display_name.trim();
     if display_name.is_empty()
         || display_name.chars().count() > 120
@@ -523,12 +628,7 @@ async fn reserve_workspace(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let slug = db::normalise_slug(&payload.slug).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    let new = NewWorkspace { display_name: display_name.to_owned(), slug, plan: payload.plan, seats: payload.seats };
-    match db_result(state.db.run(move |conn| db::reserve_workspace(conn, digest, new)).await)? {
-        Reservation::Created(workspace) => Ok(workspace),
-        Reservation::Taken => Err(StatusCode::CONFLICT),
-        Reservation::SignedOut => Err(StatusCode::UNAUTHORIZED),
-    }
+    Ok(NewWorkspace { display_name: display_name.to_owned(), slug, plan: payload.plan, seats: payload.seats })
 }
 
 async fn workspace_status(
@@ -554,7 +654,16 @@ fn page(content: &str) -> Html<String> {
     ))
 }
 
-async fn dashboard(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> HttpResult<Html<String>> {
+#[derive(Deserialize)]
+struct DashboardQuery {
+    before: Option<String>,
+}
+
+async fn dashboard(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    Query(query): Query<DashboardQuery>,
+) -> HttpResult<Html<String>> {
     let digest = session_digest(&state, &headers);
     let account = match digest {
         Ok(digest) => state.account(digest).await.map(|owner| (digest, owner)),
@@ -563,12 +672,34 @@ async fn dashboard(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> H
     let (digest, owner) = match account {
         Ok(account) => account,
         Err(StatusCode::UNAUTHORIZED) => {
-            return Ok(page(r#"<h1>KRNL Cloud</h1><p><a href="/signup">Sign up</a> <a href="/login">Sign in</a></p>"#));
+            return Ok(page(&format!(r#"<h1>{INVITE_ONLY}</h1>{CONTACT_SUPPORT}<p><a href="/login">Sign in</a></p>"#)));
         }
         Err(error) => return Err(error),
     };
-    let workspaces = db_result(state.db.run(move |conn| db::workspaces(conn, &owner, now())).await)?;
+    let before = query.before.as_deref().map(Uuid::parse_str).transpose().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (mut workspaces, invited) = db_result(
+        state
+            .db
+            .run(move |conn| {
+                let now = now();
+                let workspaces = db::workspaces(conn, &owner, before, now)?;
+                let invited = db::usable_invite(conn, digest, InviteSource::Session, now)?.is_some();
+                Ok((workspaces, invited))
+            })
+            .await,
+    )?;
     let csrf = state.csrf_token(&digest);
+    let has_older = workspaces.len() > db::WORKSPACE_PAGE_SIZE;
+    workspaces.truncate(db::WORKSPACE_PAGE_SIZE);
+    let mut navigation = String::new();
+    if before.is_some() {
+        navigation.push_str(r#"<p><a href="/">Newest workspaces</a></p>"#);
+    }
+    if has_older {
+        let last = workspaces.last().expect("a full page");
+        write!(navigation, r#"<p><a href="/?before={}">Older workspaces</a></p>"#, last.id)
+            .expect("writing to a string");
+    }
     let mut list = String::new();
     for workspace in workspaces {
         let name = escape_html(&workspace.display_name);
@@ -584,9 +715,9 @@ async fn dashboard(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> H
             .expect("writing to a string");
     }
     let workspaces = if list.is_empty() { "<p>No workspaces yet.</p>".into() } else { format!("<ul>{list}</ul>") };
-    Ok(page(&format!(
-        r#"<h1>Your workspaces</h1>{workspaces}
-<h2>Reserve a workspace</h2>
+    let reservation = if invited {
+        format!(
+            r#"<h2>Reserve a workspace</h2>
 <form action="/workspaces" method="post">
 <input type="hidden" name="csrf_token" value="{csrf}">
 <p><label>Display name <input name="display_name" required maxlength="120"></label></p>
@@ -597,7 +728,13 @@ async fn dashboard(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> H
 </fieldset>
 <p><label>Seats <input name="seats" type="number" min="1" value="1" required></label></p>
 <button type="submit">Reserve workspace</button>
-</form>
+</form>"#
+        )
+    } else {
+        format!("<p>{INVITE_ONLY}</p>{CONTACT_SUPPORT}")
+    };
+    Ok(page(&format!(
+        r#"<h1>Your workspaces</h1>{workspaces}{navigation}{reservation}
 <form action="/logout" method="post">
 <input type="hidden" name="csrf_token" value="{csrf}">
 <button type="submit">Sign out</button>

@@ -20,8 +20,7 @@ const MAX_PENDING: usize = 1024;
 const OPEN_SCRIPT: &str = include_str!("open.js");
 
 pub(crate) struct Refresh {
-    pub access_until: i64,
-    pub ciphertext: Vec<u8>,
+    pub session: db::RefreshedSession,
     pub access_token: Zeroizing<String>,
 }
 
@@ -141,11 +140,10 @@ pub(crate) async fn issue_handoff(
     let (session, target) = db_result(lookup)?.ok_or(StatusCode::UNAUTHORIZED)?;
     let target = target.ok_or(StatusCode::NOT_FOUND)?;
     let refresh = state.refresh_session(digest, session).await?;
-    let access_until = refresh.access_until;
     let current = state
         .db
         .run(move |conn| {
-            let owner = db::keep_refresh(conn, digest, access_until, refresh.ciphertext)?;
+            let owner = db::keep_refresh(conn, digest, refresh.session)?;
             let Some(owner) = owner else { return Ok(None) };
             Ok(Some(owned_target(conn, &owner, &id)?))
         })
