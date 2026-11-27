@@ -1626,6 +1626,12 @@ fn people_with_email(r: &krnl_store::Read, email: &str) -> Result<Vec<Person>> {
     Ok(people)
 }
 
+/// The workspace move keeps user IDs, including when a verified WorkOS sign-in is rebound.
+/// An email from an archive must agree with that person and cannot select a different account.
+pub(crate) fn moved_user_matches(r: &krnl_store::Read, user_id: &str, email: &str) -> Result<bool> {
+    Ok(matches!(people_with_email(r, email)?.as_slice(), [person] if person.id == user_id))
+}
+
 /// Make `to` the sign-in of `person`: bound to them here, and on their row.
 fn give_sign_in(w: &krnl_store::Write, person: &Person, to: &str) -> Result<()> {
     sign_in::bind(w, to, &person.id, sign_in::Via::Import)?;
@@ -1732,7 +1738,7 @@ fn rebind_email_mode(store: &Store, email: &str, to: &str, also: bool) -> Result
     })
 }
 
-fn open_auth_database(db: &Path, key: &[u8; 32]) -> Result<Store> {
+pub(crate) fn open_auth_database(db: &Path, key: &[u8; 32]) -> Result<Store> {
     let lock = DbLock::take(db)?;
     lock.check_interrupted()?;
     ensure!(!krnl_keys::database_is_new(lock.path())?, "no workspace database at {}", db.display());

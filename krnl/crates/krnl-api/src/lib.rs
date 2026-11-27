@@ -15,6 +15,7 @@ pub mod backup;
 pub mod functions;
 mod history_http;
 pub mod hosted;
+pub mod inbox_history;
 pub mod live;
 mod mcp_handoff;
 pub mod native_auth;

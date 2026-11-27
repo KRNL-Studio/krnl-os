@@ -149,7 +149,7 @@ pub(crate) use database_form_http::serve_public_form;
 pub(crate) use database_forms::valid_form_token;
 pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
-mod inbox;
+pub(crate) mod inbox;
 mod issue_aging;
 mod issue_bulk;
 mod issue_bulk_move;
