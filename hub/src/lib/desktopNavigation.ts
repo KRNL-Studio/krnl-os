@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { modalOpen } from './keys';
+import { desktopWindowLabel } from '@/homes/native';
 import { homeScopedKey } from '@/homes/scope';
 
 const LAST_PLACE = 'atlas.desktop.lastPlace';
@@ -23,16 +24,21 @@ function write(key: string, value: string) {
   }
 }
 
-/** Where the window was in `homeId`. Each home keeps its own place: a route names one home's workspaces. */
+/** Where this window was in this home. A route names one home's workspaces. */
 export function rememberDesktopPlace(path: string, homeId?: string) {
-  write(homeScopedKey(LAST_PLACE, homeId), path);
+  const key = homeScopedKey(LAST_PLACE, homeId);
+  const label = desktopWindowLabel();
+  write(label ? `${key}.${label}` : key, path);
 }
 
 /** Restore `homeId`'s place before its router starts: at boot, and when a home is opened. */
 export function restoreDesktopPlace(homeId?: string) {
   const { pathname, search, hash, origin } = window.location;
   if (pathname !== '/' || search || hash) return;
-  const saved = read(homeScopedKey(LAST_PLACE, homeId));
+  const key = homeScopedKey(LAST_PLACE, homeId);
+  const label = desktopWindowLabel();
+  // Before routes had window labels, only one place was saved. Give it to the first window on upgrade.
+  const saved = (label ? read(`${key}.${label}`) : null) ?? (!label || label === 'main-0' ? read(key) : null);
   if (!saved?.startsWith('/w/')) return;
   const next = new URL(saved, origin);
   if (next.origin === origin && /^\/w\/[^/]+\/.+/.test(next.pathname)) {

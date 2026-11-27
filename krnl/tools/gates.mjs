@@ -23,7 +23,13 @@ import fs from 'node:fs';
 
 const GATES = { G0: 'Build', G1: 'Parity', G2: 'Tests', G3: 'Live' };
 // The jobs G0 needs from .github/workflows/krnl-ci.yml, by name. A renamed job shows as missing.
-const CORE_JOBS = ['core (fmt, clippy, test)', 'desktop shell (clippy)', 'mac (build, test)', 'windows (check)'];
+const CORE_JOBS = [
+  'core checks (fmt, clippy)',
+  'core tests',
+  'desktop shell (clippy)',
+  'mac (build, test)',
+  'windows (check)',
+];
 // Files in krnl/tools/side-by-side/ that are not module scripts.
 const HARNESS_CODE = new Set(['lib', 'run', 'setup']);
 

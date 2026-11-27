@@ -1,4 +1,5 @@
 use super::*;
+use krnl_store::test_support::{test_dir, TempDir};
 use krnl_store::Store;
 use std::path::PathBuf;
 
@@ -6,23 +7,15 @@ const NOW: f64 = 1_900_000_000_000.0;
 const KEY: [u8; 32] = [61; 32];
 const BUCKET_KEY: &str = "owned-fixture-key";
 
-struct Scratch(PathBuf);
+struct Scratch(TempDir);
 
 impl Scratch {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("krnl-form-limits-{}-{}", std::process::id(), rand::random::<u64>()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = test_dir("krnl-form-limits-");
         Self(dir)
     }
     fn db(&self) -> PathBuf {
-        self.0.join("profile.db")
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        self.0.path().join("profile.db")
     }
 }
 
@@ -74,7 +67,7 @@ fn balances_and_timestamps_survive_closing_and_reopening_the_profile() {
 #[test]
 fn checks_and_refused_takes_leave_stored_state_unchanged() {
     let scratch = Scratch::new();
-    let store = Store::open(&scratch.db(), &KEY).unwrap();
+    let store = Store::open_for_test(&scratch.db(), &KEY).unwrap();
     store
         .read(|r| {
             let changes = r.conn().total_changes();
@@ -110,7 +103,7 @@ fn checks_and_refused_takes_leave_stored_state_unchanged() {
 #[test]
 fn persisted_token_refill_and_fixed_window_boundaries_match_the_source() {
     let scratch = Scratch::new();
-    let store = Store::open(&scratch.db(), &KEY).unwrap();
+    let store = Store::open_for_test(&scratch.db(), &KEY).unwrap();
     store
         .write(|w| {
             assert!(limit(w, &FORM_IP, BUCKET_KEY, 10.0, NOW)?.is_ok());
@@ -143,7 +136,7 @@ fn persisted_token_refill_and_fixed_window_boundaries_match_the_source() {
 #[test]
 fn a_refused_take_says_when_it_would_fit_as_the_source_computes_it() {
     let scratch = Scratch::new();
-    let store = Store::open(&scratch.db(), &KEY).unwrap();
+    let store = Store::open_for_test(&scratch.db(), &KEY).unwrap();
     store
         .write(|w| {
             assert!(limit(w, &FORM_IP, BUCKET_KEY, 10.0, NOW)?.is_ok());
@@ -166,8 +159,8 @@ fn a_refused_take_says_when_it_would_fit_as_the_source_computes_it() {
 fn owner_limit_changes_and_profile_key_and_family_independence() {
     let first = Scratch::new();
     let second = Scratch::new();
-    let a = Store::open(&first.db(), &KEY).unwrap();
-    let b = Store::open(&second.db(), &KEY).unwrap();
+    let a = Store::open_for_test(&first.db(), &KEY).unwrap();
+    let b = Store::open_for_test(&second.db(), &KEY).unwrap();
     a.write(|w| {
         assert!(limit(w, &FORM_DAILY, BUCKET_KEY, 3.0, NOW)?.is_ok());
         let before = held(w, &FORM_DAILY, BUCKET_KEY)?;
@@ -224,7 +217,7 @@ fn rollback_restores_existing_bucket_time_and_discards_new_buckets() {
 #[test]
 fn devmode_frame_and_form_pages_have_independent_address_buckets() {
     let scratch = Scratch::new();
-    let store = Store::open(&scratch.db(), &KEY).unwrap();
+    let store = Store::open_for_test(&scratch.db(), &KEY).unwrap();
     let (_, writes) = store
         .write_tracked(|w| {
             for _ in 0..60 {

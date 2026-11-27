@@ -10,6 +10,7 @@ use crate::functions::purge::{self, Options, Root, RootKind};
 use crate::functions::world::{person, World};
 use crate::storage::{self, UploadRecord};
 use crate::Identity;
+use krnl_store::test_support::test_dir;
 
 fn leads() -> Value {
     json!([
@@ -970,9 +971,8 @@ fn file_uploads_to_one_row_both_survive_and_a_file_from_another_row_page_is_refu
 /// .gt('_creationTime', after) does. TS: hub/convex/databases.ts:1062 refreshTimeFormulas
 #[test]
 fn a_clock_refresh_page_starts_after_the_last_one() {
-    let dir = std::env::temp_dir().join(format!("krnl-time-refresh-{}", krnl_core::new_id(Table::Users)));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = krnl_store::Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
+    let dir = test_dir("krnl-time-refresh-");
+    let store = krnl_store::Store::open_for_test(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
     let me = crate::Identity { token_identifier: "test|me".into(), name: "Me".into(), email: String::new() };
     let app = App::new(store, me, None);
     let clock = json!({ "id": "clock", "name": "Clock", "type": "formula",
@@ -1012,7 +1012,6 @@ fn a_clock_refresh_page_starts_after_the_last_one() {
         })
         .collect();
     assert_eq!(stored, [false, false, true]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // hub/convex/databaseRelations.test.ts

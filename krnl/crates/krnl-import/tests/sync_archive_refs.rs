@@ -80,7 +80,8 @@ fn foreign_and_mistyped_targets_and_missing_required_pages_refuse_the_whole_payl
 fn refusing_a_required_reference_rolls_back_the_archive_write() {
     use krnl_store::Store;
 
-    let path = std::env::temp_dir().join(format!("krnl-managed-{}.db", new_id(Table::Docs)));
+    let dir = krnl_store::test_support::test_dir("krnl-managed-");
+    let path = dir.path().join("krnl.db");
     let store = Store::open(&path, &[65; 32]).unwrap();
     let missing = new_id(Table::Docs);
     let targets = HashMap::new();
@@ -93,7 +94,6 @@ fn refusing_a_required_reference_rolls_back_the_archive_write() {
     assert_eq!(result.unwrap_err().downcast::<ReferenceError>().unwrap(), ReferenceError::Missing(missing));
     assert!(store.ops_since(0, 100).unwrap().0.is_empty());
     drop(store);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

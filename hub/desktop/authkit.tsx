@@ -264,15 +264,32 @@ function hostedToken(force = false): Promise<string | null> {
   return fetching;
 }
 
-async function hostedSignOut() {
+/** Where WorkOS ends its own session after a hosted core's AuthKit sign-out: only WorkOS's own page. */
+// eslint-disable-next-line react-refresh/only-export-components -- a helper this module's tests read
+export function workosLogout(body: unknown): string | null {
+  const url = (body as { logoutUrl?: unknown } | null)?.logoutUrl;
+  if (typeof url !== 'string') return null;
   try {
-    await fetch('/api/auth/signout', { ...SAME_ORIGIN, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const parsed = new URL(url);
+    return parsed.origin === 'https://api.workos.com' && parsed.pathname === '/user_management/sessions/logout' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+async function hostedSignOut() {
+  let next = '/';
+  try {
+    const response = await fetch('/api/auth/signout', { ...SAME_ORIGIN, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    // A core that signed in through WorkOS AuthKit names where WorkOS ends its own session, so the next
+    // sign-in asks who is there (krnl-api remote_auth/session.rs sign_out).
+    next = workosLogout(await response.json().catch(() => null)) ?? '/';
   } catch {
     // Offline: the cookie runs out by itself, and this page forgets the token now.
   }
   access = null;
   markSession(false);
-  window.location.assign('/');
+  window.location.assign(next);
 }
 
 const base = {

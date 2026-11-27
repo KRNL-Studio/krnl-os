@@ -6,7 +6,7 @@
 //! The app serves one sign-in. A test binds its token to the person calling, as `signIn` gives
 //! today's tests a client per person.
 
-use std::path::PathBuf;
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::Arc;
 
 use krnl_api::{rpc, App, Identity};
@@ -20,13 +20,7 @@ const TOKEN: &str = "local|tester";
 
 struct World {
     app: Arc<App>,
-    dir: PathBuf,
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).ok();
-    }
+    _dir: TempDir,
 }
 
 fn doc(v: Value) -> Doc {
@@ -38,12 +32,10 @@ fn text(v: &Value) -> String {
 }
 
 fn world(name: &str) -> World {
-    let dir =
-        std::env::temp_dir().join(format!("krnl-members-{}-{name}-{:x}", std::process::id(), rand::random::<u64>()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[9u8; 32]).unwrap();
+    let dir = test_dir(&format!("krnl-members-{name}-"));
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[9u8; 32]).unwrap();
     let me = Identity { token_identifier: TOKEN.into(), name: "Tester".into(), email: String::new() };
-    World { app: Arc::new(App::new(store, me, None)), dir }
+    World { app: Arc::new(App::new(store, me, None)), _dir: dir }
 }
 
 impl World {

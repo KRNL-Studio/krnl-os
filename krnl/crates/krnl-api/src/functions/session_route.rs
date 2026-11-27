@@ -104,6 +104,7 @@ pub(crate) fn may_push(r: &Read, key: &Doc, actor_id: Option<&str>) -> AppResult
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use krnl_store::test_support::{test_dir, TempDir};
     use std::collections::HashMap;
 
     use krnl_store::{Store, Write};
@@ -112,40 +113,41 @@ pub(crate) mod tests {
     use crate::functions::fields;
 
     /// A store of rows put in directly, as today's tests set them up with `t.run`.
-    pub(crate) struct Db(Store);
+    pub(crate) struct Db {
+        store: Store,
+        _dir: TempDir,
+    }
 
     impl Db {
         pub(crate) fn new(name: &str) -> Db {
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let dir = std::env::temp_dir().join(format!("krnl-{name}-{}-{nanos}", std::process::id()));
-            std::fs::create_dir(&dir).unwrap();
-            Db(Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap())
+            let dir = test_dir(&format!("krnl-{name}-"));
+            Db { store: Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap(), _dir: dir }
         }
 
         pub(crate) fn put(&self, table: Table, v: Value) -> String {
-            self.0.write(|w| w.insert(table, fields(v))).unwrap()
+            self.store.write(|w| w.insert(table, fields(v))).unwrap()
         }
 
         pub(crate) fn patch(&self, table: Table, id: &str, v: Value) {
-            self.0.write(|w| w.patch(table, id, fields(v))).unwrap();
+            self.store.write(|w| w.patch(table, id, fields(v))).unwrap();
         }
 
         pub(crate) fn get(&self, table: Table, id: &str) -> Option<Doc> {
-            self.0.read(|r| r.get(table, id)).unwrap()
+            self.store.read(|r| r.get(table, id)).unwrap()
         }
 
         pub(crate) fn read<T>(&self, f: impl FnOnce(&Read) -> AppResult<T>) -> T {
-            self.0.read(|r| Ok(f(r))).unwrap().unwrap()
+            self.store.read(|r| Ok(f(r))).unwrap().unwrap()
         }
 
         /// Runs `f` as one change, rolled back if it fails, as a mutation's is.
         pub(crate) fn write<T>(&self, f: impl FnOnce(&Write) -> AppResult<T>) -> T {
-            self.0.write(|w| f(w).map_err(anyhow::Error::from)).unwrap()
+            self.store.write(|w| f(w).map_err(anyhow::Error::from)).unwrap()
         }
 
         pub(crate) fn rows(&self, table: Table, field: &str, value: &str) -> Vec<Doc> {
             let all = |_: &Viewer, _: &Doc| true;
-            self.0
+            self.store
                 .read(|r| {
                     Ok(r.scan(table, &[(field, json!(value))], Order::Asc, None)?.visible_page(&viewer(), &all, 100))
                 })
@@ -206,7 +208,7 @@ pub(crate) mod tests {
         let lapsed = live_session(&db, &x.ws, &x.agent, now_ms() - CLAIM_LAPSE_MS - 1.0);
         assert_eq!(named(&lapsed), None, "not heard from for as long as a claim lasts");
         let ended = live_session(&db, &x.ws, &x.agent, now_ms());
-        db.0.write(|w| w.patch(Table::LiveSessions, &ended, fields(json!({ "endedAt": now_ms() })))).unwrap();
+        db.store.write(|w| w.patch(Table::LiveSessions, &ended, fields(json!({ "endedAt": now_ms() })))).unwrap();
         assert_eq!(named(&ended), None, "ended");
         let theirs = live_session(&db, &x.ws, &x.rohit, now_ms());
         assert_eq!(named(&theirs), None, "another member's");

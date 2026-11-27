@@ -798,10 +798,10 @@ fn pins_keep_their_project() {
 #[test]
 fn signing_keys_parse_and_validate_the_first_public_point() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use p256::{elliptic_curve::sec1::ToEncodedPoint, SecretKey};
+    use p256::{elliptic_curve::sec1::ToSec1Point, SecretKey};
     use pass::devmode_keys;
     let sk = SecretKey::from_slice(&[1; 32]).unwrap();
-    let point = sk.public_key().to_encoded_point(false);
+    let point = sk.public_key().to_sec1_point(false);
     let good = json!({"kty":"EC","crv":"P-256","kid":"first","d":URL_SAFE_NO_PAD.encode(sk.to_bytes()),"x":URL_SAFE_NO_PAD.encode(point.x().unwrap()),"y":URL_SAFE_NO_PAD.encode(point.y().unwrap())});
     for raw in [good.clone(), json!([good.clone()]), json!({"keys":[good.clone()]})] {
         let k = devmode_keys(Some(&raw.to_string())).unwrap().unwrap();

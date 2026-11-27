@@ -20,23 +20,25 @@ mod tests {
 
     #[test]
     fn upgrade_records_release_boundary_without_rewriting_old_workspace() {
-        let path = temp_db("release-boundary-upgrade");
+        let (_path_dir, path) = temp_db("release-boundary-upgrade");
         let key = [67u8; 32];
         let id = krnl_core::id::new_id(Table::Workspaces);
         let doc = r#"{"name":"Pre-release workspace","color":"blue"}"#;
         let old_names: Vec<_> = schema::migrations().filter(|m| m.name != NAME).collect();
         {
-            let old = connect(&path, &key).unwrap();
-            old.execute_batch(
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(
                 "create table migrations (name text primary key, at real not null) without rowid;
                  pragma user_version = 1000;",
             )
             .unwrap();
             for migration in &old_names {
-                old.execute_batch(schema::deletions::sql(&old, migration).unwrap()).unwrap();
-                old.execute("insert into migrations (name, at) values (?1, 1)", [migration.name]).unwrap();
+                tx.execute_batch(schema::deletions::sql(&tx, migration).unwrap()).unwrap();
+                tx.execute("insert into migrations (name, at) values (?1, 1)", [migration.name]).unwrap();
             }
-            old.execute("insert into workspaces (id, created, doc) values (?1, 2, ?2)", (&id, doc)).unwrap();
+            tx.execute("insert into workspaces (id, created, doc) values (?1, 2, ?2)", (&id, doc)).unwrap();
+            tx.commit().unwrap();
         }
 
         let migrated = || {

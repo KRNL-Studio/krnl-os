@@ -1,6 +1,7 @@
 //! hub/convex/clientErrors.test.ts and hub/server/client-errors.test.ts, ported. Not here: the one
 //! that runs docs/go-live.md's SQL against Postgres.
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -26,12 +27,10 @@ fn person(letters: &str) -> Identity {
     }
 }
 
-fn app(name: &str) -> Arc<App> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-errors-{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open_for_test(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
-    Arc::new(App::new(store, person("owner"), None))
+fn app(name: &str) -> (TempDir, Arc<App>) {
+    let dir = test_dir(&format!("krnl-errors-{name}-"));
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
+    (dir, Arc::new(App::new(store, person("owner"), None)))
 }
 
 /// A mutation by `who`, in its own transaction.
@@ -92,7 +91,7 @@ fn messages(app: &App) -> Vec<String> {
 
 #[test]
 fn the_same_error_is_one_row_with_a_count_whatever_numbers_are_in_the_message() {
-    let app = app("count");
+    let (_app_dir, app) = app("count");
     report(&app, json!({ "message": "Row 12 is missing" }));
     report(&app, json!({ "message": "Row 345 is missing" }));
     report(&app, json!({ "message": "Row 6 is missing", "count": 5 }));
@@ -106,7 +105,7 @@ fn the_same_error_is_one_row_with_a_count_whatever_numbers_are_in_the_message() 
 
 #[test]
 fn the_same_message_on_another_page_or_from_the_server_is_another_row() {
-    let app = app("pages");
+    let (_app_dir, app) = app("pages");
     report(&app, json!({}));
     report(&app, json!({ "route": "/w/abc/chat" }));
     report(&app, json!({ "source": "server", "route": "issues:create" }));
@@ -119,7 +118,7 @@ fn the_same_message_on_another_page_or_from_the_server_is_another_row() {
 
 #[test]
 fn a_row_keeps_only_a_short_scrubbed_message_and_a_route_without_ids() {
-    let app = app("scrubbed");
+    let (_app_dir, app) = app("scrubbed");
     let message =
         format!("Could not save for ana@example.com in doc k57abc9def0123456789xyz0123456789 {}", "x".repeat(900));
     let route = "/w/k57abc9def0123456789xyz0123456789/docs/k57zzz9def0123456789xyz0123456789?token=secret#top";
@@ -134,7 +133,7 @@ fn a_row_keeps_only_a_short_scrubbed_message_and_a_route_without_ids() {
 
 #[test]
 fn a_report_names_a_workspace_only_when_the_reporter_is_a_member_of_it() {
-    let app = app("names");
+    let (_app_dir, app) = app("names");
     let (owner, stranger) = (person("owner"), person("stranger"));
     let ws = owner_of(&app, &owner, "Build");
     mutate(&app, &stranger, "users:ensure", json!({}));
@@ -170,7 +169,7 @@ fn old(i: usize) -> String {
 /// one. None has been told of, so the oldest row of all is the one to go.
 #[test]
 fn only_the_newest_1000_rows_are_kept() {
-    let app = app("newest");
+    let (_app_dir, app) = app("newest");
     put_rows(
         &app,
         (1..=MAX_CLIENT_ERRORS).map(|i| {
@@ -292,7 +291,7 @@ fn long_messages_share_the_preview_so_every_named_error_is_in_it() {
 
 #[test]
 fn a_new_error_pushes_out_the_oldest_one_owners_have_heard_of_however_many_untold_ones_are_older() {
-    let app = app("told");
+    let (_app_dir, app) = app("told");
     let row = |fingerprint: String, last_seen: usize, told: bool| {
         let mut row = json!({ "source": "browser", "fingerprint": fingerprint, "message": fingerprint, "route": "/",
                               "firstSeen": last_seen, "lastSeen": last_seen, "count": 1, "told": told });
@@ -399,7 +398,7 @@ fn fault(app: &App, who: &Identity, ws: &str, route: &str, message: &str, count:
 #[test]
 fn owners_get_one_inbox_item_a_day_about_their_workspaces_new_errors_most_frequent_first_and_nothing_on_a_day_without_any(
 ) {
-    let app = app("daily");
+    let (_app_dir, app) = app("daily");
     let (owner, ws) = digest_world(&app, "Build");
     fault(&app, &owner, &ws, "/w/x/chat", "Chat broke", 1);
     fault(&app, &owner, &ws, "/w/x/docs", "Docs broke", 3);
@@ -442,7 +441,7 @@ fn owners_get_one_inbox_item_a_day_about_their_workspaces_new_errors_most_freque
 
 #[test]
 fn errors_that_name_no_workspace_go_to_the_owners_of_atlas_errors_workspace_and_to_nobody_when_it_is_not_set() {
-    let app = app("unowned");
+    let (_app_dir, app) = app("unowned");
     let (_, ops) = digest_world(&app, "Ops");
     let (other_owner, other) = digest_world(&app, "Other");
     let server = |route: &str| {
@@ -483,7 +482,7 @@ fn errors_that_name_no_workspace_go_to_the_owners_of_atlas_errors_workspace_and_
 
 #[test]
 fn every_owner_hears_and_a_day_with_more_workspaces_than_one_run_tells_the_rest_in_the_next_runs_once_each() {
-    let app = app("batches");
+    let (_app_dir, app) = app("batches");
     let big = digest_world(&app, "Big");
     let mut owners: Vec<Value> =
         (0..59).map(|i| json!({ "kind": "human", "name": format!("Owner {i}"), "role": "owner" })).collect();
@@ -534,7 +533,7 @@ fn post(app: &App, who: Option<&Identity>, body: &str) -> StatusCode {
 
 #[test]
 fn post_api_client_error_records_a_report_from_the_browser_signed_in_or_not() {
-    let app = app("post");
+    let (_app_dir, app) = app("post");
     let body = json!({ "message": "TypeError: x is undefined", "route": "/w/abcdefghij0123456789/docs?tab=1" });
     let res = answer(&app, None, &body.to_string(), now_ms());
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
@@ -550,7 +549,7 @@ fn post_api_client_error_records_a_report_from_the_browser_signed_in_or_not() {
 
 #[test]
 fn only_the_apps_own_page_can_send_a_report_and_without_the_launch_token_nothing_is_kept() {
-    let app = app("token");
+    let (_app_dir, app) = app("token");
     let body = json!({ "message": "TypeError: x is undefined", "route": "/w/abc/docs" }).to_string();
     let send = |token: Option<&str>| {
         let mut headers = axum::http::HeaderMap::new();
@@ -571,7 +570,7 @@ fn only_the_apps_own_page_can_send_a_report_and_without_the_launch_token_nothing
 /// The core's own line: what took a page down is in the app's log too, cleaned as the table keeps it.
 #[test]
 fn a_report_from_the_page_is_named_in_the_apps_log_cleaned_as_it_is_kept() {
-    let app = app("logged");
+    let (_app_dir, app) = app("logged");
     let body = json!({
         "message": "Could not find public function for 'nothing:here'",
         "route": "/w/abcdefghij0123456789/p/abcdefghij0123456789/product-docs?token=secret",
@@ -591,7 +590,7 @@ fn a_report_from_the_page_is_named_in_the_apps_log_cleaned_as_it_is_kept() {
 
 #[test]
 fn a_malformed_or_oversized_report_is_refused_and_nothing_is_kept() {
-    let app = app("malformed");
+    let (_app_dir, app) = app("malformed");
     assert_eq!(post(&app, None, "not json"), StatusCode::BAD_REQUEST);
     assert_eq!(post(&app, None, &json!({ "route": "/x" }).to_string()), StatusCode::BAD_REQUEST);
     assert_eq!(post(&app, None, &json!({ "message": "   ", "route": "/x" }).to_string()), StatusCode::BAD_REQUEST);
@@ -603,7 +602,7 @@ fn a_malformed_or_oversized_report_is_refused_and_nothing_is_kept() {
 
 #[test]
 fn reports_are_limited_per_caller_and_one_caller_cannot_use_up_anothers() {
-    let app = app("limited");
+    let (_app_dir, app) = app("limited");
     // The limit counts per calendar minute, so every call uses one instant a second into this
     // minute: reading the clock per call lets a slow run cross into the next minute and reset it.
     let t = (now_ms() / 60_000.0).floor() * 60_000.0 + 1_000.0;
@@ -630,7 +629,7 @@ fn rpc(app: &Arc<App>, caller: &Identity, calls: Value) -> Value {
 
 #[test]
 fn a_report_does_not_use_up_the_callers_allowance_for_the_app_itself() {
-    let app = app("allowance");
+    let (_app_dir, app) = app("allowance");
     for _ in 0..11 {
         post(&app, None, &json!({ "message": "Boom", "route": "/" }).to_string());
     }
@@ -642,7 +641,7 @@ fn a_report_does_not_use_up_the_callers_allowance_for_the_app_itself() {
 fn an_rpc_call_that_fails_with_a_server_error_is_recorded_with_its_function() {
     // Arguments the function does not take: the client sees "Server Error". Today's row also has the
     // server's commit, which this build does not know.
-    let app = app("server-error");
+    let (_app_dir, app) = app("server-error");
     let answer = rpc(
         &app,
         &person("owner"),
@@ -659,7 +658,7 @@ fn an_rpc_call_that_fails_with_a_server_error_is_recorded_with_its_function() {
 
 #[test]
 fn a_path_with_more_than_one_colon_names_no_function_it_is_refused_and_nothing_is_recorded() {
-    let app = app("colons");
+    let (_app_dir, app) = app("colons");
     let call = json!([{ "kind": "query", "path": "users:me:Acquisition Northwind", "args": { "surprise": true } }]);
     let answer = rpc(&app, &person("owner"), call);
     assert!(answer["results"][0]["errorMessage"].as_str().unwrap().contains("Could not find public function"));
@@ -668,7 +667,7 @@ fn a_path_with_more_than_one_colon_names_no_function_it_is_refused_and_nothing_i
 
 #[test]
 fn an_error_a_function_throws_on_purpose_is_not_recorded() {
-    let app = app("on-purpose");
+    let (_app_dir, app) = app("on-purpose");
     let call = json!([{ "kind": "mutation", "path": "workspaces:create", "args": { "name": "Nobody signed in" } }]);
     let answer = rpc(&app, &person("nobody"), call);
     assert_eq!(answer["results"][0]["status"], "error");
@@ -678,7 +677,7 @@ fn an_error_a_function_throws_on_purpose_is_not_recorded() {
 
 #[test]
 fn a_server_error_that_keeps_happening_writes_one_row_now_and_then_with_how_many_it_held_back() {
-    let app = app("held");
+    let (_app_dir, app) = app("held");
     let t = now_ms();
     report_at(&app, "issues:list", "connection 41 reset", t);
     report_at(&app, "issues:list", "connection 42 reset", t + 1_000.0);
@@ -692,7 +691,7 @@ fn a_server_error_that_keeps_happening_writes_one_row_now_and_then_with_how_many
 
 #[test]
 fn however_many_different_server_errors_there_are_only_so_many_are_recorded_a_minute() {
-    let app = app("minute");
+    let (_app_dir, app) = app("minute");
     let t = now_ms() + 10.0 * 60_000.0;
     for i in 0..SERVER_REPORTS_PER_MINUTE as usize + 10 {
         report_at(&app, "issues:vary", &format!("unknown field f{}", "x".repeat(i)), t);
@@ -705,7 +704,7 @@ fn however_many_different_server_errors_there_are_only_so_many_are_recorded_a_mi
 
 #[test]
 fn reporting_a_server_error_never_fails_even_when_it_cannot_be_recorded() {
-    let app = app("unwritable");
+    let (_app_dir, app) = app("unwritable");
     let rename = |from: &str, to: &str| {
         let sql = format!("alter table {from} rename to {to}");
         app.store.write(|w| Ok(w.conn().execute(&sql, [])?)).unwrap();

@@ -165,7 +165,7 @@ async fn public_document_steps_keep_marks_and_null_attributes_across_rollback_an
 
     let path = app.store.path().to_owned();
     let who = app.identity.clone();
-    drop(f);
+    drop(f.w.app);
     let reopened =
         std::sync::Arc::new(crate::App::new(krnl_store::Store::open_for_test(&path, &[5u8; 32]).unwrap(), who, None));
     assert_eq!(agent_tool(&reopened, &key, AGENT, "doc_read", read_args).await, (200, before));

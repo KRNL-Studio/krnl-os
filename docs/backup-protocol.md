@@ -270,3 +270,65 @@ fresh stream. Prefer native catch-up and handoff when a live device survives. Af
 or compromise, retire old devices, rotate scope keys and the backup master key and publish a new
 full verified checkpoint. The previous good checkpoint stays retained while the replacement is
 unfinished. Schedule backup daily and on demand and show the last receipt timestamp and any lag.
+
+## 5. Hosted database backups
+
+This section describes `krnl-serve`'s R2 backups. Sections 1–4 describe the device backup
+protocol under `/api/backup/v1/`.
+
+The hosted core holds a SQLite read transaction while it checks integrity and local attachments,
+records remote references, and reads pages in order. It releases the reader before checking those
+remote objects. It checks the source header against the page size and reserve of a freshly keyed
+restore target. It refuses layouts that target cannot restore. The snapshot preserves the freelist
+and committed WAL pages and replaces the SQLCipher reserve bytes on each page with zeros.
+SQLCipher regenerates those IVs and MACs when restoring. Plaintext pages
+stay in memory, with SQLite's temporary storage set to memory. The backup holds one private,
+compressed and encrypted spool file for the upload.
+
+New backups use `<prefix>/backups/<UTC timestamp>-<random>.krnl-db.zenc`. The envelope uses
+unsigned big-endian integers and contains the following fields.
+
+- A 48-byte header with ASCII `KRNLBKP2`, 32 random salt bytes, and the eight-byte
+  uncompressed SQLite image length.
+- One frame per 1 MiB of the image, with a shorter final data frame if needed. Each contains a
+  four-byte ciphertext length (including the 16-byte tag), followed by one independent zstd
+  frame sealed with AES-256-GCM. The writer uses zstd level 1.
+- A final frame with the same length prefix and tag. Its encrypted payload is the eight-byte
+  image length followed by the 32-byte SHA-256 of the uncompressed image. The object ends here.
+
+The key is 32 bytes from HKDF-SHA256 with the header salt, the 32 decoded bytes of
+`KRNL_DB_KEY_HEX` as input key material, and ASCII `KRNL OS hosted backup v2 AES-256-GCM`
+as info. The nonce is four zero bytes followed by the eight-byte frame index starting at zero.
+Each frame authenticates the entire header, a 32-byte object binding, the eight-byte frame
+index, a one-byte footer flag (zero for data and one for the footer), and its four-byte
+ciphertext length in that order. The object binding is SHA-256 of the eight-byte UTF-8 bucket
+name length, the bucket name bytes, and the full UTF-8 object key bytes. Restore uses the same
+bucket and object key, including the workspace prefix.
+The AES-GCM implementation clears its expanded key on drop. The raw HKDF output is zeroised
+after initialising the cipher.
+
+The writer streams the uploaded object back through the restore download path and checks its
+length and SHA-256 before writing the `.ok` marker. Markers record `bytes` and `sha256`. v2 also
+records `format: 2` and `databaseBytes`. New markers carry `recoveryChecks: 1` after checking the
+completed local attachment layout, remote attachment lengths and the backup object's digest.
+Retention waits until there are enough such recovery points
+in this workspace's backup directory before deleting older objects. Legacy `.krnl-db` backups
+and early v2 backups remain eligible for restore.
+
+A binary older than PR #456 counts v2 markers towards retention even though it cannot restore
+their objects. Its pruning can remove the last usable v1 backups. Before rolling back, disable
+scheduled backups and keep both formats in place. Use a v2-capable binary for any recovery,
+and resume backups when that version is back in service. [Fly rollback procedure](fly.md#rolling-back-the-image-after-v2-backups-exist).
+
+Restore checks that the local build supports the SQLite pager module before downloading any
+candidate when v2 is eligible. It checks the marker, transport length and digest, then identifies
+the envelope by its header. For v2 it verifies every tag, the decompressed length and digest, and the exact end of
+the object before creating a staged database. It then reads the verified spool again and
+writes pages through SQLCipher into the staged database. Since the copied pages include the
+committed WAL, the staged file starts in rollback-journal mode. Both formats use the same attachment
+checks, workspace preparation, integrity check, atomic install and rollback. See
+[the Fly restore drill](fly.md#restore-drill).
+
+An object store may respond to the first ranged GET with the entire backup. The writer's read-back
+and restore both stream that response. The deadline allows 120 seconds plus one second per MiB,
+up to a day. The transfer also fails after 30 seconds without receiving bytes.

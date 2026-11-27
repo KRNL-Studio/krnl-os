@@ -4,7 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, expect, test, vi } from 'vitest';
 import { listenForDesktopMenu, rememberDesktopPlace, restoreDesktopPlace, useSidebarBranch } from '../src/lib/desktopNavigation';
 
-const enterDesktop = () => Object.defineProperty(window, '__KRNL_LOCAL__', { value: {}, configurable: true });
+const enterDesktop = (windowLabel = 'main-0') =>
+  Object.defineProperty(window, '__KRNL_LOCAL__', { value: { windowLabel }, configurable: true });
 const address = () => window.location.pathname + window.location.search + window.location.hash;
 const place = '/w/workspace/p/project/chat/channel?m=thread#reply';
 
@@ -18,6 +19,32 @@ afterEach(() => {
 test('a desktop launch at the root restores the workspace page with its search and fragment', () => {
   enterDesktop();
   rememberDesktopPlace(place);
+  restoreDesktopPlace();
+  expect(address()).toBe(place);
+});
+
+test('each window restores its own workspace page after relaunch', () => {
+  const second = '/w/workspace/docs';
+  enterDesktop('main-0');
+  rememberDesktopPlace(place, 'local');
+  enterDesktop('main-1');
+  rememberDesktopPlace(second, 'local');
+
+  enterDesktop('main-0');
+  restoreDesktopPlace('local');
+  expect(address()).toBe(place);
+  window.history.replaceState(null, '', '/');
+  enterDesktop('main-1');
+  restoreDesktopPlace('local');
+  expect(address()).toBe(second);
+});
+
+test('only the first window picks up the route saved before window labels', () => {
+  localStorage.setItem('atlas.desktop.lastPlace', place);
+  enterDesktop('main-1');
+  restoreDesktopPlace();
+  expect(address()).toBe('/');
+  enterDesktop('main-0');
   restoreDesktopPlace();
   expect(address()).toBe(place);
 });

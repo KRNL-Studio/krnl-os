@@ -10,16 +10,22 @@
 # front of it (Caddy here; a load balancer that terminates TLS does as well):
 #
 #   docker run -d --name krnl -p 127.0.0.1:8080:8080 -v krnl-data:/data \
+#     -e KRNL_INIT=1 \
 #     -e KRNL_DB_KEY_HEX=<64 hex digits> \
 #     -e KRNL_PUBLIC_ORIGIN=https://krnl.example.com \
 #     -e KRNL_ALLOWED_HOSTS=krnl.example.com \
 #     -e KRNL_AUTH_TOKENS='[{"token":"<32+ letters, digits or -._~+/>","id":"me","name":"Me","admin":true}]' \
 #     krnl-serve
 #
+# KRNL_INIT=1 is for the first start only, on an empty volume: without it a hosted core refuses to make
+# a new workspace. Start it again without KRNL_INIT afterwards.
+#
 #   # /etc/caddy/Caddyfile
 #   krnl.example.com {
 #     reverse_proxy 127.0.0.1:8080
 #   }
+#
+# On Fly.io: fly.toml at the repository's root, and docs/fly.md.
 #
 # Inside the container it listens on 0.0.0.0:8080 (the container's own interface; `-p 127.0.0.1:...`
 # keeps it off the host's public one). `--auth-mode local` refuses any address but loopback, so the image
@@ -61,7 +67,14 @@
 # instead, and only from a loopback peer: a TLS proxy on the same machine and network namespace. With
 # `-p 127.0.0.1:8080:8080` the container sees Docker's bridge, not loopback, so every caller shares one
 # address; to have callers' own, run with `--network host -e KRNL_LISTEN=127.0.0.1:8080` and
-# KRNL_TRUST_PROXY=1. Never set it with the port reachable from anywhere but the proxy.
+# KRNL_TRUST_PROXY=1. Never set it with the port reachable from anywhere but the proxy. Behind another
+# proxy, KRNL_TRUSTED_PROXIES (CIDRs) names the peers that are the proxy, and KRNL_TRUST_PROXY_HEADER
+# (x-forwarded-for or fly-client-ip) the header it names callers in; a header from any other peer is
+# ignored. Fly.io's settings are in fly.toml, and why in docs/fly.md.
+#
+# A new volume: the core refuses to start with no /data/krnl.db rather than serve an empty workspace.
+# Pass -e KRNL_INIT=1 once for a new workspace, or -e KRNL_RESTORE=1 once to restore the newest backup
+# first (the object store's settings needed), then start without it.
 #
 # Health: GET /healthz (and /api/health) answers {"ok":true,"ready":true,...}, 503 once it is stopping.
 # `docker stop` sends SIGTERM: the core stops taking connections, closes its realtime sockets, stops its
@@ -76,7 +89,7 @@
 # A restore, with the core stopped: of the newest verified backup that passes every check (a newer one
 # damaged, or naming an object the bucket no longer holds, is passed over and said), or of the one
 # --backup-key (KRNL_BACKUP_KEY) names from `krnl-serve backup list`. --max-import-bytes bounds the
-# download, and the disk must have room for twice the backup.
+# object and database sizes. Leave room for the compressed spool and twice the database.
 #   docker run --rm -v krnl-data:/data -e KRNL_DB_KEY_HEX=... -e KRNL_BLOB_BACKEND=s3 -e KRNL_S3_... \
 #     krnl-serve krnl-serve backup restore --db /data/krnl.db --force [--backup-key <prefix>/backups/...]
 # An import or restore that replaces a database is atomic: a crash part way leaves /data/krnl.db.importing,
@@ -96,13 +109,15 @@ RUN npm run build:desktop
 # ----- The core -----
 FROM rust:${RUST_VERSION}-bookworm AS core
 ARG RUST_VERSION
-# libdbus for the keychain crate krnl-keys links (a hosted core keys its database with KRNL_DB_KEY_HEX);
-# perl and make build the vendored OpenSSL under SQLCipher.
+# libdbus for the keychain crate krnl-keys links. SQLCipher links system libcrypto.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libdbus-1-dev pkg-config perl make \
+ && apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config \
  && rm -rf /var/lib/apt/lists/*
 # The image's toolchain is the one rust-toolchain.toml pins; this keeps rustup from fetching its extras.
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
+# Fly's remote builder has 4 GB and no swap. krnl-api in 4 codegen units peaks at about 3.5 GB and is
+# killed there. 16 units and 2 jobs peak at about 2.6 GB, for a slower build of the same code.
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=2
 WORKDIR /src/krnl
 COPY krnl/ ./
 # The one file outside krnl/ the core compiles in (include_str! in
@@ -119,13 +134,27 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ----- What runs -----
 FROM debian:bookworm-slim AS serve
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libdbus-1-3 \
+ && apt-get install -y --no-install-recommends ca-certificates libdbus-1-3 libssl3 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin krnl \
  && install -d -o krnl -g krnl -m 0700 /data
 COPY --from=core /out/krnl-serve /usr/local/bin/krnl-serve
 COPY --from=ui /src/hub/dist-desktop /srv/ui
-USER krnl
+# The core runs as krnl, never root. A volume a platform mounts on /data comes owned by root (Fly mounts
+# its volumes uid 0, mode 0755), so the entrypoint, started as root, gives /data and what is in it to
+# krnl and then runs the command as krnl. Started as any other user, it runs the command as it is.
+# setpriv is util-linux's, which Debian always has.
+COPY --chmod=0755 <<'EOF' /usr/local/bin/krnl-entrypoint
+#!/bin/sh
+set -eu
+if [ "$(id -u)" = 0 ]; then
+  chown krnl:krnl /data
+  chmod 0700 /data
+  find /data -xdev \( ! -user krnl -o ! -group krnl \) -exec chown -h krnl:krnl {} +
+  exec setpriv --reuid=krnl --regid=krnl --init-groups -- "$@"
+fi
+exec "$@"
+EOF
 VOLUME ["/data"]
 ENV KRNL_DB=/data/krnl.db \
     KRNL_LISTEN=0.0.0.0:8080 \
@@ -135,5 +164,5 @@ ENV KRNL_DB=/data/krnl.db \
     RUST_LOG=info
 EXPOSE 8080
 STOPSIGNAL SIGTERM
-ENTRYPOINT []
+ENTRYPOINT ["/usr/local/bin/krnl-entrypoint"]
 CMD ["krnl-serve", "serve"]

@@ -440,6 +440,7 @@ impl<'c> Read<'c> {
 
     /// Page by committed transaction so a cursor can never split a multi-row write.
     pub fn sync_outbox_v2(&self, after: i64, limit: u32) -> Result<BTreeMap<i64, Vec<CapturedV2Mutation>>> {
+        self.require_complete_journal()?;
         if self.sync_capture_device_v2()?.is_none() {
             return Ok(BTreeMap::new());
         }
@@ -457,6 +458,10 @@ impl<'c> Read<'c> {
     }
 
     pub fn sync_outbox_transaction_v2(&self, id: TransactionId) -> Result<Option<(i64, Vec<CapturedV2Mutation>)>> {
+        self.require_complete_journal()?;
+        if self.sync_capture_device_v2()?.is_none() {
+            return Ok(None);
+        }
         let seq: Option<i64> = self
             .conn
             .prepare_cached("select seq from sync_outbox_v2 where transaction_id = ?1")?
@@ -470,6 +475,7 @@ impl<'c> Read<'c> {
     /// For an outbox transaction captured before routing plans existed, a dependency's
     /// next captured before image can recover a later local update or deletion.
     pub fn next_sync_before_v2(&self, after: i64, row: &TypedRowId) -> Result<Option<Option<Doc>>> {
+        self.require_complete_journal()?;
         let record: Option<String> = self
             .conn
             .prepare_cached(
@@ -481,6 +487,7 @@ impl<'c> Read<'c> {
     }
 
     pub fn sync_outbox_plan_v2(&self, seq: i64) -> Result<Option<Vec<u8>>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&OUTBOX_PLAN_MIGRATION)? {
             return Ok(None);
         }
@@ -697,6 +704,7 @@ impl<'c> Write<'c> {
     }
 
     pub(crate) fn enable_sync_capture_after_baseline_v2(&self, device: [u8; 32]) -> Result<()> {
+        self.require_sync_writer()?;
         if let Some(previous) = self.sync_capture_device_v2()? {
             ensure!(previous == device, "sync capture is already bound to a different device");
         } else {
@@ -992,6 +1000,18 @@ impl<'c> Write<'c> {
 
     fn log_new_row(&self, table: Table, id: &str, created: f64, body: &Doc) -> Result<()> {
         if !self.local_projection.get() {
+            if !self.records_legacy_ops() {
+                if !local_write_table(table) {
+                    self.mark_legacy_history_incomplete()?;
+                    if table == Table::Workspaces {
+                        self.remember_workspace(id)?;
+                    }
+                    if let Some(workspace) = body.get("workspaceId").and_then(Value::as_str) {
+                        self.remember_workspace(workspace)?;
+                    }
+                }
+                return Ok(());
+            }
             self.log(&self.tick(), table, id, "_creationTime", Some(&created_value(created)))?;
             for (key, value) in body {
                 self.log_change(table, id, key, None, Some(value))?;
@@ -1010,9 +1030,19 @@ impl<'c> Write<'c> {
                 }
             }
         }
+        if self.may_have_unlogged_rows()? {
+            if let Some(table) = table_number_of(id).and_then(Table::from_number).filter(|t| !local_write_table(*t)) {
+                if self.read_untracked(table, id)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
         Ok(self
             .conn
-            .prepare_cached("select 1 from merge_ops where id = ?1 limit 1")?
+            .prepare_cached(
+                "select 1 from legacy_row_history where id = ?1 and merged_change
+                 union all select 1 from merge_ops where id = ?1 limit 1",
+            )?
             .query_row([id], |_| Ok(()))
             .optional()?
             .is_some())
@@ -1090,6 +1120,9 @@ impl<'c> Write<'c> {
             if self.local_projection.get() {
                 self.remember_projection_fields_v2(table, id, &before, &after)?;
             } else {
+                if !self.records_legacy_ops() && !local_write_table(table) && shared_before != shared_after {
+                    self.mark_legacy_history_incomplete()?;
+                }
                 for k in fields.keys() {
                     if !same_json(shared_before.get(k), shared_after.get(k)) {
                         self.log_change(table, id, k, shared_before.get(k), shared_after.get(k))?;
@@ -1113,6 +1146,7 @@ impl<'c> Write<'c> {
             }
             track::note_write(self, table, Some(&before), Some(&after))?;
             self.capture_sync_change(table, id, Some(&shared_before), Some(&shared_after), None)?;
+            self.forget_obsolete_template_proofs(table, &before, Some(&after))?;
             Ok(after)
         })
     }
@@ -1130,6 +1164,14 @@ impl<'c> Write<'c> {
         before: Option<&Value>,
         after: Option<&Value>,
     ) -> Result<()> {
+        if !self.records_legacy_ops() {
+            if field == "workspaceId" && !local_write_table(table) {
+                if let Some(workspace) = after.and_then(Value::as_str) {
+                    self.remember_workspace(workspace)?;
+                }
+            }
+            return Ok(());
+        }
         if let (true, Some(Value::Object(new))) = (merged_per_key(table, field), after) {
             let empty = Map::new();
             let old = match before {
@@ -1162,7 +1204,12 @@ impl<'c> Write<'c> {
         self.sync_row_write(table, || {
             let Some(before) = self.remove_row(table, id)? else { return Ok(None) };
             if !self.local_projection.get() {
-                self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
+                if self.records_legacy_ops() {
+                    self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
+                } else {
+                    self.remember_deleted_row(table, id)?;
+                    self.forget_obsolete_template_proofs(table, &before, None)?;
+                }
             }
             // remove_row already tracks the before image.
             let shared_before = self.shared_before_v2(table, id, &before)?;
@@ -1208,7 +1255,8 @@ mod tests {
 
     #[test]
     fn ordinary_edge_writes_track_invalidation_without_entering_either_log() {
-        let store = Store::open_for_test(&temp_db("sync-local-edge"), &[2; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("sync-local-edge");
+        let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
         let table = Table::DatabaseRelationEdges;
         let edge = store
             .write(|w| {
@@ -1246,7 +1294,8 @@ mod tests {
 
     #[test]
     fn database_capture_excludes_computed_sets_clears_and_images() {
-        let store = Store::open_for_test(&temp_db("sync-computed-capture"), &[2; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("sync-computed-capture");
+        let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
         let (database, row) = store
             .write(|w| {
                 w.enable_sync_capture_v2([3; 32])?;
@@ -1342,7 +1391,8 @@ mod tests {
 
     #[test]
     fn sync_capture_rolls_back_rows_origins_and_outbox_and_stays_off_by_default() {
-        let store = Store::open_for_test(&temp_db("sync-capture-rollback"), &[2; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("sync-capture-rollback");
+        let store = Store::open_with_legacy_ops(&store_path, &[2; 32]).unwrap();
         let legacy = store.write(|w| w.insert(Table::Issues, obj(json!({"title":"standalone"})))).unwrap();
         let legacy_history = store.ops_since(0, 100).unwrap();
         assert!(store.read(|r| r.sync_outbox_v2(0, 10)).unwrap().is_empty());
@@ -1375,9 +1425,9 @@ mod tests {
 
     #[test]
     fn sync_capture_groups_concurrent_writes_and_retains_their_origins_after_restart() {
-        let path = temp_db("sync-capture-restart");
+        let (_path_dir, path) = temp_db("sync-capture-restart");
         let key = [2; 32];
-        let store = Store::open_for_test(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         store.write(|w| w.enable_sync_capture_v2([5; 32])).unwrap();
         std::thread::scope(|scope| {
             for label in ["first", "second"] {
@@ -1395,7 +1445,7 @@ mod tests {
             }
         });
         drop(store);
-        let store = Store::open_for_test(&path, &key).unwrap();
+        let store = Store::open(&path, &key).unwrap();
         let mut transactions = std::collections::BTreeSet::new();
         let mut after = 0;
         let mut edit = None;
@@ -1433,7 +1483,8 @@ mod tests {
         let import = ImportOrigin { archive_sha256: [7; 32], importer_plan: 3 };
         let mut keys = Vec::new();
         for device in [[3; 32], [4; 32]] {
-            let store = Store::open_for_test(&temp_db("sync-capture-promote"), &[2; 32]).unwrap();
+            let (_store_dir, store_path) = temp_db("sync-capture-promote");
+            let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
             assert!(store.write(|w| w.enable_sync_capture_v2(device)).is_ok());
             let row = TypedRowId::new(Table::DatabaseRows, id.clone()).unwrap();
             let body = || obj(json!({"values":{"cell":null}}));
@@ -1465,9 +1516,10 @@ mod tests {
     #[test]
     fn sync_capture_batch_receipt_is_atomic_idempotent_and_restartable() {
         use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope};
-        let path = temp_db("sync-capture-receipt");
+        let (_path_dir, path) = temp_db("sync-capture-receipt");
         let key = [2; 32];
-        let source = Store::open_for_test(&temp_db("sync-capture-sender"), &key).unwrap();
+        let (_source_dir, source_path) = temp_db("sync-capture-sender");
+        let source = Store::open_with_legacy_ops(&source_path, &key).unwrap();
         source
             .write(|w| {
                 w.enable_sync_capture_v2([5; 32])?;
@@ -1492,7 +1544,7 @@ mod tests {
             sequence: 1,
             batch_hash: [9; 32],
         };
-        let target = Store::open_for_test(&path, &key).unwrap();
+        let target = Store::open_with_legacy_ops(&path, &key).unwrap();
         let mut invalid = mutation.clone();
         invalid.row = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
         invalid.operations[0].change = Change::Set { field: Field::Column("_reserved".into()), value: Value::Null };
@@ -1509,7 +1561,7 @@ mod tests {
         let receipt = target.write(|w| w.apply_batch_v2(&batch, std::slice::from_ref(&mutation))).unwrap();
         assert_eq!(receipt.dirty_rows.as_slice(), std::slice::from_ref(&mutation.row));
         drop(target);
-        let target = Store::open_for_test(&path, &key).unwrap();
+        let target = Store::open_with_legacy_ops(&path, &key).unwrap();
         let (retry, writes) =
             target.write_tracked(|w| w.apply_batch_v2(&batch, std::slice::from_ref(&mutation))).unwrap();
         assert_eq!(retry, receipt);
@@ -1548,7 +1600,8 @@ mod tests {
         use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope};
         use krnl_core::Hlc;
 
-        let store = Store::open_for_test(&temp_db("sync-capture-deferred"), &[2; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("sync-capture-deferred");
+        let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
         let workspace = TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap();
         let batch = BatchProvenance {
             scope: Scope { workspace, place: Place::Workspace, feature: Feature::Issues, epoch: 1 },
@@ -1584,7 +1637,8 @@ mod tests {
 
     #[test]
     fn sync_capture_caught_tracking_error_rolls_back_the_mutation() {
-        let store = Store::open_for_test(&temp_db("sync-capture-tracking"), &[2; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("sync-capture-tracking");
+        let store = Store::open_with_legacy_ops(&store_path, &[2; 32]).unwrap();
         let issue = store.write(|w| w.insert(Table::Issues, obj(json!({"workspaceId": 42})))).unwrap();
         let legacy = store.ops_since(0, 100).unwrap();
         let (_, writes) = store
@@ -1605,7 +1659,8 @@ mod tests {
         use krnl_core::sync_types::{BatchProvenance, Feature, Place, Scope};
         use krnl_core::Hlc;
 
-        let store = Store::open_for_test(&temp_db("sync-capture-seed-edit"), &[2; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("sync-capture-seed-edit");
+        let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
         let row = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
         let mut batch = BatchProvenance {
             scope: Scope {
@@ -1676,7 +1731,8 @@ mod tests {
 
     #[test]
     fn sync_capture_replace_does_not_log_projected_fields() {
-        let store = Store::open_for_test(&temp_db("sync-capture-projection-replace"), &[2; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("sync-capture-projection-replace");
+        let store = Store::open_for_test(&store_path, &[2; 32]).unwrap();
         let id = store
             .write(|w| {
                 w.enable_sync_capture_v2([3; 32])?;
@@ -1719,7 +1775,8 @@ mod tests {
 
     #[test]
     fn insert_get_patch_and_walk() {
-        let store = Store::open_for_test(&temp_db("docs"), &[2u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("docs");
+        let store = Store::open_for_test(&store_path, &[2u8; 32]).unwrap();
         let ws = store.write(|w| w.insert(Table::Workspaces, obj(json!({"name": "Studio"})))).unwrap();
         let ids: Vec<String> = store
             .write(|w| {
@@ -1759,19 +1816,20 @@ mod tests {
 
     #[test]
     fn data_survives_a_restart() {
-        let path = temp_db("restart");
+        let (_path_dir, path) = temp_db("restart");
         let id = {
-            let store = Store::open_for_test(&path, &[3u8; 32]).unwrap();
+            let store = Store::open(&path, &[3u8; 32]).unwrap();
             store.write(|w| w.insert(Table::Users, obj(json!({"name": "Rohit", "email": "r@example.com"})))).unwrap()
         };
-        let store = Store::open_for_test(&path, &[3u8; 32]).unwrap();
+        let store = Store::open(&path, &[3u8; 32]).unwrap();
         let found = store.read(|r| r.first(Table::Users, &[("email", json!("r@example.com"))])).unwrap().unwrap();
         assert_eq!(found["_id"], id.as_str());
     }
 
     #[test]
     fn a_legacy_float_does_not_clock_a_field_or_cell_again() {
-        let store = Store::open_for_test(&temp_db("number-equality"), &[3u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("number-equality");
+        let store = Store::open_for_test(&store_path, &[3u8; 32]).unwrap();
         let id = store
             .write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"old": [1.0, -0.0], "edit": 2}}))))
             .unwrap();
@@ -1810,8 +1868,9 @@ mod tests {
     }
 
     /// 100 messages in channel c, a damaged one, then 20 more.
-    fn channel_with_a_damaged_row(name: &str) -> Store {
-        let store = Store::open_for_test(&temp_db(name), &[4u8; 32]).unwrap();
+    fn channel_with_a_damaged_row(name: &str) -> (crate::test_support::TempDir, Store) {
+        let (dir, store_path) = temp_db(name);
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let add = |from: usize, to: usize| {
             store
                 .write(|w| {
@@ -1825,7 +1884,7 @@ mod tests {
         add(0, 100);
         damage(&store, Table::Messages, r#"{"channelId": "c", "body": "damaged",}"#);
         add(100, 120);
-        store
+        (dir, store)
     }
 
     fn edited(store: &Store) -> u64 {
@@ -1837,7 +1896,7 @@ mod tests {
     /// there quietly and the write committed the first batch's edits.
     #[test]
     fn a_write_that_walks_past_a_damaged_row_fails_and_changes_nothing() {
-        let store = channel_with_a_damaged_row("damaged-write");
+        let (_dir, store) = channel_with_a_damaged_row("damaged-write");
         let undone = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = std::cell::Cell::new(0);
         let failed = store
@@ -1867,7 +1926,7 @@ mod tests {
     /// before it, along an index as along equal fields.
     #[test]
     fn a_read_that_walks_past_a_damaged_row_is_an_error_not_a_partial_answer() {
-        let store = channel_with_a_damaged_row("damaged-read");
+        let (_dir, store) = channel_with_a_damaged_row("damaged-read");
         let failed = store
             .read(|r| {
                 let walk = r.scan(Table::Messages, &[("channelId", json!("c"))], Order::Asc, None)?;
@@ -1911,7 +1970,8 @@ mod tests {
     /// be run again when they change. Before KOB-411 the error was dropped.
     #[test]
     fn a_row_a_walk_cannot_note_as_read_fails_the_read() {
-        let store = Store::open_for_test(&temp_db("damaged-note"), &[4u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("damaged-note");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
         let issue =
             store.write(|w| w.insert(Table::Issues, obj(json!({"workspaceId": "w", "title": "Launch"})))).unwrap();
         store.write(|w| w.insert(Table::IssueActivity, obj(json!({"issueId": issue, "kind": "comment"})))).unwrap();
@@ -1951,7 +2011,8 @@ mod tests {
     /// same rows through an index: without it a lookup that finds nothing reads the whole table.
     #[test]
     fn a_scan_seeks_the_index_that_starts_with_its_fields() {
-        let store = Store::open_for_test(&temp_db("docs-scan-plan"), &[8u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("docs-scan-plan");
+        let store = Store::open_for_test(&store_path, &[8u8; 32]).unwrap();
         for eq in [
             vec![("boardId", json!("b")), ("name", json!("a.png"))],
             vec![("name", json!("a.png")), ("boardId", json!("b"))],
@@ -1974,7 +2035,8 @@ mod tests {
 
     #[test]
     fn creation_ordered_expression_index_list_covers_the_schema() {
-        let store = Store::open_for_test(&temp_db("ordered-expression-coverage"), &[8u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("ordered-expression-coverage");
+        let store = Store::open_for_test(&store_path, &[8u8; 32]).unwrap();
         store
             .read(|r| {
                 // PRAGMA reports a null column name for an expression. Index key order
@@ -2005,7 +2067,8 @@ mod tests {
 
     #[test]
     fn scans_seek_expression_indexes_in_creation_order() {
-        let store = Store::open_for_test(&temp_db("ordered-expression-scans"), &[8u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("ordered-expression-scans");
+        let store = Store::open_for_test(&store_path, &[8u8; 32]).unwrap();
         for (table, field, index) in [
             (Table::Issues, "projectId", "issues_by_project"),
             (Table::Members, "workspaceId", "members_by_workspace"),
@@ -2028,7 +2091,8 @@ mod tests {
 
     #[test]
     fn an_issue_scan_by_project_and_status_streams_in_creation_order() {
-        let store = Store::open_for_test(&temp_db("ordered-issue-status-scan"), &[8u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("ordered-issue-status-scan");
+        let store = Store::open_for_test(&store_path, &[8u8; 32]).unwrap();
         let plan = scan_plan(&store, Table::Issues, &[("projectId", json!("project")), ("status", json!("todo"))]);
         assert!(plan.starts_with("SEARCH issues USING INDEX issues_by_project ("), "{plan}");
         assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
@@ -2038,7 +2102,8 @@ mod tests {
     // TS: hub/server/engine/sql.ts:174 and runtime.ts:781 distinguish JSON kinds and absent from explicit null.
     #[test]
     fn scans_first_and_count_use_typed_equality_across_batches_and_cursors() {
-        let store = Store::open_for_test(&temp_db("docs-scan-typed"), &[9u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("docs-scan-typed");
+        let store = Store::open_for_test(&store_path, &[9u8; 32]).unwrap();
         let values = [
             json!(1),
             json!(1.0),
@@ -2163,7 +2228,8 @@ mod tests {
     // TS: hub/server/engine/nulCharacter.test.ts:10
     #[test]
     fn text_is_stored_without_u0000_by_insert_patch_and_a_moved_row() {
-        let store = Store::open_for_test(&temp_db("docs-nul"), &[5u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("docs-nul");
+        let store = Store::open_for_test(&store_path, &[5u8; 32]).unwrap();
         let with = json!({"body": "a\u{0}b", "meta": {"note": "\u{0}x\u{0}", "n": 1}, "tags": ["p\u{0}q", 2, null]});
         let without = json!({"body": "ab", "meta": {"note": "x", "n": 1}, "tags": ["pq", 2, null]});
         let id = store.write(|w| w.insert(Table::Messages, obj(with.clone()))).unwrap();
@@ -2195,7 +2261,8 @@ mod tests {
 
     #[test]
     fn replace_keeps_explicit_null_and_skips_equivalent_cleaned_numbers() {
-        let store = Store::open_for_test(&temp_db("replace-cleaned"), &[5u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("replace-cleaned");
+        let store = Store::open_for_test(&store_path, &[5u8; 32]).unwrap();
         let table = Table::DatabaseRows;
         let id = store.write(|w| w.insert(table, obj(json!({"values":{"cell":[1, "ab"]},"title":"old"})))).unwrap();
         let before = store.ops_since(0, 100).unwrap();
@@ -2213,7 +2280,8 @@ mod tests {
     /// A row with no U+0000 is stored byte for byte as before, and nothing in it is rewritten.
     #[test]
     fn text_without_u0000_is_stored_as_it_came() {
-        let store = Store::open_for_test(&temp_db("docs-no-nul"), &[6u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("docs-no-nul");
+        let store = Store::open_for_test(&store_path, &[6u8; 32]).unwrap();
         let fields = json!({"body": "a \\u0000 b \\\\u0000 é \u{1}", "meta": {"z": [1.5, "\n"], "a": true}, "literal\\u0000key": "ok"});
         let id = store.write(|w| w.insert(Table::Messages, obj(fields.clone()))).unwrap();
         assert_eq!(stored(&store, Table::Messages, &id), fields.to_string());
@@ -2227,7 +2295,8 @@ mod tests {
     /// so it is passed on as it was sent.
     #[test]
     fn a_synced_change_is_stored_without_u0000() {
-        let store = Store::open_for_test(&temp_db("docs-nul-sync"), &[7u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("docs-nul-sync");
+        let store = Store::open_for_test(&store_path, &[7u8; 32]).unwrap();
         let id = new_id(Table::Messages);
         let ops = [
             crate::Op {
@@ -2265,7 +2334,8 @@ mod tests {
     // TS: hub/server/engine/sql.ts:174 compare casts raw query values to JSONB.
     #[test]
     fn scans_first_and_count_refuse_raw_nul_query_values() {
-        let store = Store::open_for_test(&temp_db("scan-nul-query"), &[27u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("scan-nul-query");
+        let store = Store::open_for_test(&store_path, &[27u8; 32]).unwrap();
         store.write(|w| w.insert(Table::BoardMedia, obj(json!({"storageId":"ab","probe":"ab"})))).unwrap();
         let log = store.ops_since(0, 10000).unwrap();
         for field in ["storageId", "probe"] {
@@ -2288,7 +2358,8 @@ mod tests {
 
     #[test]
     fn nul_keys_refuse_local_mutations_and_are_dropped_from_received_values() {
-        let store = Store::open_for_test(&temp_db("docs-key-refusal"), &[13u8; 32]).unwrap();
+        let (_store_dir, store_path) = temp_db("docs-key-refusal");
+        let store = Store::open_for_test(&store_path, &[13u8; 32]).unwrap();
         let id = store.write(|w| w.insert(Table::Messages, obj(json!({"body":"before"})))).unwrap();
         let before = stored(&store, Table::Messages, &id);
         let log = store.ops_since(0, 10000).unwrap();

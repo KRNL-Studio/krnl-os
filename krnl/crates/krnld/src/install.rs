@@ -91,7 +91,7 @@ pub async fn over_ssh(alias: &str, o: &Install, progress: impl Fn(&str)) -> anyh
     let version = String::from_utf8_lossy(&sent.out).trim().to_string();
 
     progress("starting it as a service");
-    let mut command = format!("{dir}/krnld service install");
+    let mut command = format!("KRNLD_RESTART_SERVICE=1 {dir}/krnld service install");
     for a in o.service_args.iter().chain(o.force.then(|| "--force".to_string()).iter()) {
         command.push(' ');
         command.push_str(&quote(a));

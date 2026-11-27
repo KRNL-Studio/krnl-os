@@ -167,17 +167,20 @@ pub fn start(app: &Arc<App>) {
     start_backups(app);
 }
 
-/// The encrypted backup job (backup.rs): every `interval`, a verified `VACUUM INTO` copy of the database
-/// goes up to the object store's `{prefix}/backups/`, and only the newest `retain` verified ones are kept.
+/// Each tick checks for database changes. When a copy is due, it uploads a verified encrypted backup
+/// and keeps the newest `retain` verified copies.
 /// A backup that fails is tried again on the next tick; the job never writes to the database.
 fn start_backups(app: &Arc<App>) {
     let Some(config) = app.backups.get().cloned() else { return };
     let app2 = app.clone();
     let task = tokio::spawn(async move {
         let app = app2;
+        let mut backups = crate::backup::ScheduledBackups::default();
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + config.interval, config.interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(config.interval) => {}
+                _ = ticks.tick() => {}
                 _ = app.shutdown.signaled() => break,
             }
             if app.shutdown.is_set() {
@@ -186,13 +189,23 @@ fn start_backups(app: &Arc<App>) {
             let (worker, config) = (app.clone(), config.clone());
             match tokio::task::spawn_blocking(move || {
                 let _work = worker.shutdown.blocking_work();
-                crate::backup::backup_once(&worker, &config)
+                let result = backups.tick(&worker, &config, std::time::Instant::now());
+                (backups, result)
             })
             .await
             {
-                Ok(Ok(made)) => tracing::info!("[backup] {made:?}"),
-                Ok(Err(e)) => tracing::error!("[backup] the backup failed; trying again next time: {e:#}"),
-                Err(e) => tracing::error!("[backup] the backup stopped: {e}"),
+                Ok((state, result)) => {
+                    backups = state;
+                    match result {
+                        Ok(Some(made)) => tracing::info!("[backup] {made:?}"),
+                        Ok(None) => tracing::debug!("[backup] skipped an unchanged database"),
+                        Err(e) => tracing::error!("[backup] the backup failed; trying again next time: {e:#}"),
+                    }
+                }
+                Err(e) => {
+                    backups = crate::backup::ScheduledBackups::default();
+                    tracing::error!("[backup] the backup stopped: {e}");
+                }
             }
         }
         tracing::info!("[backup] the backup job stopped");

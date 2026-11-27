@@ -4,11 +4,12 @@
 //!   krnl-serve [serve] --db PATH [--keychain PROFILE | --key-hex HEX] [--listen HOST:PORT | --port N]
 //!              [--ui DIR] [--token T] [--name N] [--email E]
 //!              [--auth-mode local|token|workos] [--tokens-file FILE] [--public-origin ORIGIN]
-//!              [--jwks-url URL --issuer ISS [--audience AUD] (--workos-org-id ORG | --workos-subject SUB)
-//!               [--admin-role ROLE]...]
-//!              [--cors-origin ORIGIN]... [--allowed-host HOST]... [--trust-proxy]
+//!              [[--workos-client-id CLIENT] [--jwks-url URL --issuer ISS] [--audience AUD]
+//!               (--workos-org-id ORG | --workos-subject SUB) [--admin-role ROLE]...]
+//!              [--cors-origin ORIGIN]... [--allowed-host HOST]...
+//!              [--trust-proxy [--trust-proxy-header x-forwarded-for|fly-client-ip] [--trusted-proxy CIDR]...]
 //!              [--workos-allowed-origin ORIGIN]
-//!              [--backup-interval-secs N [--backup-retain N]] [--blob-delete-grace-secs N]
+//!              [--backup-interval-secs N [--backup-retain N]] [--blob-delete-grace-secs N] [--init | --restore]
 //!   krnl-serve snapshot export --db PATH (--keychain PROFILE | --key-hex HEX) --out FILE
 //!              [--snapshot-key-hex HEX] [--force]
 //!   krnl-serve snapshot import --in FILE --db PATH (--keychain PROFILE | --key-hex HEX)
@@ -16,8 +17,12 @@
 //!   krnl-serve backup restore --db PATH (--keychain PROFILE | --key-hex HEX) [--force] [--backup-key KEY]
 //!              [--max-import-bytes N]
 //!   krnl-serve backup list
+//!   krnl-serve maintenance confirm-single-writer --db PATH (--keychain PROFILE | --key-hex HEX)
+//!   krnl-serve maintenance prune-ops --db PATH --confirm-single-writer (--keychain PROFILE | --key-hex HEX)
+//!   krnl-serve maintenance vacuum --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth sign-ins --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
+//!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO
 //!
 //! (`snapshot-export` and `snapshot-import` are the same as `snapshot export` and `snapshot import`.)
 //!
@@ -31,14 +36,38 @@
 //! Each flag can come from the environment instead: KRNL_DB, KRNL_DB_KEY_HEX, KRNL_KEYCHAIN_PROFILE,
 //! KRNL_LISTEN, KRNL_UI_DIR, KRNL_AUTH_MODE, KRNL_AUTH_TOKENS (a JSON array), KRNL_TOKENS_FILE,
 //! KRNL_PUBLIC_ORIGIN, KRNL_WORKOS_JWKS_URL, KRNL_WORKOS_ISSUER, KRNL_WORKOS_AUDIENCE, KRNL_WORKOS_ORG_ID,
-//! KRNL_WORKOS_SUBJECT, KRNL_WORKOS_ADMIN_ROLES (comma separated), KRNL_ADMIN_TOKEN, KRNL_CORS_ORIGINS and
+//! KRNL_WORKOS_SUBJECT, KRNL_WORKOS_ADMIN_ROLES (comma separated), KRNL_WORKOS_CLIENT_ID,
+//! KRNL_WORKOS_API_KEY (no flag: a flag shows in the process list), KRNL_ADMIN_TOKEN, KRNL_CORS_ORIGINS and
 //! KRNL_ALLOWED_HOSTS (comma separated), KRNL_BACKUP_INTERVAL_SECS, KRNL_BACKUP_RETAIN,
 //! KRNL_BLOB_DELETE_GRACE_SECS, KRNL_MAX_IMPORT_BYTES, KRNL_SHUTDOWN_GRACE_SECS, KRNL_TRUST_PROXY (1),
-//! KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
+//! KRNL_TRUST_PROXY_HEADER, KRNL_TRUSTED_PROXIES (comma separated), KRNL_INIT (1), KRNL_RESTORE (1), KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
 //! (storage_s3.rs).
+//! The server defaults to two Tokio workers and up to 16 blocking threads. Set KRNL_WORKER_THREADS or
+//! TOKIO_WORKER_THREADS to change the worker count, and KRNL_MAX_BLOCKING_THREADS for the blocking pool.
+//!
+//! `--workos-client-id` (with KRNL_WORKOS_API_KEY) has a WorkOS core sign browsers in itself, with WorkOS
+//! AuthKit (remote_auth/authkit.rs): `/auth/sign-in` goes to WorkOS, which comes back to the redirect URI
+//! `--public-origin` + `/auth/callback`, so the public origin is required, and the redirect URI must be
+//! listed in the WorkOS dashboard. The JWKS URL and issuer then default to the client's own
+//! (`https://api.workos.com/sso/jwks/CLIENT`, `https://api.workos.com/user_management/CLIENT`).
+//!
+//! `auth rebind` gives the one person with `--email` the sign-in `--to` (`workos|<user id>`, `token|<id>`
+//! or `local`), for an account WorkOS cannot match by itself. A WorkOS sign-in no one is bound to yet is
+//! given, when WorkOS says its email is verified, to the one member here with that email and no WorkOS
+//! sign-in, without this (snapshot.rs `bind_by_verified_email`).
+//!
+//! A hosted core refuses to start when its database is missing (a new or unmounted volume) rather than
+//! make an empty workspace: restore a backup or import an export first, or pass `--init` (KRNL_INIT=1)
+//! once for a workspace that is meant to be new. A core for one person makes its database as before.
+//! `--restore` (KRNL_RESTORE=1) makes the start a restore: with no database, the newest verified
+//! backup (or KRNL_BACKUP_KEY's) is put in place first, as `backup restore` would, and then served. With
+//! a database there it does nothing. Unset both once the workspace is up (docs/fly.md).
 //!
 //! `--trust-proxy` takes a loopback peer (a TLS proxy such as Caddy on this machine) at its word about the
-//! caller's address (`X-Forwarded-For`, `X-Real-IP`), so the per-address limits count each caller.
+//! caller's address (the last `X-Forwarded-For` entry, else `X-Real-IP`), so the per-address limits count
+//! each caller. `--trusted-proxy CIDR` names the peers that are the proxy instead of loopback, and
+//! `--trust-proxy-header fly-client-ip` reads Fly's `Fly-Client-IP` instead (docs/fly.md). A header from
+//! any other peer is ignored.
 //! `--workos-allowed-origin` names the one KRNL Cloud dashboard origin that may hand a browser a session
 //! (`POST /auth/session`) across origins; it must be on the same site as this core for the cookie to
 //! stick.
@@ -57,19 +86,20 @@
 //! KRNL_SHUTDOWN_GRACE_SECS (10), and only then folds the WAL into the database file.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use krnl_api::backup::BackupConfig;
-use krnl_api::hosted::Cors;
-use krnl_api::remote_auth::{AuthMode, RemoteAuth, WorkosConfig};
+use krnl_api::hosted::{Cors, TrustProxy};
+use krnl_api::remote_auth::{AuthKitConfig, AuthMode, RemoteAuth, WorkosConfig};
 use krnl_api::snapshot::{ExportOptions, ImportOptions, Rebind};
 use krnl_api::storage_s3::{S3Client, S3Config};
 use krnl_api::{App, Identity};
 use krnl_keys::KeySource;
-use krnl_store::{DbLock, Store};
+use krnl_store::Store;
 
 /// The value after `name`, or the environment's `env`.
 fn arg(args: &[String], name: &str, env: Option<&str>) -> Option<String> {
@@ -98,6 +128,29 @@ fn number(args: &[String], name: &str, env: &str) -> Result<Option<u64>> {
         .transpose()
 }
 
+fn serve_runtime(env: impl Fn(&str) -> Option<String>) -> Result<tokio::runtime::Runtime> {
+    let configured = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    let limit = |name: &str, fallback: Option<&str>, default| {
+        let (name, value) = match configured(name) {
+            Some(value) => (name, Some(value)),
+            None => fallback.map_or((name, None), |name| (name, configured(name))),
+        };
+        match value {
+            Some(value) => value
+                .trim()
+                .parse::<NonZeroUsize>()
+                .map(NonZeroUsize::get)
+                .with_context(|| format!("{name} must be a positive thread count")),
+            None => Ok(default),
+        }
+    };
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(limit("KRNL_WORKER_THREADS", Some("TOKIO_WORKER_THREADS"), 2)?)
+        .max_blocking_threads(limit("KRNL_MAX_BLOCKING_THREADS", None, 16)?)
+        .enable_all()
+        .build()?)
+}
+
 fn main() -> Result<()> {
     krnl_api::limit_heaps();
     tracing_subscriber::fmt()
@@ -113,10 +166,12 @@ fn main() -> Result<()> {
         (Some("backup"), Some("restore")) => backup_restore(&args),
         (Some("backup"), Some("list")) => backup_list(),
         (Some("backup"), other) => bail!("backup takes restore or list, not {other:?}"),
+        (Some("maintenance"), _) => maintenance(&args),
         (Some("auth"), Some("rebind-owner")) => auth_rebind(&args),
+        (Some("auth"), Some("rebind")) => auth_rebind_email(&args),
         (Some("auth"), Some("sign-ins")) => auth_sign_ins(&args),
-        (Some("auth"), other) => bail!("auth takes rebind-owner or sign-ins, not {other:?}"),
-        _ => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(&args)),
+        (Some("auth"), other) => bail!("auth takes rebind-owner, rebind or sign-ins, not {other:?}"),
+        _ => serve_runtime(|name| std::env::var(name).ok())?.block_on(serve(&args)),
     }
 }
 
@@ -205,6 +260,66 @@ fn backup_list() -> Result<()> {
     Ok(())
 }
 
+fn maintenance(args: &[String]) -> Result<()> {
+    let action = args.get(2).map(String::as_str);
+    let prune = action == Some("prune-ops");
+    let usage = match action {
+        Some("confirm-single-writer") =>
+            "usage: krnl-serve maintenance confirm-single-writer --db PATH [--key-hex HEX | --keychain PROFILE]",
+        Some("prune-ops") =>
+            "usage: krnl-serve maintenance prune-ops --db PATH --confirm-single-writer [--key-hex HEX | --keychain PROFILE]",
+        Some("vacuum") =>
+            "usage: krnl-serve maintenance vacuum --db PATH [--key-hex HEX | --keychain PROFILE]",
+        _ => bail!("maintenance takes confirm-single-writer, prune-ops or vacuum"),
+    };
+    let options = &args[3..];
+    if options.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{usage}");
+        return Ok(());
+    }
+
+    let mut db = None;
+    let mut key = false;
+    let mut confirmed = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let mut value = || {
+            options
+                .next()
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .with_context(|| format!("{option} requires a value\n{usage}"))
+        };
+        match option.as_str() {
+            "--db" if db.is_none() => db = Some(PathBuf::from(value()?)),
+            "--key-hex" | "--keychain" if !key => {
+                value()?;
+                key = true;
+            }
+            "--confirm-single-writer" if prune && !confirmed => confirmed = true,
+            _ => bail!("unexpected or duplicate maintenance argument\n{usage}"),
+        }
+    }
+    let db = db.with_context(|| usage)?;
+    ensure!(!prune || confirmed, "{usage}");
+    let key = database_key(args, false)?;
+    match action {
+        Some("confirm-single-writer") => {
+            krnl_api::hosted::confirm_workspace_single_writer(&db, &key)?;
+            println!("{}", serde_json::json!({ "confirmedSingleWriter": true }));
+        }
+        Some("prune-ops") => {
+            let deleted = krnl_api::hosted::prune_workspace_ops(&db, &key, confirmed)?;
+            println!("{}", serde_json::json!({ "deletedOps": deleted }));
+        }
+        Some("vacuum") => {
+            let (before, after) = krnl_api::hosted::vacuum_workspace(&db, &key)?;
+            println!("{}", serde_json::json!({ "beforeBytes": before, "afterBytes": after }));
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 fn auth_rebind(args: &[String]) -> Result<()> {
     let db = db_path(args)?;
     let key = database_key(args, false)?;
@@ -213,6 +328,17 @@ fn auth_rebind(args: &[String]) -> Result<()> {
     let rebind: Rebind = format!("{from}:{to}").parse()?;
     let store = Store::open(&db, &key)?;
     let done = krnl_api::snapshot::rebind_owner(&store, &rebind)?;
+    println!("{}", serde_json::to_string(&done)?);
+    Ok(())
+}
+
+fn auth_rebind_email(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let key = database_key(args, false)?;
+    let email = arg(args, "--email", None).context("--email EMAIL is required")?;
+    let to = arg(args, "--to", None).context("--to SIGN-IN is required (workos|ID, token|ID or local)")?;
+    let store = Store::open(&db, &key)?;
+    let done = krnl_api::snapshot::rebind_email(&store, &email, &to)?;
     println!("{}", serde_json::to_string(&done)?);
     Ok(())
 }
@@ -256,13 +382,22 @@ fn remote_auth(args: &[String], mode: AuthMode) -> Result<RemoteAuth> {
             RemoteAuth::tokens(&json, admin.as_deref())
         }
         AuthMode::Workos => {
-            let jwks =
-                arg(args, "--jwks-url", Some("KRNL_WORKOS_JWKS_URL")).context("--auth-mode workos needs --jwks-url")?;
-            let mut config = WorkosConfig::new(
-                url::Url::parse(&jwks).context("--jwks-url is not a URL")?,
-                arg(args, "--issuer", Some("KRNL_WORKOS_ISSUER"))
-                    .context("--auth-mode workos needs KRNL_WORKOS_ISSUER")?,
-            );
+            let client = arg(args, "--workos-client-id", Some("KRNL_WORKOS_CLIENT_ID")).map(|c| c.trim().to_owned());
+            let jwks = arg(args, "--jwks-url", Some("KRNL_WORKOS_JWKS_URL"))
+                .or_else(|| client.as_deref().map(AuthKitConfig::default_jwks_url))
+                .context("--auth-mode workos needs --jwks-url (or --workos-client-id)")?;
+            let issuer = arg(args, "--issuer", Some("KRNL_WORKOS_ISSUER"))
+                .or_else(|| client.as_deref().map(AuthKitConfig::default_issuer))
+                .context("--auth-mode workos needs KRNL_WORKOS_ISSUER (or --workos-client-id)")?;
+            let mut config = WorkosConfig::new(url::Url::parse(&jwks).context("--jwks-url is not a URL")?, issuer);
+            if let Some(client_id) = client {
+                let api_key = std::env::var("KRNL_WORKOS_API_KEY")
+                    .ok()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+                    .context("--workos-client-id needs KRNL_WORKOS_API_KEY")?;
+                config.authkit = Some(AuthKitConfig { client_id, api_key });
+            }
             config.audience = arg(args, "--audience", Some("KRNL_WORKOS_AUDIENCE"));
             config.admin_roles = args_all(args, "--admin-role", "KRNL_WORKOS_ADMIN_ROLES");
             config.org_id = arg(args, "--workos-org-id", Some("KRNL_WORKOS_ORG_ID"));
@@ -311,6 +446,33 @@ fn backups_and_grace(args: &[String], blobs: bool) -> Result<(Option<BackupConfi
     Ok((Some(config), grace))
 }
 
+fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Config>) -> Result<(Store, [u8; 32])> {
+    let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
+    ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
+    let (db, lock) = krnl_api::snapshot::lock_destination(db)?;
+    let new = krnl_api::hosted::check_new_workspace(&db, hosted, init || restore)?;
+    if restore {
+        let config = blobs.context("--restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
+        let options = krnl_api::backup::RestoreOptions {
+            backup: arg(args, "--backup-key", Some("KRNL_BACKUP_KEY")).map(|k| k.trim().to_owned()),
+            max_bytes: number(args, "--max-import-bytes", "KRNL_MAX_IMPORT_BYTES")?
+                .unwrap_or(krnl_api::snapshot::DEFAULT_MAX_IMPORT_BYTES),
+            force: false,
+        };
+        if new {
+            let key = database_key(args, true)?;
+            let client = S3Client::new(config.clone());
+            let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options, hosted)?;
+            tracing::info!(backup_format = info.format, backup_bytes = info.bytes, database_bytes = ?info.database_bytes,
+                "restored {} onto {} before starting", info.object, db.display());
+            return Ok((store, key));
+        }
+        tracing::info!("--restore: {} has data already, so nothing was restored", db.display());
+    }
+    let key = database_key(args, new)?;
+    Ok((Store::open_for_serving(lock, &db, &key, hosted)?, key))
+}
+
 async fn serve(args: &[String]) -> Result<()> {
     let db = db_path(args)?;
     let listen = listen_addr(args)?;
@@ -322,17 +484,13 @@ async fn serve(args: &[String]) -> Result<()> {
     let public_origin = arg(args, "--public-origin", Some("KRNL_PUBLIC_ORIGIN"))
         .map(|o| krnl_api::storage::parse_public_origin(&o))
         .transpose()?;
+    ensure!(
+        !auth.has_authkit() || public_origin.is_some(),
+        "--workos-client-id needs --public-origin (KRNL_PUBLIC_ORIGIN): WorkOS sends browsers back to its /auth/callback"
+    );
     let (backups, grace) = backups_and_grace(args, blobs.is_some())?;
-    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let lock = DbLock::take(&db)?;
-    // An import cut short leaves the database it replaced beside this one: nothing is opened (or made
-    // empty) until the operator settles which one stays.
-    krnl_api::snapshot::check_interrupted(&db)?;
-    let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
-    let key = database_key(args, !has_data)?;
-    let store = Store::open_locked(lock, &db, &key)?;
+    let trust = trust_proxy(args)?;
+    let (store, key) = open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref())?;
     let identity = Identity {
         token_identifier: format!("local|{}", store.device()),
         name: arg(args, "--name", None).unwrap_or_default(),
@@ -346,7 +504,10 @@ async fn serve(args: &[String]) -> Result<()> {
     app.install_remote_auth(auth);
     app.set_cors(cors);
     app.set_allowed_hosts(args_all(args, "--allowed-host", "KRNL_ALLOWED_HOSTS"));
-    app.set_trust_proxy(trust_proxy(args));
+    if let Some(trust) = trust {
+        tracing::info!("trusting {:?} from {:?} for callers' addresses", trust.header, trust.peers);
+        app.set_trust_proxy(trust);
+    }
     if let Some(origin) = arg(args, "--workos-allowed-origin", Some("KRNL_WORKOS_ALLOWED_ORIGIN")) {
         ensure!(app.remote_auth.is_remote(), "--workos-allowed-origin needs --auth-mode token or workos");
         app.set_session_origin(krnl_api::remote_auth::parse_allowed_origin(&origin)?);
@@ -376,6 +537,7 @@ async fn serve(args: &[String]) -> Result<()> {
     let (port, mut task) = krnl_api::serve_on_until(app.clone(), listener, async {
         stopped.await.ok();
     })?;
+    app.start_legacy_history_backfill();
     let url = match app.public_origin_text() {
         Some(origin) => origin,
         None => {
@@ -466,19 +628,153 @@ fn checkpoint_report(db: &std::path::Path, done: &Result<Option<krnl_api::hosted
     }
 }
 
-/// `--trust-proxy`, or KRNL_TRUST_PROXY=1 / true.
-fn trust_proxy(args: &[String]) -> bool {
-    flag(args, "--trust-proxy")
-        || std::env::var("KRNL_TRUST_PROXY")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+fn env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// `--init`, or KRNL_INIT=1: this hosted core may make a new, empty workspace.
+fn init(args: &[String]) -> bool {
+    flag(args, "--init") || env_on("KRNL_INIT")
+}
+
+/// `--trust-proxy` (KRNL_TRUST_PROXY=1), with the header to read (`--trust-proxy-header`,
+/// KRNL_TRUST_PROXY_HEADER; X-Forwarded-For by default) and the peers that are the proxy
+/// (`--trusted-proxy CIDR`..., KRNL_TRUSTED_PROXIES; loopback by default).
+fn trust_proxy(args: &[String]) -> Result<Option<TrustProxy>> {
+    let header = arg(args, "--trust-proxy-header", Some("KRNL_TRUST_PROXY_HEADER"));
+    let peers = args_all(args, "--trusted-proxy", "KRNL_TRUSTED_PROXIES");
+    if !(flag(args, "--trust-proxy") || env_on("KRNL_TRUST_PROXY")) {
+        ensure!(
+            header.is_none() && peers.is_empty(),
+            "--trust-proxy-header and --trusted-proxy need --trust-proxy (KRNL_TRUST_PROXY=1)"
+        );
+        return Ok(None);
+    }
+    let mut trust = TrustProxy::loopback();
+    if let Some(header) = header {
+        trust.header = header.parse()?;
+    }
+    if !peers.is_empty() {
+        trust.peers = peers.iter().map(|p| p.parse()).collect::<Result<_>>()?;
+    }
+    Ok(Some(trust))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krnl_api::hosted::ProxyHeader;
+    use krnl_store::test_support::test_dir;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_server_runtime_bounds_threads_and_accepts_overrides() {
+        assert_eq!(serve_runtime(|_| None).unwrap().metrics().num_workers(), 2);
+        let runtime = serve_runtime(|name| match name {
+            "KRNL_WORKER_THREADS" => Some("3".into()),
+            "TOKIO_WORKER_THREADS" => Some("4".into()),
+            "KRNL_MAX_BLOCKING_THREADS" => Some("8".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(runtime.metrics().num_workers(), 3);
+        let runtime = serve_runtime(|name| (name == "TOKIO_WORKER_THREADS").then(|| "4".into())).unwrap();
+        assert_eq!(runtime.metrics().num_workers(), 4);
+        for blank in ["", " \t"] {
+            let runtime = serve_runtime(|_| Some(blank.into())).unwrap();
+            assert_eq!(runtime.metrics().num_workers(), 2);
+            let runtime =
+                serve_runtime(|name| Some(if name == "TOKIO_WORKER_THREADS" { "4" } else { blank }.into())).unwrap();
+            assert_eq!(runtime.metrics().num_workers(), 4);
+        }
+        for key in ["KRNL_WORKER_THREADS", "TOKIO_WORKER_THREADS", "KRNL_MAX_BLOCKING_THREADS"] {
+            let err = serve_runtime(|name| (key == name).then(|| "0".into())).unwrap_err();
+            assert!(err.to_string().contains(key), "{err:#}");
+        }
+    }
+
+    fn restore_config() -> S3Config {
+        S3Config::from_env(|name| {
+            Some(
+                match name {
+                    "KRNL_BLOB_BACKEND" => "s3",
+                    "KRNL_S3_ENDPOINT" => "http://127.0.0.1:1",
+                    "KRNL_S3_BUCKET" => "backup-test",
+                    "KRNL_S3_ACCESS_KEY_ID" | "KRNL_S3_SECRET_ACCESS_KEY" => "test",
+                    _ => return None,
+                }
+                .into(),
+            )
+        })
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn init_and_restore_keep_logs_beside_an_empty_database() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-logs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("krnl.db");
+        std::fs::write(&db, []).unwrap();
+        for (name, kind) in [("krnl.db-wal", "write-ahead log"), ("krnl.db-journal", "rollback journal")] {
+            let log = dir.join(name);
+            std::fs::write(&log, b"pages").unwrap();
+            for flag in ["--init", "--restore"] {
+                let err = open_workspace(&args(&[flag]), &db, true, Some(&restore_config())).err().unwrap();
+                assert!(err.to_string().contains(kind), "{flag}: {err:#}");
+                assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
+                assert_eq!(std::fs::read(&log).unwrap(), b"pages");
+            }
+            std::fs::remove_file(log).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn init_opens_missing_and_empty_databases_and_restore_keeps_them_on_restart() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-init-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = hex::encode([4; 32]);
+        for name in ["missing.db", "empty.db"] {
+            let db = dir.join(name);
+            if name == "empty.db" {
+                std::fs::write(&db, []).unwrap();
+            }
+            let (store, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+            assert!(std::fs::metadata(&db).unwrap().len() > 0);
+            let device = store.device().to_owned();
+            drop(store);
+            let (store, _) =
+                open_workspace(&args(&["--restore", "--key-hex", &key]), &db, true, Some(&restore_config())).unwrap();
+            assert_eq!(store.device(), device);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_restore_and_import_through_a_symlink_cannot_replace_an_open_database() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-lock-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("actual.db");
+        let alias = dir.join("workspace.db");
+        let key = hex::encode([4; 32]);
+        let (store, key) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+        std::os::unix::fs::symlink(&db, &alias).unwrap();
+        let client = S3Client::new(restore_config());
+        let options = krnl_api::backup::RestoreOptions { force: true, ..Default::default() };
+        let err = krnl_api::backup::restore(&client, &alias, &key, &options).unwrap_err();
+        assert!(err.to_string().contains(krnl_store::ALREADY_OPEN), "{err:#}");
+        let snapshot = dir.join("snapshot.krnl");
+        std::fs::write(&snapshot, []).unwrap();
+        let options = ImportOptions { snapshot_key: None, force: true, max_bytes: 1, rebind: None };
+        let err = krnl_api::snapshot::import(&snapshot, &alias, &key, options).unwrap_err();
+        assert!(err.to_string().contains(krnl_store::ALREADY_OPEN), "{err:#}");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -540,21 +836,154 @@ mod tests {
 
     #[test]
     fn a_proxy_is_trusted_only_when_told_so() {
-        assert!(!trust_proxy(&args(&[])) || std::env::var("KRNL_TRUST_PROXY").is_ok());
-        assert!(trust_proxy(&args(&["--trust-proxy"])));
+        if std::env::var_os("KRNL_TRUST_PROXY").is_none() {
+            assert_eq!(trust_proxy(&args(&[])).unwrap(), None);
+            let err = trust_proxy(&args(&["--trusted-proxy", "0.0.0.0/0"])).unwrap_err();
+            assert!(err.to_string().contains("need --trust-proxy"), "{err}");
+        }
+        // Alone: loopback peers, X-Forwarded-For, as before.
+        assert_eq!(trust_proxy(&args(&["--trust-proxy"])).unwrap(), Some(TrustProxy::loopback()));
+        // On Fly.
+        let fly = trust_proxy(&args(&[
+            "--trust-proxy",
+            "--trust-proxy-header",
+            "fly-client-ip",
+            "--trusted-proxy",
+            "0.0.0.0/0",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(fly.header, ProxyHeader::FlyClientIp);
+        assert_eq!(fly.peers, vec!["0.0.0.0/0".parse().unwrap()]);
+        assert!(trust_proxy(&args(&["--trust-proxy", "--trusted-proxy", "10.0.0.1/8"])).is_err());
+        assert!(trust_proxy(&args(&["--trust-proxy", "--trust-proxy-header", "forwarded"])).is_err());
     }
 
     #[test]
     fn a_core_whose_import_was_cut_short_does_not_open_its_database() {
-        let dir = std::env::temp_dir().join(format!("krnl-serve-interrupted-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("krnl.db");
+        let dir = test_dir("krnl-serve-interrupted-");
+        let db = dir.path().join("krnl.db");
         krnl_api::snapshot::check_interrupted(&db).unwrap();
         std::fs::write(krnl_api::snapshot::import_sentinel(&db), br#"{"rollback":"/data/krnl.db.replaced-1-ab"}"#)
             .unwrap();
-        let err = krnl_api::snapshot::check_interrupted(&db).unwrap_err().to_string();
+        let err = open_workspace(&args(&["--init"]), &db, true, None).err().unwrap().to_string();
         assert!(err.contains("interrupted") && err.contains("/data/krnl.db.replaced-1-ab"), "{err}");
         assert!(!db.exists(), "an empty database was made in its place");
-        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn offline_prune_refuses_to_open_a_fenced_database() {
+        let dir = test_dir("krnl-prune-fenced-");
+        let db = dir.path().join("workspace.db");
+        let key = [3; 32];
+        let store = Store::open_with_legacy_ops(&db, &key).unwrap();
+        store.write(|w| w.insert(krnl_core::Table::Workspaces, Default::default())).unwrap();
+        drop(store);
+        let before = std::fs::read(&db).unwrap();
+        let marker = krnl_api::hosted::fence_path(&db);
+        std::fs::write(&marker, b"{}").unwrap();
+        let db_arg = db.to_str().unwrap();
+        let key_hex = hex::encode(key);
+        let command = |name: &str| {
+            args(&[
+                "krnl-serve",
+                "maintenance",
+                "prune-ops",
+                "--db",
+                name,
+                "--confirm-single-writer",
+                "--key-hex",
+                &key_hex,
+            ])
+        };
+        let error = maintenance(&command(db_arg)).unwrap_err().to_string();
+        assert!(error.contains("workspace is fenced"), "{error}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias.db");
+            std::os::unix::fs::symlink(&db, &alias).unwrap();
+            let error = maintenance(&command(alias.to_str().unwrap())).unwrap_err().to_string();
+            assert!(error.contains("workspace is fenced"), "{error}");
+        }
+        std::fs::remove_file(marker).unwrap();
+        let error = maintenance(&command(db_arg)).unwrap_err();
+        assert!(error.to_string().contains("confirmed hosted single-writer workspace"), "{error:#}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let (existing, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap();
+        assert!(existing.records_legacy_ops());
+        drop(existing);
+        let confirm =
+            args(&["krnl-serve", "maintenance", "confirm-single-writer", "--db", db_arg, "--key-hex", &key_hex]);
+        maintenance(&confirm).unwrap();
+        maintenance(&confirm).unwrap();
+        let (hosted, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap();
+        assert!(!hosted.records_legacy_ops());
+        drop(hosted);
+        maintenance(&command(db_arg)).unwrap();
+        krnl_api::hosted::vacuum_workspace(&db, &key).unwrap();
+        // Vacuum preserves hosted eligibility. Opening through local serving revokes it.
+        maintenance(&command(db_arg)).unwrap();
+        let (local, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, false, None).unwrap();
+        assert!(local.records_legacy_ops());
+        assert!(local.retained_ops_for_test(0, 10).unwrap().0.is_empty());
+        local.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
+        assert_eq!(local.retained_ops_for_test(0, 10).unwrap().0.len(), 1);
+        drop(local);
+        let error = maintenance(&command(db_arg)).unwrap_err();
+        assert!(error.to_string().contains("opened locally"), "{error:#}");
+    }
+
+    #[test]
+    fn maintenance_help_and_invalid_arguments_leave_the_database_unopened() {
+        let dir = test_dir("krnl-prune-args-");
+        let db = dir.path().join("workspace.db");
+        let key = [3; 32];
+        let store = Store::open_with_legacy_ops(&db, &key).unwrap();
+        store.write(|w| w.insert(krnl_core::Table::Workspaces, Default::default())).unwrap();
+        drop(store);
+        let before = std::fs::read(&db).unwrap();
+        let key_hex = hex::encode(key);
+        let name = db.to_str().unwrap();
+        for (name_arg, prune) in [("prune-ops", true), ("confirm-single-writer", false), ("vacuum", false)] {
+            let mut command = args(&["krnl-serve", "maintenance", name_arg, "--db", name, "--key-hex", &key_hex]);
+            if prune {
+                command.push("--confirm-single-writer".into());
+            }
+            let run = |tail: &[&str]| {
+                let mut invocation = command.clone();
+                invocation.extend(args(tail));
+                maintenance(&invocation)
+            };
+            run(&["--help"]).unwrap();
+            for tail in [&["--dry-run"][..], &["extra"], &["--keychain", "other"], &["--db"], &["--db", name]] {
+                assert!(run(tail).is_err(), "{tail:?}");
+            }
+            assert!(maintenance(&args(&["krnl-serve", "maintenance", name_arg, "--db"])).is_err());
+        }
+        let unconfirmed = args(&["krnl-serve", "maintenance", "prune-ops", "--db", name, "--key-hex", &key_hex]);
+        assert!(maintenance(&unconfirmed).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert!(!db.with_file_name("workspace.db.krnl-copy-lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_checks_for_an_interrupted_import_at_both_names_of_a_database() {
+        let dir = std::env::temp_dir().join(format!("krnl-serve-interrupted-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("actual.db");
+        let alias = dir.join("workspace.db");
+        std::fs::write(&db, []).unwrap();
+        std::os::unix::fs::symlink(&db, &alias).unwrap();
+        for path in [&db, &alias] {
+            let sentinel = krnl_api::snapshot::import_sentinel(path);
+            std::fs::write(&sentinel, br#"{"rollback":"kept.db"}"#).unwrap();
+            let err = open_workspace(&args(&["--init"]), &alias, true, None).err().unwrap().to_string();
+            assert!(err.contains("interrupted") && err.contains("kept.db"), "{err}");
+            assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
+            std::fs::remove_file(sentinel).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
