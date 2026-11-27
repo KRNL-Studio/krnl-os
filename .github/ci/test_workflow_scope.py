@@ -58,19 +58,53 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         self.assertIn("tools/update-test.sh build", fixtures["run"])
         self.assertEqual(jobs["linux-pr"]["steps"], linux_steps)
         self.assertEqual(jobs["linux-pr"]["needs"], "ui-pr")
-        for job in ("ui-pr", "linux-pr"):
+        for job in ("ui-pr", "linux-pr", "update-linux-pr"):
             self.assertEqual(jobs[job]["if"], "github.event_name == 'pull_request'")
             self.assertNotIn("permissions", jobs[job])
-        self.assertEqual(jobs["update-linux"]["needs"], ["linux", "linux-pr"])
-        self.assertIn("needs.linux-pr.result == 'success'", jobs["update-linux"]["if"])
-        for job in ("sign", "publish"):
-            self.assertIn("update-linux", jobs[job]["needs"])
+        self.assertEqual(jobs["update-linux-pr"]["needs"], "linux-pr")
+        self.assertEqual(jobs["update-linux-pr"]["steps"], jobs["update-linux"]["steps"])
+        self.assertNotEqual(jobs["update-linux-pr"]["name"], jobs["update-linux"]["name"])
+
+    def test_desktop_tag_chain_has_no_pr_only_ancestor(self):
+        jobs = read_workflow(DESKTOP)["jobs"]
+        for gate in ("sign", "publish"):
+            self.assertIn("update-linux", jobs[gate]["needs"])
+            self.assertNotRegex(jobs[gate]["if"], r"(always|failure|cancelled)\(")
+
+        seen = set()
+        pending = ["update-live-linux", "publish", "sign", "clean-staging"]
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            job = jobs[name]
+            with self.subTest(job=name):
+                self.assertNotIn("github.event_name == 'pull_request'", job.get("if", ""))
+            needs = job.get("needs", [])
+            pending.extend([needs] if isinstance(needs, str) else needs)
 
     def test_desktop_release_builds_the_mac_fixtures_used_by_the_runbook(self):
         jobs = read_workflow(DESKTOP)["jobs"]
         uploads = {step.get("with", {}).get("name"): step for step in jobs["mac"]["steps"]}
         self.assertNotIn("if", uploads["update-test-mac"])
-        self.assertIn("startsWith(github.ref, 'refs/tags/app-v')", uploads["update-live-mac"]["if"])
+        self.assertEqual(uploads["update-live-mac"]["if"], "github.event_name == 'workflow_dispatch'")
+
+    def test_desktop_tag_checks_apple_team_before_notarising(self):
+        steps = read_workflow(DESKTOP)["jobs"]["apple"]["steps"]
+        sign = next(step for step in steps if step.get("name") == "Sign the app, notarise it and staple the ticket to it")
+        self.assertEqual(sign["env"]["EXPECTED_TEAM"], "${{ secrets.APPLE_TEAM_ID }}")
+        self.assertEqual(sign["env"]["RELEASE"], "${{ github.event_name == 'push' }}")
+        self.assertLess(sign["run"].index("TeamIdentifier="), sign["run"].index('notarise "$RUNNER_TEMP/app.zip"'))
+        self.assertIn('[ "$team" = "$EXPECTED_TEAM" ]', sign["run"])
+
+    def test_release_staging_cleanup_waits_for_successful_consumers(self):
+        for workflow, consumer in ((DESKTOP, "update-live-linux"), (RUNNER, "publish")):
+            with self.subTest(workflow=workflow):
+                cleanup = read_workflow(workflow)["jobs"]["clean-staging"]
+                self.assertEqual(cleanup["needs"], consumer)
+                self.assertNotRegex(cleanup["if"], r"(always|failure|cancelled)\(")
+                self.assertEqual(cleanup["permissions"]["packages"], "write")
 
     def test_krnld_release_keeps_each_ubuntu_and_architecture_check(self):
         workflow = read_workflow(RUNNER)

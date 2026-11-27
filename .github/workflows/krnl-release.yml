@@ -339,17 +339,18 @@ jobs:
         with:
           name: update-test-mac
           path: ${{ runner.temp }}/update-test
-      # The runbook uses the live fixture after publication.
+      # Keep the rehearsal fixture available after the tag run cleans up its staging files.
       - name: Build the live update test's old version
-        if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+        if: github.event_name == 'workflow_dispatch'
         run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
       - uses: ./.github/actions/release-transfer
-        if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: update-live-mac
           path: ${{ runner.temp }}/update-live
       - name: Report where to run the Mac update checks
-        run: echo "::notice::Pull the update-test-mac and update-live-mac OCI references logged above. Extract files.tar and run the fixtures on a disposable Mac or VM as described in docs/release-runbook.md."
+        if: github.event_name == 'workflow_dispatch'
+        run: echo "::notice::Restore the rehearsal's update-test-mac and update-live-mac digests on a disposable Mac or VM as described in docs/release-runbook.md."
       - name: Remove Mac build output
         if: always()
         run: rm -rf target "$GITHUB_WORKSPACE/hub/dist-desktop" "$RUNNER_TEMP/build-only.key" "$RUNNER_TEMP/build-only.key.pub"
@@ -361,6 +362,7 @@ jobs:
   # With no Developer ID in this repository's secrets it passes the build's ad hoc packages on.
   #   APPLE_CERTIFICATE           the Developer ID Application certificate and key, a .p12 in base64
   #   APPLE_CERTIFICATE_PASSWORD  the .p12's password
+  #   APPLE_TEAM_ID               the expected Developer ID team, required on tags
   #   APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_PRIVATE_KEY
   #                               an App Store Connect API key (its ID, issuer and .p8), for notarytool
   apple:
@@ -471,6 +473,8 @@ jobs:
         env:
           IDENTITY: ${{ steps.keychain.outputs.identity }}
           KC: ${{ steps.keychain.outputs.keychain }}
+          EXPECTED_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          RELEASE: ${{ github.event_name == 'push' }}
           API_KEY: ${{ secrets.APPLE_API_KEY }}
           API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
@@ -505,6 +509,13 @@ jobs:
           # secure timestamp, then verify all of its contents before submitting it to Apple.
           codesign --force --options runtime --timestamp --keychain "$KC" --sign "$IDENTITY" "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
+          if [ "$RELEASE" = true ]; then
+            [ -n "$EXPECTED_TEAM" ] || { echo "::error::APPLE_TEAM_ID is required for a release"; exit 1; }
+            signature=$(codesign -dv --verbose=4 "$app" 2>&1)
+            team=$(sed -n 's/^TeamIdentifier=//p' <<< "$signature")
+            [ "$team" = "$EXPECTED_TEAM" ] || { echo "::error::The signed app's TeamIdentifier does not match APPLE_TEAM_ID"; exit 1; }
+            echo "The signed app matches the expected Apple team."
+          fi
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/app.zip"
           notarise "$RUNNER_TEMP/app.zip"
           xcrun stapler staple "$app"
@@ -724,12 +735,14 @@ jobs:
   # release signed with any other key (krnl/tools/update-test.sh): an AppImage on a clean Linux
   # runner, mounted with FUSE as on a desktop. Run the Mac fixture on a disposable Mac or VM.
   update-linux:
-    name: update (appimage, krnl-2404)
-    needs: [linux, linux-pr]
-    if: ${{ !cancelled() && (needs.linux.result == 'success' || needs.linux-pr.result == 'success') }}
+    name: update release fixture (appimage, krnl-2404)
+    needs: linux
+    if: github.event_name != 'pull_request'
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
-    steps:
+    env:
+      UPDATE_FIXTURE_DIGEST: ${{ needs.linux.outputs.fixture }}
+    steps: &update_linux_steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -744,12 +757,12 @@ jobs:
         uses: ./.github/actions/release-transfer
         with:
           path: ${{ runner.temp }}/update-test
-          digest: ${{ needs.linux.outputs.fixture }}
+          digest: ${{ env.UPDATE_FIXTURE_DIGEST }}
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: github.event_name == 'pull_request'
         with:
           path: ${{ runner.temp }}/update-test
-          key: release-pr-update-test-${{ github.run_id }}-${{ needs.linux-pr.outputs.cache-attempt }}
+          key: release-pr-update-test-${{ github.run_id }}-${{ env.UPDATE_CACHE_ATTEMPT }}
           fail-on-cache-miss: true
       - name: Install what the test runs the app in, and FUSE for the AppImage
         run: |
@@ -757,6 +770,15 @@ jobs:
           sudo apt-get install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64
       - name: Update test
         run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
+
+  update-linux-pr:
+    name: update (appimage, krnl-2404)
+    needs: linux-pr
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    env:
+      UPDATE_CACHE_ATTEMPT: ${{ needs.linux-pr.outputs.cache-attempt }}
+    steps: *update_linux_steps
 
   # A tag's update packages, signed for its version with the release key, once every package has been
   # built and checked above: only the packages those runs checked are signed, taken by the
@@ -935,3 +957,19 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: krnl/tools/update-test.sh live "$RUNNER_TEMP/update-live" "${TAG#app-v}"
+
+  clean-staging:
+    name: clean staging
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+    needs: update-live-linux
+    permissions: *stage_permissions
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - name: Delete this run's staging versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/actions/release-transfer/cleanup.sh "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"

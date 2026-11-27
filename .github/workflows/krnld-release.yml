@@ -477,3 +477,19 @@ jobs:
           An installed krnld updates itself to this release. Each archive's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
           EOF
           krnl/tools/release-publish.sh "$TAG" "krnld $v" "$RUNNER_TEMP/notes.md" release
+
+  clean-staging:
+    name: clean staging
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
+    needs: publish
+    permissions: *stage_permissions
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - name: Delete this run's staging versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/actions/release-transfer/cleanup.sh "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"

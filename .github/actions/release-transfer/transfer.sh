@@ -26,7 +26,9 @@ if [ -n "$TRANSFER_NAME" ]; then
   COPYFILE_DISABLE=1 tar -cf "$work/files.tar" -C "$path" .
   echo "$TRANSFER_NAME: $(wc -c < "$work/files.tar" | tr -d ' ') bytes staged"
   cd "$work"
+  # Give each handoff its own manifest so cleaning one run cannot delete another run's tags.
   result=$(oras push --registry-config "$config" --format json \
+    --annotation "studio.krnl.release-staging=$tag" \
     --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
     "$repo:$tag" files.tar)
   digest=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["digest"])' <<< "$result")
