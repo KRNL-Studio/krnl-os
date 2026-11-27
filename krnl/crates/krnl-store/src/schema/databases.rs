@@ -147,20 +147,21 @@ mod tests {
 
     #[test]
     fn upgrade_replaces_the_pending_legacy_clock_round_once() {
-        let path = temp_db("clock-job-upgrade");
+        let (_path_dir, path) = temp_db("clock-job-upgrade");
         let key = [31; 32];
         {
-            let c = connect(&path, &key).unwrap();
-            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
-            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for migration in migrations()
                 .filter(|m| !matches!(m.name, "databases/003-local-clock-refresh" | "databases/004-clock-row-cursor"))
             {
-                c.execute_batch(migration.sql).unwrap();
-                c.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
+                tx.execute_batch(migration.sql).unwrap();
+                tx.execute("insert into migrations values (?1,42.25)", [migration.name]).unwrap();
             }
-            c.execute("insert into databases values ('db',1,?1)", [json!({"timeRefreshAt":11}).to_string()]).unwrap();
-            c.execute(
+            tx.execute("insert into databases values ('db',1,?1)", [json!({"timeRefreshAt":11}).to_string()]).unwrap();
+            tx.execute(
                 "insert into databases values ('without_job',1,?1)",
                 [json!({"timeRefreshAt":17,"storedComputed":["clock"]}).to_string()],
             )
@@ -169,13 +170,14 @@ mod tests {
                 let job = json!({"name":"databases:refreshTimeFormulas",
                     "state":{"kind":"pending"}, "scheduledTime":due,
                     "args":[{"databaseId":"db","at":due,"after":after}]});
-                c.execute("insert into _scheduled_functions values (?1,1,?2)", (id, job.to_string())).unwrap();
+                tx.execute("insert into _scheduled_functions values (?1,1,?2)", (id, job.to_string())).unwrap();
             }
-            c.execute(
+            tx.execute(
                 "insert into ops (hlc,tbl,id,field,value) values ('clock',?1,'db','timeRefreshAt','11')",
                 [Table::Databases.number()],
             )
             .unwrap();
+            tx.commit().unwrap();
         }
         for _ in 0..2 {
             let store = Store::open(&path, &key).unwrap();
@@ -235,6 +237,5 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

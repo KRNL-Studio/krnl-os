@@ -1230,6 +1230,7 @@ pub const FUNCTIONS: Functions =
 /// (krnl/tools/database-oracle/relations.mts writes relation_cases.json).
 #[cfg(test)]
 mod oracle {
+    use krnl_store::test_support::{test_dir, TempDir};
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
@@ -1245,14 +1246,8 @@ mod oracle {
 
     struct Oracle {
         app: Arc<App>,
-        dir: std::path::PathBuf,
+        _dir: TempDir,
         tokens: HashMap<String, String>,
-    }
-
-    impl Drop for Oracle {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.dir).ok();
-        }
     }
 
     fn table(name: &str) -> Option<Table> {
@@ -1331,13 +1326,8 @@ mod oracle {
     }
 
     fn load(name: &str, cases: &Value) -> Oracle {
-        let dir = std::env::temp_dir().join(format!(
-            "krnl-relation-oracle-{}-{name}-{}",
-            std::process::id(),
-            krnl_core::new_id(Table::Users)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[9u8; 32]).unwrap();
+        let dir = test_dir(&format!("krnl-relation-oracle-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[9u8; 32]).unwrap();
         store
             .write(|w| {
                 for d in cases["documents"].as_array().unwrap() {
@@ -1368,7 +1358,7 @@ mod oracle {
             .map(|(id, token)| (id.clone(), token.as_str().unwrap().to_owned()))
             .collect();
         let owner = Identity { token_identifier: "test|Owner".into(), name: "Owner".into(), email: String::new() };
-        Oracle { app: Arc::new(App::new(store, owner, None)), dir, tokens }
+        Oracle { app: Arc::new(App::new(store, owner, None)), _dir: dir, tokens }
     }
 
     fn props(v: &Value) -> Vec<Value> {

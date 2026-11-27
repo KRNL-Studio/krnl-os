@@ -35,6 +35,7 @@ mod macos;
 mod menu;
 mod native_auth;
 mod remote_homes;
+mod save_file;
 mod startup;
 mod update;
 mod window_theme;
@@ -88,36 +89,21 @@ fn key_profile() -> Result<String> {
 }
 
 /// The file `DbLock` locks for the database at `db`.
-fn lock_file(db: &Path) -> PathBuf {
-    let mut name = db.as_os_str().to_owned();
-    name.push(".krnl-lock");
-    PathBuf::from(name)
-}
-
-/// The lock on a link's own name, held as long as the app runs.
-struct LinkLock(#[allow(dead_code)] DbLock);
-
 struct Opened {
     /// The database's real path, every link resolved.
     db: PathBuf,
     store: Store,
-    /// Held when the database was named through a link.
-    link: Option<LinkLock>,
 }
 
 /// Opens the database at `given` under its lock, with its key from `keys`.
 fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Opened, Failure> {
     let found = |path: &Path| krnl_keys::real_path(path).at(Step::Find(given.to_owned()));
     // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
-    let db = found(given)?;
+    found(given)?;
     // The lock comes first: two launches at once must not both make a key.
-    let lock = DbLock::take(&db).at(Step::Lock(db.clone()))?;
-    // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
-    let link = if found(&lock_file(given))? != found(&lock_file(&db))? {
-        Some(LinkLock(DbLock::take(given).at(Step::Lock(given.to_owned()))?))
-    } else {
-        None
-    };
+    let lock = DbLock::take(given).at(Step::Lock(given.to_owned()))?;
+    let db = lock.path().to_owned();
+    lock.check_interrupted().at(Step::Open(db.clone()))?;
     // The key's step checks the files too; a database whose files don't add up fails here instead,
     // so that step fails only for the keychain.
     krnl_keys::database_is_new(&db).at(Step::Files(db.clone()))?;
@@ -127,7 +113,7 @@ fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Ope
         .with_context(|| format!("opening {}", db.display()))
         .at(Step::Open(db.clone()))?;
     tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
-    Ok(Opened { db, store, link })
+    Ok(Opened { db, store })
 }
 
 /// The person's name, from the account they are signed in to the computer with.
@@ -154,16 +140,16 @@ fn os_name() -> String {
     user
 }
 
-/// The script every page of the window runs first: the launch token, for this origin only.
-fn token_script(origin: &str, token: &str, name: &str) -> String {
-    let local = serde_json::json!({ "token": token, "name": name });
+/// The launch token and window label, injected before any page script on this origin.
+fn token_script(origin: &str, token: &str, name: &str, window_label: &str) -> String {
+    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label });
     format!("if (window.location.origin === {}) {{ Object.defineProperty(window, '__KRNL_LOCAL__', {{ value: Object.freeze({local}), configurable: false }}); }}", serde_json::to_string(origin).unwrap())
 }
 
-fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, started: Instant) -> Result<()> {
+fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, started: Instant) -> Result<()> {
     let url: tauri::Url = format!("{origin}/").parse()?;
     let allowed = origin.to_owned();
-    WebviewWindowBuilder::new(app, format!("main-{n}"), WebviewUrl::External(url))
+    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title("KRNL OS")
         .inner_size(1280.0, 820.0)
         .min_inner_size(380.0, 560.0)
@@ -316,7 +302,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         .with_context(|| format!("making {}", data.display()))
         .at(Step::Files(data.clone()))?;
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
-    let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
+    let Opened { db, store } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
         let report = krnl_import::import(&store, Path::new(&file), &email).at(Step::Files(PathBuf::from(&file)))?;
@@ -338,6 +324,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let origin = format!("http://127.0.0.1:{port}");
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
+    }
+    if let Err(error) = save_file::install(&handle, &origin) {
+        tracing::warn!(%error, "could not enable saving files");
     }
     if let Err(error) = remote_homes::install(&handle, &profile, &origin) {
         tracing::warn!(%error, "could not enable remote homes");
@@ -361,16 +350,14 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
-    let script = token_script(&origin, &app.token, &name);
     for n in 0..windows {
-        open_window(&handle, n, &origin, &script, started)?;
+        let label = format!("main-{n}");
+        let script = token_script(&origin, &app.token, &name, &label);
+        open_window(&handle, &label, &origin, &script, started)?;
     }
     // Kept only now: a failure before this lets go of the core, the database and its locks.
     tauri_app.manage(app);
     tauri_app.manage(core);
-    if let Some(link) = link {
-        tauri_app.manage(link);
-    }
     update::check_in_background(handle);
     Ok(())
 }
@@ -402,6 +389,7 @@ fn main() -> Result<()> {
             remote_homes::remote_home_socket_next,
             remote_homes::remote_home_socket_send,
             remote_homes::remote_home_socket_close,
+            save_file::save_core_file,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
@@ -541,6 +529,16 @@ mod tests {
         let (_dir, db) = temp_db("held");
         let _held = open(&db, 2).unwrap();
         assert_eq!(refused(&db, 2).title, "KRNL OS is already open");
+    }
+
+    #[test]
+    fn desktop_refuses_an_interrupted_replacement() {
+        let (_dir, db) = temp_db("interrupted");
+        drop(open(&db, 2).unwrap());
+        let before = std::fs::read(&db).unwrap();
+        std::fs::write(krnl_store::import_sentinel(&db), b"{}").unwrap();
+        assert!(open(&db, 2).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
     }
 
     #[test]

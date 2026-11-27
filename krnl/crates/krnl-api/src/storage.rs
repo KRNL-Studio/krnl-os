@@ -1985,6 +1985,7 @@ fn offload_one(app: &App, client: &S3Client, id: &str, key: &str, size: u64) -> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use krnl_store::test_support::{test_dir, test_dir_in, TempDir};
 
     thread_local! {
         /// Makes the next offload on this thread fail after its upload, before its record commits.
@@ -1993,24 +1994,16 @@ pub(crate) mod tests {
 
     struct TestApp {
         app: App,
-        dir: std::path::PathBuf,
-    }
-
-    impl Drop for TestApp {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.dir).unwrap();
-        }
+        _dir: TempDir,
     }
 
     fn app(name: &str) -> TestApp {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root =
             std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let dir = root.join("storage-tests").join(format!("{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = krnl_store::Store::open_for_test(&dir.join("krnl.db"), &[9; 32]).unwrap();
+        let dir = test_dir_in(&format!("krnl-storage-{name}-"), &root);
+        let store = krnl_store::Store::open_for_test(&dir.path().join("krnl.db"), &[9; 32]).unwrap();
         let identity = crate::Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() };
-        TestApp { app: App::new(store, identity, None), dir }
+        TestApp { app: App::new(store, identity, None), _dir: dir }
     }
 
     fn blob_spec(bytes: &[u8]) -> SyncBlobSpec {
@@ -2027,9 +2020,8 @@ pub(crate) mod tests {
 
     #[test]
     fn shared_blobs_resume_after_reopen_and_publish_range_reads_atomically() {
-        let tmp = std::env::temp_dir().join(format!("krnl-blob-{}", krnl_core::new_id(Table::Storage)));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let path = tmp.join("krnl.db");
+        let tmp = test_dir("krnl-blob-");
+        let path = tmp.path().join("krnl.db");
         let bytes: Vec<u8> = (0..ATTACHMENT_CHUNK_BYTES + 256).map(|at| (at % 251) as u8).collect();
         let spec = blob_spec(&bytes);
         let store = krnl_store::Store::open(&path, &[9; 32]).unwrap();
@@ -2063,7 +2055,6 @@ pub(crate) mod tests {
             })
             .unwrap();
         drop(app);
-        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

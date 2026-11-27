@@ -1065,7 +1065,7 @@ mod tests {
     // TS: hub/convex/issueBulk.test.ts:607, adapted for cross-scope delivery.
     #[test]
     fn a_batch_link_waits_for_its_run_and_is_removed_only_on_confirmed_end() {
-        let f = Fixture::new("hooks-stale-rows");
+        let mut f = Fixture::new("hooks-stale-rows");
         let run = f.run(&f.b, &f.agent, Some(10.0), "queued");
         let mut ended = Vec::new();
         for status in ["done", "failed", "cancelled"] {
@@ -1102,6 +1102,7 @@ mod tests {
         assert!(f.waits(&run));
 
         f.w.app.store.write(|w| w.delete(Table::Runs, &late)).unwrap();
+        crate::functions::world::prune_legacy_history(&mut f.w.app);
         assert!(!f.waits(&run));
         assert_eq!(f.links(&late), 0);
         assert!(f.w.app.store.read(|r| r.tombstoned(&link)).unwrap());

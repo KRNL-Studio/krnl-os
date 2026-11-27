@@ -16,5 +16,6 @@ docs
 **/.env*
 **/*.krnl
 **/*.krnl-db
+**/*.krnl-db.zenc
 **/*.fence
 **/*.krnl-lock

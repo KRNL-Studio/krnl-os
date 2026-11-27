@@ -1,6 +1,7 @@
 //! uiPages, uiWidgets and templates:install (ui_pages.rs, ui_templates.rs), through the UI's functions and the
 //! agent API, as the Phase 2A-UI renderer (hub/src/components/intelligent-ui/) and agents use them.
 
+use krnl_store::test_support::test_dir;
 use std::sync::Arc;
 
 use krnl_core::{AppError, Table};
@@ -277,13 +278,14 @@ fn an_agent_key_reaches_only_its_own_workspace() {
 
 /// An app with two workspaces of one person, served to a sign-in limited to the first (remote_auth.rs).
 fn scoped_world(name: &str) -> (World, Identity, String, String, String) {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("krnl-ui-{}-{name}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("krnl.db");
+    let dir = test_dir(&format!("krnl-ui-{name}-"));
+    let db = dir.path().join("krnl.db");
     let ada = Identity { token_identifier: "token|ada".into(), name: "Ada".into(), email: String::new() };
     let (first, second, theirs) = {
-        let w = World { app: Arc::new(App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada.clone(), None)) };
+        let w = World {
+            app: Arc::new(App::new(Store::open_for_test(&db, &[6u8; 32]).unwrap(), ada.clone(), None)),
+            _dir: None,
+        };
         let one = w.studio("One");
         let two = w.studio("Two");
         let db2 = ledger(&w, &two, None);
@@ -306,10 +308,10 @@ fn scoped_world(name: &str) -> (World, Identity, String, String, String) {
         { "token": "ada-token-0123456789abcdef0123456789abcd", "id": "ada" },
         { "token": "ada-one-token-0123456789abcdef01234567", "id": "ada-one", "workspace_id": first },
     ]);
-    let mut app = App::new(Store::open(&db, &[6u8; 32]).unwrap(), ada, None);
+    let mut app = App::new(Store::open_for_test(&db, &[6u8; 32]).unwrap(), ada, None);
     app.install_remote_auth(crate::remote_auth::RemoteAuth::tokens(&tokens.to_string(), None).unwrap());
     let one = Identity { token_identifier: "token|ada-one".into(), name: "Ada".into(), email: String::new() };
-    (World { app: Arc::new(app) }, one, first, second, theirs)
+    (World { app: Arc::new(app), _dir: Some(dir) }, one, first, second, theirs)
 }
 
 #[test]
@@ -2006,7 +2008,16 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
 //    creates duplicate databases even if the widget is later archived).
 #[test]
 fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
-    let f = Fixture::new("ui-template-renamed-pre002-burn");
+    renamed_pre_002_burn_tracker_upgrade(false);
+}
+
+#[test]
+fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_after_hosted_pruning() {
+    renamed_pre_002_burn_tracker_upgrade(true);
+}
+
+fn renamed_pre_002_burn_tracker_upgrade(hosted: bool) {
+    let mut f = Fixture::new("ui-template-renamed-pre002-burn");
     let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let page = v1["pages"][0]["id"].as_str().unwrap().to_owned();
     let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
@@ -2031,10 +2042,21 @@ fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
             Ok(())
         })
         .unwrap();
+    if hosted {
+        crate::functions::world::prune_legacy_history(&mut f.w.app);
+    }
     let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
     assert_eq!(up["pages"][0]["id"], page);
     assert_eq!(by_ref(&up, "db_burn_expenses")["id"], expenses);
+    if hosted {
+        let remaining: u64 =
+            f.w.app
+                .store
+                .read(|r| Ok(r.conn().query_row("select count(*) from template_creation", [], |row| row.get(0))?))
+                .unwrap();
+        assert_eq!(remaining, 0);
+    }
     let metered = by_ref(&up, "db_burn_metered")["id"].as_str().unwrap().to_owned();
     let replay = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(replay["installed"], false);
@@ -3075,7 +3097,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
 
     // 17. Round 25 P1-1: A Phase 2B custom copy of `burn-tracker@v1` created WITHOUT `icon`, and
     //     edited LATER to add `icon: "🔥"`, MUST NOT qualify as built-in on `burn-tracker@v2`.
-    let f17 = Fixture::new("ui-template-p2b-later-icon-edit");
+    let mut f17 = Fixture::new("ui-template-p2b-later-icon-edit");
     let t17 = f17.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let t17_orig = t17["pages"][0]["id"].as_str().unwrap().to_owned();
     let t17_wid = t17["widgets"][0]["id"].as_str().unwrap().to_owned();
@@ -3108,6 +3130,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             Ok(())
         })
         .unwrap();
+    crate::functions::world::prune_legacy_history(&mut f17.w.app);
     let err17 = f17
         .w
         .call(&f17.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))

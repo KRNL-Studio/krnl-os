@@ -2,6 +2,7 @@
 //! hosted app has no move-in, so there is no TypeScript test to port: these check that an attachment
 //! that moved in reads, exports and goes as one stored here does (u12 step 7).
 
+use krnl_store::test_support::{test_dir, TempDir};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -35,15 +36,7 @@ struct Fixture {
     files: Vec<String>,
     media: Vec<Option<String>>,
     bytes: Vec<Vec<u8>>,
-    _cleanup: Cleanup,
-}
-
-struct Cleanup(std::path::PathBuf);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    dir: TempDir,
 }
 
 fn row(t: Table, id: &str, doc: Value) -> Value {
@@ -59,9 +52,8 @@ fn mime(i: usize) -> &'static str {
 }
 
 fn fixture() -> Fixture {
-    let dir = std::env::temp_dir().join(format!("krnl-promotion-{}", new_id(Table::Users)));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[71; 32]).unwrap();
+    let dir = test_dir("krnl-promotion-");
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[71; 32]).unwrap();
     let (ws, user, me, project, board, doc, issue) = (
         new_id(Table::Workspaces),
         new_id(Table::Users),
@@ -156,7 +148,7 @@ fn fixture() -> Fixture {
     let header = json!({"kind":"header","format":"krnl-os-workspace","version":1,"exportedAt":"2026-11-06T01:07:28.299Z","workspace":{"id":ws,"name":"Promotion"},"tables":counts.keys().collect::<Vec<_>>()});
     lines.insert(0, header);
     lines.push(json!({"kind":"footer","rows":counts,"files":files.len(),"bytes":bytes.iter().map(Vec::len).sum::<usize>(),"notReached":{},"missingFiles":[],"census":[]}));
-    let path = dir.join("synthetic.jsonl.gz");
+    let path = dir.path().join("synthetic.jsonl.gz");
     let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&path).unwrap(), flate2::Compression::fast());
     for l in lines {
         writeln!(gz, "{l}").unwrap();
@@ -175,8 +167,8 @@ fn fixture() -> Fixture {
         email: "promotion@example.test".into(),
     };
     let app = Arc::new(App::new(store, owner.clone(), None));
-    let w = World { app, owner, ws, me, general: String::new() };
-    Fixture { w, _cleanup: Cleanup(dir), board, doc, issue, project, files, media, bytes }
+    let w = World { app, owner, ws, me, general: String::new(), _dir: None };
+    Fixture { w, dir, board, doc, issue, project, files, media, bytes }
 }
 
 /// The job, run as the five-minute runs start it, once more than there are files.
@@ -633,18 +625,17 @@ fn a_file_with_two_claims_moves_in_with_both_and_goes_with_the_last() {
 }
 
 /// The same export imported into a store of its own, as a second device would import it.
-fn import_again(fx: &Fixture) -> (World, Cleanup) {
-    let dir = std::env::temp_dir().join(format!("krnl-promotion-{}", new_id(Table::Users)));
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(&dir.join("krnl.db"), &[73; 32]).unwrap();
-    krnl_import::import(&store, &fx._cleanup.0.join("synthetic.jsonl.gz"), "promotion@example.test").unwrap();
+fn import_again(fx: &Fixture) -> World {
+    let dir = test_dir("krnl-promotion-");
+    let store = Store::open_for_test(&dir.path().join("krnl.db"), &[73; 32]).unwrap();
+    krnl_import::import(&store, &fx.dir.path().join("synthetic.jsonl.gz"), "promotion@example.test").unwrap();
     let owner = Identity {
         token_identifier: format!("local|{}", store.device()),
         name: "Owner".into(),
         email: "promotion@example.test".into(),
     };
     let app = Arc::new(App::new(store, owner.clone(), None));
-    (World { app, owner, ws: fx.w.ws.clone(), me: fx.w.me.clone(), general: String::new() }, Cleanup(dir))
+    World { app, owner, ws: fx.w.ws.clone(), me: fx.w.me.clone(), general: String::new(), _dir: Some(dir) }
 }
 
 /// The chunks under `key`, joined.
@@ -685,7 +676,7 @@ fn pending_moves(fx: &Fixture) -> Vec<Value> {
 #[test]
 fn two_devices_that_import_the_same_export_move_each_file_in_under_the_same_path() {
     let fx = fixture();
-    let (other, _other_dir) = import_again(&fx);
+    let other = import_again(&fx);
     promote(&fx);
     promote_in(&other, fx.files.len() + 1);
     for (i, id) in fx.files.iter().enumerate() {
@@ -700,7 +691,7 @@ fn two_devices_that_import_the_same_export_move_each_file_in_under_the_same_path
 #[tokio::test]
 async fn a_file_moved_in_elsewhere_that_arrives_by_sync_first_gets_the_kept_bytes_here() {
     let fx = fixture();
-    let (other, _other_dir) = import_again(&fx);
+    let other = import_again(&fx);
     promote_in(&other, fx.files.len() + 1);
     // The other device's moved-in files and claims reach this one before it runs the job.
     let ids: Vec<&String> = fx.files.iter().chain(fx.media.iter().flatten()).collect();

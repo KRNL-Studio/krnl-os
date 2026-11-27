@@ -138,6 +138,27 @@ pub(super) static SCHEMA: Schema = Schema {
                     select tbl, id, min(hlc) as creation_hlc from ops
                       where field = '_creationTime' group by tbl, id;",
         },
+        Migration {
+            name: "slice/005-compact-legacy-history",
+            sql: "create table legacy_row_history (
+                    id text primary key, saw_change integer not null, saw_delete integer not null,
+                    merged_change integer not null, merged_delete integer not null
+                  ) without rowid;
+                  create table known_workspaces (id text primary key) without rowid;
+                  create table template_creation (
+                    tbl integer not null, id text not null, field text not null, hlc text not null, value text,
+                    primary key (tbl, id, field, hlc)
+                  ) without rowid;
+                  create view known_rows as
+                    select id from legacy_row_history where saw_change
+                    union all select id from ops;
+                  create view deleted_rows as
+                    select id from legacy_row_history where saw_delete
+                    union all select id from ops where field = '_deleted';
+                  create view template_field_history as
+                    select tbl, id, field, hlc, value from template_creation
+                    union all select tbl, id, field, hlc, value from ops;",
+        },
     ],
     indexes: &[
         Index::new(Table::Issues, "by_projectId_and_status_and_rank", &["projectId", "status", "rank"]),

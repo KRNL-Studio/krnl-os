@@ -1,0 +1,4 @@
+# On x86-64 Linux with mold installed, opt in from krnl/ with:
+# cargo --config .cargo/mold.toml test --workspace --exclude krnl-desktop --locked
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

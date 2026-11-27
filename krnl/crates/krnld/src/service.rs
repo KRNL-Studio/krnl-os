@@ -165,31 +165,35 @@ impl Service {
         }
     }
 
-    /// Writes the definition and (re)starts the service with it, so it ends running this
-    /// definition and this binary however often it is run. Returns notes for the person.
-    pub fn install(&self) -> anyhow::Result<Vec<String>> {
+    /// Whether launchd is already running the requested definition.
+    pub fn launchd_install_is_noop(&self) -> anyhow::Result<bool> {
+        Ok(self.plist_matches(&self.file()?, &self.launchd_log()?)? && self.main_pid()?.is_some())
+    }
+
+    /// Installs the definition and starts the service. A matching launchd job stays loaded.
+    /// Returns notes for the person.
+    pub fn install(&self, force: bool) -> anyhow::Result<Vec<String>> {
         let file = self.file()?;
         self.installed()?;
         std::fs::create_dir_all(file.parent().context("no folder for the service file")?)?;
         let mut notes = Vec::new();
         if cfg!(target_os = "macos") {
-            let log = home()?.join("Library/Logs/KRNL").join(format!("{}.log", self.name));
-            plain_path(&log)?;
+            let log = self.launchd_log()?;
             std::fs::create_dir_all(log.parent().context("no folder for the log")?)?;
-            write_if_changed(&file, &self.plist(&log))?;
-            // Bootstrapping a label that is loaded fails, so the old one is taken out first.
-            self.boot_out()?;
-            let [gui, user] = launchd_domains();
-            let plist = file.display().to_string();
-            if let Err(in_gui) = run("launchctl", &["bootstrap", &gui, &plist]) {
-                // Over SSH, or with no one at the desktop, the desktop's domain may refuse it.
-                run("launchctl", &["bootstrap", &user, &plist])
-                    .with_context(|| format!("launchd would not load it into {gui} either: {in_gui:#}"))?;
-                notes.push(format!(
-                    "launchd took krnld in the background ({user}), not the desktop session ({gui}); it moves to the \
-                     desktop session at the next login."
-                ));
+            if !force && self.plist_matches(&file, &log)? {
+                if let Some((domain, said)) = self.printed()? {
+                    if launchd_pid(&said)?.is_none() {
+                        run("launchctl", &["kickstart", &format!("{domain}/{}", self.label())])?;
+                    }
+                    return Ok(notes);
+                }
+            } else {
+                // Leave the old definition on disk until launchd has let it go. A failed
+                // bootout can then be retried without treating the old job as current.
+                self.boot_out()?;
+                write_definition(&file, &self.plist(&log), force)?;
             }
+            notes.extend(bootstrap(&file)?);
         } else {
             let elsewhere = run("systemctl", &["--user", "show", "-p", "FragmentPath", "--value", &self.unit_name()])?;
             let elsewhere = elsewhere.trim();
@@ -199,7 +203,7 @@ impl Service {
                     self.unit_name()
                 );
             }
-            write_if_changed(&file, &self.unit())?;
+            write_definition(&file, &self.unit(), false)?;
             run("systemctl", &["--user", "daemon-reload"])?;
             run("systemctl", &["--user", "enable", &self.unit_name()])?;
             run("systemctl", &["--user", "restart", &self.unit_name()])?;
@@ -215,6 +219,50 @@ impl Service {
             }
         }
         Ok(notes)
+    }
+
+    fn launchd_log(&self) -> anyhow::Result<PathBuf> {
+        let log = home()?.join("Library/Logs/KRNL").join(format!("{}.log", self.name));
+        plain_path(&log)?;
+        Ok(log)
+    }
+
+    fn plist_matches(&self, file: &Path, log: &Path) -> anyhow::Result<bool> {
+        let text = match std::fs::read_to_string(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            read => read.with_context(|| format!("could not read {}", file.display()))?,
+        };
+        let Some((path, _)) =
+            text.split_once("    <key>PATH</key>\n    <string>").and_then(|(_, rest)| rest.split_once("</string>"))
+        else {
+            return Ok(false);
+        };
+        let path = unxml(path);
+        // Keep the installed search order when the set of directories is the same.
+        fn entries(path: &str) -> std::collections::BTreeSet<&str> {
+            path.split(':').collect()
+        }
+        if entries(&path) != entries(&self.path_env) {
+            return Ok(false);
+        }
+        Ok(text == Service { path_env: path, ..self.clone() }.plist(log))
+    }
+
+    /// Starts the new binary using the installed definition, keeping a loaded job registered.
+    /// Returns the old pid, if any, so the caller can wait for the replacement.
+    pub fn restart_launchd(&self) -> anyhow::Result<(Option<u32>, Option<String>)> {
+        let Some((domain, said)) = self.printed()? else {
+            return Ok((None, bootstrap(&self.file()?)?));
+        };
+        let target = format!("{domain}/{}", self.label());
+        let pid = launchd_pid(&said)?;
+        if pid.is_some() {
+            // Give krnld time to finish shutting down. KeepAlive starts the new binary.
+            run("launchctl", &["kill", "SIGTERM", &target])?;
+        } else {
+            run("launchctl", &["kickstart", &target])?;
+        }
+        Ok((pid, None))
     }
 
     /// Stops the service and removes its definition. Safe when it is not installed; refuses a
@@ -276,6 +324,8 @@ impl Service {
     fn printed(&self) -> anyhow::Result<Option<(String, String)>> {
         // What launchctl print exits with for a job the domain does not have.
         const NOT_IN_DOMAIN: i32 = 113;
+        // The GUI domain may be unavailable over SSH. The user domain can still have the job.
+        const DOMAIN_UNSUPPORTED: i32 = 125;
         for domain in launchd_domains() {
             let job = format!("{domain}/{}", self.label());
             let out = Command::new("launchctl")
@@ -286,6 +336,7 @@ impl Service {
             match out.status.code() {
                 Some(0) => return Ok(Some((domain, String::from_utf8_lossy(&out.stdout).into_owned()))),
                 Some(NOT_IN_DOMAIN) => {}
+                Some(DOMAIN_UNSUPPORTED) if domain.starts_with("gui/") => {}
                 _ => bail!("launchctl print {job} failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
             }
         }
@@ -295,7 +346,7 @@ impl Service {
     /// Takes the launchd job out of whichever domain has it and waits until launchd has let it
     /// go, so it can be loaded again.
     fn boot_out(&self) -> anyhow::Result<()> {
-        let Some((domain, _)) = self.loaded() else { return Ok(()) };
+        let Some((domain, _)) = self.printed()? else { return Ok(()) };
         let target = format!("{domain}/{}", self.label());
         let out = run("launchctl", &["bootout", &target]);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -326,6 +377,21 @@ pub fn manager() -> anyhow::Result<()> {
 fn launchd_domains() -> [String; 2] {
     let uid = crate::paths::uid();
     [format!("gui/{uid}"), format!("user/{uid}")]
+}
+
+fn bootstrap(file: &Path) -> anyhow::Result<Option<String>> {
+    let [gui, user] = launchd_domains();
+    let plist = file.display().to_string();
+    if let Err(in_gui) = run("launchctl", &["bootstrap", &gui, &plist]) {
+        // Over SSH, or with no one at the desktop, the desktop's domain may refuse it.
+        run("launchctl", &["bootstrap", &user, &plist])
+            .with_context(|| format!("launchd would not load it into {gui} either: {in_gui:#}"))?;
+        return Ok(Some(format!(
+            "launchd took krnld in the background ({user}), not the desktop session ({gui}); it moves to the \
+             desktop session at the next login."
+        )));
+    }
+    Ok(None)
 }
 
 /// A `key = value` field of the job itself in `launchctl print`'s output: a line one tab in. The
@@ -421,12 +487,12 @@ fn home() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty()).context("HOME is not set")?))
 }
 
-/// Puts `text` in `file` unless it holds it already: written to a new file of its own beside
+/// Puts `text` in `file` if it changed or the write is forced. Written to a new file beside
 /// it (never one that is there, nor where a link points), then renamed over it.
-fn write_if_changed(file: &Path, text: &str) -> anyhow::Result<()> {
+fn write_definition(file: &Path, text: &str, force: bool) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    if std::fs::read_to_string(file).ok().as_deref() == Some(text) {
+    if !force && std::fs::read_to_string(file).ok().as_deref() == Some(text) {
         return Ok(());
     }
     let name = file.file_name().context("no name for the service file")?.to_string_lossy();
@@ -598,6 +664,23 @@ mod tests {
     }
 
     #[test]
+    fn a_launchd_definition_changes_when_path_membership_or_the_program_changes() {
+        let dir = std::env::temp_dir().join(format!("krnld-plist-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("krnld.plist");
+        let log = dir.join("krnld.log");
+        let mut s = Service { path_env: "/a&b:/usr/bin".into(), ..service() };
+        std::fs::write(&file, s.plist(&log)).unwrap();
+        s.path_env = "/a&b:/usr/bin:/new".into();
+        assert!(!s.plist_matches(&file, &log).unwrap());
+        s.path_env = "/usr/bin:/a&b".into();
+        assert!(s.plist_matches(&file, &log).unwrap());
+        s.program = "/another/krnld".into();
+        assert!(!s.plist_matches(&file, &log).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn what_a_definition_runs_is_read_back_as_it_was_written() {
         let s = Service { program: "/Users/a\"d$a%\\/k&<r>".into(), ..service() };
         let unit = s.unit();
@@ -618,8 +701,8 @@ mod tests {
         let other = dir.join("report");
         std::fs::write(&other, "keep").unwrap();
         std::os::unix::fs::symlink(&other, dir.join("krnld.krnld-tmp")).unwrap();
-        write_if_changed(&file, "one").unwrap();
-        write_if_changed(&file, "two").unwrap();
+        write_definition(&file, "one", false).unwrap();
+        write_definition(&file, "two", false).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
         let mut left: Vec<String> =

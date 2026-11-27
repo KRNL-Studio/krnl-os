@@ -179,6 +179,28 @@ fn the_project_matches_before_the_first_link_is_selected() {
     assert_eq!(f.read(&f.w.owner).unwrap()["product"]["name"], "Guide");
 }
 
+#[test]
+fn hosted_pruning_does_not_bring_back_a_deleted_link_from_an_archive() {
+    let mut f = Fixture::new("true-hosted-prune");
+    let doc = f.link();
+    let id = f.keep(doc.clone());
+    f.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'whatsTrueLinks', 1, ?2, ?3)",
+                (id.as_str(), doc.to_string(), f.w.ws.as_str()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let store = &mut std::sync::Arc::get_mut(&mut f.w.app).unwrap().store;
+    store.stop_recording_legacy_ops().unwrap();
+    store.write(|w| w.delete(Table::WhatsTrueLinks, &id)).unwrap();
+    assert!(store.prune_legacy_ops_batch(true).unwrap().deleted > 0);
+    assert_eq!(f.read(&f.w.owner).unwrap()["product"], Value::Null);
+}
+
 // TS: whatsTrue.ts:65, the returns validator: a product's name is text, so a link without one fails.
 #[test]
 fn corrupt_links_are_errors_not_hidden() {

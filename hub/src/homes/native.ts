@@ -4,7 +4,11 @@
 
 export type NativeBridge = { invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T> };
 
-type TauriWindow = Window & { __KRNL_LOCAL__?: unknown; __TAURI_INTERNALS__?: NativeBridge };
+type TauriWindow = Window & { __KRNL_LOCAL__?: { windowLabel?: string }; __TAURI_INTERNALS__?: NativeBridge };
+
+export function desktopWindowLabel(): string | undefined {
+  return typeof window === 'undefined' ? undefined : (window as TauriWindow).__KRNL_LOCAL__?.windowLabel;
+}
 
 export function nativeBridge(): NativeBridge | null {
   if (typeof window === 'undefined') return null;

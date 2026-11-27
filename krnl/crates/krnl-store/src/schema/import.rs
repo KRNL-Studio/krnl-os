@@ -123,18 +123,17 @@ mod tests {
     use super::*;
     use crate::Store;
 
-    fn store(name: &str) -> Store {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-kept-{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap()
+    fn store(name: &str) -> (crate::test_support::TempDir, Store) {
+        let dir = crate::test_support::test_dir(&format!("krnl-kept-{name}-"));
+        let store = Store::open(&dir.path().join("krnl.db"), &[7u8; 32]).unwrap();
+        (dir, store)
     }
 
     // Each field named in KEPT_FIELDS has its index, written with `kept_field`, and no other has one. A file's
     // claims are found in every workspace, so `storageId`'s index has no workspace.
     #[test]
     fn each_kept_field_has_its_index_with_the_same_expression() {
-        let store = store("indexes");
+        let (_dir, store) = store("indexes");
         let indexes: Vec<(String, String)> = store
             .read(|r| {
                 let mut stmt = r.conn().prepare(
@@ -160,7 +159,7 @@ mod tests {
 
     #[test]
     fn kept_activity_resumes_in_index_order_without_a_sort() {
-        let store = store("activity-order");
+        let (_dir, store) = store("activity-order");
         store
             .read(|r| {
                 let sql = format!(
@@ -185,7 +184,7 @@ mod tests {
     // index range rather than every kept row of the workspace.
     #[test]
     fn a_lookup_by_a_kept_field_uses_its_index() {
-        let store = store("plans");
+        let (_dir, store) = store("plans");
         let plan = |sql: &str| -> String {
             store
                 .read(|r| {
@@ -205,6 +204,10 @@ mod tests {
              and {} = 'f')",
             kept_field("storageId")
         ));
-        assert!(claimed.contains("USING INDEX importedRows_by_storageId"), "{claimed}");
+        assert!(
+            claimed.contains("USING INDEX importedRows_by_storageId (")
+                || claimed.contains("USING COVERING INDEX importedRows_by_storageId ("),
+            "{claimed}"
+        );
     }
 }

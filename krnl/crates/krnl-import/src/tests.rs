@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use krnl_core::new_id;
 use krnl_store::rusqlite;
+use krnl_store::test_support::{test_dir, TempDir};
 use serde_json::json;
 
 use super::*;
@@ -12,32 +13,24 @@ const KEY: [u8; 32] = [7; 32];
 const EXPORTED: &str = "2026-11-06T01:07:28.299Z";
 
 /// A folder of its own for one test, gone afterwards.
-struct Temp(PathBuf);
+struct Temp(TempDir);
 
 impl Temp {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("krnl-import-{}-{name}-{}", std::process::id(), rand_suffix()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Temp(dir)
+        Temp(test_dir(&format!("krnl-import-{name}-")))
     }
     fn store(&self) -> Store {
-        Store::open_for_test(&self.0.join("krnl.db"), &KEY).unwrap()
+        Store::open_for_test(&self.0.path().join("krnl.db"), &KEY).unwrap()
     }
     /// The lines as an export file: gzipped JSON Lines.
     fn file(&self, lines: &[Value]) -> PathBuf {
-        let path = self.0.join(format!("export-{}.jsonl.gz", rand_suffix()));
+        let path = self.0.path().join(format!("export-{}.jsonl.gz", rand_suffix()));
         let mut gz = flate2::write::GzEncoder::new(File::create(&path).unwrap(), flate2::Compression::fast());
         for line in lines {
             writeln!(gz, "{line}").unwrap();
         }
         gz.finish().unwrap();
         path
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -228,7 +221,41 @@ fn sql_count(store: &Store, sql: &str) -> i64 {
 }
 
 fn ops(store: &Store) -> usize {
-    store.ops_since(0, 10_000_000).unwrap().0.len()
+    sql_count(store, "select count(*) from ops").try_into().unwrap()
+}
+
+#[test]
+fn a_hosted_store_imports_without_legacy_ops_and_refuses_a_removed_workspace_again() {
+    let t = Temp::new("compact-history");
+    let fixture = sample();
+    let file = t.file(&fixture.lines);
+    let path = t.0.path().join("krnl.db");
+    let store = Store::open_for_serving(krnl_store::DbLock::take(&path).unwrap(), &path, &KEY, true).unwrap();
+    import(&store, &file, "verify@atlas.test").unwrap();
+    assert_eq!(ops(&store), 0);
+    store
+        .write(|w| {
+            assert_eq!(w.get(Table::Issues, &fixture.issue)?.unwrap()["title"], "Venue");
+            // Remove every materialised or held row so the history alone has to refuse replay.
+            for table in Table::ALL {
+                w.conn().execute(&format!("delete from {}", table.name()), [])?;
+            }
+            w.conn().execute_batch("delete from importedRows; delete from importedFiles;")?;
+            Ok(())
+        })
+        .unwrap();
+    let error = import(&store, &file, "verify@atlas.test").unwrap_err();
+    assert!(format!("{error:#}").contains("a workspace moves in once"));
+    assert_eq!(ops(&store), 0);
+
+    // Once brought back locally, the workspace can still accept a validated archive.
+    // Ordinary opens resume writing the v1 log without reopening the old journal to sync.
+    drop(store);
+    let local = Store::open(&path, &KEY).unwrap();
+    let next = sample();
+    import(&local, &t.file(&next.lines), "verify@atlas.test").unwrap();
+    assert!(ops(&local) > 0);
+    assert!(local.ops_since(0, 10).unwrap_err().to_string().contains("legacy journal is incomplete"));
 }
 
 fn binding_row(store: &Store, token: &str) -> krnl_store::Doc {
@@ -501,7 +528,7 @@ fn two_devices_importing_one_file_write_the_same_changes() {
     let s = sample();
     let (one, two, three) = (Temp::new("dev-1"), Temp::new("dev-2"), Temp::new("dev-3"));
     let file = one.file(&s.lines);
-    let copy = two.0.join("copy.jsonl.gz");
+    let copy = two.0.path().join("copy.jsonl.gz");
     std::fs::copy(&file, &copy).unwrap();
     // The same workspace and export time, one field different.
     let other = three.file(&s.edited(|l| l[ISSUE]["doc"]["title"] = json!("Venue!")));
@@ -2703,14 +2730,13 @@ fn canonical(v: &Value) -> String {
 }
 
 /// The snapshot is what import-schema.mts makes from the files it names, and it agrees with this importer:
-/// those files are as hashed, and Core CI runs when a hub one changes; the registry's numbers are the core's;
+/// those files are as hashed (also checked by Repo policy on every PR); the registry's numbers are the core's;
 /// the omitted fields are `never_carried`'s; the digest is of the validators the importer checks rows with;
 /// and the SDK's and engine's own answers (row_schema_cases.json) are this decoder's and validator's.
 #[test]
 fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift() {
     let snapshot = row_schema::snapshot();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let ci = std::fs::read_to_string(root.join(".github/workflows/krnl-ci.yml")).unwrap();
     for (path, digest) in snapshot["sources"].as_object().unwrap() {
         let actual = format!("{:x}", Sha256::digest(std::fs::read(root.join(path)).unwrap()));
         assert_eq!(
@@ -2718,10 +2744,6 @@ fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift
             Some(actual.as_str()),
             "{path}: rerun krnl/tools/export/import-schema.mts with hub's locked dependencies"
         );
-        if path.starts_with("hub/") {
-            // On pull requests and on main.
-            assert_eq!(ci.matches(&format!("      - '{path}'\n")).count(), 2, "{path}: add it to krnl-ci.yml's paths");
-        }
     }
     for t in Table::ALL {
         if let Some(number) = snapshot["numbers"][t.name()].as_u64() {

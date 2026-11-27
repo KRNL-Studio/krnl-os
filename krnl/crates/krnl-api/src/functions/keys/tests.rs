@@ -5,6 +5,7 @@
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::sign_in::{self, Via};
+use krnl_store::test_support::{test_dir, TempDir};
 use krnl_store::{Doc, Read, Store, Write};
 use serde_json::{json, Value};
 
@@ -16,16 +17,15 @@ struct World {
     app: App,
     ws: String,
     owner: String,
+    _dir: Option<TempDir>,
 }
 
 impl World {
     fn new(name: &str) -> World {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("krnl-keys-{}-{name}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+        let dir = test_dir(&format!("krnl-keys-{name}-"));
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[6u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-        let mut w = World { app: App::new(store, me, None), ws: String::new(), owner: String::new() };
+        let mut w = World { _dir: Some(dir), app: App::new(store, me, None), ws: String::new(), owner: String::new() };
         let user = w.put(Table::Users, json!({ "tokenIdentifier": "local|rohit", "name": "Rohit" }));
         w.ws = w.put(Table::Workspaces, json!({ "name": "Studio", "color": "#000", "createdBy": user }));
         w.owner = w.put(
@@ -402,7 +402,7 @@ fn pairing_limits_survive_process_restart() {
         let now = std::env::var(AT).unwrap().parse::<f64>().unwrap();
         let store = Store::open(std::path::Path::new(&path), &[6u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-        let w = World { app: App::new(store, me, None), ws: String::new(), owner: String::new() };
+        let w = World { _dir: None, app: App::new(store, me, None), ws: String::new(), owner: String::new() };
         assert_eq!(w.redeem(OTHER_IP, BAD_CODE, "other", now)["error"], TOO_MANY_TRIES);
         // The global bucket now has a token, but the original address has yet to refill.
         assert_eq!(w.redeem(IP, BAD_CODE, "first", now + 400.0)["error"], TOO_MANY_TRIES);
@@ -419,7 +419,7 @@ fn pairing_limits_survive_process_restart() {
         assert_eq!(w.redeem(&format!("10.1.0.{i}"), BAD_CODE, "other", now)["error"], USED_OR_EXPIRED);
     }
     let path = w.app.store.path().to_owned();
-    drop(w);
+    drop(w.app);
     let test = module_path!().split_once("::").unwrap().1;
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .env(DB, path)

@@ -1,69 +1,103 @@
-use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
 
 use anyhow::{ensure, Result};
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::Connection;
 
-use crate::{connect, migrate, DbLock, Store};
+use crate::{configure_connection, connect_with_sync, migrate, DbLock, Store, SyncMode};
 
-type Templates = HashMap<[u8; 32], Arc<[u8]>>;
-static TEMPLATES: OnceLock<Mutex<Templates>> = OnceLock::new();
+pub use tempfile::TempDir;
+
+/// Create a test directory that is removed on drop. Set KRNL_KEEP_TEST_DIRS=1 to inspect it afterwards.
+pub fn test_dir(prefix: &str) -> TempDir {
+    test_dir_in(prefix, &std::env::temp_dir())
+}
+
+/// Create a test directory under a caller-selected root, for fixtures that need more space.
+pub fn test_dir_in(prefix: &str, root: &Path) -> TempDir {
+    std::fs::create_dir_all(root).expect("create test directory root");
+    let keep = std::env::var_os("KRNL_KEEP_TEST_DIRS").is_some_and(|value| value == "1");
+    make_test_dir(prefix, root, keep)
+}
+
+fn make_test_dir(prefix: &str, root: &Path, keep: bool) -> TempDir {
+    tempfile::Builder::new().prefix(prefix).disable_cleanup(keep).tempdir_in(root).expect("create test directory")
+}
+
+static TEMPLATE: Mutex<Option<Connection>> = Mutex::new(None);
 
 impl Store {
-    /// Open a disposable test fixture. A new file starts with this build's migrated schema.
-    /// Every fixture then opens through the real store, with its own device ID, WAL and data.
-    /// Use `Store::open` for tests that need to exercise the first migration of a fresh file.
+    /// Open a disposable fixture using the supplied encryption key and without disk syncs.
+    /// A new file starts with this build's migrated schema and its own device and sealing key.
+    /// Use `Store::open` to exercise production migrations or durability.
     pub fn open_for_test(path: &Path, key: &[u8; 32]) -> Result<Self> {
         let lock = DbLock::take(path)?;
-        if !path.try_exists()? {
-            let template = template(key)?;
+        lock.check_interrupted()?;
+        let fresh = !path.try_exists()?;
+        if fresh {
             let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            let mut file = tempfile::NamedTempFile::new_in(directory)?;
-            file.write_all(&template)?;
-            // The credential migration generates a device-local key. Replace the template's
-            // key while the copy is still private so two stores cannot unseal each other's credentials.
-            let conn = connect(file.path(), key)?;
-            let updated =
-                conn.execute("update productSealingKey set secret = randomblob(32) where singleton = 1", [])?;
-            ensure!(updated == 1, "test database template is missing its product sealing key");
-            checkpoint_and_close(conn)?;
-            file.persist_noclobber(path)?;
+            tempfile::NamedTempFile::new_in(directory)?.persist_noclobber(path)?;
         }
-        Self::open_locked(lock, path, key)
+        let opened = Self::try_open_with(lock, key, SyncMode::Off, super::JournalMode::Full, false, |path| {
+            let mut conn = connect_with_sync(path, key, SyncMode::Off)?;
+            if fresh {
+                copy_template(&mut conn)?;
+                conn.execute("insert into productSealingKey values (1, randomblob(32))", [])?;
+            } else {
+                migrate(&conn)?;
+            }
+            Ok(conn)
+        });
+        opened.map_err(|(_lock, error)| {
+            if fresh {
+                // SQLite closes the writer and its sidecars before the new file is removed.
+                let _ = std::fs::remove_file(path);
+            }
+            error
+        })
     }
 }
 
-fn template(key: &[u8; 32]) -> Result<Arc<[u8]>> {
-    // Serialize the initial schema builds so SQLite's global allocator is not contended
-    // while it reparses DDL. Copying the resulting bytes takes place outside this lock.
-    let mut templates = TEMPLATES.get_or_init(Mutex::default).lock().unwrap();
-    if let Some(bytes) = templates.get(key) {
-        return Ok(bytes.clone());
+fn copy_template(dest: &mut Connection) -> Result<()> {
+    let mut template = TEMPLATE.lock().unwrap();
+    if template.is_none() {
+        let conn = Connection::open_in_memory()?;
+        // SQLCipher needs the same page size and codec reserve on both sides of a page copy.
+        // This key only configures the in-memory source. The destination has the caller's key.
+        configure_connection(&conn, &[0; 32], SyncMode::Off)?;
+        migrate(&conn)?;
+        conn.execute("delete from productSealingKey", [])?;
+        *template = Some(conn);
     }
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("template.db");
-    let conn = connect(&path, key)?;
-    migrate(&conn)?;
-    // The normal open creates the device ID. The private copy gets a new product sealing key.
-    checkpoint_and_close(conn)?;
-    let bytes = Arc::<[u8]>::from(std::fs::read(path)?);
-    templates.insert(*key, bytes.clone());
-    Ok(bytes)
-}
-
-fn checkpoint_and_close(conn: Connection) -> Result<()> {
-    let (busy, remaining): (i64, i64) =
-        conn.query_row("pragma wal_checkpoint(truncate)", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    ensure!(busy == 0 && remaining == 0, "test database checkpoint did not finish");
-    conn.close().map_err(|(_, error)| error)?;
+    let backup = Backup::new(template.as_ref().unwrap(), dest)?;
+    ensure!(matches!(backup.step(-1)?, StepResult::Done), "test database template copy did not finish");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_directories_are_removed_during_unwind_and_can_be_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = make_test_dir("krnl-cleanup-", root.path(), false);
+        let path = dir.path().to_owned();
+        std::fs::write(path.join("fixture"), b"data").unwrap();
+        let result = std::panic::catch_unwind(move || {
+            let _dir = dir;
+            panic!("test failure");
+        });
+        assert!(result.is_err());
+        assert!(!path.exists());
+
+        let kept = make_test_dir("krnl-kept-", root.path(), true);
+        let path = kept.path().join("fixture");
+        std::fs::write(&path, b"data").unwrap();
+        drop(kept);
+        assert_eq!(std::fs::read(path).unwrap(), b"data");
+    }
 
     fn sealing_key(store: &Store) -> [u8; 32] {
         store.read(|r| Ok(r.conn().query_row("select secret from productSealingKey", [], |row| row.get(0))?)).unwrap()
@@ -75,8 +109,9 @@ mod tests {
         let a = dir.path().join("a.db");
         let b = dir.path().join("b.db");
         let key = [7; 32];
+        let other_key = [8; 32];
         let first = Store::open_for_test(&a, &key).unwrap();
-        let second = Store::open_for_test(&b, &key).unwrap();
+        let second = Store::open_for_test(&b, &other_key).unwrap();
         let device = first.device().to_owned();
         assert_ne!(device, second.device());
         let first_sealing_key = sealing_key(&first);
@@ -92,10 +127,29 @@ mod tests {
         };
         assert_eq!(find(&second), 0);
         drop(first);
-        assert!(Store::open_for_test(&a, &[8; 32]).is_err());
+        assert!(Store::open_for_test(&a, &other_key).is_err());
         let reopened = Store::open_for_test(&a, &key).unwrap();
         assert_eq!(reopened.device(), device);
         assert_eq!(sealing_key(&reopened), first_sealing_key);
         assert_eq!(find(&reopened), 1);
+        drop(second);
+        assert!(Store::open(&b, &[0; 32]).is_err());
+        let production = Store::open(&b, &other_key).unwrap();
+        assert_eq!(find(&production), 0);
+    }
+
+    #[test]
+    fn only_fixture_connections_disable_syncs() {
+        let (_dir, path) = crate::temp_db("fixture-sync");
+        let key = [7; 32];
+        let sync = |store: &Store| {
+            let pragma = |conn: &Connection| conn.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0));
+            (store.read(|r| Ok(pragma(r.conn())?)).unwrap(), pragma(&store.writer.lock().unwrap()).unwrap())
+        };
+        let store = Store::open_for_test(&path, &key).unwrap();
+        assert_eq!(sync(&store), (0, 0));
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(sync(&store), (2, 2));
     }
 }

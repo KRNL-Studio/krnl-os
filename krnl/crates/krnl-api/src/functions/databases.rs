@@ -2631,14 +2631,13 @@ fn clock_rounds_are_device_local_generation_fenced_and_restartable() {
     use std::sync::Arc;
 
     use super::database_computed::{schedule_time_refresh_at, sync_projection::refresh_marker};
-    use krnl_core::new_id;
+    use krnl_store::test_support::test_dir;
     use krnl_store::Store;
 
-    let scratch = std::env::temp_dir().join(new_id(Table::Workspaces));
-    std::fs::create_dir(&scratch).unwrap();
-    let a = Store::open(&scratch.join("a.db"), &[44; 32]).unwrap();
-    let path = scratch.join("b.db");
-    let b = Store::open(&path, &[45; 32]).unwrap();
+    let scratch = test_dir("krnl-clock-rounds-");
+    let a = Store::open_with_legacy_ops(&scratch.path().join("a.db"), &[44; 32]).unwrap();
+    let path = scratch.path().join("b.db");
+    let b = Store::open_with_legacy_ops(&path, &[45; 32]).unwrap();
     let clock = json!({ "id": "clock", "name": "Clock", "type": "formula",
         "settings": { "formula": { "expression": "dateAdd(now(), 1, \"days\")", "resultType": "date", "bindings": {} } } });
     let (database, row) = a
@@ -2726,7 +2725,6 @@ fn clock_rounds_are_device_local_generation_fenced_and_restartable() {
     assert_eq!(app.store.ops_since(0, 100).unwrap().0, old);
     assert!(a.read(|r| r.sync_outbox_v2(0, 10)).unwrap().is_empty());
     drop((a, app));
-    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 #[cfg(test)]
@@ -2771,7 +2769,7 @@ fn clock_recovery_replays_legacy_ties_and_resumes_the_saved_row_key() {
         .unwrap();
     let path = world.app.store.path().to_owned();
     let identity = world.owner.clone();
-    drop(world);
+    drop(world.app);
     let app = crate::App::new(Store::open(&path, &[6; 32]).unwrap(), identity, None);
     app.store
         .write(|w| {

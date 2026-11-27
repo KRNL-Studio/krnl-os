@@ -144,6 +144,7 @@ impl std::error::Error for Refusal {}
 
 impl Read<'_> {
     pub fn authority_reservation(&self, workspace: [u8; 32], resource: &[u8]) -> Result<Option<Reservation>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&MIGRATION)? {
             return Ok(None);
         }
@@ -215,6 +216,7 @@ impl Read<'_> {
     /// The digest commits the command's resource, so a match authenticates the exact
     /// original scope even if the target row was deleted by the command.
     pub fn authority_receipt(&self, workspace: [u8; 32], command: &Command<'_>) -> Result<Option<AuthorityReceipt>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&MIGRATION)? {
             return Ok(None);
         }
@@ -259,6 +261,7 @@ impl Write<'_> {
     /// Install the currently verified signed pin on its own device. Handoff may return to
     /// this device after intervening epochs. A local old epoch must already be retired.
     pub fn activate_authority(&self, pin: AuthorityPin, local_device: [u8; 32]) -> Result<()> {
+        self.require_sync_writer()?;
         ensure!(pin.epoch == 1 && pin.device == local_device, Refusal::Unavailable);
         self.install_authority(pin, None)
     }
@@ -273,6 +276,7 @@ impl Write<'_> {
         local_device: [u8; 32],
         transfer: &AuthorityTransfer,
     ) -> Result<()> {
+        self.require_sync_writer()?;
         ensure!(
             transfer.format == krnl_core::sync_types::FORMAT
                 && pin.device == local_device
@@ -341,6 +345,7 @@ impl Write<'_> {
     /// Export only a durably retired epoch. The host can reconstruct and sign this same
     /// transfer after a crash and must send it only to its named successor.
     pub fn authority_transfer(&self, from: AuthorityPin, to: AuthorityPin) -> Result<AuthorityTransfer> {
+        self.require_complete_journal()?;
         let epoch = self.current_authority_epoch(from)?;
         ensure!(
             epoch.state == "retired"
@@ -549,8 +554,29 @@ mod tests {
     }
 
     #[test]
+    fn compact_journals_refuse_authority_activation_without_installing_the_ledger() {
+        let (_dir, path) = temp_db("compact-authority");
+        let store = Store::open_for_serving(crate::DbLock::take(&path).unwrap(), &path, &KEY, true).unwrap();
+        for (write_first, expected) in
+            [(false, "sync needs a store opened with the full legacy journal"), (true, "legacy journal is incomplete")]
+        {
+            if write_first {
+                store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+            }
+            let err = store.write(|w| w.activate_authority(PIN, PIN.device)).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
+            assert!(!store.read(|r| r.has_v2_migration(&MIGRATION)).unwrap());
+            if write_first {
+                let err = store.read(|r| r.authority_reservation(PIN.workspace, b"run:one")).unwrap_err();
+                assert!(err.to_string().contains(expected), "{err:#}");
+            }
+        }
+    }
+
+    #[test]
     fn simultaneous_reserves_compare_and_swap_one_generation() {
-        let store = Store::open_for_test(&temp_db("authority-cas"), &KEY).unwrap();
+        let (_store_dir, store_path) = temp_db("authority-cas");
+        let store = Store::open_for_test(&store_path, &KEY).unwrap();
         store.write(|tx| tx.activate_authority(PIN, PIN.device)).unwrap();
         let wait = Barrier::new(2);
         let attempts = std::thread::scope(|scope| {
@@ -591,7 +617,8 @@ mod tests {
 
     #[test]
     fn effect_failure_rolls_back_receipt_fence_and_app_rows() {
-        let store = Store::open_for_test(&temp_db("authority-rollback"), &KEY).unwrap();
+        let (_store_dir, store_path) = temp_db("authority-rollback");
+        let store = Store::open_with_legacy_ops(&store_path, &KEY).unwrap();
         store.write(|tx| tx.activate_authority(PIN, PIN.device)).unwrap();
         let request = command(1, 4, Action::Reserve { expected_generation: 0 });
         store
@@ -614,8 +641,8 @@ mod tests {
 
     #[test]
     fn drain_waits_for_a_definitive_finish_and_retirement_survives_reopen() {
-        let path = temp_db("authority-drain");
-        let store = Store::open_for_test(&path, &KEY).unwrap();
+        let (_path_dir, path) = temp_db("authority-drain");
+        let store = Store::open_with_legacy_ops(&path, &KEY).unwrap();
         store.write(|tx| tx.activate_authority(PIN, PIN.device)).unwrap();
         let successor = AuthorityPin { device: [9; 32], epoch: 2, ..PIN };
         let reserved = perform(&store, PIN, 1, 4, Action::Reserve { expected_generation: 0 }).unwrap();
@@ -625,13 +652,15 @@ mod tests {
         refuses(perform(&store, PIN, 3, 4, Action::Control), Refusal::Unavailable);
         refuses(store.write(|tx| tx.retire_authority(PIN, successor)), Refusal::Busy);
         drop(store);
-        let store = Store::open_for_test(&path, &KEY).unwrap();
+        let store = Store::open(&path, &KEY).unwrap();
+        assert!(store.records_legacy_ops());
+        assert!(store.prune_legacy_ops_batch(true).is_err());
         assert!(perform(&store, PIN, 2, 4, Action::Start(fence)).unwrap().replayed);
         refuses(store.write(|tx| tx.retire_authority(PIN, successor)), Refusal::Busy);
         perform(&store, PIN, 4, 4, Action::FinishConfirmed(fence)).unwrap();
         store.write(|tx| tx.retire_authority(PIN, successor)).unwrap();
         drop(store);
-        let store = Store::open_for_test(&path, &KEY).unwrap();
+        let store = Store::open(&path, &KEY).unwrap();
         store.write(|tx| tx.retire_authority(PIN, successor)).unwrap();
         refuses(
             store.write(|tx| tx.retire_authority(PIN, AuthorityPin { device: [7; 32], ..successor })),
@@ -641,7 +670,8 @@ mod tests {
         assert!(perform(&store, PIN, 1, 4, Action::Reserve { expected_generation: 0 }).unwrap().replayed);
         refuses(perform(&store, PIN, 40, 4, Action::Control), Refusal::Unavailable);
 
-        let next = Store::open_for_test(&temp_db("authority-successor"), &KEY).unwrap();
+        let (_next_dir, next_path) = temp_db("authority-successor");
+        let next = Store::open_with_legacy_ops(&next_path, &KEY).unwrap();
         refuses(next.write(|tx| tx.activate_authority(successor, successor.device)), Refusal::Unavailable);
         let transfer = store.write(|tx| tx.authority_transfer(PIN, successor)).unwrap();
         next.write(|tx| tx.accept_authority_transfer(PIN, successor, successor.device, &transfer)).unwrap();

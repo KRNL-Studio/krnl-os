@@ -29,7 +29,8 @@ tauri = { version = "2", features = [] }
 # Updates from signed releases (src/update.rs), and the question it asks before a restart.
 tauri-plugin-updater = "2.14"
 tauri-plugin-dialog = "2.8"
-tokio.workspace = true
+# `fs` for saving a file to Downloads (src/save_file.rs).
+tokio = { workspace = true, features = ["fs"] }
 # Remote homes (src/remote_homes.rs): requests and the Realtime websocket to VPS and KRNL Cloud cores, on rustls
 # with ring and the system's roots, at the versions krnld already uses.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
@@ -49,6 +50,9 @@ block2 = "=0.6.2"
 objc2-local-authentication = { version = "=0.3.2", default-features = false, features = ["std", "LAContext", "block2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Both Linux packages ship the same binary. Keep SQLCipher's OpenSSL static so
+# the AppImage does not depend on the host's libcrypto.
+krnl-store = { workspace = true, features = ["vendored-openssl"] }
 uuid.workspace = true
 # Reuse the locked D-Bus bindings.
 zbus = { version = "4.4", default-features = false, features = ["tokio"] }

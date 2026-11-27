@@ -69,24 +69,26 @@ mod tests {
         let key = [31; 32];
         let row = r#"{"kind":"doc","rootId":"root","workspaceId":"workspace"}"#;
         for (present, missing) in [(by_root, by_finished), (by_finished, by_root)] {
-            let path = temp_db("deletion-index-upgrade");
+            let (_path_dir, path) = temp_db("deletion-index-upgrade");
             {
-                let c = connect(&path, &key).unwrap();
-                c.execute_batch("create table migrations(name text primary key,at real not null) without rowid")
+                let mut conn = connect(&path, &key).unwrap();
+                let tx = conn.transaction().unwrap();
+                tx.execute_batch("create table migrations(name text primary key,at real not null) without rowid")
                     .unwrap();
-                c.pragma_update(None, "user_version", NAMED).unwrap();
+                tx.pragma_update(None, "user_version", NAMED).unwrap();
                 for m in migrations() {
                     if m.name == missing || (missing == by_finished && m.name == "deletions/003-purge-recovery") {
                         continue;
                     }
                     if m.name == by_finished {
                         // This parent added the generated key in its own migration.
-                        c.execute_batch(key!("deletions", "rootId")).unwrap();
+                        tx.execute_batch(key!("deletions", "rootId")).unwrap();
                     }
-                    c.execute_batch(m.sql).unwrap();
-                    c.execute("insert into migrations values (?1, 42.25)", [m.name]).unwrap();
+                    tx.execute_batch(m.sql).unwrap();
+                    tx.execute("insert into migrations values (?1, 42.25)", [m.name]).unwrap();
                 }
-                c.execute("insert into deletions values ('existing-deletion', 12.5, ?1)", [row]).unwrap();
+                tx.execute("insert into deletions values ('existing-deletion', 12.5, ?1)", [row]).unwrap();
+                tx.commit().unwrap();
             }
 
             Store::open(&path, &key)

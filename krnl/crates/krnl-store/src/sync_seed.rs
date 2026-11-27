@@ -155,12 +155,14 @@ struct InstalledBaseline {
 impl Read<'_> {
     /// Capture this in the same read snapshot as the authority's normalized baseline rows.
     pub fn baseline_legacy_head_v2(&self) -> Result<i64> {
+        crate::ops::ensure_complete_legacy_history(self.conn())?;
         Ok(self.conn().query_row("select coalesce(max(seq), 0) from ops", [], |row| row.get(0))?)
     }
 
     /// Enumerate the live rows and known tombstones of the workspace in this read snapshot.
     /// Admission still supplies verified import origins and the field policy when reading a row.
     pub fn baseline_workspace_rows_v2(&self, workspace: &TypedRowId) -> Result<BTreeSet<TypedRowId>> {
+        crate::ops::ensure_complete_legacy_history(self.conn())?;
         ensure!(workspace.table() == Table::Workspaces, "invalid baseline workspace");
         let mut selected = BTreeSet::from([workspace.clone()]);
         let mut links = BTreeMap::<TypedRowId, Vec<TypedRowId>>::new();
@@ -278,6 +280,7 @@ impl Read<'_> {
         origin: BaselineOriginV2,
         keep: impl Fn(&Field) -> bool,
     ) -> Result<Option<BaselineRowV2>> {
+        self.require_complete_journal()?;
         ensure!(!local_write_table(row.table()), "device-local row cannot be seeded");
         let doc = self.get(row.table(), row.id())?;
         let deleted = self.has_legacy_tombstone_v2(&row)?;
@@ -305,6 +308,7 @@ impl Read<'_> {
     }
 
     pub fn baseline_progress_v2(&self) -> Result<Option<BaselineProgressV2>> {
+        self.require_complete_journal()?;
         Ok(self.installed_baseline_v2()?.map(|state| state.progress))
     }
 
@@ -315,6 +319,7 @@ impl Read<'_> {
         workspace: &TypedRowId,
         origin: Option<&ImportOrigin>,
     ) -> Result<bool> {
+        self.require_complete_journal()?;
         Ok(self.installed_baseline_v2()?.is_some_and(|baseline| {
             baseline.progress.manifest_id == manifest_id
                 && &baseline.manifest.workspace == workspace
@@ -415,6 +420,7 @@ impl Write<'_> {
         target: BaselineTargetV2,
         sha256: BaselineSha256,
     ) -> Result<BaselineProgressV2> {
+        self.require_sync_writer()?;
         ensure!(manifest.digest(sha256)? == manifest_id, "baseline manifest does not match the signed pin");
         let source_head = target.source_head();
         let previous = self.installed_baseline_v2()?;
@@ -482,6 +488,7 @@ impl Write<'_> {
         page: &BaselinePageV2,
         sha256: BaselineSha256,
     ) -> Result<BaselineProgressV2> {
+        self.require_sync_writer()?;
         let state = self.installed_baseline_v2()?.context("no pinned baseline")?;
         let progress = state.progress;
         ensure!(progress.manifest_id == manifest_id, "baseline page belongs to a different manifest");
@@ -543,6 +550,7 @@ impl Write<'_> {
     }
 
     pub fn activate_baseline_v2(&self, manifest_id: [u8; 32], device: [u8; 32]) -> Result<()> {
+        self.require_sync_writer()?;
         let state = self.installed_baseline_v2()?.context("no pinned baseline")?;
         ensure!(state.progress.manifest_id == manifest_id && state.progress.complete(), "baseline is incomplete");
         if self.sync_capture_device_v2()?.is_none() {
@@ -690,9 +698,71 @@ mod tests {
     }
 
     #[test]
+    fn compact_handles_refuse_replica_admission_before_writing() {
+        let (_dir, path) = temp_db("compact-admission");
+        let store = Store::open_for_serving(crate::DbLock::take(&path).unwrap(), &path, &[3; 32], true).unwrap();
+        let workspace = TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap();
+        let manifest = BaselineManifestV2::new(workspace.clone(), None, vec![[1; 32]]);
+        let pin = manifest.digest(test_hash).unwrap();
+        let batch = BatchProvenance {
+            scope: Scope { workspace: workspace.clone(), place: Place::Workspace, feature: Feature::Docs, epoch: 1 },
+            author: [3; 32],
+            sequence: 1,
+            batch_hash: [9; 32],
+        };
+        for (write_first, expected) in
+            [(false, "sync needs a store opened with the full legacy journal"), (true, "legacy journal is incomplete")]
+        {
+            if write_first {
+                store
+                    .write(|w| {
+                        w.insert_moved(Table::Workspaces, workspace.id(), 1.0, Default::default())?;
+                        w.delete(Table::Workspaces, workspace.id())?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let refused = |err: anyhow::Error| assert!(err.to_string().contains(expected), "{err:#}");
+            // Catch errors inside a committed write to verify refusal precedes all SQLite changes.
+            store
+                .write(|w| {
+                    refused(w.begin_baseline_v2(pin, &manifest, BaselineTargetV2::Replica, test_hash).unwrap_err());
+                    refused(w.apply_batch_v2(&batch, &[]).unwrap_err());
+                    assert!(!w.has_v2_migration(&MIGRATION)?);
+                    assert!(!w.has_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)?);
+                    assert_eq!(
+                        w.conn().query_row("select count(*) from sync_journal_v2", [], |r| r.get::<_, u64>(0))?,
+                        0
+                    );
+                    assert_eq!(
+                        w.conn().query_row("select count(*) from sync_origins_v2", [], |r| r.get::<_, u64>(0))?,
+                        0
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            if write_first {
+                refused(store.ops_since(0, 100).unwrap_err());
+                store
+                    .read(|r| {
+                        assert!(r.tombstoned(workspace.id())?);
+                        refused(r.baseline_row_v2(workspace.clone(), BaselineOriginV2::Legacy, |_| true).unwrap_err());
+                        refused(r.baseline_progress_v2().unwrap_err());
+                        refused(r.apply_receipt_v2(&batch.batch_hash).unwrap_err());
+                        refused(r.sync_outbox_v2(0, 100).err().unwrap());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn legacy_cells_and_tombstones_round_trip_with_stable_identities_and_disjoint_edits() {
-        let source = Store::open_for_test(&temp_db("seed-origin"), &[3; 32]).unwrap();
-        let replica = Store::open_for_test(&temp_db("seed-replica"), &[4; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-origin");
+        let source = Store::open_for_test(&source_path, &[3; 32]).unwrap();
+        let (_replica_dir, replica_path) = temp_db("seed-replica");
+        let replica = Store::open_for_test(&replica_path, &[4; 32]).unwrap();
         let row = TypedRowId::new(Table::DatabaseRows, new_id(Table::DatabaseRows)).unwrap();
         let (workspace, deleted) = source
             .write(|w| {
@@ -795,7 +865,8 @@ mod tests {
 
     #[test]
     fn signed_pages_resume_after_rollback_and_reject_changed_content_or_plan() {
-        let source = Store::open_for_test(&temp_db("seed-page-source"), &[3; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-page-source");
+        let source = Store::open_with_legacy_ops(&source_path, &[3; 32]).unwrap();
         let (workspace, document) = source
             .write(|w| {
                 let workspace =
@@ -824,9 +895,9 @@ mod tests {
         assert!(serde_json::from_str::<BaselinePageV2>(&unknown_wire).is_err());
         let mut tampered = pages[0].clone();
         tampered.rows[0].operations[0].change = Change::Delete;
-        let path = temp_db("seed-page-resume");
+        let (_path_dir, path) = temp_db("seed-page-resume");
         let key = [4; 32];
-        let store = Store::open_for_test(&path, &key).unwrap();
+        let store = Store::open(&path, &key).unwrap();
         let initial = store
             .write(|w| {
                 assert!(w.begin_baseline_v2(id, &incompatible, BaselineTargetV2::Replica, test_hash).is_err());
@@ -840,6 +911,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(initial.next_page, 0);
+        assert!(store.prune_legacy_ops_batch(true).unwrap_err().to_string().contains("baseline activation"));
         let first = store.write(|w| w.install_baseline_page_v2(id, &pages[0], test_hash)).unwrap();
         assert_eq!(first.next_page, 1);
         let stopped: Result<()> = store.write(|w| {
@@ -849,7 +921,9 @@ mod tests {
         assert!(stopped.is_err());
         drop(store);
 
-        let store = Store::open_for_test(&path, &key).unwrap();
+        let store = Store::open(&path, &key).unwrap();
+        assert!(store.records_legacy_ops());
+        assert!(store.prune_legacy_ops_batch(true).is_err());
         assert_eq!(store.read(|r| r.baseline_progress_v2()).unwrap(), Some(first));
         store
             .write(|w| {
@@ -864,10 +938,11 @@ mod tests {
 
     #[test]
     fn late_kept_promotion_preserves_edits_clear_and_deletion_after_retry() {
-        let path = temp_db("seed-kept-late");
+        let (_path_dir, path) = temp_db("seed-kept-late");
         let key = [3; 32];
         let a = Store::open_for_test(&path, &key).unwrap();
-        let b = Store::open_for_test(&temp_db("seed-kept-peer"), &[4; 32]).unwrap();
+        let (_b_dir, b_path) = temp_db("seed-kept-peer");
+        let b = Store::open_for_test(&b_path, &[4; 32]).unwrap();
         let workspace = TypedRowId::new(Table::Workspaces, new_id(Table::Workspaces)).unwrap();
         let kept = TypedRowId::new(Table::DatabaseRows, new_id(Table::DatabaseRows)).unwrap();
         let origin = ImportOrigin { archive_sha256: [7; 32], importer_plan: 3 };
@@ -916,8 +991,10 @@ mod tests {
 
     #[test]
     fn a_pinned_baseline_fences_source_and_replica_writes_and_a_stale_source_can_restart() {
-        let source = Store::open_for_test(&temp_db("seed-source-change"), &[3; 32]).unwrap();
-        let replica = Store::open_for_test(&temp_db("seed-replica-fence"), &[4; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-source-change");
+        let source = Store::open_for_test(&source_path, &[3; 32]).unwrap();
+        let (_replica_dir, replica_path) = temp_db("seed-replica-fence");
+        let replica = Store::open_for_test(&replica_path, &[4; 32]).unwrap();
         let workspace = source
             .write(|w| TypedRowId::new(Table::Workspaces, w.insert(Table::Workspaces, obj(json!({"name":"Initial"})))?))
             .unwrap();
@@ -1017,7 +1094,8 @@ mod tests {
 
     #[test]
     fn database_baseline_seeds_input_cells_and_refuses_cached_source_fields() {
-        let source = Store::open_for_test(&temp_db("seed-computed"), &[5; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-computed");
+        let source = Store::open_for_test(&source_path, &[5; 32]).unwrap();
         let (workspace, database, row, edge) = source
             .write(|w| {
                 let insert = |table, fields| TypedRowId::new(table, w.insert(table, fields)?);
@@ -1091,8 +1169,10 @@ mod tests {
 
     #[test]
     fn baseline_inventory_covers_live_and_deleted_rows_and_preserves_empty_database_containers() {
-        let source = Store::open_for_test(&temp_db("seed-source-coverage"), &[3; 32]).unwrap();
-        let replica = Store::open_for_test(&temp_db("seed-replica-coverage"), &[4; 32]).unwrap();
+        let (_source_dir, source_path) = temp_db("seed-source-coverage");
+        let source = Store::open_for_test(&source_path, &[3; 32]).unwrap();
+        let (_replica_dir, replica_path) = temp_db("seed-replica-coverage");
+        let replica = Store::open_for_test(&replica_path, &[4; 32]).unwrap();
         let (workspace, omitted, gone, absent, empty) = source
             .write(|w| {
                 let workspace =

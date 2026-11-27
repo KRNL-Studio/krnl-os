@@ -50,7 +50,7 @@ impl Device {
 
     pub fn reopen(&mut self) {
         assert!(self.profile.is_none(), "close the profile before opening it again");
-        let store = Store::open(&self.dir.join("krnl.db"), &self.store_key).unwrap();
+        let store = Store::open_with_legacy_ops(&self.dir.join("krnl.db"), &self.store_key).unwrap();
         self.profile =
             Some(Arc::new(Profile::open(&self.dir, DeviceRoot::from_bytes(*self.root_bytes), store).unwrap()));
     }

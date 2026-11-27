@@ -74,27 +74,29 @@ mod tests {
 
     #[test]
     fn existing_files_and_nonces_survive_the_document_upload_migration() {
-        let path = temp_db("document-upload-upgrade");
+        let (_path_dir, path) = temp_db("document-upload-upgrade");
         let key = [57; 32];
         let added = "storage/002-document-uploads";
         let dependent = "storage/004-ceiling-generation";
         let before;
         {
-            let c = connect(&path, &key).unwrap();
-            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
-            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
             for m in schema::migrations().filter(|m| ![added, dependent].contains(&m.name)) {
-                c.execute_batch(m.sql).unwrap();
-                c.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
+                tx.execute_batch(m.sql).unwrap();
+                tx.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
             }
-            c.execute(
+            tx.execute(
                 "insert into _storage(id,created,doc) values('old',12.5,?1)",
                 [r#"{"path":"old-path","size":3,"workspaceId":"workspace"}"#],
             )
             .unwrap();
-            c.execute("insert into fileChunks values('old-path',0,?1)", [b"old".as_slice()]).unwrap();
-            c.execute("insert into fileUploadNonces values('old-nonce',13.5)", []).unwrap();
-            before = c.query_row("select count(*) from migrations", [], |r| r.get::<_, i64>(0)).unwrap();
+            tx.execute("insert into fileChunks values('old-path',0,?1)", [b"old".as_slice()]).unwrap();
+            tx.execute("insert into fileUploadNonces values('old-nonce',13.5)", []).unwrap();
+            before = tx.query_row("select count(*) from migrations", [], |r| r.get::<_, i64>(0)).unwrap();
+            tx.commit().unwrap();
         }
         for reopen in 0..2 {
             let store = Store::open(&path, &key).unwrap();

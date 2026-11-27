@@ -108,7 +108,7 @@ mod tests {
     /// A key written before 002: scoped to the caller and channel its message names, and its journal goes.
     #[test]
     fn a_key_from_before_takes_its_messages_caller_and_channel_and_its_journal_goes() {
-        let path = temp_db("alert-keys-002");
+        let (_path_dir, path) = temp_db("alert-keys-002");
         let store = Store::open(&path, &[5u8; 32]).unwrap();
         let n = Table::AlertKeys.number();
         store
