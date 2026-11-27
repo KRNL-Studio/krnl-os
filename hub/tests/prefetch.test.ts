@@ -32,3 +32,15 @@ test('only workspace document routes prefetch the document editor', async () => 
   await vi.dynamicImportSettled();
   for (const load of Object.values(imports)) expect(load).toHaveBeenCalledOnce();
 });
+
+const inbox = vi.hoisted(() => vi.fn());
+vi.mock('../src/inbox/Inbox', () => {
+  inbox();
+  return {};
+});
+
+test('a signed-in visit to / still warms the inbox', async () => {
+  prefetchRoute('/');
+  await vi.dynamicImportSettled();
+  expect(inbox).toHaveBeenCalledOnce();
+});

@@ -23,6 +23,8 @@ export const prefetchFor: Record<string, ((path?: string) => void) | undefined> 
 
 /** Load the page a path will open, ahead of the click. Only the one page, never the lot. */
 export function prefetchRoute(path: string) {
+  // A signed-in visit to / lands on the inbox; any other path outside /w/ is a public page.
+  if (path === '/') { void import('@/inbox/Inbox'); return; }
   const workspace = /^\/w\/[^/]+(?:\/|$)/.exec(path);
   if (!workspace) return;
   // A page inside a project opens through the project's page, which is code of its own: warming
