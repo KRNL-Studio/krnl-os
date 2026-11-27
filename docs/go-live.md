@@ -346,18 +346,19 @@ free service. A flood from many addresses at once is for the platform: turn on V
 Mode or add a firewall rule for `/api/forms/` and `/api/devmode/frame` if it ever happens. The public
 changelog is not served from here; it is what changed?, which has its own limits.
 
-### Privacy, Terms, Security, Pricing and Contact (KOB-16)
+### Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16)
 
-The five pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/security`,
-`/pricing` and `/contact`. They are **off on production** until Rohit approves the text: `LEGAL_LIVE` in
-`hub/shared/legal.ts` is `false`, so production has no such routes, no footer links and no Terms to
-accept. Local development and the verify skill show them with a "Draft" note, and each fact still to
-come is written `[confirm: …]` and highlighted.
+The seven pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/refunds`,
+`/dpa`, `/security`, `/pricing` and `/contact`. They describe selling through Dodo Payments as merchant
+of record. Dodo's verification reviews the live site: a visitor with no account must be able to reach
+Pricing, Terms, Privacy, Refunds and Contact from the footer. Production hides these routes and links
+while `LEGAL_LIVE` in `hub/shared/legal.ts` is `false`. Local development and the verify skill show
+the pages with a draft note.
 
-To publish: fill in every `[confirm: …]`, set the dates, set `LEGAL_LIVE = true`, and deploy. From then
-on, anyone signed in who has not accepted the current `TERMS_VERSION` sees "Before you go on" before the
-app, and `users.acceptTerms` records the version and time on their account. Raise `TERMS_VERSION` when
-the Terms change in a way people must accept again.
+Set `LEGAL_LIVE = true` to publish the pages. Complete the lawyer review before taking
+the first payment. Anyone signed in to the legacy app who has yet to accept the current
+`TERMS_VERSION` then sees "Before you go on". `users.acceptTerms` records the version and time
+on their account. Raise `TERMS_VERSION` when the Terms change in a way people must accept again.
 
 ## Check it
 
