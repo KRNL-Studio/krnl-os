@@ -91,7 +91,7 @@ jobs:
   ui:
     if: ${{ !github.event.deleted }}
     name: build (UI)
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-2204]
     steps:
       - uses: actions/checkout@v4
         with:
