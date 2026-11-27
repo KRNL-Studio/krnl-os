@@ -1,6 +1,7 @@
 //! The KRNL Cloud dashboard and its SQLCipher control records.
 
 mod db;
+mod gateway;
 pub mod policy;
 
 use std::collections::HashMap;
@@ -40,6 +41,7 @@ type HttpResult<T> = std::result::Result<T, StatusCode>;
 
 pub struct Config {
     pub listen: SocketAddr,
+    gateway: gateway::Config,
     callback: Url,
     logout_return: Url,
     auth: DashboardAuth,
@@ -68,11 +70,17 @@ impl Config {
         ensure!(db_key != cookie_key, "the cloud database and cookie keys must be different");
         let callback = parse_callback(&required("KRNL_CLOUD_CALLBACK_URL")?)?;
         let logout_return = parse_logout_return(&required("KRNL_CLOUD_LOGOUT_RETURN_URL")?, &callback)?;
+        let gateway = gateway::Config::new(
+            required("KRNL_CLOUD_BASE_DOMAIN")?,
+            &callback,
+            get("KRNL_CLOUD_TRUSTED_FLY_PROXIES").as_deref(),
+        )?;
         Ok(Self {
             listen: get("KRNL_CLOUD_LISTEN")
                 .unwrap_or_else(|| "127.0.0.1:8080".into())
                 .parse()
                 .context("KRNL_CLOUD_LISTEN must be a socket address")?,
+            gateway,
             callback,
             logout_return,
             auth: DashboardAuth::new(AuthKitConfig {
@@ -123,6 +131,7 @@ type RefreshLocks = Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>;
 
 struct Dashboard {
     db: ControlDb,
+    gateway: gateway::Gateway,
     auth: DashboardAuth,
     callback: Url,
     logout_return: Url,
@@ -140,6 +149,7 @@ impl Dashboard {
         let refresh_key = derive("krnl-cloud refresh/v1");
         Ok(Self {
             db: ControlDb::open(&config.db_path, &config.db_key)?,
+            gateway: gateway::Gateway::new(config.gateway),
             origin: config.callback.origin().ascii_serialization(),
             callback: config.callback,
             logout_return: config.logout_return,
@@ -157,11 +167,7 @@ impl Dashboard {
             return Ok(owner);
         }
         // WorkOS can rotate refresh tokens. Only one request refreshes a session at a time.
-        let lock = {
-            let mut locks = self.refresh_locks.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            locks.entry(digest).or_default().clone()
-        };
+        let lock = self.refresh_lock(digest)?;
         let _guard = lock.lock().await;
         let session = db_result(self.db.run(move |conn| db::session(conn, digest, now())).await)?
             .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -172,8 +178,8 @@ impl Dashboard {
         db_result(
             self.db
                 .run(move |conn| {
-                    if let Some((access_until, ciphertext)) = refresh {
-                        return db::keep_refresh(conn, digest, access_until, ciphertext);
+                    if let Some(refresh) = refresh {
+                        return db::keep_refresh(conn, digest, refresh.access_until, refresh.ciphertext);
                     }
                     db::logout(conn, digest, now())?;
                     Ok(None)
@@ -183,7 +189,13 @@ impl Dashboard {
         .ok_or(StatusCode::UNAUTHORIZED)
     }
 
-    async fn refresh_session(&self, digest: &[u8; 32], session: db::Session) -> Option<(i64, Vec<u8>)> {
+    fn refresh_lock(&self, digest: [u8; 32]) -> HttpResult<Arc<tokio::sync::Mutex<()>>> {
+        let mut locks = self.refresh_locks.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Ok(locks.entry(digest).or_default().clone())
+    }
+
+    async fn refresh_session(&self, digest: &[u8; 32], session: db::Session) -> Option<gateway::Refresh> {
         let (nonce, ciphertext) = session.refresh_ciphertext.split_first_chunk::<12>()?;
         let material =
             Zeroizing::new(self.refresh_cipher.decrypt(nonce.into(), Payload { msg: ciphertext, aad: digest }).ok()?);
@@ -193,7 +205,7 @@ impl Dashboard {
             return None;
         }
         let ciphertext = self.seal_refresh(digest, refresh.as_bytes()).ok()?;
-        Some((identity.access_until, ciphertext))
+        Some(gateway::Refresh { access_until: identity.access_until, ciphertext, access_token: identity.access_token })
     }
 
     fn csrf_token(&self, digest: &[u8; 32]) -> String {
@@ -239,7 +251,7 @@ pub fn require_fresh_sign_in(authenticated_at: Option<i64>, now: i64, max_age: D
 
 pub fn router(config: Config) -> Result<Router> {
     let state = Arc::new(Dashboard::new(config)?);
-    Ok(Router::new()
+    let dashboard = Router::new()
         .route("/", get(dashboard))
         .route("/signup", get(signup))
         .route("/login", get(login))
@@ -247,9 +259,12 @@ pub fn router(config: Config) -> Result<Router> {
         .route("/logout", post(logout))
         .route("/workspaces", post(create_workspace))
         .route("/workspaces/{id}/status", get(workspace_status))
+        .route("/workspaces/{id}/open", get(gateway::open_workspace).post(gateway::issue_handoff))
+        .route("/workspace-open.js", get(gateway::open_script))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), dashboard_boundary))
-        .with_state(state))
+        .with_state(state.clone());
+    Ok(Router::new().fallback_service(dashboard).layer(middleware::from_fn_with_state(state, gateway::route_host)))
 }
 
 async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, next: Next) -> Response {
@@ -275,7 +290,7 @@ async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, n
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static(referrer));
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
+    headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(csp));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     res
 }
@@ -546,7 +561,8 @@ async fn dashboard(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> H
             other => other,
         };
         let status = escape_html(status);
-        write!(list, r#"<li><a href="/workspaces/{}/status">{name}</a> {slug} · {status}</li>"#, workspace.id)
+        let action = gateway::open_link(&workspace);
+        write!(list, r#"<li><a href="/workspaces/{}/status">{name}</a> {slug} · {status}{action}</li>"#, workspace.id)
             .expect("writing to a string");
     }
     let workspaces = if list.is_empty() { "<p>No workspaces yet.</p>".into() } else { format!("<ul>{list}</ul>") };

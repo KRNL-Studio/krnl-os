@@ -9,8 +9,11 @@ use uuid::Uuid;
 use crate::policy::{LAUNCH_REGION, SOLO_SEATS, TEAM_MINIMUM_SEATS};
 
 const APPLICATION_ID: i32 = 0x4b434c44; // KCLD
-const MIGRATIONS: &[&str] =
-    &[include_str!("../migrations/001-control.sql"), include_str!("../migrations/002-workos-session.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001-control.sql"),
+    include_str!("../migrations/002-workos-session.sql"),
+    include_str!("../migrations/003-resources.sql"),
+];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 const RESERVED: &[&str] = &[
     "admin",

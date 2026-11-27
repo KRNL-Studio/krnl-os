@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "gateway/tests.rs"]
+mod gateway_tests;
+
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";
 const REDIRECT: &str = "https://app.krnlcloud.test/auth/callback";
@@ -161,6 +164,7 @@ impl Harness {
         let workos = Arc::new(FakeWorkos::new());
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
+            gateway: crate::gateway::Config::new("krnlcloud.test".into(), &REDIRECT.parse().unwrap(), None).unwrap(),
             callback: parse_callback(REDIRECT).unwrap(),
             logout_return: LOGOUT_RETURN.parse().unwrap(),
             auth: DashboardAuth::new(AuthKitConfig {
@@ -227,6 +231,10 @@ impl Harness {
 }
 
 fn issued_cookie(response: &Response, name: &str) -> String {
+    issued_host_cookie(response, name, "SameSite=Lax")
+}
+
+fn issued_host_cookie(response: &Response, name: &str, same_site: &str) -> String {
     let value = response
         .headers()
         .get_all(header::SET_COOKIE)
@@ -234,7 +242,7 @@ fn issued_cookie(response: &Response, name: &str) -> String {
         .map(|value| value.to_str().unwrap())
         .find(|line| line.starts_with(&format!("{name}=")))
         .unwrap();
-    for attr in ["Secure", "HttpOnly", "SameSite=Lax", "Path=/"] {
+    for attr in ["Secure", "HttpOnly", same_site, "Path=/"] {
         assert!(value.split("; ").any(|v| v == attr));
     }
     assert!(!value.to_ascii_lowercase().contains("domain="));
@@ -826,7 +834,7 @@ async fn team_seats_and_dashboard_host_are_validated() {
         .body(Body::empty())
         .unwrap();
     let response = h.request(req).await;
-    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(!response.headers().contains_key(header::SET_COOKIE));
 }
 
@@ -836,6 +844,7 @@ fn startup_requires_config_and_an_exact_https_callback() {
         ("KRNL_CLOUD_DB_KEY_HEX", "12".repeat(32)),
         ("KRNL_CLOUD_COOKIE_KEY_HEX", "34".repeat(32)),
         ("KRNL_CLOUD_CALLBACK_URL", REDIRECT.into()),
+        ("KRNL_CLOUD_BASE_DOMAIN", "krnlcloud.test".into()),
         ("KRNL_CLOUD_LOGOUT_RETURN_URL", LOGOUT_RETURN.into()),
         ("KRNL_CLOUD_WORKOS_CLIENT_ID", CLIENT.into()),
         ("KRNL_WORKOS_API_KEY", "synthetic-authkit-api-key".into()),

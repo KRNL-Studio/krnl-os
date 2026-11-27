@@ -1,7 +1,7 @@
 # KRNL Cloud control plane
 
-`krnl-cloud` is the account dashboard for hosted KRNL OS workspaces. Owners sign in with WorkOS
-AuthKit, reserve a slug and see the status of their own workspaces.
+`krnl-cloud` is the account dashboard and HTTP gateway for hosted KRNL OS workspaces. Owners
+sign in with WorkOS AuthKit, reserve a slug and open their provisioned Solo workspaces.
 
 ## Launch terms
 
@@ -25,6 +25,7 @@ environment and keep the keys in VaultOS.
 
 | Variable | Value |
 | --- | --- |
+| `KRNL_CLOUD_BASE_DOMAIN` | The lowercase DNS domain shared by the dashboard and tenant hosts. In production, use `krnlcloud.app`. |
 | `KRNL_CLOUD_CALLBACK_URL` | One exact HTTPS callback ending in `/auth/callback`. The production value is `https://app.krnlcloud.app/auth/callback`. |
 | `KRNL_CLOUD_LOGOUT_RETURN_URL` | One exact HTTPS sign-out return URL on the dashboard origin. The production value is `https://app.krnlcloud.app/`. |
 | `KRNL_CLOUD_WORKOS_CLIENT_ID` | The WorkOS client ID for the dashboard. |
@@ -33,8 +34,9 @@ environment and keep the keys in VaultOS.
 | `KRNL_CLOUD_DB_KEY_HEX` | 32 random bytes in hex for SQLCipher. |
 | `KRNL_CLOUD_COOKIE_KEY_HEX` | A separate 32 random bytes in hex for session digests, CSRF and refresh-token encryption. |
 | `KRNL_CLOUD_LISTEN` | Local HTTP listener. Defaults to `127.0.0.1:8080`. |
+| `KRNL_CLOUD_TRUSTED_FLY_PROXIES` | Optional comma-separated proxy addresses or CIDRs. List only ingress peers trusted to set `Fly-Client-IP`. With no list, the gateway uses the TCP peer address. |
 
-Serve HTTPS at the edge and preserve the callback host when forwarding to the listener. The
+Serve HTTPS at the edge and preserve the incoming host when forwarding to the listener. The
 dashboard pins WorkOS's default client-ID issuer and client JWKS. It checks the signed
 `client_id` and requires any `aud` claim to include that same ID. Use WorkOS's default issuer mode
 for the dashboard client. Register the exact callback and sign-out return URL in WorkOS before use.
@@ -66,3 +68,27 @@ Provisioning can attach resources to the immutable workspace ID, record actual p
 `observed_state` and compare `generation` before applying changes. Billing tracks its own state in
 `billing_state`. The control database keeps accounts and an audit trail for registration,
 session changes and workspace reservations.
+
+## Workspace gateway
+
+The dashboard uses `app.<base-domain>`. A tenant uses one exact `<slug>.<base-domain>` host.
+The gateway opens a route when the assigned workspace slug is active and its `resources` row
+has a canonical private IP and port. Write the IPv6 form as `[address]:port`. The resource
+row also holds the app and machine IDs. Keep tenant listeners on private ingress.
+
+The gateway removes incoming forwarding headers and sends its own client IP and canonical host
+to the core. It streams HTTP bodies and relays WebSocket upgrades. Admin, maintenance and
+internal routes, deep health probes and legacy `__path` rewrites stay off tenant ingress.
+
+For each Solo core set `KRNL_ALLOWED_HOSTS` and `KRNL_PUBLIC_ORIGIN` to the tenant host and its
+HTTPS origin. Set `KRNL_WORKOS_SUBJECT` to the owner's immutable WorkOS ID. Pin
+`KRNL_WORKOS_JWKS_URL` and `KRNL_WORKOS_ISSUER` to the dashboard's WorkOS client. Configure
+`KRNL_WORKOS_AUDIENCE` when that client issues an audience claim, and set
+`KRNL_WORKOS_ALLOWED_ORIGIN` to the exact dashboard HTTPS origin.
+
+Opening a workspace refreshes the owner's WorkOS session. The browser gets a one-use handle
+valid for up to a minute. It posts the handle to the tenant's `/auth/session` with credentials.
+The gateway checks ownership and routing again and passes the WorkOS token to the private core.
+The core sets the workspace's host-only session cookie. WorkOS bearer tokens enter through the
+handoff. The tenant's own session token authorises its browser API calls. When the core asks the
+browser to sign in again, the gateway sends it back to the dashboard.

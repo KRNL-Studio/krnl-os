@@ -247,6 +247,7 @@ pub struct DashboardIdentity {
     pub subject: String,
     pub sid: String,
     pub access_until: i64,
+    pub access_token: zeroize::Zeroizing<String>,
     pub refresh_token: String,
     pub authenticated_at: Option<i64>,
 }
@@ -323,6 +324,7 @@ impl DashboardAuth {
             subject: answer["user"]["id"].as_str().expect("checked subject").to_owned(),
             sid: sid.to_owned(),
             access_until,
+            access_token: zeroize::Zeroizing::new(answer["access_token"].as_str().expect("checked token").to_owned()),
             refresh_token: refresh.to_owned(),
             authenticated_at: claims["auth_time"].as_i64(),
         })
