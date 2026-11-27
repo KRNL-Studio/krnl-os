@@ -231,7 +231,7 @@ export function blobsFromEnv(env: R2Env, sql: Db, schema: string): Blobs {
 }
 
 /** What a person sees when the ceiling is reached: it is nothing they did, and there is someone to ask. */
-export const STORAGE_FULL = 'KRNL OS storage is full right now, so nothing new can be uploaded. Email team@krnl.studio and we will make room.';
+export const STORAGE_FULL = 'KRNL OS storage is full right now, so nothing new can be uploaded. Email support@krnl.studio and we will make room.';
 
 const gb = (bytes: number) => `${Math.round((bytes / 1024 ** 3) * 100) / 100} GB`;
 

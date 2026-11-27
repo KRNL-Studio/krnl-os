@@ -1,4 +1,4 @@
-// Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16). The text is in ./legal/*.md.
+// Public pages. The text is in ./legal/*.md.
 import type { ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -13,9 +13,25 @@ import dpa from './legal/dpa.md?raw';
 import security from './legal/security.md?raw';
 import pricing from './legal/pricing.md?raw';
 import contact from './legal/contact.md?raw';
+import docs from './legal/docs.md?raw';
+import billing from './legal/docs/billing.md?raw';
+import exportWorkspace from './legal/docs/export.md?raw';
+import download from './legal/download.md?raw';
 import { withoutFrontMatter } from './legal/frontMatter';
 
-const TEXT: Record<LegalSlug, string> = { privacy, terms, refunds, dpa, security, pricing, contact };
+const TEXT: Record<LegalSlug, string> = {
+  privacy,
+  terms,
+  refunds,
+  dpa,
+  security,
+  pricing,
+  contact,
+  docs,
+  'docs/billing': billing,
+  'docs/export': exportWorkspace,
+  download,
+};
 
 function Anchor({ href, children }: { href?: string; children?: ReactNode }) {
   if (href?.startsWith('/'))
