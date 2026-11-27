@@ -962,9 +962,20 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     connect_with_sync(path, key, SyncMode::Full)
 }
 
+fn open_database(path: &Path) -> Result<Connection> {
+    Connection::open(path).with_context(|| format!("opening {}", path.display()))
+}
+
 fn connect_with_sync(path: &Path, key: &[u8; 32], sync_mode: SyncMode) -> Result<Connection> {
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let conn = open_database(path)?;
     configure_connection(&conn, key, sync_mode)?;
+    Ok(conn)
+}
+
+/// Open a SQLCipher database with the store's durability settings and no workspace schema.
+pub fn open_encrypted_connection(path: &Path, key: &[u8; 32]) -> Result<Connection> {
+    let conn = open_database(path)?;
+    configure_encrypted_connection(&conn, key, SyncMode::Full)?;
     Ok(conn)
 }
 
@@ -978,6 +989,13 @@ fn unlock_connection(conn: &Connection, key: &[u8; 32]) -> Result<()> {
 }
 
 fn configure_connection(conn: &Connection, key: &[u8; 32], sync_mode: SyncMode) -> Result<()> {
+    configure_encrypted_connection(conn, key, sync_mode)?;
+    // The search indexes' triggers call it on every write (search.rs).
+    search::register(conn)?;
+    Ok(())
+}
+
+fn configure_encrypted_connection(conn: &Connection, key: &[u8; 32], sync_mode: SyncMode) -> Result<()> {
     unlock_connection(conn, key)?;
     // Production syncs the log on every commit so an acknowledged write survives a power cut.
     let synchronous = match sync_mode {
@@ -992,8 +1010,6 @@ fn configure_connection(conn: &Connection, key: &[u8; 32], sync_mode: SyncMode) 
          pragma busy_timeout = 5000;
          pragma temp_store = memory;",
     )?;
-    // The search indexes' triggers call it on every write (search.rs).
-    search::register(conn)?;
     Ok(())
 }
 

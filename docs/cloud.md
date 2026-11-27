@@ -1,0 +1,63 @@
+# KRNL Cloud control plane
+
+`krnl-cloud` is the account dashboard for hosted KRNL OS workspaces. Owners sign in with WorkOS
+AuthKit, reserve a slug and see the status of their own workspaces.
+
+## Launch terms
+
+- Solo costs $19 per month and includes one owner seat. Team costs $25 per seat per month,
+  starting at two seats. The owner counts towards that minimum. Agents and read-only guests
+  do not take seats.
+- Billing is monthly. The 14-day trial requires a card. Each person and each team can start
+  one trial.
+- A failed payment moves the workspace to read-only after seven days. Suspended data is
+  retained for 30 days.
+- The launch region is Singapore (`sin`).
+
+The constants live in `krnl/crates/krnl-cloud/src/policy.rs`. The dashboard applies the plan's
+seat limits and launch region when it reserves a workspace. Billing and lifecycle workers
+will use the remaining terms.
+
+## Dashboard configuration
+
+Run `cargo run -p krnl-cloud --locked` from `krnl/`. Supply the following values in the process
+environment and keep the keys in VaultOS.
+
+| Variable | Value |
+| --- | --- |
+| `KRNL_CLOUD_CALLBACK_URL` | One exact HTTPS callback ending in `/auth/callback`. The production value is `https://app.krnlcloud.app/auth/callback`. |
+| `KRNL_CLOUD_WORKOS_CLIENT_ID` | The WorkOS client ID for the dashboard. |
+| `KRNL_WORKOS_API_KEY` | That client's server-side WorkOS API key. |
+| `KRNL_CLOUD_DB_PATH` | Path to the control SQLCipher file on a persistent volume. |
+| `KRNL_CLOUD_DB_KEY_HEX` | 32 random bytes in hex for SQLCipher. |
+| `KRNL_CLOUD_COOKIE_KEY_HEX` | A separate 32 random bytes in hex for session digests, CSRF and refresh-token encryption. |
+| `KRNL_CLOUD_LISTEN` | Local HTTP listener. Defaults to `127.0.0.1:8080`. |
+
+Serve HTTPS at the edge and preserve the callback host when forwarding to the listener. The
+dashboard pins WorkOS's default client-ID issuer and client JWKS. It checks the signed
+`client_id` and requires any `aud` claim to include that same ID. Use WorkOS's default issuer mode
+for the dashboard client. Register the exact callback in WorkOS before use.
+[WorkOS session token reference](https://workos.com/docs/reference/authkit/session-tokens)
+
+Sign-in attempts expire after ten minutes and are consumed before the WorkOS exchange.
+Dashboard sessions last 24 hours. Sign out revokes the local session. The fresh sign-in check for
+future sensitive actions uses WorkOS's signed `auth_time`. Keep the database and cookie keys when
+restarting the service so active sessions remain usable.
+
+## Workspace records
+
+`POST /workspaces` accepts `display_name`, `slug`, `plan` (`solo` or `team`) and `seats`. The plain
+dashboard has a form. JSON callers POST with the session cookie and the dashboard's hidden
+`csrf_token` value in the `X-CSRF-Token` header. The endpoint returns a stable workspace ID and a
+`pending_checkout` status. The owner can read it at `GET /workspaces/{id}/status`.
+
+A reservation holds a slug for one hour. An abandoned workspace keeps its ID and shows
+`reservation_expired` after its slug is released. The gateway can use the unique assigned
+`workspaces.slug` and desired `access_state` to decide whether a host can route. A pending
+reservation lives in `slug_reservations`. Checkout must check that reservation and finalise an
+assignment in one transaction before provisioning can open ingress.
+
+Provisioning can attach resources to the immutable workspace ID, record actual progress in
+`observed_state` and compare `generation` before applying changes. Billing tracks its own state in
+`billing_state`. The control database keeps accounts and an audit trail for registration,
+session changes and workspace reservations.

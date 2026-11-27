@@ -1,0 +1,33 @@
+[package]
+name = "krnl-cloud"
+description = "KRNL Cloud's owner dashboard and control database."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+krnl-api.workspace = true
+krnl-store.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+hex.workspace = true
+jiff.workspace = true
+rand.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+subtle = "2"
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+krnl-api = { workspace = true, features = ["workos-testkit"] }
+ring = "0.17"
+serde_json.workspace = true
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

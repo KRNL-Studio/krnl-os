@@ -3403,6 +3403,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "krnl-cloud"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.11.1",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "hex",
+ "jiff",
+ "krnl-api",
+ "krnl-store",
+ "rand 0.8.8",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "krnl-core"
 version = "0.1.0"
 dependencies = [
