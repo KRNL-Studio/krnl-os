@@ -210,6 +210,55 @@ krnl-serve backup list   # verified backups' keys, newest first
 `[backup] skipped an unchanged database` at debug level. A failed backup logs
 `[backup] the backup failed` and is tried again on the next tick.
 
+### Reclaim space from the old sync log
+
+Hosted `krnl-serve` can save deletion, import and template records separately. New hosted
+workspaces start in compact mode. Existing unclassified workspaces keep their full v1 log.
+Desktop and local serving keep recording. A hosted open refuses a known sync profile or peer
+database. Older v1 profiles can keep a peer database elsewhere without leaving a marker.
+
+**Existing Fly pilot workspace.** Stop every release of the core and wait for standalone snapshot
+exports to finish. Verify that the workspace has always had a single writer and has never had a
+sync profile, including one with its peer database in another directory. Run this once with the
+workspace's usual key. The command records the confirmation. Then start hosted serving normally.
+
+```sh
+krnl-serve maintenance confirm-single-writer --db /data/krnl.db
+```
+
+Hosted serving and restore take requests while backfill runs and log
+`legacy history backfill complete` when it finishes. A restored backup made before confirmation
+keeps its full log until confirmed.
+
+To prune, stop every release of the core again and wait for any standalone snapshot export.
+Prune requires a confirmed workspace that has run in hosted compact mode. Any local open after
+confirmation permanently disables prune. The next hosted open then keeps recording.
+Prune also refuses when the retained journal ends below its saved backfill cursor.
+It completes any pending backfill before deleting the old operations.
+If interrupted, rerun the command to continue from the last committed batch.
+
+```sh
+krnl-serve maintenance prune-ops --db /data/krnl.db --confirm-single-writer
+```
+
+The next encrypted backup omits the freed pages. To shrink the database file itself, run vacuum
+while the core remains stopped. Vacuum estimates the output as the number of occupied SQLite
+pages times the page size, and adds 64 MiB for working space. It reserves space for a full rollback
+copy only if the filesystem cannot hard-link the old database. Vacuum checks space again before
+installing the verified encrypted copy and reports the file size before and after.
+
+```sh
+krnl-serve maintenance vacuum --db /data/krnl.db
+```
+
+Maintenance commands refuse open or fenced workspaces and files with multiple hard links. Vacuum
+works on a stopped local workspace too. If vacuum is interrupted, rerun vacuum with the usual
+key. It resolves its own `.importing` marker and cleans up the private staging directory. Keep
+the workspace stopped while an import or restore marker is present and follow its rollback
+instructions. Ordinary opens, including desktop and JSONL import, refuse the database while
+the marker remains. If the installed candidate is empty and vacuum still refuses, keep the
+core stopped. The marker names the retained rollback file. Preserve both for manual recovery.
+
 ## Restore drill
 
 Do this once before the cutover, then every month. It restores the newest backup onto a fresh

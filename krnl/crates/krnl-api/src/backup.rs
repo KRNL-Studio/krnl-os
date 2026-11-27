@@ -519,17 +519,33 @@ pub fn restore_latest(client: &S3Client, db: &Path, key: &[u8; 32], force: bool)
 /// documentation). A database with data there is replaced only with `force`, and kept beside it.
 pub fn restore(client: &S3Client, db: &Path, key: &[u8; 32], options: &RestoreOptions) -> Result<BackupInfo> {
     let (db, lock) = snapshot::lock_destination(db)?;
-    restore_locked(client, lock, &db, key, options).map(|(info, _store)| info)
+    restore_inner(client, lock, &db, key, options, false).map(|(info, _store)| info)
 }
 
-/// Restore while holding the database lock. The open store keeps the lock for the caller.
+/// Restore for serving. The open store keeps the lock and backfills after the listener binds.
 pub fn restore_locked(
     client: &S3Client,
     lock: krnl_store::DbLock,
     db: &Path,
     key: &[u8; 32],
     options: &RestoreOptions,
+    hosted: bool,
 ) -> Result<(BackupInfo, krnl_store::Store)> {
+    restore_inner(client, lock, db, key, options, hosted)
+}
+
+fn restore_inner(
+    client: &S3Client,
+    lock: krnl_store::DbLock,
+    db: &Path,
+    key: &[u8; 32],
+    options: &RestoreOptions,
+    defer_backfill: bool,
+) -> Result<(BackupInfo, krnl_store::Store)> {
+    let resolved = lock.path().to_owned();
+    ensure!(krnl_keys::real_path(db)? == resolved, "the database path does not match its lock");
+    lock.check_interrupted()?;
+    let db = resolved.as_path();
     let has_data = !krnl_keys::database_is_new(db)?;
     if has_data && !options.force {
         bail!("{} has data already: pass --force to replace it (it is kept beside it)", db.display());
@@ -560,7 +576,7 @@ pub fn restore_locked(
         let staged = snapshot::private_file(db, "restoring")?;
         let restored = (|| -> Result<BackupInfo> {
             let info = download_reserving(client, object, &staged, options.max_bytes, replaced)?;
-            snapshot::prepare_backup(&staged, key, client)?;
+            snapshot::prepare_backup(&staged, key, client, defer_backfill)?;
             Ok(info)
         })();
         // A backup that passed every check is the one: a failure installing it (rolled back by `install`)
@@ -578,7 +594,7 @@ pub fn restore_locked(
         snapshot::remove_with_sidecars(&staged);
         match outcome {
             Ok((info, installed)) => {
-                let store = match krnl_store::Store::try_open_locked(lock, db, key) {
+                let store = match installed.open(lock, key, defer_backfill) {
                     Ok(store) => store,
                     Err((lock, e)) => {
                         installed.roll_back();

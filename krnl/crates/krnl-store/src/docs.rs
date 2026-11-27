@@ -440,6 +440,7 @@ impl<'c> Read<'c> {
 
     /// Page by committed transaction so a cursor can never split a multi-row write.
     pub fn sync_outbox_v2(&self, after: i64, limit: u32) -> Result<BTreeMap<i64, Vec<CapturedV2Mutation>>> {
+        self.require_complete_journal()?;
         if self.sync_capture_device_v2()?.is_none() {
             return Ok(BTreeMap::new());
         }
@@ -457,6 +458,10 @@ impl<'c> Read<'c> {
     }
 
     pub fn sync_outbox_transaction_v2(&self, id: TransactionId) -> Result<Option<(i64, Vec<CapturedV2Mutation>)>> {
+        self.require_complete_journal()?;
+        if self.sync_capture_device_v2()?.is_none() {
+            return Ok(None);
+        }
         let seq: Option<i64> = self
             .conn
             .prepare_cached("select seq from sync_outbox_v2 where transaction_id = ?1")?
@@ -470,6 +475,7 @@ impl<'c> Read<'c> {
     /// For an outbox transaction captured before routing plans existed, a dependency's
     /// next captured before image can recover a later local update or deletion.
     pub fn next_sync_before_v2(&self, after: i64, row: &TypedRowId) -> Result<Option<Option<Doc>>> {
+        self.require_complete_journal()?;
         let record: Option<String> = self
             .conn
             .prepare_cached(
@@ -481,6 +487,7 @@ impl<'c> Read<'c> {
     }
 
     pub fn sync_outbox_plan_v2(&self, seq: i64) -> Result<Option<Vec<u8>>> {
+        self.require_complete_journal()?;
         if !self.has_v2_migration(&OUTBOX_PLAN_MIGRATION)? {
             return Ok(None);
         }
@@ -697,6 +704,7 @@ impl<'c> Write<'c> {
     }
 
     pub(crate) fn enable_sync_capture_after_baseline_v2(&self, device: [u8; 32]) -> Result<()> {
+        self.require_sync_writer()?;
         if let Some(previous) = self.sync_capture_device_v2()? {
             ensure!(previous == device, "sync capture is already bound to a different device");
         } else {
@@ -992,6 +1000,18 @@ impl<'c> Write<'c> {
 
     fn log_new_row(&self, table: Table, id: &str, created: f64, body: &Doc) -> Result<()> {
         if !self.local_projection.get() {
+            if !self.records_legacy_ops() {
+                if !local_write_table(table) {
+                    self.mark_legacy_history_incomplete()?;
+                    if table == Table::Workspaces {
+                        self.remember_workspace(id)?;
+                    }
+                    if let Some(workspace) = body.get("workspaceId").and_then(Value::as_str) {
+                        self.remember_workspace(workspace)?;
+                    }
+                }
+                return Ok(());
+            }
             self.log(&self.tick(), table, id, "_creationTime", Some(&created_value(created)))?;
             for (key, value) in body {
                 self.log_change(table, id, key, None, Some(value))?;
@@ -1010,9 +1030,19 @@ impl<'c> Write<'c> {
                 }
             }
         }
+        if self.may_have_unlogged_rows()? {
+            if let Some(table) = table_number_of(id).and_then(Table::from_number).filter(|t| !local_write_table(*t)) {
+                if self.read_untracked(table, id)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
         Ok(self
             .conn
-            .prepare_cached("select 1 from merge_ops where id = ?1 limit 1")?
+            .prepare_cached(
+                "select 1 from legacy_row_history where id = ?1 and merged_change
+                 union all select 1 from merge_ops where id = ?1 limit 1",
+            )?
             .query_row([id], |_| Ok(()))
             .optional()?
             .is_some())
@@ -1090,6 +1120,9 @@ impl<'c> Write<'c> {
             if self.local_projection.get() {
                 self.remember_projection_fields_v2(table, id, &before, &after)?;
             } else {
+                if !self.records_legacy_ops() && !local_write_table(table) && shared_before != shared_after {
+                    self.mark_legacy_history_incomplete()?;
+                }
                 for k in fields.keys() {
                     if !same_json(shared_before.get(k), shared_after.get(k)) {
                         self.log_change(table, id, k, shared_before.get(k), shared_after.get(k))?;
@@ -1113,6 +1146,7 @@ impl<'c> Write<'c> {
             }
             track::note_write(self, table, Some(&before), Some(&after))?;
             self.capture_sync_change(table, id, Some(&shared_before), Some(&shared_after), None)?;
+            self.forget_obsolete_template_proofs(table, &before, Some(&after))?;
             Ok(after)
         })
     }
@@ -1130,6 +1164,14 @@ impl<'c> Write<'c> {
         before: Option<&Value>,
         after: Option<&Value>,
     ) -> Result<()> {
+        if !self.records_legacy_ops() {
+            if field == "workspaceId" && !local_write_table(table) {
+                if let Some(workspace) = after.and_then(Value::as_str) {
+                    self.remember_workspace(workspace)?;
+                }
+            }
+            return Ok(());
+        }
         if let (true, Some(Value::Object(new))) = (merged_per_key(table, field), after) {
             let empty = Map::new();
             let old = match before {
@@ -1162,7 +1204,12 @@ impl<'c> Write<'c> {
         self.sync_row_write(table, || {
             let Some(before) = self.remove_row(table, id)? else { return Ok(None) };
             if !self.local_projection.get() {
-                self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
+                if self.records_legacy_ops() {
+                    self.log(&self.tick(), table, id, TOMBSTONE, Some(&Value::Bool(true)))?;
+                } else {
+                    self.remember_deleted_row(table, id)?;
+                    self.forget_obsolete_template_proofs(table, &before, None)?;
+                }
             }
             // remove_row already tracks the before image.
             let shared_before = self.shared_before_v2(table, id, &before)?;
@@ -1345,7 +1392,7 @@ mod tests {
     #[test]
     fn sync_capture_rolls_back_rows_origins_and_outbox_and_stays_off_by_default() {
         let (_store_dir, store_path) = temp_db("sync-capture-rollback");
-        let store = Store::open(&store_path, &[2; 32]).unwrap();
+        let store = Store::open_with_legacy_ops(&store_path, &[2; 32]).unwrap();
         let legacy = store.write(|w| w.insert(Table::Issues, obj(json!({"title":"standalone"})))).unwrap();
         let legacy_history = store.ops_since(0, 100).unwrap();
         assert!(store.read(|r| r.sync_outbox_v2(0, 10)).unwrap().is_empty());
@@ -1380,7 +1427,7 @@ mod tests {
     fn sync_capture_groups_concurrent_writes_and_retains_their_origins_after_restart() {
         let (_path_dir, path) = temp_db("sync-capture-restart");
         let key = [2; 32];
-        let store = Store::open(&path, &key).unwrap();
+        let store = Store::open_with_legacy_ops(&path, &key).unwrap();
         store.write(|w| w.enable_sync_capture_v2([5; 32])).unwrap();
         std::thread::scope(|scope| {
             for label in ["first", "second"] {
@@ -1472,7 +1519,7 @@ mod tests {
         let (_path_dir, path) = temp_db("sync-capture-receipt");
         let key = [2; 32];
         let (_source_dir, source_path) = temp_db("sync-capture-sender");
-        let source = Store::open(&source_path, &key).unwrap();
+        let source = Store::open_with_legacy_ops(&source_path, &key).unwrap();
         source
             .write(|w| {
                 w.enable_sync_capture_v2([5; 32])?;
@@ -1497,7 +1544,7 @@ mod tests {
             sequence: 1,
             batch_hash: [9; 32],
         };
-        let target = Store::open(&path, &key).unwrap();
+        let target = Store::open_with_legacy_ops(&path, &key).unwrap();
         let mut invalid = mutation.clone();
         invalid.row = TypedRowId::new(Table::Issues, new_id(Table::Issues)).unwrap();
         invalid.operations[0].change = Change::Set { field: Field::Column("_reserved".into()), value: Value::Null };
@@ -1514,7 +1561,7 @@ mod tests {
         let receipt = target.write(|w| w.apply_batch_v2(&batch, std::slice::from_ref(&mutation))).unwrap();
         assert_eq!(receipt.dirty_rows.as_slice(), std::slice::from_ref(&mutation.row));
         drop(target);
-        let target = Store::open(&path, &key).unwrap();
+        let target = Store::open_with_legacy_ops(&path, &key).unwrap();
         let (retry, writes) =
             target.write_tracked(|w| w.apply_batch_v2(&batch, std::slice::from_ref(&mutation))).unwrap();
         assert_eq!(retry, receipt);
@@ -1591,7 +1638,7 @@ mod tests {
     #[test]
     fn sync_capture_caught_tracking_error_rolls_back_the_mutation() {
         let (_store_dir, store_path) = temp_db("sync-capture-tracking");
-        let store = Store::open(&store_path, &[2; 32]).unwrap();
+        let store = Store::open_with_legacy_ops(&store_path, &[2; 32]).unwrap();
         let issue = store.write(|w| w.insert(Table::Issues, obj(json!({"workspaceId": 42})))).unwrap();
         let legacy = store.ops_since(0, 100).unwrap();
         let (_, writes) = store

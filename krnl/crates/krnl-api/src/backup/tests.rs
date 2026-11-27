@@ -602,10 +602,37 @@ fn the_restore_drill_brings_the_newest_backup_back_onto_a_fresh_volume() {
     // `serve --restore` keeps the lock in the store it starts with.
     fs::create_dir_all(fresh.parent().unwrap()).unwrap();
     let lock = krnl_store::DbLock::take(&fresh).unwrap();
-    let (got, store) = restore_locked(&client, lock, &fresh, &KEY, &RestoreOptions::default()).unwrap();
+    let (got, store) = restore_locked(&client, lock, &fresh, &KEY, &RestoreOptions::default(), true).unwrap();
     assert_eq!(got.object, newest.object);
+    assert!(store.records_legacy_ops());
     assert!(krnl_store::DbLock::take(&fresh).is_err());
     crate::hosted::check_new_workspace(&fresh, true, false).unwrap();
     drop(store);
     assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
+}
+
+#[test]
+fn restore_for_serving_keeps_legacy_history_pending_until_the_worker_runs() {
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let home = scratch("defer-history-source");
+    let source = home.path().join("krnl.db");
+    let store = Store::open_with_legacy_ops(&source, &KEY).unwrap();
+    let issue = store.write(|w| w.insert(Table::Issues, Default::default())).unwrap();
+    store.write(|w| w.delete(Table::Issues, &issue)).unwrap();
+    drop(store);
+    crate::hosted::confirm_workspace_single_writer(&source, &KEY).unwrap();
+    let lock = krnl_store::DbLock::take(&source).unwrap();
+    drop(Store::open_for_serving(lock, &source, &KEY, true).unwrap());
+    backup_to(&source, &KEY, &client, &quick(3)).unwrap();
+
+    let dest = scratch("defer-history-target");
+    let db = dest.path().join("krnl.db");
+    let lock = krnl_store::DbLock::take(&db).unwrap();
+    let (_, store) = restore_locked(&client, lock, &db, &KEY, &RestoreOptions::default(), true).unwrap();
+    assert!(store.legacy_history_pending().unwrap());
+    assert!(store.read(|r| r.tombstoned(&issue)).unwrap());
+    assert!(store.backfill_legacy_history_batch().unwrap());
+    assert!(!store.legacy_history_pending().unwrap());
+    assert!(store.read(|r| r.tombstoned(&issue)).unwrap());
 }

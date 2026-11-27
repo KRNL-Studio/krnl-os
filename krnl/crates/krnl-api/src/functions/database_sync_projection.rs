@@ -369,9 +369,9 @@ mod tests {
     #[test]
     fn remote_relation_changes_and_deletes_resume_and_refresh_the_rollup_silently() {
         let temp = test_dir("krnl-database-sync-");
-        let source = Store::open(&temp.path().join("a.db"), &[7; 32]).unwrap();
+        let source = Store::open_with_legacy_ops(&temp.path().join("a.db"), &[7; 32]).unwrap();
         let target_path = temp.path().join("b.db");
-        let mut target = Store::open(&target_path, &[8; 32]).unwrap();
+        let mut target = Store::open_with_legacy_ops(&target_path, &[8; 32]).unwrap();
 
         let (workspace, database, child, parent, grandparent) = source.write(|w| {
             w.enable_sync_capture_v2([1; 32])?;
@@ -454,6 +454,7 @@ mod tests {
         assert!(target.read(|r| Ok(assert_current(r).is_err())).unwrap());
         drop(target);
         target = Store::open(&target_path, &[8; 32]).unwrap();
+        assert!(target.records_legacy_ops());
         refresh(&target);
         assert_eq!(value(&target), (Some(1.0), Some(1.0)));
 

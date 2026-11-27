@@ -1300,7 +1300,7 @@ fn kept_only_docs_and_databases_are_visible_with_their_owned_children() {
 
 #[test]
 fn a_tombstone_suppresses_a_kept_database_and_its_exported_children() {
-    let w = World::new("exports-kept-tombstone");
+    let mut w = World::new("exports-kept-tombstone");
     let body = json!({ "workspaceId": w.ws, "name": "Old database", "archived": false });
     let database = w.put(Table::Databases, body.clone());
     let row = kept(
@@ -1320,6 +1320,7 @@ fn a_tombstone_suppresses_a_kept_database_and_its_exported_children() {
             Ok(())
         })
         .unwrap();
+    crate::functions::world::prune_legacy_history(&mut w.app);
     assert!(!ids(&page(&w, &w.owner, "databases", None)).contains(&database));
     assert!(!ids(&page(&w, &w.owner, "databaseRows", None)).contains(&row));
     w.app

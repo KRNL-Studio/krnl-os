@@ -35,6 +35,9 @@ use serde_json::{json, Value};
 
 use crate::{json_answer, App};
 
+mod ops;
+pub use ops::{confirm_workspace_single_writer, prune_workspace_ops, vacuum_workspace};
+
 // ----- CORS -----
 
 /// The browser origins a hosted core answers: `--cors-origin` / `KRNL_CORS_ORIGINS`.

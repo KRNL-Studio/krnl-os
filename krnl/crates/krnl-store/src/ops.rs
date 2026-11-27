@@ -21,6 +21,14 @@ use serde_json::Value;
 use crate::docs::{local_write_table, refuse_nul, row_to_doc, strip_nul, Doc};
 use crate::{track, Read, Store, Write};
 
+mod legacy_history;
+pub use legacy_history::PrunedOpsBatch;
+pub(crate) use legacy_history::{
+    backfill_legacy_history, check_prune_eligibility, compact_clock, confirm_hosted_journal, enable_hosted_compaction,
+    ensure_complete_legacy_history, has_peer_attachment, has_sibling_peer, has_sync_enrollment, latest_legacy_clock,
+    legacy_history_incomplete, note_local_journal_open, remember_clock,
+};
+
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
 pub const TOMBSTONE: &str = "_deleted";
 
@@ -259,6 +267,7 @@ impl Read<'_> {
     /// Admitted history ordered by local sequence, including operations waiting for a creation.
     /// The caller can use transport receipts to filter it before replaying.
     pub fn accepted_operations_v2(&self, row: &TypedRowId) -> Result<Vec<AcceptedV2Operation>> {
+        self.require_complete_journal()?;
         let mut stmt = self.conn().prepare_cached(
             "select seq, op_id, transaction_id from sync_journal_v2 where tbl = ?1 and id = ?2 order by seq",
         )?;
@@ -354,7 +363,7 @@ impl Read<'_> {
         if field <= "workspaceId" {
             let create_hlc: Option<String> = self
                 .conn()
-                .prepare_cached("select min(hlc) from ops where tbl = ?1 and id = ?2 and field = '_creationTime'")?
+                .prepare_cached("select min(hlc) from template_field_history where tbl = ?1 and id = ?2 and field = '_creationTime'")?
                 .query_row(params![table.number(), id], |r| r.get(0))
                 .optional()?
                 .flatten();
@@ -362,7 +371,7 @@ impl Read<'_> {
                 let end_hlc: Option<String> = self
                     .conn()
                     .prepare_cached(
-                        "select min(hlc) from ops where tbl = ?1 and id = ?2 and field = 'workspaceId' and hlc >= ?3",
+                        "select min(hlc) from template_field_history where tbl = ?1 and id = ?2 and field = 'workspaceId' and hlc >= ?3",
                     )?
                     .query_row(params![table.number(), id, &create_hlc], |r| r.get(0))
                     .optional()?
@@ -371,7 +380,7 @@ impl Read<'_> {
                     let encoded: Option<String> = self
                         .conn()
                         .prepare_cached(
-                            "select o.value from ops o \
+                            "select o.value from template_field_history o \
                              where o.tbl = ?1 and o.id = ?2 and o.field = ?3 and o.value is not null \
                                and o.hlc >= ?4 and o.hlc <= ?5 \
                              order by o.hlc asc limit 1",
@@ -429,9 +438,9 @@ impl Read<'_> {
             let encoded: Option<String> = self
                 .conn()
                 .prepare_cached(
-                    "select o.value from ops o \
+                    "select o.value from template_field_history o \
                      where o.tbl = ?1 and o.id = ?2 and o.field = ?3 and o.value is not null \
-                       and exists (select 1 from ops c where c.tbl = ?1 and c.id = ?2 and c.field = '_creationTime') \
+                       and exists (select 1 from template_field_history c where c.tbl = ?1 and c.id = ?2 and c.field = '_creationTime') \
                      order by o.hlc asc limit 1",
                 )?
                 .query_row(params![table.number(), id, field], |r| r.get(0))
@@ -579,6 +588,7 @@ impl Write<'_> {
     }
 
     fn apply_v2_mutation(&self, mutation: &RowMutation, seed: bool) -> Result<V2Apply> {
+        self.require_sync_writer()?;
         self.ensure_baseline_writable_v2()?;
         self.sync_atomic(|| {
             self.install_v2_migration(&crate::SYNC_CAPTURE_MIGRATION)?;
@@ -788,7 +798,10 @@ impl Read<'_> {
     pub fn tombstoned(&self, id: &str) -> Result<bool> {
         Ok(self
             .conn
-            .prepare_cached("select 1 from merge_ops where id = ?1 and field = ?2 limit 1")?
+            .prepare_cached(
+                "select 1 from legacy_row_history where id = ?1 and merged_delete
+                  union all select 1 from merge_ops where id = ?1 and field = ?2 limit 1",
+            )?
             .query_row([id, TOMBSTONE], |_| Ok(()))
             .optional()?
             .is_some())
@@ -810,6 +823,7 @@ impl<'c> Write<'c> {
     /// Apply changes from another device. Returns how many changed a row here.
     pub fn apply(&self, ops: &[Op]) -> Result<usize> {
         if !ops.is_empty() {
+            self.require_sync_writer()?;
             self.ensure_baseline_writable_v2()?;
         }
         let mut changed = 0;
@@ -961,34 +975,45 @@ impl Store {
     /// This device's changes after `seq` in its log, oldest first, and the last seq returned.
     pub fn ops_since(&self, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)> {
         self.read(|r| {
-            let mut stmt = r.conn().prepare_cached(
-                "select seq, hlc, tbl, id, field, value from ops where seq > ?1 order by seq limit ?2",
-            )?;
-            let mut last = seq;
-            let ops = stmt
-                .query_map(rusqlite::params![seq, limit as i64], |row| {
-                    let value: Option<String> = row.get(5)?;
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        Op {
-                            hlc: row.get(1)?,
-                            table: row.get(2)?,
-                            id: row.get(3)?,
-                            field: row.get(4)?,
-                            value: value.and_then(|v| serde_json::from_str(&v).ok()),
-                        },
-                    ))
-                })?
-                .map(|r| {
-                    r.map(|(s, op)| {
-                        last = s;
-                        op
-                    })
-                })
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((ops, last))
+            r.require_complete_journal()?;
+            read_ops_since(r, seq, limit)
         })
     }
+
+    /// Inspect retained rows in a fixture without presenting them as a complete sync log.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn retained_ops_for_test(&self, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)> {
+        self.read(|r| read_ops_since(r, seq, limit))
+    }
+}
+
+fn read_ops_since(r: &Read<'_>, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)> {
+    let mut stmt = r
+        .conn()
+        .prepare_cached("select seq, hlc, tbl, id, field, value from ops where seq > ?1 order by seq limit ?2")?;
+    let mut last = seq;
+    let ops = stmt
+        .query_map(rusqlite::params![seq, limit as i64], |row| {
+            let value: Option<String> = row.get(5)?;
+            Ok((
+                row.get::<_, i64>(0)?,
+                Op {
+                    hlc: row.get(1)?,
+                    table: row.get(2)?,
+                    id: row.get(3)?,
+                    field: row.get(4)?,
+                    value: value.and_then(|v| serde_json::from_str(&v).ok()),
+                },
+            ))
+        })?
+        .map(|r| {
+            r.map(|(s, op)| {
+                last = s;
+                op
+            })
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((ops, last))
 }
 
 #[cfg(test)]
@@ -1324,9 +1349,8 @@ mod tests {
             drop(store);
 
             let store = Store::open(&path, &key).unwrap();
-            store.write(|w| w.insert(Table::Issues, crate::ops::tests::obj(json!({"title": "local"})))).unwrap();
-            let op = store.ops_since(0, 1).unwrap().0.pop().unwrap();
-            assert!(Hlc::decode(&op.hlc).unwrap() > future.hlc);
+            assert!(store.write(|w| Ok(w.tick())).unwrap() > future.hlc);
+            assert!(store.ops_since(0, 1).unwrap().0.is_empty());
         }
     }
 

@@ -2008,7 +2008,16 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
 //    creates duplicate databases even if the widget is later archived).
 #[test]
 fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
-    let f = Fixture::new("ui-template-renamed-pre002-burn");
+    renamed_pre_002_burn_tracker_upgrade(false);
+}
+
+#[test]
+fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_after_hosted_pruning() {
+    renamed_pre_002_burn_tracker_upgrade(true);
+}
+
+fn renamed_pre_002_burn_tracker_upgrade(hosted: bool) {
+    let mut f = Fixture::new("ui-template-renamed-pre002-burn");
     let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let page = v1["pages"][0]["id"].as_str().unwrap().to_owned();
     let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
@@ -2033,10 +2042,21 @@ fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
             Ok(())
         })
         .unwrap();
+    if hosted {
+        crate::functions::world::prune_legacy_history(&mut f.w.app);
+    }
     let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
     assert_eq!(up["pages"][0]["id"], page);
     assert_eq!(by_ref(&up, "db_burn_expenses")["id"], expenses);
+    if hosted {
+        let remaining: u64 =
+            f.w.app
+                .store
+                .read(|r| Ok(r.conn().query_row("select count(*) from template_creation", [], |row| row.get(0))?))
+                .unwrap();
+        assert_eq!(remaining, 0);
+    }
     let metered = by_ref(&up, "db_burn_metered")["id"].as_str().unwrap().to_owned();
     let replay = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(replay["installed"], false);
@@ -3077,7 +3097,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
 
     // 17. Round 25 P1-1: A Phase 2B custom copy of `burn-tracker@v1` created WITHOUT `icon`, and
     //     edited LATER to add `icon: "🔥"`, MUST NOT qualify as built-in on `burn-tracker@v2`.
-    let f17 = Fixture::new("ui-template-p2b-later-icon-edit");
+    let mut f17 = Fixture::new("ui-template-p2b-later-icon-edit");
     let t17 = f17.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let t17_orig = t17["pages"][0]["id"].as_str().unwrap().to_owned();
     let t17_wid = t17["widgets"][0]["id"].as_str().unwrap().to_owned();
@@ -3110,6 +3130,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             Ok(())
         })
         .unwrap();
+    crate::functions::world::prune_legacy_history(&mut f17.w.app);
     let err17 = f17
         .w
         .call(&f17.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))

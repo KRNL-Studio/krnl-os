@@ -2635,9 +2635,9 @@ fn clock_rounds_are_device_local_generation_fenced_and_restartable() {
     use krnl_store::Store;
 
     let scratch = test_dir("krnl-clock-rounds-");
-    let a = Store::open(&scratch.path().join("a.db"), &[44; 32]).unwrap();
+    let a = Store::open_with_legacy_ops(&scratch.path().join("a.db"), &[44; 32]).unwrap();
     let path = scratch.path().join("b.db");
-    let b = Store::open(&path, &[45; 32]).unwrap();
+    let b = Store::open_with_legacy_ops(&path, &[45; 32]).unwrap();
     let clock = json!({ "id": "clock", "name": "Clock", "type": "formula",
         "settings": { "formula": { "expression": "dateAdd(now(), 1, \"days\")", "resultType": "date", "bindings": {} } } });
     let (database, row) = a
