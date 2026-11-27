@@ -275,6 +275,18 @@ class WorkflowScopeTests(unittest.TestCase):
                 file.write("\n// Also uses x-krnl-person\n")
             self.assertEqual(chosen([health, sibling]), [health, sibling])
 
+    def test_libraries_with_doctests_leave_rustdoc_enabled(self):
+        crates = WORKFLOWS.parents[1] / "krnl/crates"
+        example = re.compile(r"^\s*(?://[/!](?:\s*(?:```|~~~)| {5}\S)|/[*!][*!]|#\s*!?\[\s*doc\s*=)", re.M)
+        for manifest in crates.glob("*/Cargo.toml"):
+            if not re.search(r"(?m)^doctest\s*=\s*false\b", manifest.read_text()):
+                continue
+            src = manifest.parent / "src"
+            for source in src.rglob("*.rs"):
+                if source == src / "main.rs" or source.is_relative_to(src / "bin"):
+                    continue
+                self.assertIsNone(example.search(source.read_text()), f"Check doctest = false in {manifest}: {source}")
+
 
 if __name__ == "__main__":
     unittest.main()
