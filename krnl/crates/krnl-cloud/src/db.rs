@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::policy::{LAUNCH_REGION, SOLO_SEATS, TEAM_MINIMUM_SEATS};
 
 const APPLICATION_ID: i32 = 0x4b434c44; // KCLD
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001-control.sql")];
+const MIGRATIONS: &[&str] =
+    &[include_str!("../migrations/001-control.sql"), include_str!("../migrations/002-workos-session.sql")];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 const RESERVED: &[&str] = &[
     "admin",
@@ -162,18 +163,23 @@ pub(crate) fn start_flow(
     Ok(())
 }
 
-pub(crate) fn consume_flow(conn: &Connection, digest: [u8; 32], now: i64) -> Result<Option<(String, String)>> {
-    Ok(conn
+pub(crate) fn consume_flow(conn: &mut Connection, digest: [u8; 32], state: &str) -> Result<Option<String>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let verifier = tx
         .query_row(
-            "DELETE FROM auth_flows WHERE digest = ?1 AND expires_at > ?2 RETURNING state, pkce_verifier",
-            params![digest, now],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "DELETE FROM auth_flows WHERE digest = ?1 AND state = ?2 AND expires_at > ?3 RETURNING pkce_verifier",
+            params![digest, state, crate::now()],
+            |row| row.get(0),
         )
-        .optional()?)
+        .optional()?;
+    tx.commit()?;
+    Ok(verifier)
 }
 
 pub(crate) struct NewSession {
     pub digest: [u8; 32],
+    pub sid: String,
+    pub access_until: i64,
     pub refresh_ciphertext: Vec<u8>,
     pub authenticated_at: Option<i64>,
     pub expires_at: i64,
@@ -202,9 +208,18 @@ pub(crate) fn start_session(
         end_session(&tx, prior, now)?;
     }
     tx.execute(
-        "INSERT INTO dashboard_sessions (digest, account_id, refresh_ciphertext, authenticated_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![new.digest, account, new.refresh_ciphertext, new.authenticated_at, new.expires_at],
+        "INSERT INTO dashboard_sessions
+             (digest, account_id, workos_sid, access_until, refresh_ciphertext, authenticated_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            new.digest,
+            account,
+            new.sid,
+            new.access_until,
+            new.refresh_ciphertext,
+            new.authenticated_at,
+            new.expires_at
+        ],
     )?;
     audit(&tx, &account, None, "session.started", now)?;
     tx.commit()?;
@@ -214,28 +229,86 @@ pub(crate) fn start_session(
 pub(crate) fn session_owner(conn: &Connection, digest: [u8; 32], now: i64) -> Result<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT account_id FROM dashboard_sessions WHERE digest = ?1 AND expires_at > ?2",
+            "SELECT account_id FROM dashboard_sessions WHERE digest = ?1 AND expires_at > ?2 AND access_until > ?2",
             params![digest, now],
             |row| row.get(0),
         )
         .optional()?)
 }
 
-fn end_session(conn: &Connection, digest: [u8; 32], now: i64) -> Result<()> {
-    let account: Option<String> = conn
-        .query_row("DELETE FROM dashboard_sessions WHERE digest = ?1 RETURNING account_id", [digest], |row| row.get(0))
-        .optional()?;
-    if let Some(account) = account {
-        audit(conn, &account, None, "session.ended", now)?;
-    }
-    Ok(())
+pub(crate) struct Session {
+    pub account: String,
+    pub subject: String,
+    pub sid: String,
+    pub access_until: i64,
+    pub refresh_ciphertext: Vec<u8>,
 }
 
-pub(crate) fn logout(conn: &mut Connection, digest: [u8; 32], now: i64) -> Result<()> {
+pub(crate) fn session(conn: &Connection, digest: [u8; 32], now: i64) -> Result<Option<Session>> {
+    Ok(conn
+        .query_row(
+            "SELECT s.account_id, a.workos_subject, s.workos_sid, s.access_until, s.refresh_ciphertext
+               FROM dashboard_sessions s JOIN accounts a ON a.id = s.account_id
+              WHERE s.digest = ?1 AND s.expires_at > ?2",
+            params![digest, now],
+            |row| {
+                Ok(Session {
+                    account: row.get(0)?,
+                    subject: row.get(1)?,
+                    sid: row.get(2)?,
+                    access_until: row.get(3)?,
+                    refresh_ciphertext: row.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn keep_refresh(
+    conn: &mut Connection,
+    digest: [u8; 32],
+    access_until: i64,
+    ciphertext: Vec<u8>,
+) -> Result<Option<String>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    end_session(&tx, digest, now)?;
+    let now = crate::now();
+    let owner = if access_until <= now {
+        end_session(&tx, digest, now)?;
+        None
+    } else {
+        tx.query_row(
+            "UPDATE dashboard_sessions SET access_until = ?2, refresh_ciphertext = ?3
+              WHERE digest = ?1 AND expires_at > ?4
+              RETURNING account_id",
+            params![digest, access_until, ciphertext, now],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
     tx.commit()?;
-    Ok(())
+    Ok(owner)
+}
+
+fn end_session(conn: &Connection, digest: [u8; 32], now: i64) -> Result<Option<String>> {
+    let session: Option<(String, String)> = conn
+        .query_row(
+            "DELETE FROM dashboard_sessions WHERE digest = ?1 RETURNING account_id, workos_sid",
+            [digest],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((account, sid)) = session {
+        audit(conn, &account, None, "session.ended", now)?;
+        return Ok(Some(sid));
+    }
+    Ok(None)
+}
+
+pub(crate) fn logout(conn: &mut Connection, digest: [u8; 32], now: i64) -> Result<Option<String>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let sid = end_session(&tx, digest, now)?;
+    tx.commit()?;
+    Ok(sid)
 }
 
 pub(crate) struct NewWorkspace {
@@ -245,13 +318,18 @@ pub(crate) struct NewWorkspace {
     pub seats: u32,
 }
 
-pub(crate) fn reserve_workspace(
-    conn: &mut Connection,
-    owner: &str,
-    request: NewWorkspace,
-    now: i64,
-) -> Result<Option<Workspace>> {
+pub(crate) enum Reservation {
+    Created(Workspace),
+    Taken,
+    SignedOut,
+}
+
+pub(crate) fn reserve_workspace(conn: &mut Connection, digest: [u8; 32], request: NewWorkspace) -> Result<Reservation> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = crate::now();
+    let Some(owner) = session_owner(&tx, digest, now)? else {
+        return Ok(Reservation::SignedOut);
+    };
     tx.execute("DELETE FROM slug_reservations WHERE expires_at <= ?1", [now])?;
     let taken: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM workspaces WHERE slug = ?1)
@@ -260,7 +338,7 @@ pub(crate) fn reserve_workspace(
         |row| row.get(0),
     )?;
     if taken {
-        return Ok(None);
+        return Ok(Reservation::Taken);
     }
     let id = Uuid::new_v4().to_string();
     tx.execute(
@@ -273,10 +351,10 @@ pub(crate) fn reserve_workspace(
         "INSERT INTO slug_reservations (slug, workspace_id, expires_at) VALUES (?1, ?2, ?3)",
         params![request.slug, id, now + RESERVATION_SECS],
     )?;
-    audit(&tx, owner, Some(&id), "workspace.reserved", now)?;
-    let workspace = workspace_status(&tx, owner, &id, now)?.context("reservation has no workspace")?;
+    audit(&tx, &owner, Some(&id), "workspace.reserved", now)?;
+    let workspace = workspace_status(&tx, &owner, &id, now)?.context("reservation has no workspace")?;
     tx.commit()?;
-    Ok(Some(workspace))
+    Ok(Reservation::Created(workspace))
 }
 
 pub(crate) fn workspace_status(conn: &Connection, owner: &str, id: &str, now: i64) -> Result<Option<Workspace>> {

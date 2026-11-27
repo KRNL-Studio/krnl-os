@@ -131,15 +131,6 @@ async fn call(kit: &AuthKit, mut grant: Value) -> Result<Value, Failure> {
     }
 }
 
-/// A refresh grant, for this core's organization when it has one.
-fn refresh_grant(app: &App, refresh: &str) -> Value {
-    let mut grant = json!({ "grant_type": "refresh_token", "refresh_token": refresh });
-    if let Some(org) = app.remote_auth.workos_org() {
-        grant["organization_id"] = json!(org);
-    }
-    grant
-}
-
 /// Verify the token and require it to name the same subject as the response user.
 async fn checked_answer<'a>(verifier: &Workos, answer: &'a Value) -> Result<(Verified, Value, &'a str), Failure> {
     let refused = |why: &str| Failure::Refused(why.to_owned());
@@ -156,6 +147,10 @@ async fn checked_answer<'a>(verifier: &Workos, answer: &'a Value) -> Result<(Ver
         return Err(refused("the access token is for another user"));
     }
     Ok((verified, claims, refresh))
+}
+
+fn session_id(claims: &Value) -> Option<&str> {
+    claims["sid"].as_str().filter(|v| (1..=256).contains(&v.len()))
 }
 
 /// WorkOS's answer as a sign-in here, including profile and session details the core uses.
@@ -177,7 +172,7 @@ async fn accept(app: &App, answer: &Value) -> Result<SignedIn, Failure> {
     let email_verified = !email.is_empty() && user["email_verified"] == json!(true);
     let link = WorkosLink {
         refresh: refresh.to_owned(),
-        sid: claims["sid"].as_str().filter(|v| (1..=256).contains(&v.len())).map(str::to_owned),
+        sid: session_id(&claims).map(str::to_owned),
         access_until: verified.expires_at.unwrap_or_default(),
     };
     Ok(SignedIn { verified, link, email_verified })
@@ -188,14 +183,19 @@ pub(crate) async fn refresh(app: &App, refresh: &str) -> Result<SignedIn, Failur
     let Some(kit) = app.remote_auth.authkit.as_ref() else {
         return Err(Failure::Refused("this core has no WorkOS client".into()));
     };
-    let answer = call(kit, refresh_grant(app, refresh)).await?;
+    let answer = kit.refresh(refresh, app.remote_auth.workos_org()).await?;
     accept(app, &answer).await
 }
 
 /// Where WorkOS ends a person's WorkOS session, so the next sign-in asks who they are again.
-pub(crate) fn logout_url(sid: &str) -> String {
+pub(crate) fn logout_url(sid: &str, return_to: Option<&Url>) -> String {
     let mut url = Url::parse(&format!("{API}/user_management/sessions/logout")).expect("WorkOS's URL");
-    url.query_pairs_mut().append_pair("session_id", sid);
+    let mut query = url.query_pairs_mut();
+    query.append_pair("session_id", sid);
+    if let Some(return_to) = return_to {
+        query.append_pair("return_to", return_to.as_str());
+    }
+    drop(query);
     url.to_string()
 }
 
@@ -226,6 +226,14 @@ impl AuthKit {
     async fn exchange_code(&self, code: &str, verifier: &str) -> Result<Value, Failure> {
         call(self, json!({ "grant_type": "authorization_code", "code": code, "code_verifier": verifier })).await
     }
+
+    async fn refresh(&self, refresh: &str, organization: Option<&str>) -> Result<Value, Failure> {
+        let mut grant = json!({ "grant_type": "refresh_token", "refresh_token": refresh });
+        if let Some(org) = organization {
+            grant["organization_id"] = json!(org);
+        }
+        call(self, grant).await
+    }
 }
 
 /// AuthKit for the account dashboard, which has no tenant role or membership boundary.
@@ -237,6 +245,8 @@ pub struct DashboardAuth {
 /// The verified subject and server-side material from a dashboard sign-in.
 pub struct DashboardIdentity {
     pub subject: String,
+    pub sid: String,
+    pub access_until: i64,
     pub refresh_token: String,
     pub authenticated_at: Option<i64>,
 }
@@ -279,7 +289,20 @@ impl DashboardAuth {
 
     pub async fn exchange(&self, code: &str, verifier: &str) -> Result<DashboardIdentity, DashboardAuthError> {
         let answer = self.kit.exchange_code(code, verifier).await?;
-        let (_, claims, refresh) = checked_answer(&self.verifier, &answer).await?;
+        self.accept(&answer).await
+    }
+
+    pub async fn refresh(&self, refresh: &str) -> Result<DashboardIdentity, DashboardAuthError> {
+        let answer = self.kit.refresh(refresh, None).await?;
+        self.accept(&answer).await
+    }
+
+    pub fn logout_url(sid: &str, return_to: &Url) -> String {
+        logout_url(sid, Some(return_to))
+    }
+
+    async fn accept(&self, answer: &Value) -> Result<DashboardIdentity, DashboardAuthError> {
+        let (verified, claims, refresh) = checked_answer(&self.verifier, answer).await?;
         let client_id = self.kit.config.client_id.as_str();
         let audience_ok = match claims.get("aud") {
             None => true,
@@ -290,8 +313,16 @@ impl DashboardAuth {
         if claims["client_id"].as_str() != Some(client_id) || !audience_ok || claims.get("act").is_some() {
             return Err(DashboardAuthError::Refused);
         }
+        let sid = session_id(&claims).ok_or(DashboardAuthError::Refused)?;
+        let access_until = verified
+            .expires_at
+            .and_then(|exp| i64::try_from(exp).ok())
+            .filter(|&exp| exp > jiff::Timestamp::now().as_second())
+            .ok_or(DashboardAuthError::Refused)?;
         Ok(DashboardIdentity {
             subject: answer["user"]["id"].as_str().expect("checked subject").to_owned(),
+            sid: sid.to_owned(),
+            access_until,
             refresh_token: refresh.to_owned(),
             authenticated_at: claims["auth_time"].as_i64(),
         })
@@ -380,7 +411,7 @@ async fn finish(app: &Arc<App>, kit: &AuthKit, headers: &HeaderMap, query: &str)
         if let Some(org) = app.remote_auth.workos_org() {
             if answer["organization_id"].as_str() != Some(org) {
                 let refresh = answer["refresh_token"].as_str().unwrap_or_default().to_owned();
-                answer = call(kit, refresh_grant(app, &refresh)).await?;
+                answer = kit.refresh(&refresh, Some(org)).await?;
             }
         }
         accept(app, &answer).await

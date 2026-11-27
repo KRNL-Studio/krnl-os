@@ -17,9 +17,12 @@ use super::*;
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";
 const REDIRECT: &str = "https://app.krnlcloud.test/auth/callback";
+const LOGOUT_RETURN: &str = "https://app.krnlcloud.test/";
 const CLIENT: &str = "client_fixture";
 const REFRESH: &str = "synthetic-refresh-material";
+const SID: &str = "session_fixture";
 const AUTH_TIME: i64 = 1_700_000_000;
+const ACCESS_UNTIL: i64 = 4_102_444_800;
 
 struct Grant {
     challenge: String,
@@ -27,9 +30,18 @@ struct Grant {
     user: String,
 }
 
+struct RefreshGrant {
+    token: String,
+    claims: Value,
+    user: String,
+    new_token: String,
+}
+
 struct FakeWorkos {
     grants: Mutex<HashMap<String, Grant>>,
     exchanges: AtomicUsize,
+    refreshes: AtomicUsize,
+    refresh_grant: Mutex<Option<RefreshGrant>>,
     key: EcdsaKeyPair,
 }
 
@@ -40,6 +52,8 @@ impl FakeWorkos {
         Self {
             grants: Mutex::default(),
             exchanges: AtomicUsize::new(0),
+            refreshes: AtomicUsize::new(0),
+            refresh_grant: Mutex::default(),
             key: EcdsaKeyPair::from_pkcs8(&ES256, key.as_ref(), &rng).unwrap(),
         }
     }
@@ -55,10 +69,7 @@ impl FakeWorkos {
     }
 
     fn code(&self, flow: &Flow, user: &str, edit: impl FnOnce(&mut Value)) -> String {
-        let mut claims = json!({
-            "sub": user, "iss": AuthKitConfig::default_issuer(CLIENT), "client_id": CLIENT,
-            "auth_time": AUTH_TIME, "exp": 4_102_444_800i64,
-        });
+        let mut claims = Self::claims(user, SID, ACCESS_UNTIL);
         edit(&mut claims);
         let code = random_token();
         self.grants
@@ -67,15 +78,60 @@ impl FakeWorkos {
             .insert(code.clone(), Grant { challenge: flow.challenge.clone(), claims, user: user.to_owned() });
         code
     }
+
+    fn claims(user: &str, sid: &str, exp: i64) -> Value {
+        json!({
+            "sub": user, "sid": sid, "iss": AuthKitConfig::default_issuer(CLIENT), "client_id": CLIENT,
+            "auth_time": AUTH_TIME, "exp": exp,
+        })
+    }
+
+    fn allow_refresh(&self, token: &str, user: &str, sid: &str, exp: i64, new_token: &str) {
+        *self.refresh_grant.lock().unwrap() = Some(RefreshGrant {
+            token: token.into(),
+            claims: Self::claims(user, sid, exp),
+            user: user.into(),
+            new_token: new_token.into(),
+        });
+    }
+
+    fn revoke(&self) {
+        self.refresh_grant.lock().unwrap().take();
+    }
+
+    fn answer(&self, claims: &Value, user: &str, refresh: &str) -> (u16, Value) {
+        let head = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","kid":"key"}"#);
+        let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let signed = format!("{head}.{claims}");
+        let sig = self.key.sign(&SystemRandom::new(), signed.as_bytes()).unwrap();
+        let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig));
+        (
+            200,
+            json!({
+                "user": { "id": user, "email": "shared@example.test" },
+                "access_token": token, "refresh_token": refresh,
+            }),
+        )
+    }
 }
 
 impl WorkosApi for FakeWorkos {
     fn authenticate(&self, body: Value) -> Answer<'_> {
         Box::pin(async move {
-            self.exchanges.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(body["grant_type"], "authorization_code");
             assert_eq!(body["client_id"], CLIENT);
             assert_eq!(body["client_secret"], "synthetic-authkit-api-key");
+            if body["grant_type"] == "refresh_token" {
+                self.refreshes.fetch_add(1, Ordering::SeqCst);
+                assert!(body.get("organization_id").is_none());
+                let mut grant = self.refresh_grant.lock().unwrap();
+                if grant.as_ref().is_some_and(|g| body["refresh_token"] == g.token) {
+                    let grant = grant.take().unwrap();
+                    return Ok(self.answer(&grant.claims, &grant.user, &grant.new_token));
+                }
+                return Ok((400, json!({"error": "invalid_grant"})));
+            }
+            self.exchanges.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(body["grant_type"], "authorization_code");
             let grants = self.grants.lock().unwrap();
             let Some(grant) = body["code"].as_str().and_then(|code| grants.get(code)) else {
                 return Ok((400, json!({"error": "invalid_grant"})));
@@ -85,17 +141,8 @@ impl WorkosApi for FakeWorkos {
             if URL_SAFE_NO_PAD.encode(challenge) != grant.challenge {
                 return Ok((400, json!({"error": "invalid_grant"})));
             }
-            let head = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","kid":"key"}"#);
-            let claims = URL_SAFE_NO_PAD.encode(grant.claims.to_string());
-            let signed = format!("{head}.{claims}");
-            let sig = self.key.sign(&SystemRandom::new(), signed.as_bytes()).unwrap();
-            let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig));
             // Keep the grant reusable on purpose. Replay protection must come from the dashboard.
-            Ok((
-                200,
-                json!({ "user": { "id": grant.user, "email": "shared@example.test" },
-                             "access_token": token, "refresh_token": REFRESH }),
-            ))
+            Ok(self.answer(&grant.claims, &grant.user, REFRESH))
         })
     }
 }
@@ -115,6 +162,7 @@ impl Harness {
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             callback: parse_callback(REDIRECT).unwrap(),
+            logout_return: LOGOUT_RETURN.parse().unwrap(),
             auth: DashboardAuth::new(AuthKitConfig {
                 client_id: CLIENT.into(),
                 api_key: "synthetic-authkit-api-key".into(),
@@ -268,6 +316,25 @@ async fn consumes_callbacks_once_and_rejects_expired_flows() {
 }
 
 #[tokio::test]
+async fn stale_callback_preserves_the_newer_flow_and_cookie() {
+    let h = Harness::new();
+    let older = h.flow("/login").await;
+    let newer = h.flow("/login").await;
+    let old_code = h.workos.code(&older, "user_old", |_| {});
+    let new_code = h.workos.code(&newer, "user_new", |_| {});
+    let mut stale = older.callback(&old_code);
+    stale.headers_mut().insert(header::COOKIE, newer.cookie.parse().unwrap());
+    let res = h.request(stale).await;
+    assert_no_session(&res, StatusCode::BAD_REQUEST);
+    assert!(!res.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(h.workos.exchanges.load(Ordering::SeqCst), 0);
+
+    assert_eq!(h.request(newer.callback(&new_code)).await.status(), StatusCode::SEE_OTHER);
+    assert_no_session(&h.request(newer.callback(&new_code)).await, StatusCode::BAD_REQUEST);
+    assert_eq!(h.workos.exchanges.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn refuses_signed_wrong_issuer_client_audience_and_user() {
     let h = Harness::new();
     for (claim, wrong) in [
@@ -275,6 +342,7 @@ async fn refuses_signed_wrong_issuer_client_audience_and_user() {
         ("client_id", "client_other"),
         ("aud", "another-app"),
         ("sub", "user_bob"),
+        ("sid", ""),
     ] {
         let flow = h.flow("/login").await;
         let code = h.workos.code(&flow, "user_alice", |claims| claims[claim] = json!(wrong));
@@ -300,6 +368,29 @@ fn post_request(path: &str, cookie: &str, origin: &str, token: Option<&str>, bod
         req = req.header("x-csrf-token", token);
     }
     req.body(Body::from(body.to_string())).unwrap()
+}
+
+fn form_request(path: &str, cookie: &str, origin: &str, token: Option<&str>, fields: &[(&str, &str)]) -> Request {
+    let mut body = url::form_urlencoded::Serializer::new(String::new());
+    body.extend_pairs(fields.iter().copied());
+    if let Some(token) = token {
+        body.append_pair("csrf_token", token);
+    }
+    Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, cookie)
+        .header(header::ORIGIN, origin)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body.finish()))
+        .unwrap()
+}
+
+fn fixture_digest(cookie: &str) -> [u8; 32] {
+    let session_key = keyed_hash(&[3; 32], b"krnl-cloud session/v1");
+    let token = cookie.split_once('=').unwrap().1;
+    keyed_hash(&session_key, token.as_bytes())
 }
 
 fn solo(name: &str, slug: &str) -> Value {
@@ -386,19 +477,178 @@ async fn csrf_binds_both_writes_to_the_session_and_checks_browser_origin() {
 }
 
 #[tokio::test]
+async fn urlencoded_forms_reject_missing_foreign_and_cross_origin_csrf() {
+    let h = Harness::new();
+    let alice = h.signin("user_alice").await;
+    let bob = h.signin("user_bob").await;
+    let alice_page = h.dashboard(&alice).await;
+    let bob_page = h.dashboard(&bob).await;
+    let workspace = [("display_name", "Name"), ("slug", "some-slug"), ("plan", "solo"), ("seats", "1")];
+    for (path, fields) in [("/workspaces", workspace.as_slice()), ("/logout", &[])] {
+        for (origin, token) in [
+            (ORIGIN, None),
+            (ORIGIN, Some(csrf(&bob_page))),
+            ("https://tenant.krnlcloud.test", Some(csrf(&alice_page))),
+        ] {
+            assert_eq!(
+                h.request(form_request(path, &alice, origin, token, fields)).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let mut req = form_request(path, &alice, ORIGIN, Some(csrf(&alice_page)), fields);
+        req.headers_mut().insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert_eq!(h.request(req).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(h.dashboard(&alice).await.contains("No workspaces yet."));
+}
+
+#[tokio::test]
+async fn logout_form_ends_the_local_session_and_redirects_to_workos() {
+    let h = Harness::new();
+    let cookie = h.signin("user_alice").await;
+    let dashboard = h.request(get_request("/", Some(&cookie))).await;
+    let endpoint = "https://api.workos.com/user_management/sessions/logout";
+    assert!(dashboard.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .contains(&format!("form-action 'self' {endpoint}")));
+    let page = read_body(dashboard).await;
+    let res = h
+        .request(form_request("/logout?return_to=https://outside.test", &cookie, ORIGIN, Some(csrf(&page)), &[]))
+        .await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let url = Url::parse(res.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert_eq!(&url[..Position::AfterPath], endpoint);
+    let args: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(args.len(), 2);
+    assert_eq!(args["session_id"], SID);
+    assert_eq!(args["return_to"], LOGOUT_RETURN);
+    assert_eq!(issued_cookie(&res, SESSION_COOKIE), format!("{SESSION_COOKIE}="));
+    assert!(res.headers()[header::SET_COOKIE].to_str().unwrap().ends_with("Max-Age=0"));
+    let sessions: i64 = h.conn().query_row("SELECT count(*) FROM dashboard_sessions", [], |r| r.get(0)).unwrap();
+    assert_eq!(sessions, 0);
+    assert!(h.dashboard(&cookie).await.contains("Sign in"));
+}
+
+#[tokio::test]
+async fn a_revoked_workos_session_signs_out_when_the_access_token_expires() {
+    let h = Harness::new();
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    let workspace = create(&h, &cookie, csrf(&page), solo("Name", "the-slug")).await;
+    let path = format!("/workspaces/{}/status", workspace["id"].as_str().unwrap());
+    h.workos.allow_refresh(REFRESH, "user_alice", SID, ACCESS_UNTIL, "rotated");
+    h.workos.revoke();
+    assert_eq!(h.request(get_request(&path, Some(&cookie))).await.status(), StatusCode::OK);
+    assert_eq!(h.workos.refreshes.load(Ordering::SeqCst), 0);
+    let conn = h.conn();
+    assert_eq!(
+        conn.execute("UPDATE dashboard_sessions SET access_until = 0 WHERE expires_at > ?1", [now()]).unwrap(),
+        1
+    );
+    assert_eq!(h.request(get_request(&path, Some(&cookie))).await.status(), StatusCode::UNAUTHORIZED);
+    assert!(h.dashboard(&cookie).await.contains("Sign in"));
+    assert_eq!(h.workos.refreshes.load(Ordering::SeqCst), 1);
+    let count: i64 = conn.query_row("SELECT count(*) FROM dashboard_sessions", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn a_valid_refresh_rotates_the_token_and_keeps_the_original_local_deadline() {
+    let h = Harness::new();
+    let cookie = h.signin("user_alice").await;
+    let conn = h.conn();
+    let expires_at: i64 = conn.query_row("SELECT expires_at FROM dashboard_sessions", [], |r| r.get(0)).unwrap();
+    conn.execute("UPDATE dashboard_sessions SET access_until = 0", []).unwrap();
+    h.workos.allow_refresh(REFRESH, "user_alice", SID, ACCESS_UNTIL, "rotated");
+    let (first, second) = tokio::join!(h.dashboard(&cookie), h.dashboard(&cookie));
+    for page in [first, second] {
+        assert!(page.contains("Your workspaces"));
+    }
+    assert_eq!(h.workos.refreshes.load(Ordering::SeqCst), 1);
+    let kept: (i64, i64) = conn
+        .query_row("SELECT expires_at, access_until FROM dashboard_sessions", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(kept, (expires_at, ACCESS_UNTIL));
+    conn.execute("UPDATE dashboard_sessions SET access_until = 0", []).unwrap();
+    h.workos.allow_refresh("rotated", "user_alice", SID, ACCESS_UNTIL, "rotated-again");
+    assert!(h.dashboard(&cookie).await.contains("Your workspaces"));
+    conn.execute("UPDATE dashboard_sessions SET expires_at = 0", []).unwrap();
+    assert!(h.dashboard(&cookie).await.contains("Sign in"));
+    assert_eq!(h.workos.refreshes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_refresh_for_another_subject_or_workos_session_signs_out() {
+    for (user, sid) in [("user_other", SID), ("user_alice", "session_other")] {
+        let h = Harness::new();
+        let cookie = h.signin("user_alice").await;
+        let conn = h.conn();
+        conn.execute("UPDATE dashboard_sessions SET access_until = 0", []).unwrap();
+        h.workos.allow_refresh(REFRESH, user, sid, ACCESS_UNTIL, "rotated");
+        assert!(h.dashboard(&cookie).await.contains("Sign in"));
+        let count: i64 = conn.query_row("SELECT count(*) FROM dashboard_sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(h.workos.refreshes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_reservation_pending_across_logout_writes_no_workspace_or_audit_event() {
+    let h = Harness::new();
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    let token = csrf(&page);
+    let payload = solo("Name", "the-slug");
+    let mut request = post_request("/workspaces", &cookie, ORIGIN, Some(token), payload.clone());
+    let (reading, body_polled) = tokio::sync::oneshot::channel();
+    let (resume, read_body) = tokio::sync::oneshot::channel();
+    *request.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+        reading.send(()).unwrap();
+        read_body.await.unwrap();
+        Ok::<_, std::convert::Infallible>(payload.to_string())
+    }));
+    let reservation = h.request(request);
+    tokio::pin!(reservation);
+    tokio::select! {
+        polled = body_polled => polled.unwrap(),
+        response = &mut reservation => panic!("reservation responded before reading its body: {}", response.status()),
+    }
+    assert_eq!(
+        h.request(form_request("/logout", &cookie, ORIGIN, Some(token), &[])).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    let conn = h.conn();
+    let audit: i64 = conn.query_row("SELECT count(*) FROM audit", [], |r| r.get(0)).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(reservation.await.status(), StatusCode::UNAUTHORIZED);
+    let counts: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM workspaces), (SELECT count(*) FROM slug_reservations),
+                    (SELECT count(*) FROM audit)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (0, 0, audit));
+}
+
+#[tokio::test]
 async fn a_dashboard_session_has_only_a_digest_and_sealed_refresh_material() {
     let h = Harness::new();
     let cookie = h.signin("user_alice").await;
     let db = h.conn();
-    let (digest, envelope, auth_time): (Vec<u8>, Vec<u8>, i64) = db
-        .query_row("SELECT digest, refresh_ciphertext, authenticated_at FROM dashboard_sessions", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+    let (digest, envelope, auth_time, sid, access_until): (Vec<u8>, Vec<u8>, i64, String, i64) = db
+        .query_row(
+            "SELECT digest, refresh_ciphertext, authenticated_at, workos_sid, access_until FROM dashboard_sessions",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
         .unwrap();
     assert_eq!(auth_time, AUTH_TIME);
-    let session_key = keyed_hash(&[3; 32], b"krnl-cloud session/v1");
-    let token = cookie.split_once('=').unwrap().1;
-    assert_eq!(digest, keyed_hash(&session_key, token.as_bytes()));
+    assert_eq!(sid, SID);
+    assert_eq!(access_until, ACCESS_UNTIL);
+    assert_eq!(digest, fixture_digest(&cookie));
     assert!(!envelope.windows(REFRESH.len()).any(|part| part == REFRESH.as_bytes()));
     let key = keyed_hash(&[3; 32], b"krnl-cloud refresh/v1");
     let cipher = Aes256Gcm::new((&key).into());
@@ -493,22 +743,19 @@ fn slugs_are_ascii_dns_labels_and_infrastructure_names_are_reserved() {
 #[tokio::test]
 async fn simultaneous_reservations_across_connections_have_one_winner() {
     let h = Harness::new();
-    h.signin("user_alice").await;
-    h.signin("user_bob").await;
+    let alice = fixture_digest(&h.signin("user_alice").await);
+    let bob = fixture_digest(&h.signin("user_bob").await);
     let dbs = [ControlDb::open(&h.db_path, &[2; 32]).unwrap(), ControlDb::open(&h.db_path, &[2; 32]).unwrap()];
     let barrier = Arc::new(std::sync::Barrier::new(2));
-    let reserve = |db: ControlDb, user: &'static str| {
+    let reserve = |db: ControlDb, digest: [u8; 32]| {
         let barrier = barrier.clone();
         async move {
             db.run(move |conn| {
-                let owner: String =
-                    conn.query_row("SELECT id FROM accounts WHERE workos_subject = ?1", [user], |row| row.get(0))?;
                 barrier.wait();
                 db::reserve_workspace(
                     conn,
-                    &owner,
+                    digest,
                     NewWorkspace { display_name: "Name".into(), slug: "the-slug".into(), plan: Plan::Team, seats: 2 },
-                    AUTH_TIME,
                 )
             })
             .await
@@ -516,8 +763,11 @@ async fn simultaneous_reservations_across_connections_have_one_winner() {
         }
     };
     let [first, second] = dbs;
-    let (first, second) = tokio::join!(reserve(first, "user_alice"), reserve(second, "user_bob"));
-    assert_ne!(first.is_some(), second.is_some());
+    let results = tokio::join!(reserve(first, alice), reserve(second, bob));
+    assert!(matches!(
+        results,
+        (Reservation::Created(_), Reservation::Taken) | (Reservation::Taken, Reservation::Created(_))
+    ));
     let conn = h.conn();
     for table in ["workspaces", "slug_reservations"] {
         let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
@@ -586,6 +836,7 @@ fn startup_requires_config_and_an_exact_https_callback() {
         ("KRNL_CLOUD_DB_KEY_HEX", "12".repeat(32)),
         ("KRNL_CLOUD_COOKIE_KEY_HEX", "34".repeat(32)),
         ("KRNL_CLOUD_CALLBACK_URL", REDIRECT.into()),
+        ("KRNL_CLOUD_LOGOUT_RETURN_URL", LOGOUT_RETURN.into()),
         ("KRNL_CLOUD_WORKOS_CLIENT_ID", CLIENT.into()),
         ("KRNL_WORKOS_API_KEY", "synthetic-authkit-api-key".into()),
         ("KRNL_CLOUD_DB_PATH", "control.db".into()),
@@ -605,6 +856,48 @@ fn startup_requires_config_and_an_exact_https_callback() {
     ] {
         assert!(parse_callback(bad).is_err());
     }
+    let callback = parse_callback(REDIRECT).unwrap();
+    for bad in [
+        ORIGIN,
+        "http://app.krnlcloud.test/",
+        "blob:https://app.krnlcloud.test/signed-out",
+        "https://other.example.test/",
+        "https://user@app.krnlcloud.test/",
+        "https://app.krnlcloud.test/?next=//other.example.test",
+        "https://app.krnlcloud.test/#fragment",
+    ] {
+        assert!(parse_logout_return(bad, &callback).is_err());
+    }
+}
+
+#[tokio::test]
+async fn migration_expires_sessions_without_verified_workos_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.db");
+    let key = [2; 32];
+    let conn = krnl_store::open_encrypted_connection(&path, &key).unwrap();
+    conn.execute_batch(include_str!("../migrations/001-control.sql")).unwrap();
+    conn.pragma_update(None, "application_id", 0x4b434c44).unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    conn.execute("INSERT INTO accounts VALUES ('account', 'user_alice', ?1)", [AUTH_TIME]).unwrap();
+    let digest = [1u8; 32];
+    conn.execute(
+        "INSERT INTO dashboard_sessions VALUES (?1, 'account', x'00', ?2, ?3)",
+        params![digest, AUTH_TIME, ACCESS_UNTIL],
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = ControlDb::open(&path, &key).unwrap();
+    db.run(move |conn| {
+        let sessions: i64 = conn.query_row("SELECT count(*) FROM dashboard_sessions", [], |r| r.get(0))?;
+        let subject: String = conn.query_row("SELECT workos_subject FROM accounts", [], |r| r.get(0))?;
+        assert_eq!(sessions, 0);
+        assert_eq!(subject, "user_alice");
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

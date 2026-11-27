@@ -26,6 +26,7 @@ environment and keep the keys in VaultOS.
 | Variable | Value |
 | --- | --- |
 | `KRNL_CLOUD_CALLBACK_URL` | One exact HTTPS callback ending in `/auth/callback`. The production value is `https://app.krnlcloud.app/auth/callback`. |
+| `KRNL_CLOUD_LOGOUT_RETURN_URL` | One exact HTTPS sign-out return URL on the dashboard origin. The production value is `https://app.krnlcloud.app/`. |
 | `KRNL_CLOUD_WORKOS_CLIENT_ID` | The WorkOS client ID for the dashboard. |
 | `KRNL_WORKOS_API_KEY` | That client's server-side WorkOS API key. |
 | `KRNL_CLOUD_DB_PATH` | Path to the control SQLCipher file on a persistent volume. |
@@ -36,13 +37,17 @@ environment and keep the keys in VaultOS.
 Serve HTTPS at the edge and preserve the callback host when forwarding to the listener. The
 dashboard pins WorkOS's default client-ID issuer and client JWKS. It checks the signed
 `client_id` and requires any `aud` claim to include that same ID. Use WorkOS's default issuer mode
-for the dashboard client. Register the exact callback in WorkOS before use.
-[WorkOS session token reference](https://workos.com/docs/reference/authkit/session-tokens)
+for the dashboard client. Register the exact callback and sign-out return URL in WorkOS before use.
+[WorkOS session token reference](https://workos.com/docs/reference/authkit/session-tokens),
+[WorkOS logout reference](https://workos.com/docs/reference/authkit/logout)
 
 Sign-in attempts expire after ten minutes and are consumed before the WorkOS exchange.
-Dashboard sessions last 24 hours. Sign out revokes the local session. The fresh sign-in check for
-future sensitive actions uses WorkOS's signed `auth_time`. Keep the database and cookie keys when
-restarting the service so active sessions remain usable.
+Dashboard sessions last at most 24 hours. When the WorkOS access token expires, access requires a
+successful refresh for the same WorkOS user and session. The upgrade expires dashboard sessions
+created before those WorkOS session details were stored. Sign out ends the local session and sends
+the browser to WorkOS logout. The fresh sign-in check for future sensitive actions uses WorkOS's
+signed `auth_time`. Keep the database and cookie keys when restarting the service so active
+sessions remain usable.
 
 ## Workspace records
 

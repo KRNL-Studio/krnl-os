@@ -5,11 +5,6 @@
 resolver = "2"
 members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-identity", "crates/krnl-sync", "crates/krnl-api", "crates/krnl-mcp", "crates/krnl-desktop", "crates/krnl-import", "crates/krnld", "crates/krnl-docs", "crates/krnl-cloud"]
 
-default-members = [
-    "crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-api",
-    "crates/krnl-mcp", "crates/krnl-import", "crates/krnld", "crates/krnl-docs", "crates/krnl-cloud",
-]
-
 [workspace.package]
 edition = "2021"
 version = "0.1.0"

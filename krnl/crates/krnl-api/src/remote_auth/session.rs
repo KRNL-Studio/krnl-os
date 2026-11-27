@@ -926,7 +926,7 @@ pub(crate) async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) ->
         None
     });
     let body = match sid {
-        Some(sid) => json!({ "user": null, "logoutUrl": super::authkit::logout_url(&sid) }),
+        Some(sid) => json!({ "user": null, "logoutUrl": super::authkit::logout_url(&sid, None) }),
         None => json!({ "user": null }),
     };
     with_cookies(json_answer(StatusCode::OK, body), cleared_cookies(&app))
