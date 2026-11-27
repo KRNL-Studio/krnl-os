@@ -1,0 +1,14 @@
+name = "krnl-status"
+main = "src/index.ts"
+compatibility_date = "2026-11-27"
+workers_dev = true
+preview_urls = false
+send_metrics = false
+
+[triggers]
+crons = ["*/2 * * * *"]
+
+[[kv_namespaces]]
+binding = "STATUS"
+# Replace with the production namespace ID in the coordinator's local copy.
+id = "00000000000000000000000000000000"
