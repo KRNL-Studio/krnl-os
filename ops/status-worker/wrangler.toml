@@ -8,7 +8,10 @@ send_metrics = false
 [triggers]
 crons = ["*/2 * * * *"]
 
-[[kv_namespaces]]
-binding = "STATUS"
-# Replace with the production namespace ID in the coordinator's local copy.
-id = "00000000000000000000000000000000"
+[[durable_objects.bindings]]
+name = "STATUS"
+class_name = "StatusMonitor"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["StatusMonitor"]

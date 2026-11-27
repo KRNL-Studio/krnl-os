@@ -1,9 +1,11 @@
+import { abortable, withTimeout } from "./deadline.ts";
+
 export type Target = { id: string; name: string; url: string };
 export type Check = { error: string | null; responseMs: number };
 
 const MAX_TARGETS = 20;
 const MAX_BODY_BYTES = 16 * 1024;
-const TIMEOUT_MS = 10_000;
+const TIMEOUT_MS = 5_000;
 
 export function readTargets(raw: string): Target[] {
   try {
@@ -74,15 +76,18 @@ async function checkResponse(response: Response): Promise<string | null> {
   return null;
 }
 
-export async function checkTarget(target: Target, request: typeof fetch): Promise<Check> {
-  const started = Date.now();
-  const signal = AbortSignal.timeout(TIMEOUT_MS);
-  let error: string | null;
-  try {
-    const response = await request(target.url, { cache: "no-store", redirect: "manual", signal });
-    error = await checkResponse(response);
-  } catch {
-    error = signal.aborted ? "Health check timed out" : "HTTPS request failed";
-  }
-  return { error, responseMs: Math.max(0, Date.now() - started) };
+export function checkTarget(target: Target, request: typeof fetch, deadline?: AbortSignal): Promise<Check> {
+  return withTimeout(TIMEOUT_MS, async (signal) => {
+    const started = Date.now();
+    let error: string | null;
+    try {
+      error = await abortable(signal, async () => {
+        const response = await request(target.url, { cache: "no-store", redirect: "manual", signal });
+        return checkResponse(response);
+      });
+    } catch {
+      error = signal.aborted ? "Health check timed out" : "HTTPS request failed";
+    }
+    return { error, responseMs: Math.max(0, Date.now() - started) };
+  }, deadline);
 }

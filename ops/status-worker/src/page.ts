@@ -2,10 +2,11 @@ import { currentStatus } from "./state.ts";
 import type { Incident } from "./state.ts";
 
 export type PublicStatus = {
+  stale: boolean;
   lastCheckedAt: string | null;
   targets: {
     name: string;
-    status: ReturnType<typeof currentStatus>;
+    status: ReturnType<typeof currentStatus> | "stale";
     responseMs: number | null;
   }[];
   incidents: (Omit<Incident, "startedAt" | "resolvedAt"> & {
@@ -20,6 +21,7 @@ const label = {
   operational: "Operational",
   investigating: "Investigating",
   outage: "Outage",
+  stale: "Stale",
 };
 
 function escape(value: string) {
@@ -31,7 +33,7 @@ function time(value: string) {
   return `<time datetime="${value}">${display} UTC</time>`;
 }
 
-export function renderPage({ lastCheckedAt, targets, incidents }: PublicStatus) {
+export function renderPage({ stale, lastCheckedAt, targets, incidents }: PublicStatus) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -51,6 +53,7 @@ export function renderPage({ lastCheckedAt, targets, incidents }: PublicStatus) 
 <main>
 <h1>KRNL OS status</h1>
 <p>Last check: ${lastCheckedAt ? time(lastCheckedAt) : "Awaiting first check"}</p>
+${stale ? "<p><strong>Monitoring is stale.</strong> No check has completed in the past 10 minutes.</p>" : ""}
 <section aria-labelledby="services">
 <h2 id="services">Services</h2>
 <ul>${targets.map(({ name, status, responseMs }) =>

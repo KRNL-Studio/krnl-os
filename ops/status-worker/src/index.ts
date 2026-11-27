@@ -4,104 +4,103 @@ import { renderPage } from "./page.ts";
 import type { PublicStatus } from "./page.ts";
 import { currentStatus, recordCheck } from "./state.ts";
 import type { TargetState } from "./state.ts";
+import { withTimeout } from "./deadline.ts";
+import { confirmMail, newMailState, queueNotice, reserveMail, sendMail } from "./mail.ts";
+import type { MailBindings, MailState } from "./mail.ts";
 
 const KEY = "status:v1";
-const RETRY_WINDOW = 60 * 60 * 1000;
 const PROBE_CONCURRENCY = 5;
+const TICK_DEADLINE_MS = 20_000;
+const STALE_MS = 10 * 60_000;
 
-type Email = { scheduledAt: number; notices: string[] };
 type Snapshot = {
   scheduledAt: number;
   checkedAt: number;
   targets: Record<string, TargetState>;
-  outbox: Email[];
+  mail: MailState;
 };
 
-export type Env = {
+type Storage = {
+  get<T>(key: string): Promise<T | undefined>;
+  put(key: string, value: Snapshot): Promise<void>;
+};
+
+type MonitorBindings = MailBindings & { TARGETS: string };
+
+export type Env = MonitorBindings & {
   STATUS: {
-    get<T>(key: string, type: "json"): Promise<T | null>;
-    put(key: string, value: string): Promise<void>;
+    idFromName(name: string): unknown;
+    get(id: unknown): { fetch(request: Request): Promise<Response> };
   };
-  TARGETS: string;
-  ALERT_FROM: string;
-  ALERT_TO: string;
-  RESEND_API_KEY: string;
 };
 
-async function sendEmail(env: Env, request: typeof fetch, email: Email) {
-  try {
-    const response = await request("https://api.resend.com/emails", {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(10_000),
-      headers: {
-        Authorization: `Bearer ${env.RESEND_API_KEY}`,
-        "Content-Type": "application/json",
-        "Idempotency-Key": `krnl-status/${email.scheduledAt}`,
-      },
-      body: JSON.stringify({
-        from: env.ALERT_FROM,
-        to: [env.ALERT_TO],
-        subject: "KRNL OS status alert",
-        text: email.notices.join("\n"),
-      }),
-    });
-    await response.body?.cancel().catch(() => {});
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
-function targetState(snapshot: Snapshot | null, id: string) {
+function targetState(snapshot: Snapshot | undefined, id: string) {
   return snapshot && Object.hasOwn(snapshot.targets, id) ? snapshot.targets[id] : undefined;
 }
 
-export async function runChecks(env: Env, scheduledAt: number, request: typeof fetch = fetch) {
-  const targets = readTargets(env.TARGETS);
-  const previous = await env.STATUS.get<Snapshot>(KEY, "json");
-  if (previous && previous.scheduledAt >= scheduledAt) return;
+export class StatusMonitor {
+  private readonly storage: Storage;
+  private readonly env: MonitorBindings;
+  private tick = Promise.resolve();
 
-  const checks: Check[] = [];
-  for (let index = 0; index < targets.length; index += PROBE_CONCURRENCY) {
-    const batch = targets.slice(index, index + PROBE_CONCURRENCY);
-    checks.push(...await Promise.all(batch.map((target) => checkTarget(target, request))));
+  constructor(ctx: { storage: Storage }, env: MonitorBindings) {
+    this.storage = ctx.storage;
+    this.env = env;
   }
-  const checkedAt = Date.now();
-  const notices: string[] = [];
-  const states = targets.map((target, index) => {
-    const { state, notice } = recordCheck(target, targetState(previous, target.id), checks[index], scheduledAt);
-    if (notice) notices.push(notice);
-    return [target.id, state] as const;
-  });
 
-  // Confirm the previous send with its original idempotency key before dropping it.
-  const outbox = previous?.outbox.filter((email) => scheduledAt - email.scheduledAt < RETRY_WINDOW) ?? [];
-  const confirmed = !outbox.length || await sendEmail(env, request, outbox[0]);
-  if (confirmed) outbox.shift();
-  if (notices.length) outbox.push({ scheduledAt, notices });
+  async fetch(request: Request) {
+    if (request.method === "POST") {
+      const scheduledAt = Number(await request.text());
+      // Every scheduled request uses this object. Queue overlap before reading state.
+      const tick = this.tick.then(() => withTimeout(TICK_DEADLINE_MS, (deadline) =>
+        this.runChecks(scheduledAt, deadline)));
+      this.tick = tick.catch(() => {});
+      await tick;
+      return new Response(null, { status: 204 });
+    }
+    return serve(request, this.env, this.storage);
+  }
 
-  // One write commits the latest check and any new mail before delivery is attempted.
-  await env.STATUS.put(KEY, JSON.stringify({
-    scheduledAt,
-    checkedAt,
-    targets: Object.fromEntries(states),
-    outbox,
-  } satisfies Snapshot));
+  private async runChecks(scheduledAt: number, deadline: AbortSignal) {
+    const previous = await this.storage.get<Snapshot>(KEY);
+    if (previous && previous.scheduledAt >= scheduledAt) return;
 
-  if (!confirmed || (outbox.length && !await sendEmail(env, request, outbox[0]))) {
-    throw new Error("Resend alert delivery failed");
+    const targets = readTargets(this.env.TARGETS);
+    const checks: Check[] = [];
+    for (let index = 0; index < targets.length; index += PROBE_CONCURRENCY) {
+      const batch = targets.slice(index, index + PROBE_CONCURRENCY);
+      checks.push(...await Promise.all(batch.map((target) => checkTarget(target, fetch, deadline))));
+    }
+
+    const checkedAt = Date.now();
+    const mail = previous?.mail ?? newMailState();
+    const states = targets.map((target, index) => {
+      const { state, notice } = recordCheck(target, targetState(previous, target.id), checks[index], scheduledAt);
+      if (notice) queueNotice(mail, target.id, notice, scheduledAt);
+      return [target.id, state] as const;
+    });
+    const snapshot = { scheduledAt, checkedAt, targets: Object.fromEntries(states), mail };
+
+    // Persist the reservation before making a request that might reach Resend.
+    const send = !deadline.aborted && reserveMail(mail, checkedAt);
+    await this.storage.put(KEY, snapshot);
+    if (send && await sendMail(this.env, mail, fetch, deadline)) {
+      confirmMail(mail);
+      await this.storage.put(KEY, snapshot);
+    }
   }
 }
 
-function publicStatus(targets: Target[], snapshot: Snapshot | null): PublicStatus {
+function publicStatus(targets: Target[], snapshot: Snapshot | undefined): PublicStatus {
   const states = targets.map(({ id, name }) => ({ name, state: targetState(snapshot, id) }));
   const iso = (value: number) => new Date(value).toISOString();
+  const stale = snapshot !== undefined && Date.now() - snapshot.checkedAt > STALE_MS;
   return {
+    stale,
     lastCheckedAt: snapshot ? iso(snapshot.checkedAt) : null,
     targets: states.map(({ name, state }) => ({
       name,
-      status: currentStatus(state),
+      status: stale ? "stale" : currentStatus(state),
       responseMs: state?.latest.responseMs ?? null,
     })),
     incidents: states.flatMap(({ name, state }) =>
@@ -114,41 +113,55 @@ function publicStatus(targets: Target[], snapshot: Snapshot | null): PublicStatu
   };
 }
 
-async function serve(request: Request, env: Env) {
+const PUBLIC_HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+
+async function serve(request: Request, env: MonitorBindings, storage: Storage) {
   const { pathname } = new URL(request.url);
-  const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-  if (pathname !== "/" && pathname !== "/api/status") {
-    return new Response("Not found", { status: 404, headers });
-  }
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response("Method not allowed", { status: 405, headers: { ...headers, Allow: "GET, HEAD" } });
-  }
-  try {
-    const snapshot = await env.STATUS.get<Snapshot>(KEY, "json");
-    const status = publicStatus(readTargets(env.TARGETS), snapshot);
-    if (pathname === "/api/status") {
-      return new Response(request.method === "HEAD" ? null : JSON.stringify(status), {
-        headers: { ...headers, "Content-Type": "application/json" },
-      });
-    }
-    return new Response(request.method === "HEAD" ? null : renderPage(status), {
-      headers: {
-        ...headers,
-        "Content-Type": "text/html; charset=utf-8",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
-      },
-    });
-  } catch {
-    return new Response(request.method === "HEAD" ? null : "Status is temporarily unavailable.", {
-      status: 503,
-      headers,
+  const snapshot = await storage.get<Snapshot>(KEY);
+  const status = publicStatus(readTargets(env.TARGETS), snapshot);
+  if (pathname === "/api/status") {
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(status), {
+      headers: { ...PUBLIC_HEADERS, "Content-Type": "application/json" },
     });
   }
+  return new Response(request.method === "HEAD" ? null : renderPage(status), {
+    headers: {
+      ...PUBLIC_HEADERS,
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+    },
+  });
+}
+
+function monitor(env: Env) {
+  return env.STATUS.get(env.STATUS.idFromName("monitor"));
 }
 
 export default {
-  fetch: serve,
-  scheduled(event: { scheduledTime: number }, env: Env) {
-    return runChecks(env, event.scheduledTime);
+  async fetch(request: Request, env: Env) {
+    const { pathname } = new URL(request.url);
+    if (pathname !== "/" && pathname !== "/api/status") {
+      return new Response("Not found", { status: 404, headers: PUBLIC_HEADERS });
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method not allowed", {
+        status: 405, headers: { ...PUBLIC_HEADERS, Allow: "GET, HEAD" },
+      });
+    }
+    try {
+      return await monitor(env).fetch(request);
+    } catch {
+      return new Response(request.method === "HEAD" ? null : "Status is temporarily unavailable.", {
+        status: 503,
+        headers: PUBLIC_HEADERS,
+      });
+    }
+  },
+  async scheduled(event: { scheduledTime: number }, env: Env) {
+    const response = await monitor(env).fetch(new Request("https://status.internal/check", {
+      method: "POST",
+      body: String(event.scheduledTime),
+    }));
+    if (!response.ok) throw new Error("Status check failed");
   },
 };
