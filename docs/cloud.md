@@ -28,6 +28,7 @@ environment and keep the keys in VaultOS.
 | `KRNL_CLOUD_CALLBACK_URL` | One exact HTTPS callback ending in `/auth/callback`. The production value is `https://app.krnlcloud.app/auth/callback`. |
 | `KRNL_CLOUD_LOGOUT_RETURN_URL` | One exact HTTPS sign-out return URL on the dashboard origin. The production value is `https://app.krnlcloud.app/`. |
 | `KRNL_CLOUD_WORKOS_CLIENT_ID` | The WorkOS client ID for the dashboard. |
+| `KRNL_CLOUD_WORKOS_ISSUER` | The exact HTTPS issuer URL for the WorkOS environment, such as `https://api.workos.com/user_management/client_123456789`. |
 | `KRNL_WORKOS_API_KEY` | That client's server-side WorkOS API key. |
 | `KRNL_CLOUD_DB_PATH` | Path to the control SQLCipher file on a persistent volume. |
 | `KRNL_CLOUD_DB_KEY_HEX` | 32 random bytes in hex for SQLCipher. |
@@ -35,9 +36,16 @@ environment and keep the keys in VaultOS.
 | `KRNL_CLOUD_LISTEN` | Local HTTP listener. Defaults to `127.0.0.1:8080`. |
 
 Serve HTTPS at the edge and preserve the callback host when forwarding to the listener. The
-dashboard pins WorkOS's default client-ID issuer and client JWKS. It checks the signed
-`client_id` and requires any `aud` claim to include that same ID. Use WorkOS's default issuer mode
-for the dashboard client. Register the exact callback and sign-out return URL in WorkOS before use.
+dashboard pins the configured issuer and the dashboard client's JWKS. It checks the signed
+`client_id` and requires any `aud` claim to include that same ID. Register the exact callback and
+sign-out return URL in WorkOS before use.
+
+For default issuer mode, copy `issuer` from the dashboard application's OpenID metadata at
+`https://api.workos.com/user_management/<clientId>/.well-known/openid-configuration`. The
+issuer can contain the environment's default client ID or use a custom auth domain. For
+legacy or alternate modes, confirm the expected HTTPS issuer from the environment's WorkOS
+configuration or with WorkOS support. Discovery publishes the default issuer in those modes.
+Use the exact value, including any trailing slash, from the trusted source.
 [WorkOS session token reference](https://workos.com/docs/reference/authkit/session-tokens),
 [WorkOS logout reference](https://workos.com/docs/reference/authkit/logout)
 
@@ -51,10 +59,17 @@ sessions remain usable.
 
 ## Workspace records
 
-`POST /workspaces` accepts `display_name`, `slug`, `plan` (`solo` or `team`) and `seats`. The plain
-dashboard has a form. JSON callers POST with the session cookie and the dashboard's hidden
-`csrf_token` value in the `X-CSRF-Token` header. The endpoint returns a stable workspace ID and a
-`pending_checkout` status. The owner can read it at `GET /workspaces/{id}/status`.
+From `krnl/`, run `cargo run -p krnl-cloud --locked -- invite create owner@example.com`
+with the dashboard's database path, database key and callback URL. Share the printed link
+privately with the recipient. Invites expire after 14 days by default. The recipient opens
+the link, signs in to WorkOS with the invited email verified, and submits the dashboard's
+reservation form. A successful reservation uses the invite once.
+
+`POST /workspaces` accepts `display_name`, `slug`, `plan` (`solo` or `team`) and `seats`.
+JSON callers POST with the session cookie and the dashboard's hidden `csrf_token` value in the
+`X-CSRF-Token` header. They can supply an `invite` string with the secret from the link fragment
+or use the invite already bound to the session. The endpoint returns a stable workspace ID
+and a `pending_checkout` status. The owner can read it at `GET /workspaces/{id}/status`.
 
 A reservation holds a slug for one hour. An abandoned workspace keeps its ID and shows
 `reservation_expired` after its slug is released. The gateway can use the unique assigned

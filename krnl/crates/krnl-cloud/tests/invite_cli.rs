@@ -44,7 +44,7 @@ fn operator_commands_print_each_secret_once_and_store_only_its_digest() {
     assert!(Uuid::parse_str(&id).is_ok());
     let hash = digest(&SHA256, secret.as_bytes());
     assert_eq!(stored, hash.as_ref());
-    assert_eq!(email, "CaseSensitive@example.test");
+    assert_eq!(email, "casesensitive@example.test");
     assert_eq!(valid_for, 14 * 86_400);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_table_info('workspace_invites')", [], |row| row.get::<_, i64>(0))

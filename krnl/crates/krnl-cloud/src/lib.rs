@@ -30,7 +30,7 @@ use url::{Position, Url};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use db::{AuthFlow, ControlDb, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
+use db::{AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
 
 pub use invites::run_invite_command;
 
@@ -524,9 +524,27 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
         state.check_csrf(&digest, &headers, headers.get("x-csrf-token").and_then(|v| v.to_str().ok()))?;
     }
     state.account(digest).await?;
-    let attempt = db_result(state.db.run(move |conn| db::record_workspace_attempt(conn, digest, now)).await)?;
-    match attempt {
-        WorkspaceAttempt::Allowed => (),
+    let payload = if is_form {
+        Form::<WorkspaceRequest>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST).and_then(
+            |Form(form)| {
+                state.check_csrf(&digest, &headers, form.csrf_token.as_deref())?;
+                Ok(form)
+            },
+        )
+    } else {
+        Json::<WorkspaceRequest>::from_request(request, &state)
+            .await
+            .map(|Json(body)| body)
+            .map_err(|error| error.status())
+    };
+    let invite = payload.as_ref().map_or(InviteSource::Unusable, |payload| match payload.invite.as_deref() {
+        Some(secret) => invites::digest(secret).map_or(InviteSource::Unusable, InviteSource::Provided),
+        None => InviteSource::Session,
+    });
+    let attempt = db_result(state.db.run(move |conn| db::record_workspace_attempt(conn, digest, invite, now)).await)?;
+    let invited = match attempt {
+        WorkspaceAttempt::Allowed => true,
+        WorkspaceAttempt::InviteRequired => false,
         WorkspaceAttempt::SignedOut => return Err(StatusCode::UNAUTHORIZED),
         WorkspaceAttempt::Limited => {
             return Ok(workspace_error(
@@ -535,16 +553,14 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
                 "Too many reservation attempts. Try again in a minute.",
             ));
         }
-    }
-    let payload = if is_form {
-        let Form(form) =
-            Form::<WorkspaceRequest>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST)?;
-        state.check_csrf(&digest, &headers, form.csrf_token.as_deref())?;
-        form
-    } else {
-        Json::<WorkspaceRequest>::from_request(request, &state).await.map_err(|error| error.status())?.0
     };
-    let result = reserve_workspace(&state, digest, payload).await;
+    let result = match new_workspace(payload?) {
+        Ok(new) if invited => {
+            db_result(state.db.run(move |conn| db::reserve_workspace(conn, digest, invite, new)).await)
+        }
+        Ok(_) => Ok(Reservation::InviteRequired),
+        Err(status) => Err(status),
+    };
     Ok(match result {
         Ok(Reservation::Created(_)) if is_form => Redirect::to("/").into_response(),
         Ok(Reservation::Created(workspace)) => (StatusCode::CREATED, Json(workspace)).into_response(),
@@ -553,9 +569,7 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
             workspace_error(is_form, StatusCode::CONFLICT, "You already have three active workspace holds.")
         }
         Ok(Reservation::SignedOut) => workspace_error(is_form, StatusCode::UNAUTHORIZED, "Sign in to continue."),
-        Ok(Reservation::InviteRequired) | Err(StatusCode::FORBIDDEN) => {
-            workspace_error(is_form, StatusCode::FORBIDDEN, INVITE_ONLY)
-        }
+        Ok(Reservation::InviteRequired) => workspace_error(is_form, StatusCode::FORBIDDEN, INVITE_ONLY),
         Err(StatusCode::UNPROCESSABLE_ENTITY) => workspace_error(
             is_form,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -574,7 +588,7 @@ fn workspace_error(is_form: bool, status: StatusCode, message: &str) -> Response
         .into_response()
 }
 
-async fn reserve_workspace(state: &Dashboard, digest: [u8; 32], payload: WorkspaceRequest) -> HttpResult<Reservation> {
+fn new_workspace(payload: WorkspaceRequest) -> HttpResult<NewWorkspace> {
     let display_name = payload.display_name.trim();
     if display_name.is_empty()
         || display_name.chars().count() > 120
@@ -584,10 +598,7 @@ async fn reserve_workspace(state: &Dashboard, digest: [u8; 32], payload: Workspa
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let slug = db::normalise_slug(&payload.slug).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    let new = NewWorkspace { display_name: display_name.to_owned(), slug, plan: payload.plan, seats: payload.seats };
-    let invite = payload.invite.as_deref().map(|secret| invites::digest(secret).ok_or(StatusCode::FORBIDDEN));
-    let invite = invite.transpose()?;
-    db_result(state.db.run(move |conn| db::reserve_workspace(conn, digest, invite, new)).await)
+    Ok(NewWorkspace { display_name: display_name.to_owned(), slug, plan: payload.plan, seats: payload.seats })
 }
 
 async fn workspace_status(
@@ -642,7 +653,7 @@ async fn dashboard(
             .run(move |conn| {
                 let now = now();
                 let workspaces = db::workspaces(conn, &owner, before, now)?;
-                let invited = db::usable_invite(conn, digest, None, now)?.is_some();
+                let invited = db::usable_invite(conn, digest, InviteSource::Session, now)?.is_some();
                 Ok((workspaces, invited))
             })
             .await,

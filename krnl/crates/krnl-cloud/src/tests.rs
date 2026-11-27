@@ -469,7 +469,7 @@ async fn invite_link_binds_only_a_digest_to_sign_in_and_the_reservation_form() {
     let conn = h.conn();
     let digest: Vec<u8> = conn.query_row("SELECT invite_digest FROM auth_flows", [], |row| row.get(0)).unwrap();
     assert_eq!(digest, invites::digest(&invite).unwrap());
-    let profile = json!({"id": "user_invited", "email": "CaseSensitive@Example.Test", "email_verified": true});
+    let profile = json!({"id": "user_invited", "email": "casesensitive@example.test", "email_verified": true});
     let cookie = h.finish_flow(&flow, "user_invited", profile).await;
     let page = h.dashboard(&cookie).await;
     assert!(page.contains("Reserve a workspace"));
@@ -485,6 +485,25 @@ async fn invite_link_binds_only_a_digest_to_sign_in_and_the_reservation_form() {
     let page = h.dashboard(&cookie).await;
     assert!(page.contains("Invited workspace"));
     assert!(!page.contains("Reserve a workspace"));
+}
+
+#[tokio::test]
+async fn a_previously_issued_mixed_case_invite_matches_the_lowercase_workos_email() {
+    let h = Harness::new();
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    let invite = h.issue(EMAIL);
+    let conn = h.conn();
+    conn.execute(
+        "UPDATE workspace_invites SET email = ?1 WHERE digest = ?2",
+        params!["Shared@example.test", invites::digest(&invite).unwrap()],
+    )
+    .unwrap();
+    let mut payload = solo("Name", "case-insensitive");
+    payload["invite"] = json!(invite);
+    let response = h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), payload)).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(reservation_counts(&conn), (1, 1, 3, 1));
 }
 
 #[tokio::test]
@@ -508,7 +527,7 @@ async fn missing_expired_revoked_used_and_wrong_email_invites_write_no_workspace
     }
     let counts = reservation_counts(&conn);
     assert_eq!(counts, (0, 0, 2, 1));
-    for invite in [None, Some(expired), Some(revoked), Some(used), Some(h.issue("Shared@example.test"))] {
+    for invite in [None, Some(expired), Some(revoked), Some(used), Some(h.issue("other@example.test"))] {
         let mut body = solo("Name", "the-slug");
         if let Some(invite) = invite {
             body["invite"] = json!(invite);
@@ -902,7 +921,7 @@ async fn simultaneous_reservations_across_connections_have_one_winner() {
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let reserve = |db: ControlDb, digest: [u8; 32]| {
         let barrier = barrier.clone();
-        let invite = invites::digest(&h.issue(EMAIL));
+        let invite = InviteSource::Provided(invites::digest(&h.issue(EMAIL)).unwrap());
         async move {
             db.run(move |conn| {
                 barrier.wait();
@@ -981,7 +1000,7 @@ async fn concurrent_reservations_obey_the_hold_cap_and_keep_the_rejected_invite_
     let barrier = Arc::new(std::sync::Barrier::new(4));
     let jobs = (0..4).map(|number| {
         let db = ControlDb::open(&h.db_path, &[2; 32]).unwrap();
-        let invite = invites::digest(&h.issue(EMAIL));
+        let invite = InviteSource::Provided(invites::digest(&h.issue(EMAIL)).unwrap());
         let barrier = barrier.clone();
         async move {
             let workspace = NewWorkspace {
@@ -1034,6 +1053,7 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
     let alice = fixture_digest(&h.signin("user_alice").await);
     let bob = fixture_digest(&h.signin("user_bob").await);
     let at = now();
+    let invite = InviteSource::Provided(invites::digest(&h.issue(EMAIL)).unwrap());
     let race = |first, second| {
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let hit = |digest| {
@@ -1042,7 +1062,7 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
             async move {
                 db.run(move |conn| {
                     barrier.wait();
-                    db::record_workspace_attempt(conn, digest, || at)
+                    db::record_workspace_attempt(conn, digest, invite, || at)
                 })
                 .await
                 .unwrap()
@@ -1060,21 +1080,25 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
     };
     let mut conn = h.conn();
     for _ in 1..db::OWNER_ATTEMPTS {
-        assert!(matches!(db::record_workspace_attempt(&mut conn, alice, || at).unwrap(), WorkspaceAttempt::Allowed));
+        assert!(matches!(
+            db::record_workspace_attempt(&mut conn, alice, invite, || at).unwrap(),
+            WorkspaceAttempt::Allowed
+        ));
     }
     race(alice, alice).await;
     conn.execute("DELETE FROM workspace_attempts", []).unwrap();
     h.signin("user_previous").await;
     for _ in 1..db::GLOBAL_ATTEMPTS {
         conn.execute(
-            "INSERT INTO workspace_attempts SELECT id, ?1 FROM accounts WHERE workos_subject = 'user_previous'",
+            "INSERT INTO workspace_attempts (owner_id, attempted_at, invited)
+             SELECT id, ?1, 1 FROM accounts WHERE workos_subject = 'user_previous'",
             [at],
         )
         .unwrap();
     }
     race(alice, bob).await;
     assert!(matches!(
-        db::record_workspace_attempt(&mut conn, alice, || at + db::ATTEMPT_WINDOW_SECS).unwrap(),
+        db::record_workspace_attempt(&mut conn, alice, invite, || at + db::ATTEMPT_WINDOW_SECS).unwrap(),
         WorkspaceAttempt::Allowed
     ));
     assert_eq!(reservation_counts(&conn), (0, 0, 6, 0));
@@ -1091,6 +1115,26 @@ async fn unsuccessful_workspace_requests_count_towards_the_rate_limit() {
     }
     assert_eq!(reserve().await.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(reservation_counts(&h.conn()), (0, 0, 2, 0));
+}
+
+#[tokio::test]
+async fn uninvited_requests_leave_the_shared_quota_available_to_an_invited_owner() {
+    let h = Harness::new();
+    for number in 0..(db::GLOBAL_ATTEMPTS as u64).div_ceil(db::OWNER_ATTEMPTS as u64) {
+        let cookie = h.signin(&format!("user_uninvited_{number}")).await;
+        let page = h.dashboard(&cookie).await;
+        let reserve =
+            || h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Name", "test")));
+        for _ in 0..db::OWNER_ATTEMPTS {
+            assert_eq!(reserve().await.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(reserve().await.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    let cookie = h.signin("user_invited").await;
+    let page = h.dashboard(&cookie).await;
+    let workspace = create(&h, &cookie, csrf(&page), solo("Invited owner", "invited")).await;
+    assert_eq!(workspace["slug"], "invited");
 }
 
 #[tokio::test]

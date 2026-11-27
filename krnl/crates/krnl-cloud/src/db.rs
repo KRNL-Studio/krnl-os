@@ -13,6 +13,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001-control.sql"),
     include_str!("../migrations/002-workos-session.sql"),
     include_str!("../migrations/003-workspace-invites.sql"),
+    include_str!("../migrations/004-workspace-attempt-quota.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
@@ -349,8 +350,16 @@ pub(crate) enum Reservation {
     HoldLimit,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum InviteSource {
+    Session,
+    Provided([u8; 32]),
+    Unusable,
+}
+
 pub(crate) enum WorkspaceAttempt {
     Allowed,
+    InviteRequired,
     Limited,
     SignedOut,
 }
@@ -358,6 +367,7 @@ pub(crate) enum WorkspaceAttempt {
 pub(crate) fn record_workspace_attempt(
     conn: &mut Connection,
     digest: [u8; 32],
+    invite: InviteSource,
     clock: impl FnOnce() -> i64,
 ) -> Result<WorkspaceAttempt> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -366,41 +376,56 @@ pub(crate) fn record_workspace_attempt(
         return Ok(WorkspaceAttempt::SignedOut);
     };
     tx.execute("DELETE FROM workspace_attempts WHERE attempted_at <= ?1", [now - ATTEMPT_WINDOW_SECS])?;
-    let (global, owner_count): (i64, i64) = tx.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE owner_id = ?1) FROM workspace_attempts",
-        [&owner],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if owner_count >= OWNER_ATTEMPTS || global >= GLOBAL_ATTEMPTS {
+    let owner_count: i64 =
+        tx.query_row("SELECT count(*) FROM workspace_attempts WHERE owner_id = ?1", [&owner], |row| row.get(0))?;
+    if owner_count >= OWNER_ATTEMPTS {
         return Ok(WorkspaceAttempt::Limited);
     }
-    tx.execute("INSERT INTO workspace_attempts (owner_id, attempted_at) VALUES (?1, ?2)", params![owner, now])?;
+    let invited = usable_invite(&tx, digest, invite, now)?.is_some();
+    if invited {
+        let global: i64 =
+            tx.query_row("SELECT count(*) FROM workspace_attempts WHERE invited = 1", [], |row| row.get(0))?;
+        if global >= GLOBAL_ATTEMPTS {
+            return Ok(WorkspaceAttempt::Limited);
+        }
+    }
+    tx.execute(
+        "INSERT INTO workspace_attempts (owner_id, attempted_at, invited) VALUES (?1, ?2, ?3)",
+        params![owner, now, invited],
+    )?;
     tx.commit()?;
-    Ok(WorkspaceAttempt::Allowed)
+    Ok(if invited { WorkspaceAttempt::Allowed } else { WorkspaceAttempt::InviteRequired })
 }
 
 pub(crate) fn usable_invite(
     conn: &Connection,
     session_digest: [u8; 32],
-    invite_digest: Option<[u8; 32]>,
+    invite: InviteSource,
     now: i64,
 ) -> Result<Option<String>> {
-    Ok(conn
+    let invite_digest = match invite {
+        InviteSource::Session => None,
+        InviteSource::Provided(digest) => Some(digest),
+        InviteSource::Unusable => return Ok(None),
+    };
+    let matched: Option<(String, String, String)> = conn
         .query_row(
-            "SELECT i.id FROM dashboard_sessions s
-             JOIN workspace_invites i ON i.digest = coalesce(?2, s.invite_digest) AND i.email = s.verified_email
-             WHERE s.digest = ?1 AND s.expires_at > ?3 AND s.access_until > ?3
+            "SELECT i.id, i.email, s.verified_email FROM dashboard_sessions s
+             JOIN workspace_invites i ON i.digest = coalesce(?2, s.invite_digest)
+             WHERE s.digest = ?1 AND s.expires_at > ?3 AND s.access_until > ?3 AND s.verified_email IS NOT NULL
                  AND i.expires_at > ?3 AND i.revoked_at IS NULL AND i.used_at IS NULL",
             params![session_digest, invite_digest, now],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?)
+        .optional()?;
+    Ok(matched
+        .and_then(|(id, email, verified_email)| (email.to_lowercase() == verified_email.to_lowercase()).then_some(id)))
 }
 
 pub(crate) fn reserve_workspace(
     conn: &mut Connection,
     digest: [u8; 32],
-    invite_digest: Option<[u8; 32]>,
+    invite: InviteSource,
     request: NewWorkspace,
 ) -> Result<Reservation> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -408,7 +433,7 @@ pub(crate) fn reserve_workspace(
     let Some(owner) = session_owner(&tx, digest, now)? else {
         return Ok(Reservation::SignedOut);
     };
-    let Some(invite) = usable_invite(&tx, digest, invite_digest, now)? else {
+    let Some(invite) = usable_invite(&tx, digest, invite, now)? else {
         return Ok(Reservation::InviteRequired);
     };
     tx.execute("DELETE FROM slug_reservations WHERE expires_at <= ?1", [now])?;

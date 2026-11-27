@@ -27,7 +27,7 @@ pub(crate) fn normalise_email(email: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!("{local}@{}", domain.to_ascii_lowercase()))
+    Some(email.to_lowercase())
 }
 
 pub(crate) fn digest(secret: &str) -> Option<[u8; 32]> {
