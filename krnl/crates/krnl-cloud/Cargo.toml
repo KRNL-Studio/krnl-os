@@ -10,15 +10,19 @@ license.workspace = true
 krnl-api.workspace = true
 krnl-store.workspace = true
 anyhow.workspace = true
+async-trait = "0.1"
 axum.workspace = true
 base64.workspace = true
 hex.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 rand.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde.workspace = true
 serde_json.workspace = true
+standardwebhooks = "1.3"
 tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

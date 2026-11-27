@@ -108,3 +108,24 @@ The gateway checks ownership and routing again and passes the WorkOS token to th
 The core sets the workspace's host-only session cookie. WorkOS bearer tokens enter through the
 handoff. The tenant's own session token authorises its browser API calls. When the core asks the
 browser to sign in again, the gateway sends it back to the dashboard.
+
+## Billing in test mode
+
+Set `KRNL_CLOUD_DODO_MODE=test` and supply `BASE_URL`, `API_KEY`, `WEBHOOK_SECRET`,
+`SOLO_PRODUCT_ID` and `TEAM_PRODUCT_ID` with the prefix `KRNL_CLOUD_DODO_TEST_`.
+Test mode accepts Dodo's test API origin or a local double on a loopback address.
+The live adapter reads the same suffixes under `KRNL_CLOUD_DODO_LIVE_` and uses a
+separate database. Leave the mode unset to keep billing disabled.
+
+Register `POST /webhooks/dodo` on the dashboard origin. Use distinct monthly USD
+products with a 14-day free trial and leave “Start the trial without a card” unchecked.
+Keep “Allow Subscription Updates” in the Customer Portal off while seat changes are
+unavailable. Set Dodo's retry and grace period for the launch terms. The local cap is
+seven days. Checkout quotes
+show the recurring amount before tax and estimate the first charge date from the
+day the owner completes checkout.
+
+An interrupted checkout stays on hold while the worker looks for its provider records.
+If Dodo supplies neither a session ID nor a matching subscription and payment,
+an operator must verify the outcome before releasing the hold. The worker queues
+provisioning once and leaves the job for the provisioning step.

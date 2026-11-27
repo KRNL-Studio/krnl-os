@@ -163,9 +163,16 @@ fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn restricted(uri: &Uri) -> bool {
     let private = |path: &str| {
-        ["/api/admin", "/api/internal", "/api/maintenance", "/api/test"]
-            .iter()
-            .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+        let billing_page = path
+            .trim_end_matches('/')
+            .strip_prefix("/workspaces/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, action)| matches!(action, "checkout" | "billing-portal"));
+        billing_page
+            || path.trim_end_matches('/') == "/webhooks/dodo"
+            || ["/api/admin", "/api/internal", "/api/maintenance", "/api/test"]
+                .iter()
+                .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
     };
     let mut normalized = Url::parse("https://workspace.invalid").expect("valid origin");
     normalized.set_path(uri.path());
@@ -195,7 +202,8 @@ struct Target {
 const ROUTABLE: &str = "
     SELECT w.id, w.slug, r.upstream_addr, w.generation
       FROM workspaces w JOIN resources r ON r.workspace_id = w.id
-     WHERE w.access_state = 'active' AND w.slug IS NOT NULL AND r.upstream_addr IS NOT NULL";
+     WHERE w.access_state = 'active' AND w.slug IS NOT NULL AND r.upstream_addr IS NOT NULL
+       AND (w.billing_access_until IS NULL OR w.billing_access_until > unixepoch())";
 
 fn target_row(row: &krnl_store::rusqlite::Row<'_>) -> krnl_store::rusqlite::Result<Option<Target>> {
     let id: String = row.get(0)?;

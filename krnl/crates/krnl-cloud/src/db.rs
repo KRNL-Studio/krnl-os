@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/003-workspace-invites.sql"),
     include_str!("../migrations/004-workspace-attempt-quota.sql"),
     include_str!("../migrations/005-resources.sql"),
+    include_str!("../migrations/006-billing.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
@@ -68,7 +69,7 @@ impl Plan {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Solo => "solo",
             Self::Team => "team",
@@ -86,6 +87,12 @@ pub(crate) struct Workspace {
     pub region: String,
     pub status: String,
     pub reservation_expires_at: Option<i64>,
+    #[serde(skip)]
+    pub checkout_available: bool,
+    #[serde(skip)]
+    pub billing_portal_available: bool,
+    #[serde(skip)]
+    pub billing_provision_pending: bool,
 }
 
 // An expired attempt keeps its ID and audit history. Only a live reservation or an assigned
@@ -94,9 +101,16 @@ const WORKSPACE_VIEW: &str = "
     SELECT w.id, w.display_name, coalesce(w.slug, r.slug), w.plan, w.seats, w.region,
            CASE WHEN w.access_state = 'pending_checkout' AND w.slug IS NULL AND r.slug IS NULL
                 THEN 'reservation_expired' ELSE w.access_state END,
-           r.expires_at
+           r.expires_at,
+           (r.workspace_id IS NOT NULL AND w.access_state = 'pending_checkout'
+             OR w.access_state = 'suspended' AND EXISTS
+                 (SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.current = 1
+                   AND s.state IN ('cancelled', 'expired', 'failed'))),
+           EXISTS (SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.current = 1),
+           (coalesce(w.billing_access_until > ?1, 0) AND w.access_state = 'active' AND w.observed_state = 'unprovisioned')
       FROM workspaces w
-      LEFT JOIN slug_reservations r ON r.workspace_id = w.id AND r.expires_at > ?1
+      LEFT JOIN slug_reservations r ON r.workspace_id = w.id AND (r.expires_at > ?1 OR EXISTS
+           (SELECT 1 FROM checkout_attempts a WHERE a.workspace_id = w.id AND a.state IN ('open', 'bound')))
      WHERE w.owner_id = ?2";
 
 fn workspace_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Workspace> {
@@ -109,6 +123,9 @@ fn workspace_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Workspace> {
         region: row.get(5)?,
         status: row.get(6)?,
         reservation_expires_at: row.get(7)?,
+        checkout_available: row.get(8)?,
+        billing_portal_available: row.get(9)?,
+        billing_provision_pending: row.get(10)?,
     })
 }
 
@@ -141,17 +158,17 @@ impl ControlDb {
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
+    pub(crate) fn with_connection<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self.0.lock().map_err(|_| anyhow::anyhow!("control database lock failed"))?;
+        f(&mut conn)
+    }
+
     pub(crate) async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let conn = self.0.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut conn = conn.lock().map_err(|_| anyhow::anyhow!("control database lock failed"))?;
-            f(&mut conn)
-        })
-        .await
-        .context("control database task failed")?
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.with_connection(f)).await.context("control database task failed")?
     }
 }
 
@@ -437,7 +454,11 @@ pub(crate) fn reserve_workspace(
     let Some(invite) = usable_invite(&tx, digest, invite, now)? else {
         return Ok(Reservation::InviteRequired);
     };
-    tx.execute("DELETE FROM slug_reservations WHERE expires_at <= ?1", [now])?;
+    tx.execute(
+        "DELETE FROM slug_reservations WHERE expires_at <= ?1 AND NOT EXISTS
+             (SELECT 1 FROM checkout_attempts a WHERE a.workspace_id = slug_reservations.workspace_id AND a.state IN ('open', 'bound'))",
+        [now],
+    )?;
     let holds: i64 = tx.query_row(
         "SELECT count(*) FROM workspaces w JOIN slug_reservations r ON r.workspace_id = w.id
           WHERE w.owner_id = ?1 AND w.slug IS NULL",
@@ -491,7 +512,7 @@ pub(crate) fn workspaces(conn: &Connection, owner: &str, before: Option<Uuid>, n
     Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
 }
 
-fn audit(conn: &Connection, actor: &str, workspace: Option<&str>, event: &str, now: i64) -> Result<()> {
+pub(crate) fn audit(conn: &Connection, actor: &str, workspace: Option<&str>, event: &str, now: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO audit (occurred_at, actor_id, workspace_id, event, outcome)
          VALUES (?1, ?2, ?3, ?4, 'succeeded')",

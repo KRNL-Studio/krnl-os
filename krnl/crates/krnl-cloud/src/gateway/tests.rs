@@ -76,7 +76,7 @@ impl Cloud {
         let mut cores = Vec::new();
         let first_upload_bytes = Arc::new(Notify::new());
         for host in [ALPHA, BRAVO] {
-            let mut config = WorkosConfig::new(format!("http://{}/jwks", jwks.address).parse().unwrap(), ISSUER.into());
+            let mut config = WorkosConfig::new(format!("http://{}/jwks", jwks.address).parse().unwrap(), ISSUER);
             // Both cores bind the same subject. A session or handoff must still stay in its workspace.
             config.subject = Some(ALICE.into());
             let store = krnl_store::Store::open(&h._dir.path().join(format!("{host}.db")), &[7; 32]).unwrap();
@@ -195,6 +195,10 @@ async fn hosts_route_only_to_their_own_core_and_reject_inactive_or_forged_names(
     assert_eq!(cloud.gateway.send(forged).await.status(), StatusCode::NOT_FOUND);
     let forged = get_from(ALPHA, "http://bravo.krnlcloud.test/api/config");
     assert_eq!(cloud.gateway.send(forged).await.status(), StatusCode::NOT_FOUND);
+    cloud.h.conn().execute("UPDATE workspaces SET billing_access_until = 1 WHERE id = ?1", [&cloud.alpha_id]).unwrap();
+    let expired = cloud.gateway.send(get_from(ALPHA, "/api/config")).await;
+    assert_eq!(expired.status(), StatusCode::NOT_FOUND);
+    assert!(!expired.headers().contains_key("x-test-core"));
     let direct = cloud.bravo.send(get_from(ALPHA, "/api/config")).await;
     assert_eq!(direct.status(), StatusCode::FORBIDDEN);
 }
@@ -255,6 +259,9 @@ async fn proxy_rebuilds_forwarding_headers_and_blocks_operator_routes() {
         "/api/health?deep=1",
         "/healthz?deep=1",
         "/api/test/jobs",
+        "/webhooks/dodo",
+        "/workspaces/example/checkout",
+        "/workspaces/example/billing-portal",
     ] {
         let response = cloud.gateway.send(admin_request(path)).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
