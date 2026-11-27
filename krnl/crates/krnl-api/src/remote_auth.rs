@@ -158,6 +158,19 @@ impl std::fmt::Debug for AuthKitConfig {
 }
 
 impl AuthKitConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=128).contains(&self.client_id.len())
+                && self.client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "--workos-client-id is not a WorkOS client id"
+        );
+        ensure!(
+            !self.api_key.trim().is_empty() && self.api_key.trim() == self.api_key,
+            "--workos-client-id needs KRNL_WORKOS_API_KEY, the WorkOS API key"
+        );
+        Ok(())
+    }
+
     /// WorkOS's key set for this client, and the issuer its access tokens name, as WorkOS publishes
     /// them (https://workos.com/docs/reference/authkit/session-tokens): the defaults when no
     /// `--jwks-url` or `--issuer` is given.
@@ -328,15 +341,7 @@ impl RemoteAuth {
         ensure!(config.max_stale >= KEYS_LIVE_FOR, "the JWKS max-stale time must be at least an hour");
         let authkit = match &config.authkit {
             Some(kit) => {
-                ensure!(
-                    (1..=128).contains(&kit.client_id.len())
-                        && kit.client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                    "--workos-client-id is not a WorkOS client id"
-                );
-                ensure!(
-                    !kit.api_key.trim().is_empty() && kit.api_key.trim() == kit.api_key,
-                    "--workos-client-id needs KRNL_WORKOS_API_KEY, the WorkOS API key"
-                );
+                kit.validate()?;
                 Some(authkit::AuthKit::new(kit.clone()))
             }
             None => None,
@@ -344,7 +349,7 @@ impl RemoteAuth {
         Ok(RemoteAuth {
             mode: AuthMode::Workos,
             tokens: Vec::new(),
-            workos: Some(Workos { config, keys: RwLock::new(Jwks::default()), refresh: tokio::sync::Mutex::new(()) }),
+            workos: Some(Workos::new(config)),
             admin_token: admin_token_hash(admin_token)?,
             sessions: Default::default(),
             authkit,
@@ -493,6 +498,8 @@ struct Workos {
     keys: RwLock<Jwks>,
     /// One fetch at a time.
     refresh: tokio::sync::Mutex<()>,
+    #[cfg(feature = "workos-testkit")]
+    fixture_jwks: Option<Vec<u8>>,
 }
 
 /// The keys of a JWKS document this core can use: RSA keys for RS256 and P-256 keys for ES256, each
@@ -529,7 +536,21 @@ fn parse_jwks(body: &[u8]) -> Result<HashMap<String, Key>> {
 }
 
 impl Workos {
+    fn new(config: WorkosConfig) -> Self {
+        Self {
+            config,
+            keys: RwLock::new(Jwks::default()),
+            refresh: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "workos-testkit")]
+            fixture_jwks: None,
+        }
+    }
+
     async fn fetch(&self) -> Result<HashMap<String, Key>> {
+        #[cfg(feature = "workos-testkit")]
+        if let Some(jwks) = &self.fixture_jwks {
+            return parse_jwks(jwks);
+        }
         let url = self.config.jwks_url.clone();
         let response = tokio::time::timeout(Duration::from_secs(10), async {
             let headers = vec![("accept".to_owned(), "application/json".to_owned())];
@@ -614,6 +635,10 @@ impl Workos {
     }
 
     async fn verify(&self, token: &str) -> Result<Verified> {
+        self.verify_with_claims(token).await.map(|(identity, _)| identity)
+    }
+
+    async fn verify_with_claims(&self, token: &str) -> Result<(Verified, Value)> {
         let mut parts = token.split('.');
         let (Some(head), Some(body), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
             bail!("not a JWT");
@@ -639,7 +664,8 @@ impl Workos {
             _ => bail!("alg {alg:?} does not fit key {kid:?}"),
         }
         let claims: Value = serde_json::from_slice(&decode(body)?)?;
-        self.check_claims(&claims, jiff::Timestamp::now().as_second() as f64)
+        let verified = self.check_claims(&claims, jiff::Timestamp::now().as_second() as f64)?;
+        Ok((verified, claims))
     }
 
     fn check_claims(&self, claims: &Value, now: f64) -> Result<Verified> {
@@ -744,6 +770,10 @@ pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: N
 }
 
 pub(crate) mod authkit;
+pub mod browser;
+#[cfg(feature = "workos-testkit")]
+pub use authkit::{Answer, WorkosApi};
+pub use authkit::{DashboardAuth, DashboardAuthError, DashboardIdentity, CALLBACK};
 pub(crate) mod session;
 pub use session::parse_allowed_origin;
 

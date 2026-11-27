@@ -61,6 +61,8 @@ nix = { version = "=0.31.3", default-features = false, features = ["time", "fs"]
 # Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).
 # Off by default; krnl-desktop refuses to compile with it.
 test-identities = []
+# In-process AuthKit and JWKS fixtures for krnl-cloud tests.
+workos-testkit = []
 
 [dev-dependencies]
 ctor = { version = "1.0.13", default-features = false }

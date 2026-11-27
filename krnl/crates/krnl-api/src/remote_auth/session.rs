@@ -57,14 +57,13 @@ use anyhow::Context as _;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use hmac::{Hmac, Mac};
 use krnl_store::rusqlite::{params, Connection, OptionalExtension};
 use krnl_store::Store;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+use super::browser::{cookie, cookies, http_only_cookie, mac, random_key, random_token, request_origin_allowed};
 
 use super::Verified;
 use crate::{json_answer, App};
@@ -153,40 +152,6 @@ fn now() -> u64 {
 
 fn hash(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
-}
-
-fn mac(key: &[u8; 32], message: &str) -> String {
-    let mut m = Hmac::<Sha256>::new_from_slice(key).expect("any key length");
-    m.update(message.as_bytes());
-    URL_SAFE_NO_PAD.encode(m.finalize().into_bytes())
-}
-
-fn random_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
-    key
-}
-
-/// Every value of cookie `name` in a request's `Cookie` headers.
-fn cookies<'h>(headers: &'h HeaderMap, name: &str) -> Vec<&'h str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(n, _)| *n == name)
-        .map(|(_, v)| v.trim())
-        .collect()
-}
-
-/// The value of cookie `name` in a request's `Cookie` headers, when it is there exactly once: a cookie
-/// sent twice (one of them planted by another host) names no session.
-pub(crate) fn cookie<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
-    match cookies(headers, name).as_slice() {
-        [one] => Some(one),
-        _ => None,
-    }
 }
 
 /// Whether this core is reached over plain http on this machine, as its public origin says: local
@@ -362,7 +327,7 @@ impl Sessions {
             None => Some(verified.expires_at.map_or(now + SESSION_SECONDS, |e| e.min(now + SESSION_SECONDS))),
         };
         let session = Live { verified, seen: now, ends, workos };
-        let id = URL_SAFE_NO_PAD.encode(random_key());
+        let id = random_token();
         let id_hash = hash(&id);
         let dropped: Vec<[u8; 32]> = {
             let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -533,15 +498,11 @@ impl Sessions {
 /// Whether a browser says this request came from this core's own pages: `Sec-Fetch-Site` same-origin
 /// (or `none`, typed by the person), and an `Origin`, if any, naming this host or the public origin.
 fn same_origin(app: &App, headers: &HeaderMap) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if !matches!(site, "same-origin" | "none") {
-            return false;
-        }
-    }
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else { return true };
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let public = app.public_origin.get().map(|o| o.origin().ascii_serialization());
-    origin == format!("https://{host}") || origin == format!("http://{host}") || public.as_deref() == Some(origin)
+    request_origin_allowed(headers, |origin| {
+        origin == format!("https://{host}") || origin == format!("http://{host}") || public.as_deref() == Some(origin)
+    })
 }
 
 /// The dashboard origin `--workos-allowed-origin` names, if any: the one other origin `/auth/session`
@@ -608,8 +569,7 @@ fn session_cookies(app: &App, id: &str, expires: u64) -> [HeaderValue; 2] {
     let age = expires.saturating_sub(now());
     let (name, attrs) = (cookie_name(app), cookie_attrs(app));
     [
-        HeaderValue::from_str(&format!("{name}={id}; {attrs}; HttpOnly; Max-Age={age}"))
-            .expect("a session cookie is ASCII"),
+        http_only_cookie(name, id, attrs, age),
         HeaderValue::from_str(&format!("{HINT}=1; {attrs}; Max-Age={age}")).expect("the hint cookie is ASCII"),
     ]
 }
@@ -617,7 +577,7 @@ fn session_cookies(app: &App, id: &str, expires: u64) -> [HeaderValue; 2] {
 fn cleared_cookies(app: &App) -> [HeaderValue; 2] {
     let (name, attrs) = (cookie_name(app), cookie_attrs(app));
     [
-        HeaderValue::from_str(&format!("{name}=; {attrs}; HttpOnly; Max-Age=0")).expect("ASCII"),
+        http_only_cookie(name, "", attrs, 0),
         HeaderValue::from_str(&format!("{HINT}=; {attrs}; Max-Age=0")).expect("ASCII"),
     ]
 }
@@ -966,7 +926,7 @@ pub(crate) async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) ->
         None
     });
     let body = match sid {
-        Some(sid) => json!({ "user": null, "logoutUrl": super::authkit::logout_url(&sid) }),
+        Some(sid) => json!({ "user": null, "logoutUrl": super::authkit::logout_url(&sid, None) }),
         None => json!({ "user": null }),
     };
     with_cookies(json_answer(StatusCode::OK, body), cleared_cookies(&app))
