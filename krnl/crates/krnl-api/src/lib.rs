@@ -1232,6 +1232,14 @@ mod tests {
     use super::*;
     use krnl_store::test_support::{test_dir, TempDir};
 
+    ctor::declarative::ctor! {
+        #[ctor(unsafe)]
+        fn configure_sqlite_for_unit_tests() {
+            // SAFETY: This runs in the unit test executable before the test harness.
+            unsafe { krnl_store::test_support::disable_sqlite_memory_accounting() };
+        }
+    }
+
     fn app(name: &str) -> (TempDir, App) {
         let dir = test_dir(&format!("krnl-caller-{name}-"));
         let store = Store::open_for_test(&dir.path().join("krnl.db"), &[3u8; 32]).unwrap();

@@ -2037,8 +2037,9 @@ pub(crate) mod tests {
                 Ok(())
             })
             .unwrap();
-        drop(store);
-        let store = krnl_store::Store::open(&path, &[9; 32]).unwrap();
+        // Reopen the SQLite connections while retaining the workspace lock.
+        let lock = store.into_lock();
+        let store = krnl_store::Store::open_locked(lock, &path, &[9; 32]).unwrap();
         let app = App::new(store, crate::functions::world::person("rohit"), None);
         app.store
             .write(|w| {
