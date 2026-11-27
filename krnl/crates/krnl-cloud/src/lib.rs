@@ -4,6 +4,7 @@ mod db;
 mod gateway;
 mod invites;
 pub mod policy;
+pub mod providers;
 
 use std::collections::HashMap;
 use std::env;
