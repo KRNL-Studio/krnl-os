@@ -1,4 +1,5 @@
 import re
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -164,6 +165,8 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn("schedule", workflow["on"])
         self.assertIn("github.event_name == 'schedule'", jobs["sync-tests"]["if"])
         self.assertIn("needs.core-checks.outputs.sync == 'true'", jobs["sync-tests"]["if"])
+        self.assertEqual(jobs["sync-tests"]["runs-on"][-1], "krnl-2204")
+        self.assertEqual(jobs["core-tests"]["runs-on"][-1], "krnl-2604")
         for job in ("core-checks", "core-tests"):
             self.assertIn("github.event_name != 'schedule'", jobs[job]["if"])
             command = next(step["run"] for step in jobs[job]["steps"] if "--workspace" in step.get("run", ""))
@@ -218,7 +221,7 @@ class WorkflowScopeTests(unittest.TestCase):
     def test_hub_app_and_legacy_use_their_own_runners(self):
         jobs = read_workflow(HUB)["jobs"]
         self.assertEqual(jobs["changes"]["runs-on"][-1], "krnl-linux")
-        for suite, runner in (("app", "krnl-linux"), ("legacy", "krnl-2604")):
+        for suite, runner in (("app", "krnl-linux"), ("legacy", "krnl-2404")):
             with self.subTest(suite=suite):
                 job = jobs[f"test-{suite}"]
                 self.assertEqual(job["runs-on"][-1], runner)
@@ -227,6 +230,62 @@ class WorkflowScopeTests(unittest.TestCase):
                 self.assertTrue(any(f"--project={suite}" in command for command in commands))
                 self.assertEqual(any("postgres.sh start" in command for command in commands), suite == "legacy")
         self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
+
+    def test_side_by_side_scope_covers_both_backends_and_parity_gate(self):
+        workflow = read_workflow("side-by-side")
+        self.assertIn("schedule", workflow["on"])
+        self.assertIn("workflow_dispatch", workflow["on"])
+        paths = workflow["on"]["pull_request"]["paths"]
+        for path in (
+            "krnl/crates/krnl-api/src/lib.rs",
+            "krnl/crates/krnl-store/src/lib.rs",
+            "krnl/crates/krnl-import/src/lib.rs",
+            "krnl/Cargo.lock",
+            "krnl/tools/side-by-side/gate/known.json",
+            "hub/convex/issues.ts",
+            "hub/server/handler.ts",
+            "hub/shared/databaseFormHtml.ts",
+            "hub/src/pages/legal/privacy.md",
+            "hub/vite.verify.config.ts",
+            "packages/devmode/src/pass.ts",
+            ".claude/skills/verify/atlas-verify.mjs",
+            ".github/ci/postgres.sh",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(matches_paths(path, paths))
+        for path in ("README.md", "krnl/crates/krnl-desktop/src/main.rs", "hub/convex/issues.test.ts"):
+            with self.subTest(path=path):
+                self.assertFalse(matches_paths(path, paths))
+
+    def test_side_by_side_only_repeats_the_snapshot_test_with_the_health_request(self):
+        ci = WORKFLOWS.parent / "ci"
+        selector = runpy.run_path(str(ci / "side-by-side-tests.py"))
+        chosen = selector["chosen"]
+        health = selector["SNAPSHOT_HEALTH_TEST"]
+        sibling = "snapshot::tests::a_fenced_core_reads_no_body_from_a_caller_who_is_not_signed_in"
+        source = WORKFLOWS.parents[1] / "krnl/crates/krnl-api/src/snapshot/tests.rs"
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            chosen.__globals__["CRATE"] = crate
+            fixture = crate / "snapshot/tests.rs"
+            fixture.parent.mkdir()
+            fixture.write_text(source.read_text())
+            self.assertEqual(chosen([health, sibling]), [health])
+            with fixture.open("a") as file:
+                file.write("\n// Also uses x-krnl-person\n")
+            self.assertEqual(chosen([health, sibling]), [health, sibling])
+
+    def test_libraries_with_doctests_leave_rustdoc_enabled(self):
+        crates = WORKFLOWS.parents[1] / "krnl/crates"
+        example = re.compile(r"^\s*(?://[/!](?:\s*(?:```|~~~)| {5}\S)|/[*!][*!]|#\s*!?\[\s*doc\s*=)", re.M)
+        for manifest in crates.glob("*/Cargo.toml"):
+            if not re.search(r"(?m)^doctest\s*=\s*false\b", manifest.read_text()):
+                continue
+            src = manifest.parent / "src"
+            for source in src.rglob("*.rs"):
+                if source == src / "main.rs" or source.is_relative_to(src / "bin"):
+                    continue
+                self.assertIsNone(example.search(source.read_text()), f"Check doctest = false in {manifest}: {source}")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ const passedJobs = [...splitJobs, 'desktop shell (clippy)', 'mac (build, test)',
   name, status: 'completed', conclusion: 'success', started_at: at, completed_at: at,
 }));
 
-function runGate(t, jobs) {
+function runGate(t, jobs, extraRuns = []) {
   const bin = mkdtempSync(join(tmpdir(), 'krnl-gates-'));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
@@ -32,7 +32,7 @@ process.stdout.write(responses[command]);
     } } } }),
     'api --paginate': 'modified\t.github/workflows/krnl-ci.yml\n',
     [`api repos/${repo}/actions/runs?head_sha=${head}&per_page=100`]: JSON.stringify({
-      workflow_runs: [{ name: 'Core CI', id: 1, created_at: at, run_attempt: 1 }],
+      workflow_runs: [{ name: 'Core CI', id: 1, created_at: at, run_attempt: 1 }, ...extraRuns],
     }),
     [`api repos/${repo}/actions/runs/1/jobs?per_page=100`]: JSON.stringify({ jobs }),
   };
@@ -47,6 +47,13 @@ process.stdout.write(responses[command]);
 
 test('G0 accepts a completed Core CI run with both split jobs', (t) => {
   const { exit, build } = runGate(t, passedJobs);
+  assert.equal(build.status, 'yes', build.lines.join('\n'));
+  assert.equal(exit, 0);
+});
+
+test('G0 uses the normal Core CI result when a newer run is a linker trial', (t) => {
+  const trial = { name: 'Core CI', display_title: 'Core CI mold trial', id: 2, created_at: '2026-11-26T01:00:00Z' };
+  const { exit, build } = runGate(t, passedJobs, [trial]);
   assert.equal(build.status, 'yes', build.lines.join('\n'));
   assert.equal(exit, 0);
 });
