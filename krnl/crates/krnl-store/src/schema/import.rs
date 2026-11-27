@@ -204,6 +204,10 @@ mod tests {
              and {} = 'f')",
             kept_field("storageId")
         ));
-        assert!(claimed.contains("USING INDEX importedRows_by_storageId"), "{claimed}");
+        assert!(
+            claimed.contains("USING INDEX importedRows_by_storageId (")
+                || claimed.contains("USING COVERING INDEX importedRows_by_storageId ("),
+            "{claimed}"
+        );
     }
 }

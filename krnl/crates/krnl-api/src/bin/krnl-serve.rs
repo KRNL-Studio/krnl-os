@@ -463,7 +463,8 @@ fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Con
             let key = database_key(args, true)?;
             let client = S3Client::new(config.clone());
             let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options, hosted)?;
-            tracing::info!("restored {} onto {} before starting", info.object, db.display());
+            tracing::info!(backup_format = info.format, backup_bytes = info.bytes, database_bytes = ?info.database_bytes,
+                "restored {} onto {} before starting", info.object, db.display());
             return Ok((store, key));
         }
         tracing::info!("--restore: {} has data already, so nothing was restored", db.display());

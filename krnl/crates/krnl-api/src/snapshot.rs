@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use krnl_core::Table;
-use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension, Statement};
 use krnl_store::{sign_in, DbLock, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -83,7 +83,7 @@ pub const DEFAULT_MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const FETCH_BYTES: u64 = 8 * 1024 * 1024;
 // Bound the maintenance connection's page cache. SQLCipher may write other temporary data in
 // plaintext with temp_store = FILE, so keep temporary storage in memory.
-const MAINTENANCE_PRAGMAS: &str = "pragma main.cache_size = -8192; pragma temp_store = memory;";
+pub(crate) const MAINTENANCE_PRAGMAS: &str = "pragma main.cache_size = -8192; pragma temp_store = memory;";
 
 /// What an export or import made.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -164,10 +164,10 @@ impl Default for ImportOptions<'_> {
 
 pub(crate) fn open_keyed(path: &Path, key: &[u8; 32], flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))?;
+    conn.execute_batch("pragma busy_timeout = 10000;")?;
     conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
     conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0))
         .with_context(|| format!("the key does not open {}", path.display()))?;
-    conn.execute_batch("pragma busy_timeout = 10000;")?;
     Ok(conn)
 }
 
@@ -416,16 +416,22 @@ fn rekey(path: &Path, from: &[u8; 32], to: &[u8; 32]) -> Result<()> {
 
 /// A consistent copy of the database at `db` into `into`, an empty file. The core may be serving `db`.
 pub(crate) fn vacuum_into(db: &Path, key: &[u8; 32], into: &Path) -> Result<()> {
-    let resolved = krnl_keys::real_path(db)?;
-    let _copy_lock = copy_lock(&resolved, false)?;
-    check_interrupted(db)?;
-    check_interrupted(&resolved)?;
-    krnl_store::require_single_database_link(&resolved)?;
+    let (resolved, _copy_lock) = lock_copy_source(db)?;
     let conn = open_keyed(&resolved, key, read_write())?;
     conn.execute_batch(MAINTENANCE_PRAGMAS)?;
     let target = into.to_str().context("the snapshot path is not UTF-8")?;
     conn.execute("vacuum into ?1", [target]).context("VACUUM INTO")?;
     Ok(())
+}
+
+/// Resolve and guard a live database for a local copy.
+pub(crate) fn lock_copy_source(db: &Path) -> Result<(PathBuf, CopyLock)> {
+    let resolved = krnl_keys::real_path(db)?;
+    let guard = copy_lock(&resolved, false)?;
+    check_interrupted(db)?;
+    check_interrupted(&resolved)?;
+    krnl_store::require_single_database_link(&resolved)?;
+    Ok((resolved, guard))
 }
 
 pub(crate) struct CopyLock {
@@ -942,12 +948,48 @@ fn stage(input: &Path, staged: &Path, max_bytes: u64) -> Result<(u32, Option<Man
 /// What `verify_carried` checked: how many keys' bytes and how many bytes, and each key's digest.
 type Digests = std::collections::HashMap<String, (u64, [u8; 32])>;
 
-/// Checks every stored file listed in `_snapshotBlobs` is whole in `fileChunks`, then drops the list. A
-/// bundle must have the list; a bare database has none, and its chunks are read for their digests.
-fn verify_carried(conn: &Connection, format: u32) -> Result<(u64, u64, Digests)> {
+/// Read the chunks at the same fixed stride as `storage::read_range`.
+fn digest_file_chunks(chunks: &mut Statement<'_>, key: &str) -> Result<Option<(u64, [u8; 32])>> {
+    let mut rows = chunks.query([key])?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut expected_n = 0i64;
+    let mut last_width = None;
+    while let Some(row) = rows.next()? {
+        let n: i64 = row.get(0)?;
+        ensure!(n == expected_n, "a stored file is missing a part");
+        ensure!(
+            last_width.is_none_or(|w| w == ATTACHMENT_CHUNK_BYTES),
+            "a stored file has a part of another width than a download reads"
+        );
+        let part = row.get_ref(1)?.as_blob()?;
+        ensure!(part.len() <= ATTACHMENT_CHUNK_BYTES, "a stored file has a part wider than a download reads");
+        last_width = Some(part.len());
+        size += part.len() as u64;
+        hash.update(part);
+        expected_n += 1;
+    }
+    Ok((expected_n > 0).then(|| (size, hash.finalize().into())))
+}
+
+/// Checks every stored file listed in `_snapshotBlobs` is whole in `fileChunks`. A
+/// bundle must have the list. A bare database checks chunks for completed storage rows.
+fn verify_carried(conn: &Connection, format: u32, files: &[StoredFile]) -> Result<(u64, u64, Digests)> {
     if !table_exists(conn, "_snapshotBlobs")? {
         ensure!(format == 1, "the snapshot's database has no list of its stored files");
-        return Ok((0, 0, chunk_digests(conn)?));
+        let mut digests = Digests::new();
+        if table_exists(conn, "fileChunks")? {
+            let mut chunks = conn.prepare("select n, bytes from fileChunks where id = ?1 order by n")?;
+            for key in files.iter().filter_map(|file| file.key.as_deref()) {
+                if digests.contains_key(key) {
+                    continue;
+                }
+                if let Some(digest) = digest_file_chunks(&mut chunks, key)? {
+                    digests.insert(key.to_owned(), digest);
+                }
+            }
+        }
+        return Ok((0, 0, digests));
     }
     let listed: Vec<(String, i64, String)> = {
         let mut stmt = conn.prepare("select key, size, sha256 from _snapshotBlobs order by key")?;
@@ -964,41 +1006,16 @@ fn verify_carried(conn: &Connection, format: u32) -> Result<(u64, u64, Digests)>
     let (mut count, mut total) = (0u64, 0u64);
     let mut digests = Digests::new();
     for (file, size, sha256) in listed {
-        let mut hash = Sha256::new();
-        let mut seen = 0u64;
-        let mut expected_n = 0i64;
-        // Every part but the last is exactly `ATTACHMENT_CHUNK_BYTES`, as a download reads them
-        // (storage.rs `read_range` finds a byte's part by dividing by that width); the last is no wider.
-        let mut last_width: Option<usize> = None;
-        let mut rows = chunks.query([&file])?;
-        while let Some(row) = rows.next()? {
-            let n: i64 = row.get(0)?;
-            ensure!(n == expected_n, "a stored file in the snapshot is missing a part");
-            ensure!(
-                last_width.is_none_or(|w| w == ATTACHMENT_CHUNK_BYTES),
-                "a stored file in the snapshot has a part of another width than a download reads"
-            );
-            let part: Vec<u8> = row.get(1)?;
-            last_width = Some(part.len());
-            seen += part.len() as u64;
-            hash.update(&part);
-            expected_n += 1;
-        }
+        let (seen, got) =
+            digest_file_chunks(&mut chunks, &file)?.context("a stored file in the snapshot has no parts")?;
         ensure!(
-            last_width.is_none_or(|w| w <= ATTACHMENT_CHUNK_BYTES),
-            "a stored file in the snapshot has a part wider than a download reads"
-        );
-        let got: [u8; 32] = hash.finalize().into();
-        ensure!(
-            expected_n > 0 && seen as i64 == size && hex::encode(got) == sha256,
+            i64::try_from(seen)? == size && hex::encode(got) == sha256,
             "a stored file in the snapshot does not match its listed size and hash"
         );
         digests.insert(file, (seen, got));
         count += 1;
         total += seen;
     }
-    drop(chunks);
-    conn.execute_batch("drop table _snapshotBlobs")?;
     Ok((count, total, digests))
 }
 
@@ -1009,13 +1026,10 @@ pub(crate) enum Pointers<'a> {
     Within(&'a S3Client),
 }
 
-/// Checks the object pointers a restored database holds are ones it may hold (`allowed`); a backup's
-/// offloaded files are looked up in the bucket, each at the size recorded. Returns those files' keys and
-/// sizes.
-fn check_pointers(conn: &Connection, allowed: &Pointers) -> Result<std::collections::HashMap<String, u64>> {
-    let mut remote = std::collections::HashMap::new();
+/// Checks that every live pointer and pending deletion is scoped to this workspace.
+fn check_pointers(conn: &Connection, allowed: &Pointers) -> Result<()> {
     if !table_exists(conn, "blobObjects")? {
-        return Ok(remote);
+        return Ok(());
     }
     let sql = if table_exists(conn, "blobDeletes")? {
         "select bucket, object from blobObjects union select bucket, object from blobDeletes"
@@ -1038,34 +1052,72 @@ fn check_pointers(conn: &Connection, allowed: &Pointers) -> Result<std::collecti
                 ensure!(bucket == &client.config.bucket, "the backup names objects in another bucket");
                 client.check_key(object)?;
             }
-            // Every object a stored file's bytes are in must be in the bucket, whole: a backup whose
-            // objects went is not restored.
-            let offloaded: Vec<(String, String, i64)> = {
+        }
+    }
+    Ok(())
+}
+
+pub(crate) type AttachmentChecks = std::collections::BTreeMap<String, u64>;
+
+fn record_attachment(checks: &mut AttachmentChecks, object: String, size: u64) -> Result<()> {
+    let expected = checks.entry(object).or_insert(size);
+    ensure!(*expected == size, "two stored files record different sizes for the same object");
+    Ok(())
+}
+
+pub(crate) fn check_attachment(client: &S3Client, object: &str, size: u64) -> Result<()> {
+    let found = client
+        .head(object)?
+        .with_context(|| format!("the backup names object {object:?} the bucket no longer holds"))?;
+    ensure!(
+        found == size,
+        "the backup names object {object:?} the bucket holds at another size ({found}, expected {size})"
+    );
+    Ok(())
+}
+
+fn attachments(conn: &Connection, format: u32, pointers: &Pointers) -> Result<(u64, u64, AttachmentChecks)> {
+    check_pointers(conn, pointers)?;
+    let mut remote = std::collections::HashMap::new();
+    let mut checks = AttachmentChecks::new();
+    let mut files = stored_files(conn)?;
+    match pointers {
+        Pointers::None => {
+            let legacy = files.iter().filter(|f| f.legacy).count();
+            ensure!(
+                legacy == 0,
+                "this snapshot has {legacy} stored files that still point into a hosted backend's bucket; export it again with this build, which carries their bytes"
+            );
+        }
+        // A backup of this host: a legacy row is restored only bound to this bucket, its object there.
+        Pointers::Within(client) => {
+            if table_exists(conn, "blobObjects")? {
                 let mut stmt = conn.prepare("select key, object, size from blobObjects order by key")?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                rows.collect::<krnl_store::rusqlite::Result<_>>()?
-            };
-            let mut sizes: std::collections::HashMap<String, Option<u64>> = std::collections::HashMap::new();
-            for (key, object, size) in offloaded {
-                let size = u64::try_from(size).context("an offloaded file's size is negative")?;
-                let found = match sizes.get(&object) {
-                    Some(found) => *found,
-                    None => {
-                        let found = client.head(&object)?;
-                        sizes.insert(object.clone(), found);
-                        found
-                    }
-                };
-                ensure!(
-                    found == Some(size),
-                    "the backup names an object the bucket {}: it cannot be restored whole",
-                    if found.is_none() { "no longer holds".to_owned() } else { format!("holds at another size ({found:?})") }
-                );
-                remote.insert(key, size);
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let size = u64::try_from(row.get::<_, i64>(2)?).context("an offloaded file's size is negative")?;
+                    record_attachment(&mut checks, row.get(1)?, size)?;
+                    remote.insert(row.get(0)?, size);
+                }
+            }
+            for file in files.iter_mut().filter(|f| f.legacy) {
+                let key = file.key.clone().with_context(|| format!("stored file {} names no bytes", file.id))?;
+                let object = client.legacy_object(file.bucket.as_deref(), &key)?;
+                record_attachment(&mut checks, object, file.size)?;
+                remote.insert(key, file.size);
+                file.legacy = false;
             }
         }
     }
-    Ok(remote)
+    let (count, total, digests) = verify_carried(conn, format, &files)?;
+    check_inventory(&files, &digests, &remote).context("the snapshot is missing a stored file's bytes")?;
+    Ok((count, total, checks))
+}
+
+/// Check local attachments and capture remote references from the snapshot about to be copied.
+pub(crate) fn backup_attachments(conn: &Connection, client: &S3Client) -> Result<AttachmentChecks> {
+    let (_, _, checks) = attachments(conn, 1, &Pointers::Within(client))?;
+    Ok(checks)
 }
 
 /// Make `staged` (encrypted with `key`) ready to install: its stored files checked, no foreign object
@@ -1079,46 +1131,24 @@ fn prepare(
     rebind: Option<&Rebind>,
     defer_backfill: bool,
 ) -> Result<(u64, u64, Option<Rebound>)> {
-    let carried = {
+    let (count, bytes, checks) = {
         let conn = open_keyed(staged, key, read_write()).context("the staged database does not open with this key")?;
         conn.execute_batch(MAINTENANCE_PRAGMAS)?;
-        let mut remote = check_pointers(&conn, pointers)?;
-        let mut files = stored_files(&conn)?;
-        match pointers {
-            Pointers::None => {
-                let legacy = files.iter().filter(|f| f.legacy).count();
-                ensure!(
-                    legacy == 0,
-                    "this snapshot has {legacy} stored files that still point into a hosted backend's bucket; export it again with this build, which carries their bytes"
-                );
-            }
-            // A backup of this host: a legacy row is restored only bound to this bucket, its object there.
-            Pointers::Within(client) => {
-                for file in files.iter_mut().filter(|f| f.legacy) {
-                    let key = file.key.clone().with_context(|| format!("stored file {} names no bytes", file.id))?;
-                    let object = client.legacy_object(file.bucket.as_deref(), &key)?;
-                    let found = client.head(&object)?;
-                    ensure!(
-                        found == Some(file.size),
-                        "the backup's legacy stored file {} is not in the bucket whole",
-                        file.id
-                    );
-                    remote.insert(key, file.size);
-                    file.legacy = false;
-                }
-            }
-        }
-        let (count, total, digests) = verify_carried(&conn, format)?;
-        check_inventory(&files, &digests, &remote).context("the snapshot is missing a stored file's bytes")?;
-        let carried = (count, total);
+        let (count, bytes, checks) = attachments(&conn, format, pointers)?;
+        conn.execute_batch("drop table if exists _snapshotBlobs")?;
         if matches!(pointers, Pointers::None) {
             conn.execute_batch(
                 "drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
                  drop table if exists browserSessions; drop table if exists browserSessionKey;",
             )?;
         }
-        carried
+        (count, bytes, checks)
     };
+    if let Pointers::Within(client) = pointers {
+        for (object, size) in checks {
+            check_attachment(client, &object, size)?;
+        }
+    }
     let rebound = {
         let store = if defer_backfill {
             Store::open_for_serving(DbLock::take(staged)?, staged, key, true)
@@ -1133,7 +1163,7 @@ fn prepare(
     remove_if_there(&sibling(staged, ".krnl-lock"))?;
     single_file(staged, key)?;
     check_database(staged, key)?;
-    Ok((carried.0, carried.1, rebound))
+    Ok((count, bytes, rebound))
 }
 
 /// Make a downloaded backup (backup.rs) ready to install: as `prepare`, its object pointers allowed only

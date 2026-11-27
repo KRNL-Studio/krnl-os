@@ -89,7 +89,7 @@
 # A restore, with the core stopped: of the newest verified backup that passes every check (a newer one
 # damaged, or naming an object the bucket no longer holds, is passed over and said), or of the one
 # --backup-key (KRNL_BACKUP_KEY) names from `krnl-serve backup list`. --max-import-bytes bounds the
-# download, and the disk must have room for twice the backup.
+# object and database sizes. Leave room for the compressed spool and twice the database.
 #   docker run --rm -v krnl-data:/data -e KRNL_DB_KEY_HEX=... -e KRNL_BLOB_BACKEND=s3 -e KRNL_S3_... \
 #     krnl-serve krnl-serve backup restore --db /data/krnl.db --force [--backup-key <prefix>/backups/...]
 # An import or restore that replaces a database is atomic: a crash part way leaves /data/krnl.db.importing,

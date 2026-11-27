@@ -1,0 +1,3 @@
+[env]
+# Hosted backups stream through SQLite's pager, with SQLCipher active on both disk databases.
+LIBSQLITE3_FLAGS = { value = "SQLITE_ENABLE_DBPAGE_VTAB", force = true }
