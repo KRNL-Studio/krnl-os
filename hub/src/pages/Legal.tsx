@@ -1,5 +1,4 @@
-// Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16). The text is in ./legal/*.md. A fact still to come from Rohit
-// is written [confirm: …] and shown highlighted, and every page says it is a draft until the pages go live.
+// Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16). The text is in ./legal/*.md.
 import type { ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -18,11 +17,7 @@ import { withoutFrontMatter } from './legal/frontMatter';
 
 const TEXT: Record<LegalSlug, string> = { privacy, terms, refunds, dpa, security, pricing, contact };
 
-/** "[confirm: …]" becomes a link to #confirm, which renders as a highlight rather than a link. */
-const marked = (md: string) => md.replace(/\[confirm: ([^\]]+)\]/g, '[confirm: $1](#confirm)');
-
 function Anchor({ href, children }: { href?: string; children?: ReactNode }) {
-  if (href === '#confirm') return <mark className="rounded bg-warning-bg px-1 text-warning-fg">{children}</mark>;
   if (href?.startsWith('/'))
     return (
       <Link to={href} className="underline underline-offset-2">
@@ -48,7 +43,7 @@ export function LegalPage({ slug }: { slug: LegalSlug }) {
       <main className="mx-auto max-w-2xl px-4 pt-10 pb-16 sm:px-6">
         {!LEGAL_LIVE && (
           <p role="note" className="mb-8 rounded-md bg-warning-bg px-3 py-2 text-base text-warning-fg">
-            Draft, not published. The highlighted facts are still to be confirmed.
+            Draft for review.
           </p>
         )}
         <h1 className="text-2xl leading-tight font-semibold tracking-[-0.035em]">{page.title}</h1>
@@ -64,7 +59,7 @@ export function LegalPage({ slug }: { slug: LegalSlug }) {
               code: ({ children }) => <code className="rounded bg-muted px-1 font-mono text-[0.9em]">{children}</code>,
             }}
           >
-            {marked(withoutFrontMatter(TEXT[slug]))}
+            {withoutFrontMatter(TEXT[slug])}
           </ReactMarkdown>
         </div>
       </main>

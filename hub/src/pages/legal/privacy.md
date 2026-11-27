@@ -8,9 +8,9 @@ covers:
   features: [privacy, auth, data, files]
   routes: [/privacy]
 ---
-*Last updated [confirm: the day it goes live]. Version 1.*
+*Version 1.*
 
-KRNL OS is run by Rohit Goyal, a sole proprietor trading as KRNL Studio, [confirm: postal address], India ("we"). We are the data controller for your account data. This policy says what we collect when you use KRNL OS at os.krnl.studio, why, who else handles it, and what you can do about it. If anything here is unclear, write to [team@krnl.studio](mailto:team@krnl.studio).
+KRNL OS is run by Rohit Goyal, a sole proprietor trading as KRNL Studio ("we"). We are the data controller for your account data. This policy says what we collect when you use KRNL OS at os.krnl.studio, why, who else handles it, and what you can do about it. If anything here is unclear, write to [team@krnl.studio](mailto:team@krnl.studio).
 
 ## What we collect
 
@@ -41,29 +41,29 @@ Agents you connect run on your own machines, through your own Claude Code or Cod
 
 We use these providers to run KRNL OS. Each handles data only to provide its service to us.
 
-- **Fly.io:** hosts the app, its server and its database, in Singapore.
-- **Cloudflare:** file storage (R2) [confirm: the bucket's location], the network in front of the app, and the bot check on public forms that use it (Turnstile).
+- **Fly.io:** hosts the app, its server and its database in Singapore (region `sin`).
+- **Cloudflare:** file storage (R2) in Singapore (APAC), the network in front of the app, and the bot check on public forms that use it (Turnstile).
 - **WorkOS:** sign-in, including sending sign-in codes by email (United States).
 - **Dodo Payments:** our merchant of record. It takes payments, works out tax, and sends invoices and receipts. It is the seller of record for your purchase, so it also holds the payment data it needs under its own [privacy policy](https://dodopayments.com/legal/privacy-policy).
 - **Google and GitHub:** only if you sign in with them, or connect a GitHub repository. Importing a public Google Sheet reads it from Google; nothing of yours is sent.
 - **what changed?:** our own release-notes service at changes.krnl.studio, also run by KRNL Studio, only for projects you link to it.
-- **Vercel and Supabase:** until we finish moving to Fly.io, the older version of KRNL OS runs on Vercel and Supabase in Mumbai, India. [confirm: remove this line after the move.]
+- **Vercel and Supabase:** until we finish moving to Fly.io, the older version of KRNL OS runs on Vercel and Supabase in Mumbai, India.
 
-Your data is stored in Singapore. Some of these providers process data in other countries, including the United States. We'll list any new provider on this page before we use it.
+Fly.io and R2 store your data in Singapore. Some of these providers process data in other countries, including the United States. We'll list any new provider on this page before we use it.
 
 Your workspace's owners and admins can see the content of that workspace, and members can see what their access allows. Anything you publish (a public form or a public changelog) is visible to anyone with its link.
 
 ## Who at KRNL Studio can see it
 
-KRNL OS stores your content without end-to-end encryption, so we can technically read it. Only [confirm: Rohit] can reach production data, and only to keep the service running, fix a problem you report, keep it secure, or comply with the law. The [Security](/security) page says exactly what we can and can't see.
+KRNL OS stores your content without end-to-end encryption, so we can technically read it. Only Rohit can reach production data, and only to keep the service running, fix a problem you report, keep it secure, or comply with the law. The [Security](/security) page says exactly what we can and can't see.
 
 ## How long we keep it
 
 - Your content stays until you delete it, or until the workspace is deleted.
 - When an owner deletes a workspace, it stays read-only for 14 days, so any owner can change their mind. Then everything in it is deleted.
 - When you delete your account, it is locked for 7 days, and signing in lets you keep it. Then your account, your History and your sign-in are deleted. In workspaces shared with others, what you wrote stays, shown as written by "Deleted user".
-- When a paid plan ends, you can still export the workspace for 30 days. After that we may delete it, after telling you by email.
-- Billing records are kept by us and by Dodo Payments for as long as tax law requires, normally [confirm: 8] years.
+- We keep the workspace for 30 days after suspension for recovery or export. We show you the deletion date at suspension and delete the workspace at the end of the 30 days. Email [team@krnl.studio](mailto:team@krnl.studio) to request an export.
+- We keep billing records for 8 years under Indian tax law.
 - Nightly backups of our database are kept for 30 days, then deleted.
 - Request logs are kept by our hosting provider for a short period, normally days.
 
@@ -73,16 +73,16 @@ If your company pays for a Team plan, it decides what goes in its workspace, and
 
 ## Your rights
 
-You can ask to see, correct, export or delete your personal data, and to withdraw consent. Most of this is in Settings: change your name, export your data, leave a workspace, or delete your account. For anything else, write to our grievance officer, [confirm: name], at [team@krnl.studio](mailto:team@krnl.studio). We'll answer within 30 days. If you're not satisfied, you can complain to the Data Protection Board of India.
+You can ask to see, correct, export or delete your personal data, and to withdraw consent. You can change your name, leave a workspace or delete your account in Settings. To request an export or raise a privacy concern, email our grievance officer, Rohit Goyal, at [team@krnl.studio](mailto:team@krnl.studio). We reply within 2 business days. If you're not satisfied, you can complain to the Data Protection Board of India.
 
 ## Children
 
-KRNL OS is for people aged [confirm: 18] or over. If you believe a child has signed up, tell us and we'll delete the account.
+KRNL OS is for people aged 18 or over. If you believe a child has signed up, tell us and we'll delete the account.
 
 ## Changes
 
-We'll post any change here and update the date. For a significant change, we'll tell you in the app before it takes effect.
+We'll post any change here. For a significant change, we'll tell you in the app before it takes effect.
 
 ## Contact
 
-KRNL Studio, [confirm: postal address], India. [team@krnl.studio](mailto:team@krnl.studio).
+Write to [team@krnl.studio](mailto:team@krnl.studio) or post to KRNL Studio, Plot no. 323, Industrial Area, Phase-II, Panchkula, Haryana 134113, India.
