@@ -2090,7 +2090,10 @@ fn legacy_member(app: &App, email: &str, token: &str) -> String {
                 krnl_core::Table::Users,
                 crate::functions::fields(json!({ "tokenIdentifier": token, "name": "Cofounder", "email": email })),
             )?;
-            let ws = w.insert(krnl_core::Table::Workspaces, crate::functions::fields(json!({ "name": "KRNL" })))?;
+            let ws = w.insert(
+                krnl_core::Table::Workspaces,
+                crate::functions::fields(json!({ "name": "KRNL", "color": "#6366f1" })),
+            )?;
             w.insert(
                 krnl_core::Table::Members,
                 crate::functions::fields(
@@ -2180,6 +2183,67 @@ fn an_admin_rebinds_a_member_by_email_by_hand() {
     }
     let row = store.read(|r| r.get(krnl_core::Table::Users, &three)).unwrap().unwrap();
     assert_eq!(row["tokenIdentifier"], "workos|user_three");
+}
+
+#[tokio::test]
+async fn two_workos_sign_ins_share_one_membership_and_lose_it_together() {
+    use krnl_core::Table;
+
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = test_dir("krnl-second-sign-in");
+    let db = dir.path().join("krnl.db");
+    let email = "user_work@example.com";
+    let app = fixture_at(dir.path(), authkit_auth(&set, &fake));
+    let user = legacy_member(&app, email, "legacy|cofounder");
+    let workspace = app
+        .store
+        .read(|r| Ok(r.first(Table::Members, &[("userId", json!(user))])?.unwrap()["workspaceId"].clone()))
+        .unwrap();
+    crate::snapshot::rebind_email(&app.store, email, "workos|user_work").unwrap();
+    drop(app);
+
+    let added = crate::snapshot::add_workos_sign_in(&db, &[4; 32], email, "workos|user_personal").unwrap();
+    assert_eq!(added.user_id, user);
+    let app = fixture_at(dir.path(), authkit_auth(&set, &fake));
+    let mut sign_ins = Vec::new();
+    for sub in ["user_work", "user_personal", "user_other"] {
+        let mut answer = workos_answer(&k, sub, now() + 300, "r", true);
+        if sub == "user_other" {
+            // Even a verified email matching the account cannot add a WorkOS sign-in.
+            answer["user"]["email"] = json!("user_personal@example.com");
+        }
+        let jar = sign_in_through_workos(&app, &fake, answer).await;
+        let signed_in = my_id(&app, &jar).await;
+        let (status, _, body) = trade(&app, &jar).await;
+        assert_eq!(status, StatusCode::OK);
+        let access = bearer(body["accessToken"].as_str().unwrap());
+        let mine = rpc(&app, &[("authorization", &access)], "query", "workspaces:mine").await;
+        let mine = &mine.body["results"][0]["value"];
+        if sub == "user_other" {
+            assert_ne!(signed_in, user);
+            assert_eq!(*mine, json!([]));
+        } else {
+            assert_eq!(signed_in, user);
+            assert_eq!(*mine, json!([{ "_id": workspace, "name": "KRNL", "role": "member", "color": "#6366f1" }]));
+            sign_ins.push(access);
+        }
+    }
+
+    let left = ask(
+        &app,
+        Method::POST,
+        "/api/rpc",
+        &[("authorization", &sign_ins[0])],
+        json!({ "calls": [{ "kind": "mutation", "path": "members:leave", "args": { "workspaceId": workspace } }] }),
+    )
+    .await;
+    assert_eq!(left.body["results"][0]["status"], "success", "{}", left.body);
+    for access in &sign_ins {
+        let mine = rpc(&app, &[("authorization", access)], "query", "workspaces:mine").await;
+        assert_eq!(mine.body["results"][0]["value"], json!([]));
+    }
 }
 
 #[tokio::test]
