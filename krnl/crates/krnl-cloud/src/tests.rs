@@ -40,11 +40,17 @@ struct RefreshGrant {
     new_token: String,
 }
 
+enum RefreshFailure {
+    Timeout,
+    Http(u16),
+}
+
 struct FakeWorkos {
     grants: Mutex<HashMap<String, Grant>>,
     exchanges: AtomicUsize,
     refreshes: AtomicUsize,
     refresh_grant: Mutex<Option<RefreshGrant>>,
+    next_refresh_failure: Mutex<Option<RefreshFailure>>,
     key: EcdsaKeyPair,
 }
 
@@ -57,6 +63,7 @@ impl FakeWorkos {
             exchanges: AtomicUsize::new(0),
             refreshes: AtomicUsize::new(0),
             refresh_grant: Mutex::default(),
+            next_refresh_failure: Mutex::default(),
             key: EcdsaKeyPair::from_pkcs8(&ES256, key.as_ref(), &rng).unwrap(),
         }
     }
@@ -98,6 +105,10 @@ impl FakeWorkos {
         });
     }
 
+    fn fail_next_refresh(&self, failure: RefreshFailure) {
+        *self.next_refresh_failure.lock().unwrap() = Some(failure);
+    }
+
     fn revoke(&self) {
         self.refresh_grant.lock().unwrap().take();
     }
@@ -126,6 +137,12 @@ impl WorkosApi for FakeWorkos {
             if body["grant_type"] == "refresh_token" {
                 self.refreshes.fetch_add(1, Ordering::SeqCst);
                 assert!(body.get("organization_id").is_none());
+                if let Some(failure) = self.next_refresh_failure.lock().unwrap().take() {
+                    return match failure {
+                        RefreshFailure::Timeout => Err(anyhow::anyhow!("WorkOS did not answer in time")),
+                        RefreshFailure::Http(status) => Ok((status, Value::Null)),
+                    };
+                }
                 let mut grant = self.refresh_grant.lock().unwrap();
                 if grant.as_ref().is_some_and(|g| body["refresh_token"] == g.token) {
                     let grant = grant.take().unwrap();

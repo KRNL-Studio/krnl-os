@@ -22,6 +22,7 @@ const ADMIN: &str = "synthetic-core-admin-token-with-sufficient-length";
 
 struct Server {
     address: SocketAddr,
+    requests: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -29,10 +30,16 @@ impl Server {
     async fn start(router: Router) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let request_count = requests.clone();
+        let router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            request_count.fetch_add(1, Ordering::SeqCst);
+            next.run(req)
+        }));
         let task = tokio::spawn(async move {
             axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
-        Self { address, task }
+        Self { address, requests, task }
     }
 
     async fn send(&self, request: Request) -> axum::http::Response<Incoming> {
@@ -353,6 +360,108 @@ async fn handoff_checks_live_ownership_origin_and_workspace_even_for_the_same_su
     assert_eq!(cloud.gateway.send(logout).await.status(), StatusCode::SEE_OTHER);
     let after_logout = json_post(ALPHA, "/auth/session", ORIGIN, json!({"handoff": next["handoff"]}));
     assert_eq!(cloud.gateway.send(after_logout).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn sign_in_aliases_are_refused_before_they_reach_the_core() {
+    let cloud = Cloud::start().await;
+    for (route, content_type, body) in [
+        ("session", "application/json", r#"{"token":"inert-fixture"}"#),
+        ("sign-in", "application/x-www-form-urlencoded", "token=inert-fixture"),
+    ] {
+        for alias in [
+            format!("/auth/{route}/"),
+            format!("//auth/{route}"),
+            format!("/auth//{route}"),
+            format!("/%61uth/{route}"),
+            format!("/auth%2F{route}"),
+            format!("/auth/./{route}"),
+            format!("/api/mcp/../../auth/{route}"),
+            format!("/api/mcp/%2e%2e/%2E%2E/auth/{route}"),
+            format!("/api/health?%5F%5Fpath=%2E%2E%2Fauth%2F{route}"),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(&alias)
+                .header(header::HOST, BRAVO)
+                .header(header::ORIGIN, format!("https://{BRAVO}"))
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap();
+            let response = cloud.gateway.send(request).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{alias}");
+            assert!(!response.headers().contains_key(header::SET_COOKIE), "{alias}");
+            assert_eq!(cloud.bravo.requests.load(Ordering::SeqCst), 0, "{alias}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_workos_outage_keeps_the_dashboard_session_and_allows_handoff_retry() {
+    let cloud = Cloud::start().await;
+    let path = format!("/workspaces/{}/open", cloud.alpha_id);
+    let dashboard = cloud.h.dashboard(&cloud.alice).await;
+    let issue = || post_request(&path, &cloud.alice, ORIGIN, Some(csrf(&dashboard)), Value::Null);
+    cloud.h.workos.allow_refresh(REFRESH, ALICE, SID, ACCESS_UNTIL, "rotated");
+    for failure in
+        [RefreshFailure::Timeout, RefreshFailure::Http(408), RefreshFailure::Http(429), RefreshFailure::Http(503)]
+    {
+        cloud.h.workos.fail_next_refresh(failure);
+        let response = cloud.h.request(issue()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert!(read_body(response).await.contains("Try again"));
+        assert!(cloud.h.dashboard(&cloud.alice).await.contains("Your workspaces"));
+    }
+    // The dashboard's own expired access token uses the same refresh policy.
+    cloud.h.conn().execute("UPDATE dashboard_sessions SET access_until = 0", []).unwrap();
+    cloud.h.workos.fail_next_refresh(RefreshFailure::Http(502));
+    let response = cloud.h.request(get_request("/", Some(&cloud.alice))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(read_body(response).await.contains("Try again"));
+    assert_eq!(cloud.h.request(issue()).await.status(), StatusCode::OK);
+    assert!(cloud.h.dashboard(&cloud.alice).await.contains("Your workspaces"));
+}
+
+#[tokio::test]
+async fn a_refused_workos_refresh_ends_the_dashboard_session() {
+    let cloud = Cloud::start().await;
+    let path = format!("/workspaces/{}/open", cloud.alpha_id);
+    let dashboard = cloud.h.dashboard(&cloud.alice).await;
+    let issue = || post_request(&path, &cloud.alice, ORIGIN, Some(csrf(&dashboard)), Value::Null);
+    assert_eq!(cloud.h.request(issue()).await.status(), StatusCode::UNAUTHORIZED);
+    assert!(cloud.h.dashboard(&cloud.alice).await.contains("Sign in"));
+    assert_eq!(cloud.h.workos.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.h.request(issue()).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(cloud.h.workos.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn websocket_origin_must_match_the_tenant_when_present() {
+    let cloud = Cloud::start().await;
+    let request = || {
+        let mut req =
+            format!("ws://{}/realtime/v1/websocket?vsn=1.0.0", cloud.gateway.address).into_client_request().unwrap();
+        req.headers_mut().insert(header::HOST, HeaderValue::from_static(BRAVO));
+        req
+    };
+    let origin = HeaderValue::from_str(&format!("https://{BRAVO}")).unwrap();
+    let foreign = HeaderValue::from_str(&format!("https://{ALPHA}")).unwrap();
+    for origins in [vec![foreign], vec![HeaderValue::from_static("null")], vec![origin.clone(), origin.clone()]] {
+        let mut req = request();
+        for value in origins {
+            req.headers_mut().append(header::ORIGIN, value);
+        }
+        let error = tokio_tungstenite::connect_async(req).await.unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else { panic!("{error}") };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(cloud.bravo.requests.load(Ordering::SeqCst), 0);
+    }
+    let mut req = request();
+    req.headers_mut().insert(header::ORIGIN, origin);
+    let (_socket, response) = tokio_tungstenite::connect_async(req).await.unwrap();
+    assert_eq!(response.headers()["x-test-core"], BRAVO);
+    assert_eq!(cloud.bravo.requests.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

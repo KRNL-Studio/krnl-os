@@ -12,7 +12,8 @@ const APPLICATION_ID: i32 = 0x4b434c44; // KCLD
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001-control.sql"),
     include_str!("../migrations/002-workos-session.sql"),
-    include_str!("../migrations/003-resources.sql"),
+    // Add the invites and attempt quota migrations before this entry when they merge.
+    include_str!("../migrations/005-resources.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 const RESERVED: &[&str] = &[

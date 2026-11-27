@@ -15,6 +15,7 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{ensure, Context, Result};
+use axum::body::HttpBody;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -174,17 +175,9 @@ impl Dashboard {
         if session.access_until > now() {
             return Ok(session.account);
         }
-        let refresh = self.refresh_session(&digest, session).await;
+        let refresh = self.refresh_session(digest, session).await?;
         db_result(
-            self.db
-                .run(move |conn| {
-                    if let Some(refresh) = refresh {
-                        return db::keep_refresh(conn, digest, refresh.access_until, refresh.ciphertext);
-                    }
-                    db::logout(conn, digest, now())?;
-                    Ok(None)
-                })
-                .await,
+            self.db.run(move |conn| db::keep_refresh(conn, digest, refresh.access_until, refresh.ciphertext)).await,
         )?
         .ok_or(StatusCode::UNAUTHORIZED)
     }
@@ -195,17 +188,38 @@ impl Dashboard {
         Ok(locks.entry(digest).or_default().clone())
     }
 
-    async fn refresh_session(&self, digest: &[u8; 32], session: db::Session) -> Option<gateway::Refresh> {
-        let (nonce, ciphertext) = session.refresh_ciphertext.split_first_chunk::<12>()?;
-        let material =
-            Zeroizing::new(self.refresh_cipher.decrypt(nonce.into(), Payload { msg: ciphertext, aad: digest }).ok()?);
-        let identity = self.auth.refresh(std::str::from_utf8(&material).ok()?).await.ok()?;
-        let refresh = Zeroizing::new(identity.refresh_token);
-        if identity.subject != session.subject || identity.sid != session.sid {
-            return None;
+    async fn refresh_session(&self, digest: [u8; 32], session: db::Session) -> HttpResult<gateway::Refresh> {
+        let result = async {
+            let invalid = StatusCode::UNAUTHORIZED;
+            let (nonce, ciphertext) = session.refresh_ciphertext.split_first_chunk::<12>().ok_or(invalid)?;
+            let material = Zeroizing::new(
+                self.refresh_cipher
+                    .decrypt(nonce.into(), Payload { msg: ciphertext, aad: &digest })
+                    .map_err(|_| invalid)?,
+            );
+            let identity =
+                self.auth.refresh(std::str::from_utf8(&material).map_err(|_| invalid)?).await.map_err(|error| {
+                    match error {
+                        DashboardAuthError::Refused => invalid,
+                        DashboardAuthError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                    }
+                })?;
+            let refresh = Zeroizing::new(identity.refresh_token);
+            if identity.subject != session.subject || identity.sid != session.sid {
+                return Err(invalid);
+            }
+            let ciphertext = self.seal_refresh(&digest, refresh.as_bytes())?;
+            Ok(gateway::Refresh {
+                access_until: identity.access_until,
+                ciphertext,
+                access_token: identity.access_token,
+            })
         }
-        let ciphertext = self.seal_refresh(digest, refresh.as_bytes()).ok()?;
-        Some(gateway::Refresh { access_until: identity.access_until, ciphertext, access_token: identity.access_token })
+        .await;
+        if matches!(result, Err(StatusCode::UNAUTHORIZED)) {
+            db_result(self.db.run(move |conn| db::logout(conn, digest, now())).await)?;
+        }
+        result
     }
 
     fn csrf_token(&self, digest: &[u8; 32]) -> String {
@@ -287,6 +301,10 @@ async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, n
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     };
     let mut res = if allowed { next.run(req).await } else { StatusCode::MISDIRECTED_REQUEST.into_response() };
+    if res.status() == StatusCode::SERVICE_UNAVAILABLE && res.body().is_end_stream() {
+        res = (StatusCode::SERVICE_UNAVAILABLE, "KRNL Cloud is temporarily unavailable. Try again in a moment.")
+            .into_response();
+    }
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static(referrer));

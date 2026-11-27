@@ -24,12 +24,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) async fn send(mut req: Request, upstream: SocketAddr, host: &str, client: IpAddr) -> Response {
+    let websocket = req.method() == Method::GET && is_websocket(req.headers());
+    if websocket
+        && req.headers().contains_key(header::ORIGIN)
+        && one(req.headers(), "origin") != Some(format!("https://{host}").as_str())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let socket = match timeout(CONNECT_TIMEOUT, TcpStream::connect(upstream)).await {
         Ok(Ok(socket)) => socket,
         Ok(Err(_)) => return unavailable(StatusCode::BAD_GATEWAY),
         Err(_) => return unavailable(StatusCode::GATEWAY_TIMEOUT),
     };
-    let websocket = req.method() == Method::GET && is_websocket(req.headers());
     let downstream = websocket.then(|| upgrade::on(&mut req));
     let req = upstream_request(req, host, client, websocket);
     let (mut sender, connection) = match http1::handshake(TokioIo::new(IdleIo::new(socket, IDLE_TIMEOUT))).await {

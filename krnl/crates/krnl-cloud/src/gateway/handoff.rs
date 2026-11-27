@@ -140,10 +140,7 @@ pub(crate) async fn issue_handoff(
         .await;
     let (session, target) = db_result(lookup)?.ok_or(StatusCode::UNAUTHORIZED)?;
     let target = target.ok_or(StatusCode::NOT_FOUND)?;
-    let Some(refresh) = state.refresh_session(&digest, session).await else {
-        db_result(state.db.run(move |conn| db::logout(conn, digest, now())).await)?;
-        return Err(StatusCode::UNAUTHORIZED);
-    };
+    let refresh = state.refresh_session(digest, session).await?;
     let access_until = refresh.access_until;
     let current = state
         .db

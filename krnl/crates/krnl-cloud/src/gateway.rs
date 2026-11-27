@@ -176,6 +176,7 @@ fn restricted(uri: &Uri) -> bool {
     private(uri.path())
         || private(normalized.path())
         || query().any(|(key, _)| key == "__path")
+        || krnl_api::is_hosted_sign_in_alias(uri)
         || health && query().any(|(key, value)| key == "deep" && value == "1")
 }
 

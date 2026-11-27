@@ -79,10 +79,11 @@ row also holds the app and machine IDs. Keep tenant listeners on private ingress
 The gateway removes incoming forwarding headers and sends its own client IP and canonical host
 to the core. It streams HTTP bodies and relays WebSocket upgrades. Admin, maintenance and
 internal routes, deep health probes and legacy `__path` rewrites stay off tenant ingress.
+The edge proxy in front of the gateway must enforce header-read timeouts.
 
-For each Solo core set `KRNL_ALLOWED_HOSTS` and `KRNL_PUBLIC_ORIGIN` to the tenant host and its
-HTTPS origin. Set `KRNL_WORKOS_SUBJECT` to the owner's immutable WorkOS ID. Pin
-`KRNL_WORKOS_JWKS_URL` and `KRNL_WORKOS_ISSUER` to the dashboard's WorkOS client. Configure
+For each Solo core set `KRNL_AUTH_MODE=workos`. Set `KRNL_ALLOWED_HOSTS` and `KRNL_PUBLIC_ORIGIN`
+to the tenant host and its HTTPS origin. Set `KRNL_WORKOS_SUBJECT` to the owner's immutable
+WorkOS ID. Pin `KRNL_WORKOS_JWKS_URL` and `KRNL_WORKOS_ISSUER` to the dashboard's WorkOS client. Configure
 `KRNL_WORKOS_AUDIENCE` when that client issues an audience claim, and set
 `KRNL_WORKOS_ALLOWED_ORIGIN` to the exact dashboard HTTPS origin.
 
