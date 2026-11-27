@@ -76,10 +76,7 @@ impl Cloud {
         let mut cores = Vec::new();
         let first_upload_bytes = Arc::new(Notify::new());
         for host in [ALPHA, BRAVO] {
-            let mut config = WorkosConfig::new(
-                format!("http://{}/jwks", jwks.address).parse().unwrap(),
-                AuthKitConfig::default_issuer(CLIENT),
-            );
+            let mut config = WorkosConfig::new(format!("http://{}/jwks", jwks.address).parse().unwrap(), ISSUER);
             // Both cores bind the same subject. A session or handoff must still stay in its workspace.
             config.subject = Some(ALICE.into());
             let store = krnl_store::Store::open(&h._dir.path().join(format!("{host}.db")), &[7; 32]).unwrap();
@@ -298,7 +295,8 @@ async fn handoff_checks_live_ownership_origin_and_workspace_even_for_the_same_su
         let attempt = json_post(host, "/auth/session", origin, redeemed.clone());
         assert_eq!(cloud.gateway.send(attempt).await.status(), StatusCode::NOT_FOUND);
     }
-    let (_, raw) = cloud.h.workos.answer(&FakeWorkos::claims(ALICE, SID, ACCESS_UNTIL), ALICE, REFRESH);
+    let (_, raw) =
+        cloud.h.workos.answer(&FakeWorkos::claims(ALICE, SID, ACCESS_UNTIL), &FakeWorkos::profile(ALICE), REFRESH);
     let mut bearer = json_post(BRAVO, "/api/rpc", &format!("https://{BRAVO}"), json!({"calls": []}));
     let value = format!("Bearer {}", raw["access_token"].as_str().unwrap()).parse().unwrap();
     bearer.headers_mut().insert(header::AUTHORIZATION, value);

@@ -24,6 +24,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
+ring = "0.17"
 subtle = "2"
 url = "2"
 zeroize = "1"
@@ -32,7 +33,6 @@ zeroize = "1"
 krnl-api = { workspace = true, features = ["workos-testkit"] }
 futures-util.workspace = true
 http-body-util = "0.1"
-ring = "0.17"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true

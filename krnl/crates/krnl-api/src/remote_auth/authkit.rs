@@ -245,6 +245,7 @@ pub struct DashboardAuth {
 /// The verified subject and server-side material from a dashboard sign-in.
 pub struct DashboardIdentity {
     pub subject: String,
+    pub verified_email: Option<String>,
     pub sid: String,
     pub access_until: i64,
     pub access_token: zeroize::Zeroizing<String>,
@@ -268,11 +269,20 @@ impl From<Failure> for DashboardAuthError {
 }
 
 impl DashboardAuth {
-    /// Bind verification to the WorkOS client and its default client-ID issuer and JWKS.
-    pub fn new(config: AuthKitConfig) -> anyhow::Result<Self> {
+    /// Bind verification to the client's JWKS and the deployment's exact issuer.
+    pub fn new(config: AuthKitConfig, issuer: String) -> anyhow::Result<Self> {
         config.validate()?;
         let jwks = Url::parse(&AuthKitConfig::default_jwks_url(&config.client_id))?;
-        let issuer = AuthKitConfig::default_issuer(&config.client_id);
+        let valid_issuer = Url::parse(&issuer).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && (url.as_str() == issuer || (url.path() == "/" && url.as_str().strip_suffix('/') == Some(&issuer)))
+        });
+        anyhow::ensure!(valid_issuer, "KRNL_CLOUD_WORKOS_ISSUER must be an exact HTTPS URL");
         Ok(Self { kit: AuthKit::new(config), verifier: Workos::new(WorkosConfig::new(jwks, issuer)) })
     }
 
@@ -322,6 +332,10 @@ impl DashboardAuth {
             .ok_or(DashboardAuthError::Refused)?;
         Ok(DashboardIdentity {
             subject: answer["user"]["id"].as_str().expect("checked subject").to_owned(),
+            verified_email: answer["user"]["email"]
+                .as_str()
+                .filter(|_| answer["user"]["email_verified"] == json!(true))
+                .map(str::to_owned),
             sid: sid.to_owned(),
             access_until,
             access_token: zeroize::Zeroizing::new(answer["access_token"].as_str().expect("checked token").to_owned()),
