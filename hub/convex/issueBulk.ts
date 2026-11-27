@@ -24,7 +24,7 @@ import { queueHolds } from './lib/workQueueState';
 import { assertMayLeaveFamily, leaveFamily } from './lib/subIssues';
 import { assertMayMoveClaimed } from './lib/claims';
 import { nextRank, runsToStart, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
-import { BULK_JOB_MAX, BULK_MAX, MOVE_MAX } from '../shared/bulk';
+import { BULK_JOB_MAX, BULK_MAX, MOVE_MAX, bulkJobPieceSize } from '../shared/bulk';
 
 // Changing many issues at once (KOB-52). Each issue is changed as it would be alone, with its own checks and its own
 // lines on its activity; one that cannot be changed is skipped and said why, and never fails the rest.
@@ -285,7 +285,8 @@ export const start = mutation({
       fail('conflict', 'Some of these issues are in other folders now, so this would start more runs. Look again.');
     const ordered = [...others, ...parents];
     const pieces = [];
-    for (let i = 0; i < ordered.length; i += BULK_MAX) pieces.push({ issueIds: ordered.slice(i, i + BULK_MAX) });
+    const size = bulkJobPieceSize();
+    for (let i = 0; i < ordered.length; i += size) pieces.push({ issueIds: ordered.slice(i, i + size) });
     return await makeJob(ctx, me, { kind: 'update', change, total: ordered.length }, pieces);
   },
 });
