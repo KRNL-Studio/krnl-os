@@ -22,7 +22,7 @@
 //!   krnl-serve maintenance vacuum --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth sign-ins --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
-//!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO
+//!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO [--also]
 //!
 //! (`snapshot-export` and `snapshot-import` are the same as `snapshot export` and `snapshot import`.)
 //!
@@ -54,7 +54,8 @@
 //! `auth rebind` gives the one person with `--email` the sign-in `--to` (`workos|<user id>`, `token|<id>`
 //! or `local`), for an account WorkOS cannot match by itself. A WorkOS sign-in no one is bound to yet is
 //! given, when WorkOS says its email is verified, to the one member here with that email and no WorkOS
-//! sign-in, without this (snapshot.rs `bind_by_verified_email`).
+//! sign-in, without this (snapshot.rs `bind_by_verified_email`). With the core stopped, `--also` adds
+//! an unused `workos|<user id>` to an active member's sign-ins and keeps the existing ones.
 //!
 //! A hosted core refuses to start when its database is missing (a new or unmounted volume) rather than
 //! make an empty workspace: restore a backup or import an export first, or pass `--init` (KRNL_INIT=1)
@@ -333,12 +334,35 @@ fn auth_rebind(args: &[String]) -> Result<()> {
 }
 
 fn auth_rebind_email(args: &[String]) -> Result<()> {
+    let also = flag(args, "--also");
+    if also {
+        let mut seen = std::collections::HashSet::new();
+        let mut options = args[3..].iter().map(String::as_str);
+        while let Some(option) = options.next() {
+            ensure!(seen.insert(option), "duplicate auth rebind argument {option}");
+            match option {
+                "--also" => {}
+                "--db" | "--key-hex" | "--keychain" | "--email" | "--to" => {
+                    ensure!(
+                        options.next().is_some_and(|v| !v.is_empty() && !v.starts_with('-')),
+                        "{option} requires a value"
+                    );
+                }
+                _ => bail!("unexpected auth rebind argument"),
+            }
+        }
+        ensure!(!(seen.contains("--key-hex") && seen.contains("--keychain")), "pass one database key source");
+    }
     let db = db_path(args)?;
     let key = database_key(args, false)?;
     let email = arg(args, "--email", None).context("--email EMAIL is required")?;
     let to = arg(args, "--to", None).context("--to SIGN-IN is required (workos|ID, token|ID or local)")?;
-    let store = Store::open(&db, &key)?;
-    let done = krnl_api::snapshot::rebind_email(&store, &email, &to)?;
+    let done = if also {
+        krnl_api::snapshot::add_workos_sign_in(&db, &key, &email, &to)?
+    } else {
+        let store = Store::open(&db, &key)?;
+        krnl_api::snapshot::rebind_email(&store, &email, &to)?
+    };
     println!("{}", serde_json::to_string(&done)?);
     Ok(())
 }
@@ -668,6 +692,95 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn auth_rebind_also_adds_only_an_unused_workos_sign_in_to_an_active_member() {
+        use krnl_api::functions::fields;
+        use krnl_core::Table;
+        use krnl_store::{sign_in, DbLock, ALREADY_OPEN};
+        use serde_json::json;
+
+        let dir = test_dir("krnl-rebind-also");
+        let db = dir.path().join("krnl.db");
+        let key = [4; 32];
+        let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key, true).unwrap();
+        let user = store
+            .write(|w| {
+                let workspace = w.insert(Table::Workspaces, fields(json!({ "name": "KRNL" })))?;
+                let person = |email, token, removed| {
+                    let user = w.insert(Table::Users, fields(json!({ "email": email, "tokenIdentifier": token })))?;
+                    w.insert(
+                        Table::Members,
+                        fields(json!({ "workspaceId": workspace, "userId": user, "removed": removed })),
+                    )?;
+                    sign_in::bind(w, token, &user, sign_in::Via::Ensure)?;
+                    Ok::<_, anyhow::Error>(user)
+                };
+                let user = person("one@example.com", "workos|user_one", false)?;
+                person("two@example.com", "workos|user_two", false)?;
+                person("two@example.com", "workos|user_other", false)?;
+                person("gone@example.com", "workos|user_gone", true)?;
+                Ok(user)
+            })
+            .unwrap();
+        let rebind = |email, to| {
+            args(&[
+                "krnl-serve",
+                "auth",
+                "rebind",
+                "--db",
+                db.to_str().unwrap(),
+                "--key-hex",
+                &hex::encode(key),
+                "--email",
+                email,
+                "--to",
+                to,
+                "--also",
+            ])
+        };
+        let add = rebind("one@example.com", "workos|user_personal");
+        assert!(auth_rebind_email(&add).unwrap_err().to_string().contains(ALREADY_OPEN));
+        drop(store);
+        let before = krnl_api::snapshot::sign_ins(&db, &key).unwrap();
+        for (email, to, why) in [
+            ("one@example.com", "workos|user_two", "already signs in another person"),
+            ("one@example.com", "workos|user_one", "already signs in with"),
+            ("none@example.com", "workos|user_personal", "nobody here has"),
+            ("two@example.com", "workos|user_personal", "more than one person"),
+            ("gone@example.com", "workos|user_personal", "is not an active member"),
+            ("one@example.com", "token|personal", "--also requires --to workos|ID"),
+        ] {
+            let err = auth_rebind_email(&rebind(email, to)).unwrap_err().to_string();
+            assert!(err.contains(why), "{email} {to}: {err}");
+        }
+        let mut invalid = add.clone();
+        invalid.insert(invalid.len() - 1, "--email".into());
+        assert!(auth_rebind_email(&invalid).is_err());
+        assert_eq!(krnl_api::snapshot::sign_ins(&db, &key).unwrap(), before);
+
+        auth_rebind_email(&add).unwrap();
+        assert!(auth_rebind_email(&add).unwrap_err().to_string().contains("already signs in with"));
+        let mut expected = before.as_array().unwrap().clone();
+        expected.push(json!({ "tokenIdentifier": "workos|user_personal", "userId": user, "via": "import" }));
+        assert_eq!(krnl_api::snapshot::sign_ins(&db, &key).unwrap(), json!(expected));
+        let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key, true).unwrap();
+        store
+            .read(|r| {
+                let person = r.get(Table::Users, &user)?.unwrap();
+                assert_eq!(person["tokenIdentifier"], "workos|user_one");
+                assert_eq!(
+                    r.conn().query_row(
+                        "select count(*) from meta where key = 'hosted_journal_opened_locally'",
+                        [],
+                        |row| row.get::<_, u32>(0)
+                    )?,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

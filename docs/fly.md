@@ -183,6 +183,25 @@ KRNL_AUTH_MODE=token KRNL_BACKUP_INTERVAL_SECS=60 \
 Step 4 also moves the stored files' bytes into R2 under `KRNL_S3_PREFIX`. Then go on with step 4
 of the first deploy (`KRNL_RESTORE=1`). Delete `/secure/move*` once the Fly machine is checked.
 
+### Adding a second WorkOS sign-in
+
+Check in the pilot's WorkOS environment that both user IDs belong to the same person and can
+sign in to the configured organisation. Use the email on their current KRNL OS account to
+select the member. Stop `krnl-serve` while the Fly volume stays mounted. Both commands below
+take the same exclusive database lock as the server and refuse while it is open. Run them
+with `KRNL_DB_KEY_HEX` in the environment as usual.
+
+```sh
+krnl-serve auth rebind --db /data/krnl.db --email '<current account email>' \
+  --to 'workos|<second WorkOS user ID>' --also
+krnl-serve auth sign-ins --db /data/krnl.db
+```
+
+Check that both WorkOS IDs list the same `userId`, then restart the server. The command keeps
+the existing sign-in and refuses if the email is missing or ambiguous, the person has no active
+membership, or the new ID already belongs to anyone here. Both sign-ins use the same workspace
+roles and lose access to a workspace when the member is removed.
+
 ## Backups to R2
 
 With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, the core checks for changes every
