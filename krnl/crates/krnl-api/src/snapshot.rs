@@ -1663,9 +1663,19 @@ pub fn bind_by_verified_email(store: &Store, token: &str, email: &str) -> Result
 /// has the email, when `to` already signs in someone else, or when the person already has another WorkOS
 /// sign-in. Nothing is changed when it is refused.
 pub fn rebind_email(store: &Store, email: &str, to: &str) -> Result<Rebound> {
+    rebind_email_mode(store, email, to, false)
+}
+
+/// Give an active member another WorkOS sign-in while the core is stopped.
+pub fn add_workos_sign_in(db: &Path, key: &[u8; 32], email: &str, to: &str) -> Result<Rebound> {
+    rebind_email_mode(&open_auth_database(db, key)?, email, to, true)
+}
+
+fn rebind_email_mode(store: &Store, email: &str, to: &str, also: bool) -> Result<Rebound> {
     let to: Rebind = format!("auto:{to}")
         .parse()
         .map_err(|e: anyhow::Error| anyhow::anyhow!("{}", e.to_string().replace("--rebind-owner's TO", "--to")))?;
+    ensure!(!also || to.to.starts_with("workos|"), "--also requires --to workos|ID");
     let to = if to.to == "local" { format!("local|{}", store.device()) } else { to.to };
     store.write(|w| {
         let people = people_with_email(w, email)?;
@@ -1676,6 +1686,7 @@ pub fn rebind_email(store: &Store, email: &str, to: &str) -> Result<Rebound> {
         };
         if let sign_in::Binding::Bound { user_id, .. } = sign_in::bound_user(w, &to)? {
             ensure!(user_id == person.id, "{to} already signs in another person here: nothing was changed");
+            ensure!(!also, "{email} already signs in with {to}: nothing was changed");
         }
         let taken: Option<String> = w
             .conn()
@@ -1689,10 +1700,20 @@ pub fn rebind_email(store: &Store, email: &str, to: &str) -> Result<Rebound> {
             )
             .optional()?;
         ensure!(taken.is_none(), "another person here already carries {to}: nothing was changed");
-        if let Some(other) = person.workos.as_deref().filter(|t| *t != to && to.starts_with("workos|")) {
-            bail!("{email} already signs in with {other}: nothing was changed");
+        if also {
+            let user = w.get(Table::Users, &person.id)?.context("the person's account is missing")?;
+            ensure!(
+                !crate::access::viewer_of(w, &user)?.memberships.is_empty(),
+                "{email} is not an active member here: nothing was changed"
+            );
+            ensure!(person.token.as_deref() != Some(&to), "{email} already carries {to}: nothing was changed");
+            sign_in::bind(w, &to, &person.id, sign_in::Via::Import)?;
+        } else {
+            if let Some(other) = person.workos.as_deref().filter(|t| *t != to && to.starts_with("workos|")) {
+                bail!("{email} already signs in with {other}: nothing was changed");
+            }
+            give_sign_in(w, person, &to)?;
         }
-        give_sign_in(w, person, &to)?;
         let workspaces: i64 = w.conn().query_row(
             &format!(
                 "select count(*) from {} where doc ->> '$.userId' = ?1
@@ -1711,9 +1732,17 @@ pub fn rebind_email(store: &Store, email: &str, to: &str) -> Result<Rebound> {
     })
 }
 
+fn open_auth_database(db: &Path, key: &[u8; 32]) -> Result<Store> {
+    let lock = DbLock::take(db)?;
+    lock.check_interrupted()?;
+    ensure!(!krnl_keys::database_is_new(lock.path())?, "no workspace database at {}", db.display());
+    // A normal local open would disable hosted journal compaction.
+    Store::try_open_compacted(lock, key).map_err(|(_, error)| error)
+}
+
 /// Who signs in to the database at `db`, for `krnl-serve auth` (no core may have it open).
 pub fn sign_ins(db: &Path, key: &[u8; 32]) -> Result<Value> {
-    let store = Store::open(db, key)?;
+    let store = open_auth_database(db, key)?;
     store.read(|r| {
         let mut stmt = r.conn().prepare(&format!(
             "select doc ->> '$.tokenIdentifier', doc ->> '$.userId', doc ->> '$.via' from {} order by created",
