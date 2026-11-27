@@ -20,12 +20,12 @@ const CODE_POINT = 'Choose what each code unlocks';
 
 const POINTS = {
   solo: ['Every room: chat, issues, docs and boards', 'Agents on your own machines', 'Works on a laptop and a phone', CODE_POINT],
-  team: ['Everything in Solo', 'Invite people and agents with a code', CODE_POINT],
+  team: ['Everything in Solo', 'From 2 seats, including the workspace owner', 'Invite people and agents with a code', CODE_POINT],
 } as const;
 
 const FAQ = [
   { q: 'Do you charge for AI usage?', a: 'No. Agents run on your own Claude or ChatGPT subscription, and KRNL OS never needs a model API key.' },
-  { q: 'What happens after the trial?', a: 'You need a card to start the trial. Your first charge is when the trial ends unless you cancel before then. After your first payment, you can cancel at any time and keep access until the end of the period you paid for.' },
+  { q: 'What happens after the trial?', a: 'Your first charge is when the trial ends unless you cancel before then. After the trial, the workspace is read-only until a paid plan is active.' },
   { q: 'What does it cost in my currency?', a: 'Prices are in US dollars. Any sales tax, VAT or GST due where you live is added at checkout.' },
 ];
 
@@ -40,7 +40,7 @@ export function Pricing() {
             Try it free for <span className="l-serif">{TRIAL_DAYS} days</span>
           </h2>
           <p className="l-sub mx-auto mt-4 max-w-xl text-[16px] text-balance sm:mt-5 sm:text-[18px]">
-            Every plan starts with a {TRIAL_DAYS}-day free trial. Your agents run on your own Claude or ChatGPT subscription, so you never pay us for AI usage.
+            You need a card to start. One trial per person and per team.
           </p>
         </Reveal>
 
@@ -70,7 +70,9 @@ export function Pricing() {
             );
           })}
         </ul>
-        <p className="mt-5 text-center text-[13px] text-[var(--ink-60)]">Prices in US dollars. Tax is added at checkout.</p>
+        <p className="mt-5 text-center text-[13px] text-[var(--ink-60)]">
+          Only people who sign in with an account take a seat. Agents and read-only guests are free.
+        </p>
 
         <dl className="mx-auto mt-12 grid max-w-3xl gap-5 sm:mt-16 sm:grid-cols-3">
           {FAQ.map(({ q, a }) => (

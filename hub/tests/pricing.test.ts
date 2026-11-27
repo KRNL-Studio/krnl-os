@@ -19,6 +19,10 @@ describe('the price source', () => {
   test('the legal pricing page says the same as the source', () => {
     expect(pricingPage).toContain(`${TRIAL_DAYS}-day free trial`);
     expect(pricingPage).toContain('Plans are billed monthly');
+    expect(pricingPage).toContain('You need a card to start');
+    expect(pricingPage).toContain('with a minimum of 2 seats');
+    expect(pricingPage).toContain('The workspace owner counts as a seat');
+    expect(pricingPage).toContain('Agents and read-only guests are free');
     for (const plan of PLANS) {
       const line = pricingPage.split('\n').find((l) => l.startsWith(`- **${plan.name},**`));
       expect(line, plan.name).toBeDefined();
@@ -38,7 +42,7 @@ describe('the gate', () => {
     vi.doUnmock('../src/lib/legal');
   });
 
-  test('production hides the pricing while the legal pages are off', async () => {
+  test('production follows the legal switch', async () => {
     vi.stubEnv('DEV', false);
     vi.resetModules();
     const { legalShown } = await import('../src/lib/legal');
@@ -70,13 +74,18 @@ describe('the gate', () => {
 
     const shown = await render(true);
     expect(shown.host.querySelector('a[href="#pricing"]')?.textContent).toBe('Pricing');
-    expect(shown.host.querySelector('#pricing')).not.toBeNull();
+    const section = shown.host.querySelector('#pricing');
+    expect(section?.textContent).toContain('You need a card to start');
+    expect(section?.textContent).toContain('One trial per person and per team');
+    expect(section?.textContent).toContain('the workspace is read-only until a paid plan is active');
+    expect(section?.textContent).toContain('Agents and read-only guests are free');
     const cards = [...shown.host.querySelectorAll('#pricing h3')];
     expect(cards.map((heading) => heading.textContent)).toEqual(['Solo', 'Team']);
     const soloCard = cards[0].closest('li');
     const teamCard = cards[1].closest('li');
     expect(soloCard?.textContent).toMatch(/\$19\s*a month/);
     expect(teamCard?.textContent).toMatch(/\$25\s*per seat a month/);
+    expect(teamCard?.textContent).toContain('From 2 seats, including the workspace owner');
     for (const card of [soloCard, teamCard]) {
       expect(card?.textContent).toContain('Choose what each code unlocks');
     }
