@@ -1,6 +1,6 @@
 # KRNL OS's legal pages, read by what's true?.
 product: krnl-os
-docs: ["hub/src/pages/legal/*.md"]
+docs: ["hub/src/pages/legal/*.md", "hub/src/pages/legal/docs/*.md"]
 guard:
   people: []
   internal: []

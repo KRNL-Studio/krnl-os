@@ -26,7 +26,13 @@ vi.mock('../src/pages/TermsGate', () => ({ TermsGate: () => 'Accept the Terms' }
 const pages = [
   { path: '/docs', title: 'Getting started with KRNL Cloud', links: ['/pricing', '/docs/billing', '/docs/export'] },
   { path: '/docs/billing', title: 'KRNL Cloud billing', links: ['/refunds', '/terms', 'mailto:support@krnl.studio'] },
-  { path: '/docs/export', title: 'Exporting your workspace and getting help', links: ['mailto:support@krnl.studio'] },
+  {
+    path: '/docs/export',
+    title: 'Exporting your workspace and getting help',
+    links: ['mailto:support@krnl.studio'],
+    emailSupportOnly: true,
+  },
+  { path: '/contact', title: 'Contact', links: ['mailto:support@krnl.studio'], emailSupportOnly: true },
   {
     path: '/download',
     title: 'Download KRNL OS',
@@ -34,7 +40,7 @@ const pages = [
   },
 ];
 
-test.each(pages)('$path opens before sign-in or Terms acceptance', async ({ path, title, links }) => {
+test.each(pages)('$path opens before sign-in or Terms acceptance', async ({ path, title, links, emailSupportOnly }) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const container = document.createElement('div');
   const root = createRoot(container);
@@ -45,6 +51,7 @@ test.each(pages)('$path opens before sign-in or Terms acceptance', async ({ path
     });
     expect(container.querySelector('h1')?.textContent).toBe(title);
     for (const href of links) expect(container.querySelector(`main a[href="${href}"]`)).not.toBeNull();
+    if (emailSupportOnly) expect(container.querySelector('main')?.textContent).not.toMatch(/chat in the app/i);
     for (const page of pages) expect(container.querySelector(`footer a[href="${page.path}"]`)).not.toBeNull();
 
     auth.signedIn = true;

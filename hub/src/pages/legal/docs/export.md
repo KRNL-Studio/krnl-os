@@ -16,4 +16,4 @@ To request an export, including after suspension, email [support@krnl.studio](ma
 
 ## Get help
 
-Email [support@krnl.studio](mailto:support@krnl.studio) or use the chat in the app once you've signed in. We reply within 2 business days.
+Email [support@krnl.studio](mailto:support@krnl.studio). We reply within 2 business days.
