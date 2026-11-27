@@ -138,8 +138,8 @@ jobs:
     name: test legacy (${{ matrix.shard }}/2)
     needs: changes
     if: needs.changes.outputs.legacy == 'true'
-    # Keep the Postgres suite on the guest with PostgreSQL 17 and the largest memory allocation.
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    # Ubuntu 24.04 has PostgreSQL 17 and leaves the 26.04 guest free for core tests.
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     strategy:
       fail-fast: false
       matrix:
@@ -158,7 +158,7 @@ jobs:
         working-directory: .
         run: bash .github/ci/postgres.sh start
       - name: Run legacy backend tests
-        run: npx vitest run --project=legacy --project=long-transactions --project=database-performance --shard=${{ matrix.shard }}/2
+        run: bash ../.github/ci/with-memory-report.sh npx vitest run --project=legacy --project=long-transactions --project=database-performance --shard=${{ matrix.shard }}/2
         env:
           ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
       - name: Stop PostgreSQL

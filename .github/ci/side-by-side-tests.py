@@ -24,6 +24,7 @@ CARGO = ["cargo", "test", "-p", "krnl-api", "--lib", "--features", "test-identit
 # What the feature changes, as the source names it. PERSON is lib.rs's name for x-krnl-person.
 MARKERS = re.compile(r"test-identities|SERVES_TEST_PEOPLE|x-krnl-person|\bPERSON\b|JOBS_PATH|/api/health")
 TEST_FN = re.compile(r"#\[(?:tokio::)?test[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
+SNAPSHOT_HEALTH_TEST = "snapshot::tests::a_fenced_workspace_moves_whole_and_takes_no_writes_meanwhile"
 
 
 def listed(extra):
@@ -36,11 +37,22 @@ def chosen(names):
     by_fn = {}
     for name in names:
         by_fn.setdefault(name.rsplit("::", 1)[-1], []).append(name)
-    modules, files = set(), []
+    modules, exact, files = set(), set(), []
     for path in sorted(CRATE.rglob("*.rs")):
         text = path.read_text()
-        if not MARKERS.search(text):
+        markers = MARKERS.findall(text)
+        if not markers:
             continue
+        # This direct health request belongs to one test. If more feature markers appear
+        # in the file, select the whole module again so shared helpers are covered.
+        if (path.relative_to(CRATE).as_posix() == "snapshot/tests.rs"
+                and markers == ["/api/health"] and SNAPSHOT_HEALTH_TEST in names):
+            health = text.index('"/api/health"') if '"/api/health"' in text else -1
+            preceding = list(TEST_FN.finditer(text, 0, health))
+            if preceding and preceding[-1].group(1) == SNAPSHOT_HEALTH_TEST.rsplit("::", 1)[-1]:
+                exact.add(SNAPSHOT_HEALTH_TEST)
+                files.append("snapshot/tests.rs (1 test)")
+                continue
         # Code that checks the header is tested from its own module's files too (foo.rs, foo/tests.rs).
         own = [path] if path.name == "lib.rs" else [path, *sorted(path.with_suffix("").rglob("*.rs"))]
         fns = [f for p in own for f in TEST_FN.findall(p.read_text())]
@@ -50,7 +62,7 @@ def chosen(names):
             sys.exit(f"side-by-side-tests: none of {path}'s tests are in the list")
         modules |= found
         files.append(f"{path.relative_to(CRATE)} ({len(fns)} tests)")
-    picked = [n for n in names if n.rsplit("::", 1)[0] in modules or any(n.startswith(m + "::") for m in modules)]
+    picked = [n for n in names if n in exact or any(n.startswith(m + "::") for m in modules)]
     print("side-by-side-tests: files that touch the feature:", *files, sep="\n  ")
     print(f"side-by-side-tests: {len(picked)} of {len(names)} tests, in {len(modules)} modules", flush=True)
     return picked

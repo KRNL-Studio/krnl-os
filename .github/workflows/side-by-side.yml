@@ -12,12 +12,35 @@ name: Side-by-side
 # report (each call, and both answers where they differ) is kept as an artifact, with known.patch
 # when the list has stale entries: the patch that drops them.
 #
-# Run nightly on main, on request, or when a pull request has the side-by-side label.
+# Run nightly on main, on request, or when a pull request that touches the comparison or either backend has the side-by-side label.
 # Before the comparison, node --test checks the scripts, the form page's HTML against the TS
 # renderer, and the core's dev mode passes against @krnl/devmode's verifier.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'krnl/crates/krnl-api/**'
+      - 'krnl/crates/krnl-core/**'
+      - 'krnl/crates/krnl-docs/**'
+      - 'krnl/crates/krnl-import/**'
+      - 'krnl/crates/krnl-keys/**'
+      - 'krnl/crates/krnl-mcp/**'
+      - 'krnl/crates/krnl-store/**'
+      - 'krnl/.cargo/**'
+      - 'krnl/Cargo.toml'
+      - 'krnl/Cargo.lock'
+      - 'krnl/rust-toolchain.toml'
+      - 'krnl/tools/side-by-side/**'
+      - 'hub/**'
+      - '!hub/**/*.test.*'
+      - '!hub/**/*.md'
+      - 'hub/src/pages/legal/*.md'
+      - 'packages/devmode/**'
+      - '.claude/skills/verify/**'
+      - '.github/workflows/side-by-side.yml'
+      - '.github/ci/postgres.sh'
+      - '.github/ci/side-by-side-tests.py'
+      - '.github/ci/test-with-temp.py'
   schedule:
     - cron: '47 22 * * *'
   # Actions, Side-by-side, Run workflow: any branch.
@@ -28,7 +51,7 @@ permissions:
 
 # A new push to a pull request replaces its run still in progress. Runs on main all finish.
 concurrency:
-  group: side-by-side-${{ github.event.pull_request.number || github.run_id }}
+  group: side-by-side-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || 'code' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -38,8 +61,12 @@ env:
 jobs:
   side-by-side:
     name: side-by-side (G1)
-    # Keep the check on every PR. GitHub reports a successful skip without starting a runner.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'side-by-side')
+    # On pull requests it runs only with the side-by-side label: it takes ~20 min of one of the two guest slots.
+    # The path filter above still skips it when the labelled PR cannot affect the comparison.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'side-by-side'))
     # Keep the Ubuntu 24.04 environment for both backends and the comparison.
     runs-on: [self-hosted, linux, x64, krnl-2404]
     # The setup hook waits for one of two slots. Allow an hour there and another
@@ -79,10 +106,6 @@ jobs:
       - name: Build krnl-serve, serving several people
         working-directory: krnl
         run: cargo build -p krnl-api --bin krnl-serve --features test-identities --locked
-      - name: Test the Rust code that test-identities can change
-        if: github.event_name == 'pull_request'
-        working-directory: krnl
-        run: python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/side-by-side-tests.py --locked
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
