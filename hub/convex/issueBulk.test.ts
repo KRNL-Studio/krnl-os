@@ -919,7 +919,7 @@ test('1,200 issues change in the background in pieces, and one Undo puts them al
   await expect(w.owner.mutation(api.issueBulk.undoJob, { workspaceId: w.ws, jobId })).rejects.toThrow(/cannot be undone/);
   // Only the person who started a job sees it or undoes it.
   expect(await w.priya.query(api.issueBulk.job, { workspaceId: w.ws, jobId })).toBeNull();
-}, 300_000);
+}, 600_000); // Over 1,000 issues: ~300 s on the ROG CI guest, so 300 s timed out (26 Nov).
 
 test('a job past 500 tells each person once and starts one run per folder, and says what it skipped', async () => {
   const w = await world();
@@ -941,7 +941,7 @@ test('a job past 500 tells each person once and starts one run per folder, and s
 
   const started = await w.t.run(async (ctx) => ctx.db.query('issueBulkJobs').take(5));
   expect(started).toHaveLength(2);
-}, 300_000);
+}, 600_000); // Over 1,000 issues: ~300 s on the ROG CI guest, so 300 s timed out (26 Nov).
 
 test('an issue that cannot change is counted as skipped over every piece, and the rest go on', async () => {
   const w = await world();
