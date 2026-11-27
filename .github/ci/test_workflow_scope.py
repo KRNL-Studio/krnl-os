@@ -35,6 +35,10 @@ def matches_paths(path, patterns):
 
 
 class ReleaseWorkflowScopeTests(unittest.TestCase):
+    def test_desktop_ui_build_uses_the_2204_guest(self):
+        ui = read_workflow(DESKTOP)["jobs"]["ui"]
+        self.assertEqual(ui["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"])
+
     def test_desktop_prs_build_updater_fixtures_without_packaging_the_release(self):
         workflow = read_workflow(DESKTOP)
         paths = workflow["on"]["pull_request"]["paths"]
