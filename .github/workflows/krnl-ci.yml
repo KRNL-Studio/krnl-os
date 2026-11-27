@@ -1,10 +1,11 @@
 name: Core CI
+run-name: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci-mold-benchmark' && 'Core CI mold trial' || '' }}
 
 # Run the Rust workspace checks for core code and its CI inputs.
 on:
   pull_request:
     # labeled: adding the "mac windows" label runs the Mac and Windows jobs on that pull request. A
-    # label event runs nothing else, and no other label runs anything.
+    # label event runs only its requested jobs, including the opt-in mold trial.
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
@@ -112,7 +113,7 @@ jobs:
 
   core-tests:
     name: core tests
-    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    if: github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark')
     runs-on: [self-hosted, linux, x64, krnl-2604] # The workspace tests need this guest's larger memory allocation.
     env:
       # The workspace tests can outlast the compiler cache server's idle timeout.
@@ -147,10 +148,16 @@ jobs:
       # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
       - name: Install libdbus
         run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
+      - name: Use mold for the labelled linker trial
+        if: github.event.action == 'labeled' && github.event.label.name == 'ci-mold-benchmark'
+        run: |
+          command -v mold >/dev/null || (sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends mold)
+          mold --version
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
       # Keep fixtures on the guest's quota disk. Both configurations share the Cargo target,
       # and the feature-on suite runs even if the production-feature suite fails.
       - name: Test the workspace
-        run: python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --locked --no-fail-fast
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --locked --no-fail-fast
       - name: Test the Rust code that test-identities can change
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.identities.outputs.run != '') }}
         run: python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/side-by-side-tests.py --locked
