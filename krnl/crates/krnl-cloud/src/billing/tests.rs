@@ -928,17 +928,45 @@ async fn delayed_outage_processing_counts_retention_from_the_access_deadline() {
 }
 
 #[tokio::test]
-async fn definitive_checkout_rejection_releases_the_attempt_trial_and_slug() {
+async fn definitive_checkout_rejection_releases_the_hold_and_restores_the_invite() {
     let fixture = Fixture::new().await;
     let owner = fixture.owner("owner_alice");
-    let id = fixture.reserve("owner_alice", "solo", 1);
+    let invite = crate::random_token();
+    let invite_digest = crate::invites::digest(&invite).unwrap();
+    fixture.conn(|db| {
+        db.execute(
+            "INSERT INTO workspace_invites (id, digest, email, created_at, expires_at)
+             VALUES ('invite_fixture', ?1, 'owner_alice@example.test', ?2, ?3)",
+            params![invite_digest, fixture.since, fixture.since + DAY],
+        )
+        .unwrap();
+    });
+    let fields = [
+        ("csrf_token", owner.1.as_str()),
+        ("invite", &invite),
+        ("display_name", "Fixture"),
+        ("slug", "fixture-solo"),
+        ("plan", "solo"),
+        ("seats", "1"),
+    ];
+    let reserve = || fixture.post(&owner, "/workspaces", ORIGIN, &fields);
+    let reserved_workspace = || {
+        fixture.conn(|db| {
+            db.query_row("SELECT workspace_id FROM slug_reservations", [], |r| r.get::<_, String>(0)).unwrap()
+        })
+    };
+    assert_eq!(reserve().await.status(), StatusCode::SEE_OTHER);
+    let id = reserved_workspace();
+    assert_eq!(fixture.count("SELECT count(*) FROM workspace_invites WHERE used_at IS NOT NULL"), 1);
     fixture.fake.lock().unwrap().reject_checkout = true;
     assert_eq!(fixture.checkout(&owner, &id, "1", "14").await, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(fixture.count("SELECT count(*) FROM checkout_attempts WHERE state = 'closed'"), 1);
     assert_eq!(fixture.count("SELECT count(*) FROM owner_trials"), 0);
     assert_eq!(fixture.count("SELECT count(*) FROM slug_reservations"), 0);
     assert_eq!(fixture.count("SELECT count(*) FROM jobs"), 0);
-    let second = fixture.reserve("owner_alice", "solo", 1);
+    assert_eq!(reserve().await.status(), StatusCode::SEE_OTHER);
+    let second = reserved_workspace();
+    assert_ne!(second, id);
     assert_eq!(fixture.checkout(&owner, &second, "1", "14").await, StatusCode::SEE_OTHER);
 }
 

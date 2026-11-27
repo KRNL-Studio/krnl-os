@@ -1,4 +1,6 @@
 ALTER TABLE checkout_attempts ADD COLUMN verified_email TEXT;
+ALTER TABLE slug_reservations ADD COLUMN invite_id TEXT REFERENCES workspace_invites(id);
+CREATE UNIQUE INDEX slug_reservations_by_invite ON slug_reservations(invite_id) WHERE invite_id IS NOT NULL;
 ALTER TABLE workspaces ADD COLUMN suspended_at INTEGER;
 ALTER TABLE billing_payments ADD COLUMN fully_refunded INTEGER NOT NULL DEFAULT 0 CHECK (fully_refunded IN (0, 1));
 

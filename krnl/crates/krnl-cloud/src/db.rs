@@ -486,8 +486,8 @@ pub(crate) fn reserve_workspace(
         params![id, owner, request.display_name, request.plan.name(), request.seats, LAUNCH_REGION, now],
     )?;
     tx.execute(
-        "INSERT INTO slug_reservations (slug, workspace_id, expires_at) VALUES (?1, ?2, ?3)",
-        params![request.slug, id, now + RESERVATION_SECS],
+        "INSERT INTO slug_reservations (slug, workspace_id, expires_at, invite_id) VALUES (?1, ?2, ?3, ?4)",
+        params![request.slug, id, now + RESERVATION_SECS, invite],
     )?;
     tx.execute("UPDATE workspace_invites SET used_at = ?1 WHERE id = ?2", params![now, invite])?;
     audit(&tx, &owner, Some(&id), "workspace.reserved", now)?;

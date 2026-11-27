@@ -371,6 +371,11 @@ fn reject(conn: &mut Connection, env: &str, attempt: &Attempt) -> Result<()> {
     )?;
     if closed == 1 {
         tx.execute("DELETE FROM owner_trials WHERE attempt_id = ?1 AND consumed = 0", [&attempt.id])?;
+        tx.execute(
+            "UPDATE workspace_invites SET used_at = NULL
+              WHERE id = (SELECT invite_id FROM slug_reservations WHERE workspace_id = ?1)",
+            [&attempt.workspace],
+        )?;
         tx.execute("DELETE FROM slug_reservations WHERE workspace_id = ?1", [&attempt.workspace])?;
         tx.execute(
             "DELETE FROM jobs WHERE environment = ?1 AND action = 'checkout' AND reference = ?2",
