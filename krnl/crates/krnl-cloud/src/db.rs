@@ -9,9 +9,17 @@ use uuid::Uuid;
 use crate::policy::{LAUNCH_REGION, SOLO_SEATS, TEAM_MINIMUM_SEATS};
 
 const APPLICATION_ID: i32 = 0x4b434c44; // KCLD
-const MIGRATIONS: &[&str] =
-    &[include_str!("../migrations/001-control.sql"), include_str!("../migrations/002-workos-session.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001-control.sql"),
+    include_str!("../migrations/002-workos-session.sql"),
+    include_str!("../migrations/003-workspace-invites.sql"),
+];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
+pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
+pub(crate) const OWNER_ATTEMPTS: i64 = 10;
+pub(crate) const GLOBAL_ATTEMPTS: i64 = 60;
+pub(crate) const ATTEMPT_WINDOW_SECS: i64 = 60;
+const MAX_HOLDS: i64 = 3;
 const RESERVED: &[&str] = &[
     "admin",
     "api",
@@ -145,39 +153,46 @@ impl ControlDb {
     }
 }
 
+pub(crate) struct AuthFlow {
+    pub verifier: String,
+    pub invite_digest: Option<[u8; 32]>,
+}
+
 pub(crate) fn start_flow(
     conn: &mut Connection,
     digest: [u8; 32],
     state: String,
-    verifier: String,
+    flow: AuthFlow,
     now: i64,
-    expires_at: i64,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("DELETE FROM auth_flows WHERE expires_at <= ?1", [now])?;
     tx.execute(
-        "INSERT INTO auth_flows (digest, state, pkce_verifier, expires_at) VALUES (?1, ?2, ?3, ?4)",
-        params![digest, state, verifier, expires_at],
+        "INSERT INTO auth_flows (digest, state, pkce_verifier, expires_at, invite_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![digest, state, flow.verifier, now + crate::FLOW_SECS as i64, flow.invite_digest],
     )?;
     tx.commit()?;
     Ok(())
 }
 
-pub(crate) fn consume_flow(conn: &mut Connection, digest: [u8; 32], state: &str) -> Result<Option<String>> {
+pub(crate) fn consume_flow(conn: &mut Connection, digest: [u8; 32], state: &str) -> Result<Option<AuthFlow>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let verifier = tx
+    let flow = tx
         .query_row(
-            "DELETE FROM auth_flows WHERE digest = ?1 AND state = ?2 AND expires_at > ?3 RETURNING pkce_verifier",
+            "DELETE FROM auth_flows WHERE digest = ?1 AND state = ?2 AND expires_at > ?3
+             RETURNING pkce_verifier, invite_digest",
             params![digest, state, crate::now()],
-            |row| row.get(0),
+            |row| Ok(AuthFlow { verifier: row.get(0)?, invite_digest: row.get(1)? }),
         )
         .optional()?;
     tx.commit()?;
-    Ok(verifier)
+    Ok(flow)
 }
 
 pub(crate) struct NewSession {
     pub digest: [u8; 32],
+    pub invite_digest: Option<[u8; 32]>,
+    pub verified_email: Option<String>,
     pub sid: String,
     pub access_until: i64,
     pub refresh_ciphertext: Vec<u8>,
@@ -209,8 +224,9 @@ pub(crate) fn start_session(
     }
     tx.execute(
         "INSERT INTO dashboard_sessions
-             (digest, account_id, workos_sid, access_until, refresh_ciphertext, authenticated_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (digest, account_id, workos_sid, access_until, refresh_ciphertext, authenticated_at, expires_at,
+              invite_digest, verified_email)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             new.digest,
             account,
@@ -218,7 +234,9 @@ pub(crate) fn start_session(
             new.access_until,
             new.refresh_ciphertext,
             new.authenticated_at,
-            new.expires_at
+            new.expires_at,
+            new.invite_digest,
+            new.verified_email
         ],
     )?;
     audit(&tx, &account, None, "session.started", now)?;
@@ -264,23 +282,28 @@ pub(crate) fn session(conn: &Connection, digest: [u8; 32], now: i64) -> Result<O
         .optional()?)
 }
 
+pub(crate) struct RefreshedSession {
+    pub access_until: i64,
+    pub ciphertext: Vec<u8>,
+    pub verified_email: Option<String>,
+}
+
 pub(crate) fn keep_refresh(
     conn: &mut Connection,
     digest: [u8; 32],
-    access_until: i64,
-    ciphertext: Vec<u8>,
+    refresh: RefreshedSession,
 ) -> Result<Option<String>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = crate::now();
-    let owner = if access_until <= now {
+    let owner = if refresh.access_until <= now {
         end_session(&tx, digest, now)?;
         None
     } else {
         tx.query_row(
-            "UPDATE dashboard_sessions SET access_until = ?2, refresh_ciphertext = ?3
-              WHERE digest = ?1 AND expires_at > ?4
+            "UPDATE dashboard_sessions SET access_until = ?2, refresh_ciphertext = ?3, verified_email = ?4
+              WHERE digest = ?1 AND expires_at > ?5
               RETURNING account_id",
-            params![digest, access_until, ciphertext, now],
+            params![digest, refresh.access_until, refresh.ciphertext, refresh.verified_email, now],
             |row| row.get(0),
         )
         .optional()?
@@ -322,15 +345,82 @@ pub(crate) enum Reservation {
     Created(Workspace),
     Taken,
     SignedOut,
+    InviteRequired,
+    HoldLimit,
 }
 
-pub(crate) fn reserve_workspace(conn: &mut Connection, digest: [u8; 32], request: NewWorkspace) -> Result<Reservation> {
+pub(crate) enum WorkspaceAttempt {
+    Allowed,
+    Limited,
+    SignedOut,
+}
+
+pub(crate) fn record_workspace_attempt(
+    conn: &mut Connection,
+    digest: [u8; 32],
+    clock: impl FnOnce() -> i64,
+) -> Result<WorkspaceAttempt> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock();
+    let Some(owner) = session_owner(&tx, digest, now)? else {
+        return Ok(WorkspaceAttempt::SignedOut);
+    };
+    tx.execute("DELETE FROM workspace_attempts WHERE attempted_at <= ?1", [now - ATTEMPT_WINDOW_SECS])?;
+    let (global, owner_count): (i64, i64) = tx.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE owner_id = ?1) FROM workspace_attempts",
+        [&owner],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if owner_count >= OWNER_ATTEMPTS || global >= GLOBAL_ATTEMPTS {
+        return Ok(WorkspaceAttempt::Limited);
+    }
+    tx.execute("INSERT INTO workspace_attempts (owner_id, attempted_at) VALUES (?1, ?2)", params![owner, now])?;
+    tx.commit()?;
+    Ok(WorkspaceAttempt::Allowed)
+}
+
+pub(crate) fn usable_invite(
+    conn: &Connection,
+    session_digest: [u8; 32],
+    invite_digest: Option<[u8; 32]>,
+    now: i64,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT i.id FROM dashboard_sessions s
+             JOIN workspace_invites i ON i.digest = coalesce(?2, s.invite_digest) AND i.email = s.verified_email
+             WHERE s.digest = ?1 AND s.expires_at > ?3 AND s.access_until > ?3
+                 AND i.expires_at > ?3 AND i.revoked_at IS NULL AND i.used_at IS NULL",
+            params![session_digest, invite_digest, now],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn reserve_workspace(
+    conn: &mut Connection,
+    digest: [u8; 32],
+    invite_digest: Option<[u8; 32]>,
+    request: NewWorkspace,
+) -> Result<Reservation> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = crate::now();
     let Some(owner) = session_owner(&tx, digest, now)? else {
         return Ok(Reservation::SignedOut);
     };
+    let Some(invite) = usable_invite(&tx, digest, invite_digest, now)? else {
+        return Ok(Reservation::InviteRequired);
+    };
     tx.execute("DELETE FROM slug_reservations WHERE expires_at <= ?1", [now])?;
+    let holds: i64 = tx.query_row(
+        "SELECT count(*) FROM workspaces w JOIN slug_reservations r ON r.workspace_id = w.id
+          WHERE w.owner_id = ?1 AND w.slug IS NULL",
+        [&owner],
+        |row| row.get(0),
+    )?;
+    if holds >= MAX_HOLDS {
+        return Ok(Reservation::HoldLimit);
+    }
     let taken: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM workspaces WHERE slug = ?1)
              OR EXISTS (SELECT 1 FROM slug_reservations WHERE slug = ?1)",
@@ -351,6 +441,7 @@ pub(crate) fn reserve_workspace(conn: &mut Connection, digest: [u8; 32], request
         "INSERT INTO slug_reservations (slug, workspace_id, expires_at) VALUES (?1, ?2, ?3)",
         params![request.slug, id, now + RESERVATION_SECS],
     )?;
+    tx.execute("UPDATE workspace_invites SET used_at = ?1 WHERE id = ?2", params![now, invite])?;
     audit(&tx, &owner, Some(&id), "workspace.reserved", now)?;
     let workspace = workspace_status(&tx, &owner, &id, now)?.context("reservation has no workspace")?;
     tx.commit()?;
@@ -361,9 +452,16 @@ pub(crate) fn workspace_status(conn: &Connection, owner: &str, id: &str, now: i6
     Ok(conn.query_row(&format!("{WORKSPACE_VIEW} AND w.id = ?3"), params![now, owner, id], workspace_row).optional()?)
 }
 
-pub(crate) fn workspaces(conn: &Connection, owner: &str, now: i64) -> Result<Vec<Workspace>> {
-    let mut stmt = conn.prepare(&format!("{WORKSPACE_VIEW} ORDER BY w.created_at DESC, w.id"))?;
-    let rows = stmt.query_map(params![now, owner], workspace_row)?;
+pub(crate) fn workspaces(conn: &Connection, owner: &str, before: Option<Uuid>, now: i64) -> Result<Vec<Workspace>> {
+    let before = before.map(|id| id.to_string());
+    let cursor = if before.is_some() {
+        "AND (w.created_at, w.id) < (SELECT created_at, id FROM workspaces WHERE owner_id = ?2 AND id = ?3)"
+    } else {
+        ""
+    };
+    let mut stmt =
+        conn.prepare(&format!("{WORKSPACE_VIEW} {cursor} ORDER BY w.created_at DESC, w.id DESC LIMIT ?4"))?;
+    let rows = stmt.query_map(params![now, owner, before, WORKSPACE_PAGE_SIZE + 1], workspace_row)?;
     Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
 }
 
