@@ -12,7 +12,7 @@ name: Side-by-side
 # report (each call, and both answers where they differ) is kept as an artifact, with known.patch
 # when the list has stale entries: the patch that drops them.
 #
-# Run nightly on main, on request, and on pull requests that touch the comparison or either backend.
+# Run nightly on main, on request, or when a pull request that touches the comparison or either backend has the side-by-side label.
 # Before the comparison, node --test checks the scripts, the form page's HTML against the TS
 # renderer, and the core's dev mode passes against @krnl/devmode's verifier.
 on:
@@ -61,7 +61,12 @@ env:
 jobs:
   side-by-side:
     name: side-by-side (G1)
-    if: github.event.action != 'labeled' || github.event.label.name == 'side-by-side'
+    # On pull requests it runs only with the side-by-side label: it takes ~20 min of one of the two guest slots.
+    # The path filter above still skips it when the labelled PR cannot affect the comparison.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'side-by-side'))
     # Keep the Ubuntu 24.04 environment for both backends and the comparison.
     runs-on: [self-hosted, linux, x64, krnl-2404]
     # The setup hook waits for one of two slots. Allow an hour there and another

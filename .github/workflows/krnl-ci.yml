@@ -154,6 +154,10 @@ jobs:
           command -v mold >/dev/null || (sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends mold)
           mold --version
           echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+      # SCCACHE_IDLE_TIMEOUT=0 keeps one cache server for both test steps. Start it here, outside
+      # test-with-temp.py, so its scratch directory is not the per-step TMPDIR removed after each step.
+      - name: Start the compiler cache server
+        run: if [[ "${RUSTC_WRAPPER:-}" == */sccache ]]; then "$RUSTC_WRAPPER" --start-server || "$RUSTC_WRAPPER" --show-stats > /dev/null; fi
       # Keep fixtures on the guest's quota disk. Both configurations share the Cargo target,
       # and the feature-on suite runs even if the production-feature suite fails.
       - name: Test the workspace
