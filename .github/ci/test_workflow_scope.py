@@ -56,8 +56,13 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         fixtures = next(step for step in linux_steps if step.get("name") == "Build the update test's two versions")
         self.assertNotIn("if", fixtures)
         self.assertIn("tools/update-test.sh build", fixtures["run"])
-        self.assertEqual(jobs["update-linux"]["needs"], "linux")
-        self.assertNotIn("if", jobs["update-linux"])
+        self.assertEqual(jobs["linux-pr"]["steps"], linux_steps)
+        self.assertEqual(jobs["linux-pr"]["needs"], "ui-pr")
+        for job in ("ui-pr", "linux-pr"):
+            self.assertEqual(jobs[job]["if"], "github.event_name == 'pull_request'")
+            self.assertNotIn("permissions", jobs[job])
+        self.assertEqual(jobs["update-linux"]["needs"], ["linux", "linux-pr"])
+        self.assertIn("needs.linux-pr.result == 'success'", jobs["update-linux"]["if"])
         for job in ("sign", "publish"):
             self.assertIn("update-linux", jobs[job]["needs"])
 
@@ -84,6 +89,23 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         self.assertEqual(
             {row["runner"]: set(row["targets"].split()) for row in matrix},
             {"krnl-2204": {x86, arm}, "krnl-2404": {x86, arm}, "krnl-2604": {x86}},
+        )
+
+    def test_releases_transfer_files_without_actions_artifacts(self):
+        for name in (DESKTOP, RUNNER):
+            jobs = read_workflow(name)["jobs"]
+            for job in jobs.values():
+                for step in job["steps"]:
+                    uses = step.get("uses", "")
+                    self.assertFalse(uses.startswith(("actions/upload-artifact@", "actions/download-artifact@")))
+                    if uses == "./.github/actions/release-transfer" and "digest" in step["with"]:
+                        self.assertIn(".outputs.", step["with"]["digest"] + str(job.get("env", {})))
+
+    def test_desktop_opens_both_linux_formats_on_every_supported_ubuntu(self):
+        matrix = read_workflow(DESKTOP)["jobs"]["open-linux"]["strategy"]["matrix"]["include"]
+        self.assertEqual(
+            {(row["package"], row["runner"]) for row in matrix},
+            {(package, runner) for package in ("deb", "appimage") for runner in ("krnl-2204", "krnl-2404", "krnl-2604")},
         )
 
 
@@ -122,6 +144,7 @@ class WorkflowScopeTests(unittest.TestCase):
             "krnl/README.md": set(),
             ".github/workflows/krnl-release.yml": {DESKTOP},
             ".github/workflows/krnld-release.yml": {RUNNER},
+            ".github/actions/release-transfer/transfer.sh": {DESKTOP, RUNNER},
         }.items():
             with self.subTest(path=path):
                 triggered = {name for name, patterns in filters.items() if matches_paths(path, patterns)}
