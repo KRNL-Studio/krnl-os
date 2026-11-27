@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils';
 import { Transform } from './landing/Transform';
 import { CodeCard, Flaps } from './landing/Invite';
 import { Near, Reveal } from './landing/motion';
+import { Pricing, PricingNavLink } from './landing/Pricing';
 import './landing/landing.css';
 
 // The two big interactive demos load when they are about to scroll into view.
@@ -36,6 +37,7 @@ export function Landing() {
         <Section id="live" tint kicker="always up to date" title={<>Live for everyone, <span className="l-serif">everywhere</span></>} sub="Changes show up as they happen, whether you are on a laptop or a phone.">
           <Live />
         </Section>
+        <Pricing />
         <FinalCta />
       </main>
       <Footer />
@@ -63,6 +65,7 @@ function Header() {
           <a href="#agents" className="transition-colors hover:text-[var(--ink)]">Agents</a>
           <a href="#invite" className="transition-colors hover:text-[var(--ink)]">Invites</a>
           <a href="#live" className="transition-colors hover:text-[var(--ink)]">Live</a>
+          <PricingNavLink className="transition-colors hover:text-[var(--ink)]" />
         </nav>
         <div className="ml-auto flex items-center gap-1 sm:gap-2">
           <a href="/signin" className="flex h-9 items-center rounded-full px-3.5 text-[14px] font-medium text-[var(--ink-80)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)]">

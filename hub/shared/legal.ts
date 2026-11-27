@@ -2,7 +2,7 @@
 
 /** Controls whether the pages and Terms acceptance are live in production. While off, production has no
  *  pages, no footer links and no Terms to accept; local development and verification show the pages. */
-export const LEGAL_LIVE = false;
+export const LEGAL_LIVE = true;
 
 /** Raise this when the Terms change in a way people must accept again. */
 export const TERMS_VERSION = 1;
