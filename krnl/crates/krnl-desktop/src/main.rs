@@ -34,6 +34,7 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 mod macos;
 mod menu;
 mod native_auth;
+mod navigation;
 mod remote_homes;
 mod save_file;
 mod startup;
@@ -157,7 +158,11 @@ fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, 
         // The window stays on the core. A link elsewhere is not followed inside it, so no other
         // site ever runs where the launch token is.
         .on_navigation(move |url| {
-            let ok = url.as_str().starts_with(&format!("{allowed}/"));
+            let ok = navigation::allow_navigation(url.as_str(), &allowed, |release| {
+                if !open_github_browser(release) {
+                    tracing::warn!("could not open the desktop release in the system browser");
+                }
+            });
             if !ok {
                 tracing::info!("blocked navigation outside the core");
             }
@@ -279,7 +284,7 @@ async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
     Ok((listener, port))
 }
 
-/// Native GitHub opens only fixed github.com destinations selected by krnl-api.
+/// Open a fixed GitHub destination in the system browser.
 fn open_github_browser(url: &'static str) -> bool {
     #[cfg(target_os = "macos")]
     let command = std::process::Command::new("/usr/bin/open").arg(url).status();

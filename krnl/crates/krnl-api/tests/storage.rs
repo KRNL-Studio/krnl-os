@@ -329,6 +329,7 @@ async fn the_ceiling_counts_every_workspace_and_refuses_with_507() {
     let answer = send(&served, &link, &[3, 4], None, false).await;
     assert_eq!(answer.status, 507);
     assert_eq!(answer.body, json!({ "code": "storage_full", "error": storage::STORAGE_FULL }));
+    assert!(storage::STORAGE_FULL.contains("support@krnl.studio"));
     private(&answer);
     assert_eq!(count(&served, "_storage"), 1);
     let again = send(&served, &link, &[3, 4], None, false).await;
