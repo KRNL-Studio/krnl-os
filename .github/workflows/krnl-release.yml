@@ -99,7 +99,7 @@ jobs:
       packages: write
     outputs:
       files: ${{ steps.release-ui.outputs.digest }}
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-2204]
     steps: &ui_steps
       - uses: actions/checkout@v4
         with:
@@ -131,7 +131,7 @@ jobs:
   ui-pr:
     name: build (PR UI)
     if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: [self-hosted, linux, x64, krnl-2204]
     outputs:
       cache-attempt: ${{ github.run_attempt }}
     steps: *ui_steps
