@@ -1,0 +1,17 @@
+name = "krnl-status"
+main = "src/index.ts"
+compatibility_date = "2026-11-27"
+workers_dev = true
+preview_urls = false
+send_metrics = false
+
+[triggers]
+crons = ["*/2 * * * *"]
+
+[[durable_objects.bindings]]
+name = "STATUS"
+class_name = "StatusMonitor"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["StatusMonitor"]
