@@ -330,8 +330,8 @@ async fn escrow_failure_stages_no_secrets_and_missing_backup_keeps_ingress_close
 }
 
 #[tokio::test]
-async fn a_different_persisted_workspace_id_blocks_the_first_backup() {
-    for step in [Step::VerifyIdentity, Step::VerifyBackup] {
+async fn a_different_persisted_workspace_id_blocks_backup_or_ingress() {
+    for step in [Step::VerifyIdentity, Step::VerifyBackup, Step::Open] {
         let mut f = Fixture::new(Escrow::default(), false);
         f.run_to(step).await;
         f.worker.core = Box::new(CoreDouble {
@@ -345,7 +345,10 @@ async fn a_different_persisted_workspace_id_blocks_the_first_backup() {
             f.text("SELECT provision_review FROM resources").as_deref(),
             Some("core reported a different workspace ID")
         );
-        assert!(f.text("SELECT last_verified_backup FROM resources").is_none());
+        assert_eq!(
+            f.text("SELECT last_verified_backup FROM resources").as_deref(),
+            (step == Step::Open).then_some(BACKUP)
+        );
         assert!(f.route().is_none());
     }
 }

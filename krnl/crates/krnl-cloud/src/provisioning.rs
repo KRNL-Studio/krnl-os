@@ -299,6 +299,8 @@ impl Worker {
             }
             Step::Open => {
                 let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
+                let keys = self.load_keys(lease).await?;
+                self.verify_identity(id, &target, keys.admin_token()).await?;
                 evidence.upstream = Some(target.address.to_string());
             }
             Step::Complete => unreachable!("a completed provision is not runnable"),
