@@ -27,7 +27,7 @@ use super::agent_api::shapes::plain;
 use super::agent_hooks::{on_agent_addressed, on_agent_given_issues, Addressed};
 use super::args::{args, id_arg, nullable, optional};
 use super::duplicates::{likeliest, words_of};
-use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
+use super::js::{js_len, js_number, js_number_text, js_slice, js_space, js_trim, truthy};
 use super::notify::{notify, notify_routed, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
@@ -2284,11 +2284,6 @@ pub(crate) fn move_issue_for(
 }
 
 /* ------------------------------------------------------------------ "Done when" */
-
-/// JavaScript's `\s`: what `trim` takes away.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
-}
 
 /// One item's text as ticks keep it: spaces run together, nothing at either end (shared/checklist.ts itemKey).
 fn item_key(text: &str) -> String {

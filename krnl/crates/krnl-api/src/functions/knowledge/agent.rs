@@ -20,7 +20,7 @@ use crate::functions::agent_api::args::{need, optional_ref, str, Args, TEXT_MAX}
 use crate::functions::agent_api::names::{folder_for, project_for};
 use crate::functions::agent_api::shapes::iso;
 use crate::functions::agent_api::Verified;
-use crate::functions::js::js_len;
+use crate::functions::js::{js_len, js_space};
 use crate::functions::paging::PageOpts;
 use crate::functions::str_of;
 use crate::rpc::Ctx;
@@ -262,10 +262,7 @@ pub fn docs(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>
             entry.insert("folder".into(), json!(path));
         }
         entry.insert("updated".into(), json!(iso(d.get("updatedAt").and_then(Value::as_f64).unwrap_or(f64::NAN))?));
-        let words = str_of(d, "markdown")
-            .split(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-            .filter(|w| !w.is_empty())
-            .count();
+        let words = str_of(d, "markdown").split(js_space).filter(|w| !w.is_empty()).count();
         entry.insert("words".into(), json!(words));
         out.push(row.map(|_| Value::Object(entry)));
     }

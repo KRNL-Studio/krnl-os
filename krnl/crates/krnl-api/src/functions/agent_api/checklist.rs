@@ -2,12 +2,7 @@
 //! it. A copy of `functions/issues.rs` checklist_of, which that module keeps private; the two go
 //! together once one of them is shared.
 
-use crate::functions::js::{js_slice, js_trim};
-
-/// JavaScript's `\s`: what `trim` takes away.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
-}
+use crate::functions::js::{js_slice, js_space, js_trim};
 
 /// One item's text as ticks keep it: spaces run together, nothing at either end (itemKey).
 fn item_key(text: &str) -> String {

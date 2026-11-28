@@ -23,6 +23,7 @@ use super::super::js::{js_number, truthy};
 use super::super::paging::PageOpts;
 use super::super::{now_ms, str_of};
 use crate::access::{in_workspace, viewer_for, Access, Feature, Level, Place, UNRESOLVED};
+use crate::functions::js::js_space;
 use crate::rpc::Ctx;
 
 /// TS: knowledge.ts:295 searchTypes, in the order a search reads them.
@@ -208,7 +209,7 @@ pub(crate) fn doc_body(doc: &Doc) -> AppResult<String> {
 /// `s.toLowerCase().startsWith(t.toLowerCase())` and the rest after `t.length` UTF-16 units.
 /// TS: knowledge.ts:463 withoutTitle.
 fn without_title(body: &str, title: &str) -> String {
-    let trimmed = body.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+    let trimmed = body.trim_start_matches(js_space);
     if trimmed.to_lowercase().starts_with(&title.to_lowercase()) {
         let units: Vec<u16> = trimmed.encode_utf16().collect();
         let cut = title.encode_utf16().count().min(units.len());
