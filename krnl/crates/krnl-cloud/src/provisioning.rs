@@ -532,6 +532,14 @@ fn finish(
     now: i64,
 ) -> anyhow::Result<()> {
     let workspace = lease.workspace.to_string();
+    let rebased: bool = conn.query_row(
+        "SELECT generation IS NOT ?2 FROM jobs WHERE id = ?1",
+        params![job.id, lease.generation],
+        |row| row.get(0),
+    )?;
+    if rebased {
+        return queue::reschedule(conn, job, now, 0);
+    }
     let fence: Option<bool> = conn
         .query_row(
             "SELECT access_state = 'active' AND coalesce(billing_access_until > ?3, 0)

@@ -101,7 +101,7 @@ pub(crate) async fn tick(
     db: &ControlDb,
     billing: &Billing,
     provisioning: Option<&provisioning::Worker>,
-    gateway: &Gateway,
+    gateway: &Arc<Gateway>,
     clock: impl Fn() -> i64 + Copy + Send + Sync + 'static,
 ) -> Result<bool> {
     let env = billing.environment;
@@ -123,14 +123,32 @@ pub(crate) async fn tick(
         return Ok(true);
     }
     let result = tokio::time::timeout(WORK_TIMEOUT, reconcile::fetch(db, billing, &job)).await;
+    let gateway = gateway.clone();
     db.run(move |conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock();
         if !lease_held(&tx, job.id, &job.token, now)? {
             return Ok(());
         }
+        if job.action == "subscription" {
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT generation FROM workspaces WHERE id = ?1 AND generation IS NOT ?2 AND access_state <> 'deleted'",
+                    params![job.workspace, job.generation],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(generation) = current {
+                // Discard work fetched for the old generation and keep the recurring job.
+                tx.execute("UPDATE jobs SET generation = ?2 WHERE id = ?1", params![job.id, generation])?;
+                reschedule(&tx, &job, now, 0)?;
+                tx.commit()?;
+                return Ok(());
+            }
+        }
+        let mut revocation = None;
         let outcome = match result {
-            Ok(Ok(work)) => reconcile::apply(&tx, env, &job, work, now)?,
+            Ok(Ok(work)) => reconcile::apply(&tx, env, &job, work, now, &mut revocation)?,
             Ok(Err(error))
                 if job.action == "webhook"
                     && job.attempts >= 3
@@ -153,7 +171,7 @@ pub(crate) async fn tick(
                 tx.execute("DELETE FROM jobs WHERE id = ?1", [job.id])?;
             }
             reconcile::Outcome::Retry => {
-                reconcile::expire_unverified(&tx, env, &job, now)?;
+                revocation = reconcile::expire_unverified(&tx, env, &job, now)?;
                 if job.attempts == 5 {
                     tracing::warn!(job_id = job.id, "billing reconciliation still needs verification");
                 }
@@ -162,6 +180,9 @@ pub(crate) async fn tick(
             reconcile::Outcome::At(time) => reschedule(&tx, &job, time, 0)?,
         }
         tx.commit()?;
+        if let Some((workspace, old_generation)) = revocation {
+            gateway.disconnect_workspace(&workspace, Some(old_generation));
+        }
         Ok(())
     })
     .await?;

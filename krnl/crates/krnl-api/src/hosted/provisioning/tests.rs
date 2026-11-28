@@ -92,6 +92,38 @@ async fn no_provisioning_routes_are_registered_for_a_legacy_core() {
 }
 
 #[tokio::test]
+async fn only_the_private_host_and_admin_bearer_can_change_a_provisioned_fence() {
+    let dir = test_dir("krnl-provision-fence-auth-");
+    let s3 = mock_s3();
+    let app = workspace(&dir.path().join("krnl.db"), &s3, true);
+    let set_fence = |host, path, token| {
+        let app = app.clone();
+        async move {
+            let request = Request::post(path)
+                .header(header::HOST, host)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(r#"{"readOnly":true}"#))
+                .unwrap();
+            crate::router(app).oneshot(request).await.unwrap().status()
+        }
+    };
+    for path in [
+        FENCE_PATH,
+        "/api/health/../admin/fence",
+        "/api/health/%2e%2e/admin/fence",
+        "/api/admin/%66ence",
+        "/api/health?__path=admin%2Ffence",
+    ] {
+        assert_eq!(set_fence(PUBLIC_HOST, path, USER).await, StatusCode::NOT_FOUND, "{path}");
+        assert!(!app.read_only());
+    }
+    assert_eq!(set_fence(PUBLIC_HOST, FENCE_PATH, ADMIN).await, StatusCode::NOT_FOUND);
+    assert_eq!(set_fence(HOST, FENCE_PATH, USER).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(set_fence(HOST, FENCE_PATH, ADMIN).await, StatusCode::OK);
+    assert!(app.read_only());
+}
+
+#[tokio::test]
 async fn concurrent_requests_and_a_replay_after_restart_share_one_verified_backup() {
     let dir = test_dir("krnl-provision-backup-");
     let s3 = mock_s3();

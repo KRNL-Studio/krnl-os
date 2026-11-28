@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use axum::extract::{Request, State};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -134,16 +134,15 @@ pub(crate) fn router(app: Arc<App>, public: Router) -> Router {
     }
     // The public gateway blocks /api/admin. Keep these routes outside the core's public
     // routing and path rewrites as well, even when the caller has the admin token.
-    let fence_app = app.clone();
     Router::new()
         .route(IDENTITY_PATH, get(identity))
         .route(BACKUP_PATH, post(first_backup))
         .route(FINAL_BACKUP_PATH, post(final_backup))
         .route(BOOTSTRAP_PATH, post(bootstrap_and_backup))
+        .route(FENCE_PATH, axum::routing::any(super::admin_fence))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorise))
         .with_state(app)
-        .fallback_service(public)
-        .layer(middleware::from_fn_with_state(fence_app, private_fence))
+        .fallback_service(public.layer(middleware::from_fn(reject_fence_alias)))
 }
 
 async fn authorise(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
@@ -161,12 +160,9 @@ fn private_host(request: &Request) -> bool {
     matches!((hosts.next(), hosts.next()), (Some(host), None) if host == HOST)
 }
 
-async fn private_fence(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    if request.method() == Method::POST && request.uri().path() == FENCE_PATH && private_host(&request) {
-        if !super::has_admin_token(&app, request.headers()) {
-            return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" }));
-        }
-        return super::admin_fence(State(app), request).await;
+async fn reject_fence_alias(request: Request, next: Next) -> Response {
+    if crate::is_api_path_alias(request.uri(), |path| path == FENCE_PATH) {
+        return no_route();
     }
     next.run(request).await
 }

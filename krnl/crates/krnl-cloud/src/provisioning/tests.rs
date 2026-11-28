@@ -80,7 +80,7 @@ pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
     path: PathBuf,
     pub(crate) db: ControlDb,
-    gateway: crate::gateway::Gateway,
+    gateway: Arc<crate::gateway::Gateway>,
     billing: Arc<Billing>,
     pub(crate) escrow: Arc<Escrow>,
     pub(crate) cloud: ProvisioningCloud,
@@ -134,14 +134,14 @@ impl Fixture {
         let cloud = ProvisioningCloud::new();
         let escrow = Arc::new(escrow);
         let worker = Self::worker(&cloud, &escrow, fail_backup);
-        let gateway = crate::gateway::Gateway::new(
+        let gateway = Arc::new(crate::gateway::Gateway::new(
             crate::gateway::Config::new(
                 "krnlcloud.test".into(),
                 &"https://app.krnlcloud.test/auth/callback".parse().unwrap(),
                 None,
             )
             .unwrap(),
-        );
+        ));
         Self { _dir: dir, path, db, gateway, billing, escrow, cloud, worker, now: at, fail_backup }
     }
 
@@ -508,6 +508,48 @@ async fn a_prepared_restart_checks_entitlement_again_before_starting() {
     });
     assert!(matches!(f.worker.advance(&lease, &state).await, Err(Error::Uncertain)));
     assert_eq!(f.cloud.machine_state(), "stopped");
+}
+
+#[tokio::test]
+async fn completed_workspace_requires_a_billing_deadline_to_route() {
+    let f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::Complete).await;
+    assert!(f.route().is_some());
+    f.sql(|conn| {
+        conn.execute("UPDATE workspaces SET billing_access_until = NULL", [])?;
+        Ok(())
+    });
+    assert!(f.route().is_none());
+}
+
+#[tokio::test]
+async fn billing_suspension_keeps_a_provisioning_job_with_an_in_flight_checkpoint() {
+    let f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::Open).await;
+    let at = f.now;
+    let job = f.sql(|conn| queue::claim(conn, "test", at, true)).unwrap();
+    let lease = Lease::new(f.db.clone(), &job, move || at).unwrap();
+    let work = f.sql(|conn| prepare(conn, &lease, "krnlcloud.test"));
+    let Work::Run(state) = &work else { panic!("expected open step") };
+    let evidence = f.worker.advance(&lease, state).await;
+    f.sql(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE workspaces SET access_state = 'suspended'", [])?;
+        crate::lifecycle::revoke_ingress(&tx, &WORKSPACE.to_string(), lease.generation)?;
+        finish(&tx, &lease, &job, work, evidence, at)?;
+        tx.commit()?;
+        Ok(())
+    });
+    assert!(f.route().is_none());
+    assert_eq!(f.step(), Some(Step::Open));
+    assert_eq!(f.text("SELECT CAST(generation AS TEXT) FROM jobs WHERE action = 'provision'").as_deref(), Some("2"));
+    f.sql(|conn| {
+        conn.execute("UPDATE workspaces SET access_state = 'active'", [])?;
+        Ok(())
+    });
+    assert!(f.tick().await);
+    assert!(f.route().is_some());
+    f.assert_once();
 }
 
 #[tokio::test]

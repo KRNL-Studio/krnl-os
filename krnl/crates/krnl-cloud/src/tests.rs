@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::*;
 
 #[path = "gateway/tests.rs"]
-mod gateway_tests;
+pub(crate) mod gateway_tests;
 
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";

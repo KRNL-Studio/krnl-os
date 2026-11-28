@@ -266,14 +266,15 @@ const ROUTABLE: &str = "
       FROM workspaces w JOIN resources r ON r.workspace_id = w.id
      WHERE w.access_state = 'active' AND w.slug IS NOT NULL AND r.upstream_addr IS NOT NULL
        AND (
-         (r.provision_step IS NULL AND NOT EXISTS (
+         (r.provision_step IS NULL AND (w.billing_access_until IS NULL OR w.billing_access_until > unixepoch())
+           AND NOT EXISTS (
            SELECT 1 FROM jobs j WHERE j.action = 'provision' AND j.workspace_id = w.id
          ))
-         OR (r.provision_step = 'complete' AND r.provision_generation = w.generation)
+         OR (r.provision_step = 'complete' AND r.provision_generation = w.generation
+           AND w.billing_access_until IS NOT NULL AND w.billing_access_until > unixepoch())
        )
        AND (w.plan = 'solo' OR (w.plan = 'team' AND w.workos_org_id IS NOT NULL AND r.provision_step = 'complete'))
-       AND r.provision_review IS NULL
-       AND (w.billing_access_until IS NULL OR w.billing_access_until > unixepoch())";
+       AND r.provision_review IS NULL";
 
 fn target_row(row: &krnl_store::rusqlite::Row<'_>) -> krnl_store::rusqlite::Result<Option<Target>> {
     let id: String = row.get(0)?;

@@ -8,14 +8,17 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use jiff::Timestamp;
-use krnl_store::rusqlite::{params, Connection};
+use krnl_store::rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::{json, Value};
+use tokio::sync::{oneshot, Notify};
+use tokio::time::{timeout, Duration};
 use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
 
 use super::queue;
 use super::DAY;
+use crate::tests::gateway_tests::{echo_upload, open_stream, Server};
 use crate::{dashboard_router, now, Config, Dashboard, SESSION_COOKIE};
 
 const HOST: &str = "app.krnlcloud.test";
@@ -36,6 +39,7 @@ struct FakeState {
     unlisted_payments: Vec<String>,
     lose_checkout_response: bool,
     unavailable: bool,
+    pause_payments: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Response {
@@ -45,6 +49,13 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
     let segments = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
     let query: HashMap<_, _> = url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
     let body = to_bytes(body, 16 * 1024).await.unwrap();
+    if parts.method == Method::GET && segments == ["payments"] {
+        let pause = state.lock().unwrap().pause_payments.take();
+        if let Some((reached, resume)) = pause {
+            reached.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
     let mut state = state.lock().unwrap();
     if state.unavailable {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1254,38 +1265,108 @@ async fn checkout_checks_provider_email_on_binding_and_before_reusing_a_customer
 }
 
 #[tokio::test]
-async fn billing_queues_managed_suspension_and_recovery_without_reopening_the_route() {
+async fn verified_billing_suspension_revokes_an_open_gateway_stream() {
+    check_billing_suspension(false).await;
+}
+
+#[tokio::test]
+async fn unverified_entitlement_expiry_revokes_an_open_gateway_stream() {
+    check_billing_suspension(true).await;
+}
+
+async fn check_billing_suspension(provider_unavailable: bool) {
+    use http_body_util::BodyExt;
+
     let f = Fixture::new().await;
     let (id, _, due) = f.start_trial().await;
+    let core = Server::start(
+        Router::new().route("/probe-upload", axum::routing::post(|req| echo_upload(req, Arc::new(Notify::new())))),
+    )
+    .await;
+    let gateway = Server::start(f.app.clone()).await;
     f.conn(|conn| {
+        conn.execute("UPDATE workspaces SET slug = 'managed' WHERE id = ?1", [&id]).unwrap();
         conn.execute(
             "INSERT INTO resources (workspace_id, provision_step, provision_generation, upstream_addr)
-             VALUES (?1, 'complete', 1, '[fdaa:0:1::3]:80')",
-            [&id],
+             VALUES (?1, 'complete', 1, ?2)",
+            params![id, core.address.to_string()],
         )
         .unwrap();
     });
+    let (mut stream, _upload) = open_stream(&gateway, "managed.krnlcloud.test").await;
 
-    f.fake.lock().unwrap().unavailable = true;
+    {
+        let mut provider = f.fake.lock().unwrap();
+        provider.unavailable = provider_unavailable;
+        provider.subscriptions.get_mut("sub_first").unwrap()["status"] = json!("on_hold");
+    }
     f.drain(due).await;
+    let frame = timeout(Duration::from_secs(2), stream.frame()).await.expect("billing left the stream open");
+    assert!(frame.is_none_or(|frame| frame.is_err()));
     assert_eq!(f.workspace(&id).1, "suspended");
     assert_eq!(f.workspace(&id).4, None);
-    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'suspend' AND generation = 1"), 1);
+    assert_eq!(f.count("SELECT generation FROM workspaces"), 2);
+    assert_eq!(f.count("SELECT provision_generation FROM resources"), 2);
+    assert_eq!(
+        f.count("SELECT count(*) FROM jobs WHERE action = 'suspend' AND generation = 2 AND lease_token IS NULL"),
+        1
+    );
     assert_eq!(f.count("SELECT count(*) FROM email_outbox WHERE kind = 'suspended'"), 0);
 
     f.conn(|conn| {
         conn.execute(
             "INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after)
-             VALUES ('test', 'purge', ?1, ?1, 1, ?2)",
+             VALUES ('test', 'purge', ?1, ?1, 2, ?2)",
             params![id, due],
         )
         .unwrap();
     });
-    f.fake.lock().unwrap().unavailable = false;
+    {
+        let mut provider = f.fake.lock().unwrap();
+        provider.unavailable = false;
+        provider.subscriptions.get_mut("sub_first").unwrap()["status"] = json!("active");
+    }
     let end = f.renewal("sub_first", "pay_recovered", due, "succeeded");
-    f.drain(due + 15).await;
+    f.event("msg_recovered", "subscription.active", due, json!({"subscription_id": "sub_first"})).await;
+    f.drain(due.max(f.last_delivery())).await;
     assert_eq!(f.workspace(&id).1, "suspended");
     assert_eq!(f.workspace(&id).3, Some(end));
-    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'resume' AND generation = 1"), 1);
-    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'purge'"), 0);
+    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'resume' AND generation = 2"), 1);
+    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'purge'"), 1);
+}
+
+#[tokio::test]
+async fn a_generation_change_during_verification_requeues_the_same_subscription_job() {
+    let f = Fixture::new().await;
+    let (id, _, due) = f.start_trial().await;
+    f.conn(|conn| {
+        conn.execute("UPDATE jobs SET run_after = ?1 WHERE action <> 'subscription'", [due + 1]).unwrap();
+    });
+    let job_id = f.count("SELECT id FROM jobs WHERE action = 'subscription'");
+    let (reached, waiting) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    f.fake.lock().unwrap().pause_payments = Some((reached, paused));
+
+    let billing = f.state.billing.as_deref().unwrap();
+    let tick = queue::tick(&f.state.db, billing, None, &f.state.gateway, move || due);
+    tokio::pin!(tick);
+    tokio::select! {
+        check = waiting => check.unwrap(),
+        result = &mut tick => panic!("job finished before fetching payments: {result:?}"),
+    }
+    f.state
+        .db
+        .with_connection(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            assert_eq!(crate::lifecycle::revoke_ingress(&tx, &id, 1)?, 2);
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    resume.send(()).unwrap();
+    assert!(tick.await.unwrap());
+    assert_eq!(f.count("SELECT id FROM jobs WHERE action = 'subscription'"), job_id);
+    assert_eq!(f.count("SELECT generation FROM jobs WHERE action = 'subscription'"), 2);
+    assert_eq!(f.count("SELECT run_after FROM jobs WHERE action = 'subscription' AND lease_token IS NULL"), due);
+    assert_eq!(f.workspace(&id).0, "trialing");
 }

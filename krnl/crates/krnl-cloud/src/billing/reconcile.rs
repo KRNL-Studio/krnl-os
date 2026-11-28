@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use krnl_store::rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
@@ -25,6 +25,8 @@ pub(super) enum Outcome {
     Done(&'static str),
     At(i64),
 }
+
+pub(super) type Revocation = (String, i64);
 
 pub(super) struct Verification {
     attempt: Attempt,
@@ -226,7 +228,14 @@ fn metadata_agrees(event: &super::Metadata, verified: &super::Metadata) -> bool 
         && event.checkout_attempt_id.as_ref().is_none_or(|value| verified.checkout_attempt_id.as_ref() == Some(value))
 }
 
-pub(super) fn apply(conn: &Transaction<'_>, env: &str, job: &Job, work: Work, now: i64) -> Result<Outcome> {
+pub(super) fn apply(
+    conn: &Transaction<'_>,
+    env: &str,
+    job: &Job,
+    work: Work,
+    now: i64,
+    revocation: &mut Option<Revocation>,
+) -> Result<Outcome> {
     let result = match work {
         Work::Retry => Outcome::Retry,
         Work::Done("quarantined") if job.action == "subscription" => Outcome::Retry,
@@ -245,24 +254,24 @@ pub(super) fn apply(conn: &Transaction<'_>, env: &str, job: &Job, work: Work, no
             }
             Outcome::Done("refund_review")
         }
-        Work::Subscription(verified) => apply_subscription(conn, env, job, *verified, now)?,
+        Work::Subscription(verified) => apply_subscription(conn, env, job, *verified, now, revocation)?,
         Work::Refund(record) => record_refund(conn, env, job, &record.0, &record.1, now)?,
     };
     Ok(result)
 }
 
-pub(super) fn expire_unverified(conn: &Transaction<'_>, env: &str, job: &Job, now: i64) -> Result<()> {
+pub(super) fn expire_unverified(conn: &Transaction<'_>, env: &str, job: &Job, now: i64) -> Result<Option<Revocation>> {
     if job.action != "subscription" {
-        return Ok(());
+        return Ok(None);
     }
-    let suspended: Option<(String, i64)> = conn
+    let suspended: Option<(String, i64, i64)> = conn
         .query_row(
             "UPDATE workspaces SET access_state = 'suspended',
             suspended_at = billing_access_until, retention_deadline = billing_access_until + ?5
           WHERE id = ?1 AND generation = ?2 AND access_state = 'active' AND billing_access_until <= ?3
             AND EXISTS (SELECT 1 FROM subscriptions WHERE workspace_id = workspaces.id AND environment = ?4
                    AND subscription_id = ?6 AND current = 1)
-          RETURNING id, retention_deadline",
+          RETURNING id, retention_deadline, generation",
             params![
                 job.workspace,
                 job.generation,
@@ -271,20 +280,20 @@ pub(super) fn expire_unverified(conn: &Transaction<'_>, env: &str, job: &Job, no
                 i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY,
                 job.reference
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((workspace, deadline)) = suspended {
-        if lifecycle::managed(conn, &workspace)? {
-            conn.execute("UPDATE workspaces SET retention_deadline = NULL WHERE id = ?1", [&workspace])?;
-            let generation = job.generation.context("missing workspace generation")?;
-            enqueue(conn, env, "suspend", &workspace, Some((&workspace, generation)), now)?;
-        } else {
-            enqueue_suspension(conn, &workspace, deadline, now)?;
-        }
-        email::supersede_stale_billing_notices(conn, &workspace, None)?;
+    let Some((workspace, deadline, old_generation)) = suspended else { return Ok(None) };
+    let managed = lifecycle::managed(conn, &workspace)?;
+    let generation = lifecycle::revoke_ingress(conn, &workspace, old_generation)?;
+    if managed {
+        conn.execute("UPDATE workspaces SET retention_deadline = NULL WHERE id = ?1", [&workspace])?;
+        enqueue(conn, env, "suspend", &workspace, Some((&workspace, generation)), now)?;
+    } else {
+        enqueue_suspension(conn, &workspace, deadline, now)?;
     }
-    Ok(())
+    email::supersede_stale_billing_notices(conn, &workspace, None)?;
+    Ok(Some((workspace, old_generation)))
 }
 
 fn close_attempt(conn: &Connection, attempt: &Attempt) -> Result<()> {
@@ -487,6 +496,7 @@ fn apply_subscription(
     job: &Job,
     verified: Verification,
     now: i64,
+    revocation: &mut Option<Revocation>,
 ) -> Result<Outcome> {
     let attempt = &verified.attempt;
     let sub = &verified.subscription;
@@ -644,19 +654,26 @@ fn apply_subscription(
             managed
         ],
     )?;
+    let generation = if desired == "suspended" && workspace.access != "suspended" {
+        let generation = lifecycle::revoke_ingress(conn, &attempt.workspace, workspace.generation)?;
+        *revocation = Some((attempt.workspace.clone(), workspace.generation));
+        generation
+    } else {
+        workspace.generation
+    };
     if first_provision {
         conn.execute("DELETE FROM slug_reservations WHERE workspace_id = ?1", [&attempt.workspace])?;
-        enqueue(conn, env, "provision", &attempt.workspace, Some((&attempt.workspace, workspace.generation)), now)?;
+        enqueue(conn, env, "provision", &attempt.workspace, Some((&attempt.workspace, generation)), now)?;
     }
     if let Some(at) = suspended_at.filter(|_| workspace.access == "active") {
         if managed {
-            enqueue(conn, env, "suspend", &attempt.workspace, Some((&attempt.workspace, workspace.generation)), now)?;
+            enqueue(conn, env, "suspend", &attempt.workspace, Some((&attempt.workspace, generation)), now)?;
         } else {
             enqueue_suspension(conn, &attempt.workspace, at + i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY, now)?;
         }
     }
     if managed && qualifies && workspace.access == "suspended" {
-        lifecycle::request_resume(conn, env, &attempt.workspace, workspace.generation, now)?;
+        lifecycle::request_resume(conn, env, &attempt.workspace, generation, now)?;
     }
     if let Some((due, grace_end)) = access.grace_due.zip(access.grace_end).filter(|_| access.billing == "past_due") {
         email::enqueue_payment_failure(conn, &attempt.workspace, &attempt.id, due, grace_end, now)?;
@@ -684,7 +701,7 @@ fn apply_subscription(
     if job.action == "subscription" {
         return Ok(Outcome::At(next));
     }
-    schedule_subscription(conn, env, id, (&attempt.workspace, workspace.generation), next)?;
+    schedule_subscription(conn, env, id, (&attempt.workspace, generation), next)?;
     Ok(Outcome::Done(if refund_review { "refund_review" } else { "reconciled" }))
 }
 

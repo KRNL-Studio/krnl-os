@@ -1,6 +1,6 @@
 //! Close and retain a provisioned workspace, or reopen the same machine after recovery.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use krnl_store::rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::billing::queue::{self, Job};
@@ -42,7 +42,6 @@ pub(crate) fn request_resume(tx: &Transaction<'_>, env: &str, id: &str, generati
         |row| row.get(0),
     )?;
     if recoverable {
-        cancel_pending_removal(tx, id, now)?;
         queue::enqueue(tx, env, "resume", id, Some((id, generation)), now)?;
     }
     Ok(())
@@ -133,12 +132,8 @@ fn prepare(tx: &Transaction<'_>, job: &mut Job, now: i64) -> Result<Option<Step>
                     return complete(tx, job);
                 }
             }
-            cancel_pending_removal(tx, id, now)?;
-            if removal_in_progress(tx, id, now)? {
-                // A destructive worker must use the same workspace lease. Do not start a
-                // machine if a prior destructive step already owns that lease.
-                queue::retry(tx, job, now)?;
-                return Ok(None);
+            if !cancel_pending_removal(tx, id)? {
+                return complete(tx, job);
             }
             if checkpoint == "open" {
                 Step::Open
@@ -154,47 +149,62 @@ fn prepare(tx: &Transaction<'_>, job: &mut Job, now: i64) -> Result<Option<Step>
 
 fn close_route(tx: &Transaction<'_>, job: &mut Job, now: i64) -> Result<()> {
     let id = &job.reference;
-    let generation: i64 = tx.query_row(
+    tx.execute(
         "UPDATE workspaces SET access_state = 'suspended', suspended_at = coalesce(suspended_at, ?2),
-            retention_deadline = NULL, generation = generation + 1 WHERE id = ?1 RETURNING generation",
+            retention_deadline = NULL WHERE id = ?1",
         params![id, now],
+    )?;
+    job.generation = Some(revoke_ingress(tx, id, job.generation.context("missing generation")?)?);
+    Ok(())
+}
+
+pub(crate) fn revoke_ingress(tx: &Transaction<'_>, id: &str, old_generation: i64) -> Result<i64> {
+    let generation: i64 = tx.query_row(
+        "UPDATE workspaces SET generation = generation + 1 WHERE id = ?1 AND generation = ?2 RETURNING generation",
+        params![id, old_generation],
         |row| row.get(0),
     )?;
     tx.execute(
-        "UPDATE resources SET provision_generation = ?2, lifecycle_step = 'fence' WHERE workspace_id = ?1",
-        params![id, generation],
+        "UPDATE resources SET provision_generation = ?2,
+            lifecycle_step = CASE WHEN provision_step = 'complete' AND provision_review IS NULL THEN 'fence'
+                                  ELSE lifecycle_step END
+         WHERE workspace_id = ?1 AND provision_generation = ?3",
+        params![id, generation, old_generation],
     )?;
-    // Subscriptions stay bound across suspensions. Move only live billing attempts and
-    // their jobs forward so out-of-date provider results still fail the generation check.
+    // Subscriptions and provisioning checkpoints survive suspension. Move their jobs
+    // forward while workers still hold the old generation for any in-flight results.
     tx.execute(
         "UPDATE checkout_attempts SET generation = ?2 WHERE workspace_id = ?1 AND generation = ?3
            AND (state = 'open' OR id IN (SELECT attempt_id FROM subscriptions WHERE workspace_id = ?1 AND current = 1))",
-        params![id, generation, job.generation],
+        params![id, generation, old_generation],
     )?;
     tx.execute(
         "UPDATE jobs SET generation = ?2 WHERE workspace_id = ?1 AND generation = ?3
-           AND (id = ?4 OR action IN ('checkout', 'subscription', 'resume'))",
-        params![id, generation, job.generation, job.id],
+           AND action IN ('checkout', 'subscription', 'provision', 'suspend', 'resume')",
+        params![id, generation, old_generation],
     )?;
-    job.generation = Some(generation);
-    Ok(())
+    Ok(generation)
 }
 
-fn cancel_pending_removal(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
+fn cancel_pending_removal(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    // An expired lease still records a claim. Attempts cover removals waiting to retry.
     tx.execute(
         "DELETE FROM jobs WHERE workspace_id = ?1 AND action IN ('purge', 'delete')
-           AND (lease_until IS NULL OR lease_until <= ?2)",
-        params![id, now],
+           AND attempts = 0 AND lease_token IS NULL AND lease_until IS NULL",
+        [id],
     )?;
-    Ok(())
-}
-
-fn removal_in_progress(tx: &Transaction<'_>, id: &str, now: i64) -> Result<bool> {
-    Ok(tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = ?1 AND action IN ('purge', 'delete') AND lease_until > ?2)",
-        params![id, now],
+    let started: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = ?1 AND action IN ('purge', 'delete'))",
+        [id],
         |row| row.get(0),
-    )?)
+    )?;
+    if started {
+        tx.execute(
+            "UPDATE resources SET lifecycle_review = 'workspace removal was already claimed' WHERE workspace_id = ?1",
+            [id],
+        )?;
+    }
+    Ok(!started)
 }
 
 fn suspend_again(tx: &Transaction<'_>, job: &Job, now: i64) -> Result<()> {
@@ -248,6 +258,9 @@ fn finish(
         }
         Step::Start => "open",
         Step::Open => {
+            if !cancel_pending_removal(tx, id)? {
+                return complete(tx, job).map(drop);
+            }
             let opened = tx.execute(
                 "UPDATE workspaces SET access_state = 'active', retention_deadline = NULL, suspended_at = NULL
                  WHERE id = ?1 AND generation = ?2 AND access_state = 'suspended' AND billing_access_until > ?3",
@@ -256,8 +269,6 @@ fn finish(
             if opened == 0 {
                 suspend_again(tx, job, now)?;
             } else {
-                ensure!(!removal_in_progress(tx, id, now)?);
-                cancel_pending_removal(tx, id, now)?;
                 tx.execute("UPDATE resources SET lifecycle_step = NULL WHERE workspace_id = ?1", [id])?;
                 email::supersede_stale_billing_notices(tx, id, None)?;
             }

@@ -87,7 +87,7 @@ fn enqueue(f: &Fixture, action: &str, generation: i64) {
 }
 
 #[tokio::test]
-async fn checkpoints_backup_before_stop_and_reopens_only_after_attestation_and_unfencing() {
+async fn checkpoints_backup_before_stop_and_cancels_unclaimed_removal_before_reopening() {
     let (f, core) = setup(false).await;
     let original_machine = f.text("SELECT fly_machine_id FROM resources");
     let original_volume = f.text("SELECT fly_volume_id FROM resources");
@@ -154,13 +154,13 @@ async fn failed_final_backup_leaves_ingress_closed_and_the_original_volume_runni
 }
 
 #[tokio::test]
-async fn recovery_cannot_claim_a_workspace_leased_for_removal_and_cancels_it_after_expiry() {
-    let (mut f, _) = setup(false).await;
+async fn recovery_waits_for_a_removal_lease_and_requires_review_after_it_expires() {
+    let (mut f, core) = setup(false).await;
     while f.tick().await {}
     enqueue(&f, "purge", 2);
     f.sql(|conn| {
         conn.execute(
-            "UPDATE jobs SET lease_until = ?1, lease_token = 'purge-lease' WHERE action = 'purge'",
+            "UPDATE jobs SET attempts = 1, lease_until = ?1, lease_token = 'purge-lease' WHERE action = 'purge'",
             [f.now + 1],
         )?;
         Ok(())
@@ -171,9 +171,15 @@ async fn recovery_cannot_claim_a_workspace_leased_for_removal_and_cancels_it_aft
 
     f.now += 1;
     assert!(f.tick().await);
-    assert_eq!(f.text("SELECT action FROM jobs WHERE action = 'purge'"), None);
-    assert!(f.tick().await);
-    assert!(f.route().is_some());
+    assert_eq!(f.text("SELECT action FROM jobs WHERE action = 'purge'").as_deref(), Some("purge"));
+    assert_eq!(
+        f.text("SELECT lifecycle_review FROM resources").as_deref(),
+        Some("workspace removal was already claimed")
+    );
+    assert!(!f.tick().await);
+    assert_eq!(f.cloud.machine_state(), "stopped");
+    assert!(core.lock().unwrap().fenced);
+    assert!(f.route().is_none());
 }
 
 #[tokio::test]
