@@ -36,8 +36,9 @@ def matches_paths(path, patterns):
 
 class ReleaseWorkflowScopeTests(unittest.TestCase):
     def test_desktop_ui_build_uses_the_2204_guest(self):
-        ui = read_workflow(DESKTOP)["jobs"]["ui"]
-        self.assertEqual(ui["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"])
+        jobs = read_workflow(DESKTOP)["jobs"]
+        for name in ("ui", "ui-pr"):
+            self.assertEqual(jobs[name]["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"], name)
 
     def test_desktop_prs_build_updater_fixtures_without_packaging_the_release(self):
         workflow = read_workflow(DESKTOP)
@@ -60,16 +61,63 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         fixtures = next(step for step in linux_steps if step.get("name") == "Build the update test's two versions")
         self.assertNotIn("if", fixtures)
         self.assertIn("tools/update-test.sh build", fixtures["run"])
-        self.assertEqual(jobs["update-linux"]["needs"], "linux")
-        self.assertNotIn("if", jobs["update-linux"])
-        for job in ("sign", "publish"):
-            self.assertIn("update-linux", jobs[job]["needs"])
+        self.assertEqual(jobs["linux-pr"]["steps"], linux_steps)
+        self.assertEqual(jobs["linux-pr"]["needs"], "ui-pr")
+        for job in ("ui-pr", "linux-pr", "update-linux-pr"):
+            self.assertEqual(jobs[job]["if"], "github.event_name == 'pull_request'")
+            self.assertNotIn("permissions", jobs[job])
+        self.assertEqual(jobs["update-linux-pr"]["needs"], "linux-pr")
+        self.assertEqual(jobs["update-linux-pr"]["steps"], jobs["update-linux"]["steps"])
+        self.assertNotEqual(jobs["update-linux-pr"]["name"], jobs["update-linux"]["name"])
+
+    def test_desktop_pr_update_installs_zstd_before_restoring_fixture(self):
+        job = read_workflow(DESKTOP)["jobs"]["update-linux-pr"]
+        self.assertEqual(job["runs-on"], ["self-hosted", "linux", "x64", "krnl-2404"])
+        steps = job["steps"]
+        restore = next(step for step in steps if step.get("uses", "").startswith("actions/cache/restore@"))
+        setup = "\n".join(step.get("run", "") for step in steps[:steps.index(restore)])
+        self.assertRegex(setup, r"apt-get install[^\n]*\bzstd\b")
+
+    def test_desktop_tag_chain_has_no_pr_only_ancestor(self):
+        jobs = read_workflow(DESKTOP)["jobs"]
+        for gate in ("sign", "publish"):
+            self.assertIn("update-linux", jobs[gate]["needs"])
+            self.assertNotRegex(jobs[gate]["if"], r"(always|failure|cancelled)\(")
+
+        seen = set()
+        pending = ["update-live-linux", "publish", "sign", "clean-staging"]
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            job = jobs[name]
+            with self.subTest(job=name):
+                self.assertNotIn("github.event_name == 'pull_request'", job.get("if", ""))
+            needs = job.get("needs", [])
+            pending.extend([needs] if isinstance(needs, str) else needs)
 
     def test_desktop_release_builds_the_mac_fixtures_used_by_the_runbook(self):
         jobs = read_workflow(DESKTOP)["jobs"]
         uploads = {step.get("with", {}).get("name"): step for step in jobs["mac"]["steps"]}
         self.assertNotIn("if", uploads["update-test-mac"])
-        self.assertIn("startsWith(github.ref, 'refs/tags/app-v')", uploads["update-live-mac"]["if"])
+        self.assertEqual(uploads["update-live-mac"]["if"], "github.event_name == 'workflow_dispatch'")
+
+    def test_desktop_tag_checks_apple_team_before_notarising(self):
+        steps = read_workflow(DESKTOP)["jobs"]["apple"]["steps"]
+        sign = next(step for step in steps if step.get("name") == "Sign the app, notarise it and staple the ticket to it")
+        self.assertEqual(sign["env"]["EXPECTED_TEAM"], "${{ secrets.APPLE_TEAM_ID }}")
+        self.assertEqual(sign["env"]["RELEASE"], "${{ github.event_name == 'push' }}")
+        self.assertLess(sign["run"].index("TeamIdentifier="), sign["run"].index('notarise "$RUNNER_TEMP/app.zip"'))
+        self.assertIn('[ "$team" = "$EXPECTED_TEAM" ]', sign["run"])
+
+    def test_release_staging_cleanup_waits_for_successful_consumers(self):
+        for workflow, consumer in ((DESKTOP, "update-live-linux"), (RUNNER, "publish")):
+            with self.subTest(workflow=workflow):
+                cleanup = read_workflow(workflow)["jobs"]["clean-staging"]
+                self.assertEqual(cleanup["needs"], consumer)
+                self.assertNotRegex(cleanup["if"], r"(always|failure|cancelled)\(")
+                self.assertEqual(cleanup["permissions"]["packages"], "write")
 
     def test_krnld_release_keeps_each_ubuntu_and_architecture_check(self):
         workflow = read_workflow(RUNNER)
@@ -88,6 +136,23 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         self.assertEqual(
             {row["runner"]: set(row["targets"].split()) for row in matrix},
             {"krnl-2204": {x86, arm}, "krnl-2404": {x86, arm}, "krnl-2604": {x86}},
+        )
+
+    def test_releases_transfer_files_without_actions_artifacts(self):
+        for name in (DESKTOP, RUNNER):
+            jobs = read_workflow(name)["jobs"]
+            for job in jobs.values():
+                for step in job["steps"]:
+                    uses = step.get("uses", "")
+                    self.assertFalse(uses.startswith(("actions/upload-artifact@", "actions/download-artifact@")))
+                    if uses == "./.github/actions/release-transfer" and "digest" in step["with"]:
+                        self.assertIn(".outputs.", step["with"]["digest"] + str(job.get("env", {})))
+
+    def test_desktop_opens_both_linux_formats_on_every_supported_ubuntu(self):
+        matrix = read_workflow(DESKTOP)["jobs"]["open-linux"]["strategy"]["matrix"]["include"]
+        self.assertEqual(
+            {(row["package"], row["runner"]) for row in matrix},
+            {(package, runner) for package in ("deb", "appimage") for runner in ("krnl-2204", "krnl-2404", "krnl-2604")},
         )
 
 
@@ -126,6 +191,7 @@ class WorkflowScopeTests(unittest.TestCase):
             "krnl/README.md": set(),
             ".github/workflows/krnl-release.yml": {DESKTOP},
             ".github/workflows/krnld-release.yml": {RUNNER},
+            ".github/actions/release-transfer/transfer.sh": {DESKTOP, RUNNER},
         }.items():
             with self.subTest(path=path):
                 triggered = {name for name, patterns in filters.items() if matches_paths(path, patterns)}
