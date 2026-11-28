@@ -78,5 +78,7 @@ export const listedProjects = (w: WorkspaceData) => w.projects.filter((p) => p.p
 export const offersKnowledge = (w: WorkspaceData) =>
   atLeast(w.perms.docs, 'view') || w.projects.some((p) => atLeast(p.perms.docs, 'view'));
 
-/** Whether the Agents page is offered. */
-export const offersAgents = (w: WorkspaceData) => atLeast(w.perms.agents, 'view');
+/** Whether the Agents page is offered: someone who can see agents' runs in the workspace or in one project. The
+ *  page lists the runs the server lets them see (lib/access.ts runVisible), so a project grant is enough. */
+export const offersAgents = (w: WorkspaceData) =>
+  atLeast(w.perms.agents, 'view') || w.projects.some((p) => atLeast(p.perms.agents, 'view'));

@@ -74,6 +74,7 @@ import { PanelBoundary } from './PanelBoundary';
 import { SkipLink } from './SkipLink';
 import { MAIN_ID } from './skipTarget';
 import { listedProjects, offersAgents, offersKnowledge, projectPages } from './projectPages';
+import { ProjectsEmpty } from './ProjectsEmpty';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
@@ -259,12 +260,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
               {projects.map(({ project, perms }) => (
                 <ProjectItem key={project._id} base={base} project={project} perms={perms} />
               ))}
-              {/* Every project archived reads the same as none: the archive is in Settings. */}
-              {!projects.length && (
-                <p className="px-2 py-1.5 text-base text-muted-foreground">
-                  {canCreateProject ? 'No projects yet. Press + to add one.' : 'No projects shared with you yet.'}
-                </p>
-              )}
+              <ProjectsEmpty w={data} />
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>

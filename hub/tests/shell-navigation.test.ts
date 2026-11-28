@@ -13,6 +13,7 @@ vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useConvex: (
 const { CommandMenu } = await import('../src/shell/CommandMenu');
 const { ThemeProvider } = await import('../src/lib/theme');
 const { PanelBoundary } = await import('../src/shell/PanelBoundary');
+const { ProjectsEmpty } = await import('../src/shell/ProjectsEmpty');
 
 const FULL: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
 const NONE: Perms = { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' };
@@ -21,10 +22,10 @@ function project(id: string, name: string, perms: Perms, status?: 'archived') {
   return { project: { _id: id, name, color: '#888888', status }, perms };
 }
 
-function workspace(perms: Perms, projects: ReturnType<typeof project>[]) {
+function workspace(perms: Perms, projects: ReturnType<typeof project>[], role = 'member') {
   return {
     workspace: { _id: 'w1', name: 'Verify', color: '#888888' },
-    me: { role: 'member' },
+    me: { role },
     perms,
     projects,
     channels: [],
@@ -105,6 +106,30 @@ test('the palette offers only the pages the sidebar offers this person', async (
   expect(items).not.toContain('Knowledge');
   expect(items).not.toContain('Agents');
   expect(items).toContain('History');
+});
+
+test('Agents is offered to a guest who can see agents in one project only, as the page lists its runs', async () => {
+  const guest = workspace(NONE, [project('p1', 'Launch', { ...NONE, chat: 'edit', agents: 'view' })], 'guest');
+  expect(offersAgents(guest)).toBe(true);
+  expect(await paletteFor(guest)).toContain('Agents');
+  expect(offersAgents(workspace(NONE, [project('p1', 'Launch', { ...NONE, chat: 'edit' })], 'guest'))).toBe(false);
+});
+
+test('the sidebar says when every project is archived, and tells an owner or admin where to restore one', async () => {
+  const note = async (w: WorkspaceData) => {
+    await act(() => root.render(createElement(MemoryRouter, null, createElement(ProjectsEmpty, { w }))));
+    return { text: host.textContent, link: host.querySelector('a')?.getAttribute('href') ?? null };
+  };
+  const archived = [project('p1', 'Old site', FULL, 'archived')];
+  expect(await note(workspace(FULL, archived, 'admin'))).toEqual({
+    text: 'No active projects. Restore one in Settings, Archive.',
+    link: '/w/w1/settings/archive',
+  });
+  expect(await note(workspace(FULL, archived, 'owner'))).toMatchObject({ link: '/w/w1/settings/archive' });
+  expect(await note(workspace(FULL, archived))).toEqual({ text: 'No active projects.', link: null });
+  expect(await note(workspace(FULL, []))).toEqual({ text: 'No projects yet. Press + to add one.', link: null });
+  expect(await note(workspace(NONE, [], 'guest'))).toEqual({ text: 'No projects shared with you yet.', link: null });
+  expect(await note(workspace(FULL, [project('p1', 'Launch', FULL), ...archived]))).toEqual({ text: '', link: null });
 });
 
 test('a page that cannot load offers the way back to a workspace, as a link', async () => {
