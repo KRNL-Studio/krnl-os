@@ -70,6 +70,10 @@ struct Cloud {
 
 impl Cloud {
     async fn start() -> Self {
+        Self::start_with_team(None).await
+    }
+
+    async fn start_with_team(org: Option<&str>) -> Self {
         let h = Harness::new();
         let keyset = h.workos.jwks();
         let jwks = Server::start(Router::new().route("/jwks", get(move || async move { keyset }))).await;
@@ -77,8 +81,13 @@ impl Cloud {
         let first_upload_bytes = Arc::new(Notify::new());
         for host in [ALPHA, BRAVO] {
             let mut config = WorkosConfig::new(format!("http://{}/jwks", jwks.address).parse().unwrap(), ISSUER);
-            // Both cores bind the same subject. A session or handoff must still stay in its workspace.
-            config.subject = Some(ALICE.into());
+            if let Some(org) = org.filter(|_| host == ALPHA) {
+                config.org_id = Some(org.into());
+                config.admin_roles = vec!["admin".into()];
+            } else {
+                // Both Solo cores bind the same subject, with separate sessions and handoffs.
+                config.subject = Some(ALICE.into());
+            }
             let store = krnl_store::Store::open(&h._dir.path().join(format!("{host}.db")), &[7; 32]).unwrap();
             let mut app = krnl_api::App::new(
                 store,
@@ -104,10 +113,94 @@ impl Cloud {
         let alice = h.signin(ALICE).await;
         let page = h.dashboard(&alice).await;
         let alpha_id = seed(&h, &alice, csrf(&page), "alpha", "active", Some(alpha.address)).await;
+        if let Some(org) = org {
+            let conn = h.conn();
+            conn.execute(
+                "UPDATE workspaces SET plan = 'team', seats = 2, workos_org_id = ?2 WHERE id = ?1",
+                params![alpha_id, org],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE resources SET provision_step = 'complete', provision_generation = 1 WHERE workspace_id = ?1",
+                [&alpha_id],
+            )
+            .unwrap();
+        }
         let bravo_id = seed(&h, &alice, csrf(&page), "bravo", "active", Some(bravo.address)).await;
         let gateway = Server::start(h.app.clone()).await;
         Self { h, gateway, alpha, bravo, _jwks: jwks, alice, alpha_id, bravo_id, first_upload_bytes }
     }
+}
+
+#[tokio::test]
+async fn team_handoff_requires_the_owner_and_a_token_for_the_bound_organisation() {
+    const ORG: &str = "org_alpha";
+    let cloud = Cloud::start_with_team(Some(ORG)).await;
+    let path = format!("/workspaces/{}/open", cloud.alpha_id);
+    let bob = cloud.h.signin("user_bob").await;
+    let bob_dashboard = cloud.h.dashboard(&bob).await;
+    let denied = post_request(&path, &bob, ORIGIN, Some(csrf(&bob_dashboard)), Value::Null);
+    assert_eq!(cloud.gateway.send(denied).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(cloud.h.workos.refreshes.load(Ordering::SeqCst), 0);
+
+    let dashboard = cloud.h.dashboard(&cloud.alice).await;
+    assert!(dashboard.contains(&format!("href=\"{path}\">Open workspace")));
+    let landing = cloud.gateway.send(get_request(&path, Some(&cloud.alice))).await;
+    assert_eq!(landing.status(), StatusCode::OK);
+    let issue = || post_request(&path, &cloud.alice, ORIGIN, Some(csrf(&dashboard)), Value::Null);
+
+    let mut previous = REFRESH;
+    for (claim, rotated) in [(Some("org_other"), "rotated-other"), (None, "rotated-no-org")] {
+        let mut claims = FakeWorkos::claims(ALICE, SID, ACCESS_UNTIL);
+        if let Some(org) = claim {
+            claims["org_id"] = json!(org);
+        }
+        cloud.h.workos.allow_refresh_with_claims(previous, claims, ALICE, Some(ORG), rotated);
+        let rejected = cloud.gateway.send(issue()).await;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert!(!rejected.headers().contains_key("x-test-core"));
+        previous = rotated;
+    }
+
+    let mut claims = FakeWorkos::claims(ALICE, SID, ACCESS_UNTIL);
+    claims["org_id"] = json!(ORG);
+    claims["role"] = json!("admin");
+    cloud.h.workos.allow_refresh_with_claims(previous, claims, ALICE, Some(ORG), "rotated-team");
+    let issued = cloud.gateway.send(issue()).await;
+    assert_eq!(issued.status(), StatusCode::OK);
+    let issued = json_body(issued).await;
+    assert_eq!(issued["origin"], format!("https://{ALPHA}"));
+    let redeem = || json_post(ALPHA, "/auth/session", ORIGIN, json!({"handoff": issued["handoff"]}));
+    let opened = cloud.gateway.send(redeem()).await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    assert_eq!(opened.headers()["x-test-core"], ALPHA);
+    issued_host_cookie(&opened.map(Body::new), "__Host-krnl_session", "SameSite=None");
+    assert_eq!(cloud.gateway.send(redeem()).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_team_refresh_ends_the_dashboard_session_only_for_a_terminal_rejection() {
+    const ORG: &str = "org_alpha";
+    let cloud = Cloud::start_with_team(Some(ORG)).await;
+    let path = format!("/workspaces/{}/open", cloud.alpha_id);
+    let dashboard = cloud.h.dashboard(&cloud.alice).await;
+    let issue = || post_request(&path, &cloud.alice, ORIGIN, Some(csrf(&dashboard)), Value::Null);
+    cloud.h.workos.allow_refresh_with_claims(REFRESH, Value::Null, ALICE, Some(ORG), "unused");
+
+    for (failure, expected) in [
+        (RefreshFailure::Workos(403, "organization_not_authorized"), StatusCode::FORBIDDEN),
+        (RefreshFailure::Http(503), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        cloud.h.workos.fail_next_refresh(failure);
+        assert_eq!(cloud.gateway.send(issue()).await.status(), expected);
+        assert!(cloud.h.dashboard(&cloud.alice).await.contains("Your workspaces"));
+    }
+
+    cloud.h.workos.fail_next_refresh(RefreshFailure::Workos(400, "invalid_grant"));
+    assert_eq!(cloud.gateway.send(issue()).await.status(), StatusCode::UNAUTHORIZED);
+    assert!(cloud.h.dashboard(&cloud.alice).await.contains("Sign in"));
+    let sessions: i64 = cloud.h.conn().query_row("SELECT count(*) FROM dashboard_sessions", [], |r| r.get(0)).unwrap();
+    assert_eq!(sessions, 0);
 }
 
 async fn seed(h: &Harness, cookie: &str, csrf: &str, slug: &str, state: &str, addr: Option<SocketAddr>) -> String {

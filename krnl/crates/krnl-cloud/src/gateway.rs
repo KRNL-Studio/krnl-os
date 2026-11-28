@@ -201,10 +201,11 @@ struct Target {
     slug: String,
     upstream: SocketAddr,
     generation: i64,
+    workos_org: Option<String>,
 }
 
 const ROUTABLE: &str = "
-    SELECT w.id, w.slug, r.upstream_addr, w.generation
+    SELECT w.id, w.slug, r.upstream_addr, w.generation, w.workos_org_id
       FROM workspaces w JOIN resources r ON r.workspace_id = w.id
      WHERE w.access_state = 'active' AND w.slug IS NOT NULL AND r.upstream_addr IS NOT NULL
        AND (
@@ -213,6 +214,7 @@ const ROUTABLE: &str = "
          ))
          OR (r.provision_step = 'complete' AND r.provision_generation = w.generation)
        )
+       AND (w.plan = 'solo' OR (w.plan = 'team' AND w.workos_org_id IS NOT NULL AND r.provision_step = 'complete'))
        AND r.provision_review IS NULL
        AND (w.billing_access_until IS NULL OR w.billing_access_until > unixepoch())";
 
@@ -224,7 +226,7 @@ fn target_row(row: &krnl_store::rusqlite::Row<'_>) -> krnl_store::rusqlite::Resu
     if uuid::Uuid::parse_str(&id).is_err() || db::normalise_slug(&slug).as_deref() != Some(&slug) {
         return Ok(None);
     }
-    Ok(Some(Target { id, slug, upstream, generation: row.get(3)? }))
+    Ok(Some(Target { id, slug, upstream, generation: row.get(3)?, workos_org: row.get(4)? }))
 }
 
 fn private_upstream(text: &str) -> Option<SocketAddr> {
@@ -247,13 +249,8 @@ pub(crate) fn test_route(conn: &Connection, slug: &str) -> Result<Option<String>
 }
 
 fn owned_target(conn: &Connection, owner: &str, id: &str) -> Result<Option<Target>> {
-    // Team will authorise membership and select the workspace's WorkOS organisation here.
     Ok(conn
-        .query_row(
-            &format!("{ROUTABLE} AND w.id = ?1 AND w.owner_id = ?2 AND w.plan = 'solo'"),
-            params![id, owner],
-            target_row,
-        )
+        .query_row(&format!("{ROUTABLE} AND w.id = ?1 AND w.owner_id = ?2"), params![id, owner], target_row)
         .optional()?
         .flatten())
 }

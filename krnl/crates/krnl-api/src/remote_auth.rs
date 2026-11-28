@@ -361,6 +361,16 @@ impl RemoteAuth {
         self.workos.as_ref()?.config.org_id.as_deref().map(str::trim).filter(|o| !o.is_empty())
     }
 
+    pub(crate) fn matches_provisioned_owner(&self, subject: &str, organisation: Option<&str>) -> bool {
+        let Some(workos) = &self.workos else { return false };
+        let bound_subject = workos.config.subject.as_deref();
+        self.workos_org() == organisation
+            && match organisation {
+                Some(_) => bound_subject.is_none(),
+                None => bound_subject == Some(subject),
+            }
+    }
+
     /// Whether browsers sign in here through WorkOS AuthKit (authkit.rs).
     pub fn has_authkit(&self) -> bool {
         self.authkit.is_some()

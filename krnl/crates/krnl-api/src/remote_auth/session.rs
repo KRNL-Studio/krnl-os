@@ -886,7 +886,7 @@ async fn refresh(app: &Arc<App>, id_hash: &[u8; 32], session: Live) -> Result<Li
                 }
             }
         }
-        Err(Failure::Refused(why)) => {
+        Err(Failure::Refused(why) | Failure::OrganisationDenied(why)) => {
             tracing::info!("[auth] WorkOS no longer refreshes a session, so it ends: {why}");
             let id_hash = *id_hash;
             let ended = blocking(app, move |app| {

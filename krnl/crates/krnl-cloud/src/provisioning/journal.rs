@@ -70,6 +70,24 @@ impl Lease {
         .await
     }
 
+    pub(super) async fn record_workos_org(&self, org: String) -> Result<()> {
+        let changed = self
+            .journal(self.workspace, move |conn, id| {
+                Ok(conn.execute(
+                    "UPDATE workspaces SET workos_org_id = ?2
+                 WHERE id = ?1 AND plan = 'team' AND access_state <> 'deleted'
+                   AND (workos_org_id IS NULL OR workos_org_id = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM workspaces WHERE workos_org_id = ?2 AND id <> ?1)",
+                    params![id, org],
+                )? == 1)
+            })
+            .await?;
+        if !changed {
+            return Err(Error::OperatorReview("WorkOS organisation conflicts with a recorded binding"));
+        }
+        Ok(())
+    }
+
     async fn journal<T: Send + 'static>(
         &self,
         workspace: Uuid,

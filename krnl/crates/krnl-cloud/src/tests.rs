@@ -40,11 +40,13 @@ struct RefreshGrant {
     claims: Value,
     user: Value,
     new_token: String,
+    expected_org: Option<String>,
 }
 
 enum RefreshFailure {
     Timeout,
     Http(u16),
+    Workos(u16, &'static str),
 }
 
 struct FakeWorkos {
@@ -107,11 +109,23 @@ impl FakeWorkos {
     }
 
     fn allow_refresh(&self, token: &str, user: &str, sid: &str, exp: i64, new_token: &str) {
+        self.allow_refresh_with_claims(token, Self::claims(user, sid, exp), user, None, new_token);
+    }
+
+    fn allow_refresh_with_claims(
+        &self,
+        token: &str,
+        claims: Value,
+        user: &str,
+        expected_org: Option<&str>,
+        new_token: &str,
+    ) {
         *self.refresh_grant.lock().unwrap() = Some(RefreshGrant {
             token: token.into(),
-            claims: Self::claims(user, sid, exp),
+            claims,
             user: Self::profile(user),
             new_token: new_token.into(),
+            expected_org: expected_org.map(str::to_owned),
         });
     }
 
@@ -146,14 +160,18 @@ impl WorkosApi for FakeWorkos {
             assert_eq!(body["client_secret"], "synthetic-authkit-api-key");
             if body["grant_type"] == "refresh_token" {
                 self.refreshes.fetch_add(1, Ordering::SeqCst);
-                assert!(body.get("organization_id").is_none());
+                let mut grant = self.refresh_grant.lock().unwrap();
+                assert_eq!(
+                    body.get("organization_id").and_then(Value::as_str),
+                    grant.as_ref().and_then(|grant| grant.expected_org.as_deref())
+                );
                 if let Some(failure) = self.next_refresh_failure.lock().unwrap().take() {
                     return match failure {
                         RefreshFailure::Timeout => Err(anyhow::anyhow!("WorkOS did not answer in time")),
                         RefreshFailure::Http(status) => Ok((status, Value::Null)),
+                        RefreshFailure::Workos(status, code) => Ok((status, json!({"error": code}))),
                     };
                 }
-                let mut grant = self.refresh_grant.lock().unwrap();
                 if grant.as_ref().is_some_and(|g| body["refresh_token"] == g.token) {
                     let grant = grant.take().unwrap();
                     return Ok(self.answer(&grant.claims, &grant.user, &grant.new_token));

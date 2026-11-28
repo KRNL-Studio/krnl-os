@@ -8,20 +8,46 @@ use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
+use krnl_core::Table;
 use krnl_store::{
     rusqlite::{Connection, OptionalExtension},
     Store,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::{backup, json_answer, no_route, App};
+use crate::functions::{users::users_ensure, workspaces::create_for_owner};
+use crate::rpc::Ctx;
+use crate::{backup, json_answer, no_route, App, Identity};
 
 pub const HOST: &str = "provisioning.krnl.internal";
 pub const IDENTITY_PATH: &str = "/api/admin/workspace-identity";
 pub const BACKUP_PATH: &str = "/api/admin/first-verified-backup";
+pub const BOOTSTRAP_PATH: &str = "/api/admin/bootstrap-workspace";
 pub const WORKSPACE_ID_ENV: &str = "KRNL_CLOUD_WORKSPACE_ID";
+const WORKSPACE_ROW: &str = "cloud_workspace_row";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceBootstrap {
+    pub workspace_id: Uuid,
+    pub name: String,
+    pub owner_subject: String,
+    pub organisation: Option<String>,
+}
+
+#[derive(Debug)]
+struct BootstrapConflict;
+
+impl std::fmt::Display for BootstrapConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the purchased workspace or its owner conflicts with the core binding or existing rows")
+    }
+}
+
+impl std::error::Error for BootstrapConflict {}
 
 #[cfg(test)]
 mod tests;
@@ -109,6 +135,7 @@ pub(crate) fn router(app: Arc<App>, public: Router) -> Router {
     Router::new()
         .route(IDENTITY_PATH, get(identity))
         .route(BACKUP_PATH, post(first_backup))
+        .route(BOOTSTRAP_PATH, post(bootstrap_and_backup))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorise))
         .with_state(app)
         .fallback_service(public)
@@ -130,9 +157,70 @@ async fn identity(State(app): State<Arc<App>>) -> Response {
 }
 
 async fn first_backup(State(app): State<Arc<App>>) -> Response {
+    verified_backup(app, None).await
+}
+
+async fn bootstrap_and_backup(State(app): State<Arc<App>>, Json(input): Json<WorkspaceBootstrap>) -> Response {
+    verified_backup(app, Some(input)).await
+}
+
+fn bootstrap(app: &App, input: WorkspaceBootstrap) -> Result<()> {
+    let subject = input.owner_subject.as_str();
+    let name = input.name.trim();
+    ensure!(
+        app.provisioned_workspace == Some(input.workspace_id)
+            && app.remote_auth.matches_provisioned_owner(subject, input.organisation.as_deref())
+            && subject.strip_prefix("user_").is_some_and(|id| {
+                !id.is_empty() && subject.len() <= 256 && id.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
+            && !name.is_empty()
+            && name.chars().count() <= 120
+            && !name.chars().any(char::is_control),
+        BootstrapConflict
+    );
+    let identity =
+        Identity { token_identifier: format!("workos|{subject}"), name: String::new(), email: String::new() };
+    let ctx = Ctx::new(app, &identity);
+    let _permit = app.shutdown.write_permit().context("the core is stopping")?;
+    ensure!(!app.read_only(), "the core is fenced");
+    app.store.write(|w| {
+        let conn = w.conn();
+        ensure!(
+            stored_workspace_id(conn)?.as_deref() == Some(input.workspace_id.to_string().as_str()),
+            BootstrapConflict
+        );
+        let previous: Option<String> =
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", [WORKSPACE_ROW], |row| row.get(0)).optional()?;
+        if let Some(workspace_id) = previous {
+            let user = ctx.user(w)?.ok_or(BootstrapConflict)?;
+            let workspace = w.get(Table::Workspaces, &workspace_id)?.ok_or(BootstrapConflict)?;
+            let member = w
+                .first(Table::Members, &[("workspaceId", json!(workspace_id)), ("userId", user["_id"].clone())])?
+                .ok_or(BootstrapConflict)?;
+            ensure!(
+                workspace["createdBy"] == user["_id"]
+                    && member["kind"] == "human"
+                    && member["role"] == "owner"
+                    && member.get("removed") != Some(&json!(true)),
+                BootstrapConflict
+            );
+            return Ok(());
+        }
+        ensure!(w.first(Table::Workspaces, &[])?.is_none() && w.first(Table::Users, &[])?.is_none(), BootstrapConflict);
+        users_ensure(&ctx, w, json!({}))?;
+        let user = ctx.user(w)?.context("the provisioned owner row is missing")?;
+        let workspace = create_for_owner(w, &user, name)?;
+        conn.execute("INSERT INTO meta VALUES (?1, ?2)", (WORKSPACE_ROW, workspace))?;
+        // A pre-bootstrap receipt cannot attest to the new rows.
+        backup::clear_first_backup_receipts(conn)?;
+        Ok(())
+    })
+}
+
+async fn verified_backup(app: Arc<App>, input: Option<WorkspaceBootstrap>) -> Response {
     let made = tokio::task::spawn_blocking(move || {
         let _work = app.shutdown.blocking_work();
-        backup::first_verified(&app)
+        backup::first_verified(&app, || input.map_or(Ok(()), |input| bootstrap(&app, input)))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -140,6 +228,9 @@ async fn first_backup(State(app): State<Arc<App>>) -> Response {
     match made {
         Ok(backup) => {
             json_answer(StatusCode::OK, json!({ "reference": backup.reference, "createdAt": backup.created_at }))
+        }
+        Err(error) if error.is::<BootstrapConflict>() => {
+            json_answer(StatusCode::CONFLICT, json!({ "error": "workspace_bootstrap_conflict" }))
         }
         Err(error) => {
             tracing::warn!("[backup] could not verify the first backup: {error:#}");

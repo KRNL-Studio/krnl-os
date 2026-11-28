@@ -347,6 +347,9 @@ impl Client {
             }],
         });
         config["env"][identity_key] = json!(identity);
+        if matches!(settings.identity, WorkosIdentity::Team(_)) {
+            config["env"]["KRNL_WORKOS_ADMIN_ROLES"] = json!(super::workos::ADMIN_ROLE);
+        }
         if let Some(audience) = settings.workos_audience {
             if audience.is_empty() || audience.trim() != audience {
                 return Err(Error::Config("KRNL_WORKOS_AUDIENCE"));

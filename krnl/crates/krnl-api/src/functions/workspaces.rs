@@ -89,10 +89,13 @@ pub fn workspaces_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         };
         return Err(AppError::app("limit_reached", message));
     }
-    let ws = w.insert(
-        Table::Workspaces,
-        fields(json!({ "name": clean, "color": pick_color(clean), "createdBy": user_id })),
-    )?;
+    Ok(json!(create_for_owner(w, &user, clean)?))
+}
+
+pub(crate) fn create_for_owner(w: &Write, user: &Doc, name: &str) -> AppResult<String> {
+    let user_id = str_of(user, "_id");
+    let ws =
+        w.insert(Table::Workspaces, fields(json!({ "name": name, "color": pick_color(name), "createdBy": user_id })))?;
     w.insert(
         Table::Members,
         fields(json!({ "workspaceId": ws, "kind": "human", "userId": user_id, "name": user["name"], "role": "owner" })),
@@ -101,8 +104,8 @@ pub fn workspaces_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         Table::Channels,
         fields(json!({ "workspaceId": ws, "name": "general", "topic": "Everyone in the workspace" })),
     )?;
-    w.patch(Table::Users, &user_id, fields(json!({ "lastWorkspaceId": ws })))?;
-    Ok(json!(ws))
+    w.patch(Table::Users, user_id, fields(json!({ "lastWorkspaceId": ws })))?;
+    Ok(ws)
 }
 
 pub fn workspaces_mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {

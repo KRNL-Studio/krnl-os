@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::policy::{LAUNCH_REGION, SOLO_SEATS, TEAM_MINIMUM_SEATS};
 
 const APPLICATION_ID: i32 = 0x4b434c44; // KCLD
+const EMAIL_OUTBOX_MIGRATION: usize = 9;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001-control.sql"),
     include_str!("../migrations/002-workos-session.sql"),
@@ -18,6 +19,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/006-billing.sql"),
     include_str!("../migrations/007-billing-review.sql"),
     include_str!("../migrations/008-provisioning.sql"),
+    include_str!("../migrations/009-email-outbox.sql"),
+    include_str!("../migrations/010-workos-organisation.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
@@ -169,12 +172,13 @@ impl ControlDb {
             tx.execute_batch(MIGRATIONS[2])?;
         }
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
-            if !(gateway_only && index == 4) {
+            if index + 1 == EMAIL_OUTBOX_MIGRATION {
+                crate::email::migrate(&tx, sql)?;
+            } else if !(gateway_only && index == 4) {
                 tx.execute_batch(sql)?;
             }
             tx.pragma_update(None, "user_version", index + 1)?;
         }
-        crate::email::migrate(&tx)?;
         tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }

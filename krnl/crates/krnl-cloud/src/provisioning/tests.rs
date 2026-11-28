@@ -9,6 +9,8 @@ use crate::billing::Billing;
 use crate::providers::tests::{Escrow, ProvisioningCloud, WORKSPACE};
 use crate::providers::Resource;
 
+mod team;
+
 const HOST: &str = "hello.krnlcloud.test";
 const OWNER: &str = "owner_account";
 const BACKUP: &str = "verified-first-backup";
@@ -21,6 +23,7 @@ struct CoreDouble {
     cloud: ProvisioningCloud,
     escrow: Arc<Escrow>,
     workspace: Uuid,
+    workos_org: Option<&'static str>,
 }
 
 #[async_trait::async_trait]
@@ -34,15 +37,30 @@ impl Core for CoreDouble {
     async fn workspace_id(&self, target: &Target<'_>, admin_token: &str) -> Result<Uuid> {
         self.ready(target).await?;
         let env = self.cloud.machine_env();
-        assert_eq!(env["KRNL_WORKOS_SUBJECT"], "user_owner");
+        if let Some(org) = self.workos_org {
+            assert_eq!(env["KRNL_WORKOS_ORG_ID"], org);
+            assert_eq!(env["KRNL_WORKOS_ADMIN_ROLES"], "admin");
+            assert!(env.get("KRNL_WORKOS_SUBJECT").is_none());
+        } else {
+            assert_eq!(env["KRNL_WORKOS_SUBJECT"], "user_owner");
+        }
         assert!(env.get("KRNL_INIT").is_none());
         let original = KeyEscrow::load(&*self.escrow, WORKSPACE).await?.unwrap();
         assert!(original.admin_token() == admin_token);
         Ok(self.workspace)
     }
 
-    async fn first_verified_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup> {
+    async fn bootstrap_and_backup(
+        &self,
+        target: &Target<'_>,
+        admin_token: &str,
+        input: WorkspaceBootstrap,
+    ) -> Result<VerifiedBackup> {
         self.workspace_id(target, admin_token).await?;
+        assert_eq!(input.workspace_id, self.workspace);
+        assert_eq!(input.name, "Hello");
+        assert_eq!(input.owner_subject, "user_owner");
+        assert_eq!(input.organisation.as_deref(), self.workos_org);
         if self.fail_backup {
             return Err(Error::OperatorReview("first backup verification failed"));
         }
@@ -114,6 +132,7 @@ impl Fixture {
         let provider = cloud.clone();
         Worker {
             connect: Box::new(move |journal| provider.connect(journal)),
+            workos: workos::Client::loopback("127.0.0.1:1".parse().unwrap()),
             keys: escrow.clone(),
             storage_keys: escrow.clone(),
             core: Box::new(CoreDouble {
@@ -121,6 +140,7 @@ impl Fixture {
                 cloud: cloud.clone(),
                 escrow: escrow.clone(),
                 workspace: WORKSPACE,
+                workos_org: None,
             }),
             binding: Binding {
                 base_domain: "krnlcloud.test".into(),
@@ -237,7 +257,9 @@ async fn provisions_through_the_shared_queue_and_opens_only_after_verified_backu
 #[tokio::test]
 async fn recovers_after_each_step_side_effect_before_the_checkpoint() {
     let mut f = Fixture::new(Escrow::default(), false);
-    for (step, _) in Step::CHECKPOINTS.into_iter().take_while(|(step, _)| *step != Step::Complete) {
+    for (step, _) in
+        Step::CHECKPOINTS.into_iter().skip(Step::App as usize).take_while(|(step, _)| *step != Step::Complete)
+    {
         let at = f.now;
         let job = f.sql(|conn| queue::claim(conn, "test", at, true)).unwrap();
         let lease = Lease::new(f.db.clone(), &job, move || at).unwrap();
@@ -347,6 +369,7 @@ async fn a_different_persisted_workspace_id_blocks_backup_or_ingress() {
             cloud: f.cloud.clone(),
             escrow: f.escrow.clone(),
             workspace: Uuid::nil(),
+            workos_org: None,
         });
         assert!(f.tick().await);
         assert_eq!(

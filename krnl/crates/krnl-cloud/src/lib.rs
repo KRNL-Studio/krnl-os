@@ -261,7 +261,7 @@ impl Dashboard {
         if session.access_until > now() {
             return Ok(session.account);
         }
-        let refresh = self.refresh_session(digest, session).await?;
+        let refresh = self.refresh_session(digest, session, None).await?;
         db_result(self.db.run(move |conn| db::keep_refresh(conn, digest, refresh.session)).await)?
             .ok_or(StatusCode::UNAUTHORIZED)
     }
@@ -272,7 +272,12 @@ impl Dashboard {
         Ok(locks.entry(digest).or_default().clone())
     }
 
-    async fn refresh_session(&self, digest: [u8; 32], session: db::Session) -> HttpResult<gateway::Refresh> {
+    async fn refresh_session(
+        &self,
+        digest: [u8; 32],
+        session: db::Session,
+        organisation: Option<&str>,
+    ) -> HttpResult<gateway::Refresh> {
         let result = async {
             let invalid = StatusCode::UNAUTHORIZED;
             let (nonce, ciphertext) = session.refresh_ciphertext.split_first_chunk::<12>().ok_or(invalid)?;
@@ -282,12 +287,16 @@ impl Dashboard {
                     .map_err(|_| invalid)?,
             );
             let identity =
-                self.auth.refresh(std::str::from_utf8(&material).map_err(|_| invalid)?).await.map_err(|error| {
-                    match error {
-                        DashboardAuthError::Refused => invalid,
-                        DashboardAuthError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-                    }
-                })?;
+                self.auth.refresh(std::str::from_utf8(&material).map_err(|_| invalid)?, organisation).await.map_err(
+                    |error| {
+                        match error {
+                            // WorkOS can refuse access to this organisation alone.
+                            DashboardAuthError::OrganisationDenied => StatusCode::FORBIDDEN,
+                            DashboardAuthError::Refused => invalid,
+                            DashboardAuthError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                        }
+                    },
+                )?;
             let refresh = Zeroizing::new(identity.refresh_token);
             if identity.subject != session.subject || identity.sid != session.sid {
                 return Err(invalid);
@@ -300,6 +309,7 @@ impl Dashboard {
                     verified_email: identity.verified_email.as_deref().and_then(invites::normalise_email),
                 },
                 access_token: identity.access_token,
+                org_id: identity.org_id,
             })
         }
         .await;
@@ -563,7 +573,7 @@ async fn finish_sign_in(
 ) -> HttpResult<Response> {
     let code = code.filter(|code| (1..=1024).contains(&code.len())).ok_or(StatusCode::BAD_REQUEST)?;
     let identity = state.auth.exchange(code, &flow.verifier).await.map_err(|error| match error {
-        DashboardAuthError::Refused => StatusCode::UNAUTHORIZED,
+        DashboardAuthError::Refused | DashboardAuthError::OrganisationDenied => StatusCode::UNAUTHORIZED,
         DashboardAuthError::Unavailable => StatusCode::BAD_GATEWAY,
     })?;
     let token = random_token();
