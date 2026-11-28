@@ -4,7 +4,7 @@
  * REPEATABLE READ transaction, so every table is from the same moment and the database refuses any write.
  *
  *   cd hub && KRNL_EXPORT_DATABASE_URL=postgres://... \
- *     node --import tsx ../krnl/tools/export/export.mts --workspace ID --out FILE [--schema atlas] [--remote]
+ *     node --import tsx ../krnl/tools/export/export.mts --workspace ID --out FILE [--schema atlas] [--remote] [--inbox]
  *
  * The URL comes from the environment, never the command line, so its password is not in the process list.
  * A database that is not on this machine needs --remote, so it is never read by accident.
@@ -90,22 +90,22 @@ const fail = (message: string): never => {
 
 type Args = { workspace: string; out: string; schema: string; remote: boolean };
 
-function parseArgs(argv: string[]): Args {
+function parseArgs(argv: string[]): Args & { inbox: boolean } {
   const value = (flag: string) => {
     const i = argv.indexOf(flag);
     return i >= 0 ? argv[i + 1] : undefined;
   };
-  const known = new Set(['--workspace', '--out', '--schema', '--remote']);
+  const known = new Set(['--workspace', '--out', '--schema', '--remote', '--inbox']);
   for (let i = 0; i < argv.length; i++) {
     if (!known.has(argv[i])) fail(`unknown argument ${argv[i]}`);
-    if (argv[i] !== '--remote') i++;
+    if (argv[i] !== '--remote' && argv[i] !== '--inbox') i++;
   }
   const workspace = value('--workspace') ?? fail('--workspace ID is needed');
   const out = value('--out') ?? fail('--out FILE is needed');
   const schema = value('--schema') ?? 'atlas';
   if (!/^[a-z_][a-z0-9_]*$/.test(schema)) fail(`${schema} is not a schema name`);
   if (!/^[a-z0-9]{10,64}$/.test(workspace)) fail(`${workspace} is not a workspace id`);
-  return { workspace, out, schema, remote: argv.includes('--remote') };
+  return { workspace, out, schema, remote: argv.includes('--remote'), inbox: argv.includes('--inbox') };
 }
 
 /** A database on this machine, or one the operator named as remote on purpose. */
@@ -388,6 +388,41 @@ export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Arg
   }
 }
 
+/** Private inbox history travels separately from the workspace archive. */
+export async function exportInbox(sql: Sql<Record<string, never>>, args: Args) {
+  const D = `${args.schema}.documents`;
+  const archive = await sql.begin('isolation level repeatable read, read only', async (tx) => {
+    await tx.unsafe('set local extra_float_digits = 3');
+    const [workspace] = await tx.unsafe(`select id from ${D} where tbl = 'workspaces' and id = $1`, [args.workspace]);
+    if (!workspace) fail('no such workspace');
+    const notices = await tx.unsafe(
+      `select id, creation_time as "creationTime", doc from ${D}
+       where tbl = 'notifications' and doc->>'workspaceId' = $1 order by creation_time, id`,
+      [args.workspace],
+    );
+    const ids = [...new Set(notices.flatMap(({ doc }) => [doc.recipientId, doc.actorId]).filter((id) => typeof id === 'string'))];
+    const members = [];
+    for (const part of chunks(ids)) {
+      members.push(...await tx.unsafe(
+        `select m.id, m.doc->>'kind' as kind, u.id as "userId", u.doc->>'email' as email
+         from ${D} m left join ${D} u on u.tbl = 'users' and u.id = m.doc->>'userId'
+         where m.tbl = 'members' and m.doc->>'workspaceId' = $1 and m.id = any($2::text[]) order by m.id`,
+        [args.workspace, part],
+      ));
+    }
+    return { format: 'krnl-os-inbox', version: 1, workspaceId: args.workspace, members, notices };
+  });
+  const out = await output(args.out);
+  try {
+    await out.write(archive);
+    await out.done();
+  } catch (error) {
+    out.abandon();
+    throw error;
+  }
+  log(`notifications: ${archive.notices.length}`);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const args = parseArgs(process.argv.slice(2));
@@ -399,7 +434,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       connection: { application_name: 'krnl-export', default_transaction_read_only: 'on' } as never,
     });
     try {
-      await exportWorkspace(sql, args);
+      await (args.inbox ? exportInbox : exportWorkspace)(sql, args);
     } finally {
       await sql.end();
     }

@@ -23,6 +23,7 @@
 //!   krnl-serve auth sign-ins --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
 //!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO [--also]
+//!   krnl-serve inbox import --db PATH (--keychain PROFILE | --key-hex HEX) --in FILE
 //!
 //! (`snapshot-export` and `snapshot-import` are the same as `snapshot export` and `snapshot import`.)
 //!
@@ -172,8 +173,19 @@ fn main() -> Result<()> {
         (Some("auth"), Some("rebind")) => auth_rebind_email(&args),
         (Some("auth"), Some("sign-ins")) => auth_sign_ins(&args),
         (Some("auth"), other) => bail!("auth takes rebind-owner, rebind or sign-ins, not {other:?}"),
+        (Some("inbox"), Some("import")) => import_inbox(&args),
+        (Some("inbox"), _) => bail!("inbox takes import"),
         _ => serve_runtime(|name| std::env::var(name).ok())?.block_on(serve(&args)),
     }
+}
+
+fn import_inbox(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let input = arg(args, "--in", None).context("--in FILE is required")?;
+    let key = database_key(args, false)?;
+    let report = krnl_api::inbox_history::import_file(&db, &key, Path::new(&input))?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
 }
 
 fn db_path(args: &[String]) -> Result<PathBuf> {
