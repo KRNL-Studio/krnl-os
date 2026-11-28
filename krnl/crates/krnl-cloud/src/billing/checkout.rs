@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, Redirect};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Form;
 use krnl_store::rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Deserialize;
@@ -387,6 +387,34 @@ fn reject(conn: &mut Connection, env: &str, attempt: &Attempt) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn portal_form(workspace: &str, csrf: &str) -> String {
+    format!(
+        r#"<form action="/workspaces/{}/billing-portal" method="post">
+<input type="hidden" name="csrf_token" value="{csrf}"><button type="submit">Manage billing</button></form>"#,
+        crate::escape_html(workspace).replace('"', "&quot;")
+    )
+}
+
+pub(super) async fn portal_page(
+    State(state): State<Arc<Dashboard>>,
+    headers: HeaderMap,
+    Path(workspace): Path<String>,
+) -> HttpResult<Response> {
+    let billing = state.billing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let digest = match session_digest(&state, &headers) {
+        Ok(digest) => digest,
+        Err(StatusCode::UNAUTHORIZED) => return Ok(Redirect::to("/").into_response()),
+        Err(status) => return Err(status),
+    };
+    let owner = match state.account(digest).await {
+        Ok(owner) => owner,
+        Err(StatusCode::UNAUTHORIZED) => return Ok(Redirect::to("/").into_response()),
+        Err(status) => return Err(status),
+    };
+    portal_customer(&state, billing.environment, workspace.clone(), owner).await?;
+    Ok(page(&format!("<h1>Manage billing</h1>{}", portal_form(&workspace, &state.csrf_token(&digest)))).into_response())
+}
+
 pub(super) async fn portal(
     State(state): State<Arc<Dashboard>>,
     headers: HeaderMap,
@@ -397,8 +425,14 @@ pub(super) async fn portal(
     let digest = session_digest(&state, &headers)?;
     state.check_csrf(&digest, &headers, Some(&form.csrf_token))?;
     let owner = state.account(digest).await?;
-    let env = billing.environment;
-    let customer: String = db_result(
+    let customer = portal_customer(&state, billing.environment, workspace, owner).await?;
+    let link =
+        billing.provider.portal(&customer, &billing.return_url).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Redirect::to(billing.provider_link(&link, "customer")?.as_str()))
+}
+
+async fn portal_customer(state: &Dashboard, env: &'static str, workspace: String, owner: String) -> HttpResult<String> {
+    db_result(
         state
             .db
             .run(move |conn| {
@@ -416,8 +450,5 @@ pub(super) async fn portal(
             })
             .await,
     )?
-    .ok_or(StatusCode::NOT_FOUND)?;
-    let link =
-        billing.provider.portal(&customer, &billing.return_url).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Redirect::to(billing.provider_link(&link, "customer")?.as_str()))
+    .ok_or(StatusCode::NOT_FOUND)
 }

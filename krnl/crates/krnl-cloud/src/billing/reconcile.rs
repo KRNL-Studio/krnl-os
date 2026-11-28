@@ -1,11 +1,13 @@
 use anyhow::Result;
-use krnl_store::rusqlite::{params, Connection, OptionalExtension};
+use krnl_store::rusqlite::{params, Connection, OptionalExtension, Transaction};
+use uuid::Uuid;
 
 use super::checkout::{self, Attempt, SESSION_TTL};
 use super::dodo::{Payment, Refund, Status, Subscription};
 use super::queue::{enqueue, Job};
 use super::{valid_id, Billing, Event, DAY};
 use crate::db::ControlDb;
+use crate::email::{self, Notice, TRIAL_NOTICE_SECS};
 use crate::policy::{FAILED_PAYMENT_READ_ONLY_AFTER_DAYS, SUSPENDED_DATA_RETENTION_DAYS};
 
 pub(super) enum Work {
@@ -223,7 +225,7 @@ fn metadata_agrees(event: &super::Metadata, verified: &super::Metadata) -> bool 
         && event.checkout_attempt_id.as_ref().is_none_or(|value| verified.checkout_attempt_id.as_ref() == Some(value))
 }
 
-pub(super) fn apply(conn: &Connection, env: &str, job: &Job, work: Work, now: i64) -> Result<Outcome> {
+pub(super) fn apply(conn: &Transaction<'_>, env: &str, job: &Job, work: Work, now: i64) -> Result<Outcome> {
     let result = match work {
         Work::Retry => Outcome::Retry,
         Work::Done("quarantined") if job.action == "subscription" => Outcome::Retry,
@@ -248,18 +250,33 @@ pub(super) fn apply(conn: &Connection, env: &str, job: &Job, work: Work, now: i6
     Ok(result)
 }
 
-pub(super) fn expire_unverified(conn: &Connection, env: &str, job: &Job, now: i64) -> Result<()> {
+pub(super) fn expire_unverified(conn: &Transaction<'_>, env: &str, job: &Job, now: i64) -> Result<()> {
     if job.action != "subscription" {
         return Ok(());
     }
-    conn.execute(
-        "UPDATE workspaces SET access_state = 'suspended',
+    let suspended: Option<(String, i64)> = conn
+        .query_row(
+            "UPDATE workspaces SET access_state = 'suspended',
             suspended_at = billing_access_until, retention_deadline = billing_access_until + ?5
           WHERE id = ?1 AND generation = ?2 AND access_state = 'active' AND billing_access_until <= ?3
             AND EXISTS (SELECT 1 FROM subscriptions WHERE workspace_id = workspaces.id AND environment = ?4
-                   AND subscription_id = ?6 AND current = 1)",
-        params![job.workspace, job.generation, now, env, i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY, job.reference],
-    )?;
+                   AND subscription_id = ?6 AND current = 1)
+          RETURNING id, retention_deadline",
+            params![
+                job.workspace,
+                job.generation,
+                now,
+                env,
+                i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY,
+                job.reference
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((workspace, deadline)) = suspended {
+        enqueue_suspension(conn, &workspace, deadline, now)?;
+        email::supersede_stale_billing_notices(conn, &workspace, None)?;
+    }
     Ok(())
 }
 
@@ -457,7 +474,13 @@ fn checkout_conflict(conn: &Connection, attempt_id: &str) -> Result<bool> {
     )?)
 }
 
-fn apply_subscription(conn: &Connection, env: &str, job: &Job, verified: Verification, now: i64) -> Result<Outcome> {
+fn apply_subscription(
+    conn: &Transaction<'_>,
+    env: &str,
+    job: &Job,
+    verified: Verification,
+    now: i64,
+) -> Result<Outcome> {
     let attempt = &verified.attempt;
     let sub = &verified.subscription;
     let id = &sub.reference.subscription_id;
@@ -607,12 +630,42 @@ fn apply_subscription(conn: &Connection, env: &str, job: &Job, verified: Verific
         conn.execute("DELETE FROM slug_reservations WHERE workspace_id = ?1", [&attempt.workspace])?;
         enqueue(conn, env, "provision", &attempt.workspace, Some((&attempt.workspace, workspace.generation)), now)?;
     }
+    if let Some(at) = suspended_at.filter(|_| workspace.access == "active") {
+        enqueue_suspension(conn, &attempt.workspace, at + i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY, now)?;
+    }
+    if let Some((due, grace_end)) = access.grace_due.zip(access.grace_end).filter(|_| access.billing == "past_due") {
+        email::enqueue_payment_failure(conn, &attempt.workspace, &attempt.id, due, grace_end, now)?;
+    }
+    email::supersede_stale_billing_notices(conn, &attempt.workspace, None)?;
+    if qualifies && access.billing == "trialing" && sub.status == Status::Active && !sub.cancel_at_next_billing_date {
+        let charge_at = sub.next_billing_date.as_second();
+        let remind_at = charge_at - TRIAL_NOTICE_SECS;
+        if remind_at <= now {
+            email::enqueue(
+                conn,
+                &attempt.workspace,
+                &attempt.id,
+                Notice::Trial { charge_at, cents: attempt.amount },
+                now,
+            )?;
+        } else {
+            next = next.min(remind_at);
+            email::withdraw_trial(conn, &attempt.workspace, &attempt.id, now)?;
+        }
+    } else if bound.trial_end.is_some_and(|end| end > now) {
+        email::withdraw_trial(conn, &attempt.workspace, &attempt.id, now)?;
+    }
     let next = access.until.filter(|&end| end > now).map_or(next, |end| end.min(next));
     if job.action == "subscription" {
         return Ok(Outcome::At(next));
     }
     schedule_subscription(conn, env, id, (&attempt.workspace, workspace.generation), next)?;
     Ok(Outcome::Done(if refund_review { "refund_review" } else { "reconciled" }))
+}
+
+fn enqueue_suspension(tx: &Transaction<'_>, workspace: &str, retention_deadline: i64, now: i64) -> Result<()> {
+    // The transaction calls this once for each active-to-suspended transition.
+    email::enqueue(tx, workspace, &Uuid::new_v4().to_string(), Notice::Suspended { retention_deadline }, now)
 }
 
 fn schedule_subscription(conn: &Connection, env: &str, id: &str, workspace: (&str, i64), at: i64) -> Result<()> {
