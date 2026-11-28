@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use krnl_store::rusqlite::{Connection, OpenFlags};
+use krnl_store::rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -187,6 +187,8 @@ struct BackupGcState {
 #[derive(Default)]
 pub(crate) struct BackupGc {
     state: Mutex<BackupGcState>,
+    // Each running backup protects the files it names. Only one may own that protection at a time.
+    run: Mutex<()>,
 }
 
 impl BackupGc {
@@ -246,6 +248,14 @@ impl BackupGc {
                 false
             }
         }
+    }
+}
+
+struct RunningBackup<'a>(&'a BackupGc);
+
+impl Drop for RunningBackup<'_> {
+    fn drop(&mut self) {
+        self.0.ended();
     }
 }
 
@@ -332,12 +342,96 @@ fn upload_file(client: &S3Client, object: &str, path: &Path, size: u64, sha256: 
 pub fn backup_once(app: &App, config: &BackupConfig) -> Result<BackupInfo> {
     let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
     let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
+    let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
     // Known to be running from before its time is taken: the offloader keeps every object given up
     // since (`BackupGc`).
     app.backup_gc.began(jiff::Timestamp::now().as_millisecond());
-    let made = snapshot_time(app).and_then(|at| backup_at(app.store.path(), &key, client, config, at));
-    app.backup_gc.ended();
-    made
+    let _running = RunningBackup(&app.backup_gc);
+    backup_at(app.store.path(), &key, client, config, snapshot_time(app)?)
+}
+
+pub(crate) struct FirstBackup {
+    pub reference: String,
+    pub created_at: i64,
+}
+
+const FIRST_PENDING: &str = "cloud_first_backup_pending";
+const FIRST_VERIFIED: &str = "cloud_first_backup_verified";
+
+fn first_backup_meta(app: &App, name: &str) -> Result<Option<String>> {
+    app.store.read(|r| {
+        Ok(r.conn().query_row("SELECT value FROM meta WHERE key = ?1", [name], |row| row.get(0)).optional()?)
+    })
+}
+
+/// The first verified backup and its durable receipt. The lock lives on the blocking thread,
+/// so a disconnected caller cannot leave a second request running against the same workspace.
+pub(crate) fn first_verified(app: &App) -> Result<FirstBackup> {
+    let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
+    let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
+    let receipt = |reference: String| {
+        let created_at = jiff::Timestamp::from_millisecond(created_ms(client, &reference)?)?.as_second();
+        Ok(FirstBackup { reference, created_at })
+    };
+    if let Some(object) = first_backup_meta(app, FIRST_VERIFIED)? {
+        return receipt(object);
+    }
+
+    ensure!(!app.read_only(), "the core is fenced");
+    let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
+    let config = app.backups.get().context("the first backup needs hosted backups enabled")?;
+    app.backup_gc.began(jiff::Timestamp::now().as_millisecond());
+    let _running = RunningBackup(&app.backup_gc);
+    let db = app.store.path();
+    let recovered = if let Some(object) = first_backup_meta(app, FIRST_PENDING)? {
+        let pending = receipt(object)?;
+        if let Some(info) = find_marker(client, &pending.reference)? {
+            // The previous core wrote the marker but stopped before it recorded the receipt.
+            ensure!(
+                info.recovery_checks == RECOVERY_CHECKS && info.created_at == pending.created_at,
+                "the first backup has an invalid verification marker"
+            );
+            let spool = PrivateFile::new(db, "backup-check")?;
+            let mut out = std::fs::OpenOptions::new().write(true).open(&spool.0)?;
+            check_object_size(client, &info.object, info.bytes)?;
+            read_object(client, &info.object, info.bytes, &info.sha256, &mut out)?;
+            let size = info.database_bytes.context("the first backup marker has no database size")?;
+            format::read(&mut File::open(&spool.0)?, &key, &client.config.bucket, &info.object, size, |_| Ok(()))?;
+            Some(pending)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let done = match recovered {
+        Some(done) => done,
+        None => {
+            let now = snapshot_time(app)?;
+            let object = new_object(client, now)?;
+            record_first_backup(app, FIRST_PENDING, &object)?;
+            let info = write_backup(db, &key, client, config, now, object, true)?;
+            with_retry("reading the first backup's marker", config.attempts, config.backoff, || {
+                ensure!(read_marker(client, &info.object)? == info, "the first backup's marker differs");
+                Ok(())
+            })?;
+            receipt(info.object)?
+        }
+    };
+    record_first_backup(app, FIRST_VERIFIED, &done.reference)?;
+    Ok(done)
+}
+
+fn record_first_backup(app: &App, name: &str, object: &str) -> Result<()> {
+    let _permit = app.shutdown.write_permit().context("the core is stopping")?;
+    ensure!(!app.read_only(), "the core is fenced");
+    app.store.write(|w| {
+        w.conn().execute("INSERT OR REPLACE INTO meta VALUES (?1, ?2)", (name, object))?;
+        if name == FIRST_VERIFIED {
+            w.conn().execute("DELETE FROM meta WHERE key = ?1", [FIRST_PENDING])?;
+        }
+        Ok(())
+    })
 }
 
 /// The time a backup is named for, read under the store's writer lock, before its read transaction begins.
@@ -362,6 +456,34 @@ pub(crate) fn backup_at(
     config: &BackupConfig,
     now: jiff::Timestamp,
 ) -> Result<BackupInfo> {
+    let object = new_object(client, now)?;
+    let mut info = write_backup(db, key, client, config, now, object, false)?;
+    info.pruned = prune(client, config.retain)?;
+    Ok(info)
+}
+
+fn new_object(client: &S3Client, now: jiff::Timestamp) -> Result<String> {
+    let mut nonce = [0u8; 8];
+    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut nonce)
+        .map_err(|e| anyhow::anyhow!("generating backup name: {e}"))?;
+    Ok(format!(
+        "{}{}{:03}Z-{}{V2_SUFFIX}",
+        backups_prefix(client),
+        now.strftime("%Y%m%dT%H%M%S"),
+        now.subsec_millisecond(),
+        hex::encode(nonce)
+    ))
+}
+
+fn write_backup(
+    db: &Path,
+    key: &[u8; 32],
+    client: &S3Client,
+    config: &BackupConfig,
+    now: jiff::Timestamp,
+    object: String,
+    check_key: bool,
+) -> Result<BackupInfo> {
     // The offloader takes the timestamp before this read transaction begins.
     #[cfg(test)]
     tests::BEFORE_COPY.with(|hook| {
@@ -369,16 +491,6 @@ pub(crate) fn backup_at(
             hook();
         }
     });
-    let mut nonce = [0u8; 8];
-    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut nonce)
-        .map_err(|e| anyhow::anyhow!("generating backup name: {e}"))?;
-    let object = format!(
-        "{}{}{:03}Z-{}{V2_SUFFIX}",
-        backups_prefix(client),
-        now.strftime("%Y%m%dT%H%M%S"),
-        now.subsec_millisecond(),
-        hex::encode(nonce)
-    );
     let (db, copy_guard) = snapshot::lock_copy_source(db)?;
     let db = db.as_path();
     let spool = PrivateFile::new(db, "backup")?;
@@ -392,7 +504,11 @@ pub(crate) fn backup_at(
     let (bytes, sha256) = writer.finish()?;
     drop(file);
     drop(copy_guard);
-    // Streaming consumed the pinned reader. The scheduled job still protects the captured objects
+    if check_key {
+        // The hash check after upload proves the bucket has this same authenticated copy.
+        format::read(&mut File::open(&spool.0)?, key, &client.config.bucket, &object, database_bytes, |_| Ok(()))?;
+    }
+    // Streaming consumed the pinned reader. The running backup still protects the captured objects
     // from the offloader while the bucket is checked.
     for (object, size) in attachments {
         with_retry("checking a backup attachment", config.attempts, config.backoff, || {
@@ -406,7 +522,7 @@ pub(crate) fn backup_at(
         check_object_size(client, &object, bytes)?;
         read_object(client, &object, bytes, &sha256, &mut std::io::sink())
     })?;
-    let mut info = BackupInfo {
+    let info = BackupInfo {
         object,
         format: 2,
         bytes,
@@ -421,7 +537,6 @@ pub(crate) fn backup_at(
     with_retry("marking the backup verified", config.attempts, config.backoff, || {
         client.put(&format!("{}{MARKER}", info.object), Bytes::from(marker.clone()))
     })?;
-    info.pruned = prune(client, config.retain)?;
     Ok(info)
 }
 
@@ -503,8 +618,12 @@ impl Default for RestoreOptions {
 
 /// The marker of the verified backup `object`.
 fn read_marker(client: &S3Client, object: &str) -> Result<BackupInfo> {
+    find_marker(client, object)?.context("the backup's marker went away")
+}
+
+fn find_marker(client: &S3Client, object: &str) -> Result<Option<BackupInfo>> {
     let marker_key = format!("{object}{MARKER}");
-    let size = client.head(&marker_key)?.context("the backup's marker went away")?;
+    let Some(size) = client.head(&marker_key)? else { return Ok(None) };
     ensure!((2..=64 * 1024).contains(&size), "the backup's marker is not a marker");
     let marker = client.get_range_of(&marker_key, 0, size - 1, Some(size))?;
     let info: BackupInfo = serde_json::from_slice(&marker).context("the backup's marker is not valid")?;
@@ -517,7 +636,7 @@ fn read_marker(client: &S3Client, object: &str) -> Result<BackupInfo> {
         info.sha256.len() == 64 && info.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
         "the backup's marker holds no SHA-256"
     );
-    Ok(info)
+    Ok(Some(info))
 }
 
 /// Download the encoded backup object to a private file. Check its size and hash against the marker.

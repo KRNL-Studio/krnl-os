@@ -95,7 +95,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use krnl_api::backup::BackupConfig;
-use krnl_api::hosted::{Cors, TrustProxy};
+use krnl_api::hosted::{provisioning, Cors, TrustProxy};
 use krnl_api::remote_auth::{AuthKitConfig, AuthMode, RemoteAuth, WorkosConfig};
 use krnl_api::snapshot::{ExportOptions, ImportOptions, Rebind};
 use krnl_api::storage_s3::{S3Client, S3Config};
@@ -482,11 +482,17 @@ fn backups_and_grace(args: &[String], blobs: bool) -> Result<(Option<BackupConfi
     Ok((Some(config), grace))
 }
 
-fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Config>) -> Result<(Store, [u8; 32])> {
+fn open_workspace(
+    args: &[String],
+    db: &Path,
+    hosted: bool,
+    blobs: Option<&S3Config>,
+) -> Result<(Store, [u8; 32], Option<uuid::Uuid>)> {
     let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
     ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
     let (db, lock) = krnl_api::snapshot::lock_destination(db)?;
     let new = krnl_api::hosted::check_new_workspace(&db, hosted, init || restore)?;
+    let cloud_prefix = blobs.filter(|_| hosted).map(|config| config.prefix.as_str());
     if restore {
         let config = blobs.context("--restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
         let options = krnl_api::backup::RestoreOptions {
@@ -501,12 +507,15 @@ fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Con
             let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options, hosted)?;
             tracing::info!(backup_format = info.format, backup_bytes = info.bytes, database_bytes = ?info.database_bytes,
                 "restored {} onto {} before starting", info.object, db.display());
-            return Ok((store, key));
+            let id = provisioning::bind_workspace(&store, cloud_prefix, false)?;
+            return Ok((store, key, id));
         }
         tracing::info!("--restore: {} has data already, so nothing was restored", db.display());
     }
     let key = database_key(args, new)?;
-    Ok((Store::open_for_serving(lock, &db, &key, hosted)?, key))
+    let store = Store::open_for_serving(lock, &db, &key, hosted)?;
+    let id = provisioning::bind_workspace(&store, cloud_prefix, new && init)?;
+    Ok((store, key, id))
 }
 
 async fn serve(args: &[String]) -> Result<()> {
@@ -526,7 +535,7 @@ async fn serve(args: &[String]) -> Result<()> {
     );
     let (backups, grace) = backups_and_grace(args, blobs.is_some())?;
     let trust = trust_proxy(args)?;
-    let (store, key) = open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref())?;
+    let (store, key, workspace_id) = open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref())?;
     let identity = Identity {
         token_identifier: format!("local|{}", store.device()),
         name: arg(args, "--name", None).unwrap_or_default(),
@@ -534,6 +543,7 @@ async fn serve(args: &[String]) -> Result<()> {
     };
     // A fence kept from before a restart is back in force here, before anything is served or runs.
     let mut app = App::new(store, identity, arg(args, "--ui", Some("KRNL_UI_DIR")).map(PathBuf::from));
+    app.set_provisioned_workspace(workspace_id);
     if let Some(t) = arg(args, "--token", None) {
         app.token = t;
     }
@@ -868,15 +878,44 @@ mod tests {
             if name == "empty.db" {
                 std::fs::write(&db, []).unwrap();
             }
-            let (store, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+            let (store, _, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
             assert!(std::fs::metadata(&db).unwrap().len() > 0);
             let device = store.device().to_owned();
             drop(store);
-            let (store, _) =
+            let (store, _, _) =
                 open_workspace(&args(&["--restore", "--key-hex", &key]), &db, true, Some(&restore_config())).unwrap();
             assert_eq!(store.device(), device);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cloud_workspace_persists_its_identity_on_init_and_checks_it_on_restart() {
+        let dir = krnl_store::test_support::test_dir("krnl-serve-cloud-id-");
+        let db = dir.path().join("krnl.db");
+        let key = hex::encode([4; 32]);
+        let id = uuid::Uuid::from_u128(1);
+        let mut config = restore_config();
+        config.prefix = format!("workspaces/{id}");
+        let initial = args(&["--init", "--key-hex", &key]);
+        let regular = args(&["--key-hex", &key]);
+        let (store, _, persisted) = open_workspace(&initial, &db, true, Some(&config)).unwrap();
+        assert_eq!(persisted, Some(id));
+        drop(store);
+
+        let mut other_config = config.clone();
+        other_config.prefix = format!("workspaces/{}", uuid::Uuid::from_u128(2));
+        for args in [&regular, &initial] {
+            let err = open_workspace(args, &db, true, Some(&other_config)).err().unwrap();
+            assert!(err.to_string().contains("workspace ID differs"));
+        }
+        let (_, _, persisted) = open_workspace(&regular, &db, true, Some(&config)).unwrap();
+        assert_eq!(persisted, Some(id));
+
+        let unbound = dir.path().join("unbound.db");
+        drop(open_workspace(&initial, &unbound, true, None).unwrap());
+        let err = open_workspace(&initial, &unbound, true, Some(&config)).err().unwrap();
+        assert!(err.to_string().contains("no persisted cloud workspace ID"));
     }
 
     #[cfg(unix)]
@@ -887,7 +926,7 @@ mod tests {
         let db = dir.join("actual.db");
         let alias = dir.join("workspace.db");
         let key = hex::encode([4; 32]);
-        let (store, key) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+        let (store, key, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
         std::os::unix::fs::symlink(&db, &alias).unwrap();
         let client = S3Client::new(restore_config());
         let options = krnl_api::backup::RestoreOptions { force: true, ..Default::default() };
@@ -1035,21 +1074,21 @@ mod tests {
         let error = maintenance(&command(db_arg)).unwrap_err();
         assert!(error.to_string().contains("confirmed hosted single-writer workspace"), "{error:#}");
         assert_eq!(std::fs::read(&db).unwrap(), before);
-        let (existing, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap();
+        let (existing, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap();
         assert!(existing.records_legacy_ops());
         drop(existing);
         let confirm =
             args(&["krnl-serve", "maintenance", "confirm-single-writer", "--db", db_arg, "--key-hex", &key_hex]);
         maintenance(&confirm).unwrap();
         maintenance(&confirm).unwrap();
-        let (hosted, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap();
+        let (hosted, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap();
         assert!(!hosted.records_legacy_ops());
         drop(hosted);
         maintenance(&command(db_arg)).unwrap();
         krnl_api::hosted::vacuum_workspace(&db, &key).unwrap();
         // Vacuum preserves hosted eligibility. Opening through local serving revokes it.
         maintenance(&command(db_arg)).unwrap();
-        let (local, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, false, None).unwrap();
+        let (local, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, false, None).unwrap();
         assert!(local.records_legacy_ops());
         assert!(local.retained_ops_for_test(0, 10).unwrap().0.is_empty());
         local.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();

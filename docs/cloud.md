@@ -136,8 +136,12 @@ subscriptions. Use the provider references to review the affected charges in Dod
 The first verified entitlement queues one provisioning job. An embedding service enables the
 worker with `Config::with_provisioning_escrow` and an independent recovery escrow. The
 stock binary keeps the jobs queued. Owners see `provisioning`, `ready` or
-`needs_attention` while billing access is active. The current core lacks a one-shot
-verified backup endpoint, so the worker stops for operator review before opening ingress.
+`needs_attention` while billing access is active. Before opening ingress, the worker
+restarts the private core without `KRNL_INIT` and checks the workspace ID stored in the
+database. It then requests the first verified backup over Flycast with the workspace
+admin token. The core checks that the backup opens with its database key and that
+R2 holds the same bytes. The worker records the backup reference before opening ingress.
+If a reply is lost, the core returns the same receipt on retry.
 
 ## Customer email
 
