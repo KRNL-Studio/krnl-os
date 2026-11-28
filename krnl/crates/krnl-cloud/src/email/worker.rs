@@ -18,6 +18,7 @@ struct Delivery {
     token: String,
     payload: String,
     attempts: u32,
+    had_uncertain_attempt: bool,
 }
 
 fn claim(conn: &mut Connection, dashboard: &Url, from: &str, now: i64) -> Result<Option<Delivery>> {
@@ -32,7 +33,7 @@ fn claim(conn: &mut Connection, dashboard: &Url, from: &str, now: i64) -> Result
         "UPDATE email_outbox SET state = 'held', payload = NULL, recipient = NULL,
             lease_token = NULL, lease_until = NULL
          WHERE state = 'pending' AND coalesce(lease_until, 0) <= ?1 AND (
-             first_attempt_at <= ?2 OR recipient IS NOT NULL AND recipient IS NOT (
+             uncertain_since <= ?2 OR recipient IS NOT NULL AND recipient IS NOT (
                  SELECT a.verified_email FROM workspaces w JOIN accounts a ON a.id = w.owner_id
                  WHERE w.id = email_outbox.workspace_id
              )
@@ -46,7 +47,8 @@ fn claim(conn: &mut Connection, dashboard: &Url, from: &str, now: i64) -> Result
     loop {
         let row = tx
             .query_row(
-                "SELECT e.id, e.workspace_id, w.display_name, e.notice, a.verified_email, e.payload, e.attempts
+                "SELECT e.id, e.workspace_id, w.display_name, e.notice, a.verified_email,
+                        e.payload, e.attempts, e.uncertain_since IS NOT NULL
              FROM email_outbox e JOIN workspaces w ON w.id = e.workspace_id
              JOIN accounts a ON a.id = w.owner_id
              WHERE e.state = 'pending' AND e.run_after <= ?1 AND coalesce(e.lease_until, 0) <= ?1
@@ -62,11 +64,12 @@ fn claim(conn: &mut Connection, dashboard: &Url, from: &str, now: i64) -> Result
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, u32>(6)?,
+                        row.get::<_, bool>(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, workspace, name, notice, recipient, payload, attempts)) = row else {
+        let Some((id, workspace, name, notice, recipient, payload, attempts, had_uncertain_attempt)) = row else {
             tx.commit()?;
             return Ok(None);
         };
@@ -84,13 +87,15 @@ fn claim(conn: &mut Connection, dashboard: &Url, from: &str, now: i64) -> Result
             )?)?,
         };
         let token = Uuid::new_v4().to_string();
+        // A process exit during delivery leaves the outcome uncertain.
         tx.execute(
             "UPDATE email_outbox SET lease_token = ?2, lease_until = ?3, payload = ?4, recipient = ?5,
-                first_attempt_at = coalesce(first_attempt_at, ?6) WHERE id = ?1",
+                first_attempt_at = coalesce(first_attempt_at, ?6), uncertain_since = coalesce(uncertain_since, ?6)
+             WHERE id = ?1",
             params![id, token, now + LEASE_SECS, payload, recipient, now],
         )?;
         tx.commit()?;
-        return Ok(Some(Delivery { id, token, payload, attempts }));
+        return Ok(Some(Delivery { id, token, payload, attempts, had_uncertain_attempt }));
     }
 }
 
@@ -114,15 +119,15 @@ pub(super) async fn tick(
 ) -> Result<bool> {
     let dashboard = dashboard.clone();
     let from = from.to_owned();
-    let Some(Delivery { id, token, payload, attempts }) =
+    let Some(Delivery { id, token, payload, attempts, had_uncertain_attempt }) =
         db.run(move |conn| claim(conn, &dashboard, &from, clock())).await?
     else {
         return Ok(false);
     };
     let result = sender.send(&id, payload).await;
     let status = match &result {
-        Ok(()) | Err(SendError::Transport) => None,
-        Err(SendError::Rejected(status)) => Some(status.as_u16()),
+        Err(SendError::Http(status)) => Some(status.as_u16()),
+        _ => None,
     };
     if result.is_err() {
         tracing::warn!(email_id = id, http_status = status, "customer email send failed");
@@ -133,17 +138,22 @@ pub(super) async fn tick(
             Ok(()) => {
                 conn.execute(
                     "UPDATE email_outbox SET state = 'sent', sent_at = ?3, lease_token = NULL, lease_until = NULL,
-                        payload = NULL, recipient = NULL
+                        payload = NULL, recipient = NULL, uncertain_since = NULL
                      WHERE id = ?1 AND lease_token = ?2",
                     params![id, token, now],
                 )?;
             }
-            Err(_) => {
+            Err(error) => {
                 let delay = (30 * (1_i64 << attempts.min(7))).min(3600);
+                let clear_attempt = error.definitely_rejected() && !had_uncertain_attempt;
                 conn.execute(
                     "UPDATE email_outbox SET run_after = ?3, attempts = attempts + 1,
-                        lease_token = NULL, lease_until = NULL WHERE id = ?1 AND lease_token = ?2",
-                    params![id, token, now + delay],
+                        lease_token = NULL, lease_until = NULL,
+                        uncertain_since = CASE WHEN ?4 THEN NULL ELSE uncertain_since END,
+                        payload = CASE WHEN ?4 THEN NULL ELSE payload END,
+                        recipient = CASE WHEN ?4 THEN NULL ELSE recipient END
+                     WHERE id = ?1 AND lease_token = ?2",
+                    params![id, token, now + delay, clear_attempt],
                 )?;
             }
         }

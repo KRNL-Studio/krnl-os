@@ -9,7 +9,21 @@ const DEFAULT_FROM: &str = "KRNL Cloud <support@krnl.studio>";
 
 pub(super) enum SendError {
     Transport,
-    Rejected(StatusCode),
+    NotConnected,
+    Http(StatusCode),
+}
+
+impl SendError {
+    pub(super) fn definitely_rejected(&self) -> bool {
+        match *self {
+            Self::NotConnected => true,
+            // A timeout or idempotency conflict may still refer to an accepted request.
+            Self::Http(status) => {
+                status.is_client_error() && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT)
+            }
+            Self::Transport => false,
+        }
+    }
 }
 
 #[async_trait]
@@ -80,12 +94,18 @@ impl Sender for Resend {
             .body(payload)
             .send()
             .await
-            .map_err(|_| SendError::Transport)?;
+            .map_err(|error| {
+                if error.is_connect() && !error.is_timeout() {
+                    SendError::NotConnected
+                } else {
+                    SendError::Transport
+                }
+            })?;
         let status = response.status();
         if status.is_success() {
             Ok(())
         } else {
-            Err(SendError::Rejected(status))
+            Err(SendError::Http(status))
         }
     }
 }

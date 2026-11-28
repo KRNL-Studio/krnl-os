@@ -1170,7 +1170,7 @@ async fn shorter_grace_after_attempt(lost_response: bool) {
         fixture.drain(at).await;
         assert_eq!(fixture.workspace(&id).3, Some(deadline));
         if delivery == "msg_shortened" {
-            let correction = crate::email::tests::send_one(&fixture.state.db, at).await;
+            let correction = crate::email::tests::retry_one(&fixture.state.db, at).await;
             assert_eq!(correction["subject"], "Your KRNL Cloud payment deadline has changed");
             for body in [&correction["text"], &correction["html"]] {
                 assert!(body.as_str().unwrap().contains(&notice_date(deadline)));

@@ -53,6 +53,17 @@ pub(crate) async fn attempt_one(db: &ControlDb, now: i64, retry_once: bool) -> V
     serde_json::from_str(accepted.values().next().unwrap()).unwrap()
 }
 
+pub(crate) async fn retry_one(db: &ControlDb, now: i64) -> Value {
+    let dashboard = DASHBOARD.parse().unwrap();
+    let sender = FakeResend { retry_once: true, ..FakeResend::default() };
+    assert!(tick(db, &dashboard, FROM, &sender, move || now).await.unwrap());
+    assert!(tick(db, &dashboard, FROM, &sender, move || now + 30).await.unwrap());
+    assert!(!tick(db, &dashboard, FROM, &sender, move || now + 30).await.unwrap());
+    let accepted = sender.accepted.into_inner().unwrap();
+    assert_eq!(accepted.len(), 1);
+    serde_json::from_str(accepted.values().next().unwrap()).unwrap()
+}
+
 pub(crate) async fn assert_no_delivery(db: &ControlDb, now: i64) {
     let dashboard = DASHBOARD.parse().unwrap();
     let sender = FakeResend::default();
@@ -150,12 +161,32 @@ async fn outbox_waits_for_a_verified_owner_and_holds_retries_if_the_email_change
 }
 
 #[tokio::test]
-async fn an_unresolved_send_is_held_before_resend_forgets_the_idempotency_key() {
+async fn a_timed_out_send_is_held_before_resend_forgets_the_idempotency_key() {
     let (_dir, db) = db();
     queue_export(&db);
     let dashboard = DASHBOARD.parse().unwrap();
     let sender = FakeResend { retry_once: true, ..FakeResend::default() };
     assert!(tick(&db, &dashboard, FROM, &sender, || NOW).await.unwrap());
+    assert!(!tick(&db, &dashboard, FROM, &sender, || NOW + RETRY_WINDOW_SECS + 1).await.unwrap());
+    assert_eq!(state(&db), (1, "held".into(), None));
+}
+
+#[tokio::test]
+async fn a_later_rejection_preserves_an_earlier_uncertain_attempt() {
+    struct Reject;
+    #[async_trait]
+    impl Sender for Reject {
+        async fn send(&self, _: &str, _: String) -> Result<(), SendError> {
+            Err(SendError::Http(StatusCode::UNAUTHORIZED))
+        }
+    }
+
+    let (_dir, db) = db();
+    queue_export(&db);
+    let dashboard = DASHBOARD.parse().unwrap();
+    let sender = FakeResend { retry_once: true, ..FakeResend::default() };
+    assert!(tick(&db, &dashboard, FROM, &sender, || NOW).await.unwrap());
+    assert!(tick(&db, &dashboard, FROM, &Reject, || NOW + 30).await.unwrap());
     assert!(!tick(&db, &dashboard, FROM, &sender, || NOW + RETRY_WINDOW_SECS).await.unwrap());
     assert_eq!(state(&db), (1, "held".into(), None));
 }
@@ -326,6 +357,51 @@ fn enqueue_uses_the_callers_transaction() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_401_retries_with_a_fixed_resend_key_after_the_hold_window() {
+    const FIXED_KEY: &str = "synthetic-fixed-key";
+    let (_dir, db) = db();
+    queue_export(&db);
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let accepted_by_server = accepted.clone();
+    let app = Router::new().route(
+        "/emails",
+        post(move |headers: axum::http::HeaderMap| {
+            let accepted = accepted_by_server.clone();
+            async move {
+                if headers["authorization"] != format!("Bearer {FIXED_KEY}") {
+                    return StatusCode::UNAUTHORIZED;
+                }
+                accepted.lock().unwrap().push(headers["idempotency-key"].clone());
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/emails", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let sender = |key: &str| {
+        let mut sender = Resend::read(|name| (name == "KRNL_CLOUD_RESEND_API_KEY").then(|| key.into())).unwrap();
+        sender.set_test_endpoint(endpoint.clone());
+        sender
+    };
+
+    let dashboard = DASHBOARD.parse().unwrap();
+    let wrong = sender("synthetic-rejected-key");
+    let fixed = sender(FIXED_KEY);
+    assert!(tick(&db, &dashboard, FROM, &wrong, || NOW).await.unwrap());
+    assert_eq!(state(&db), (1, "pending".into(), None));
+    assert!(!tick(&db, &dashboard, FROM, &fixed, || NOW + 29).await.unwrap());
+    assert!(accepted.lock().unwrap().is_empty());
+
+    let resumed_at = NOW + RETRY_WINDOW_SECS + 1;
+    assert!(tick(&db, &dashboard, FROM, &fixed, move || resumed_at).await.unwrap());
+    assert!(!tick(&db, &dashboard, FROM, &fixed, move || resumed_at + 1).await.unwrap());
+    assert_eq!(state(&db), (1, "sent".into(), Some(resumed_at)));
+    assert_eq!(accepted.lock().unwrap().len(), 1);
+    server.abort();
+}
+
 #[derive(Clone, Default)]
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
@@ -364,6 +440,8 @@ async fn resend_request_has_safe_headers_and_errors_do_not_log_provider_content(
     let writer = capture.clone();
     let subscriber =
         tracing_subscriber::fmt().with_writer(move || writer.clone()).without_time().with_ansi(false).finish();
+    // Keep unscoped tests from caching this callsite as disabled on every thread.
+    let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     assert!(tick(&db, &DASHBOARD.parse().unwrap(), &sender.from, &sender, || NOW)
         .with_subscriber(subscriber)
         .await
