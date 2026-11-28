@@ -36,6 +36,7 @@ import { staleSince, statusSince } from '../../shared/issueView';
 import { IssueReviews } from './IssueReviews';
 import { CloseParentDialog, IssueChecklist, ParentField, SubIssues } from './IssueFamily';
 import { IssueTriage } from './IssueTriage';
+import { titleToSave, withLabel } from './edit';
 import type { Status } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -226,7 +227,8 @@ function IssueDetailView() {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (label.trim()) void set({ labels: [...issue.labels, label] });
+                    const labels = withLabel(issue.labels, label);
+                    if (labels) void set({ labels });
                     setLabel('');
                   }}
                 >
@@ -308,7 +310,11 @@ function IssueDetailView() {
                 value={title}
                 readOnly={!canEdit}
                 onChange={(e) => setTitle(e.target.value)}
-                onBlur={() => title.trim() && title !== issue.title && void set({ title })}
+                onBlur={() => {
+                  const next = titleToSave(title, issue.title);
+                  if (next) void set({ title: next });
+                  else setTitle(issue.title);
+                }}
                 onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
                 className="w-full rounded-md bg-transparent font-display text-xl leading-tight font-bold tracking-[-0.03em] sm:text-2xl"
               />
