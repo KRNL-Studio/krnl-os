@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 use db::{AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
 
 pub use invites::run_invite_command;
+pub use providers::escrow::run_escrow_command;
 
 const FLOW_COOKIE: &str = "__Host-krnl_cloud_flow";
 const SESSION_COOKIE: &str = "__Host-krnl_cloud_session";
@@ -65,7 +66,14 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        Self::read(|name| env::var(name).ok())
+        let config = Self::read(|name| env::var(name).ok())?;
+        let escrow = providers::escrow::BucketEscrow::read(|name| {
+            env::var_os(name).map(|value| value.into_string().unwrap_or_default())
+        })?;
+        match escrow {
+            Some(escrow) if config.billing.is_some() => config.with_provisioning_escrow(Arc::new(escrow)),
+            _ => Ok(config),
+        }
     }
 
     fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self> {

@@ -3,7 +3,7 @@ use rand::{rngs::OsRng, RngCore};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Error, Result};
+use super::{escrow_failure, Error, Result};
 
 pub struct WorkspaceSecrets {
     db_key: Zeroizing<[u8; 32]>,
@@ -37,9 +37,9 @@ impl WorkspaceSecrets {
     }
 
     pub(crate) async fn escrow(workspace: Uuid, escrow: &dyn KeyEscrow) -> Result<Self> {
-        let secrets = match escrow.load(workspace).await.map_err(|_| Error::Escrow)? {
+        let secrets = match escrow.load(workspace).await.map_err(escrow_failure)? {
             Some(secrets) => secrets,
-            None => escrow.load_or_store(workspace, Self::generate()?).await.map_err(|_| Error::Escrow)?,
+            None => escrow.load_or_store(workspace, Self::generate()?).await.map_err(escrow_failure)?,
         };
         secrets.validate()?;
         Ok(secrets)
@@ -49,13 +49,13 @@ impl WorkspaceSecrets {
         let secrets = escrow
             .load(workspace)
             .await
-            .map_err(|_| Error::Escrow)?
+            .map_err(escrow_failure)?
             .ok_or(Error::OperatorReview("escrowed workspace keys are missing"))?;
         secrets.validate()?;
         Ok(secrets)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         let db_key = Zeroizing::new(hex::encode(self.db_key()));
         if *self.db_key() == [0; 32]
             || self.admin_token().len() != 64

@@ -38,6 +38,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::rustls::{self, pki_types::ServerName};
 use tokio_rustls::TlsConnector;
 use url::Url;
+use zeroize::Zeroizing;
 
 /// The SHA-256 of an empty payload, as SigV4 names it.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -150,6 +151,53 @@ impl S3Config {
 /// One bucket, as the core reaches it.
 pub struct S3Client {
     pub config: S3Config,
+}
+
+/// Borrowed credentials for signing S3 requests.
+pub struct S3SigningKey<'a> {
+    pub access_key_id: &'a str,
+    pub secret_access_key: &'a str,
+    pub region: &'a str,
+}
+
+impl S3SigningKey<'_> {
+    /// The headers one request to `url` is sent with, signed: Host, the payload's hash, the time,
+    /// `extra`, and Authorization.
+    pub fn signed_headers(
+        &self,
+        method: &str,
+        url: &Url,
+        extra: &[(&str, String)],
+        payload_sha256: &str,
+        amz_date: &str,
+    ) -> Vec<(String, String)> {
+        let (canonical_uri, canonical_query) = (url.path(), url.query().unwrap_or_default());
+        let host = match url.port() {
+            Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+            None => url.host_str().unwrap_or_default().to_owned(),
+        };
+        let mut headers: Vec<(String, String)> = vec![
+            ("host".into(), host),
+            ("x-amz-content-sha256".into(), payload_sha256.into()),
+            ("x-amz-date".into(), amz_date.into()),
+        ];
+        headers.extend(extra.iter().map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_owned())));
+        headers.sort();
+        let canonical = canonical_request(method, canonical_uri, canonical_query, &headers, payload_sha256);
+        let names = headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(";");
+        let date = &amz_date[..8];
+        let scope = format!("{date}/{}/s3/aws4_request", self.region);
+        let to_sign = string_to_sign(amz_date, &scope, &canonical);
+        let signature = signature(self.secret_access_key, date, self.region, "s3", &to_sign);
+        headers.push((
+            "authorization".into(),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={signature}",
+                self.access_key_id
+            ),
+        ));
+        headers
+    }
 }
 
 /// The object store client of each app's database, by the database's path as SQLite names it. A read
@@ -404,32 +452,12 @@ impl S3Client {
         payload_sha256: &str,
         amz_date: &str,
     ) -> Vec<(String, String)> {
-        let (canonical_uri, canonical_query) = (url.path(), url.query().unwrap_or_default());
-        let host = match url.port() {
-            Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
-            None => url.host_str().unwrap_or_default().to_owned(),
-        };
-        let mut headers: Vec<(String, String)> = vec![
-            ("host".into(), host),
-            ("x-amz-content-sha256".into(), payload_sha256.into()),
-            ("x-amz-date".into(), amz_date.into()),
-        ];
-        headers.extend(extra.iter().map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_owned())));
-        headers.sort();
-        let canonical = canonical_request(method, canonical_uri, canonical_query, &headers, payload_sha256);
-        let names = headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(";");
-        let date = &amz_date[..8];
-        let scope = format!("{date}/{}/s3/aws4_request", self.config.region);
-        let to_sign = string_to_sign(amz_date, &scope, &canonical);
-        let signature = signature(&self.config.secret_access_key, date, &self.config.region, "s3", &to_sign);
-        headers.push((
-            "authorization".into(),
-            format!(
-                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={signature}",
-                self.config.access_key_id
-            ),
-        ));
-        headers
+        S3SigningKey {
+            access_key_id: &self.config.access_key_id,
+            secret_access_key: &self.config.secret_access_key,
+            region: &self.config.region,
+        }
+        .signed_headers(method, url, extra, payload_sha256, amz_date)
     }
 
     fn prepare(
@@ -849,10 +877,11 @@ fn hmac(key: &[u8], data: &str) -> Vec<u8> {
 
 /// The signature of `string_to_sign` with the key SigV4 derives from the secret for `date` (YYYYMMDD).
 pub fn signature(secret: &str, date: &str, region: &str, service: &str, string_to_sign: &str) -> String {
-    let key = hmac(format!("AWS4{secret}").as_bytes(), date);
-    let key = hmac(&key, region);
-    let key = hmac(&key, service);
-    let key = hmac(&key, "aws4_request");
+    let prefixed = Zeroizing::new(format!("AWS4{secret}"));
+    let key = Zeroizing::new(hmac(prefixed.as_bytes(), date));
+    let key = Zeroizing::new(hmac(&key, region));
+    let key = Zeroizing::new(hmac(&key, service));
+    let key = Zeroizing::new(hmac(&key, "aws4_request"));
     hex::encode(hmac(&key, string_to_sign))
 }
 

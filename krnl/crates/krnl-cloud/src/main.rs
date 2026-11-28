@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use krnl_cloud::{router, run_invite_command, Config};
+use krnl_cloud::{router, run_escrow_command, run_invite_command, Config};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -8,8 +8,11 @@ async fn main() -> Result<()> {
         Some((command, args)) if command == "invite" => {
             return run_invite_command(args, std::io::stdout().lock()).await;
         }
+        Some((command, args)) if matches!(command.as_str(), "escrow-public-key" | "escrow-recover") => {
+            return run_escrow_command(command, args, std::io::stdout().lock());
+        }
         Some((help, [])) if help == "--help" || help == "-h" => {
-            println!("Run krnl-cloud to serve the dashboard, or krnl-cloud invite --help to manage invitations.");
+            println!("Run krnl-cloud to serve the dashboard. See krnl-cloud invite --help or krnl-cloud escrow-recover --help for operator commands.");
             return Ok(());
         }
         Some(_) => bail!("Unknown command. Run krnl-cloud --help."),

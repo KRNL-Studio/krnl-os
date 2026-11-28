@@ -4,6 +4,7 @@ pub mod fly;
 pub mod r2;
 pub mod secrets;
 
+pub(crate) mod escrow;
 mod http;
 
 use std::future::Future;
@@ -72,6 +73,13 @@ fn resource_name(workspace: Uuid) -> String {
 
 fn required(get: &impl Fn(&str) -> Option<String>, key: &'static str) -> Result<String> {
     get(key).filter(|value| !value.trim().is_empty()).ok_or(Error::Config(key))
+}
+
+fn escrow_failure(error: Error) -> Error {
+    match error {
+        Error::Uncertain => Error::Uncertain,
+        _ => Error::Escrow,
+    }
 }
 
 fn recorded_id(state: Option<&Creation>) -> Option<&str> {

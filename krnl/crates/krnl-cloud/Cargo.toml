@@ -13,11 +13,14 @@ anyhow.workspace = true
 async-trait = "0.1"
 axum.workspace = true
 base64.workspace = true
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "zeroize"] }
 hex.workspace = true
+hpke = { version = "0.15", default-features = false, features = ["aes", "x25519"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { workspace = true, features = ["serde"] }
 rand.workspace = true
+quick-xml = { version = "0.42", features = ["serialize"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde.workspace = true
@@ -33,6 +36,7 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 ring = "0.17"
 subtle = "2"
 url = "2"
+x25519-dalek = "3"
 zeroize = "1"
 
 [dev-dependencies]

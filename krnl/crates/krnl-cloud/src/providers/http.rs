@@ -62,18 +62,7 @@ impl Http {
         let mut bearer = HeaderValue::from_str(&value).map_err(|_| Error::Config(key))?;
         value.zeroize();
         bearer.set_sensitive(true);
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .connection_verbose(false)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(45))
-            .build()
-            .map_err(|_| Error::Config("provider HTTPS client"))?;
-        Ok(Self::with_transport(base, Arc::new(Https { client, bearer })))
+        Ok(Self::with_transport(base, Arc::new(Https { client: client(true)?, bearer })))
     }
 
     pub(super) fn with_transport(base: &str, transport: Arc<dyn Transport>) -> Self {
@@ -121,4 +110,18 @@ impl Http {
             Err(error) => Err(error),
         }
     }
+}
+
+pub(super) fn client(https_only: bool) -> Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .https_only(https_only)
+        .connection_verbose(false)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|_| Error::Config("provider HTTPS client"))
 }

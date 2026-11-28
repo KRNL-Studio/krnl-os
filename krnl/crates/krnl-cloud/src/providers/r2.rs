@@ -9,7 +9,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::http::Http;
-use super::{ensure, one, recorded_id, required, resource_name, Creation, CreationJournal, Error, Resource, Result};
+use super::{
+    ensure, escrow_failure, one, recorded_id, required, resource_name, Creation, CreationJournal, Error, Resource,
+    Result,
+};
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 const ACCOUNT_ENV: &str = "KRNL_CLOUD_CLOUDFLARE_ACCOUNT_ID";
@@ -363,6 +366,7 @@ impl R2 for Client {
                 }
                 let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(value.as_bytes())));
                 let credentials = Credentials::from_escrow(id.clone(), Zeroizing::new(hex::encode(hash.as_slice())));
+                // Retry escrow failures with the recorded token. An uncertain create is a different case.
                 escrow.store(workspace, &credentials).await.map_err(|_| Error::Escrow)?;
                 Ok(id)
             },
@@ -371,7 +375,7 @@ impl R2 for Client {
         let credentials = escrow
             .load(workspace)
             .await
-            .map_err(|_| Error::Escrow)?
+            .map_err(escrow_failure)?
             .filter(|keys| keys.access_key_id() == token.id && keys.secret_access_key().len() == 64)
             .ok_or(Error::OperatorReview("R2 token exists but its one-time secret is unavailable"))?;
         let endpoint = format!("https://{}.r2.cloudflarestorage.com", self.account);
