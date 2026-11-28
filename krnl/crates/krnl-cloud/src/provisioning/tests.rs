@@ -170,6 +170,33 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn queued_provisioning_blocks_a_legacy_upstream_but_manual_routes_still_work() {
+    let f = Fixture::new(Escrow::default(), false);
+    f.sql(|conn| {
+        conn.execute(
+            "INSERT INTO resources (workspace_id, upstream_addr) VALUES (?1, '[fdaa:0:1::3]:80')",
+            [WORKSPACE.to_string()],
+        )?;
+        Ok(())
+    });
+    assert!(f.route().is_none());
+    assert!(f.tick().await);
+    assert!(f.route().is_none());
+    assert_eq!(f.status()["status"], "needs_attention");
+
+    let f = Fixture::new(Escrow::default(), false);
+    f.sql(|conn| {
+        conn.execute("DELETE FROM jobs", [])?;
+        conn.execute(
+            "INSERT INTO resources (workspace_id, upstream_addr) VALUES (?1, '[fdaa:0:1::3]:80')",
+            [WORKSPACE.to_string()],
+        )?;
+        Ok(())
+    });
+    assert_eq!(f.route().as_deref(), Some("[fdaa:0:1::3]:80"));
+}
+
+#[tokio::test]
 async fn provisions_through_the_shared_queue_and_opens_only_after_verified_backup() {
     let f = Fixture::new(Escrow::default(), false);
     assert_eq!(f.status()["status"], "provisioning");

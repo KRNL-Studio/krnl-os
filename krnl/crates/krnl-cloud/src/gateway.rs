@@ -207,7 +207,12 @@ const ROUTABLE: &str = "
     SELECT w.id, w.slug, r.upstream_addr, w.generation
       FROM workspaces w JOIN resources r ON r.workspace_id = w.id
      WHERE w.access_state = 'active' AND w.slug IS NOT NULL AND r.upstream_addr IS NOT NULL
-       AND (r.provision_step IS NULL OR r.provision_step = 'complete' AND r.provision_generation = w.generation)
+       AND (
+         (r.provision_step IS NULL AND NOT EXISTS (
+           SELECT 1 FROM jobs j WHERE j.action = 'provision' AND j.workspace_id = w.id
+         ))
+         OR (r.provision_step = 'complete' AND r.provision_generation = w.generation)
+       )
        AND r.provision_review IS NULL
        AND (w.billing_access_until IS NULL OR w.billing_access_until > unixepoch())";
 
