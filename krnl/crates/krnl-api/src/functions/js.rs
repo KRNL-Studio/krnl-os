@@ -14,9 +14,15 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// `String.prototype.trim`: JavaScript's whitespace, which takes in U+FEFF and leaves out U+0085.
+/// JavaScript's `\s`, the whitespace `trim` takes away: Unicode's white space, with U+FEFF and
+/// without U+0085.
+pub fn js_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
+/// `String.prototype.trim`.
 pub fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+    s.trim_matches(js_space)
 }
 
 /// `slice(0, n)`: the first `n` UTF-16 units, never splitting a character.
@@ -164,6 +170,9 @@ mod tests {
     fn strings_trim_and_cut_as_javascript_counts() {
         assert_eq!(js_trim("\u{feff} hi \n"), "hi");
         assert_eq!(js_trim("\u{85}hi"), "\u{85}hi");
+        // `\s` takes in U+FEFF and the Unicode spaces, and leaves out U+0085.
+        assert!(['\u{feff}', '\u{a0}', '\u{2028}', '\u{3000}', '\t'].into_iter().all(js_space));
+        assert!(!js_space('\u{85}') && !js_space('\u{200b}') && !js_space('a'));
         assert_eq!(js_slice("héllo", 2), "hé");
         assert_eq!(js_slice("a😀b", 2), "a");
         assert_eq!(js_len("😀"), 2);

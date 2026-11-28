@@ -16,7 +16,7 @@ use super::database_shared::{automatic, field};
 use super::database_values::validate_values;
 use super::databases::{database_for, ensure_page_for, references};
 use super::files_access::rewrite_file_references;
-use super::js::{js_len, js_number, js_slice, js_trim, to_iso_string, truthy};
+use super::js::{js_len, js_number, js_slice, js_space, js_trim, to_iso_string, truthy};
 use super::prosemirror::{commit_prepared_document, initialize_document, live_document, settle_edits};
 use super::scan::take_visible;
 use super::{fields, now_ms, str_of, Functions, Run};
@@ -35,7 +35,7 @@ pub const FUNCTIONS: Functions = &[
 /// The matches of TOKEN, without consuming its leading space or trailing lookahead.
 /// TS: databaseTemplates.ts:16 TOKEN
 fn tokens(text: &str) -> Vec<(usize, usize, &str)> {
-    let whitespace = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let whitespace = js_space;
     text.match_indices('@')
         .filter_map(|(at, _)| {
             if at != 0 && !text[..at].chars().next_back().is_some_and(whitespace) {

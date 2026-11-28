@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional, required};
-use super::js::{js_number, js_number_text, js_slice, truthy};
+use super::js::{js_number, js_number_text, js_slice, js_space, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     access, active_deletion, ask_page, audience_changes, audience_of, current_members, decider_for, device_for,
@@ -111,11 +111,6 @@ fn id(d: &Doc) -> &str {
 /// Anyone who can edit something in a project can organise its folders.
 fn can_organise(p: &Perms) -> bool {
     [Feature::Chat, Feature::Issues, Feature::Docs, Feature::Boards].iter().any(|f| p.get(*f) == Level::Edit)
-}
-
-/// JavaScript's `\s`.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 /// `name.trim().replace(/\s+/g, ' ').slice(0, 60)`, which must leave something.

@@ -6,7 +6,7 @@
 //! ends with the key (keys.rs `disconnect_key`), and whoever asked for it hears.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg, optional, required};
 use super::js::{js_number, truthy};
 use super::keys::disconnect_key;
+use super::many::each_once;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     agent_in_project, ask_page, clear_grants, current_members, decider_for, directory_of, is_admin, key_agents,
@@ -41,8 +42,6 @@ pub const FUNCTIONS: Functions = &[
 const LISTED: usize = 500;
 /// Grants an admin is shown per member.
 const GRANTS_SHOWN: usize = 100;
-/// The most people one change takes (lib/many.ts `MANY_MAX`).
-const MANY_MAX: usize = 100;
 /// What a queued run says when whoever asked for it leaves. TS: hub/convex/members.ts:308
 pub(crate) const ASKER_LEFT: &str = "Not started: whoever asked for it left the workspace.";
 
@@ -435,29 +434,6 @@ pub fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let me = require_member(ctx, w, str_of(&target, "workspaceId"))?;
     remove_member_for(ctx, w, &me, &target)?;
     Ok(Value::Null)
-}
-
-/// Does `act` to each id once (KOB-147). One refused is skipped in the refusal's own words, and the
-/// rest still go; `act` may also give a reason of its own to skip one. Each refusal comes before its
-/// writes, so a skipped one leaves nothing half done. What is not a refusal (a path not ported, a
-/// fault) fails the whole change, as TS rethrows what is not a ConvexError.
-// TS: hub/convex/lib/many.ts:15
-fn each_once(ids: &[String], what: &str, mut act: impl FnMut(&str) -> AppResult<Option<String>>) -> AppResult<Value> {
-    if ids.len() > MANY_MAX {
-        return Err(bad(format!("ids: change at most {MANY_MAX} {what} at once, not {}", ids.len())));
-    }
-    let mut done = 0;
-    let mut skipped = Vec::new();
-    let mut seen = HashSet::new();
-    for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
-        match act(id) {
-            Ok(None) => done += 1,
-            Ok(Some(reason)) => skipped.push(json!({ "id": id, "reason": reason })),
-            Err(AppError::App { message, .. }) => skipped.push(json!({ "id": id, "reason": message })),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(json!({ "done": done, "skipped": skipped }))
 }
 
 #[derive(Deserialize)]

@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use super::args::{args, id_arg, optional};
 use super::js::{js_number, js_slice, js_trim, truthy};
+use super::many::each_once;
 use super::runs::{fail_queued, DISCONNECTED};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
@@ -108,8 +109,6 @@ const PAIR_TTL: f64 = 15.0 * MINUTE;
 const KEY_DAY: f64 = 24.0 * 60.0 * 60_000.0;
 const KEY_MAX_DAYS: f64 = 365.0;
 const PROJECTS_MAX: usize = 50;
-/// lib/many.ts: the most keys one change takes (KOB-147).
-const MANY_MAX: usize = 100;
 const TOO_MANY_TRIES: &str = "Too many tries; wait a minute";
 const USED_OR_EXPIRED: &str = "That code is used or expired. Ask for a new one: in KRNL OS, Invite people or agents → An agent (or Agents → Connect a device).";
 
@@ -575,37 +574,13 @@ pub fn revoke_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     each_once(&key_ids, "keys", |id| {
         let k = w.get(Table::ApiKeys, id)?.filter(|k| str_of(k, "workspaceId") == workspace_id);
-        let Some(k) = k else { return Ok(Some("gone")) };
+        let Some(k) = k else { return Ok(Some("gone".into())) };
         if truthy(k.get("revoked")) {
-            return Ok(Some("already revoked"));
+            return Ok(Some("already revoked".into()));
         }
         disconnect_key(ctx, w, &k)?;
         Ok(None)
     })
-}
-
-/// Does `act` to each id once (lib/many.ts `eachOnce`). One refused is skipped in the refusal's own
-/// words, and the rest still go; `act` may also give a reason of its own to skip one.
-fn each_once(
-    ids: &[String],
-    what: &str,
-    mut act: impl FnMut(&str) -> AppResult<Option<&'static str>>,
-) -> AppResult<Value> {
-    if ids.len() > MANY_MAX {
-        return Err(bad(format!("ids: change at most {MANY_MAX} {what} at once, not {}", ids.len())));
-    }
-    let mut done = 0;
-    let mut skipped = Vec::new();
-    let mut seen = HashSet::new();
-    for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
-        match act(id) {
-            Ok(None) => done += 1,
-            Ok(Some(reason)) => skipped.push(json!({ "id": id, "reason": reason })),
-            Err(AppError::App { message, .. }) => skipped.push(json!({ "id": id, "reason": message })),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(json!({ "done": done, "skipped": skipped }))
 }
 
 /// A device's key stops working. Runs waiting for the device will never start: they end now, and

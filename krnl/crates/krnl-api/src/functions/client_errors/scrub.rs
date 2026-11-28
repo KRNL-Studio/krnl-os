@@ -12,16 +12,11 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::functions::js::{js_slice, js_trim};
+use crate::functions::js::{js_slice, js_space as space, js_trim};
 
 /// A message is cut to this many characters. TS: lib/clientErrors.ts:7
 pub const MESSAGE_LIMIT: usize = 500;
 const ROUTE_LIMIT: usize = 200;
-
-/// `\s`: JavaScript's whitespace, which takes in U+FEFF and leaves out U+0085 (as `js_trim`).
-fn space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
-}
 
 /// `\w`, ASCII only.
 fn word(c: char) -> bool {
