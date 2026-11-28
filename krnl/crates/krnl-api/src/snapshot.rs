@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 use krnl_core::Table;
 use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension, Statement};
-use krnl_store::{sign_in, DbLock, Store};
+use krnl_store::{open_sqlite, sign_in, DbLock, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -163,7 +163,7 @@ impl Default for ImportOptions<'_> {
 // ----- Files -----
 
 pub(crate) fn open_keyed(path: &Path, key: &[u8; 32], flags: OpenFlags) -> Result<Connection> {
-    let conn = Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))?;
+    let conn = open_sqlite(path, flags)?;
     conn.execute_batch("pragma busy_timeout = 10000;")?;
     conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
     conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0))
@@ -377,7 +377,7 @@ fn check_database(path: &Path, key: &[u8; 32]) -> Result<(i64, i64)> {
 }
 
 fn check_encrypted(path: &Path) -> Result<()> {
-    let plain = Connection::open_with_flags(path, read_write())?;
+    let plain = open_sqlite(path, read_write())?;
     ensure!(
         plain.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0)).is_err(),
         "{} opens without a key: it is not encrypted",

@@ -271,7 +271,7 @@ impl SyncDb {
     /// Open or create the database under the SQLCipher raw `key`, with WAL, full synchronisation
     /// and any missing sync tables.
     pub fn open(path: &Path, key: &[u8; 32]) -> Result<SyncDb> {
-        let db = rusqlite::Connection::open(path)?;
+        let db = krnl_store::open_sqlite(path, Default::default())?;
         let encoded_key = Zeroizing::new(hex::encode(key));
         let key_pragma = Zeroizing::new(format!("pragma key = \"x'{}'\";", encoded_key.as_str()));
         db.execute_batch(&key_pragma).map_err(|_| anyhow!("setting the sync database key failed"))?;
