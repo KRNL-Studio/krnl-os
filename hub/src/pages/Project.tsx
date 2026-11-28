@@ -563,7 +563,8 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
       {!top.length ? (
         <p className="px-4 text-base text-muted-foreground">Group this project's channels, issues, docs and boards, say Marketing or Admin. Folders can nest, and an admin can restrict one to chosen people.</p>
       ) : (
-        <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        // One column is minmax(0, 1fr), as the wider ones are: an implicit column grew to a long name and ran off a phone.
+        <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {top.map((f) => (
             <li key={f._id}>
               <Card render={<Link to={`${base}/f/${f._id}`} />} className="project-folder flex min-h-14 items-center gap-3 px-3 py-2.5 transition-colors hover:bg-muted">
