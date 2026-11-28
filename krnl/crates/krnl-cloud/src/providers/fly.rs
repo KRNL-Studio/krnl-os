@@ -111,7 +111,7 @@ pub trait Fly: Send + Sync {
     async fn ensure_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
     async fn update_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
     async fn start_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()>;
-    async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()>;
+    async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Ipv6Addr>;
     async fn stop_machine(&self, workspace: Uuid) -> Result<()>;
     async fn wait_for_machine(&self, workspace: Uuid, state: MachineState) -> Result<()>;
     async fn list_apps(&self, workspace: Uuid) -> Result<Vec<App>>;
@@ -269,11 +269,10 @@ impl Client {
         self.http.get(&["apps", &app.name, "machines"], &[]).await
     }
 
-    async fn verify_private_ingress(&self, app: &App, workspace: Uuid) -> Result<()> {
-        let ip =
-            self.find_ip(app).await?.ok_or(Error::OperatorReview("private Flycast address is missing"))?.to_string();
-        self.check_record(workspace, Resource::Flycast, Some(ip), String::as_str).await?;
-        Ok(())
+    async fn verify_private_ingress(&self, app: &App, workspace: Uuid) -> Result<Ipv6Addr> {
+        let ip = self.find_ip(app).await?.ok_or(Error::OperatorReview("private Flycast address is missing"))?;
+        self.check_record(workspace, Resource::Flycast, Some(ip.to_string()), String::as_str).await?;
+        Ok(ip)
     }
 
     async fn volume(&self, app: &App, workspace: Uuid) -> Result<Volume> {
@@ -573,15 +572,14 @@ impl Fly for Client {
         self.http.command(Method::POST, &["apps", &app.name, "machines", &machine.id, "start"], &[], None).await
     }
 
-    async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()> {
+    async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Ipv6Addr> {
         let app = self.app(workspace).await?;
         let (machine, volume) = self.machine(&app, workspace).await?;
         verify_config(&machine, &self.machine_config(workspace, &volume, &settings)?)?;
-        self.verify_private_ingress(&app, workspace).await?;
         if machine.state != "started" {
             return Err(Error::Uncertain);
         }
-        Ok(())
+        self.verify_private_ingress(&app, workspace).await
     }
 
     async fn stop_machine(&self, workspace: Uuid) -> Result<()> {

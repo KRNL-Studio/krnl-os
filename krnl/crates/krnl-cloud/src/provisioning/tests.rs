@@ -19,6 +19,7 @@ struct CoreDouble {
     fail_backup: bool,
     cloud: ProvisioningCloud,
     escrow: Arc<Escrow>,
+    workspace: Uuid,
 }
 
 #[async_trait::async_trait]
@@ -29,18 +30,18 @@ impl Core for CoreDouble {
         Ok(())
     }
 
-    async fn verify_binding(&self, target: &Target<'_>, admin_token: &str) -> Result<()> {
+    async fn workspace_id(&self, target: &Target<'_>, admin_token: &str) -> Result<Uuid> {
         self.ready(target).await?;
         let env = self.cloud.machine_env();
         assert_eq!(env["KRNL_WORKOS_SUBJECT"], "user_owner");
         assert!(env.get("KRNL_INIT").is_none());
         let original = KeyEscrow::load(&*self.escrow, WORKSPACE).await?.unwrap();
         assert!(original.admin_token() == admin_token);
-        Ok(())
+        Ok(self.workspace)
     }
 
     async fn first_verified_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup> {
-        self.verify_binding(target, admin_token).await?;
+        self.workspace_id(target, admin_token).await?;
         if self.fail_backup {
             return Err(Error::OperatorReview("first backup verification failed"));
         }
@@ -114,7 +115,12 @@ impl Fixture {
             connect: Box::new(move |journal| Ok(provider.connect(journal))),
             keys: escrow.clone(),
             storage_keys: escrow.clone(),
-            core: Box::new(CoreDouble { fail_backup, cloud: cloud.clone(), escrow: escrow.clone() }),
+            core: Box::new(CoreDouble {
+                fail_backup,
+                cloud: cloud.clone(),
+                escrow: escrow.clone(),
+                workspace: WORKSPACE,
+            }),
             binding: Binding {
                 base_domain: "krnlcloud.test".into(),
                 origin: "https://app.krnlcloud.test".into(),
@@ -321,6 +327,38 @@ async fn escrow_failure_stages_no_secrets_and_missing_backup_keeps_ingress_close
     assert!(f.text("SELECT last_verified_backup FROM resources").is_none());
     assert_eq!(f.status()["status"], "needs_attention");
     assert!(!f.tick().await);
+}
+
+#[tokio::test]
+async fn a_different_persisted_workspace_id_blocks_the_first_backup() {
+    for step in [Step::VerifyIdentity, Step::VerifyBackup] {
+        let mut f = Fixture::new(Escrow::default(), false);
+        f.run_to(step).await;
+        f.worker.core = Box::new(CoreDouble {
+            fail_backup: false,
+            cloud: f.cloud.clone(),
+            escrow: f.escrow.clone(),
+            workspace: Uuid::nil(),
+        });
+        assert!(f.tick().await);
+        assert_eq!(
+            f.text("SELECT provision_review FROM resources").as_deref(),
+            Some("core reported a different workspace ID")
+        );
+        assert!(f.text("SELECT last_verified_backup FROM resources").is_none());
+        assert!(f.route().is_none());
+    }
+}
+
+#[tokio::test]
+async fn the_backup_step_rechecks_the_flycast_assignment_before_using_the_admin_token() {
+    let f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::VerifyBackup).await;
+    f.cloud.replace_flycast();
+    assert!(f.tick().await);
+    assert_eq!(f.text("SELECT provision_review FROM resources").as_deref(), Some("unexpected ID for Fly resource"));
+    assert!(f.text("SELECT last_verified_backup FROM resources").is_none());
+    assert!(f.route().is_none());
 }
 
 #[tokio::test]

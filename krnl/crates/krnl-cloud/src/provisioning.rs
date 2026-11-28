@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context};
 use krnl_store::rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use uuid::Uuid;
 
 use crate::billing::queue::{self, Job};
 use crate::db::{normalise_slug, ControlDb};
@@ -113,6 +114,14 @@ impl State {
             .ok_or(Error::OperatorReview("recorded private Flycast address is invalid"))?;
         Ok(Target { address: SocketAddrV6::new(ip, 80, 0, 0), host: &self.host })
     }
+
+    fn verified_target(&self, ip: Ipv6Addr) -> Result<Target<'_>> {
+        let target = self.target()?;
+        if target.address.ip() != &ip {
+            return Err(Error::OperatorReview("private Flycast address changed"));
+        }
+        Ok(target)
+    }
 }
 
 enum Work {
@@ -192,6 +201,13 @@ impl Worker {
         WorkspaceSecrets::load_escrowed(lease.workspace, &*self.keys).await
     }
 
+    async fn verify_identity(&self, id: Uuid, target: &Target<'_>, admin_token: &str) -> Result<()> {
+        if self.core.workspace_id(target, admin_token).await? != id {
+            return Err(Error::OperatorReview("core reported a different workspace ID"));
+        }
+        Ok(())
+    }
+
     async fn advance(&self, lease: &Lease, state: &State) -> Result<Evidence> {
         let (fly, r2) = (self.connect)(Arc::new(lease.clone()))?;
         let id = lease.workspace;
@@ -249,23 +265,24 @@ impl Worker {
                 fly.start_machine(id, regular).await?;
             }
             Step::VerifyIdentity => {
-                fly.verify_running_machine(id, regular).await?;
-                let target = state.target()?;
+                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
                 self.core.ready(&target).await?;
                 let keys = self.load_keys(lease).await?;
-                self.core.verify_binding(&target, keys.admin_token()).await?;
+                self.verify_identity(id, &target, keys.admin_token()).await?;
             }
             Step::VerifyBackup => {
+                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
                 let keys = self.load_keys(lease).await?;
-                let backup = self.core.first_verified_backup(&state.target()?, keys.admin_token()).await?;
+                self.verify_identity(id, &target, keys.admin_token()).await?;
+                let backup = self.core.first_verified_backup(&target, keys.admin_token()).await?;
                 if backup.reference.trim().is_empty() {
                     return Err(Error::OperatorReview("verified backup reference is missing"));
                 }
                 evidence.backup = Some(backup);
             }
             Step::Open => {
-                fly.verify_running_machine(id, regular).await?;
-                evidence.upstream = Some(state.target()?.address.to_string());
+                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
+                evidence.upstream = Some(target.address.to_string());
             }
             Step::Complete => unreachable!("a completed provision is not runnable"),
         }

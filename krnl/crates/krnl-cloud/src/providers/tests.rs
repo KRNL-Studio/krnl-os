@@ -440,6 +440,10 @@ impl ProvisioningCloud {
         self.0 .0.lock().unwrap().resources.get_mut(&Resource::Volume).unwrap()[0]["id"] = json!("foreign-volume");
     }
 
+    pub(crate) fn replace_flycast(&self) {
+        self.0 .0.lock().unwrap().resources.get_mut(&Resource::Flycast).unwrap()[0]["ip"] = json!("fdaa:0:1::4");
+    }
+
     pub(crate) fn creates(&self, resource: Resource) -> usize {
         self.0 .0.lock().unwrap().creates.get(&resource).copied().unwrap_or_default()
     }
