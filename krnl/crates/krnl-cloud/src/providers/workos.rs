@@ -47,6 +47,12 @@ struct Role {
 #[derive(Deserialize)]
 struct Memberships {
     data: Vec<Membership>,
+    list_metadata: ListMetadata,
+}
+
+#[derive(Deserialize)]
+struct ListMetadata {
+    after: Option<String>,
 }
 
 impl Membership {
@@ -107,10 +113,28 @@ impl Client {
     async fn owner_is_admin(&self, organisation: &str, user: &str) -> Result<bool> {
         let memberships: Memberships = self
             .0
-            .get(MEMBERSHIPS, &[("organization_id", organisation), ("user_id", user), ("limit", "2")])
+            .get(
+                MEMBERSHIPS,
+                &[
+                    ("organization_id", organisation),
+                    ("user_id", user),
+                    ("statuses", "active,inactive,pending"),
+                    ("limit", "2"),
+                ],
+            )
             .await
             .map_err(|error| review_missing(error, "WorkOS organisation or owner is missing"))?;
+        if memberships.list_metadata.after.is_some() {
+            return Err(Error::OperatorReview("unexpected additional WorkOS owner memberships"));
+        }
         Ok(one(memberships.data, |member| member.is_admin(organisation, user))?.is_some())
+    }
+
+    pub(crate) async fn confirm_owner(&self, organisation: &str, user: &str) -> Result<()> {
+        if !self.owner_is_admin(organisation, user).await? {
+            return Err(Error::OperatorReview("WorkOS owner membership is missing"));
+        }
+        Ok(())
     }
 
     pub(crate) async fn ensure_owner(&self, workspace: Uuid, organisation: &str, user: &str) -> Result<()> {

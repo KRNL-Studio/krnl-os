@@ -178,6 +178,31 @@ async fn team_handoff_requires_the_owner_and_a_token_for_the_bound_organisation(
     assert_eq!(cloud.gateway.send(redeem()).await.status(), StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn a_team_refresh_ends_the_dashboard_session_only_for_a_terminal_rejection() {
+    const ORG: &str = "org_alpha";
+    let cloud = Cloud::start_with_team(Some(ORG)).await;
+    let path = format!("/workspaces/{}/open", cloud.alpha_id);
+    let dashboard = cloud.h.dashboard(&cloud.alice).await;
+    let issue = || post_request(&path, &cloud.alice, ORIGIN, Some(csrf(&dashboard)), Value::Null);
+    cloud.h.workos.allow_refresh_with_claims(REFRESH, Value::Null, ALICE, Some(ORG), "unused");
+
+    for (failure, expected) in [
+        (RefreshFailure::Workos(403, "organization_not_authorized"), StatusCode::FORBIDDEN),
+        (RefreshFailure::Http(503), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        cloud.h.workos.fail_next_refresh(failure);
+        assert_eq!(cloud.gateway.send(issue()).await.status(), expected);
+        assert!(cloud.h.dashboard(&cloud.alice).await.contains("Your workspaces"));
+    }
+
+    cloud.h.workos.fail_next_refresh(RefreshFailure::Workos(400, "invalid_grant"));
+    assert_eq!(cloud.gateway.send(issue()).await.status(), StatusCode::UNAUTHORIZED);
+    assert!(cloud.h.dashboard(&cloud.alice).await.contains("Sign in"));
+    let sessions: i64 = cloud.h.conn().query_row("SELECT count(*) FROM dashboard_sessions", [], |r| r.get(0)).unwrap();
+    assert_eq!(sessions, 0);
+}
+
 async fn seed(h: &Harness, cookie: &str, csrf: &str, slug: &str, state: &str, addr: Option<SocketAddr>) -> String {
     let workspace = create(h, cookie, csrf, solo(slug, slug)).await;
     let id = workspace["id"].as_str().unwrap();

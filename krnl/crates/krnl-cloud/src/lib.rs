@@ -291,7 +291,7 @@ impl Dashboard {
                     |error| {
                         match error {
                             // WorkOS can refuse access to this organisation alone.
-                            DashboardAuthError::Refused if organisation.is_some() => StatusCode::FORBIDDEN,
+                            DashboardAuthError::OrganisationDenied => StatusCode::FORBIDDEN,
                             DashboardAuthError::Refused => invalid,
                             DashboardAuthError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
                         }
@@ -573,7 +573,7 @@ async fn finish_sign_in(
 ) -> HttpResult<Response> {
     let code = code.filter(|code| (1..=1024).contains(&code.len())).ok_or(StatusCode::BAD_REQUEST)?;
     let identity = state.auth.exchange(code, &flow.verifier).await.map_err(|error| match error {
-        DashboardAuthError::Refused => StatusCode::UNAUTHORIZED,
+        DashboardAuthError::Refused | DashboardAuthError::OrganisationDenied => StatusCode::UNAUTHORIZED,
         DashboardAuthError::Unavailable => StatusCode::BAD_GATEWAY,
     })?;
     let token = random_token();

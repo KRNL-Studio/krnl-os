@@ -106,6 +106,8 @@ and `KRNL_WORKOS_ISSUER` to the dashboard's WorkOS client. Configure
 `KRNL_WORKOS_AUDIENCE` when that client issues an audience claim, and set
 `KRNL_WORKOS_ALLOWED_ORIGIN` to the exact dashboard HTTPS origin.
 
+Before enabling Team purchases, create or verify the environment-level `admin` role slug in WorkOS.
+
 Opening a workspace refreshes the owner's WorkOS session. For Team the dashboard requests a
 token for the workspace's organisation and checks the signed `org_id` against its binding.
 The browser gets a one-use handle valid for up to a minute. It posts the handle to the tenant's
@@ -145,15 +147,18 @@ queued. Before allocating Fly resources for Team, the worker creates one WorkOS 
 using the workspace UUID as its external ID and as the basis for its idempotency key. It records
 the unique, immutable `workspaces.workos_org_id` binding and assigns the WorkOS `admin` role
 to the owner. A missing or conflicting WorkOS organisation sends the job to operator review.
+An existing owner membership must be active and have the `admin` role. The worker checks both
+the organisation and the membership again immediately before opening Team ingress.
 Owners see `provisioning`, `ready` or
 `needs_attention` while billing access is active. The worker sets
 `KRNL_CLOUD_WORKSPACE_ID` to the workspace's canonical lowercase hyphenated UUID on each
 boot. The core binds it to the database on first init. Before opening ingress, the worker
-restarts the private core without `KRNL_INIT` and checks the persisted identity. It then
-requests the first verified backup over Flycast with the workspace admin token. The core
-checks that the backup opens with its database key and that R2 holds the same bytes.
+restarts the private core without `KRNL_INIT` and checks the persisted identity. Over Flycast,
+the worker uses the workspace admin token to create the purchased workspace and its owner on
+the core and request the first verified backup. The core checks that the backup opens with its
+database key and that R2 holds the same bytes.
 The worker records the backup reference and its creation time before opening ingress.
-A rejected private request (HTTP 401 or 403) moves provisioning to `needs_attention`.
+A rejected private request (HTTP 401 or 403) or a bootstrap conflict moves provisioning to `needs_attention`.
 If a reply is lost, the core returns the same receipt on retry with the same database key,
 bucket and prefix.
 

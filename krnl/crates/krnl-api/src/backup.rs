@@ -387,7 +387,7 @@ fn first_backup_meta(app: &App, name: &str, scope: &ReceiptScope) -> Result<Opti
 
 /// The first verified backup and its durable receipt. The lock lives on the blocking thread,
 /// so a disconnected caller cannot leave a second request running against the same workspace.
-pub(crate) fn first_verified(app: &App) -> Result<FirstBackup> {
+pub(crate) fn first_verified(app: &App, before_snapshot: impl FnOnce() -> Result<()>) -> Result<FirstBackup> {
     let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
     let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
     let scope = ReceiptScope {
@@ -396,6 +396,7 @@ pub(crate) fn first_verified(app: &App) -> Result<FirstBackup> {
         prefix: client.config.prefix.clone(),
     };
     let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
+    before_snapshot()?;
     let receipt = |reference: String| {
         let created_at = jiff::Timestamp::from_millisecond(created_ms(client, &reference)?)?.as_second();
         Ok(FirstBackup { reference, created_at })

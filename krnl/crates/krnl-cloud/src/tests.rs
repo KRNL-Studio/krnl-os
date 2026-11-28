@@ -46,6 +46,7 @@ struct RefreshGrant {
 enum RefreshFailure {
     Timeout,
     Http(u16),
+    Workos(u16, &'static str),
 }
 
 struct FakeWorkos {
@@ -168,6 +169,7 @@ impl WorkosApi for FakeWorkos {
                     return match failure {
                         RefreshFailure::Timeout => Err(anyhow::anyhow!("WorkOS did not answer in time")),
                         RefreshFailure::Http(status) => Ok((status, Value::Null)),
+                        RefreshFailure::Workos(status, code) => Ok((status, json!({"error": code}))),
                     };
                 }
                 if grant.as_ref().is_some_and(|g| body["refresh_token"] == g.token) {

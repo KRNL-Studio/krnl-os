@@ -50,8 +50,17 @@ impl Core for CoreDouble {
         Ok(self.workspace)
     }
 
-    async fn first_verified_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup> {
+    async fn bootstrap_and_backup(
+        &self,
+        target: &Target<'_>,
+        admin_token: &str,
+        input: WorkspaceBootstrap,
+    ) -> Result<VerifiedBackup> {
         self.workspace_id(target, admin_token).await?;
+        assert_eq!(input.workspace_id, self.workspace);
+        assert_eq!(input.name, "Hello");
+        assert_eq!(input.owner_subject, "user_owner");
+        assert_eq!(input.organisation.as_deref(), self.workos_org);
         if self.fail_backup {
             return Err(Error::OperatorReview("first backup verification failed"));
         }

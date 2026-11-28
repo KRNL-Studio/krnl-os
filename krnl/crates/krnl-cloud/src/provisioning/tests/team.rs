@@ -18,6 +18,7 @@ struct WorkosState {
     expire_org_key: bool,
     membership: Option<Value>,
     membership_posts: usize,
+    unavailable: bool,
 }
 
 struct WorkosDouble {
@@ -61,6 +62,9 @@ async fn workos_request(AxumState(state): AxumState<Arc<Mutex<WorkosState>>>, re
     let key = parts.headers.get("idempotency-key").map(|v| v.to_str().unwrap());
     let body = to_bytes(body, 4096).await.unwrap();
     let mut state = state.lock().unwrap();
+    if state.unavailable {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     match (&parts.method, parts.uri.path()) {
         (&Method::POST, "/organizations") => {
             state.org_posts += 1;
@@ -94,7 +98,12 @@ async fn workos_request(AxumState(state): AxumState<Arc<Mutex<WorkosState>>>, re
                 url::form_urlencoded::parse(parts.uri.query().unwrap().as_bytes()).collect();
             assert_eq!(query["organization_id"], ORG);
             assert_eq!(query["user_id"], "user_owner");
-            let members: Vec<_> = state.membership.iter().collect();
+            let statuses = query.get("statuses").map_or("active", |value| value.as_ref());
+            let members: Vec<_> = state
+                .membership
+                .iter()
+                .filter(|member| statuses.split(',').any(|status| member["status"] == status))
+                .collect();
             Json(json!({"data": members, "list_metadata": {"after": null, "before": null}})).into_response()
         }
         (&Method::POST, "/user_management/organization_memberships") => {
@@ -107,7 +116,7 @@ async fn workos_request(AxumState(state): AxumState<Arc<Mutex<WorkosState>>>, re
                 })
             );
             assert!(state.org.is_some());
-            if state.membership.is_some() {
+            if state.membership.as_ref().is_some_and(|membership| membership["status"] != "inactive") {
                 return StatusCode::CONFLICT.into_response();
             }
             let membership = json!({
@@ -217,6 +226,62 @@ async fn team_reviews_a_missing_or_mismatched_recorded_organisation() {
         assert_eq!(f.cloud.creates(Resource::App), 0);
         assert!(!f.tick().await);
     }
+}
+
+#[tokio::test]
+async fn retries_never_create_over_a_non_admin_or_non_active_owner_membership() {
+    for (status, role) in [("inactive", "admin"), ("pending", "admin"), ("active", "member")] {
+        let mut f = Fixture::new(Escrow::default(), false);
+        let workos = WorkosDouble::start(&mut f).await;
+        f.run_to(Step::WorkosOwner).await;
+        workos.state.lock().unwrap().membership = Some(json!({
+            "organization_id": ORG, "user_id": "user_owner", "status": status, "role": {"slug": role}
+        }));
+        assert!(f.tick().await);
+        assert_eq!(f.status()["status"], "needs_attention");
+        assert_eq!(workos.state.lock().unwrap().membership_posts, 0);
+        assert_eq!(f.cloud.creates(Resource::App), 0);
+    }
+}
+
+#[tokio::test]
+async fn opening_a_team_rechecks_its_organisation_and_active_admin() {
+    for change in ["deleted org", "different external id", "deleted membership", "inactive owner", "different role"] {
+        let mut f = Fixture::new(Escrow::default(), false);
+        let workos = WorkosDouble::start(&mut f).await;
+        f.run_to(Step::Open).await;
+        {
+            let mut state = workos.state.lock().unwrap();
+            match change {
+                "deleted org" => state.org = None,
+                "different external id" => state.org.as_mut().unwrap()["external_id"] = json!(Uuid::nil()),
+                "deleted membership" => state.membership = None,
+                "inactive owner" => state.membership.as_mut().unwrap()["status"] = json!("inactive"),
+                "different role" => state.membership.as_mut().unwrap()["role"]["slug"] = json!("member"),
+                _ => unreachable!(),
+            }
+        }
+        assert!(f.tick().await);
+        assert_eq!(f.status()["status"], "needs_attention", "{change}");
+        assert!(f.route().is_none());
+        assert_eq!(workos.state.lock().unwrap().membership_posts, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_transient_workos_failure_while_opening_is_retryable() {
+    let mut f = Fixture::new(Escrow::default(), false);
+    let workos = WorkosDouble::start(&mut f).await;
+    f.run_to(Step::Open).await;
+    workos.state.lock().unwrap().unavailable = true;
+    assert!(f.tick().await);
+    assert_eq!(f.step(), Some(Step::Open));
+    assert!(f.route().is_none());
+    assert!(f.text("SELECT provision_review FROM resources").is_none());
+    workos.state.lock().unwrap().unavailable = false;
+    f.now += 91;
+    f.run_to(Step::Complete).await;
+    assert_eq!(f.status()["status"], "ready");
 }
 
 #[test]

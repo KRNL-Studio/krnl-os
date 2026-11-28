@@ -322,7 +322,10 @@ struct Answer {
 }
 
 async fn ask(app: &Arc<App>, method: Method, path: &str, headers: &[(&str, &str)], body: Value) -> Answer {
-    let mut req = axum::http::Request::builder().method(method).uri(path).header("host", "krnl.example.com");
+    let mut req = axum::http::Request::builder().method(method).uri(path);
+    if !headers.iter().any(|(name, _)| *name == "host") {
+        req = req.header("host", "krnl.example.com");
+    }
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -433,6 +436,99 @@ async fn a_workos_caller_signs_in_with_their_access_token() {
         c
     }));
     assert_eq!(rpc(&app, &[("authorization", &expired)], "query", "users:me").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn hosted_first_handoff_opens_the_purchased_workspace_for_solo_and_team() {
+    use crate::hosted::provisioning::{bind_workspace, BACKUP_PATH, BOOTSTRAP_PATH, HOST};
+    use crate::storage_s3::{tests::mock_s3, S3Client};
+
+    const OWNER: &str = "user_owner";
+    const DASHBOARD: &str = "https://dashboard.example.com";
+    const PUBLIC: &str = "https://krnl.example.com";
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    for org in [None, Some(ORG_A)] {
+        let id = uuid::Uuid::new_v4();
+        let s3 = mock_s3();
+        let storage = s3.config(&format!("workspaces/{id}"));
+        let mut config = workos_config(&set, REFRESH_AT_MOST_EVERY);
+        config.org_id = org.map(str::to_owned);
+        config.subject = org.is_none().then(|| OWNER.to_owned());
+        let dir = test_dir("krnl-hosted-purchase-");
+        let store = Store::open(&dir.path().join("krnl.db"), &[4; 32]).unwrap();
+        bind_workspace(&store, Some(id), true).unwrap();
+        let identity = Identity { token_identifier: "local|owner".into(), name: String::new(), email: String::new() };
+        let mut app = App::new(store, identity, None);
+        app.install_remote_auth(RemoteAuth::workos(config, Some(ADMIN)).unwrap());
+        app.set_provisioned_workspace(Some(id));
+        app.set_public_origin(PUBLIC.parse().unwrap());
+        app.set_session_origin(DASHBOARD.into());
+        app.install_maintenance([4; 32]).unwrap();
+        app.install_blob_store(storage.clone());
+        app.install_backups(crate::backup::BackupConfig::new(Duration::from_secs(3600), 24).unwrap()).unwrap();
+        let app = Arc::new(app);
+        let admin = bearer(ADMIN);
+        let headers = [("host", HOST), ("authorization", admin.as_str())];
+        let input =
+            json!({"workspaceId": id, "name": "Purchased workspace", "ownerSubject": OWNER, "organisation": org});
+        let prior = ask(&app, Method::POST, BACKUP_PATH, &headers, Value::Null).await;
+        assert_eq!(prior.status, StatusCode::OK, "{}", prior.body);
+        let mut bad = input.clone();
+        bad["organisation"] = json!("org_wrong");
+        assert_eq!(ask(&app, Method::POST, BOOTSTRAP_PATH, &headers, bad).await.status, StatusCode::CONFLICT);
+        let bootstrapped = ask(&app, Method::POST, BOOTSTRAP_PATH, &headers, input.clone()).await;
+        assert_eq!(bootstrapped.status, StatusCode::OK, "{}", bootstrapped.body);
+        assert_ne!(bootstrapped.body["reference"], prior.body["reference"]);
+        let mut other_owner = input.clone();
+        other_owner["ownerSubject"] = json!("user_different");
+        assert_eq!(ask(&app, Method::POST, BOOTSTRAP_PATH, &headers, other_owner).await.status, StatusCode::CONFLICT);
+        let replay = ask(&app, Method::POST, BOOTSTRAP_PATH, &headers, input).await;
+        assert_eq!(replay.status, StatusCode::OK);
+        assert_eq!(replay.body, bootstrapped.body);
+
+        let mut claims = claims(OWNER);
+        claims["role"] = json!("admin");
+        let token = rs256(&k.rsa, "rsa-1", &claims);
+        let handoff = ask(&app, Method::POST, "/auth/session", &[("origin", DASHBOARD)], json!({"token": token})).await;
+        assert_eq!(handoff.status, StatusCode::OK, "{}", handoff.body);
+        let cookie = cookie_pair(&handoff.headers, "__Host-krnl_session").unwrap();
+        let session =
+            ask(&app, Method::POST, "/api/auth/token", &[("cookie", &cookie), ("origin", PUBLIC)], json!({})).await;
+        assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+        let access = bearer(session.body["accessToken"].as_str().unwrap());
+        let auth = [("authorization", access.as_str())];
+        let me = rpc(&app, &auth, "query", "users:me").await.body;
+        let mine = rpc(&app, &auth, "query", "workspaces:mine").await.body;
+        let workspaces = mine["results"][0]["value"].as_array().expect("owner's workspace list");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0]["name"], "Purchased workspace");
+        assert_eq!(workspaces[0]["role"], "owner");
+        let selected = &me["results"][0]["value"]["lastWorkspaceId"];
+        assert_eq!(*selected, workspaces[0]["_id"]);
+
+        let restored_path = dir.path().join("first-backup.db");
+        let restore = crate::backup::RestoreOptions {
+            backup: Some(bootstrapped.body["reference"].as_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        crate::backup::restore(&S3Client::new(storage), &restored_path, &[4; 32], &restore).unwrap();
+        let restored = Store::open(&restored_path, &[4; 32]).unwrap();
+        restored
+            .read(|r| {
+                let workspace = r.get(krnl_core::Table::Workspaces, selected.as_str().unwrap())?.unwrap();
+                assert_eq!(workspace["name"], "Purchased workspace");
+                let owner = &me["results"][0]["value"]["_id"];
+                assert_eq!(workspace["createdBy"], *owner);
+                assert!(r.get(krnl_core::Table::Users, owner.as_str().unwrap())?.is_some());
+                let membership = r
+                    .first(krnl_core::Table::Members, &[("workspaceId", selected.clone()), ("userId", owner.clone())])?
+                    .unwrap();
+                assert_eq!(membership["role"], "owner");
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ use std::net::SocketAddrV6;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krnl_api::hosted::provisioning::{BACKUP_PATH, HOST as PRIVATE_HOST, IDENTITY_PATH};
+use krnl_api::hosted::provisioning::{WorkspaceBootstrap, BOOTSTRAP_PATH, HOST as PRIVATE_HOST, IDENTITY_PATH};
 use reqwest::header::HOST;
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,8 +29,13 @@ pub(super) trait Core: Send + Sync {
     async fn ready(&self, target: &Target<'_>) -> Result<()>;
     /// The workspace ID persisted by the core on its own volume.
     async fn workspace_id(&self, target: &Target<'_>, admin_token: &str) -> Result<Uuid>;
-    /// Reuse a verified first backup on replay, including after a lost reply.
-    async fn first_verified_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup>;
+    /// Bootstrap the purchased workspace and reuse its verified first backup on replay.
+    async fn bootstrap_and_backup(
+        &self,
+        target: &Target<'_>,
+        admin_token: &str,
+        input: WorkspaceBootstrap,
+    ) -> Result<VerifiedBackup>;
 }
 
 pub(super) struct PrivateCore(reqwest::Client);
@@ -98,7 +103,12 @@ impl Core for PrivateCore {
         Ok(identity.workspace_id)
     }
 
-    async fn first_verified_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup> {
+    async fn bootstrap_and_backup(
+        &self,
+        target: &Target<'_>,
+        admin_token: &str,
+        input: WorkspaceBootstrap,
+    ) -> Result<VerifiedBackup> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Backup {
@@ -107,12 +117,18 @@ impl Core for PrivateCore {
         }
         let body = bounded_reply(
             self.0
-                .post(format!("http://{}{BACKUP_PATH}", target.address))
+                .post(format!("http://{}{BOOTSTRAP_PATH}", target.address))
                 .header(HOST, PRIVATE_HOST)
                 .bearer_auth(admin_token)
+                .json(&input)
                 .timeout(BACKUP_TIMEOUT),
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            Error::Http(404 | 405) => Error::OperatorReview("the private core does not support workspace bootstrap"),
+            Error::Http(400 | 409 | 415 | 422) => Error::OperatorReview("the private core refused workspace bootstrap"),
+            other => other,
+        })?;
         let backup: Backup =
             serde_json::from_slice(&body).map_err(|_| Error::OperatorReview("invalid core backup receipt"))?;
         if backup.reference.trim().is_empty() || backup.reference.len() > 1024 || backup.created_at <= 0 {

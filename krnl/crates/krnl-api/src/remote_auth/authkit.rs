@@ -103,6 +103,8 @@ pub(crate) enum Failure {
     /// WorkOS refused (a 4xx other than 408 or 429), or what it gave back is not a sign-in here: the code or
     /// refresh token is no good.
     Refused(String),
+    /// This grant cannot access the requested organisation.
+    OrganisationDenied(String),
     /// WorkOS could not be reached, failed, or asked to be called less often (429): worth trying again.
     Unavailable(String),
 }
@@ -118,13 +120,21 @@ pub(crate) struct SignedIn {
 /// One call to WorkOS's authenticate endpoint with `grant`, and the client's id and key: its answer on
 /// a 200.
 async fn call(kit: &AuthKit, mut grant: Value) -> Result<Value, Failure> {
+    let organisation_scoped = grant.get("organization_id").is_some();
     grant["client_id"] = json!(kit.config.client_id);
     grant["client_secret"] = json!(kit.config.api_key);
     match kit.api.authenticate(grant).await {
         Ok((200, answer)) => Ok(answer),
         Ok((status, answer)) if (400..500).contains(&status) && !matches!(status, 408 | 429) => {
             let code = answer["error"].as_str().or(answer["code"].as_str()).unwrap_or("refused");
-            Err(Failure::Refused(format!("WorkOS answered {status} ({})", code.chars().take(64).collect::<String>())))
+            let why = format!("WorkOS answered {status} ({})", code.chars().take(64).collect::<String>());
+            if organisation_scoped
+                && !["error", "code"].iter().any(|key| answer[*key] == "invalid_grant")
+                && ["error", "code"].iter().any(|key| answer[*key] == "organization_not_authorized")
+            {
+                return Err(Failure::OrganisationDenied(why));
+            }
+            Err(Failure::Refused(why))
         }
         Ok((status, _)) => Err(Failure::Unavailable(format!("WorkOS answered {status}"))),
         Err(e) => Err(Failure::Unavailable(format!("{e:#}"))),
@@ -257,6 +267,7 @@ pub struct DashboardIdentity {
 #[derive(Debug)]
 pub enum DashboardAuthError {
     Refused,
+    OrganisationDenied,
     Unavailable,
 }
 
@@ -264,6 +275,7 @@ impl From<Failure> for DashboardAuthError {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::Refused(_) => Self::Refused,
+            Failure::OrganisationDenied(_) => Self::OrganisationDenied,
             Failure::Unavailable(_) => Self::Unavailable,
         }
     }
@@ -441,7 +453,7 @@ async fn finish(app: &Arc<App>, kit: &AuthKit, headers: &HeaderMap, query: &str)
     .await;
     let signed = match signed {
         Ok(signed) => signed,
-        Err(Failure::Refused(why)) => {
+        Err(Failure::Refused(why) | Failure::OrganisationDenied(why)) => {
             tracing::info!("[auth] an AuthKit sign-in was refused: {why}");
             return again(StatusCode::UNAUTHORIZED, "That account does not sign in to this workspace.");
         }

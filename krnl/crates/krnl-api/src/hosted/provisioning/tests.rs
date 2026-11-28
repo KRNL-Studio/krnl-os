@@ -62,7 +62,7 @@ async fn the_provisioning_routes_require_the_private_host_and_workspace_admin_to
     let dir = test_dir("krnl-provision-auth-");
     let s3 = mock_s3();
     let app = workspace(&dir.path().join("krnl.db"), &s3, true);
-    for (method, path) in [(Method::GET, IDENTITY_PATH), (Method::POST, BACKUP_PATH)] {
+    for (method, path) in [(Method::GET, IDENTITY_PATH), (Method::POST, BACKUP_PATH), (Method::POST, BOOTSTRAP_PATH)] {
         for token in [None, Some("wrong"), Some(USER), Some(app.token.as_str())] {
             assert_eq!(ask(app.clone(), method.clone(), HOST, path, token).await.0, StatusCode::UNAUTHORIZED);
         }
@@ -85,7 +85,7 @@ async fn no_provisioning_routes_are_registered_for_a_legacy_core() {
     let s3 = mock_s3();
     let config = s3.config(&format!("workspaces/{ID}"));
     let app = configured_workspace(&dir.path().join("krnl.db"), KEY, config, None, true);
-    for (method, path) in [(Method::GET, IDENTITY_PATH), (Method::POST, BACKUP_PATH)] {
+    for (method, path) in [(Method::GET, IDENTITY_PATH), (Method::POST, BACKUP_PATH), (Method::POST, BOOTSTRAP_PATH)] {
         assert_eq!(ask(app.clone(), method, HOST, path, Some(ADMIN)).await.0, StatusCode::FORBIDDEN);
     }
     assert!(s3.log().is_empty());

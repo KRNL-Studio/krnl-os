@@ -12,6 +12,15 @@ const TOKEN: &str = "provisioning-test-admin";
 const WORKSPACE: Uuid = Uuid::from_u128(1);
 const OTHER: Uuid = Uuid::from_u128(2);
 
+fn purchased() -> WorkspaceBootstrap {
+    WorkspaceBootstrap {
+        workspace_id: WORKSPACE,
+        name: "Purchased Team".into(),
+        owner_subject: "user_owner".into(),
+        organisation: Some("org_test".into()),
+    }
+}
+
 async fn listen(router: Router) -> SocketAddrV6 {
     let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let std::net::SocketAddr::V6(addr) = listener.local_addr().unwrap() else { unreachable!() };
@@ -36,9 +45,16 @@ async fn reads_identity_and_backup_receipt_over_the_private_connection() {
                 }),
             )
             .route(
-                BACKUP_PATH,
-                post(|headers: HeaderMap| async move {
+                BOOTSTRAP_PATH,
+                post(|headers: HeaderMap, Json(input): Json<Value>| async move {
                     check_request(&headers);
+                    assert_eq!(
+                        input,
+                        json!({
+                            "workspaceId": WORKSPACE, "name": "Purchased Team", "ownerSubject": "user_owner",
+                            "organisation": "org_test"
+                        })
+                    );
                     Json(json!({ "reference": "workspaces/a/backups/first", "createdAt": 12 }))
                 }),
             ),
@@ -47,7 +63,7 @@ async fn reads_identity_and_backup_receipt_over_the_private_connection() {
     let core = PrivateCore::new().unwrap();
     let target = Target { address, host: "solo.krnl.cloud" };
     assert_eq!(core.workspace_id(&target, TOKEN).await.unwrap(), WORKSPACE);
-    let backup = core.first_verified_backup(&target, TOKEN).await.unwrap();
+    let backup = core.bootstrap_and_backup(&target, TOKEN, purchased()).await.unwrap();
     assert_eq!(backup.reference, "workspaces/a/backups/first");
     assert_eq!(backup.created_at, 12);
 }
@@ -69,13 +85,13 @@ async fn definite_auth_rejections_need_operator_review() {
     let address = listen(
         Router::new()
             .route(IDENTITY_PATH, get(|| async { StatusCode::UNAUTHORIZED }))
-            .route(BACKUP_PATH, post(|| async { StatusCode::FORBIDDEN })),
+            .route(BOOTSTRAP_PATH, post(|| async { StatusCode::CONFLICT })),
     )
     .await;
     let target = Target { address, host: "solo.krnl.cloud" };
     let core = PrivateCore::new().unwrap();
     assert!(matches!(core.workspace_id(&target, TOKEN).await, Err(Error::OperatorReview(_))));
-    assert!(matches!(core.first_verified_backup(&target, TOKEN).await, Err(Error::OperatorReview(_))));
+    assert!(matches!(core.bootstrap_and_backup(&target, TOKEN, purchased()).await, Err(Error::OperatorReview(_))));
 }
 
 #[tokio::test]
@@ -85,13 +101,13 @@ async fn maps_other_rejections_and_bounds_success_bodies() {
     let address = listen(
         Router::new()
             .route(IDENTITY_PATH, get(|| async { StatusCode::NOT_FOUND }))
-            .route(BACKUP_PATH, post(|| async { "x".repeat(MAX_REPLY_BYTES + 1) })),
+            .route(BOOTSTRAP_PATH, post(|| async { "x".repeat(MAX_REPLY_BYTES + 1) })),
     )
     .await;
     let target = Target { address, host: "solo.krnl.cloud" };
     let core = PrivateCore::new().unwrap();
     assert!(matches!(core.workspace_id(&target, TOKEN).await, Err(Error::Http(404))));
-    assert!(matches!(core.first_verified_backup(&target, TOKEN).await, Err(Error::Uncertain)));
+    assert!(matches!(core.bootstrap_and_backup(&target, TOKEN, purchased()).await, Err(Error::Uncertain)));
 }
 
 #[tokio::test]

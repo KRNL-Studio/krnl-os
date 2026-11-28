@@ -8,6 +8,7 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
+use krnl_api::hosted::provisioning::WorkspaceBootstrap;
 use krnl_store::rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
@@ -320,21 +321,30 @@ impl Worker {
                 let keys = self.load_keys(lease).await?;
                 self.verify_identity(id, &target, keys.admin_token()).await?;
             }
-            Step::VerifyBackup => {
+            Step::VerifyBackup | Step::Open => {
                 let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
                 let keys = self.load_keys(lease).await?;
                 self.verify_identity(id, &target, keys.admin_token()).await?;
-                let backup = self.core.first_verified_backup(&target, keys.admin_token()).await?;
+                let input = WorkspaceBootstrap {
+                    workspace_id: id,
+                    name: state.display_name.clone(),
+                    owner_subject: state.subject.clone(),
+                    organisation: state.workos_org.clone(),
+                };
+                // An older Open checkpoint may hold a receipt from before bootstrap.
+                let backup = self.core.bootstrap_and_backup(&target, keys.admin_token(), input).await?;
                 if backup.reference.trim().is_empty() {
                     return Err(Error::OperatorReview("verified backup reference is missing"));
                 }
                 evidence.backup = Some(backup);
-            }
-            Step::Open => {
-                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
-                let keys = self.load_keys(lease).await?;
-                self.verify_identity(id, &target, keys.admin_token()).await?;
-                evidence.upstream = Some(target.address.to_string());
+                if state.step == Step::Open {
+                    if matches!(state.plan, Plan::Team) {
+                        let org = state.workos_org()?;
+                        self.workos.confirm_organisation(id, org).await?;
+                        self.workos.confirm_owner(org, &state.subject).await?;
+                    }
+                    evidence.upstream = Some(target.address.to_string());
+                }
             }
             Step::WorkosOrganisation | Step::WorkosOwner | Step::Complete => unreachable!("not a Fly or R2 step"),
         }
