@@ -156,7 +156,7 @@ export function KnowledgeCollections({
         <h2 id="by-type-heading" className="mb-2 px-1 text-xs font-medium text-muted-foreground">
           By type
         </h2>
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {COLLECTIONS.map(({ type, icon: Icon, hint }) => {
             const items = docs.filter((d) => (d.docType ?? 'note') === type).sort((a, b) => b.updatedAt - a.updatedAt);
             return (

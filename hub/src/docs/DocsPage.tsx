@@ -753,6 +753,7 @@ function DocList({
                   {tick(d._id, d.name)}
                   <Link
                     to={`${base}/databases/${d._id}`}
+                    {...dragProps({ kind: 'database', id: d._id, projectId: projectId ?? '' }, canEdit && !!projectId)}
                     onFocus={() => void import('@/databases/DatabasePage')}
                     className={cn(
                       'doc-library-row flex items-start gap-3 py-3 pr-2 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring',
@@ -778,7 +779,19 @@ function DocList({
                         />
                       )}
                     </span>
+                    {canEdit && projectId && <span className="w-7 shrink-0" aria-hidden />}
                   </Link>
+                  {/* Filed from its row like a page is, rather than only by ticking it first. */}
+                  {canEdit && projectId && (
+                    <FolderPicker
+                      compact
+                      row={d.name}
+                      projectId={projectId}
+                      value={d.folderId}
+                      onChange={(to) => void fileItem('database', d._id, to)}
+                      className="doc-folder-picker absolute top-2.5 right-2"
+                    />
+                  )}
                 </li>
               ))}
             {(roots.length ? roots : docs).map((doc) => renderDoc(doc))}
