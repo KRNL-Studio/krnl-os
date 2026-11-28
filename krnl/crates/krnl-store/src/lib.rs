@@ -908,6 +908,8 @@ impl Store {
             conn.execute_batch("rollback").ok();
         }
         conn.execute_batch("begin immediate")?;
+        // Declared before `w`, so it drops after the undo callbacks and before the writer is released.
+        let _unwinding = RollbackOnUnwind(&conn);
         let w = Write {
             read: Read::new(&conn, self.record_legacy_ops),
             store: self,
@@ -947,6 +949,18 @@ impl Store {
                 conn.execute_batch("rollback").ok();
                 Err(e)
             }
+        }
+    }
+}
+
+/// Ends the transaction of a write that panics, so SQLite's write lock is not held until the next
+/// write. A checkpoint or another connection could otherwise find the database busy.
+struct RollbackOnUnwind<'a>(&'a Connection);
+
+impl Drop for RollbackOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.0.is_autocommit() {
+            self.0.execute_batch("rollback").ok();
         }
     }
 }
@@ -1233,6 +1247,26 @@ mod tests {
         assert!(refused.to_string().contains(WRITES_CLOSED), "{refused}");
         let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
         assert_eq!(n, 1, "the write in progress committed, and nothing after it");
+    }
+
+    #[test]
+    fn a_write_that_panics_releases_the_sqlite_write_lock_at_once() {
+        let (_path_dir, path) = temp_db("panic-releases-lock");
+        let key = [4u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        store.write(|w| Ok(w.conn().execute("create table t (n integer)", [])?)).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.write(|w| -> Result<()> {
+                w.conn().execute("insert into t values (1)", [])?;
+                panic!("in the write")
+            })
+        }));
+        assert!(panicked.is_err());
+        // No store write runs in between: a second connection must get the write lock now.
+        let other = connect_with_sync(&path, &key, SyncMode::Full).unwrap();
+        other.execute_batch("begin immediate; insert into t values (2); commit").unwrap();
+        let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
+        assert_eq!(n, 1, "the panicked insert rolled back and the other connection's committed");
     }
 
     #[test]
