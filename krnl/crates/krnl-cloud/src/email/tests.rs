@@ -178,7 +178,7 @@ fn templates_show_utc_dates_and_usd_in_text_and_html() {
 }
 
 #[test]
-fn migration_backfills_the_latest_verified_session_and_can_reopen() {
+fn migration_backfills_only_unanimous_verified_session_addresses() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("control.db");
     let key = [1; 32];
@@ -196,12 +196,28 @@ fn migration_backfills_the_latest_verified_session_and_can_reopen() {
     }
     conn.pragma_update(None, "application_id", 0x4b434c44).unwrap();
     conn.pragma_update(None, "user_version", 7).unwrap();
-    conn.execute("INSERT INTO accounts VALUES ('owner', 'subject', ?1)", [NOW]).unwrap();
-    for (digest, email) in [([1u8; 32], "old-address@example.test"), ([2u8; 32], OWNER_EMAIL)] {
+    conn.execute(
+        "INSERT INTO accounts VALUES ('conflict', 'conflict-subject', ?1), ('agreed', 'agreed-subject', ?1),
+         ('unverified', 'unverified-subject', ?1), ('no-sessions', 'no-sessions-subject', ?1)",
+        [NOW],
+    )
+    .unwrap();
+    let expires_at = crate::now() + 3600;
+    for (index, (account, email)) in [
+        ("conflict", Some(OWNER_EMAIL)),
+        ("conflict", Some("old-address@example.test")),
+        ("agreed", Some(OWNER_EMAIL)),
+        ("agreed", Some(OWNER_EMAIL)),
+        ("unverified", Some(OWNER_EMAIL)),
+        ("unverified", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         conn.execute(
             "INSERT INTO dashboard_sessions (digest, account_id, refresh_ciphertext, expires_at,
-              workos_sid, access_until, verified_email) VALUES (?1, 'owner', x'00', ?2, 'sid', ?2, ?3)",
-            params![digest, NOW + 3600, email],
+              workos_sid, access_until, verified_email) VALUES (?1, ?2, x'00', ?3, 'sid', ?3, ?4)",
+            params![[index as u8; 32], account, expires_at, email],
         )
         .unwrap();
     }
@@ -210,12 +226,56 @@ fn migration_backfills_the_latest_verified_session_and_can_reopen() {
     for _ in 0..2 {
         let db = ControlDb::open(&path, &key).unwrap();
         db.with_connection(|conn| {
-            let recipient: String = conn.query_row("SELECT verified_email FROM accounts", [], |row| row.get(0))?;
-            assert_eq!(recipient, OWNER_EMAIL);
+            for (account, expected) in
+                [("conflict", None), ("agreed", Some(OWNER_EMAIL)), ("unverified", None), ("no-sessions", None)]
+            {
+                let address: Option<String> =
+                    conn.query_row("SELECT verified_email FROM accounts WHERE id = ?1", [account], |row| row.get(0))?;
+                assert_eq!(address.as_deref(), expected);
+            }
             Ok(())
         })
         .unwrap();
     }
+
+    let db = ControlDb::open(&path, &key).unwrap();
+    db.with_connection(|conn| {
+        let address = |conn: &krnl_store::rusqlite::Connection| {
+            conn.query_row("SELECT verified_email FROM accounts WHERE id = 'conflict'", [], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+        };
+        let owner = crate::db::keep_refresh(
+            conn,
+            [1; 32],
+            crate::db::RefreshedSession {
+                access_until: expires_at,
+                ciphertext: vec![0],
+                verified_email: Some("old-address@example.test".into()),
+            },
+        )?;
+        assert_eq!(owner.as_deref(), Some("conflict"));
+        assert_eq!(address(conn)?, None);
+        crate::db::start_session(
+            conn,
+            "conflict-subject",
+            crate::db::NewSession {
+                digest: [7; 32],
+                invite_digest: None,
+                verified_email: Some(OWNER_EMAIL.into()),
+                sid: "new-sid".into(),
+                access_until: expires_at,
+                refresh_ciphertext: vec![0],
+                authenticated_at: None,
+                expires_at,
+            },
+            None,
+            NOW,
+        )?;
+        assert_eq!(address(conn)?.as_deref(), Some(OWNER_EMAIL));
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]

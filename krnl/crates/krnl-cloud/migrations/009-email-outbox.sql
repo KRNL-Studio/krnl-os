@@ -1,10 +1,11 @@
 ALTER TABLE accounts ADD COLUMN verified_email TEXT;
 
--- Use the most recently created session where one still exists. New WorkOS
--- sign-ins and refreshes keep the account address even after sessions expire.
+-- A refresh can change the address on an older session. Trust only unanimous
+-- verified addresses across all stored sessions for an account.
 UPDATE accounts SET verified_email = (
-    SELECT s.verified_email FROM dashboard_sessions s
-    WHERE s.account_id = accounts.id ORDER BY s.rowid DESC LIMIT 1
+    SELECT min(s.verified_email) FROM dashboard_sessions s
+    WHERE s.account_id = accounts.id
+    HAVING count(s.verified_email) = count(*) AND count(DISTINCT s.verified_email) = 1
 );
 
 CREATE TABLE email_outbox (

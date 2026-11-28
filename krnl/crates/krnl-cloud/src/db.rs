@@ -343,7 +343,11 @@ pub(crate) fn keep_refresh(
         .optional()?
     };
     if let Some(account) = &owner {
-        tx.execute("UPDATE accounts SET verified_email = ?2 WHERE id = ?1", params![account, refresh.verified_email])?;
+        // A fresh sign-in establishes the address when the migration could not verify it.
+        tx.execute(
+            "UPDATE accounts SET verified_email = ?2 WHERE id = ?1 AND verified_email IS NOT NULL",
+            params![account, refresh.verified_email],
+        )?;
     }
     tx.commit()?;
     Ok(owner)
