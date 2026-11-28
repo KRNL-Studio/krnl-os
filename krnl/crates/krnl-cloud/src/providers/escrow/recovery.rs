@@ -3,12 +3,13 @@ use std::io::{Read, Write};
 
 use anyhow::{bail, ensure, Context, Result};
 use hpke::Serializable;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::decode_key;
-use super::record::{self, PrivateKey};
+use super::record::{self, Kind, PrivateKey};
+use super::{decode_key, encode_workspace, escrow_keys, WorkspaceSecrets, KEY, RECOVERY_KEY};
 
-const HELP: &str = "krnl-cloud escrow-public-key <private-key-file>\nkrnl-cloud escrow-recover <workspace-uuid> <keys|r2> <record-file> <private-key-file> <output-file>";
+const HELP: &str = "krnl-cloud escrow-public-key <private-key-file>\nkrnl-cloud escrow-canary <workspace-uuid> <record-file>\nkrnl-cloud escrow-recover <workspace-uuid> <keys|r2> <record-file> <private-key-file> <output-file>";
 
 pub fn run_escrow_command(command: &str, args: &[String], mut output: impl Write) -> Result<()> {
     if matches!(args, [help] if help == "--help" || help == "-h") {
@@ -20,11 +21,28 @@ pub fn run_escrow_command(command: &str, args: &[String], mut output: impl Write
             writeln!(output, "{}", hex::encode(record::derive_public_key(&read_private_key(private)?).to_bytes()))?;
             Ok(())
         }
+        ("escrow-canary", [workspace, destination]) => {
+            let get = |name: &str| std::env::var(name).ok();
+            let key = Zeroizing::new(crate::required(get, KEY)?);
+            let public = Zeroizing::new(crate::required(get, RECOVERY_KEY)?);
+            seal_canary(workspace, destination, &key, &public)
+        }
         ("escrow-recover", [workspace, kind, object, private, destination]) => {
             recover(workspace, kind, object, private, destination)
         }
         _ => bail!("{HELP}"),
     }
+}
+
+fn seal_canary(workspace: &str, destination: &str, key: &str, public: &str) -> Result<()> {
+    let workspace = Uuid::parse_str(workspace).map_err(|_| anyhow::anyhow!("invalid workspace UUID"))?;
+    let (cipher, public) = escrow_keys(key, public)?;
+    let payload = encode_workspace(&WorkspaceSecrets::generate()?)?;
+    let bytes = record::seal(&cipher, &public, Kind::Keys, workspace, &payload)?;
+    let mut file = File::create_new(destination).context("creating the canary record")?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn read_private_key(path: &str) -> Result<PrivateKey> {
@@ -46,11 +64,9 @@ fn recover(workspace: &str, kind: &str, object: &str, private: &str, destination
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
-    use serde::Serialize;
-    use uuid::Uuid;
-
-    use super::record::{Kind, RECORD_BYTES};
+    use super::record::RECORD_BYTES;
     use super::{decode_credentials, decode_workspace};
+    use serde::Serialize;
 
     let workspace = Uuid::parse_str(workspace).map_err(|_| anyhow::anyhow!("invalid workspace UUID"))?;
     let kind = match kind {

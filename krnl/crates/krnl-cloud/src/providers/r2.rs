@@ -162,16 +162,19 @@ impl Client {
     }
 
     pub fn from_env(journal: Arc<dyn CreationJournal>) -> Result<Self> {
-        Self::read(journal, |key| std::env::var(key).ok())
+        Ok(Self::read(&|key| std::env::var(key).ok())?(journal))
     }
 
-    fn read(journal: Arc<dyn CreationJournal>, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+    pub(crate) fn read(
+        get: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<impl Fn(Arc<dyn CreationJournal>) -> Self + use<>> {
         let account = required(&get, ACCOUNT_ENV)?;
         if !hex_id(&account) {
             return Err(Error::Config(ACCOUNT_ENV));
         }
         let token = Zeroizing::new(required(&get, TOKEN_ENV)?);
-        Ok(Self { http: Http::new(BASE, token, TOKEN_ENV)?, journal, account })
+        let http = Http::new(BASE, token, TOKEN_ENV)?;
+        Ok(move |journal| Self { http: http.clone(), journal, account: account.clone() })
     }
 
     fn bucket_resource(&self, workspace: Uuid) -> String {
@@ -366,8 +369,7 @@ impl R2 for Client {
                 }
                 let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(value.as_bytes())));
                 let credentials = Credentials::from_escrow(id.clone(), Zeroizing::new(hex::encode(hash.as_slice())));
-                // Retry escrow failures with the recorded token. An uncertain create is a different case.
-                escrow.store(workspace, &credentials).await.map_err(|_| Error::Escrow)?;
+                escrow.store(workspace, &credentials).await.map_err(escrow_failure)?;
                 Ok(id)
             },
         )

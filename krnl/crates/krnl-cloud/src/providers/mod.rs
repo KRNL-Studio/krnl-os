@@ -129,6 +129,10 @@ where
     tracing::info!(%workspace, ?resource, "Submitting provider create");
     let created = match create().await {
         Ok(id) if !id.is_empty() => id,
+        // R2 records the ID before escrowing the one-time secret. Only the escrow is uncertain.
+        Err(Error::Uncertain) if matches!(journal.read(workspace, resource).await?, Some(Creation::Recorded(_))) => {
+            return Err(Error::Uncertain);
+        }
         Ok(_) | Err(Error::Uncertain) => return Err(unproved_create(find().await?.is_some())),
         Err(Error::Http(status @ 400..=499)) => {
             journal.reject(workspace, resource, status).await?;

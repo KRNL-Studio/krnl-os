@@ -51,6 +51,7 @@ pub(super) fn check_status(status: reqwest::StatusCode) -> Result<()> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Http {
     base: Url,
     transport: Arc<dyn Transport>,

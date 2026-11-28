@@ -8,7 +8,9 @@ async fn main() -> Result<()> {
         Some((command, args)) if command == "invite" => {
             return run_invite_command(args, std::io::stdout().lock()).await;
         }
-        Some((command, args)) if matches!(command.as_str(), "escrow-public-key" | "escrow-recover") => {
+        Some((command, args))
+            if matches!(command.as_str(), "escrow-public-key" | "escrow-canary" | "escrow-recover") =>
+        {
             return run_escrow_command(command, args, std::io::stdout().lock());
         }
         Some((help, [])) if help == "--help" || help == "-h" => {

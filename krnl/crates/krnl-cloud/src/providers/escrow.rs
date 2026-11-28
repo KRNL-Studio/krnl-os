@@ -7,6 +7,8 @@ mod s3;
 #[cfg(test)]
 mod tests;
 
+use std::time::Duration;
+
 use aes_gcm::{Aes256Gcm, KeyInit};
 use async_trait::async_trait;
 use subtle::ConstantTimeEq;
@@ -55,10 +57,7 @@ impl BucketEscrow {
         let access_key_id = required(4)?;
         let secret_access_key = required(5)?;
 
-        let key = decode_key(key.as_bytes()).ok_or(Error::Config(KEY))?;
-        let public = decode_key(public_key.as_bytes()).ok_or(Error::Config(RECOVERY_KEY))?;
-        let public = record::public_key(&public).map_err(|_| Error::Config(RECOVERY_KEY))?;
-        let cipher = Aes256Gcm::new((&*key).into());
+        let (cipher, public) = escrow_keys(&key, &public_key)?;
 
         let endpoint = Url::parse(&endpoint).map_err(|_| Error::Config(ENDPOINT))?;
         let loopback =
@@ -130,6 +129,16 @@ impl BucketEscrow {
     }
 }
 
+fn escrow_keys(key: &str, public: &str) -> Result<(Aes256Gcm, PublicKey)> {
+    let key = decode_key(key.as_bytes()).ok_or(Error::Config(KEY))?;
+    let public = decode_key(public.as_bytes()).ok_or(Error::Config(RECOVERY_KEY))?;
+    if bool::from(key.as_slice().ct_eq(public.as_slice())) {
+        return Err(Error::Config(KEY));
+    }
+    let public = record::public_key(&public).map_err(|_| Error::Config(RECOVERY_KEY))?;
+    Ok((Aes256Gcm::new((&*key).into()), public))
+}
+
 fn decode_key(text: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
     let mut key = Zeroizing::new([0; 32]);
     hex::decode_to_slice(text, key.as_mut()).ok()?;
@@ -143,6 +152,14 @@ fn decode_workspace(payload: &Payload) -> Result<WorkspaceSecrets> {
     let secrets = WorkspaceSecrets::from_escrow(key, Zeroizing::new(token.to_owned()));
     secrets.validate()?;
     Ok(secrets)
+}
+
+fn encode_workspace(secrets: &WorkspaceSecrets) -> Result<Payload> {
+    secrets.validate()?;
+    let mut payload = Zeroizing::new([0; PAYLOAD_BYTES]);
+    payload[..FIRST_FIELD].copy_from_slice(secrets.db_key());
+    payload[FIRST_FIELD..].copy_from_slice(secrets.admin_token().as_bytes());
+    Ok(payload)
 }
 
 fn decode_credentials(payload: &Payload) -> Result<Credentials> {
@@ -161,10 +178,7 @@ fn hex_field(field: &[u8]) -> Result<&str> {
 #[async_trait]
 impl KeyEscrow for BucketEscrow {
     async fn load_or_store(&self, workspace: Uuid, proposed: WorkspaceSecrets) -> Result<WorkspaceSecrets> {
-        proposed.validate()?;
-        let mut payload = Zeroizing::new([0; PAYLOAD_BYTES]);
-        payload[..FIRST_FIELD].copy_from_slice(proposed.db_key());
-        payload[FIRST_FIELD..].copy_from_slice(proposed.admin_token().as_bytes());
+        let payload = encode_workspace(&proposed)?;
         let persisted = self.load_or_create(workspace, Kind::Keys, &payload).await?;
         decode_workspace(&persisted)
     }
@@ -187,11 +201,23 @@ impl CredentialEscrow for BucketEscrow {
         let mut payload = Zeroizing::new([0; PAYLOAD_BYTES]);
         payload[..FIRST_FIELD].copy_from_slice(id);
         payload[FIRST_FIELD..].copy_from_slice(key);
-        let persisted = self.load_or_create(workspace, Kind::R2, &payload).await?;
-        if !bool::from(payload.ct_eq(&*persisted)) {
+        // Keep the one-time credential in memory across uncertain reads and writes.
+        // Replaying the conditional create can only return the persisted winner.
+        for delay_ms in [0, 250, 500, 1000, 2000] {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let attempt = self.load_or_create(workspace, Kind::R2, &payload);
+            let persisted = match tokio::time::timeout(Duration::from_secs(5), attempt).await {
+                Err(_) | Ok(Err(Error::Uncertain)) => continue,
+                Ok(result) => result?,
+            };
+            if bool::from(payload.ct_eq(&*persisted)) {
+                return Ok(());
+            }
             return Err(Error::Escrow);
         }
-        Ok(())
+        Err(Error::Uncertain)
     }
 
     async fn load(&self, workspace: Uuid) -> Result<Option<Credentials>> {

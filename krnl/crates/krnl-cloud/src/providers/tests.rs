@@ -1021,7 +1021,7 @@ async fn r2_can_revoke_a_created_token_even_when_escrow_fails() {
 async fn r2_retries_escrow_after_a_lost_ack_without_minting_another_token() {
     let h = Harness::new();
     h.escrow.lose_r2_ack.store(true, Ordering::Relaxed);
-    assert!(matches!(h.r2.allocate(WORKSPACE, &h.escrow).await, Err(Error::Escrow)));
+    assert!(matches!(h.r2.allocate(WORKSPACE, &h.escrow).await, Err(Error::Uncertain)));
     let replay = h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
     assert_eq!(replay.credentials().access_key_id(), TOKEN_ID);
     assert_eq!(h.creates(Resource::BucketToken), 1);

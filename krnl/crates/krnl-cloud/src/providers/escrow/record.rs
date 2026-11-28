@@ -2,6 +2,7 @@
 
 use aes_gcm::{aead::Tag, AeadInOut, Aes256Gcm};
 use chacha20::{rand_core::SeedableRng, ChaCha20Rng};
+use curve25519_dalek::{montgomery::MontgomeryPoint, traits::IsIdentity};
 #[cfg(any(unix, test))]
 use hpke::{aead::AeadTag, OpModeR};
 use hpke::{inout::InOutBuf, Deserializable, Kem as _, OpModeS, Serializable};
@@ -54,11 +55,9 @@ impl Kind {
 }
 
 pub(super) fn public_key(bytes: &[u8; KEY_BYTES]) -> Result<PublicKey> {
-    // Reject non-canonical and small-order encodings at startup.
-    if bytes[31] & 0x80 != 0
-        || (bytes[31] == 0x7f && bytes[1..31] == [0xff; 30] && bytes[0] >= 0xed)
-        || x25519_dalek::x25519([0x42; KEY_BYTES], *bytes) == [0; KEY_BYTES]
-    {
+    let point = MontgomeryPoint(*bytes).to_edwards(0).ok_or(Error::Escrow)?;
+    // Compare bytes because Montgomery point equality can reduce non-canonical inputs.
+    if point.is_identity() || !point.is_torsion_free() || point.to_montgomery().as_bytes() != bytes {
         return Err(Error::Escrow);
     }
     PublicKey::from_bytes(bytes).map_err(|_| Error::Escrow)

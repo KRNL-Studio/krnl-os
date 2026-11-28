@@ -34,6 +34,7 @@ fn env(endpoint: &str, worker: [u8; 32]) -> HashMap<&'static str, String> {
 struct Objects {
     records: HashMap<String, Vec<u8>>,
     get_error: Option<(StatusCode, &'static str)>,
+    fail_before_put: bool,
     fail_after_put: bool,
     corrupt_on_put: bool,
     lock_on_conflict: bool,
@@ -72,6 +73,9 @@ impl Store {
         }
         let mut objects = store.objects.lock().unwrap();
         objects.puts += 1;
+        if std::mem::take(&mut objects.fail_before_put) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         let mut record = body.to_vec();
         if objects.corrupt_on_put {
             *record.last_mut().unwrap() ^= 1;
@@ -215,6 +219,26 @@ async fn only_identical_credentials_can_replay() {
 }
 
 #[tokio::test]
+async fn r2_store_retries_a_failed_lookup_and_an_uncertain_write() {
+    let s3 = MockS3::start(false).await;
+    {
+        let mut objects = s3.objects.lock().unwrap();
+        objects.get_error = Some((StatusCode::SERVICE_UNAVAILABLE, "synthetic error body"));
+        objects.fail_before_put = true;
+        objects.fail_after_put = true;
+    }
+    let escrow = s3.escrow(WORKER);
+    let keys = credentials('a');
+    escrow.store(WORKSPACE, &keys).await.unwrap();
+    let saved = CredentialEscrow::load(&escrow, WORKSPACE).await.unwrap().unwrap();
+    assert_eq!(saved.access_key_id(), keys.access_key_id());
+    assert_eq!(saved.secret_access_key(), keys.secret_access_key());
+    let objects = s3.objects.lock().unwrap();
+    assert_eq!(objects.puts, 2);
+    assert_eq!(objects.records.len(), 1);
+}
+
+#[tokio::test]
 async fn transient_and_ambiguous_responses_are_never_missing() {
     let s3 = MockS3::start(false).await;
     let escrow = s3.escrow(WORKER);
@@ -317,5 +341,35 @@ fn configuration_is_all_or_nothing_and_validates_keys() {
             BucketEscrow::read(|name| if name == invalid { Some(value.clone()) } else { get(name) }),
             Err(Error::Config(key)) if key == invalid
         ));
+    }
+}
+
+#[test]
+fn configuration_rejects_equal_decoded_keys() {
+    let mut variables = env("https://escrow.example", WORKER);
+    variables.insert(KEY, variables[RECOVERY_KEY].to_ascii_uppercase());
+    assert!(matches!(BucketEscrow::read(|name| variables.get(name).cloned()), Err(Error::Config(KEY))));
+}
+
+#[test]
+fn configuration_rejects_unusable_recovery_points() {
+    use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION};
+
+    let mut low_order = [0; 32];
+    low_order[0] = 1;
+    let mut twist = [0; 32];
+    twist[0] = 2;
+    let mixed_order = (ED25519_BASEPOINT_POINT + EIGHT_TORSION[1]).to_montgomery().to_bytes();
+    let mut high_bit = ED25519_BASEPOINT_POINT.to_montgomery().to_bytes();
+    high_bit[31] |= 0x80;
+    // The field modulus plus the basepoint coordinate (9).
+    let mut above_modulus = [0xff; 32];
+    above_modulus[0] = 0xf6;
+    above_modulus[31] = 0x7f;
+
+    let mut variables = env("https://escrow.example", WORKER);
+    for bad in [low_order, twist, mixed_order, high_bit, above_modulus] {
+        variables.insert(RECOVERY_KEY, hex::encode(bad));
+        assert!(matches!(BucketEscrow::read(|name| variables.get(name).cloned()), Err(Error::Config(RECOVERY_KEY))));
     }
 }

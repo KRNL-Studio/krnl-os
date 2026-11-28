@@ -149,6 +149,7 @@ overwriting. The bucket must support atomic conditional creates and strongly con
 
 Supply all six required variables together. Partial configuration fails at startup, including
 when billing is disabled. Full escrow configuration activates the worker when billing is enabled.
+Use distinct values for the worker key and recovery public key.
 Keep the same bucket, worker key and recovery key across worker restarts and control database restores.
 
 | Variable | Value |
@@ -163,18 +164,38 @@ Keep the same bucket, worker key and recovery key across worker restarts and con
 
 The Fly worker also needs `KRNL_CLOUD_FLY_TOKEN`, `KRNL_CLOUD_FLY_ORG`,
 `KRNL_CLOUD_FLY_IMAGE_DIGEST` and `KRNL_CLOUD_FLY_GATEWAY_NETWORK`. Workspace R2 allocation
-uses `KRNL_CLOUD_CLOUDFLARE_ACCOUNT_ID` and `KRNL_CLOUD_CLOUDFLARE_TOKEN`.
+uses `KRNL_CLOUD_CLOUDFLARE_ACCOUNT_ID` and `KRNL_CLOUD_CLOUDFLARE_TOKEN`. When billing and
+escrow enable the worker, missing or invalid provider settings fail startup.
 
 The object named `<workspace-uuid>` holds the database key and admin token. The object named
 `<workspace-uuid>/r2` holds the separately issued R2 credentials. Each object is written once.
 Keep a separate encrypted backup of the bucket contents and retain the workspace UUIDs with
 the workspace backups so recovery can start without the control database.
 
+If the worker stops after Cloudflare issues an R2 token, check the workspace's
+`resources.r2_token_id` and its `<workspace-uuid>/r2` escrow object. If the object is
+definitely absent, the one-time secret is lost. Confirm the recorded token belongs to the
+workspace, then revoke that ID with the
+[Cloudflare account token delete API](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/methods/delete/).
+Use the configured account ID and an operator token with Account API Tokens Write.
+Confirm revocation and leave the recorded ID in the journal for operator review.
+
 ### Offline recovery
 
 Keep the private recovery key offline in VaultOS. It is 32 random bytes in hex. On an offline
 Mac or Linux machine, export it to a private file on encrypted storage and derive the public key
 with `krnl-cloud escrow-public-key recovery-private.hex`. Only the public key goes to the server.
+
+Before provisioning the first customer, set `WORKSPACE_UUID` to a fresh UUID. Run the first
+command with the worker's configured escrow keys in the environment. It seals a local record
+with disposable data. Transfer the record and UUID to the offline machine, then run the second
+command with the actual private key from VaultOS. Confirm that recovery succeeds and remove the
+canary files and the exported private key.
+
+```sh
+krnl-cloud escrow-canary "$WORKSPACE_UUID" canary.escrow
+krnl-cloud escrow-recover "$WORKSPACE_UUID" keys canary.escrow recovery-private.hex canary.json
+```
 
 For recovery, download the original escrow objects from the private bucket using an operator S3
 profile. Preserve their exact bytes and workspace UUID. Transfer the files to the offline machine.
