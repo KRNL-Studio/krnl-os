@@ -22,7 +22,7 @@ use self::core::{Core, PrivateCore, Target, VerifiedBackup};
 use self::journal::Lease;
 
 type Providers = (Box<dyn ProvisioningFly>, Box<dyn R2>);
-type Connect = dyn Fn(Arc<dyn CreationJournal>) -> Result<Providers> + Send + Sync;
+type Connect = dyn Fn(Arc<dyn CreationJournal>) -> Providers + Send + Sync;
 
 pub(crate) struct Worker {
     connect: Box<Connect>,
@@ -144,20 +144,19 @@ struct Evidence {
 }
 
 impl Worker {
-    pub(crate) fn from_env(
+    pub(crate) fn read(
         base_domain: &str,
         origin: String,
         issuer: String,
         jwks: String,
         audience: Option<String>,
         escrow: Arc<impl KeyEscrow + CredentialEscrow + 'static>,
+        get: &impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
+        let fly = fly::Client::read(get)?;
+        let r2 = r2::Client::read(get)?;
         Ok(Self {
-            connect: Box::new(|journal| {
-                let fly = fly::Client::from_env(journal.clone())?;
-                let r2 = r2::Client::from_env(journal)?;
-                Ok((Box::new(fly), Box::new(r2)))
-            }),
+            connect: Box::new(move |journal| (Box::new(fly(journal.clone())), Box::new(r2(journal)))),
             keys: escrow.clone(),
             storage_keys: escrow,
             core: Box::new(PrivateCore::new()?),
@@ -212,7 +211,7 @@ impl Worker {
     }
 
     async fn advance(&self, lease: &Lease, state: &State) -> Result<Evidence> {
-        let (mut fly, r2) = (self.connect)(Arc::new(lease.clone()))?;
+        let (mut fly, r2) = (self.connect)(Arc::new(lease.clone()));
         let id = lease.workspace;
         match state.step {
             Step::Machine => {

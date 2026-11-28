@@ -133,11 +133,92 @@ If Dodo supplies neither a session ID nor a matching subscription and payment,
 an operator must verify the outcome before releasing the hold. The control database's
 `billing_review` table lists non-USD payments and conflicts with multiple matching
 subscriptions. Use the provider references to review the affected charges in Dodo.
-The first verified entitlement queues one provisioning job. An embedding service enables the
-worker with `Config::with_provisioning_escrow` and an independent recovery escrow. The
-stock binary keeps the jobs queued. Owners see `provisioning`, `ready` or
+The first verified entitlement queues one provisioning job. The stock binary runs the worker
+when billing and workspace escrow are configured. With no escrow settings it leaves the jobs
+queued. Owners see `provisioning`, `ready` or
 `needs_attention` while billing access is active. The current core lacks a one-shot
 verified backup endpoint, so the worker stops for operator review before opening ingress.
+
+## Workspace key escrow
+
+Use a dedicated private S3-compatible bucket for escrow, separate from all workspace buckets.
+Keep it independent of the control database and omit lifecycle expiration. Scope the worker's
+S3 credentials to this bucket. On R2, use a bucket lock to protect records from deletion and
+overwriting. The bucket must support atomic conditional creates and strongly consistent reads.
+[R2 bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/)
+
+Supply all six required variables together. Partial configuration fails at startup, including
+when billing is disabled. Full escrow configuration activates the worker when billing is enabled.
+Use distinct values for the worker key and recovery public key.
+Keep the same bucket, worker key and recovery key across worker restarts and control database restores.
+
+| Variable | Value |
+| --- | --- |
+| `KRNL_CLOUD_ESCROW_KEY` | 32 random bytes in hex, dedicated to the worker copy. Keep a backup in VaultOS. |
+| `KRNL_CLOUD_ESCROW_RECOVERY_PUBLIC_KEY` | The offline X25519 public key, as 32 bytes in hex. |
+| `KRNL_CLOUD_ESCROW_S3_ENDPOINT` | The HTTPS S3 origin, for example `https://<account>.r2.cloudflarestorage.com`. |
+| `KRNL_CLOUD_ESCROW_S3_BUCKET` | The dedicated private escrow bucket name. |
+| `KRNL_CLOUD_ESCROW_S3_ACCESS_KEY_ID` | The bucket-scoped S3 access key ID. |
+| `KRNL_CLOUD_ESCROW_S3_SECRET_ACCESS_KEY` | Its S3 secret access key. |
+| `KRNL_CLOUD_ESCROW_S3_REGION` | Optional signing region. Defaults to `auto` for R2. |
+
+The Fly worker also needs `KRNL_CLOUD_FLY_TOKEN`, `KRNL_CLOUD_FLY_ORG`,
+`KRNL_CLOUD_FLY_IMAGE_DIGEST` and `KRNL_CLOUD_FLY_GATEWAY_NETWORK`. Workspace R2 allocation
+uses `KRNL_CLOUD_CLOUDFLARE_ACCOUNT_ID` and `KRNL_CLOUD_CLOUDFLARE_TOKEN`. When billing and
+escrow enable the worker, missing or invalid provider settings fail startup.
+
+The object named `<workspace-uuid>` holds the database key and admin token. The object named
+`<workspace-uuid>/r2` holds the separately issued R2 credentials. Each object is written once.
+Keep a separate encrypted backup of the bucket contents and retain the workspace UUIDs with
+the workspace backups so recovery can start without the control database.
+
+If the worker stops after Cloudflare issues an R2 token, check the workspace's
+`resources.r2_token_id` and its `<workspace-uuid>/r2` escrow object. If the object is
+definitely absent, the one-time secret is lost. Confirm the recorded token belongs to the
+workspace, then revoke that ID with the
+[Cloudflare account token delete API](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/methods/delete/).
+Use the configured account ID and an operator token with Account API Tokens Write.
+Confirm revocation and leave the recorded ID in the journal for operator review.
+
+### Offline recovery
+
+Keep the private recovery key offline in VaultOS. It is 32 random bytes in hex. On an offline
+Mac or Linux machine, export it to a private file on encrypted storage and derive the public key
+with `krnl-cloud escrow-public-key recovery-private.hex`. Only the public key goes to the server.
+
+Before provisioning the first customer, set `WORKSPACE_UUID` to a fresh UUID. Run the first
+command with the worker's configured escrow keys in the environment. It seals a local record
+with disposable data. Transfer the record and UUID to the offline machine, then run the second
+command with the actual private key from VaultOS. Confirm that recovery succeeds and remove the
+canary files and the exported private key.
+
+```sh
+krnl-cloud escrow-canary "$WORKSPACE_UUID" canary.escrow
+krnl-cloud escrow-recover "$WORKSPACE_UUID" keys canary.escrow recovery-private.hex canary.json
+```
+
+For recovery, download the original escrow objects from the private bucket using an operator S3
+profile. Preserve their exact bytes and workspace UUID. Transfer the files to the offline machine.
+Run these commands there with `WORKSPACE_UUID` set to the canonical UUID from the object keys.
+
+```sh
+krnl-cloud escrow-recover "$WORKSPACE_UUID" keys workspace.escrow recovery-private.hex workspace-keys.json
+krnl-cloud escrow-recover "$WORKSPACE_UUID" r2 workspace-r2.escrow recovery-private.hex workspace-r2.json
+```
+
+The first file contains `db_key_hex` and `admin_token`. The second contains `access_key_id` and
+`secret_access_key`. The command creates new files with mode `0600` and sends no recovered values
+to standard output. Keep recovery files on encrypted storage. Return recovered secrets to VaultOS
+or the intended restore process and remove the working copies of the secrets and private key.
+
+Version 1 objects start with the eight ASCII bytes `KRNLESC1`, followed by the 32-byte recovery
+public key, 32-byte HPKE encapsulated key, 96-byte recovery ciphertext, 16-byte recovery tag,
+12-byte worker nonce, 96-byte worker ciphertext and 16-byte worker tag. Both copies bind the
+magic bytes, raw workspace UUID and a kind byte (`1` for keys or `2` for R2). HPKE uses Base mode,
+X25519-HKDF-SHA256, HKDF-SHA256 and AES-256-GCM with the ASCII info `KRNL Cloud escrow v1 recovery`.
+The worker uses AES-256-GCM with the binding followed by the record's public key through nonce as
+associated data. The plaintext is the 32 raw database key bytes and 64 ASCII hex admin token bytes,
+or the 32 ASCII hex access key ID bytes and 64 ASCII hex secret access key bytes.
 
 ## Customer email
 

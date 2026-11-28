@@ -4,6 +4,7 @@ pub mod fly;
 pub mod r2;
 pub mod secrets;
 
+pub(crate) mod escrow;
 mod http;
 
 use std::future::Future;
@@ -74,6 +75,13 @@ fn required(get: &impl Fn(&str) -> Option<String>, key: &'static str) -> Result<
     get(key).filter(|value| !value.trim().is_empty()).ok_or(Error::Config(key))
 }
 
+fn escrow_failure(error: Error) -> Error {
+    match error {
+        Error::Uncertain => Error::Uncertain,
+        _ => Error::Escrow,
+    }
+}
+
 fn recorded_id(state: Option<&Creation>) -> Option<&str> {
     match state {
         Some(Creation::Recorded(id)) => Some(id),
@@ -121,6 +129,10 @@ where
     tracing::info!(%workspace, ?resource, "Submitting provider create");
     let created = match create().await {
         Ok(id) if !id.is_empty() => id,
+        // R2 records the ID before escrowing the one-time secret. Only the escrow is uncertain.
+        Err(Error::Uncertain) if matches!(journal.read(workspace, resource).await?, Some(Creation::Recorded(_))) => {
+            return Err(Error::Uncertain);
+        }
         Ok(_) | Err(Error::Uncertain) => return Err(unproved_create(find().await?.is_some())),
         Err(Error::Http(status @ 400..=499)) => {
             journal.reject(workspace, resource, status).await?;

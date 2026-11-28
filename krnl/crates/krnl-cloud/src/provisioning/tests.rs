@@ -112,7 +112,7 @@ impl Fixture {
     fn worker(cloud: &ProvisioningCloud, escrow: &Arc<Escrow>, fail_backup: bool) -> Worker {
         let provider = cloud.clone();
         Worker {
-            connect: Box::new(move |journal| Ok(provider.connect(journal))),
+            connect: Box::new(move |journal| provider.connect(journal)),
             keys: escrow.clone(),
             storage_keys: escrow.clone(),
             core: Box::new(CoreDouble {

@@ -156,16 +156,18 @@ impl Client {
 
     /// Use an organisation token for the dedicated paid workspace organisation.
     pub fn from_env(journal: Arc<dyn CreationJournal>) -> Result<Self> {
-        Self::read(journal, |key| std::env::var(key).ok())
+        Ok(Self::read(&|key| std::env::var(key).ok())?(journal))
     }
 
-    fn read(journal: Arc<dyn CreationJournal>, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+    pub(crate) fn read(
+        get: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<impl Fn(Arc<dyn CreationJournal>) -> Self + use<>> {
         let org = required(&get, ORG_ENV)?;
         if !label(&org) || org == "personal" {
             return Err(Error::Config(ORG_ENV));
         }
-        let gateway_network = get(NETWORK_ENV).unwrap_or_default();
-        if !gateway_network.is_empty() && !label(&gateway_network) {
+        let gateway_network = required(&get, NETWORK_ENV)?;
+        if !label(&gateway_network) {
             return Err(Error::Config(NETWORK_ENV));
         }
         let image = required(&get, IMAGE_ENV)?;
@@ -177,7 +179,14 @@ impl Client {
             return Err(Error::Config(IMAGE_ENV));
         }
         let token = Zeroizing::new(required(&get, TOKEN_ENV)?);
-        Ok(Self { http: Http::new(BASE, token, TOKEN_ENV)?, journal, org, gateway_network, image })
+        let http = Http::new(BASE, token, TOKEN_ENV)?;
+        Ok(move |journal| Self {
+            http: http.clone(),
+            journal,
+            org: org.clone(),
+            gateway_network: gateway_network.clone(),
+            image: image.clone(),
+        })
     }
 
     async fn find_app(&self, workspace: Uuid) -> Result<Option<App>> {

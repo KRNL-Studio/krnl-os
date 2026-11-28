@@ -9,7 +9,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::http::Http;
-use super::{ensure, one, recorded_id, required, resource_name, Creation, CreationJournal, Error, Resource, Result};
+use super::{
+    ensure, escrow_failure, one, recorded_id, required, resource_name, Creation, CreationJournal, Error, Resource,
+    Result,
+};
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 const ACCOUNT_ENV: &str = "KRNL_CLOUD_CLOUDFLARE_ACCOUNT_ID";
@@ -159,16 +162,19 @@ impl Client {
     }
 
     pub fn from_env(journal: Arc<dyn CreationJournal>) -> Result<Self> {
-        Self::read(journal, |key| std::env::var(key).ok())
+        Ok(Self::read(&|key| std::env::var(key).ok())?(journal))
     }
 
-    fn read(journal: Arc<dyn CreationJournal>, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+    pub(crate) fn read(
+        get: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<impl Fn(Arc<dyn CreationJournal>) -> Self + use<>> {
         let account = required(&get, ACCOUNT_ENV)?;
         if !hex_id(&account) {
             return Err(Error::Config(ACCOUNT_ENV));
         }
         let token = Zeroizing::new(required(&get, TOKEN_ENV)?);
-        Ok(Self { http: Http::new(BASE, token, TOKEN_ENV)?, journal, account })
+        let http = Http::new(BASE, token, TOKEN_ENV)?;
+        Ok(move |journal| Self { http: http.clone(), journal, account: account.clone() })
     }
 
     fn bucket_resource(&self, workspace: Uuid) -> String {
@@ -363,7 +369,7 @@ impl R2 for Client {
                 }
                 let hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(value.as_bytes())));
                 let credentials = Credentials::from_escrow(id.clone(), Zeroizing::new(hex::encode(hash.as_slice())));
-                escrow.store(workspace, &credentials).await.map_err(|_| Error::Escrow)?;
+                escrow.store(workspace, &credentials).await.map_err(escrow_failure)?;
                 Ok(id)
             },
         )
@@ -371,7 +377,7 @@ impl R2 for Client {
         let credentials = escrow
             .load(workspace)
             .await
-            .map_err(|_| Error::Escrow)?
+            .map_err(escrow_failure)?
             .filter(|keys| keys.access_key_id() == token.id && keys.secret_access_key().len() == 64)
             .ok_or(Error::OperatorReview("R2 token exists but its one-time secret is unavailable"))?;
         let endpoint = format!("https://{}.r2.cloudflarestorage.com", self.account);

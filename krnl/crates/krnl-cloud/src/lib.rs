@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 use db::{AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
 
 pub use invites::run_invite_command;
+pub use providers::escrow::run_escrow_command;
 
 const FLOW_COOKIE: &str = "__Host-krnl_cloud_flow";
 const SESSION_COOKIE: &str = "__Host-krnl_cloud_session";
@@ -65,7 +66,15 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        Self::read(|name| env::var(name).ok())
+        Self::read(|name| env::var(name).ok())?
+            .with_stock_provisioning(|name| env::var_os(name).map(|value| value.into_string().unwrap_or_default()))
+    }
+
+    fn with_stock_provisioning(self, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        match providers::escrow::BucketEscrow::read(&get)? {
+            Some(escrow) if self.billing.is_some() => self.with_configured_provisioning(Arc::new(escrow), get),
+            _ => Ok(self),
+        }
     }
 
     fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
@@ -106,20 +115,33 @@ impl Config {
 
     /// Enable the workspace worker with an independent, durable recovery escrow.
     pub fn with_provisioning_escrow(
-        mut self,
+        self,
         escrow: Arc<impl providers::secrets::KeyEscrow + providers::r2::CredentialEscrow + 'static>,
     ) -> Result<Self> {
+        self.with_configured_provisioning(escrow, |key| env::var(key).ok())
+    }
+
+    fn with_configured_provisioning(
+        mut self,
+        escrow: Arc<impl providers::secrets::KeyEscrow + providers::r2::CredentialEscrow + 'static>,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
         ensure!(self.billing.is_some(), "KRNL Cloud provisioning requires billing");
-        let get = |key: &str| env::var(key).ok();
-        let issuer = required(get, "KRNL_CLOUD_WORKOS_ISSUER")?;
-        let client = required(get, "KRNL_CLOUD_WORKOS_CLIENT_ID")?;
-        self.provisioning = Some(Arc::new(provisioning::Worker::from_env(
+        let issuer = required(&get, "KRNL_CLOUD_WORKOS_ISSUER")?;
+        let client = required(&get, "KRNL_CLOUD_WORKOS_CLIENT_ID")?;
+        let audience = get("KRNL_CLOUD_WORKOS_AUDIENCE");
+        ensure!(
+            audience.as_ref().is_none_or(|value| !value.is_empty() && value.trim() == value),
+            "KRNL_CLOUD_WORKOS_AUDIENCE is invalid"
+        );
+        self.provisioning = Some(Arc::new(provisioning::Worker::read(
             self.gateway.base_domain(),
             self.callback.origin().ascii_serialization(),
             issuer,
             AuthKitConfig::default_jwks_url(&client),
-            get("KRNL_CLOUD_WORKOS_AUDIENCE"),
+            audience,
             escrow,
+            &get,
         )?));
         Ok(self)
     }

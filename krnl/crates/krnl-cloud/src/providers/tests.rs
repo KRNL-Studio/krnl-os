@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use reqwest::{Method, Url};
@@ -63,6 +64,7 @@ impl CreationJournal for Journal {
 #[derive(Default)]
 pub(crate) struct Escrow {
     fail: bool,
+    lose_r2_ack: AtomicBool,
     workspace: Mutex<HashMap<Uuid, WorkspaceSecrets>>,
     r2: Mutex<HashMap<Uuid, Credentials>>,
 }
@@ -104,6 +106,9 @@ impl CredentialEscrow for Escrow {
         let original = credentials.entry(workspace).or_insert_with(|| copy_keys(keys));
         if original.access_key_id() == keys.access_key_id() && original.secret_access_key() == keys.secret_access_key()
         {
+            if self.lose_r2_ack.swap(false, Ordering::Relaxed) {
+                return Err(Error::Uncertain);
+            }
             Ok(())
         } else {
             Err(Error::Escrow)
@@ -1010,6 +1015,16 @@ async fn r2_can_revoke_a_created_token_even_when_escrow_fails() {
     assert!(matches!(h.r2.allocate(WORKSPACE, &unavailable).await, Err(Error::Escrow)));
     h.r2.delete_token(WORKSPACE).await.unwrap();
     assert!(h.api.0.lock().unwrap().rows(Resource::BucketToken).is_empty());
+}
+
+#[tokio::test]
+async fn r2_retries_escrow_after_a_lost_ack_without_minting_another_token() {
+    let h = Harness::new();
+    h.escrow.lose_r2_ack.store(true, Ordering::Relaxed);
+    assert!(matches!(h.r2.allocate(WORKSPACE, &h.escrow).await, Err(Error::Uncertain)));
+    let replay = h.r2.allocate(WORKSPACE, &h.escrow).await.unwrap();
+    assert_eq!(replay.credentials().access_key_id(), TOKEN_ID);
+    assert_eq!(h.creates(Resource::BucketToken), 1);
 }
 
 #[tokio::test]

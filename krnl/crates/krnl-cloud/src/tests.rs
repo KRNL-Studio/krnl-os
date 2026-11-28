@@ -1262,9 +1262,8 @@ async fn team_seats_and_dashboard_host_are_validated() {
     assert!(!response.headers().contains_key(header::SET_COOKIE));
 }
 
-#[test]
-fn startup_requires_config_and_an_exact_https_callback() {
-    let pairs = [
+fn startup_config() -> [(&'static str, String); 9] {
+    [
         ("KRNL_CLOUD_DB_KEY_HEX", "12".repeat(32)),
         ("KRNL_CLOUD_COOKIE_KEY_HEX", "34".repeat(32)),
         ("KRNL_CLOUD_CALLBACK_URL", REDIRECT.into()),
@@ -1274,7 +1273,12 @@ fn startup_requires_config_and_an_exact_https_callback() {
         ("KRNL_CLOUD_WORKOS_ISSUER", ISSUER.into()),
         ("KRNL_WORKOS_API_KEY", "synthetic-authkit-api-key".into()),
         ("KRNL_CLOUD_DB_PATH", "control.db".into()),
-    ];
+    ]
+}
+
+#[test]
+fn startup_requires_config_and_an_exact_https_callback() {
+    let pairs = startup_config();
     let get = |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
     assert!(Config::read(get).is_ok());
     for (missing, _) in &pairs {
@@ -1301,6 +1305,51 @@ fn startup_requires_config_and_an_exact_https_callback() {
         "https://app.krnlcloud.test/#fragment",
     ] {
         assert!(parse_logout_return(bad, &callback).is_err());
+    }
+}
+
+#[test]
+fn provisioning_startup_requires_complete_provider_config() {
+    let mut values: HashMap<_, _> = startup_config().into_iter().collect();
+    values.extend([
+        ("KRNL_CLOUD_DODO_MODE", "test".into()),
+        ("KRNL_CLOUD_DODO_TEST_BASE_URL", "https://test.dodopayments.com".into()),
+        ("KRNL_CLOUD_DODO_TEST_API_KEY", "dodo_test_synthetic".into()),
+        ("KRNL_CLOUD_DODO_TEST_WEBHOOK_SECRET", "whsec_dGVzdA==".into()),
+        ("KRNL_CLOUD_DODO_TEST_SOLO_PRODUCT_ID", "pdt_solo".into()),
+        ("KRNL_CLOUD_DODO_TEST_TEAM_PRODUCT_ID", "pdt_team".into()),
+    ]);
+    let read = |values: &HashMap<&str, String>| {
+        let get = |name: &str| values.get(name).cloned();
+        Config::read(get)?.with_stock_provisioning(get)
+    };
+    assert!(read(&values).unwrap().provisioning.is_none());
+
+    values.extend([
+        ("KRNL_CLOUD_ESCROW_KEY", "42".repeat(32)),
+        ("KRNL_CLOUD_ESCROW_RECOVERY_PUBLIC_KEY", format!("09{}", "00".repeat(31))),
+        ("KRNL_CLOUD_ESCROW_S3_ENDPOINT", "https://escrow.example".into()),
+        ("KRNL_CLOUD_ESCROW_S3_BUCKET", "test-escrow".into()),
+        ("KRNL_CLOUD_ESCROW_S3_ACCESS_KEY_ID", "synthetic-id".into()),
+        ("KRNL_CLOUD_ESCROW_S3_SECRET_ACCESS_KEY", "synthetic-key".into()),
+    ]);
+    let providers = [
+        ("KRNL_CLOUD_FLY_TOKEN", "synthetic-fly-token".into()),
+        ("KRNL_CLOUD_FLY_ORG", "paid".into()),
+        ("KRNL_CLOUD_FLY_IMAGE_DIGEST", format!("registry.fly.io/krnl-serve@sha256:{}", "a".repeat(64))),
+        ("KRNL_CLOUD_FLY_GATEWAY_NETWORK", "gateway".into()),
+        ("KRNL_CLOUD_CLOUDFLARE_ACCOUNT_ID", "a".repeat(32)),
+        ("KRNL_CLOUD_CLOUDFLARE_TOKEN", "synthetic-cloudflare-token".into()),
+    ];
+    values.extend(providers.clone());
+    assert!(read(&values).unwrap().provisioning.is_some());
+    for (name, value) in providers {
+        values.remove(name);
+        let error = read(&values).err().expect("startup must reject the missing setting");
+        assert!(
+            matches!(error.downcast_ref::<providers::Error>(), Some(providers::Error::Config(key)) if *key == name)
+        );
+        values.insert(name, value);
     }
 }
 
