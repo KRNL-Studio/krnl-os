@@ -61,6 +61,9 @@ function useUndoDone() {
   };
 }
 
+/* Each action below says what went wrong in a toast and resolves to whether every item moved, so a selection
+   is kept for another try when some did not. */
+
 /** Move exactly these items to Done, with an Undo. A group, or the list as the page showed it: never
  *  anything the page did not show. */
 export function useMarkDone() {
@@ -77,8 +80,11 @@ export function useMarkDone() {
       }
     } catch (e) {
       toastError(e);
+      if (moved) offerUndo(stamps, moved);
+      return false;
     }
     if (moved) offerUndo(stamps, moved);
+    return true;
   };
 }
 
@@ -92,8 +98,11 @@ export function useReopen() {
       for (const piece of pieces(ids)) moved += await reopen({ workspaceId: w.workspace._id, ids: piece });
     } catch (e) {
       toastError(e);
+      if (moved) toast(`Moved ${plural(moved)} back to open`);
+      return false;
     }
     if (moved) toast(`Moved ${plural(moved)} back to open`);
+    return true;
   };
 }
 
@@ -105,7 +114,9 @@ export function useMarkRead() {
       for (const piece of pieces(ids)) await markRead({ workspaceId: w.workspace._id, ids: piece });
     } catch (e) {
       toastError(e);
+      return false;
     }
+    return true;
   };
 }
 
@@ -120,7 +131,7 @@ export function useSnooze() {
       for (const piece of pieces(ids)) await snooze({ workspaceId: w.workspace._id, ids: piece, until });
     } catch (e) {
       toastError(e);
-      return;
+      return false;
     }
     const undo = async () => {
       try {
@@ -133,6 +144,7 @@ export function useSnooze() {
       duration: 6000,
       action: { label: 'Undo', onClick: () => void undo() },
     });
+    return true;
   };
 }
 
@@ -145,6 +157,8 @@ export function useUnsnooze() {
       for (const piece of pieces(ids)) await unsnooze({ workspaceId: w.workspace._id, ids: piece });
     } catch (e) {
       toastError(e);
+      return false;
     }
+    return true;
   };
 }

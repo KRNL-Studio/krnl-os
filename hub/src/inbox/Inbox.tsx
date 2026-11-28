@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { Link } from 'react-router';
 import { Archive, ArchiveRestore, ArrowRight, ChevronDown, Clock, FolderPlus, Hash, ListChecks, MailOpen, Undo2, UserPlus } from 'lucide-react';
@@ -28,8 +28,10 @@ function greeting() {
 
 const plural = (n: number) => `${n} ${n === 1 ? 'item' : 'items'}`;
 
+type Ids = Id<'notifications'>[];
+
 /** A row a person can tick: one item, or a group of items from one source, which go together. */
-type Entry = { key: string; ids: Id<'notifications'>[]; unread: boolean };
+export type Entry = { key: string; ids: Ids; unread: boolean };
 const entryOf = (g: Item[]): Entry => ({
   key: g.length > 1 ? `group:${g[0].source.key}` : g[0].n._id,
   ids: g.map((i) => i.n._id),
@@ -231,7 +233,7 @@ function Older({
 
 /** What can be done to the ticked rows together (KOB-52): on Open, mark them done or read, or snooze them; on
  *  Snoozed, bring them back or mark them done; on Done, move them back to open. A group's items go together. */
-function InboxBar({
+export function InboxBar({
   mode,
   picked,
   shown,
@@ -250,12 +252,24 @@ function InboxBar({
   const unsnooze = useUnsnooze();
   const reopen = useReopen();
   const [busy, setBusy] = useState(false);
-  const ids = picked.flatMap((e) => e.ids);
-  const run = async (act: () => Promise<void>) => {
+  // A failed action keeps the selection, so trying again is one click. It acts on the items it tried the
+  // first time, by row, of those still listed: an item that joined a ticked group since was never chosen.
+  const tried = useRef(new Map<string, Ids>());
+  const pickedKeys = picked.map((e) => e.key).join('\n');
+  useEffect(() => {
+    // A row unticked and ticked again is chosen afresh, with what it holds now.
+    const still = new Set(pickedKeys.split('\n'));
+    for (const key of tried.current.keys()) if (!still.has(key)) tried.current.delete(key);
+  }, [pickedKeys]);
+  const run = async (act: (ids: Ids) => Promise<boolean>) => {
+    const sent = picked.map((e) => {
+      const before = tried.current.get(e.key);
+      return [e.key, before ? e.ids.filter((id) => before.includes(id)) : e.ids] as const;
+    });
     setBusy(true);
     try {
-      await act();
-      onClear();
+      if (await act(sent.flatMap(([, ids]) => ids))) onClear();
+      else tried.current = new Map(sent);
     } finally {
       setBusy(false);
     }
@@ -263,12 +277,12 @@ function InboxBar({
   return (
     <SelectionDock count={picked.length} label="Selected inbox items" onClear={onClear}>
       {mode !== 'done' && (
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => markDone(ids))}>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(markDone)}>
           <Archive /> Mark done
         </Button>
       )}
       {mode === 'open' && picked.some((e) => e.unread) && (
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => markRead(ids))}>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(markRead)}>
           <MailOpen /> Mark read
         </Button>
       )}
@@ -278,17 +292,17 @@ function InboxBar({
             <Clock /> Snooze
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-60">
-            <SnoozeItems onSnooze={(choice) => void run(() => snooze(ids, choice))} />
+            <SnoozeItems onSnooze={(choice) => void run((ids) => snooze(ids, choice))} />
           </DropdownMenuContent>
         </DropdownMenu>
       )}
       {mode === 'snoozed' && (
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => unsnooze(ids))}>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(unsnooze)}>
           <Undo2 /> Bring back now
         </Button>
       )}
       {mode === 'done' && (
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => reopen(ids))}>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(reopen)}>
           <ArchiveRestore /> Move back to open
         </Button>
       )}

@@ -1,10 +1,10 @@
-import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { useCopy } from '@/lib/clipboard';
 
 /** A command or snippet to paste somewhere else, with a button that copies it. */
 export function Copyable({ text, label }: { text: string; label: string }) {
-  const [done, setDone] = useState(false);
+  const { copied, copy } = useCopy();
   return (
     <div className="relative">
       <pre
@@ -18,13 +18,9 @@ export function Copyable({ text, label }: { text: string; label: string }) {
         size="icon-sm"
         className="absolute top-1.5 right-1.5"
         aria-label={`Copy ${label}`}
-        onClick={() => {
-          void navigator.clipboard.writeText(text);
-          setDone(true);
-          setTimeout(() => setDone(false), 1500);
-        }}
+        onClick={() => void copy(text)}
       >
-        {done ? <Check /> : <Copy />}
+        {copied ? <Check /> : <Copy />}
       </Button>
     </div>
   );
