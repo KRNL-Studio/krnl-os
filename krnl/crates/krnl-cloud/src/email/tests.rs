@@ -40,8 +40,12 @@ impl Sender for FakeResend {
 }
 
 pub(crate) async fn send_one(db: &ControlDb, now: i64) -> Value {
+    attempt_one(db, now, false).await
+}
+
+pub(crate) async fn attempt_one(db: &ControlDb, now: i64, retry_once: bool) -> Value {
     let dashboard = DASHBOARD.parse().unwrap();
-    let sender = FakeResend::default();
+    let sender = FakeResend { retry_once, ..FakeResend::default() };
     assert!(tick(db, &dashboard, FROM, &sender, move || now).await.unwrap());
     assert!(!tick(db, &dashboard, FROM, &sender, move || now).await.unwrap());
     let accepted = sender.accepted.into_inner().unwrap();
@@ -187,6 +191,11 @@ fn templates_show_utc_dates_and_usd_in_text_and_html() {
         (
             Notice::PaymentFailed { grace_end: NOW },
             "grace period",
+            "https://app.krnlcloud.test/workspaces/ws/billing-portal",
+        ),
+        (
+            Notice::PaymentDeadlineChanged { grace_end: NOW },
+            "replaces the deadline",
             "https://app.krnlcloud.test/workspaces/ws/billing-portal",
         ),
         (Notice::Suspended { retention_deadline: NOW }, "30 days", DASHBOARD),

@@ -634,8 +634,7 @@ fn apply_subscription(
         enqueue_suspension(conn, &attempt.workspace, at + i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY, now)?;
     }
     if let Some((due, grace_end)) = access.grace_due.zip(access.grace_end).filter(|_| access.billing == "past_due") {
-        let cycle = format!("{}:{due}", attempt.id);
-        email::enqueue(conn, &attempt.workspace, &cycle, Notice::PaymentFailed { grace_end }, now)?;
+        email::enqueue_payment_failure(conn, &attempt.workspace, &attempt.id, due, grace_end, now)?;
     }
     email::supersede_stale_billing_notices(conn, &attempt.workspace, None)?;
     if qualifies && access.billing == "trialing" && sub.status == Status::Active && !sub.cancel_at_next_billing_date {

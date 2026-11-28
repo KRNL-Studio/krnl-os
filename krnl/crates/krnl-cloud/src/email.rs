@@ -36,6 +36,7 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
 pub(crate) enum Notice {
     Trial { charge_at: i64, cents: i64 },
     PaymentFailed { grace_end: i64 },
+    PaymentDeadlineChanged { grace_end: i64 },
     Suspended { retention_deadline: i64 },
     ExportReady { expires_at: i64 },
 }
@@ -45,6 +46,7 @@ impl Notice {
         match self {
             Self::Trial { .. } => "trial",
             Self::PaymentFailed { .. } => "payment_failed",
+            Self::PaymentDeadlineChanged { .. } => "payment_deadline_changed",
             Self::Suspended { .. } => "suspended",
             Self::ExportReady { .. } => "export_ready",
         }
@@ -53,7 +55,7 @@ impl Notice {
     fn expires_at(&self) -> i64 {
         match *self {
             Self::Trial { charge_at, .. } => charge_at,
-            Self::PaymentFailed { grace_end } => grace_end,
+            Self::PaymentFailed { grace_end } | Self::PaymentDeadlineChanged { grace_end } => grace_end,
             Self::Suspended { retention_deadline } => retention_deadline,
             Self::ExportReady { expires_at } => expires_at,
         }
@@ -61,7 +63,7 @@ impl Notice {
 
     fn render(&self, dashboard: &Url, workspace: &str, name: &str, from: &str, to: String) -> Result<Message> {
         let mut link = dashboard.clone();
-        if matches!(self, Self::Trial { .. } | Self::PaymentFailed { .. }) {
+        if matches!(self, Self::Trial { .. } | Self::PaymentFailed { .. } | Self::PaymentDeadlineChanged { .. }) {
             link.path_segments_mut().expect("dashboard URL has a host").pop_if_empty().extend([
                 "workspaces",
                 workspace,
@@ -90,6 +92,14 @@ impl Notice {
                     "Manage billing",
                 )
             }
+            Self::PaymentDeadlineChanged { grace_end } => (
+                "Your KRNL Cloud payment deadline has changed",
+                format!(
+                    "The payment grace period for {name} now ends on {}. This replaces the deadline in our earlier notice. Open Manage billing for your workspace to update your payment method.",
+                    date(grace_end)?
+                ),
+                "Manage billing",
+            ),
             Self::Suspended { retention_deadline } => (
                 "Your KRNL Cloud workspace is suspended",
                 format!(
@@ -146,6 +156,30 @@ pub(crate) fn enqueue(tx: &Transaction<'_>, workspace: &str, event_key: &str, no
     Ok(())
 }
 
+pub(crate) fn enqueue_payment_failure(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    attempt_id: &str,
+    due: i64,
+    grace_end: i64,
+    now: i64,
+) -> Result<()> {
+    let cycle = format!("{attempt_id}:{due}");
+    let needs_correction: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM email_outbox
+         WHERE workspace_id = ?1 AND kind = 'payment_failed' AND event_key = ?2
+           AND first_attempt_at IS NOT NULL AND expires_at <> ?3)",
+        params![workspace, cycle, grace_end],
+        |row| row.get(0),
+    )?;
+    if needs_correction {
+        // The earlier payload may have reached the owner. Give the correction its own idempotency key.
+        enqueue(tx, workspace, &format!("{cycle}:{grace_end}"), Notice::PaymentDeadlineChanged { grace_end }, now)
+    } else {
+        enqueue(tx, workspace, &cycle, Notice::PaymentFailed { grace_end }, now)
+    }
+}
+
 pub(crate) fn supersede_stale_billing_notices(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -155,14 +189,16 @@ pub(crate) fn supersede_stale_billing_notices(
         "UPDATE email_outbox AS e SET state = 'superseded', payload = NULL, recipient = NULL,
             lease_token = NULL, lease_until = NULL
          WHERE e.workspace_id = ?1 AND (?2 IS NULL OR e.id = ?2)
-           AND e.state IN ('pending', 'held') AND e.kind IN ('payment_failed', 'suspended')
+           AND e.state IN ('pending', 'held') AND e.kind IN ('payment_failed', 'payment_deadline_changed', 'suspended')
            AND NOT EXISTS (
                SELECT 1 FROM workspaces w LEFT JOIN subscriptions s ON s.workspace_id = w.id AND s.current = 1
                WHERE w.id = e.workspace_id AND CASE e.kind
                    WHEN 'suspended' THEN w.access_state = 'suspended' AND w.suspended_at IS NOT NULL
                        AND w.retention_deadline = e.expires_at
                    ELSE w.billing_state = 'past_due' AND w.access_state = 'active'
+                       AND s.grace_end = e.expires_at
                        AND e.event_key = s.attempt_id || ':' || s.grace_due
+                           || CASE e.kind WHEN 'payment_deadline_changed' THEN ':' || s.grace_end ELSE '' END
                END
            )",
         params![workspace, notice_id],

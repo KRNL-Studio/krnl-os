@@ -1143,6 +1143,81 @@ async fn reordered_past_due_update_keeps_the_shorter_provider_deadline() {
     assert_eq!(fixture.workspace(&id).3, Some(deadline));
     assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_failed'"), 1);
     assert_eq!(fixture.count("SELECT expires_at FROM email_outbox WHERE kind = 'payment_failed'"), deadline);
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_deadline_changed'"), 0);
+    let notice = crate::email::tests::send_one(&fixture.state.db, due + DAY).await;
+    assert!(notice["text"].as_str().unwrap().contains(&notice_date(deadline)));
+    assert!(!notice["text"].as_str().unwrap().contains(&notice_date(due + 7 * DAY)));
+}
+
+fn notice_date(at: i64) -> String {
+    Timestamp::from_second(at).unwrap().strftime("%d %B %Y at %H:%M:%S UTC").to_string()
+}
+
+async fn shorter_grace_after_attempt(lost_response: bool) {
+    let fixture = Fixture::new().await;
+    let (id, _, due) = fixture.start_trial().await;
+    fixture.renewal("sub_first", "pay_failed", due, "failed");
+    fixture.drain(due).await;
+    let original = crate::email::tests::attempt_one(&fixture.state.db, due, lost_response).await;
+    let old_date = notice_date(due + 7 * DAY);
+    assert!(original["text"].as_str().unwrap().contains(&old_date));
+
+    let deadline = due + 2 * DAY;
+    let change = json!({"subscription_id": "sub_first", "status": "past_due", "next_billing_date": stamp(due),
+        "past_due_ends_at": stamp(deadline)});
+    for (delivery, at) in [("msg_shortened", due + 30), ("msg_repeated", due + 90)] {
+        assert_eq!(fixture.event(delivery, "subscription.updated", at, change.clone()).await, StatusCode::NO_CONTENT);
+        fixture.drain(at).await;
+        assert_eq!(fixture.workspace(&id).3, Some(deadline));
+        if delivery == "msg_shortened" {
+            let correction = crate::email::tests::send_one(&fixture.state.db, at).await;
+            assert_eq!(correction["subject"], "Your KRNL Cloud payment deadline has changed");
+            for body in [&correction["text"], &correction["html"]] {
+                assert!(body.as_str().unwrap().contains(&notice_date(deadline)));
+                assert!(!body.as_str().unwrap().contains(&old_date));
+            }
+        }
+    }
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_deadline_changed'"), 1);
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_deadline_changed' AND state = 'sent'"),
+        1
+    );
+    let expected = if lost_response { "superseded" } else { "sent" };
+    fixture.conn(|conn| {
+        let state: String =
+            conn.query_row("SELECT state FROM email_outbox WHERE kind = 'payment_failed'", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, expected);
+    });
+    crate::email::tests::assert_no_delivery(&fixture.state.db, due + 90).await;
+}
+
+#[tokio::test]
+async fn shorter_grace_after_a_lost_response_supersedes_the_original_and_sends_one_correction() {
+    shorter_grace_after_attempt(true).await;
+}
+
+#[tokio::test]
+async fn shorter_grace_after_delivery_sends_one_correction() {
+    shorter_grace_after_attempt(false).await;
+}
+
+#[tokio::test]
+async fn worker_supersedes_a_payment_notice_with_an_obsolete_deadline() {
+    let fixture = Fixture::new().await;
+    let (_, _, due) = fixture.start_trial().await;
+    fixture.renewal("sub_first", "pay_failed", due, "failed");
+    fixture.drain(due).await;
+    crate::email::tests::attempt_one(&fixture.state.db, due, true).await;
+    fixture.conn(|conn| {
+        conn.execute("UPDATE subscriptions SET grace_end = ?1 WHERE current = 1", [due + DAY]).unwrap();
+    });
+
+    crate::email::tests::assert_no_delivery(&fixture.state.db, due + 30).await;
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_failed' AND state = 'superseded'"),
+        1
+    );
 }
 
 #[tokio::test]
