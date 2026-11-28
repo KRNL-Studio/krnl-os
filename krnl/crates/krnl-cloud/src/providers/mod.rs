@@ -152,4 +152,4 @@ fn unproved_create(found: bool) -> Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

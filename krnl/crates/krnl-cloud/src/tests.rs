@@ -201,6 +201,7 @@ impl Harness {
             .unwrap()
             .with_test_provider(workos.clone(), workos.jwks()),
             database: DatabaseConfig { path: db_path.clone(), key: Zeroizing::new([2; 32]) },
+            provisioning: None,
             billing: None,
             cookie_key: Zeroizing::new([3; 32]),
         };

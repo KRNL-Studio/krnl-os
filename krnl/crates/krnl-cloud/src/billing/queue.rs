@@ -7,11 +7,12 @@ use uuid::Uuid;
 
 use super::{reconcile, Billing};
 use crate::db::ControlDb;
+use crate::provisioning;
 
 const LEASE: i64 = 90;
-const WORK_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const WORK_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(super) struct Job {
+pub(crate) struct Job {
     pub id: i64,
     pub action: String,
     pub reference: String,
@@ -21,7 +22,7 @@ pub(super) struct Job {
     pub attempts: u32,
 }
 
-pub(super) fn enqueue(
+pub(crate) fn enqueue(
     conn: &Connection,
     env: &str,
     action: &str,
@@ -37,7 +38,7 @@ pub(super) fn enqueue(
     Ok(())
 }
 
-fn claim(conn: &mut Connection, env: &str, clock: i64) -> Result<Option<Job>> {
+pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: bool) -> Result<Option<Job>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A webhook's workspace may be unknown before the provider lookup. One billing lease
     // also serialises those deliveries with checkout recovery and scheduled reconciliation.
@@ -45,11 +46,17 @@ fn claim(conn: &mut Connection, env: &str, clock: i64) -> Result<Option<Job>> {
     let job = tx
         .query_row(
             "UPDATE jobs SET lease_token = ?3, lease_until = ?4 WHERE id = (
-           SELECT id FROM jobs WHERE environment = ?1 AND run_after <= ?2 AND action <> 'provision'
-              AND NOT EXISTS (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2 AND action <> 'provision')
-            ORDER BY run_after, id LIMIT 1
+           SELECT j.id FROM jobs j WHERE j.environment = ?1 AND j.run_after <= ?2
+              AND (j.lease_until IS NULL OR j.lease_until <= ?2)
+              AND (
+                (j.action <> 'provision' AND NOT EXISTS
+                  (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2 AND action <> 'provision'))
+                OR (j.action = 'provision' AND ?5 AND NOT EXISTS
+                  (SELECT 1 FROM jobs WHERE workspace_id = j.workspace_id AND lease_until > ?2 AND action = 'provision'))
+              )
+            ORDER BY j.run_after, j.id LIMIT 1
          ) RETURNING id, action, reference, workspace_id, generation, attempts, lease_token",
-            params![env, clock, token, clock + LEASE],
+            params![env, clock, token, clock + LEASE, provision],
             |row| {
                 Ok(Job {
                     id: row.get(0)?,
@@ -67,34 +74,35 @@ fn claim(conn: &mut Connection, env: &str, clock: i64) -> Result<Option<Job>> {
     Ok(job)
 }
 
-pub(super) async fn run(db: ControlDb, billing: Arc<Billing>) {
+pub(super) async fn run(db: ControlDb, billing: Arc<Billing>, provisioning: Option<Arc<provisioning::Worker>>) {
     loop {
-        match tick(&db, &billing, crate::now).await {
+        match tick(&db, &billing, provisioning.as_deref(), crate::now).await {
             Ok(true) => continue,
             Ok(false) => (),
-            Err(_) => tracing::error!("billing worker database operation failed"),
+            Err(_) => tracing::error!("cloud worker database operation failed"),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-pub(super) async fn tick(
+pub(crate) async fn tick(
     db: &ControlDb,
     billing: &Billing,
-    clock: impl Fn() -> i64 + Copy + Send + 'static,
+    provisioning: Option<&provisioning::Worker>,
+    clock: impl Fn() -> i64 + Copy + Send + Sync + 'static,
 ) -> Result<bool> {
     let env = billing.environment;
-    let Some(job) = db.run(move |conn| claim(conn, env, clock())).await? else { return Ok(false) };
+    let provision = provisioning.is_some();
+    let Some(job) = db.run(move |conn| claim(conn, env, clock(), provision)).await? else { return Ok(false) };
+    if job.action == "provision" {
+        provisioning.expect("provisioning was enabled when claiming the job").run_step(db, job, clock).await?;
+        return Ok(true);
+    }
     let result = tokio::time::timeout(WORK_TIMEOUT, reconcile::fetch(db, billing, &job)).await;
     db.run(move |conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock();
-        let still_leased: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND lease_token = ?2 AND lease_until > ?3)",
-            params![job.id, job.token, now],
-            |row| row.get(0),
-        )?;
-        if !still_leased {
+        if !lease_held(&tx, job.id, &job.token, now)? {
             return Ok(());
         }
         let outcome = match result {
@@ -122,11 +130,10 @@ pub(super) async fn tick(
             }
             reconcile::Outcome::Retry => {
                 reconcile::expire_unverified(&tx, env, &job, now)?;
-                let delay = (15 * (1_i64 << job.attempts.min(8))).min(3600);
                 if job.attempts == 5 {
                     tracing::warn!(job_id = job.id, "billing reconciliation still needs verification");
                 }
-                reschedule(&tx, &job, now + delay, job.attempts.saturating_add(1))?;
+                retry(&tx, &job, now)?;
             }
             reconcile::Outcome::At(time) => reschedule(&tx, &job, time, 0)?,
         }
@@ -137,7 +144,20 @@ pub(super) async fn tick(
     Ok(true)
 }
 
-fn reschedule(conn: &Connection, job: &Job, at: i64, attempts: u32) -> Result<()> {
+pub(crate) fn lease_held(conn: &Connection, job: i64, token: &str, now: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND lease_token = ?2 AND lease_until > ?3)",
+        params![job, token, now],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn retry(conn: &Connection, job: &Job, now: i64) -> Result<()> {
+    let delay = (15 * (1_i64 << job.attempts.min(8))).min(3600);
+    reschedule(conn, job, now + delay, job.attempts.saturating_add(1))
+}
+
+pub(crate) fn reschedule(conn: &Connection, job: &Job, at: i64, attempts: u32) -> Result<()> {
     conn.execute(
         "UPDATE jobs SET run_after = ?2, attempts = ?3, lease_token = NULL, lease_until = NULL WHERE id = ?1",
         params![job.id, at, attempts],

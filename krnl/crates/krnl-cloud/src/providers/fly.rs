@@ -51,6 +51,7 @@ pub struct Machine {
     pub name: String,
     pub region: String,
     pub state: String,
+    version: Option<String>,
     config: Value,
 }
 
@@ -83,6 +84,7 @@ pub struct MachineSettings<'a> {
     pub identity: WorkosIdentity<'a>,
     pub workos_issuer: &'a str,
     pub workos_jwks_url: &'a str,
+    pub workos_audience: Option<&'a str>,
     pub workos_allowed_origin: &'a str,
     /// Set only for a recorded new workspace.
     pub initialise: bool,
@@ -103,6 +105,7 @@ pub trait Fly: Send + Sync {
     async fn ensure_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
     async fn update_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
     async fn start_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()>;
+    async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Ipv6Addr>;
     async fn stop_machine(&self, workspace: Uuid) -> Result<()>;
     async fn wait_for_machine(&self, workspace: Uuid, state: MachineState) -> Result<()>;
     async fn list_apps(&self, workspace: Uuid) -> Result<Vec<App>>;
@@ -112,6 +115,20 @@ pub trait Fly: Send + Sync {
     async fn delete_machine(&self, workspace: Uuid) -> Result<()>;
     async fn delete_volume(&self, workspace: Uuid) -> Result<()>;
     async fn delete_app(&self, workspace: Uuid) -> Result<()>;
+}
+
+#[async_trait]
+pub(crate) trait ProvisioningFly: Fly {
+    fn configured_image_digest(&self) -> &str;
+    fn use_image_digest(&mut self, digest: &str) -> Result<()>;
+
+    async fn stage_escrowed_secrets(
+        &self,
+        workspace: Uuid,
+        settings: MachineSettings<'_>,
+        escrow: &dyn KeyEscrow,
+        storage: Option<&Allocation>,
+    ) -> Result<()>;
 }
 
 pub struct Client {
@@ -152,11 +169,10 @@ impl Client {
             return Err(Error::Config(NETWORK_ENV));
         }
         let image = required(&get, IMAGE_ENV)?;
-        if !image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+        if !image.rsplit_once('@').is_some_and(|(name, digest)| {
             !name.is_empty()
                 && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._/:".contains(&byte))
-                && digest.len() == 64
-                && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                && valid_digest(digest)
         }) {
             return Err(Error::Config(IMAGE_ENV));
         }
@@ -249,11 +265,10 @@ impl Client {
         self.http.get(&["apps", &app.name, "machines"], &[]).await
     }
 
-    async fn verify_private_ingress(&self, app: &App, workspace: Uuid) -> Result<()> {
-        let ip =
-            self.find_ip(app).await?.ok_or(Error::OperatorReview("private Flycast address is missing"))?.to_string();
-        self.check_record(workspace, Resource::Flycast, Some(ip), String::as_str).await?;
-        Ok(())
+    async fn verify_private_ingress(&self, app: &App, workspace: Uuid) -> Result<Ipv6Addr> {
+        let ip = self.find_ip(app).await?.ok_or(Error::OperatorReview("private Flycast address is missing"))?;
+        self.check_record(workspace, Resource::Flycast, Some(ip.to_string()), String::as_str).await?;
+        Ok(ip)
     }
 
     async fn volume(&self, app: &App, workspace: Uuid) -> Result<Volume> {
@@ -322,6 +337,12 @@ impl Client {
             }],
         });
         config["env"][identity_key] = json!(identity);
+        if let Some(audience) = settings.workos_audience {
+            if audience.is_empty() || audience.trim() != audience {
+                return Err(Error::Config("KRNL_WORKOS_AUDIENCE"));
+            }
+            config["env"]["KRNL_WORKOS_AUDIENCE"] = json!(audience);
+        }
         if settings.initialise {
             config["env"]["KRNL_INIT"] = json!("1");
         }
@@ -335,6 +356,12 @@ fn label(value: &str) -> bool {
         && !value.starts_with('-')
         && !value.ends_with('-')
         && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
 }
 
 fn volume_name(workspace: Uuid) -> String {
@@ -370,7 +397,23 @@ impl Fly for Client {
                         }),
                     )
                     .await?;
-                Ok(reply.id)
+                // Fly returns the app name from create and a stable ID from inventory.
+                if reply.id != name {
+                    return Err(Error::OperatorReview("Fly created an unexpected app"));
+                }
+                let app: App = self.http.get(&["apps", &reply.id], &[]).await.map_err(|error| match error {
+                    Error::Http(_) => Error::Uncertain,
+                    error => error,
+                })?;
+                if app.name != name
+                    || app.network != name
+                    || app.organization.as_ref().is_none_or(|org| org.slug != self.org)
+                    || app.id.is_empty()
+                    || app.id == name
+                {
+                    return Err(Error::OperatorReview("Fly inventory did not confirm the created app"));
+                }
+                Ok(app.id)
             },
         )
         .await
@@ -442,45 +485,8 @@ impl Fly for Client {
         escrow: &dyn KeyEscrow,
         storage: &Allocation,
     ) -> Result<()> {
-        let app = self.app(workspace).await?;
-        if storage.workspace() != workspace {
-            return Err(Error::OperatorReview("R2 credentials belong to another workspace"));
-        }
-        let secrets =
-            escrow.load_or_store(workspace, WorkspaceSecrets::generate()?).await.map_err(|_| Error::Escrow)?;
-        let db_key = Zeroizing::new(hex::encode(secrets.db_key()));
-        if *secrets.db_key() == [0; 32] || secrets.admin_token().is_empty() || *db_key == secrets.admin_token() {
-            return Err(Error::Escrow);
-        }
-        let values = std::collections::BTreeMap::from([
-            ("KRNL_DB_KEY_HEX", db_key.as_str()),
-            ("KRNL_ADMIN_TOKEN", secrets.admin_token()),
-            ("KRNL_S3_BUCKET", storage.bucket()),
-            ("KRNL_S3_ENDPOINT", storage.endpoint()),
-            ("KRNL_S3_ACCESS_KEY_ID", storage.credentials().access_key_id()),
-            ("KRNL_S3_SECRET_ACCESS_KEY", storage.credentials().secret_access_key()),
-        ]);
-        #[derive(serde::Serialize)]
-        struct Body<'a> {
-            values: std::collections::BTreeMap<&'a str, &'a str>,
-        }
-        let machines = self.machines(&app).await?;
-        let recorded = self.journal.read(workspace, Resource::Machine).await?;
-        match (machines.as_slice(), recorded.as_ref()) {
-            ([], None) => {}
-            ([], Some(Creation::Rejected(status))) if *status != 409 => {}
-            ([machine], Some(Creation::Recorded(id))) if machine.id == *id => {
-                let volume = self.volume(&app, workspace).await?;
-                if !bound_machine(machine, &app, workspace, &volume) {
-                    return Err(Error::OperatorReview("unexpected machine binding for Fly secret staging"));
-                }
-                verify_config(machine, &self.machine_config(workspace, &volume, &settings)?)?;
-            }
-            _ => return Err(Error::OperatorReview("unexpected machine inventory for Fly secret staging")),
-        }
-        let body = serde_json::to_vec(&Body { values }).map_err(|_| Error::Uncertain)?;
-        tracing::info!(%workspace, "Staging escrowed workspace secrets");
-        self.http.command(Method::POST, &["apps", &app.name, "secrets"], &[], Some(body)).await
+        WorkspaceSecrets::escrow(workspace, escrow).await?;
+        self.stage_escrowed_secrets(workspace, settings, escrow, Some(storage)).await
     }
 
     async fn ensure_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine> {
@@ -525,13 +531,29 @@ impl Fly for Client {
         }
         let app = self.app(workspace).await?;
         let (before, volume) = self.machine(&app, workspace).await?;
-        let config = self.machine_config(workspace, &volume, &settings)?;
+        let mut config = self.machine_config(workspace, &volume, &settings)?;
+        match verify_config(&before, &config) {
+            Ok(()) => return Ok(before),
+            Err(Error::OperatorReview(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let initial = MachineSettings { initialise: true, ..settings };
+        verify_config(&before, &self.machine_config(workspace, &volume, &initial)?)?;
+        config["image"] = before.config["image"].clone();
+        if before.state != "stopped" {
+            return Err(Error::Uncertain);
+        }
+        let version = before
+            .version
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(Error::OperatorReview("recorded Fly machine has no version"))?;
         let machine: Machine = self
             .http
             .post(
                 &["apps", &app.name, "machines", &before.id],
                 json!({
-                    "config": config, "skip_launch": true,
+                    "config": config, "skip_launch": true, "current_version": version,
                 }),
             )
             .await?;
@@ -551,6 +573,16 @@ impl Fly for Client {
             return Ok(());
         }
         self.http.command(Method::POST, &["apps", &app.name, "machines", &machine.id, "start"], &[], None).await
+    }
+
+    async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Ipv6Addr> {
+        let app = self.app(workspace).await?;
+        let (machine, volume) = self.machine(&app, workspace).await?;
+        verify_config(&machine, &self.machine_config(workspace, &volume, &settings)?)?;
+        if machine.state != "started" {
+            return Err(Error::Uncertain);
+        }
+        self.verify_private_ingress(&app, workspace).await
     }
 
     async fn stop_machine(&self, workspace: Uuid) -> Result<()> {
@@ -663,13 +695,82 @@ impl Fly for Client {
     }
 }
 
+#[async_trait]
+impl ProvisioningFly for Client {
+    fn configured_image_digest(&self) -> &str {
+        self.image.rsplit_once('@').expect("validated image").1
+    }
+
+    fn use_image_digest(&mut self, digest: &str) -> Result<()> {
+        if !valid_digest(digest) {
+            return Err(Error::OperatorReview("recorded workspace image digest is invalid"));
+        }
+        let registry_image = self.image.rsplit_once('@').expect("validated image").0;
+        self.image = format!("{registry_image}@{digest}");
+        Ok(())
+    }
+
+    async fn stage_escrowed_secrets(
+        &self,
+        workspace: Uuid,
+        settings: MachineSettings<'_>,
+        escrow: &dyn KeyEscrow,
+        storage: Option<&Allocation>,
+    ) -> Result<()> {
+        let secrets = WorkspaceSecrets::load_escrowed(workspace, escrow).await?;
+        let app = self.app(workspace).await?;
+        if storage.is_some_and(|allocation| allocation.workspace() != workspace) {
+            return Err(Error::OperatorReview("R2 credentials belong to another workspace"));
+        }
+        let db_key = Zeroizing::new(hex::encode(secrets.db_key()));
+        let mut values = std::collections::BTreeMap::from([
+            ("KRNL_DB_KEY_HEX", db_key.as_str()),
+            ("KRNL_ADMIN_TOKEN", secrets.admin_token()),
+        ]);
+        if let Some(storage) = storage {
+            values.extend([
+                ("KRNL_S3_BUCKET", storage.bucket()),
+                ("KRNL_S3_ENDPOINT", storage.endpoint()),
+                ("KRNL_S3_ACCESS_KEY_ID", storage.credentials().access_key_id()),
+                ("KRNL_S3_SECRET_ACCESS_KEY", storage.credentials().secret_access_key()),
+            ]);
+        }
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            values: std::collections::BTreeMap<&'a str, &'a str>,
+        }
+        let machines = self.machines(&app).await?;
+        let recorded = self.journal.read(workspace, Resource::Machine).await?;
+        match (machines.as_slice(), recorded.as_ref()) {
+            ([], None) => {}
+            ([], Some(Creation::Rejected(status))) if *status != 409 => {}
+            ([machine], Some(Creation::Recorded(id))) if machine.id == *id => {
+                let volume = self.volume(&app, workspace).await?;
+                if !bound_machine(machine, &app, workspace, &volume) {
+                    return Err(Error::OperatorReview("unexpected machine binding for Fly secret staging"));
+                }
+                verify_config(machine, &self.machine_config(workspace, &volume, &settings)?)?;
+            }
+            _ => return Err(Error::OperatorReview("unexpected machine inventory for Fly secret staging")),
+        }
+        let body = serde_json::to_vec(&Body { values }).map_err(|_| Error::Uncertain)?;
+        tracing::info!(%workspace, "Staging escrowed workspace secrets");
+        self.http.command(Method::POST, &["apps", &app.name, "secrets"], &[], Some(body)).await
+    }
+}
+
 fn bound_machine(machine: &Machine, app: &App, workspace: Uuid, volume: &Volume) -> bool {
     machine.name == app.name
         && machine.region == REGION
         && machine.config["metadata"]["krnl_workspace_id"] == workspace.to_string()
-        && machine.config["mounts"]
-            .as_array()
-            .is_some_and(|mounts| mounts.len() == 1 && mounts[0]["volume"] == volume.id && mounts[0]["path"] == "/data")
+        && machine.config["mounts"].as_array().is_some_and(|mounts| {
+            let [mount] = mounts.as_slice() else { return false };
+            mount["volume"] == volume.id
+                && mount["path"] == "/data"
+                && mount.get("name").is_none_or(|name| name == &volume.name)
+                && mount.get("size_gb").is_none_or(|size| size.as_u64() == Some(u64::from(volume.size_gb)))
+                && mount.get("encrypted").is_none_or(|encrypted| encrypted == volume.encrypted)
+        })
         && volume.attached_machine_id.as_ref().is_none_or(|id| id == &machine.id)
 }
 
@@ -692,13 +793,15 @@ fn verify_config(machine: &Machine, expected: &Value) -> Result<()> {
         && (actual["init"].is_null() || actual["init"].as_object().is_some_and(serde_json::Map::is_empty));
     if digest != expected_digest
         || actual["guest"] != expected["guest"]
-        || actual["mounts"] != expected["mounts"]
         || actual["env"] != expected["env"]
         || services != expected["services"]
         || !no_overrides
-        || !matches!(machine.state.as_str(), "created" | "stopped" | "started")
     {
-        return Err(Error::OperatorReview("unexpected Fly machine configuration or state"));
+        return Err(Error::OperatorReview("unexpected Fly machine configuration"));
     }
-    Ok(())
+    match machine.state.as_str() {
+        "created" | "stopped" | "started" => Ok(()),
+        "starting" | "stopping" | "replacing" => Err(Error::Uncertain),
+        _ => Err(Error::OperatorReview("unexpected Fly machine state")),
+    }
 }

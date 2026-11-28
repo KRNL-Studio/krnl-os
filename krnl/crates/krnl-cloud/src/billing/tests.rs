@@ -361,7 +361,7 @@ impl Fixture {
     async fn drain(&self, at: i64) {
         let billing = self.state.billing.as_deref().unwrap();
         for _ in 0..40 {
-            if !queue::tick(&self.state.db, billing, move || at).await.unwrap() {
+            if !queue::tick(&self.state.db, billing, None, move || at).await.unwrap() {
                 return;
             }
         }
@@ -444,6 +444,15 @@ async fn day_fourteen_settlement_and_reordered_deliveries_provision_once() {
     );
     assert_eq!(fixture.count("SELECT count(*) FROM jobs WHERE action = 'provision'"), 1);
     assert_eq!(fixture.count("SELECT count(*) FROM webhook_inbox"), 4);
+
+    // The assigned slug also prevents another job after the worker completes or closes the first one.
+    fixture.conn(|conn| conn.execute("DELETE FROM jobs WHERE action = 'provision'", []).unwrap());
+    assert_eq!(
+        fixture.event("msg_verified_again", "subscription.active", trial_end, renewal).await,
+        StatusCode::NO_CONTENT
+    );
+    fixture.drain(trial_end).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM jobs WHERE action = 'provision'"), 0);
 }
 
 #[tokio::test]
