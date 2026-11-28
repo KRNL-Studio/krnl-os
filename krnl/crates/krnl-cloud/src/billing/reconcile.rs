@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use krnl_store::rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
@@ -8,6 +8,7 @@ use super::queue::{enqueue, Job};
 use super::{valid_id, Billing, Event, DAY};
 use crate::db::ControlDb;
 use crate::email::{self, Notice, TRIAL_NOTICE_SECS};
+use crate::lifecycle;
 use crate::policy::{FAILED_PAYMENT_READ_ONLY_AFTER_DAYS, SUSPENDED_DATA_RETENTION_DAYS};
 
 pub(super) enum Work {
@@ -274,7 +275,13 @@ pub(super) fn expire_unverified(conn: &Transaction<'_>, env: &str, job: &Job, no
         )
         .optional()?;
     if let Some((workspace, deadline)) = suspended {
-        enqueue_suspension(conn, &workspace, deadline, now)?;
+        if lifecycle::managed(conn, &workspace)? {
+            conn.execute("UPDATE workspaces SET retention_deadline = NULL WHERE id = ?1", [&workspace])?;
+            let generation = job.generation.context("missing workspace generation")?;
+            enqueue(conn, env, "suspend", &workspace, Some((&workspace, generation)), now)?;
+        } else {
+            enqueue_suspension(conn, &workspace, deadline, now)?;
+        }
         email::supersede_stale_billing_notices(conn, &workspace, None)?;
     }
     Ok(())
@@ -490,6 +497,7 @@ fn apply_subscription(
         && (job.workspace.as_deref() != Some(&attempt.workspace) || job.generation != Some(workspace.generation)))
         || workspace.owner != attempt.owner
         || workspace.generation != attempt.generation
+        || workspace.generation != fresh.generation
         || workspace.access == "deleted"
         || fresh.state == "closed"
         || (fresh.session.is_some() && fresh.session != attempt.session)
@@ -602,7 +610,14 @@ fn apply_subscription(
     )?;
     let qualifies =
         access.until.is_some_and(|end| end > now) && (workspace.slug.is_some() || workspace.reservation.is_some());
-    let desired = if qualifies { "active" } else { "suspended" };
+    let managed = lifecycle::managed(conn, &attempt.workspace)?;
+    let desired = if !qualifies {
+        "suspended"
+    } else if managed {
+        &workspace.access
+    } else {
+        "active"
+    };
     let first_provision = qualifies && workspace.slug.is_none();
     let suspended_at = (!qualifies).then(|| {
         // The last stored gate includes any access granted while a renewal was pending.
@@ -613,7 +628,9 @@ fn apply_subscription(
     });
     conn.execute(
         "UPDATE workspaces SET billing_state = ?2, access_state = ?3, billing_access_until = ?4,
-            suspended_at = ?5, retention_deadline = ?5 + ?8, slug = coalesce(slug, ?6)
+            suspended_at = CASE WHEN ?9 THEN coalesce(suspended_at, ?5) ELSE ?5 END,
+            retention_deadline = CASE WHEN ?9 THEN retention_deadline ELSE ?5 + ?8 END,
+            slug = coalesce(slug, ?6)
           WHERE id = ?1 AND generation = ?7",
         params![
             attempt.workspace,
@@ -623,7 +640,8 @@ fn apply_subscription(
             suspended_at,
             first_provision.then_some(workspace.reservation).flatten(),
             workspace.generation,
-            i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY
+            i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY,
+            managed
         ],
     )?;
     if first_provision {
@@ -631,7 +649,14 @@ fn apply_subscription(
         enqueue(conn, env, "provision", &attempt.workspace, Some((&attempt.workspace, workspace.generation)), now)?;
     }
     if let Some(at) = suspended_at.filter(|_| workspace.access == "active") {
-        enqueue_suspension(conn, &attempt.workspace, at + i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY, now)?;
+        if managed {
+            enqueue(conn, env, "suspend", &attempt.workspace, Some((&attempt.workspace, workspace.generation)), now)?;
+        } else {
+            enqueue_suspension(conn, &attempt.workspace, at + i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY, now)?;
+        }
+    }
+    if managed && qualifies && workspace.access == "suspended" {
+        lifecycle::request_resume(conn, env, &attempt.workspace, workspace.generation, now)?;
     }
     if let Some((due, grace_end)) = access.grace_due.zip(access.grace_end).filter(|_| access.billing == "past_due") {
         email::enqueue_payment_failure(conn, &attempt.workspace, &attempt.id, due, grace_end, now)?;

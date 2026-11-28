@@ -1,8 +1,8 @@
-mod core;
-mod journal;
+pub(crate) mod core;
+pub(crate) mod journal;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ pub(crate) struct Worker {
     workos: workos::Client,
     keys: Arc<dyn KeyEscrow>,
     storage_keys: Arc<dyn CredentialEscrow>,
-    core: Box<dyn Core>,
+    pub(crate) core: Box<dyn Core>,
     binding: Binding,
 }
 
@@ -108,16 +108,20 @@ impl Step {
 struct State {
     step: Step,
     entitled: bool,
+    display_name: String,
+    machine: MachineBinding,
+}
+
+struct MachineBinding {
     host: String,
     subject: String,
     plan: Plan,
-    display_name: String,
     workos_org: Option<String>,
     flycast: Option<String>,
     image_digest: Option<String>,
 }
 
-impl State {
+impl MachineBinding {
     fn workos_org(&self) -> Result<&str> {
         self.workos_org.as_deref().ok_or(Error::OperatorReview("workspace has no WorkOS organisation binding"))
     }
@@ -224,11 +228,94 @@ impl Worker {
         Ok(())
     }
 
+    fn machine_settings<'a>(&'a self, machine: &'a MachineBinding) -> Result<MachineSettings<'a>> {
+        Ok(MachineSettings {
+            host: &machine.host,
+            identity: match machine.plan {
+                Plan::Solo => WorkosIdentity::Solo(&machine.subject),
+                Plan::Team => WorkosIdentity::Team(machine.workos_org()?),
+            },
+            workos_issuer: &self.binding.issuer,
+            workos_jwks_url: &self.binding.jwks,
+            workos_audience: self.binding.audience.as_deref(),
+            workos_allowed_origin: &self.binding.origin,
+            initialise: false,
+        })
+    }
+
+    pub(crate) async fn advance_lifecycle(
+        &self,
+        lease: &Lease,
+        step: crate::lifecycle::Step,
+    ) -> Result<Option<VerifiedBackup>> {
+        use crate::lifecycle::Step;
+
+        let id = lease.workspace;
+        let domain = self.binding.base_domain.clone();
+        let machine = lease
+            .journal(id, move |conn, workspace| {
+                Ok(conn.query_row(
+                    "SELECT w.slug, w.plan, a.workos_subject, w.workos_org_id, r.flycast_ip, r.installed_image_digest
+                 FROM workspaces w JOIN accounts a ON a.id = w.owner_id JOIN resources r ON r.workspace_id = w.id
+                 WHERE w.id = ?1 AND r.provision_step = 'complete'",
+                    [workspace],
+                    |row| {
+                        let slug = row.get::<_, String>(0)?;
+                        let plan = match row.get::<_, String>(1)?.as_str() {
+                            "solo" => Plan::Solo,
+                            "team" => Plan::Team,
+                            _ => return Err(krnl_store::rusqlite::Error::InvalidQuery),
+                        };
+                        Ok(MachineBinding {
+                            host: format!("{slug}.{domain}"),
+                            plan,
+                            subject: row.get(2)?,
+                            workos_org: row.get(3)?,
+                            flycast: row.get(4)?,
+                            image_digest: row.get(5)?,
+                        })
+                    },
+                )?)
+            })
+            .await?;
+        let (mut fly, _) = (self.connect)(Arc::new(lease.clone()));
+        fly.use_image_digest(recorded_image(&machine)?)?;
+        let settings = || self.machine_settings(&machine);
+
+        if step == Step::Fence {
+            // A previous resume may have lost entitlement as it tried to start.
+            fly.start_machine(id, settings()?).await?;
+        }
+        match step {
+            Step::Stop => {
+                // The provisioned configuration already has autostart disabled.
+                fly.stop_machine(id).await?;
+                fly.wait_for_machine(id, MachineState::Stopped).await?;
+            }
+            Step::Start => {
+                fly.start_machine(id, settings()?).await?;
+            }
+            Step::Fence | Step::Backup | Step::Open => {
+                let target = machine.verified_target(fly.verify_running_machine(id, settings()?).await?)?;
+                if step == Step::Open {
+                    self.core.ready(&target).await?;
+                }
+                let keys = self.load_keys(lease).await?;
+                self.verify_identity(id, &target, keys.admin_token()).await?;
+                if step == Step::Backup {
+                    return self.core.verify_backup(&target, keys.admin_token()).await.map(Some);
+                }
+                self.core.set_fence(target, keys.admin_token(), step == Step::Fence).await?;
+            }
+        }
+        Ok(None)
+    }
+
     async fn advance(&self, lease: &Lease, state: &State) -> Result<Evidence> {
         let id = lease.workspace;
         match state.step {
             Step::WorkosOrganisation => {
-                if let Some(org) = &state.workos_org {
+                if let Some(org) = &state.machine.workos_org {
                     self.workos.confirm_organisation(id, org).await?;
                 } else {
                     let org = self.workos.create_organisation(id, &state.display_name).await?;
@@ -237,9 +324,9 @@ impl Worker {
                 return Ok(Evidence::default());
             }
             Step::WorkosOwner => {
-                let org = state.workos_org()?;
+                let org = state.machine.workos_org()?;
                 self.workos.confirm_organisation(id, org).await?;
-                self.workos.ensure_owner(id, org, &state.subject).await?;
+                self.workos.ensure_owner(id, org, &state.machine.subject).await?;
                 return Ok(Evidence::default());
             }
             _ => {}
@@ -250,24 +337,13 @@ impl Worker {
                 let digest = lease.pin_image_digest(fly.configured_image_digest()).await?;
                 fly.use_image_digest(&digest)?;
             }
-            Step::StartInitial if state.entitled => fly.use_image_digest(recorded_image(state)?)?,
+            Step::StartInitial if state.entitled => fly.use_image_digest(recorded_image(&state.machine)?)?,
             Step::RemoveInit | Step::StartRegular | Step::VerifyIdentity | Step::VerifyBackup | Step::Open => {
-                fly.use_image_digest(recorded_image(state)?)?;
+                fly.use_image_digest(recorded_image(&state.machine)?)?;
             }
             _ => {}
         }
-        let regular = MachineSettings {
-            host: &state.host,
-            identity: match state.plan {
-                Plan::Solo => WorkosIdentity::Solo(&state.subject),
-                Plan::Team => WorkosIdentity::Team(state.workos_org()?),
-            },
-            workos_issuer: &self.binding.issuer,
-            workos_jwks_url: &self.binding.jwks,
-            workos_audience: self.binding.audience.as_deref(),
-            workos_allowed_origin: &self.binding.origin,
-            initialise: false,
-        };
+        let regular = self.machine_settings(&state.machine)?;
         let initial = || MachineSettings { initialise: true, ..regular };
         if matches!(state.step, Step::StartInitial | Step::StartRegular) && state.entitled && !lease.entitled().await? {
             return Err(Error::Uncertain);
@@ -303,7 +379,7 @@ impl Worker {
             Step::StartInitial if state.entitled => {
                 fly.start_machine(id, initial()).await?;
             }
-            Step::InitialHealth if state.entitled => self.core.ready(&state.target()?).await?,
+            Step::InitialHealth if state.entitled => self.core.ready(&state.machine.target()?).await?,
             Step::StartInitial | Step::InitialHealth => {}
             Step::StopInitial => {
                 fly.stop_machine(id).await?;
@@ -316,20 +392,20 @@ impl Worker {
                 fly.start_machine(id, regular).await?;
             }
             Step::VerifyIdentity => {
-                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
+                let target = state.machine.verified_target(fly.verify_running_machine(id, regular).await?)?;
                 self.core.ready(&target).await?;
                 let keys = self.load_keys(lease).await?;
                 self.verify_identity(id, &target, keys.admin_token()).await?;
             }
             Step::VerifyBackup | Step::Open => {
-                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
+                let target = state.machine.verified_target(fly.verify_running_machine(id, regular).await?)?;
                 let keys = self.load_keys(lease).await?;
                 self.verify_identity(id, &target, keys.admin_token()).await?;
                 let input = WorkspaceBootstrap {
                     workspace_id: id,
                     name: state.display_name.clone(),
-                    owner_subject: state.subject.clone(),
-                    organisation: state.workos_org.clone(),
+                    owner_subject: state.machine.subject.clone(),
+                    organisation: state.machine.workos_org.clone(),
                 };
                 // An older Open checkpoint may hold a receipt from before bootstrap.
                 let backup = self.core.bootstrap_and_backup(&target, keys.admin_token(), input).await?;
@@ -338,10 +414,10 @@ impl Worker {
                 }
                 evidence.backup = Some(backup);
                 if state.step == Step::Open {
-                    if matches!(state.plan, Plan::Team) {
-                        let org = state.workos_org()?;
+                    if matches!(state.machine.plan, Plan::Team) {
+                        let org = state.machine.workos_org()?;
                         self.workos.confirm_organisation(id, org).await?;
-                        self.workos.confirm_owner(org, &state.subject).await?;
+                        self.workos.confirm_owner(org, &state.machine.subject).await?;
                     }
                     evidence.upstream = Some(target.address.to_string());
                 }
@@ -352,7 +428,7 @@ impl Worker {
     }
 }
 
-fn recorded_image(state: &State) -> Result<&str> {
+fn recorded_image(state: &MachineBinding) -> Result<&str> {
     state.image_digest.as_deref().ok_or(Error::OperatorReview("workspace image digest is missing"))
 }
 
@@ -442,13 +518,8 @@ fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Wor
     Ok(Work::Run(State {
         step,
         entitled,
-        host: format!("{slug}.{domain}"),
-        plan,
-        subject,
         display_name,
-        workos_org,
-        flycast,
-        image_digest,
+        machine: MachineBinding { host: format!("{slug}.{domain}"), plan, subject, workos_org, flycast, image_digest },
     }))
 }
 

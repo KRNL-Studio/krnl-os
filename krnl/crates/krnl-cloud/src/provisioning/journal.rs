@@ -9,7 +9,7 @@ use crate::db::ControlDb;
 use crate::providers::{Creation, CreationJournal, Error, Resource, Result};
 
 #[derive(Clone)]
-pub(super) struct Lease {
+pub(crate) struct Lease {
     pub db: ControlDb,
     pub workspace: Uuid,
     pub generation: i64,
@@ -19,7 +19,7 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    pub(super) fn new(db: ControlDb, job: &Job, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Option<Self> {
+    pub(crate) fn new(db: ControlDb, job: &Job, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Option<Self> {
         let id = job.workspace.as_deref()?;
         let workspace = Uuid::parse_str(id).ok()?;
         if id != workspace.to_string() || job.reference != id {
@@ -35,15 +35,15 @@ impl Lease {
         })
     }
 
-    pub(super) fn held(&self, conn: &Connection, now: i64) -> anyhow::Result<bool> {
+    pub(crate) fn held(&self, conn: &Connection, now: i64) -> anyhow::Result<bool> {
         queue::lease_held(conn, self.job_id, &self.token, now)
     }
 
-    pub(super) fn now(&self) -> i64 {
+    pub(crate) fn now(&self) -> i64 {
         (self.clock)()
     }
 
-    pub(super) async fn entitled(&self) -> Result<bool> {
+    pub(crate) async fn entitled(&self) -> Result<bool> {
         let lease = self.clone();
         self.journal(self.workspace, move |conn, id| {
             Ok(conn.query_row(
@@ -57,7 +57,7 @@ impl Lease {
     }
 
     /// Persist the intended digest before the machine create request.
-    pub(super) async fn pin_image_digest(&self, configured: &str) -> Result<String> {
+    pub(crate) async fn pin_image_digest(&self, configured: &str) -> Result<String> {
         let configured = configured.to_owned();
         self.journal(self.workspace, move |conn, id| {
             Ok(conn.query_row(
@@ -70,7 +70,7 @@ impl Lease {
         .await
     }
 
-    pub(super) async fn record_workos_org(&self, org: String) -> Result<()> {
+    pub(crate) async fn record_workos_org(&self, org: String) -> Result<()> {
         let changed = self
             .journal(self.workspace, move |conn, id| {
                 Ok(conn.execute(
@@ -88,7 +88,7 @@ impl Lease {
         Ok(())
     }
 
-    async fn journal<T: Send + 'static>(
+    pub(crate) async fn journal<T: Send + 'static>(
         &self,
         workspace: Uuid,
         f: impl FnOnce(&Connection, &str) -> anyhow::Result<T> + Send + 'static,

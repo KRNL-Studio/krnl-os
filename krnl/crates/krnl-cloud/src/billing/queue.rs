@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use super::{reconcile, Billing};
 use crate::db::ControlDb;
-use crate::provisioning;
+use crate::gateway::Gateway;
+use crate::{lifecycle, provisioning};
 
 const LEASE: i64 = 90;
 pub(crate) const WORK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -49,12 +50,18 @@ pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: boo
            SELECT j.id FROM jobs j WHERE j.environment = ?1 AND j.run_after <= ?2
               AND (j.lease_until IS NULL OR j.lease_until <= ?2)
               AND (
-                (j.action <> 'provision' AND NOT EXISTS
-                  (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2 AND action <> 'provision'))
-                OR (j.action = 'provision' AND ?5 AND NOT EXISTS
-                  (SELECT 1 FROM jobs WHERE workspace_id = j.workspace_id AND lease_until > ?2 AND action = 'provision'))
+                (j.action IN ('webhook', 'checkout', 'subscription') AND NOT EXISTS
+                  (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2
+                     AND action IN ('webhook', 'checkout', 'subscription')))
+                OR (j.action IN ('provision', 'suspend', 'resume') AND ?5 AND NOT EXISTS
+                  (SELECT 1 FROM jobs WHERE workspace_id = j.workspace_id AND (
+                     (lease_until > ?2 AND action IN ('provision', 'suspend', 'resume', 'purge', 'delete'))
+                     OR (j.action = 'resume' AND action = 'suspend')
+                  )))
               )
-            ORDER BY j.run_after, j.id LIMIT 1
+            ORDER BY CASE WHEN j.action = 'suspend' AND EXISTS (
+                SELECT 1 FROM resources WHERE workspace_id = j.workspace_id AND lifecycle_step IS NULL
+            ) THEN 0 ELSE 1 END, j.run_after, j.id LIMIT 1
          ) RETURNING id, action, reference, workspace_id, generation, attempts, lease_token",
             params![env, clock, token, clock + LEASE, provision],
             |row| {
@@ -74,9 +81,14 @@ pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: boo
     Ok(job)
 }
 
-pub(super) async fn run(db: ControlDb, billing: Arc<Billing>, provisioning: Option<Arc<provisioning::Worker>>) {
+pub(super) async fn run(
+    db: ControlDb,
+    billing: Arc<Billing>,
+    provisioning: Option<Arc<provisioning::Worker>>,
+    gateway: Arc<Gateway>,
+) {
     loop {
-        match tick(&db, &billing, provisioning.as_deref(), crate::now).await {
+        match tick(&db, &billing, provisioning.as_deref(), &gateway, crate::now).await {
             Ok(true) => continue,
             Ok(false) => (),
             Err(_) => tracing::error!("cloud worker database operation failed"),
@@ -89,6 +101,7 @@ pub(crate) async fn tick(
     db: &ControlDb,
     billing: &Billing,
     provisioning: Option<&provisioning::Worker>,
+    gateway: &Gateway,
     clock: impl Fn() -> i64 + Copy + Send + Sync + 'static,
 ) -> Result<bool> {
     let env = billing.environment;
@@ -96,6 +109,17 @@ pub(crate) async fn tick(
     let Some(job) = db.run(move |conn| claim(conn, env, clock(), provision)).await? else { return Ok(false) };
     if job.action == "provision" {
         provisioning.expect("provisioning was enabled when claiming the job").run_step(db, job, clock).await?;
+        return Ok(true);
+    }
+    if matches!(job.action.as_str(), "suspend" | "resume") {
+        lifecycle::run_step(
+            db,
+            provisioning.expect("provisioning was enabled when claiming the job"),
+            gateway,
+            job,
+            clock,
+        )
+        .await?;
         return Ok(true);
     }
     let result = tokio::time::timeout(WORK_TIMEOUT, reconcile::fetch(db, billing, &job)).await;

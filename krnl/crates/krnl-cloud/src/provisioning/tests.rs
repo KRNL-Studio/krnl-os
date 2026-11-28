@@ -50,6 +50,14 @@ impl Core for CoreDouble {
         Ok(self.workspace)
     }
 
+    async fn set_fence(&self, _: Target<'_>, _: &str, _: bool) -> Result<()> {
+        unreachable!("the provisioning worker never fences a core")
+    }
+
+    async fn verify_backup(&self, _: &Target<'_>, _: &str) -> Result<VerifiedBackup> {
+        unreachable!("the provisioning worker only takes the first backup")
+    }
+
     async fn bootstrap_and_backup(
         &self,
         target: &Target<'_>,
@@ -68,20 +76,21 @@ impl Core for CoreDouble {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
     path: PathBuf,
-    db: ControlDb,
+    pub(crate) db: ControlDb,
+    gateway: crate::gateway::Gateway,
     billing: Arc<Billing>,
-    escrow: Arc<Escrow>,
-    cloud: ProvisioningCloud,
-    worker: Worker,
-    now: i64,
+    pub(crate) escrow: Arc<Escrow>,
+    pub(crate) cloud: ProvisioningCloud,
+    pub(crate) worker: Worker,
+    pub(crate) now: i64,
     fail_backup: bool,
 }
 
 impl Fixture {
-    fn new(escrow: Escrow, fail_backup: bool) -> Self {
+    pub(crate) fn new(escrow: Escrow, fail_backup: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.db");
         let db = ControlDb::open(&path, &[7; 32]).unwrap();
@@ -125,7 +134,15 @@ impl Fixture {
         let cloud = ProvisioningCloud::new();
         let escrow = Arc::new(escrow);
         let worker = Self::worker(&cloud, &escrow, fail_backup);
-        Self { _dir: dir, path, db, billing, escrow, cloud, worker, now: at, fail_backup }
+        let gateway = crate::gateway::Gateway::new(
+            crate::gateway::Config::new(
+                "krnlcloud.test".into(),
+                &"https://app.krnlcloud.test/auth/callback".parse().unwrap(),
+                None,
+            )
+            .unwrap(),
+        );
+        Self { _dir: dir, path, db, gateway, billing, escrow, cloud, worker, now: at, fail_backup }
     }
 
     fn worker(cloud: &ProvisioningCloud, escrow: &Arc<Escrow>, fail_backup: bool) -> Worker {
@@ -152,15 +169,15 @@ impl Fixture {
         }
     }
 
-    fn sql<T>(&self, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> T {
+    pub(crate) fn sql<T>(&self, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> T {
         self.db.with_connection(f).unwrap()
     }
 
-    fn text(&self, sql: &str) -> Option<String> {
+    pub(crate) fn text(&self, sql: &str) -> Option<String> {
         self.sql(|conn| Ok(conn.query_row(sql, [], |row| row.get(0)).optional()?.flatten()))
     }
 
-    fn route(&self) -> Option<String> {
+    pub(crate) fn route(&self) -> Option<String> {
         self.sql(|conn| crate::gateway::test_route(conn, "hello"))
     }
 
@@ -173,9 +190,9 @@ impl Fixture {
         serde_json::to_value(data).unwrap()
     }
 
-    async fn tick(&self) -> bool {
+    pub(crate) async fn tick(&self) -> bool {
         let at = self.now;
-        queue::tick(&self.db, &self.billing, Some(&self.worker), move || at).await.unwrap()
+        queue::tick(&self.db, &self.billing, Some(&self.worker), &self.gateway, move || at).await.unwrap()
     }
 
     async fn run_to(&self, step: Step) {

@@ -362,7 +362,7 @@ impl Fixture {
     async fn drain(&self, at: i64) {
         let billing = self.state.billing.as_deref().unwrap();
         for _ in 0..40 {
-            if !queue::tick(&self.state.db, billing, None, move || at).await.unwrap() {
+            if !queue::tick(&self.state.db, billing, None, &self.state.gateway, move || at).await.unwrap() {
                 return;
             }
         }
@@ -1251,4 +1251,41 @@ async fn checkout_checks_provider_email_on_binding_and_before_reusing_a_customer
     fixture.fake.lock().unwrap().customers.insert("cus_alice".into(), "shared@example.test".into());
     assert_eq!(fixture.checkout(&owner, &other, "2", "0").await, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(fixture.fake.lock().unwrap().checkouts.len(), 1);
+}
+
+#[tokio::test]
+async fn billing_queues_managed_suspension_and_recovery_without_reopening_the_route() {
+    let f = Fixture::new().await;
+    let (id, _, due) = f.start_trial().await;
+    f.conn(|conn| {
+        conn.execute(
+            "INSERT INTO resources (workspace_id, provision_step, provision_generation, upstream_addr)
+             VALUES (?1, 'complete', 1, '[fdaa:0:1::3]:80')",
+            [&id],
+        )
+        .unwrap();
+    });
+
+    f.fake.lock().unwrap().unavailable = true;
+    f.drain(due).await;
+    assert_eq!(f.workspace(&id).1, "suspended");
+    assert_eq!(f.workspace(&id).4, None);
+    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'suspend' AND generation = 1"), 1);
+    assert_eq!(f.count("SELECT count(*) FROM email_outbox WHERE kind = 'suspended'"), 0);
+
+    f.conn(|conn| {
+        conn.execute(
+            "INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after)
+             VALUES ('test', 'purge', ?1, ?1, 1, ?2)",
+            params![id, due],
+        )
+        .unwrap();
+    });
+    f.fake.lock().unwrap().unavailable = false;
+    let end = f.renewal("sub_first", "pay_recovered", due, "succeeded");
+    f.drain(due + 15).await;
+    assert_eq!(f.workspace(&id).1, "suspended");
+    assert_eq!(f.workspace(&id).3, Some(end));
+    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'resume' AND generation = 1"), 1);
+    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'purge'"), 0);
 }
