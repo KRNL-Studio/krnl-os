@@ -21,6 +21,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
+ring = "0.17"
 subtle = "2"
 url = "2"
 zeroize = "1"
@@ -28,7 +29,6 @@ zeroize = "1"
 [dev-dependencies]
 krnl-api = { workspace = true, features = ["workos-testkit"] }
 futures-util.workspace = true
-ring = "0.17"
 serde_json.workspace = true
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
