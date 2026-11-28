@@ -10,7 +10,9 @@ use krnl_store::sign_in::{self, Via};
 use krnl_store::{Doc, Op, Store, Write};
 use serde_json::{json, Value};
 
-use super::{cancel, purge, recover, run_after, run_at, run_due, run_periodic, start, JOB_RETENTION_MS};
+use super::{
+    cancel, purge, recover, run_after, run_at, run_due, run_periodic, run_periodic_jobs, start, JOB_RETENTION_MS,
+};
 use crate::functions::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::rpc::{ActionCtx, Ctx, Identity};
 use crate::App;
@@ -79,6 +81,12 @@ fn panic(_: &ActionCtx, _: Value) -> AppResult<Value> {
     panic!("an action that panics");
 }
 
+/// A mutation that writes, then panics.
+fn panic_mutation(_: &App, w: &Write, args: Value) -> AppResult<Value> {
+    leave_a_row(w, &key(&args))?;
+    panic!("a mutation that panics");
+}
+
 pub(super) const JOBS: Jobs = &[
     ("schedulerTest:act", Job::Action(act)),
     ("schedulerTest:count", Job::Mutation(count)),
@@ -86,6 +94,7 @@ pub(super) const JOBS: Jobs = &[
     ("schedulerTest:fail", Job::Mutation(fail)),
     ("schedulerTest:hold", Job::Action(hold)),
     ("schedulerTest:panic", Job::Action(panic)),
+    ("schedulerTest:panicMutation", Job::Mutation(panic_mutation)),
     ("schedulerTest:wait", Job::Action(wait)),
 ];
 
@@ -286,6 +295,33 @@ fn an_action_that_panics_is_failed_and_gives_its_place_back() {
     due(&app, now_ms() + 1.0);
     assert_eq!(job(&app, &id)["state"], json!({ "kind": "failed", "error": "the action panicked" }));
     assert_eq!(app.scheduler.running.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_mutation_that_panics_is_failed_and_the_jobs_due_after_it_still_run() {
+    let (_app_dir, app) = app("mutation-panics");
+    let now = now_ms();
+    let id = schedule(&app, now - 2_000.0, "schedulerTest:panicMutation", "mutation-panics");
+    let next = schedule(&app, now - 1_000.0, "schedulerTest:count", "after-the-panic");
+    due(&app, now);
+    let failed = job(&app, &id);
+    assert_eq!(failed["state"], json!({ "kind": "failed", "error": "the mutation panicked" }));
+    assert!(failed["completedTime"].as_f64().is_some());
+    assert_eq!(runs(&app, "mutation-panics"), 0, "its writes rolled back");
+    assert_eq!(kind(&job(&app, &next)), "success");
+    assert_eq!(runs(&app, "after-the-panic"), 1);
+    // It is not run again.
+    due(&app, now + 1_000.0);
+    assert_eq!(runs(&app, "mutation-panics"), 0);
+}
+
+#[test]
+fn a_periodic_job_that_panics_never_holds_back_the_next() {
+    let (_app_dir, app) = app("periodic-panics");
+    run_periodic_jobs(&app, &["schedulerTest:panicMutation", "schedulerTest:panic", "schedulerTest:count"]);
+    // The jobs get no key here, so each run leaves a row named "".
+    assert_eq!(runs(&app, ""), 1, "only the last job's write is kept");
+    app.store.write(|_| Ok(())).unwrap();
 }
 
 #[test]
