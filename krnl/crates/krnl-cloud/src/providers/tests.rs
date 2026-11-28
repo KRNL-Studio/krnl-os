@@ -146,6 +146,13 @@ struct Cloud {
     token_pages: Vec<Value>,
     retain_deleted_token: bool,
     lose_app_listing: bool,
+    machine_updates: usize,
+}
+
+fn add_mount_details(config: &mut Value, volume: &Value) {
+    for field in ["name", "size_gb", "encrypted"] {
+        config["mounts"][0][field] = volume[field].clone();
+    }
 }
 
 impl Cloud {
@@ -200,10 +207,11 @@ impl Cloud {
                 assert_eq!(body["idempotency_key"], name);
                 return self.add(
                     Resource::App,
-                    json!({"id": "app-id", "name": name, "network": name}),
-                    json!({"id": "app-id"}),
+                    json!({"id": "app-id", "name": name, "network": name, "organization": {"slug": "krnl-paid"}}),
+                    json!({"id": name}),
                 );
             }
+            (Method::GET, ["apps", app]) if *app == name => self.rows(Resource::App).pop().ok_or(Error::Http(404))?,
             (Method::GET, ["apps", app, "ip_assignments"]) if *app == name => {
                 json!({"ips": self.rows(Resource::Flycast)})
             }
@@ -237,6 +245,8 @@ impl Cloud {
                 let mut machine = body;
                 machine["id"] = json!("machine-id");
                 machine["state"] = json!("created");
+                machine["version"] = json!("version-1");
+                add_mount_details(&mut machine["config"], &self.resources[&Resource::Volume][0]);
                 let result = self.add(Resource::Machine, machine.clone(), machine);
                 if !self.rows(Resource::Machine).is_empty() {
                     self.resources.get_mut(&Resource::Volume).unwrap()[0]["attached_machine_id"] = json!("machine-id");
@@ -244,9 +254,18 @@ impl Cloud {
                 return result;
             }
             (Method::POST, ["apps", app, "machines", "machine-id"]) if *app == name => {
+                let volume = self.resources[&Resource::Volume][0].clone();
                 let machine = &mut self.resources.get_mut(&Resource::Machine).unwrap()[0];
-                assert_eq!(body["config"]["mounts"], machine["config"]["mounts"]);
+                if body["current_version"] != machine["version"] {
+                    return Err(Error::Http(409));
+                }
+                assert_eq!(body["skip_launch"], true);
+                assert_eq!(body["config"]["mounts"], json!([{"volume": "vol_123", "path": "/data"}]));
                 machine["config"] = body["config"].clone();
+                add_mount_details(&mut machine["config"], &volume);
+                self.machine_updates += 1;
+                machine["version"] = json!(format!("version-{}", self.machine_updates + 1));
+                machine["state"] = json!("stopped");
                 machine.clone()
             }
             (Method::POST, ["apps", app, "machines", "machine-id", action @ ("start" | "stop")]) if *app == name => {
@@ -493,6 +512,7 @@ async fn fly_creates_once_and_replays_recorded_resources() {
     for kind in [Resource::App, Resource::Flycast, Resource::Volume, Resource::Machine] {
         assert_eq!(h.creates(kind), 1);
     }
+    assert_eq!(h.journal.read(WORKSPACE, Resource::App).await.unwrap(), Some(Creation::Recorded("app-id".into())));
 
     h.fly.start_machine(WORKSPACE, settings()).await.unwrap();
     h.fly.wait_for_machine(WORKSPACE, MachineState::Started).await.unwrap();
@@ -500,6 +520,7 @@ async fn fly_creates_once_and_replays_recorded_resources() {
     h.fly.wait_for_machine(WORKSPACE, MachineState::Stopped).await.unwrap();
     let updated = h.fly.update_machine(WORKSPACE, MachineSettings { initialise: false, ..settings() }).await.unwrap();
     assert_eq!(updated.id, first.1);
+    assert_eq!(h.api.0.lock().unwrap().resources[&Resource::Machine][0]["config"]["mounts"][0]["encrypted"], true);
     h.fly.delete_machine(WORKSPACE).await.unwrap();
     h.fly.wait_for_machine(WORKSPACE, MachineState::Destroyed).await.unwrap();
     review(h.fly.ensure_machine(WORKSPACE, settings()).await);
@@ -510,6 +531,48 @@ async fn fly_creates_once_and_replays_recorded_resources() {
     h.fly.delete_app(WORKSPACE).await.unwrap();
     assert_eq!(h.creates(Resource::Machine), 1);
     assert_eq!(h.creates(Resource::Volume), 1);
+}
+
+#[tokio::test]
+async fn fly_rejects_a_delayed_update_after_a_replacement_worker_restarts() {
+    struct DelayedUpdate {
+        api: Arc<TestTransport>,
+        received: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Transport for DelayedUpdate {
+        async fn send(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>> {
+            if method == Method::POST && url.path().ends_with("/machines/machine-id") {
+                self.received.notify_one();
+                self.release.notified().await;
+            }
+            self.api.send(method, url, body).await
+        }
+    }
+
+    let h = Harness::new();
+    h.fly_resources().await;
+    h.fly.stop_machine(WORKSPACE).await.unwrap();
+    let delayed = Arc::new(DelayedUpdate {
+        api: h.api.clone(),
+        received: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let stale = fly::Client::with_test_transport(h.journal.clone(), delayed.clone());
+    let regular = || MachineSettings { initialise: false, ..settings() };
+    let (result, ()) = tokio::join!(stale.update_machine(WORKSPACE, regular()), async {
+        delayed.received.notified().await;
+        h.fly.update_machine(WORKSPACE, regular()).await.unwrap();
+        h.fly.start_machine(WORKSPACE, regular()).await.unwrap();
+        delayed.release.notify_one();
+    });
+    assert!(matches!(result, Err(Error::Http(409))));
+
+    let replay = h.fly.update_machine(WORKSPACE, regular()).await.unwrap();
+    assert_eq!(replay.state, "started");
+    assert_eq!(h.api.0.lock().unwrap().machine_updates, 1);
 }
 
 #[tokio::test]
@@ -685,6 +748,9 @@ async fn fly_rejects_drift_on_the_recorded_machine_before_start_or_acceptance() 
         ("/image", json!(format!("registry.fly.io/krnl-serve@sha256:{}", "b".repeat(64)))),
         ("/guest/memory_mb", json!(1024)),
         ("/mounts/0/path", json!("/other")),
+        ("/mounts/0/name", json!("foreign-volume")),
+        ("/mounts/0/size_gb", json!(4)),
+        ("/mounts/0/encrypted", json!(false)),
         ("/services/0/ports/0/start_port", json!(80)),
         ("/env/KRNL_ALLOWED_HOSTS", json!("foreign.example.com")),
         ("/env/KRNL_INIT", json!("0")),

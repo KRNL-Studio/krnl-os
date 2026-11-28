@@ -51,6 +51,7 @@ pub struct Machine {
     pub name: String,
     pub region: String,
     pub state: String,
+    version: Option<String>,
     config: Value,
 }
 
@@ -394,7 +395,23 @@ impl Fly for Client {
                         }),
                     )
                     .await?;
-                Ok(reply.id)
+                // Fly returns the app name from create and a stable ID from inventory.
+                if reply.id != name {
+                    return Err(Error::OperatorReview("Fly created an unexpected app"));
+                }
+                let app: App = self.http.get(&["apps", &reply.id], &[]).await.map_err(|error| match error {
+                    Error::Http(_) => Error::Uncertain,
+                    error => error,
+                })?;
+                if app.name != name
+                    || app.network != name
+                    || app.organization.as_ref().is_none_or(|org| org.slug != self.org)
+                    || app.id.is_empty()
+                    || app.id == name
+                {
+                    return Err(Error::OperatorReview("Fly inventory did not confirm the created app"));
+                }
+                Ok(app.id)
             },
         )
         .await
@@ -550,12 +567,27 @@ impl Fly for Client {
         let app = self.app(workspace).await?;
         let (before, volume) = self.machine(&app, workspace).await?;
         let config = self.machine_config(workspace, &volume, &settings)?;
+        match verify_config(&before, &config) {
+            Ok(()) => return Ok(before),
+            Err(Error::OperatorReview(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let initial = MachineSettings { initialise: true, ..settings };
+        verify_config(&before, &self.machine_config(workspace, &volume, &initial)?)?;
+        if before.state != "stopped" {
+            return Err(Error::Uncertain);
+        }
+        let version = before
+            .version
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(Error::OperatorReview("recorded Fly machine has no version"))?;
         let machine: Machine = self
             .http
             .post(
                 &["apps", &app.name, "machines", &before.id],
                 json!({
-                    "config": config, "skip_launch": true,
+                    "config": config, "skip_launch": true, "current_version": version,
                 }),
             )
             .await?;
@@ -702,9 +734,14 @@ fn bound_machine(machine: &Machine, app: &App, workspace: Uuid, volume: &Volume)
     machine.name == app.name
         && machine.region == REGION
         && machine.config["metadata"]["krnl_workspace_id"] == workspace.to_string()
-        && machine.config["mounts"]
-            .as_array()
-            .is_some_and(|mounts| mounts.len() == 1 && mounts[0]["volume"] == volume.id && mounts[0]["path"] == "/data")
+        && machine.config["mounts"].as_array().is_some_and(|mounts| {
+            let [mount] = mounts.as_slice() else { return false };
+            mount["volume"] == volume.id
+                && mount["path"] == "/data"
+                && mount.get("name").is_none_or(|name| name == &volume.name)
+                && mount.get("size_gb").is_none_or(|size| size.as_u64() == Some(u64::from(volume.size_gb)))
+                && mount.get("encrypted").is_none_or(|encrypted| encrypted == volume.encrypted)
+        })
         && volume.attached_machine_id.as_ref().is_none_or(|id| id == &machine.id)
 }
 
@@ -727,7 +764,6 @@ fn verify_config(machine: &Machine, expected: &Value) -> Result<()> {
         && (actual["init"].is_null() || actual["init"].as_object().is_some_and(serde_json::Map::is_empty));
     if digest != expected_digest
         || actual["guest"] != expected["guest"]
-        || actual["mounts"] != expected["mounts"]
         || actual["env"] != expected["env"]
         || services != expected["services"]
         || !no_overrides
