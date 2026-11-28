@@ -9,8 +9,9 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::remote_auth::RemoteAuth;
+use crate::snapshot;
 use crate::storage_s3::tests::{mock_s3, MockS3};
-use crate::storage_s3::S3Client;
+use crate::storage_s3::{S3Client, S3Config};
 use crate::Identity;
 
 const KEY: [u8; 32] = [5; 32];
@@ -20,16 +21,19 @@ const USER: &str = "test-workspace-member-token-0000";
 const PUBLIC_HOST: &str = "solo.krnl.cloud";
 
 fn workspace(db: &Path, s3: &MockS3, initialise: bool) -> Arc<App> {
-    let store = Store::open(db, &KEY).unwrap();
-    let config = s3.config(&format!("workspaces/{ID}"));
-    let workspace = bind_workspace(&store, Some(&config.prefix), initialise).unwrap();
+    configured_workspace(db, KEY, s3.config(&format!("workspaces/{ID}")), Some(ID), initialise)
+}
+
+fn configured_workspace(db: &Path, key: [u8; 32], config: S3Config, id: Option<Uuid>, initialise: bool) -> Arc<App> {
+    let store = Store::open(db, &key).unwrap();
+    bind_workspace(&store, id, initialise).unwrap();
     let identity = Identity { token_identifier: "local|owner".into(), name: String::new(), email: String::new() };
     let mut app = App::new(store, identity, None);
     let tokens = json!([{ "id": "member", "token": USER, "admin": true }]);
     app.install_remote_auth(RemoteAuth::tokens(&tokens.to_string(), Some(ADMIN)).unwrap());
     app.set_allowed_hosts(vec![PUBLIC_HOST.into()]);
-    app.set_provisioned_workspace(workspace);
-    app.install_maintenance(KEY).unwrap();
+    app.set_provisioned_workspace(id);
+    app.install_maintenance(key).unwrap();
     app.install_blob_store(config);
     let mut backups = backup::BackupConfig::new(Duration::from_secs(3600), 24).unwrap();
     backups.attempts = 1;
@@ -76,6 +80,18 @@ async fn the_provisioning_routes_require_the_private_host_and_workspace_admin_to
 }
 
 #[tokio::test]
+async fn no_provisioning_routes_are_registered_for_a_legacy_core() {
+    let dir = test_dir("krnl-provision-legacy-");
+    let s3 = mock_s3();
+    let config = s3.config(&format!("workspaces/{ID}"));
+    let app = configured_workspace(&dir.path().join("krnl.db"), KEY, config, None, true);
+    for (method, path) in [(Method::GET, IDENTITY_PATH), (Method::POST, BACKUP_PATH)] {
+        assert_eq!(ask(app.clone(), method, HOST, path, Some(ADMIN)).await.0, StatusCode::FORBIDDEN);
+    }
+    assert!(s3.log().is_empty());
+}
+
+#[tokio::test]
 async fn concurrent_requests_and_a_replay_after_restart_share_one_verified_backup() {
     let dir = test_dir("krnl-provision-backup-");
     let s3 = mock_s3();
@@ -117,6 +133,103 @@ async fn concurrent_requests_and_a_replay_after_restart_share_one_verified_backu
     backup::restore_latest(&client, &restored, &KEY, false).unwrap();
     assert_eq!(first(workspace(&restored, &s3, false)).await, done);
     assert_eq!(s3.log().iter().filter(|line| line.starts_with("PUT ")).count(), 2);
+}
+
+#[tokio::test]
+async fn a_hosted_restore_checks_the_binding_before_installing() {
+    let dir = test_dir("krnl-provision-restore-");
+    let s3 = mock_s3();
+    assert_eq!(first(workspace(&dir.path().join("source.db"), &s3, true)).await.0, StatusCode::OK);
+    let client = S3Client::new(s3.config(&format!("workspaces/{ID}")));
+    let (db, lock) = snapshot::lock_destination(&dir.path().join("restored.db")).unwrap();
+    let options = backup::RestoreOptions::default();
+    let err = backup::restore_locked(&client, lock, &db, &KEY, &options, true, None).err().unwrap();
+    assert!(err.to_string().contains("KRNL_CLOUD_WORKSPACE_ID is missing"));
+    assert!(!db.exists());
+
+    let (_, lock) = snapshot::lock_destination(&db).unwrap();
+    let err = backup::restore_locked(&client, lock, &db, &KEY, &options, true, Some(Uuid::from_u128(2))).err().unwrap();
+    assert!(err.to_string().contains("workspace ID differs"));
+    assert!(!db.exists());
+
+    let (_, lock) = snapshot::lock_destination(&db).unwrap();
+    let (_, store) = backup::restore_locked(&client, lock, &db, &KEY, &options, true, Some(ID)).unwrap();
+    bind_workspace(&store, Some(ID), false).unwrap();
+}
+
+#[tokio::test]
+async fn a_receipt_is_only_reused_for_the_same_bucket_and_prefix() {
+    let dir = test_dir("krnl-provision-destination-");
+    let db = dir.path().join("krnl.db");
+    let original = mock_s3();
+    let (status, receipt) = first(workspace(&db, &original, true)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let other_bucket = mock_s3();
+    let prefix = format!("workspaces/{ID}");
+    let app = configured_workspace(&db, KEY, other_bucket.config(&prefix), Some(ID), false);
+    let (status, moved) = first(app).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(moved["reference"], receipt["reference"]);
+    assert!(other_bucket.object(moved["reference"].as_str().unwrap()).is_some());
+
+    let app = configured_workspace(&db, KEY, other_bucket.config("new-prefix"), Some(ID), false);
+    let (status, moved_again) = first(app).await;
+    assert_eq!(status, StatusCode::OK);
+    let reference = moved_again["reference"].as_str().unwrap();
+    assert!(reference.starts_with("new-prefix/backups/"));
+    assert!(other_bucket.object(reference).is_some());
+}
+
+#[tokio::test]
+async fn snapshot_import_discards_receipts_and_a_rekeyed_copy_cannot_replay_them() {
+    let dir = test_dir("krnl-provision-rekey-");
+    let s3 = mock_s3();
+    let db = dir.path().join("krnl.db");
+    let app = workspace(&db, &s3, true);
+    let (status, receipt) = first(app.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let meta = "cloud_first_backup_verified";
+    let pending = "cloud_first_backup_pending";
+    let value: String = app
+        .store
+        .read(|r| Ok(r.conn().query_row("SELECT value FROM meta WHERE key = ?1", [meta], |row| row.get(0))?))
+        .unwrap();
+    app.store
+        .write(|w| {
+            w.conn().execute("INSERT INTO meta VALUES (?1, ?2)", (pending, &value))?;
+            Ok(())
+        })
+        .unwrap();
+    let bundle = dir.path().join("portable.krnl");
+    snapshot::export(&db, &KEY, &bundle, snapshot::ExportOptions::default()).unwrap();
+    drop(app);
+
+    let imported = dir.path().join("imported.db");
+    let other_key = [8; 32];
+    snapshot::import(
+        &bundle,
+        &imported,
+        &other_key,
+        snapshot::ImportOptions { snapshot_key: Some(&KEY), ..Default::default() },
+    )
+    .unwrap();
+    let app = configured_workspace(&imported, other_key, s3.config(&format!("workspaces/{ID}")), Some(ID), false);
+    app.store
+        .write(|w| {
+            let conn = w.conn();
+            let count: i64 =
+                conn.query_row("SELECT count(*) FROM meta WHERE key IN (?1, ?2)", [meta, pending], |row| row.get(0))?;
+            assert_eq!(count, 0);
+            // Simulate a rekey outside snapshot import, where the old metadata was left in place.
+            conn.execute("INSERT INTO meta VALUES (?1, ?3), (?2, ?3)", (meta, pending, &value))?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, replaced) = first(app).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(replaced["reference"], receipt["reference"]);
+    assert!(s3.object(replaced["reference"].as_str().unwrap()).is_some());
 }
 
 #[tokio::test]

@@ -21,6 +21,7 @@ pub(super) struct Target<'a> {
 
 pub(super) struct VerifiedBackup {
     pub reference: String,
+    pub created_at: i64,
 }
 
 #[async_trait]
@@ -51,11 +52,11 @@ impl PrivateCore {
 
 async fn bounded_reply(request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
     let mut reply = request.send().await.map_err(|_| Error::Uncertain)?;
-    if matches!(reply.status().as_u16(), 408 | 504) {
-        return Err(Error::Uncertain);
-    }
-    if !reply.status().is_success() {
-        return Err(Error::Http(reply.status().as_u16()));
+    match reply.status().as_u16() {
+        401 | 403 => return Err(Error::OperatorReview("the private core rejected the provisioning request")),
+        408 | 504 => return Err(Error::Uncertain),
+        _ if reply.status().is_success() => {}
+        status => return Err(Error::Http(status)),
     }
     let mut body = Vec::new();
     while let Some(chunk) = reply.chunk().await.map_err(|_| Error::Uncertain)? {
@@ -117,7 +118,7 @@ impl Core for PrivateCore {
         if backup.reference.trim().is_empty() || backup.reference.len() > 1024 || backup.created_at <= 0 {
             return Err(Error::OperatorReview("invalid core backup receipt"));
         }
-        Ok(VerifiedBackup { reference: backup.reference })
+        Ok(VerifiedBackup { reference: backup.reference, created_at: backup.created_at })
     }
 }
 

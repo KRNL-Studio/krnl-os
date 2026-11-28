@@ -47,7 +47,9 @@ async fn reads_identity_and_backup_receipt_over_the_private_connection() {
     let core = PrivateCore::new().unwrap();
     let target = Target { address, host: "solo.krnl.cloud" };
     assert_eq!(core.workspace_id(&target, TOKEN).await.unwrap(), WORKSPACE);
-    assert_eq!(core.first_verified_backup(&target, TOKEN).await.unwrap().reference, "workspaces/a/backups/first");
+    let backup = core.first_verified_backup(&target, TOKEN).await.unwrap();
+    assert_eq!(backup.reference, "workspaces/a/backups/first");
+    assert_eq!(backup.created_at, 12);
 }
 
 #[tokio::test]
@@ -61,18 +63,34 @@ async fn reports_the_id_the_core_holds_even_if_it_is_a_different_workspace() {
 }
 
 #[tokio::test]
-async fn maps_rejections_and_bounds_success_bodies() {
+async fn definite_auth_rejections_need_operator_review() {
     use axum::http::StatusCode;
 
     let address = listen(
         Router::new()
             .route(IDENTITY_PATH, get(|| async { StatusCode::UNAUTHORIZED }))
+            .route(BACKUP_PATH, post(|| async { StatusCode::FORBIDDEN })),
+    )
+    .await;
+    let target = Target { address, host: "solo.krnl.cloud" };
+    let core = PrivateCore::new().unwrap();
+    assert!(matches!(core.workspace_id(&target, TOKEN).await, Err(Error::OperatorReview(_))));
+    assert!(matches!(core.first_verified_backup(&target, TOKEN).await, Err(Error::OperatorReview(_))));
+}
+
+#[tokio::test]
+async fn maps_other_rejections_and_bounds_success_bodies() {
+    use axum::http::StatusCode;
+
+    let address = listen(
+        Router::new()
+            .route(IDENTITY_PATH, get(|| async { StatusCode::NOT_FOUND }))
             .route(BACKUP_PATH, post(|| async { "x".repeat(MAX_REPLY_BYTES + 1) })),
     )
     .await;
     let target = Target { address, host: "solo.krnl.cloud" };
     let core = PrivateCore::new().unwrap();
-    assert!(matches!(core.workspace_id(&target, TOKEN).await, Err(Error::Http(401))));
+    assert!(matches!(core.workspace_id(&target, TOKEN).await, Err(Error::Http(404))));
     assert!(matches!(core.first_verified_backup(&target, TOKEN).await, Err(Error::Uncertain)));
 }
 

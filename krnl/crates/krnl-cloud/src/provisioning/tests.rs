@@ -12,6 +12,7 @@ use crate::providers::Resource;
 const HOST: &str = "hello.krnlcloud.test";
 const OWNER: &str = "owner_account";
 const BACKUP: &str = "verified-first-backup";
+const BACKUP_CREATED_AT: i64 = 12;
 const RESOURCES: [Resource; 6] =
     [Resource::App, Resource::Flycast, Resource::Volume, Resource::Bucket, Resource::BucketToken, Resource::Machine];
 
@@ -45,7 +46,7 @@ impl Core for CoreDouble {
         if self.fail_backup {
             return Err(Error::OperatorReview("first backup verification failed"));
         }
-        Ok(VerifiedBackup { reference: BACKUP.into() })
+        Ok(VerifiedBackup { reference: BACKUP.into(), created_at: BACKUP_CREATED_AT })
     }
 }
 
@@ -208,6 +209,12 @@ async fn provisions_through_the_shared_queue_and_opens_only_after_verified_backu
     assert_eq!(f.status()["status"], "provisioning");
     f.run_to(Step::Open).await;
     assert_eq!(f.text("SELECT last_verified_backup FROM resources").as_deref(), Some(BACKUP));
+    assert_eq!(
+        f.sql(|conn| Ok(
+            conn.query_row("SELECT last_verified_backup_at FROM resources", [], |row| row.get::<_, i64>(0))?
+        )),
+        BACKUP_CREATED_AT
+    );
     assert!(f.route().is_none());
     assert!(f.tick().await);
     assert_eq!(f.route().as_deref(), Some("[fdaa:0:1::3]:80"));
@@ -220,6 +227,7 @@ async fn provisions_through_the_shared_queue_and_opens_only_after_verified_backu
     );
     let machine = f.cloud.machine_env();
     assert!(machine.get("KRNL_INIT").is_none());
+    assert_eq!(machine["KRNL_CLOUD_WORKSPACE_ID"], WORKSPACE.to_string());
     assert_eq!(machine["KRNL_WORKOS_AUDIENCE"], "test-client");
     assert_eq!(f.cloud.key_stages(), 2);
     assert!(!f.tick().await);
@@ -418,6 +426,7 @@ async fn suspension_cleans_up_the_first_boot_before_pausing_even_if_the_start_re
         }
         assert_eq!(f.cloud.machine_state(), "started");
         assert_eq!(f.cloud.machine_env()["KRNL_INIT"], "1");
+        assert_eq!(f.cloud.machine_env()["KRNL_CLOUD_WORKSPACE_ID"], WORKSPACE.to_string());
         f.sql(|conn| {
             conn.execute("UPDATE workspaces SET access_state = 'suspended'", [])?;
             Ok(())

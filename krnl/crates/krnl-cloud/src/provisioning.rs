@@ -427,7 +427,7 @@ fn finish(
                 "UPDATE resources SET provision_step = ?2,
                     fly_network = coalesce(?3, fly_network), r2_bucket_name = coalesce(?4, r2_bucket_name),
                     last_verified_backup = coalesce(?5, last_verified_backup),
-                    last_verified_backup_at = CASE WHEN ?5 IS NOT NULL THEN ?6 ELSE last_verified_backup_at END,
+                    last_verified_backup_at = coalesce(?6, last_verified_backup_at),
                     upstream_addr = ?7
                  WHERE workspace_id = ?1 AND provision_step = ?8 AND provision_generation = ?9
                    AND provision_review IS NULL AND (?7 IS NULL OR (
@@ -439,7 +439,8 @@ fn finish(
                 params![
                     workspace, next.name(), evidence.network, evidence.bucket,
                     evidence.backup.as_ref().map(|backup| &backup.reference),
-                    now, evidence.upstream, state.step.name(), lease.generation
+                    evidence.backup.as_ref().map(|backup| backup.created_at),
+                    evidence.upstream, state.step.name(), lease.generation
                 ],
             )?;
             if changed == 0 {

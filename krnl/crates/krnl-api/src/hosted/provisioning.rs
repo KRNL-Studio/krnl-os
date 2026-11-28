@@ -9,7 +9,10 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use krnl_store::{rusqlite::OptionalExtension, Store};
+use krnl_store::{
+    rusqlite::{Connection, OptionalExtension},
+    Store,
+};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -18,33 +21,83 @@ use crate::{backup, json_answer, no_route, App};
 pub const HOST: &str = "provisioning.krnl.internal";
 pub const IDENTITY_PATH: &str = "/api/admin/workspace-identity";
 pub const BACKUP_PATH: &str = "/api/admin/first-verified-backup";
+pub const WORKSPACE_ID_ENV: &str = "KRNL_CLOUD_WORKSPACE_ID";
 
 #[cfg(test)]
 mod tests;
 
-/// The worker configures KRNL_S3_PREFIX as workspaces/<UUID> on both starts. Record the
-/// ID only on a fresh init. An existing database must already vouch for that ID.
-pub fn bind_workspace(store: &Store, prefix: Option<&str>, initialise: bool) -> Result<Option<Uuid>> {
-    let Some(id) = prefix.and_then(|p| p.strip_prefix("workspaces/")).and_then(|id| Uuid::parse_str(id).ok()) else {
-        return Ok(None);
-    };
-    ensure!(!id.is_nil() && prefix == Some(&format!("workspaces/{id}")), "invalid cloud workspace prefix");
-    if initialise {
+pub fn parse_workspace_id(value: &str) -> Result<Uuid> {
+    Uuid::parse_str(value)
+        .ok()
+        .filter(|id| id.to_string() == value)
+        .with_context(|| format!("{WORKSPACE_ID_ENV} must be a canonical lowercase hyphenated UUID"))
+}
+
+fn stored_workspace_id(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT value FROM meta WHERE key = 'cloud_workspace_id'", [], |row| row.get(0)).optional()?)
+}
+
+/// Check the binding before serving an existing workspace or installing a restored copy.
+pub(crate) fn check_workspace(conn: &Connection, configured: Option<Uuid>) -> Result<()> {
+    match (configured, stored_workspace_id(conn)?) {
+        (None, None) => Ok(()),
+        (None, Some(_)) => {
+            anyhow::bail!("the database is bound to a cloud workspace but {WORKSPACE_ID_ENV} is missing")
+        }
+        (Some(_), None) => anyhow::bail!("the database has no persisted cloud workspace ID"),
+        (Some(id), Some(stored)) => {
+            ensure!(stored == id.to_string(), "the configured cloud workspace ID differs from the database");
+            Ok(())
+        }
+    }
+}
+
+// A first boot may have created the schema and its local bookkeeping before it stopped.
+// Check ordinary tables too, including rows outside the main document tables and deleted row history.
+fn is_uninitialised(conn: &Connection) -> Result<bool> {
+    let only_boot_state = conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM meta WHERE key NOT IN
+            ('device', 'hosted_single_writer_confirmed', 'hosted_compact_journal'))
+         AND NOT EXISTS (SELECT 1 FROM storageCeilingGeneration WHERE generation <> 0)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !only_boot_state {
+        return Ok(false);
+    }
+    let mut tables = conn.prepare(
+        "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table'
+         AND name NOT IN ('sqlite_schema', 'meta', 'migrations', 'productSealingKey', 'storageCeilingGeneration')",
+    )?;
+    let mut rows = tables.query([])?;
+    while let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        let table = table.replace('"', "\"\"");
+        let has_data: bool =
+            conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM main.\"{table}\")"), [], |row| row.get(0))?;
+        if has_data {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Bind an empty database on init, or check the existing binding on every hosted start.
+pub fn bind_workspace(store: &Store, configured: Option<Uuid>, initialise: bool) -> Result<()> {
+    if let Some(id) = configured.filter(|_| initialise) {
         store.write(|w| {
-            w.conn().execute("INSERT INTO meta VALUES ('cloud_workspace_id', ?1)", [id.to_string()])?;
+            let conn = w.conn();
+            if stored_workspace_id(conn)?.is_some() {
+                return check_workspace(conn, configured);
+            }
+            ensure!(is_uninitialised(conn)?, "refusing to bind a cloud workspace ID to a database with existing data");
+            conn.execute("INSERT INTO meta VALUES ('cloud_workspace_id', ?1)", [id.to_string()])?;
             Ok(())
         })?;
+    } else {
+        store.read(|r| check_workspace(r.conn(), configured))?;
     }
-    let persisted: String = store
-        .read(|r| {
-            Ok(r.conn()
-                .query_row("SELECT value FROM meta WHERE key = 'cloud_workspace_id'", [], |row| row.get(0))
-                .optional()?)
-        })?
-        .context("the database has no persisted cloud workspace ID")?;
-    let persisted = Uuid::parse_str(&persisted).context("invalid persisted cloud workspace ID")?;
-    ensure!(id == persisted, "the configured cloud workspace ID differs from the database");
-    Ok(Some(persisted))
+    Ok(())
 }
 
 pub(crate) fn router(app: Arc<App>, public: Router) -> Router {

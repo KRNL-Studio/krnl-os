@@ -37,9 +37,12 @@ use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use krnl_store::rusqlite::{Connection, OpenFlags, OptionalExtension};
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
+use crate::hosted::provisioning;
 use crate::snapshot;
 use crate::storage_s3::{self, S3Client};
 use crate::App;
@@ -358,32 +361,55 @@ pub(crate) struct FirstBackup {
 const FIRST_PENDING: &str = "cloud_first_backup_pending";
 const FIRST_VERIFIED: &str = "cloud_first_backup_verified";
 
-fn first_backup_meta(app: &App, name: &str) -> Result<Option<String>> {
-    app.store.read(|r| {
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+struct ReceiptScope {
+    key_fingerprint: String,
+    bucket: String,
+    prefix: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Receipt {
+    scope: ReceiptScope,
+    reference: String,
+}
+
+fn first_backup_meta(app: &App, name: &str, scope: &ReceiptScope) -> Result<Option<String>> {
+    let value: Option<String> = app.store.read(|r| {
         Ok(r.conn().query_row("SELECT value FROM meta WHERE key = ?1", [name], |row| row.get(0)).optional()?)
-    })
+    })?;
+    // Receipts from before scoping also need a new verified backup.
+    Ok(value
+        .and_then(|value| serde_json::from_str::<Receipt>(&value).ok())
+        .filter(|receipt| &receipt.scope == scope)
+        .map(|receipt| receipt.reference))
 }
 
 /// The first verified backup and its durable receipt. The lock lives on the blocking thread,
 /// so a disconnected caller cannot leave a second request running against the same workspace.
 pub(crate) fn first_verified(app: &App) -> Result<FirstBackup> {
     let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
+    let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
+    let scope = ReceiptScope {
+        key_fingerprint: hex::encode(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), b"krnl-first-backup-v1")),
+        bucket: client.config.bucket.clone(),
+        prefix: client.config.prefix.clone(),
+    };
     let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
     let receipt = |reference: String| {
         let created_at = jiff::Timestamp::from_millisecond(created_ms(client, &reference)?)?.as_second();
         Ok(FirstBackup { reference, created_at })
     };
-    if let Some(object) = first_backup_meta(app, FIRST_VERIFIED)? {
+    if let Some(object) = first_backup_meta(app, FIRST_VERIFIED, &scope)? {
         return receipt(object);
     }
 
     ensure!(!app.read_only(), "the core is fenced");
-    let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
     let config = app.backups.get().context("the first backup needs hosted backups enabled")?;
     app.backup_gc.began(jiff::Timestamp::now().as_millisecond());
     let _running = RunningBackup(&app.backup_gc);
     let db = app.store.path();
-    let recovered = if let Some(object) = first_backup_meta(app, FIRST_PENDING)? {
+    let recovered = if let Some(object) = first_backup_meta(app, FIRST_PENDING, &scope)? {
         let pending = receipt(object)?;
         if let Some(info) = find_marker(client, &pending.reference)? {
             // The previous core wrote the marker but stopped before it recorded the receipt.
@@ -409,7 +435,7 @@ pub(crate) fn first_verified(app: &App) -> Result<FirstBackup> {
         None => {
             let now = snapshot_time(app)?;
             let object = new_object(client, now)?;
-            record_first_backup(app, FIRST_PENDING, &object)?;
+            record_first_backup(app, FIRST_PENDING, &object, &scope)?;
             let info = write_backup(db, &key, client, config, now, object, true)?;
             with_retry("reading the first backup's marker", config.attempts, config.backoff, || {
                 ensure!(read_marker(client, &info.object)? == info, "the first backup's marker differs");
@@ -418,20 +444,27 @@ pub(crate) fn first_verified(app: &App) -> Result<FirstBackup> {
             receipt(info.object)?
         }
     };
-    record_first_backup(app, FIRST_VERIFIED, &done.reference)?;
+    record_first_backup(app, FIRST_VERIFIED, &done.reference, &scope)?;
     Ok(done)
 }
 
-fn record_first_backup(app: &App, name: &str, object: &str) -> Result<()> {
+fn record_first_backup(app: &App, name: &str, object: &str, scope: &ReceiptScope) -> Result<()> {
+    let receipt = serde_json::to_string(&Receipt { scope: scope.clone(), reference: object.to_owned() })?;
     let _permit = app.shutdown.write_permit().context("the core is stopping")?;
     ensure!(!app.read_only(), "the core is fenced");
     app.store.write(|w| {
-        w.conn().execute("INSERT OR REPLACE INTO meta VALUES (?1, ?2)", (name, object))?;
+        w.conn().execute("INSERT OR REPLACE INTO meta VALUES (?1, ?2)", (name, receipt))?;
         if name == FIRST_VERIFIED {
             w.conn().execute("DELETE FROM meta WHERE key = ?1", [FIRST_PENDING])?;
         }
         Ok(())
     })
+}
+
+/// A portable snapshot leaves its hosted backup receipts behind.
+pub(crate) fn clear_first_backup_receipts(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key IN (?1, ?2)", [FIRST_PENDING, FIRST_VERIFIED])?;
+    Ok(())
 }
 
 /// The time a backup is named for, read under the store's writer lock, before its read transaction begins.
@@ -775,7 +808,7 @@ pub fn restore_latest(client: &S3Client, db: &Path, key: &[u8; 32], force: bool)
 /// documentation). A database with data there is replaced only with `force`, and kept beside it.
 pub fn restore(client: &S3Client, db: &Path, key: &[u8; 32], options: &RestoreOptions) -> Result<BackupInfo> {
     let (db, lock) = snapshot::lock_destination(db)?;
-    restore_inner(client, lock, &db, key, options, false).map(|(info, _store)| info)
+    restore_inner(client, lock, &db, key, options, false, None).map(|(info, _store)| info)
 }
 
 /// Restore for serving. The open store keeps the lock and backfills after the listener binds.
@@ -786,8 +819,9 @@ pub fn restore_locked(
     key: &[u8; 32],
     options: &RestoreOptions,
     hosted: bool,
+    cloud_id: Option<Uuid>,
 ) -> Result<(BackupInfo, krnl_store::Store)> {
-    restore_inner(client, lock, db, key, options, hosted)
+    restore_inner(client, lock, db, key, options, hosted, cloud_id)
 }
 
 fn restore_inner(
@@ -796,7 +830,8 @@ fn restore_inner(
     db: &Path,
     key: &[u8; 32],
     options: &RestoreOptions,
-    defer_backfill: bool,
+    hosted: bool,
+    cloud_id: Option<Uuid>,
 ) -> Result<(BackupInfo, krnl_store::Store)> {
     let resolved = lock.path().to_owned();
     ensure!(krnl_keys::real_path(db)? == resolved, "the database path does not match its lock");
@@ -835,17 +870,23 @@ fn restore_inner(
     for object in &candidates {
         let restored = (|| {
             let (info, staged) = fetch_database(client, object, db, key, options.max_bytes, replaced)?;
-            snapshot::prepare_backup(&staged.0, key, client, defer_backfill)?;
+            snapshot::prepare_backup(&staged.0, key, client, hosted)?;
             Ok::<_, anyhow::Error>((info, staged))
         })();
-        // Installation errors stop here. The installer has already handled rollback.
+        // Identity drift and installation errors stop the restore.
         let outcome = match restored {
-            Ok((info, staged)) => Ok((info, snapshot::install(db, &staged.0, key, has_data)?)),
+            Ok((info, staged)) => {
+                if hosted {
+                    let conn = snapshot::open_keyed(&staged.0, key, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    provisioning::check_workspace(&conn, cloud_id)?;
+                }
+                Ok((info, snapshot::install(db, &staged.0, key, has_data)?))
+            }
             Err(e) => Err(e),
         };
         match outcome {
             Ok((info, installed)) => {
-                let store = match installed.open(lock, key, defer_backfill) {
+                let store = match installed.open(lock, key, hosted) {
                     Ok(store) => store,
                     Err((lock, e)) => {
                         installed.roll_back();

@@ -1156,6 +1156,9 @@ fn prepare(
             Store::open(staged, key)
         }
         .context("the snapshot does not open as a workspace")?;
+        if matches!(pointers, Pointers::None) {
+            store.write(|w| crate::backup::clear_first_backup_receipts(w.conn()))?;
+        }
         let rebound = rebind.map(|r| rebind_owner(&store, r)).transpose()?;
         drop(store);
         rebound
