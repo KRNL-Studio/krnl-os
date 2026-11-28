@@ -758,16 +758,17 @@ jobs:
         with:
           path: ${{ runner.temp }}/update-test
           digest: ${{ env.UPDATE_FIXTURE_DIGEST }}
+      # Install zstd before the PR cache restore so it matches the 22.04 build's cache version.
+      - name: Install what the test runs the app in, and FUSE for the AppImage
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64 zstd
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: github.event_name == 'pull_request'
         with:
           path: ${{ runner.temp }}/update-test
           key: release-pr-update-test-${{ github.run_id }}-${{ env.UPDATE_CACHE_ATTEMPT }}
           fail-on-cache-miss: true
-      - name: Install what the test runs the app in, and FUSE for the AppImage
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64
       - name: Update test
         run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
 
