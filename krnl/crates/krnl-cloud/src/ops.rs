@@ -3,16 +3,19 @@
 mod backup;
 mod metrics;
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{bail, Context, Result};
-use axum::extract::{Request, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use krnl_store::rusqlite::params;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -42,6 +45,7 @@ pub(crate) struct Operations {
     http: metrics::HttpCounters,
     backup_configured: bool,
     latest_backup: Arc<AtomicI64>,
+    telemetry: Arc<RwLock<HashMap<String, metrics::WorkspaceTelemetry>>>,
 }
 
 impl Operations {
@@ -51,6 +55,7 @@ impl Operations {
             config,
             http: metrics::HttpCounters::default(),
             latest_backup: Arc::default(),
+            telemetry: Arc::default(),
         }
     }
 
@@ -71,20 +76,79 @@ fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token.as_bytes())
 }
 
+fn require_operator(config: &Config, headers: &HeaderMap) -> HttpResult<()> {
+    let Some(expected) = config.token_hash else { return Err(StatusCode::NOT_FOUND) };
+    let provided: [u8; 32] = Sha256::digest(bearer(headers).unwrap_or_default()).into();
+    if !bool::from(expected.ct_eq(&provided)) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
 pub(crate) async fn status(
     State(state): State<Arc<Dashboard>>,
     headers: HeaderMap,
 ) -> HttpResult<Json<metrics::Snapshot>> {
-    let Some(expected) = state.ops.config.token_hash else { return Err(StatusCode::NOT_FOUND) };
-    let provided: [u8; 32] = Sha256::digest(bearer(&headers).unwrap_or_default()).into();
-    if !bool::from(expected.ct_eq(&provided)) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    require_operator(&state.ops.config, &headers)?;
     let http = Some(state.ops.http.read());
     let latest = state.ops.latest_backup.load(Ordering::Relaxed);
     let backup_configured = state.ops.backup_configured;
-    let snapshot = state.db.run(move |conn| metrics::snapshot(conn, now(), http, backup_configured, latest)).await;
+    let telemetry = state.ops.telemetry.clone();
+    let snapshot = state
+        .db
+        .run(move |conn| {
+            let telemetry = telemetry.read().map_err(|_| anyhow::anyhow!("workspace telemetry lock failed"))?;
+            metrics::snapshot(conn, now(), http, backup_configured, latest, &telemetry)
+        })
+        .await;
     db_result(snapshot).map(Json)
+}
+
+#[derive(Deserialize)]
+struct TelemetryReport {
+    last_verified_backup_at: Option<i64>,
+    #[serde(flatten)]
+    live: metrics::WorkspaceTelemetry,
+}
+
+pub(crate) async fn record_telemetry(
+    State(state): State<Arc<Dashboard>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> HttpResult<StatusCode> {
+    require_operator(&state.ops.config, request.headers())?;
+    let Json(mut report) =
+        Json::<TelemetryReport>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if report.live.volume_used_pct.is_some_and(|pct| !(0.0..=100.0).contains(&pct)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    report.live.observed_at = Some(report.live.observed_at.unwrap_or_else(now));
+    let telemetry = state.ops.telemetry.clone();
+    let recorded = state
+        .db
+        .run(move |conn| {
+            let exists: bool =
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1)", [&id], |row| row.get(0))?;
+            if !exists {
+                return Ok(StatusCode::NOT_FOUND);
+            }
+            if let Some(at) = report.last_verified_backup_at {
+                // Provisioning owns creation of the resources row and its initial checkpoint.
+                let changed = conn.execute(
+                    "UPDATE resources SET last_verified_backup_at = max(coalesce(last_verified_backup_at, ?2), ?2)
+                      WHERE workspace_id = ?1",
+                    params![id, at],
+                )?;
+                if changed == 0 {
+                    return Ok(StatusCode::CONFLICT);
+                }
+            }
+            let mut telemetry = telemetry.write().map_err(|_| anyhow::anyhow!("workspace telemetry lock failed"))?;
+            telemetry.entry(id).or_default().record(report.live);
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await;
+    db_result(recorded)
 }
 
 // This layer encloses the host gateway so operator paths stop before the tenant proxy.
@@ -147,6 +211,7 @@ pub async fn run_ops_command(command: &str, args: &[String], mut output: impl Wr
                     None,
                     bucket.is_some(),
                     latest.map_or(0, |manifest| manifest.created_at),
+                    &HashMap::new(),
                 )
             })
             .await??

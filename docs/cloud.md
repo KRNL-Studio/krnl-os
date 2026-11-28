@@ -261,20 +261,30 @@ Set `KRNL_CLOUD_OPERATOR_TOKEN` to a random bearer token from VaultOS. Send it i
 returns 404 with the token unconfigured and 401 for missing or invalid credentials.
 The gateway blocks the operator namespace on tenant hosts. Responses use `no-store`.
 
+Send workspace telemetry as JSON to `POST /api/operator/workspaces/{id}/telemetry`
+on the same host with the same bearer token. Reports can include
+`last_verified_backup_at`, `writer_active`, `volume_used_pct`, `cpu_seconds`,
+`r2_bytes` and `observed_at`. Successful reports return 204. The control database
+keeps the newest verified backup timestamp. Live fields are held in memory and
+reset on restart. The server uses receipt time when `observed_at` is omitted.
+A backup receipt for a workspace whose provisioning resources have yet to be
+created returns 409.
+
 The snapshot reads the control database and process counters. It makes no tenant
 requests. It reports each workspace's access, billing and observed states, image
 digest, backup and pending job ages, and review status. Usage fields are null until
 recorded. Fleet totals include active entitlements, current provisioning jobs,
 suspended entitlements and workspaces needing review. HTTP counts cover 4xx and 5xx
 responses and tenant 502, 503 and 504 responses. They reset on process restart.
-The oldest unhandled payment job uses receipt or checkout age where available, and the
-scheduled due time otherwise. Reconciliation lag is the age of the oldest due
-subscription reconciliation. Ages and Unix timestamps are in seconds.
+Healthy checkout polls age from their scheduled due time. Failed checkout polls
+and pending webhooks age from the checkout or receipt time. Subscription
+reconciliations age from the original due time, including during retry backoff.
+Ages and Unix timestamps are in seconds.
 
 | Alert | Condition |
 | --- | --- |
-| `payment_job_lag` | An unhandled billing job is more than five minutes old. |
-| `stale_verified_backup` | An active writer recorded as ready or running has gone more than two hours without a verified backup. With no recorded receipt, age is measured from workspace creation. |
+| `payment_job_lag` | A healthy checkout poll is at least five minutes overdue, or other pending billing work is more than five minutes old. |
+| `stale_verified_backup` | An active workspace with an active writer has gone more than two hours without a verified backup. In the absence of a writer report, ready and running workspaces are treated as active writers. With no recorded receipt, age is measured from workspace creation. |
 | `volume_high` | Recorded volume usage exceeds 80%. |
 | `operator_review_required` | The workspace has a provisioning review or an open billing review. |
 | `control_db_backup_stale` | Operations backup is configured and the newest verified control backup is more than 30 minutes old or missing. |
@@ -298,8 +308,10 @@ VaultOS. The same key is needed to open a backup.
 
 The worker snapshots the encrypted database at startup and every 15 minutes. It
 reads back and checks the SHA-256 before publishing the `.verified.json` marker
-beside `<prefix>/control-db/<timestamp>-<sha256>.sqlite`. It keeps the 96 newest
-verified snapshots. Use a bucket lifecycle rule to abort abandoned multipart uploads.
+beside `<prefix>/control-db/<timestamp>-<sha256>.sqlite`. It keeps the snapshot it
+just published and up to 95 other verified snapshots, ordered by timestamp. It
+also prunes unmarked snapshots last modified more than an hour ago. Use a bucket
+lifecycle rule to abort abandoned multipart uploads.
 If you expire objects under this prefix, allow for the required recovery window.
 
 ```sh

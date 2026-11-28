@@ -13,7 +13,12 @@ use sha2::{Digest, Sha256};
 
 const BUCKET: &str = "ops-fixture";
 const DIRECTORY: &str = "/ops-fixture/site/control-db/";
-type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+#[derive(Default)]
+struct Store {
+    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    modified: Mutex<BTreeMap<String, jiff::Timestamp>>,
+    fail_delete: Mutex<Option<String>>,
+}
 
 fn cloud(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_krnl-cloud"));
@@ -66,19 +71,24 @@ fn partial_operations_bucket_configuration_fails_before_opening_the_database() {
     assert!(!dir.path().join("live.sqlite").exists());
 }
 
-async fn fake_s3(State(objects): State<Objects>, req: Request) -> Response {
+async fn fake_s3(State(store): State<Arc<Store>>, req: Request) -> Response {
     let path = req.uri().path().to_owned();
     assert!(req.headers()[header::AUTHORIZATION].to_str().unwrap().starts_with("AWS4-HMAC-SHA256"));
     if req.method() == Method::GET && path == format!("/{BUCKET}") {
         let query = req.uri().query().unwrap();
         assert!(query.contains("list-type=2"));
         assert!(query.contains("prefix=site%2Fcontrol-db%2F"));
-        let objects = objects.lock().unwrap();
+        let objects = store.objects.lock().unwrap();
+        let modified = store.modified.lock().unwrap();
         let entries = objects
             .iter()
             .map(|(path, bytes)| {
                 let key = path.strip_prefix(&format!("/{BUCKET}/")).unwrap();
-                format!("<Contents><Key>{key}</Key><Size>{}</Size></Contents>", bytes.len())
+                let modified = modified.get(path).copied().unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+                format!(
+                    "<Contents><Key>{key}</Key><Size>{}</Size><LastModified>{modified}</LastModified></Contents>",
+                    bytes.len()
+                )
             })
             .collect::<String>();
         return format!("<ListBucketResult>{entries}<IsTruncated>false</IsTruncated></ListBucketResult>")
@@ -90,12 +100,15 @@ async fn fake_s3(State(objects): State<Objects>, req: Request) -> Response {
         let digest = req.headers()["x-amz-content-sha256"].clone();
         let bytes = to_bytes(req.into_body(), 16 * 1024 * 1024).await.unwrap();
         assert_eq!(digest, hex::encode(Sha256::digest(&bytes)));
-        objects.lock().unwrap().insert(path, bytes.to_vec());
+        store.objects.lock().unwrap().insert(path, bytes.to_vec());
         return StatusCode::OK.into_response();
     }
 
-    let mut objects = objects.lock().unwrap();
+    let mut objects = store.objects.lock().unwrap();
     if req.method() == Method::DELETE {
+        if store.fail_delete.lock().unwrap().as_ref() == Some(&path) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         objects.remove(&path);
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -140,10 +153,11 @@ async fn commands_verify_encrypted_backup_bytes_and_restore_in_isolation() {
     .unwrap();
     assert!(source.with_extension("sqlite-wal").exists());
 
-    let objects = Objects::default();
+    let store = Arc::new(Store::default());
+    let objects = &store.objects;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let state = objects.clone();
+    let state = store.clone();
     let server = tokio::spawn(async move {
         axum::serve(listener, Router::new().fallback(fake_s3).with_state(state)).await.unwrap();
     });
@@ -203,6 +217,53 @@ async fn commands_verify_encrypted_backup_bytes_and_restore_in_isolation() {
 
     objects.lock().unwrap().get_mut(&key).unwrap()[128] ^= 1;
     assert!(error(run(&["ops-restore-drill"])).contains("SHA-256 mismatch"));
+
+    // Roll the backup clock back relative to all 96 verified markers.
+    let later = backup["created_at"].as_i64().unwrap() + 86_400;
+    let expired = format!("{DIRECTORY}{later}-{}.sqlite", "a".repeat(64));
+    let expired_marker = format!("{expired}.verified.json");
+    let old_orphan = format!("{DIRECTORY}19-{}.sqlite", "b".repeat(64));
+    let in_flight = format!("{DIRECTORY}20-{}.sqlite", "b".repeat(64));
+    store
+        .modified
+        .lock()
+        .unwrap()
+        .insert(in_flight.clone(), jiff::Timestamp::from_second(backup["created_at"].as_i64().unwrap()).unwrap());
+    {
+        let mut objects = objects.lock().unwrap();
+        objects.clear();
+        for timestamp in later..later + 96 {
+            let key = format!("{DIRECTORY}{timestamp}-{}.sqlite", "a".repeat(64));
+            objects.insert(format!("{key}.verified.json"), vec![]);
+            objects.insert(key, vec![]);
+        }
+        objects.insert(old_orphan.clone(), vec![]);
+        objects.insert(in_flight.clone(), vec![]);
+    }
+    *store.fail_delete.lock().unwrap() = Some(expired.clone());
+    let rollback = json(&["ops-backup-control"]);
+    let current = format!("{DIRECTORY}{}", rollback["object"].as_str().unwrap());
+    {
+        let objects = objects.lock().unwrap();
+        assert!(objects.contains_key(&current));
+        assert!(objects.contains_key(&format!("{current}.verified.json")));
+        assert!(!objects.contains_key(&old_orphan));
+        assert!(objects.contains_key(&in_flight));
+        assert!(objects.contains_key(&expired));
+        assert!(objects.contains_key(&expired_marker));
+    }
+    *store.fail_delete.lock().unwrap() = None;
+    let next = json(&["ops-backup-control"]);
+    let current = format!("{DIRECTORY}{}", next["object"].as_str().unwrap());
+    {
+        let objects = objects.lock().unwrap();
+        assert!(objects.contains_key(&current));
+        assert!(objects.contains_key(&format!("{current}.verified.json")));
+        assert!(objects.contains_key(&in_flight));
+        assert!(!objects.contains_key(&expired));
+        assert!(!objects.contains_key(&expired_marker));
+        assert_eq!(objects.len(), 193);
+    }
     assert!(std::fs::read_dir(dir.path())
         .unwrap()
         .all(|entry| { !entry.unwrap().file_name().to_string_lossy().starts_with("krnl-cloud-ops-") }));

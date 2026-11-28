@@ -1,9 +1,33 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use anyhow::Result;
 use axum::http::StatusCode;
 use krnl_store::rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use crate::billing::queue::SUBSCRIPTION_PENDING_SINCE;
+
+#[derive(Default, Deserialize)]
+pub(super) struct WorkspaceTelemetry {
+    pub writer_active: Option<bool>,
+    pub volume_used_pct: Option<f64>,
+    pub cpu_seconds: Option<f64>,
+    pub r2_bytes: Option<u64>,
+    pub observed_at: Option<i64>,
+}
+
+impl WorkspaceTelemetry {
+    pub(super) fn record(&mut self, report: Self) {
+        if report.observed_at >= self.observed_at {
+            self.writer_active = report.writer_active.or(self.writer_active);
+            self.volume_used_pct = report.volume_used_pct.or(self.volume_used_pct);
+            self.cpu_seconds = report.cpu_seconds.or(self.cpu_seconds);
+            self.r2_bytes = report.r2_bytes.or(self.r2_bytes);
+            self.observed_at = report.observed_at;
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct HttpCounters {
@@ -59,6 +83,8 @@ pub(super) struct Workspace {
     cpu_seconds: Option<f64>,
     r2_bytes: Option<u64>,
     volume_used_pct: Option<f64>,
+    writer_active: bool,
+    observed_at: Option<i64>,
     #[serde(skip)]
     active: bool,
     #[serde(skip)]
@@ -96,18 +122,25 @@ pub(crate) struct Snapshot {
     alerts: Vec<Alert>,
 }
 
-// Webhook and checkout ages survive queue retries. The other jobs only record their next due time.
-const JOB_AGES: &str = "
+// Healthy checkout polls age from their next due time. Failed polls and
+// webhooks use the original checkout or receipt time across retries.
+fn job_ages() -> String {
+    format!("
     WITH pending AS (
-        SELECT j.action, j.workspace_id,
-               coalesce(i.received_at, c.created_at, j.run_after) AS pending_since,
-               j.run_after
+        SELECT j.action, j.workspace_id, j.attempts,
+               CASE
+                   WHEN j.action = 'subscription' THEN {SUBSCRIPTION_PENDING_SINCE}
+                   WHEN j.action = 'checkout' AND j.attempts > 0 THEN min(coalesce(c.created_at, j.run_after), j.run_after)
+                   ELSE coalesce(i.received_at, j.run_after)
+               END AS pending_since
           FROM jobs j
           LEFT JOIN webhook_inbox i ON j.action = 'webhook'
                AND i.environment = j.environment AND i.delivery_id = j.reference
           LEFT JOIN checkout_attempts c ON j.action = 'checkout'
                AND c.environment = j.environment AND c.id = j.reference
-    )";
+         WHERE j.run_after <= ?1 OR (j.action <> 'provision' AND j.attempts > 0)
+    )")
+}
 
 fn elapsed(now: i64, since: i64) -> i64 {
     now.saturating_sub(since).max(0)
@@ -119,31 +152,24 @@ pub(super) fn snapshot(
     http: Option<HttpMetrics>,
     backup_configured: bool,
     latest: i64,
+    telemetry: &HashMap<String, WorkspaceTelemetry>,
 ) -> Result<Snapshot> {
     let tx = conn.unchecked_transaction()?;
-    let resource_columns = tx
-        .prepare("PRAGMA table_info(resources)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let usage = |name| {
-        if resource_columns.iter().any(|column| column == name) {
-            format!("r.{name}")
-        } else {
-            "NULL".to_owned()
-        }
-    };
-    let (payment_since, reconcile_since): (Option<i64>, Option<i64>) = tx.query_row(
+    let job_ages = job_ages();
+    let (payment_since, reconcile_since, payment_job_lag): (Option<i64>, Option<i64>, bool) = tx.query_row(
         &format!(
-            "{JOB_AGES} SELECT min(pending_since),
-                min(CASE WHEN action = 'subscription' AND run_after <= ?1 THEN run_after END)
+            "{job_ages} SELECT min(pending_since),
+                min(CASE WHEN action = 'subscription' THEN pending_since END),
+                coalesce(max(pending_since < ?1 - 300 OR
+                    (action = 'checkout' AND attempts = 0 AND pending_since = ?1 - 300)), 0)
              FROM pending WHERE action <> 'provision' AND pending_since <= ?1"
         ),
         [now],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let workspaces = tx
         .prepare(&format!(
-            "{JOB_AGES}
+            "{job_ages}
             SELECT w.id, w.slug, w.plan, w.access_state, w.billing_state, w.observed_state,
                    r.installed_image_digest, r.last_verified_backup_at,
                    p.oldest,
@@ -151,7 +177,6 @@ pub(super) fn snapshot(
                        SELECT 1 FROM checkout_attempts c JOIN billing_review b ON b.attempt_id = c.id
                         WHERE c.workspace_id = w.id AND b.environment = c.environment
                    ),
-                   {cpu}, {bytes}, {volume},
                    w.access_state = 'active' AND (w.billing_access_until IS NULL OR w.billing_access_until > ?1),
                    EXISTS (SELECT 1 FROM jobs j WHERE j.workspace_id = w.id AND j.action = 'provision'
                        AND j.generation = w.generation),
@@ -164,32 +189,37 @@ pub(super) fn snapshot(
                   SELECT workspace_id, min(pending_since) AS oldest FROM pending
                     WHERE workspace_id IS NOT NULL AND pending_since <= ?1 GROUP BY workspace_id
               ) p ON p.workspace_id = w.id
-             ORDER BY w.id",
-            cpu = usage("cpu_seconds"),
-            bytes = usage("r2_bytes"),
-            volume = usage("volume_used_pct"),
+             ORDER BY w.id"
         ))?
         .query_map([now], |row| {
+            let workspace_id: String = row.get(0)?;
+            let observed_state: String = row.get(5)?;
+            let telemetry = telemetry.get(&workspace_id);
+            let writer_active = telemetry
+                .and_then(|report| report.writer_active)
+                .unwrap_or(matches!(observed_state.as_str(), "ready" | "running"));
             let last_verified_backup_at = row.get(7)?;
             Ok(Workspace {
-                workspace_id: row.get(0)?,
+                workspace_id,
                 slug: row.get(1)?,
                 plan: row.get(2)?,
                 access_state: row.get(3)?,
                 billing_state: row.get(4)?,
-                observed_state: row.get(5)?,
+                observed_state,
                 image_digest: row.get(6)?,
                 last_verified_backup_at,
                 backup_age_secs: last_verified_backup_at.map(|at| elapsed(now, at)),
                 oldest_pending_job_age_secs: row.get::<_, Option<i64>>(8)?.map(|at| elapsed(now, at)),
                 needs_review: row.get(9)?,
-                cpu_seconds: row.get(10)?,
-                r2_bytes: row.get(11)?,
-                volume_used_pct: row.get(12)?,
-                active: row.get(13)?,
-                provisioning: row.get(14)?,
-                suspended: row.get(15)?,
-                writer_age_secs: elapsed(now, row.get(16)?),
+                cpu_seconds: telemetry.and_then(|report| report.cpu_seconds),
+                r2_bytes: telemetry.and_then(|report| report.r2_bytes),
+                volume_used_pct: telemetry.and_then(|report| report.volume_used_pct),
+                writer_active,
+                observed_at: telemetry.and_then(|report| report.observed_at),
+                active: row.get(10)?,
+                provisioning: row.get(11)?,
+                suspended: row.get(12)?,
+                writer_age_secs: elapsed(now, row.get(13)?),
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -205,13 +235,13 @@ pub(super) fn snapshot(
         control_db_backup_configured: backup_configured,
         control_db_last_backup_at: (latest > 0).then_some(latest),
     };
-    let alerts = evaluate(&fleet, &workspaces, now);
+    let alerts = evaluate(&fleet, &workspaces, now, payment_job_lag);
     Ok(Snapshot { generated_at: now, fleet, workspaces, alerts })
 }
 
-fn evaluate(fleet: &Fleet, workspaces: &[Workspace], now: i64) -> Vec<Alert> {
+fn evaluate(fleet: &Fleet, workspaces: &[Workspace], now: i64, payment_job_lag: bool) -> Vec<Alert> {
     let mut alerts = Vec::new();
-    if fleet.oldest_unhandled_payment_job_age_secs.is_some_and(|age| age > 300) {
+    if payment_job_lag {
         alerts.push(Alert { code: "payment_job_lag", workspace_id: None });
     }
     if fleet.control_db_backup_configured && fleet.control_db_last_backup_at.is_none_or(|at| elapsed(now, at) > 1800) {
@@ -220,7 +250,7 @@ fn evaluate(fleet: &Fleet, workspaces: &[Workspace], now: i64) -> Vec<Alert> {
     for workspace in workspaces {
         let mut alert = |code| alerts.push(Alert { code, workspace_id: Some(workspace.workspace_id.clone()) });
         if workspace.active
-            && matches!(workspace.observed_state.as_str(), "ready" | "running")
+            && workspace.writer_active
             && workspace.backup_age_secs.unwrap_or(workspace.writer_age_secs) > 7200
         {
             alert("stale_verified_backup");

@@ -1,4 +1,5 @@
-use std::fs::{self, DirBuilder, File};
+use std::collections::HashSet;
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -6,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use krnl_api::storage_s3::{S3Client, S3Config};
+use krnl_api::storage_s3::{Listed, S3Client, S3Config};
 use krnl_store::rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,7 @@ const PREFIX: &str = "KRNL_CLOUD_OPS_S3_PREFIX";
 const INTERVAL: &str = "KRNL_CLOUD_OPS_BACKUP_INTERVAL_SECS";
 const DEFAULT_INTERVAL: u64 = 900;
 const RETAIN: usize = 96;
+const ORPHAN_GRACE_SECS: i64 = 3600;
 const DIRECTORY: &str = "control-db";
 const MARKER_SUFFIX: &str = ".verified.json";
 const PART_SIZE: u64 = 16 * 1024 * 1024;
@@ -153,25 +155,31 @@ impl Bucket {
         format!("{}/{name}", self.directory())
     }
 
-    fn markers(&self) -> Result<Vec<(i64, String)>> {
-        let prefix = format!("{}/", self.directory());
-        let mut markers: Vec<_> = self
-            .client
-            .list(&prefix)
-            .map_err(|_| anyhow::anyhow!("could not list control database backups"))?
-            .into_iter()
+    fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+        self.client.list(prefix).map_err(|_| anyhow::anyhow!("could not list control database backups"))
+    }
+
+    fn markers<'a>(prefix: &str, objects: &'a [Listed]) -> Vec<(i64, &'a str, &'a str)> {
+        let mut markers: Vec<_> = objects
+            .iter()
             .filter_map(|entry| {
-                let name = entry.key.strip_prefix(&prefix)?.strip_suffix(MARKER_SUFFIX)?;
+                let object = entry.key.strip_suffix(MARKER_SUFFIX)?;
+                let name = object.strip_prefix(prefix)?;
                 let (created_at, _) = object_parts(name)?;
-                Some((created_at, name.to_owned()))
+                Some((created_at, object, entry.key.as_str()))
             })
             .collect();
         markers.sort_unstable_by(|a, b| b.cmp(a));
-        Ok(markers)
+        markers
     }
 
     pub(super) fn latest(&self) -> Result<Option<Manifest>> {
-        self.markers()?.first().map(|(_, name)| self.manifest(name)).transpose()
+        let prefix = format!("{}/", self.directory());
+        let objects = self.list(&prefix)?;
+        Self::markers(&prefix, &objects)
+            .first()
+            .map(|(_, object, _)| self.manifest(&object[prefix.len()..]))
+            .transpose()
     }
 
     fn manifest(&self, name: &str) -> Result<Manifest> {
@@ -202,11 +210,7 @@ impl Bucket {
     pub(super) fn backup_and_retain(&self, database: &DatabaseConfig) -> Result<Manifest> {
         let snapshot = TempSnapshot::new()?;
         let created_at = now();
-        {
-            let conn = open_existing(database)?;
-            let target = snapshot.path.to_str().context("control backup path must be UTF-8")?;
-            conn.execute("VACUUM INTO ?1", [target]).context("could not snapshot the control database")?;
-        }
+        snapshot.vacuum(database)?;
         inspect(&snapshot.path, &database.key)?;
         let mut file = File::open(&snapshot.path)?;
         let mut digest = Sha256::new();
@@ -237,22 +241,53 @@ impl Bucket {
 
         self.verified_download(&manifest, io::sink())?;
         let marker = serde_json::to_vec(&manifest)?;
+        let marker_key = format!("{key}{MARKER_SUFFIX}");
         self.client
-            .put(&format!("{key}{MARKER_SUFFIX}"), marker.into())
+            .put(&marker_key, marker.into())
             .map_err(|_| anyhow::anyhow!("could not publish the verified control database backup marker"))?;
-        if self.retain().is_err() {
+        if self.retain(&marker_key, &key, now()).is_err() {
             tracing::warn!("could not prune old control database backups");
         }
         Ok(manifest)
     }
 
-    fn retain(&self) -> Result<()> {
-        for (_, name) in self.markers()?.into_iter().skip(RETAIN) {
-            let key = self.object_key(&name);
-            self.client.delete(&format!("{key}{MARKER_SUFFIX}"))?;
-            self.client.delete(&key)?;
+    fn retain(&self, current_marker: &str, current_object: &str, clock: i64) -> Result<()> {
+        let prefix = format!("{}/", self.directory());
+        let objects = self.list(&prefix)?;
+        let markers = Self::markers(&prefix, &objects);
+        let referenced: HashSet<_> = markers.iter().map(|&(_, object, _)| object).collect();
+        let mut result = Ok(());
+        for (_, object, marker) in markers
+            .into_iter()
+            .filter(|&(_, object, marker)| object != current_object && marker != current_marker)
+            .skip(RETAIN - 1)
+        {
+            if let Err(error) = self.client.delete(object).and_then(|()| self.client.delete(marker)) {
+                result = Err(error);
+            }
         }
-        Ok(())
+        let cutoff = clock.saturating_sub(ORPHAN_GRACE_SECS);
+        for entry in &objects {
+            if entry.key == current_object
+                || referenced.contains(entry.key.as_str())
+                || entry.last_modified.is_none_or(|at| at.as_second() >= cutoff)
+                || entry.key.strip_prefix(&prefix).and_then(object_parts).is_none()
+            {
+                continue;
+            }
+            let marker = format!("{}{MARKER_SUFFIX}", entry.key);
+            // A concurrent backup may have published a marker since the listing.
+            match self.client.head(&marker) {
+                Ok(None) => {
+                    if let Err(error) = self.client.delete(&entry.key) {
+                        result = Err(error);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(error) => result = Err(error),
+            }
+        }
+        result
     }
 
     fn verified_download(&self, manifest: &Manifest, mut output: impl Write) -> Result<()> {
@@ -279,7 +314,7 @@ impl Bucket {
             None => self.latest()?.context("no verified control database backup was found")?,
         };
         let snapshot = TempSnapshot::new()?;
-        self.verified_download(&backup, File::create_new(&snapshot.path)?)?;
+        self.verified_download(&backup, snapshot.create_file()?)?;
         let counts = inspect(&snapshot.path, key)?;
         Ok(Drill { backup, integrity: "ok", counts })
     }
@@ -346,12 +381,54 @@ impl TempSnapshot {
         builder.create(&dir)?;
         Ok(Self { path: dir.join("control.sqlite"), dir })
     }
+
+    fn create_file(&self) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&self.path)
+    }
+
+    fn vacuum(&self, database: &DatabaseConfig) -> Result<()> {
+        let conn = open_existing(database)?;
+        let target = self.path.to_str().context("control backup path must be UTF-8")?;
+        drop(self.create_file()?);
+        conn.execute("VACUUM INTO ?1", [target]).context("could not snapshot the control database")?;
+        Ok(())
+    }
 }
 
 impl Drop for TempSnapshot {
     fn drop(&mut self) {
         if fs::remove_dir_all(&self.dir).is_err() {
             tracing::warn!("could not clean up an encrypted control database working copy");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn snapshot_and_restore_working_files_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = DatabaseConfig { path: dir.path().join("live.sqlite"), key: Zeroizing::new([3; 32]) };
+        database.open().unwrap();
+
+        let snapshot = TempSnapshot::new().unwrap();
+        snapshot.vacuum(&database).unwrap();
+        inspect(&snapshot.path, &database.key).unwrap();
+        let restore = TempSnapshot::new().unwrap();
+        let restore_file = restore.create_file().unwrap();
+        for metadata in [fs::metadata(&snapshot.path).unwrap(), restore_file.metadata().unwrap()] {
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
         }
     }
 }

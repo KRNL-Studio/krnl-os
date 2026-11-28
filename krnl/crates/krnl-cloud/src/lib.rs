@@ -401,6 +401,7 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
         .route("/workspaces/{id}/open", get(gateway::open_workspace).post(gateway::issue_handoff))
         .route("/workspace-open.js", get(gateway::open_script))
         .route("/api/operator/ops", get(ops::status))
+        .route("/api/operator/workspaces/{id}/telemetry", post(ops::record_telemetry))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .merge(billing::routes())
         .layer(middleware::from_fn_with_state(state.clone(), dashboard_boundary))

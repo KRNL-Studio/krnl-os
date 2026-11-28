@@ -30,12 +30,13 @@ fn alerts_follow_recorded_job_writer_review_and_control_backup_evidence() {
              INSERT INTO webhook_inbox (environment, delivery_id, event_type, received_at, details)
              VALUES ('test', 'delivery', 'payment', 19699, '{}');
              INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after)
-             VALUES ('test', 'webhook', 'delivery', 'writer', 1, 24000),
+             VALUES ('test', 'webhook', 'delivery', 'writer', 1, 19998),
                     ('test', 'checkout', 'checkout', 'suspended', 1, 24000),
                     ('test', 'subscription', 'subscription', 'writer', 1, 19999),
                     ('test', 'provision', 'provisioning', 'provisioning', 1, 19900);",
         )?;
-        let status = snapshot(conn, NOW, None, true, NOW - 1801)?;
+        let telemetry = HashMap::new();
+        let status = snapshot(conn, NOW, None, true, NOW - 1801, &telemetry)?;
         assert_eq!(
             codes(&status),
             vec![
@@ -64,20 +65,71 @@ fn alerts_follow_recorded_job_writer_review_and_control_backup_evidence() {
              UPDATE resources SET last_verified_backup_at = 12800, provision_review = NULL;
              DELETE FROM billing_review;",
         )?;
-        let mut status = snapshot(conn, NOW, None, true, NOW - 1800)?;
+        let mut status = snapshot(conn, NOW, None, true, NOW - 1800, &telemetry)?;
         assert!(codes(&status).is_empty());
         assert_eq!(status.fleet.oldest_unhandled_payment_job_age_secs, Some(300));
         assert_eq!(status.workspaces.last().unwrap().backup_age_secs, Some(7200));
 
         let writer = status.workspaces.last_mut().unwrap();
         writer.volume_used_pct = Some(80.01);
-        assert_eq!(evaluate(&status.fleet, &status.workspaces, NOW)[0].code, "volume_high");
+        assert_eq!(evaluate(&status.fleet, &status.workspaces, NOW, false)[0].code, "volume_high");
         status.workspaces.last_mut().unwrap().volume_used_pct = Some(80.0);
-        assert!(evaluate(&status.fleet, &status.workspaces, NOW).is_empty());
+        assert!(evaluate(&status.fleet, &status.workspaces, NOW, false).is_empty());
 
-        let missing_backup = snapshot(conn, NOW, None, true, 0)?;
+        let missing_backup = snapshot(conn, NOW, None, true, 0, &telemetry)?;
         assert_eq!(codes(&missing_backup), vec![("control_db_backup_stale", None)]);
-        assert!(codes(&snapshot(conn, NOW, None, false, 0)?).is_empty());
+        assert!(codes(&snapshot(conn, NOW, None, false, 0, &telemetry)?).is_empty());
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn payment_lag_excludes_healthy_future_polls_and_includes_subscription_retries() {
+    use crate::billing::queue;
+    use krnl_store::rusqlite::params;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ControlDb::open(&dir.path().join("control.sqlite"), &[3; 32]).unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO accounts (id, workos_subject, created_at) VALUES ('owner', 'subject', 1);
+             INSERT INTO workspaces (id, slug, owner_id, display_name, plan, seats, region,
+                                      billing_state, access_state, observed_state, generation, created_at)
+             VALUES ('ws', 'workspace', 'owner', 'Workspace', 'solo', 1, 'sin', 'pending', 'active', 'absent', 1, 1);",
+        )?;
+        conn.execute(
+            "INSERT INTO checkout_attempts (id, workspace_id, owner_id, environment, generation,
+                                            product_id, quantity, amount, trial_days, created_at, state)
+             VALUES ('checkout', 'ws', 'owner', 'test', 1, 'solo', 1, 1900, 0, ?1, 'open')",
+            [NOW - 400],
+        )?;
+        queue::enqueue(conn, "test", "checkout", "checkout", Some(("ws", 1)), NOW + 290)?;
+        let status = |conn: &Connection| snapshot(conn, NOW, None, false, 0, &HashMap::new());
+        assert!(codes(&status(conn)?).is_empty());
+        assert_eq!(status(conn)?.fleet.oldest_unhandled_payment_job_age_secs, None);
+
+        conn.execute("UPDATE jobs SET run_after = ?1 WHERE action = 'checkout'", [NOW - 300])?;
+        assert_eq!(codes(&status(conn)?), vec![("payment_job_lag", None)]);
+        conn.execute("UPDATE jobs SET run_after = ?1, attempts = 1 WHERE action = 'checkout'", [NOW + 290])?;
+        assert_eq!(status(conn)?.fleet.oldest_unhandled_payment_job_age_secs, Some(400));
+        assert_eq!(codes(&status(conn)?), vec![("payment_job_lag", None)]);
+        conn.execute("UPDATE jobs SET attempts = 0 WHERE action = 'checkout'", [])?;
+
+        queue::enqueue(conn, "test", "subscription", "subscription", Some(("ws", 1)), NOW - 400)?;
+        let job = queue::claim(conn, "test", NOW - 400, false)?.unwrap();
+        queue::reschedule(conn, &job, NOW + 290, 6)?;
+        let retried = status(conn)?;
+        assert_eq!(retried.fleet.oldest_unhandled_payment_job_age_secs, Some(400));
+        assert_eq!(retried.fleet.payment_reconciliation_lag_secs, Some(400));
+        assert_eq!(codes(&retried), vec![("payment_job_lag", None)]);
+
+        // Already queued retries have only the attempt count and next due time.
+        conn.execute(
+            "UPDATE jobs SET lease_token = NULL, run_after = ?1, attempts = ?2 WHERE action = 'subscription'",
+            params![NOW + 290, 6],
+        )?;
+        assert_eq!(codes(&status(conn)?), vec![("payment_job_lag", None)]);
+        Ok(())
+    })
+    .unwrap();
 }
