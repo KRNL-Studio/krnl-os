@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { profileHint } from '@/homes/localOnly';
 import { LocalHomeOnly } from '@/homes/LocalHomeOnly';
-import { Navigate, Route, Routes, useLocation } from 'react-router';
+import { matchPath, Navigate, Route, Routes, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
 import { AlreadySignedIn, SignIn } from '@/pages/SignIn';
@@ -45,7 +45,7 @@ const McpSignIn = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ defaul
 const ConnectDevmode = lazy(() => import('@/devmode/ConnectDevmode').then((m) => ({ default: m.ConnectDevmode })));
 const DevmodeSignIn = lazy(() => import('@/devmode/ConnectDevmode').then((m) => ({ default: m.DevmodeSignIn })));
 
-/** /privacy, /terms and the rest, for anyone, signed in or not (KOB-16). None while the pages are off. */
+/** Public pages for signed-in and signed-out visitors. */
 const legalRoutes = legalShown
   ? LEGAL_PAGES.map((p) => (
       <Route
@@ -150,7 +150,7 @@ function SignedIn() {
       </Suspense>
     );
   // The Terms come first, but the pages they link to stay readable (KOB-16).
-  if (me && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => pathname === `/${p.slug}`))
+  if (me && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => matchPath(`/${p.slug}`, pathname)))
     return (
       <Suspense fallback={<Loading />}>
         <TermsGate again={!!me.terms} />

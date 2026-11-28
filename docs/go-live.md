@@ -159,8 +159,8 @@ only to change the defaults; a value that is not a whole number is ignored.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `ATLAS_WORKSPACE_CAP` | `3` | Workspaces one account may create. An account already over it keeps its workspaces; only creating another is refused, with a message that names team@krnl.studio. `0` closes workspace creation. Joining workspaces is never limited. |
-| `ATLAS_STORAGE_CEILING_BYTES` | `53687091200` (50 GiB) | Bytes all workspaces together may store. Past it every upload and file copy is refused (507) with "KRNL OS storage is full right now ... Email team@krnl.studio". Each workspace also keeps its own 5 GB limit. The total is read at most every 30 seconds per server instance, never per upload, so the ceiling can be passed by a few uploads, not more. |
+| `ATLAS_WORKSPACE_CAP` | `3` | Workspaces one account may create. An account already over it keeps its workspaces; only creating another is refused, with a message that names support@krnl.studio. `0` closes workspace creation. Joining workspaces is never limited. |
+| `ATLAS_STORAGE_CEILING_BYTES` | `53687091200` (50 GiB) | Bytes all workspaces together may store. Past it every upload and file copy is refused (507) with "KRNL OS storage is full right now ... Email support@krnl.studio". Each workspace also keeps its own 5 GB limit. The total is read at most every 30 seconds per server instance, never per upload, so the ceiling can be passed by a few uploads, not more. |
 
 Sign-in is limited in code, with no variable (`convex/signInLimits.ts`), because WorkOS alone allows
 about a hundred guesses at each six-digit code. Sending a code: three in ten minutes and ten a day to

@@ -62,7 +62,7 @@ KRNL OS stores your content without end-to-end encryption, so we can technically
 - Your content stays until you delete it, or until the workspace is deleted.
 - When an owner deletes a workspace, it stays read-only for 14 days, so any owner can change their mind. Then everything in it is deleted.
 - When you delete your account, it is locked for 7 days, and signing in lets you keep it. Then your account, your History and your sign-in are deleted. In workspaces shared with others, what you wrote stays, shown as written by "Deleted user".
-- We keep the workspace for 30 days after suspension for recovery or export. We show you the deletion date at suspension and delete the workspace at the end of the 30 days. Email [team@krnl.studio](mailto:team@krnl.studio) to request an export.
+- We keep the workspace for 30 days after suspension for recovery or export. We show you the deletion date at suspension and delete the workspace at the end of the 30 days. Email [support@krnl.studio](mailto:support@krnl.studio) to request an export.
 - We keep billing records for 8 years under Indian tax law.
 - Nightly backups of our database are kept for 30 days, then deleted.
 - Request logs are kept by our hosting provider for a short period, normally days.

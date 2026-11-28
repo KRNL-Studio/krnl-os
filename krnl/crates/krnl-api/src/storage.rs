@@ -46,7 +46,7 @@ pub const WORKSPACE_QUOTA_BYTES: u64 = 5 * 1024_u64.pow(3);
 pub const STORAGE_CEILING_BYTES: u64 = 50 * 1024_u64.pow(3);
 pub const STORED_TOTAL_TTL_MS: u64 = 30_000;
 pub const STORAGE_FULL: &str =
-    "KRNL OS storage is full right now, so nothing new can be uploaded. Email team@krnl.studio and we will make room.";
+    "KRNL OS storage is full right now, so nothing new can be uploaded. Email support@krnl.studio and we will make room.";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UploadGrant {

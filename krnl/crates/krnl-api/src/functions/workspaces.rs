@@ -81,10 +81,10 @@ pub fn workspaces_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             let noun = if cap == 1 { "workspace" } else { "workspaces" };
             let have = if made == 1 { "one".to_owned() } else { made.to_string() };
             format!(
-                "One account can create up to {cap} {noun}, and you have {have}. To make room for another, email team@krnl.studio. You can still join any workspace you are invited to."
+                "One account can create up to {cap} {noun}, and you have {have}. To make room for another, email support@krnl.studio. You can still join any workspace you are invited to."
             )
         } else {
-            "Creating workspaces is closed right now. Email team@krnl.studio, or join a workspace you are invited to."
+            "Creating workspaces is closed right now. Email support@krnl.studio, or join a workspace you are invited to."
                 .to_owned()
         };
         return Err(AppError::app("limit_reached", message));

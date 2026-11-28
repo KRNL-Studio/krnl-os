@@ -141,7 +141,7 @@ async fn an_account_makes_three_workspaces_and_is_then_refused_a_fourth() {
         l.refused("workspaces:create", json!({ "name": "Four" })).await,
         refusal(
             "limit_reached",
-            "One account can create up to 3 workspaces, and you have 3. To make room for another, email team@krnl.studio. You can still join any workspace you are invited to."
+            "One account can create up to 3 workspaces, and you have 3. To make room for another, email support@krnl.studio. You can still join any workspace you are invited to."
         )
     );
     assert_eq!(l.query("workspaces:mine", json!({})).await.as_array().unwrap().len(), 3);
