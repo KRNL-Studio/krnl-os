@@ -52,6 +52,7 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 # Compress hosted database backups in bounded frames.
 zstd = { version = "0.13", default-features = false }
 zeroize = "1"
+uuid = { workspace = true, features = ["serde"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 # Existing locked dependency: native proof needs a clock that includes system sleep ("time"), and a

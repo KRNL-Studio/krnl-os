@@ -177,6 +177,8 @@ pub struct App {
     pub(crate) backups: std::sync::OnceLock<backup::BackupConfig>,
     /// What the offloader knows of the backups before it deletes an object (backup.rs `BackupGc`).
     pub(crate) backup_gc: backup::BackupGc,
+    /// The ID read from a provisioned workspace's database before serving.
+    pub(crate) provisioned_workspace: Option<uuid::Uuid>,
     /// The origin a hosted core is reached at (`set_public_origin`), for the links it makes.
     pub(crate) public_origin: std::sync::OnceLock<url::Url>,
     /// The one other origin (a KRNL Cloud dashboard) that may hand a browser a session at
@@ -292,6 +294,7 @@ impl App {
             blob_delete_grace_ms: std::sync::atomic::AtomicU64::new(storage::DEFAULT_DELETE_GRACE.as_millis() as u64),
             backups: Default::default(),
             backup_gc: Default::default(),
+            provisioned_workspace: None,
             public_origin: Default::default(),
             session_origin: Default::default(),
             trust_proxy: Default::default(),
@@ -301,6 +304,11 @@ impl App {
         // A fence kept from before a restart is in force before anything else runs (hosted.rs).
         app.restore_fence();
         app
+    }
+
+    /// Install the ID read from the workspace database during hosted startup.
+    pub fn set_provisioned_workspace(&mut self, id: Option<uuid::Uuid>) {
+        self.provisioned_workspace = id;
     }
 
     /// Make file links for `origin` (krnl-serve `--public-origin`, storage.rs `parse_public_origin`).
@@ -1194,11 +1202,12 @@ pub fn router(app: Arc<App>) -> Router {
     } else {
         inner
     };
-    inner
+    let public = inner
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .layer(middleware::from_fn_with_state(app.clone(), hosted::cors))
         .layer(middleware::from_fn(request_id))
-        .layer(middleware::from_fn_with_state(app, hosted::forwarded_client))
+        .layer(middleware::from_fn_with_state(app.clone(), hosted::forwarded_client));
+    hosted::provisioning::router(app, public)
 }
 
 /// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's

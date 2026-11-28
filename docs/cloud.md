@@ -136,8 +136,16 @@ subscriptions. Use the provider references to review the affected charges in Dod
 The first verified entitlement queues one provisioning job. The stock binary runs the worker
 when billing and workspace escrow are configured. With no escrow settings it leaves the jobs
 queued. Owners see `provisioning`, `ready` or
-`needs_attention` while billing access is active. The current core lacks a one-shot
-verified backup endpoint, so the worker stops for operator review before opening ingress.
+`needs_attention` while billing access is active. The worker sets
+`KRNL_CLOUD_WORKSPACE_ID` to the workspace's canonical lowercase hyphenated UUID on each
+boot. The core binds it to the database on first init. Before opening ingress, the worker
+restarts the private core without `KRNL_INIT` and checks the persisted identity. It then
+requests the first verified backup over Flycast with the workspace admin token. The core
+checks that the backup opens with its database key and that R2 holds the same bytes.
+The worker records the backup reference and its creation time before opening ingress.
+A rejected private request (HTTP 401 or 403) moves provisioning to `needs_attention`.
+If a reply is lost, the core returns the same receipt on retry with the same database key,
+bucket and prefix.
 
 ## Workspace key escrow
 

@@ -2,11 +2,17 @@ use std::net::SocketAddrV6;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use krnl_api::hosted::provisioning::{BACKUP_PATH, HOST as PRIVATE_HOST, IDENTITY_PATH};
 use reqwest::header::HOST;
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::providers::{Error, Result};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const BACKUP_TIMEOUT: Duration = Duration::from_secs(40);
+const MAX_REPLY_BYTES: usize = 4096;
 
 pub(super) struct Target<'a> {
     pub address: SocketAddrV6,
@@ -15,6 +21,7 @@ pub(super) struct Target<'a> {
 
 pub(super) struct VerifiedBackup {
     pub reference: String,
+    pub created_at: i64,
 }
 
 #[async_trait]
@@ -30,36 +37,42 @@ pub(super) struct PrivateCore(reqwest::Client);
 
 impl PrivateCore {
     pub(super) fn new() -> Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
+            .retry(reqwest::retry::never())
+            .connect_timeout(REQUEST_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map(Self)
             .map_err(|_| Error::Config("private core client"))
     }
 }
 
+async fn bounded_reply(request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
+    let mut reply = request.send().await.map_err(|_| Error::Uncertain)?;
+    match reply.status().as_u16() {
+        401 | 403 => return Err(Error::OperatorReview("the private core rejected the provisioning request")),
+        408 | 504 => return Err(Error::Uncertain),
+        _ if reply.status().is_success() => {}
+        status => return Err(Error::Http(status)),
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = reply.chunk().await.map_err(|_| Error::Uncertain)? {
+        if chunk.len() > MAX_REPLY_BYTES - body.len() {
+            return Err(Error::Uncertain);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[async_trait]
 impl Core for PrivateCore {
     async fn ready(&self, target: &Target<'_>) -> Result<()> {
-        let mut reply = self
-            .0
-            .get(format!("http://{}/healthz", target.address))
-            .header(HOST, target.host)
-            .send()
-            .await
-            .map_err(|_| Error::Uncertain)?;
-        if !reply.status().is_success() {
-            return Err(Error::Http(reply.status().as_u16()));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = reply.chunk().await.map_err(|_| Error::Uncertain)? {
-            if body.len() + chunk.len() > 4096 {
-                return Err(Error::Uncertain);
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body =
+            bounded_reply(self.0.get(format!("http://{}/healthz", target.address)).header(HOST, target.host)).await?;
         let health: Value = serde_json::from_slice(&body).map_err(|_| Error::Uncertain)?;
         if health["ready"] != true || health["database"] != "ok" {
             return Err(Error::Uncertain);
@@ -67,12 +80,47 @@ impl Core for PrivateCore {
         Ok(())
     }
 
-    async fn workspace_id(&self, _: &Target<'_>, _: &str) -> Result<Uuid> {
-        Err(Error::OperatorReview("core has no persisted workspace identity endpoint"))
+    async fn workspace_id(&self, target: &Target<'_>, admin_token: &str) -> Result<Uuid> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Identity {
+            workspace_id: Uuid,
+        }
+        let body = bounded_reply(
+            self.0
+                .get(format!("http://{}{IDENTITY_PATH}", target.address))
+                .header(HOST, PRIVATE_HOST)
+                .bearer_auth(admin_token),
+        )
+        .await?;
+        let identity: Identity =
+            serde_json::from_slice(&body).map_err(|_| Error::OperatorReview("invalid core workspace identity"))?;
+        Ok(identity.workspace_id)
     }
 
-    async fn first_verified_backup(&self, _: &Target<'_>, _: &str) -> Result<VerifiedBackup> {
-        // The core only offers scheduled backups and CLI recovery today.
-        Err(Error::OperatorReview("core has no one-shot verified backup endpoint"))
+    async fn first_verified_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Backup {
+            reference: String,
+            created_at: i64,
+        }
+        let body = bounded_reply(
+            self.0
+                .post(format!("http://{}{BACKUP_PATH}", target.address))
+                .header(HOST, PRIVATE_HOST)
+                .bearer_auth(admin_token)
+                .timeout(BACKUP_TIMEOUT),
+        )
+        .await?;
+        let backup: Backup =
+            serde_json::from_slice(&body).map_err(|_| Error::OperatorReview("invalid core backup receipt"))?;
+        if backup.reference.trim().is_empty() || backup.reference.len() > 1024 || backup.created_at <= 0 {
+            return Err(Error::OperatorReview("invalid core backup receipt"));
+        }
+        Ok(VerifiedBackup { reference: backup.reference, created_at: backup.created_at })
     }
 }
+
+#[cfg(test)]
+mod tests;
