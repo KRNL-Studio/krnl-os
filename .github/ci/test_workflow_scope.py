@@ -70,6 +70,14 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         self.assertEqual(jobs["update-linux-pr"]["steps"], jobs["update-linux"]["steps"])
         self.assertNotEqual(jobs["update-linux-pr"]["name"], jobs["update-linux"]["name"])
 
+    def test_desktop_pr_update_installs_zstd_before_restoring_fixture(self):
+        job = read_workflow(DESKTOP)["jobs"]["update-linux-pr"]
+        self.assertEqual(job["runs-on"], ["self-hosted", "linux", "x64", "krnl-2404"])
+        steps = job["steps"]
+        restore = next(step for step in steps if step.get("uses", "").startswith("actions/cache/restore@"))
+        setup = "\n".join(step.get("run", "") for step in steps[:steps.index(restore)])
+        self.assertRegex(setup, r"apt-get install[^\n]*\bzstd\b")
+
     def test_desktop_tag_chain_has_no_pr_only_ancestor(self):
         jobs = read_workflow(DESKTOP)["jobs"]
         for gate in ("sign", "publish"):
