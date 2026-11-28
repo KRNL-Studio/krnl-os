@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -748,6 +748,16 @@ pub(crate) fn caller_from_value(v: &Value) -> Option<Verified> {
         expires_at: v["x"].as_u64(),
         workspace_id: v["w"].as_str().map(str::to_owned),
     })
+}
+
+/// A bearer with a WorkOS signing algorithm could sign in directly through WorkOS.
+/// The paid gateway only delivers those credentials through its workspace-bound session handoff.
+pub fn has_workos_bearer(headers: &HeaderMap) -> bool {
+    let Some(token) = crate::functions::bearer_token(headers) else { return false };
+    let Some((head, _)) = token.split_once('.') else { return false };
+    let Ok(head) = URL_SAFE_NO_PAD.decode(head) else { return false };
+    let Ok(header) = serde_json::from_slice::<Value>(&head) else { return false };
+    header["alg"].as_str().is_some_and(|alg| ALGORITHMS.contains(&alg))
 }
 
 /// Before every route, in a hosted mode: see the module's documentation.

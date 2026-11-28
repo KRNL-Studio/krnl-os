@@ -1,0 +1,206 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::Json;
+use krnl_api::remote_auth::browser::random_token;
+use serde::{Deserialize, Serialize};
+use tokio::time::{timeout, Instant};
+use zeroize::Zeroizing;
+
+use super::{one, owned_target, Target};
+use crate::{db, db_result, now, page, session_digest, Dashboard, HttpResult};
+
+const HANDOFF_TTL: Duration = Duration::from_secs(60);
+const MAX_PENDING: usize = 1024;
+const OPEN_SCRIPT: &str = include_str!("open.js");
+
+pub(crate) struct Refresh {
+    pub session: db::RefreshedSession,
+    pub access_token: Zeroizing<String>,
+}
+
+struct Handoff {
+    target: Target,
+    session: [u8; 32],
+    token: Zeroizing<String>,
+    expires: Instant,
+}
+
+/// A browser receives only a one-use handle. The WorkOS token stays in the gateway process until
+/// it sends the private request to the selected core.
+#[derive(Default)]
+pub(super) struct Pending(Mutex<HashMap<String, Handoff>>);
+
+impl Pending {
+    fn insert(&self, handoff: Handoff) -> HttpResult<String> {
+        let mut pending = self.0.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let now = Instant::now();
+        pending.retain(|_, handoff| handoff.expires > now);
+        if pending.len() >= MAX_PENDING {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let handle = random_token();
+        pending.insert(handle.clone(), handoff);
+        Ok(handle)
+    }
+
+    fn take(&self, handle: &str, target: &Target) -> HttpResult<Handoff> {
+        let mut pending = self.0.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let now = Instant::now();
+        pending.retain(|_, handoff| handoff.expires > now);
+        if pending.get(handle).is_some_and(|handoff| &handoff.target == target) {
+            return Ok(pending.remove(handle).expect("checked handoff under the same lock"));
+        }
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+pub(crate) fn open_link(workspace: &db::Workspace) -> String {
+    if workspace.plan == "solo" && workspace.status == "active" {
+        format!(r#" <a href="/workspaces/{}/open">Open workspace</a>"#, workspace.id)
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) async fn open_workspace(
+    State(state): State<Arc<Dashboard>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    method: Method,
+) -> HttpResult<Response> {
+    if method != Method::GET {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let session = async {
+        let digest = session_digest(&state, &headers)?;
+        let owner = state.account(digest).await?;
+        Ok((digest, owner))
+    };
+    let (digest, owner) = match session.await {
+        Ok(session) => session,
+        Err(StatusCode::UNAUTHORIZED) => return Ok(Redirect::to("/login").into_response()),
+        Err(status) => return Err(status),
+    };
+    let target =
+        db_result(state.db.run(move |conn| owned_target(conn, &owner, &id)).await)?.ok_or(StatusCode::NOT_FOUND)?;
+    let csrf = state.csrf_token(&digest);
+    let view = page(&format!(
+        r#"<h1>Opening workspace</h1>
+<input type="hidden" id="csrf" value="{csrf}">
+<p role="status" id="status">Signing you in…</p>
+<p><a href="/">Back to your workspaces</a></p>
+<noscript><p>Turn on JavaScript to open your workspace.</p></noscript>
+<script src="/workspace-open.js" defer></script>"#
+    ));
+    let tenant = state.gateway.host(&target.slug);
+    let csp = HeaderValue::from_str(&format!(
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; script-src 'self'; connect-src 'self' https://{tenant}"
+    ))
+    .expect("a validated DNS hostname");
+    Ok(([(header::CONTENT_SECURITY_POLICY, csp)], view).into_response())
+}
+
+pub(crate) async fn open_script() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], OPEN_SCRIPT)
+}
+
+#[derive(Serialize)]
+pub(crate) struct Issued {
+    origin: String,
+    handoff: String,
+}
+
+pub(crate) async fn issue_handoff(
+    State(state): State<Arc<Dashboard>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> HttpResult<Json<Issued>> {
+    let digest = session_digest(&state, &headers)?;
+    if one(&headers, "origin") != Some(state.origin.as_str()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    state.check_csrf(&digest, &headers, one(&headers, "x-csrf-token"))?;
+    let lock = state.refresh_lock(digest)?;
+    let _guard = lock.lock().await;
+    let lookup_id = id.clone();
+    let lookup = state
+        .db
+        .run(move |conn| {
+            let Some(session) = db::session(conn, digest, now())? else { return Ok(None) };
+            let target = owned_target(conn, &session.account, &lookup_id)?;
+            Ok(Some((session, target)))
+        })
+        .await;
+    let (session, target) = db_result(lookup)?.ok_or(StatusCode::UNAUTHORIZED)?;
+    let target = target.ok_or(StatusCode::NOT_FOUND)?;
+    let refresh = state.refresh_session(digest, session).await?;
+    let current = state
+        .db
+        .run(move |conn| {
+            let owner = db::keep_refresh(conn, digest, refresh.session)?;
+            let Some(owner) = owner else { return Ok(None) };
+            Ok(Some(owned_target(conn, &owner, &id)?))
+        })
+        .await;
+    let current = db_result(current)?.ok_or(StatusCode::UNAUTHORIZED)?;
+    if current.as_ref() != Some(&target) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let origin = format!("https://{}", state.gateway.host(&target.slug));
+    let handoff = state.gateway.handoffs.insert(Handoff {
+        target,
+        session: digest,
+        token: refresh.access_token,
+        expires: Instant::now() + HANDOFF_TTL,
+    })?;
+    Ok(Json(Issued { origin, handoff }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Redeem {
+    handoff: String,
+}
+
+pub(super) async fn redeem(state: &Dashboard, target: &Target, req: Request) -> HttpResult<Request> {
+    if one(req.headers(), "origin") != Some(state.origin.as_str()) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if one(req.headers(), "content-type") != Some("application/json") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (mut parts, body) = req.into_parts();
+    let bytes = timeout(Duration::from_secs(10), to_bytes(body, 256))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Redeem { handoff } = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Handoff { target: taken, session, token, .. } = state.gateway.handoffs.take(&handoff, target)?;
+    let active = db_result(
+        state
+            .db
+            .run(move |conn| {
+                let Some(owner) = db::session_owner(conn, session, now())? else { return Ok(false) };
+                Ok(owned_target(conn, &owner, &taken.id)?.as_ref() == Some(&taken))
+            })
+            .await,
+    )?;
+    if !active {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    #[derive(Serialize)]
+    struct SessionRequest<'a> {
+        token: &'a str,
+    }
+    let body = serde_json::to_vec(&SessionRequest { token: &token }).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    parts.headers.clear();
+    parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    parts.headers.insert(header::ORIGIN, HeaderValue::from_str(&state.origin).expect("validated dashboard origin"));
+    Ok(Request::from_parts(parts, Body::from(body)))
+}

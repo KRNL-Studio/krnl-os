@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "gateway/tests.rs"]
+mod gateway_tests;
+
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";
 const REDIRECT: &str = "https://app.krnlcloud.test/auth/callback";
@@ -39,11 +42,17 @@ struct RefreshGrant {
     new_token: String,
 }
 
+enum RefreshFailure {
+    Timeout,
+    Http(u16),
+}
+
 struct FakeWorkos {
     grants: Mutex<HashMap<String, Grant>>,
     exchanges: AtomicUsize,
     refreshes: AtomicUsize,
     refresh_grant: Mutex<Option<RefreshGrant>>,
+    next_refresh_failure: Mutex<Option<RefreshFailure>>,
     key: EcdsaKeyPair,
 }
 
@@ -56,6 +65,7 @@ impl FakeWorkos {
             exchanges: AtomicUsize::new(0),
             refreshes: AtomicUsize::new(0),
             refresh_grant: Mutex::default(),
+            next_refresh_failure: Mutex::default(),
             key: EcdsaKeyPair::from_pkcs8(&ES256, key.as_ref(), &rng).unwrap(),
         }
     }
@@ -105,6 +115,10 @@ impl FakeWorkos {
         });
     }
 
+    fn fail_next_refresh(&self, failure: RefreshFailure) {
+        *self.next_refresh_failure.lock().unwrap() = Some(failure);
+    }
+
     fn revoke(&self) {
         self.refresh_grant.lock().unwrap().take();
     }
@@ -133,6 +147,12 @@ impl WorkosApi for FakeWorkos {
             if body["grant_type"] == "refresh_token" {
                 self.refreshes.fetch_add(1, Ordering::SeqCst);
                 assert!(body.get("organization_id").is_none());
+                if let Some(failure) = self.next_refresh_failure.lock().unwrap().take() {
+                    return match failure {
+                        RefreshFailure::Timeout => Err(anyhow::anyhow!("WorkOS did not answer in time")),
+                        RefreshFailure::Http(status) => Ok((status, Value::Null)),
+                    };
+                }
                 let mut grant = self.refresh_grant.lock().unwrap();
                 if grant.as_ref().is_some_and(|g| body["refresh_token"] == g.token) {
                     let grant = grant.take().unwrap();
@@ -171,6 +191,7 @@ impl Harness {
         let workos = Arc::new(FakeWorkos::new());
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
+            gateway: crate::gateway::Config::new("krnlcloud.test".into(), &REDIRECT.parse().unwrap(), None).unwrap(),
             callback: parse_callback(REDIRECT).unwrap(),
             logout_return: LOGOUT_RETURN.parse().unwrap(),
             auth: DashboardAuth::new(
@@ -180,6 +201,7 @@ impl Harness {
             .unwrap()
             .with_test_provider(workos.clone(), workos.jwks()),
             database: DatabaseConfig { path: db_path.clone(), key: Zeroizing::new([2; 32]) },
+            billing: None,
             cookie_key: Zeroizing::new([3; 32]),
         };
         let app = router(config).unwrap();
@@ -265,6 +287,10 @@ impl Harness {
 }
 
 fn issued_cookie(response: &Response, name: &str) -> String {
+    issued_host_cookie(response, name, "SameSite=Lax")
+}
+
+fn issued_host_cookie(response: &Response, name: &str, same_site: &str) -> String {
     let value = response
         .headers()
         .get_all(header::SET_COOKIE)
@@ -272,7 +298,7 @@ fn issued_cookie(response: &Response, name: &str) -> String {
         .map(|value| value.to_str().unwrap())
         .find(|line| line.starts_with(&format!("{name}=")))
         .unwrap();
-    for attr in ["Secure", "HttpOnly", "SameSite=Lax", "Path=/"] {
+    for attr in ["Secure", "HttpOnly", same_site, "Path=/"] {
         assert!(value.split("; ").any(|v| v == attr));
     }
     assert!(!value.to_ascii_lowercase().contains("domain="));
@@ -1225,7 +1251,7 @@ async fn team_seats_and_dashboard_host_are_validated() {
         .body(Body::empty())
         .unwrap();
     let response = h.request(req).await;
-    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(!response.headers().contains_key(header::SET_COOKIE));
 }
 
@@ -1235,6 +1261,7 @@ fn startup_requires_config_and_an_exact_https_callback() {
         ("KRNL_CLOUD_DB_KEY_HEX", "12".repeat(32)),
         ("KRNL_CLOUD_COOKIE_KEY_HEX", "34".repeat(32)),
         ("KRNL_CLOUD_CALLBACK_URL", REDIRECT.into()),
+        ("KRNL_CLOUD_BASE_DOMAIN", "krnlcloud.test".into()),
         ("KRNL_CLOUD_LOGOUT_RETURN_URL", LOGOUT_RETURN.into()),
         ("KRNL_CLOUD_WORKOS_CLIENT_ID", CLIENT.into()),
         ("KRNL_CLOUD_WORKOS_ISSUER", ISSUER.into()),
@@ -1268,6 +1295,45 @@ fn startup_requires_config_and_an_exact_https_callback() {
     ] {
         assert!(parse_logout_return(bad, &callback).is_err());
     }
+}
+
+#[tokio::test]
+async fn migration_preserves_gateway_records_and_adds_invites() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.db");
+    let key = [2; 32];
+    let conn = krnl_store::open_encrypted_connection(&path, &key).unwrap();
+    for sql in [
+        include_str!("../migrations/001-control.sql"),
+        include_str!("../migrations/002-workos-session.sql"),
+        include_str!("../migrations/005-resources.sql"),
+    ] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "application_id", 0x4b434c44).unwrap();
+    conn.pragma_update(None, "user_version", 3).unwrap();
+    conn.execute("INSERT INTO accounts VALUES ('account', 'user_alice', 0)", []).unwrap();
+    conn.execute(
+        "INSERT INTO workspaces (id, owner_id, display_name, plan, seats, region,
+                                 billing_state, access_state, observed_state, generation, created_at)
+         VALUES ('workspace', 'account', 'Workspace', 'solo', 1, 'sin',
+                 'unbilled', 'pending_checkout', 'unprovisioned', 1, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO resources (workspace_id, fly_app_id) VALUES ('workspace', 'app')", []).unwrap();
+    drop(conn);
+
+    let db = ControlDb::open(&path, &key).unwrap();
+    db.run(|conn| {
+        let app: String = conn.query_row("SELECT fly_app_id FROM resources", [], |row| row.get(0))?;
+        let invites: i64 = conn.query_row("SELECT count(*) FROM workspace_invites", [], |row| row.get(0))?;
+        let attempts: i64 = conn.query_row("SELECT count(*) FROM workspace_attempts", [], |row| row.get(0))?;
+        assert_eq!((app.as_str(), invites, attempts), ("app", 0, 0));
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

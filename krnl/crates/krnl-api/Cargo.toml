@@ -42,6 +42,7 @@ webpki-roots = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 brotli-decompressor = "6"
 regex = "1"
+percent-encoding = "2"
 url = "2"
 # The GitHub App's RS256 token (lib/github.ts appJwt), on the ring rustls already uses.
 ring = "0.17"

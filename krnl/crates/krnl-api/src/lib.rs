@@ -1065,15 +1065,48 @@ impl EffectivePath {
         let route = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/').to_owned();
         Self { url, route }
     }
+
+    fn redispatch(&mut self, raw: &str) -> bool {
+        if ![self.route.as_str(), raw, self.url.path()].into_iter().any(needs_normalized_path) {
+            return false;
+        }
+        if self.route != self.url.path() {
+            self.url.set_path(&self.route);
+        }
+        true
+    }
+}
+
+/// The cloud gateway reserves the hosted sign-in routes for its own session handoff.
+/// Refuse alternate spellings here so they cannot fall through to the upstream router.
+pub fn is_hosted_sign_in_alias(uri: &Uri) -> bool {
+    use remote_auth::session::{SESSION, SIGN_IN};
+    let reserved = |path: &str| matches!(path, "/signin" | SIGN_IN | SESSION | remote_auth::CALLBACK);
+    let raw = uri.path();
+    if reserved(raw) {
+        return false;
+    }
+    let mut effective = EffectivePath::of(uri);
+    if effective.redispatch(raw) && reserved(effective.url.path()) {
+        return true;
+    }
+    // Also refuse escaped spellings and redundant separators of these reserved routes.
+    let Ok(decoded) = percent_encoding::percent_decode_str(raw).decode_utf8() else { return false };
+    let mut path = String::new();
+    for segment in decoded.split(['/', '\\']).filter(|segment| !segment.is_empty()) {
+        path.push('/');
+        path.push_str(segment);
+    }
+    effective.url.set_path(&path);
+    reserved(effective.url.path())
 }
 
 // TS: hub/server/handler.ts:245-251,308. The parsed pathname or the rewrite selects the route.
 // Setting URL.pathname then normalizes the path again for the protocol handler's endpoint lookup.
 async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
-    let EffectivePath { mut url, route } =
-        req.extensions_mut().remove().unwrap_or_else(|| EffectivePath::of(req.uri()));
+    let mut effective: EffectivePath = req.extensions_mut().remove().unwrap_or_else(|| EffectivePath::of(req.uri()));
     let raw = req.uri().path();
-    let path = route.as_str();
+    let path = effective.route.as_str();
     // TS: hub/server/handler.ts:244-263. The missing-asset exception uses the effective path,
     // and HEAD is refused before an API request reaches any route.
     if path == "/api/missing-asset" {
@@ -1091,15 +1124,10 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
             .into_response();
     }
     let mcp = is_mcp_path(path);
-    if ![path, raw, url.path()].into_iter().any(needs_normalized_path) {
+    if !effective.redispatch(raw) {
         return next.run(req).await;
     }
-
-    if path != url.path() {
-        let path = path.to_owned();
-        url.set_path(&path);
-    }
-    let path = url.path();
+    let path = effective.url.path();
     if raw != path {
         let mut parts = req.uri().clone().into_parts();
         // Only the pathname changes here. The authorize endpoint handles its own query.

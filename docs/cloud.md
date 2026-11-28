@@ -1,7 +1,7 @@
 # KRNL Cloud control plane
 
-`krnl-cloud` is the account dashboard for hosted KRNL OS workspaces. Owners sign in with WorkOS
-AuthKit, reserve a slug and see the status of their own workspaces.
+`krnl-cloud` is the account dashboard and HTTP gateway for hosted KRNL OS workspaces. Owners
+sign in with WorkOS AuthKit, reserve a slug and open their provisioned Solo workspaces.
 
 ## Launch terms
 
@@ -25,6 +25,7 @@ environment and keep the keys in VaultOS.
 
 | Variable | Value |
 | --- | --- |
+| `KRNL_CLOUD_BASE_DOMAIN` | The lowercase DNS domain shared by the dashboard and tenant hosts. In production, use `krnlcloud.app`. |
 | `KRNL_CLOUD_CALLBACK_URL` | One exact HTTPS callback ending in `/auth/callback`. The production value is `https://app.krnlcloud.app/auth/callback`. |
 | `KRNL_CLOUD_LOGOUT_RETURN_URL` | One exact HTTPS sign-out return URL on the dashboard origin. The production value is `https://app.krnlcloud.app/`. |
 | `KRNL_CLOUD_WORKOS_CLIENT_ID` | The WorkOS client ID for the dashboard. |
@@ -34,8 +35,9 @@ environment and keep the keys in VaultOS.
 | `KRNL_CLOUD_DB_KEY_HEX` | 32 random bytes in hex for SQLCipher. |
 | `KRNL_CLOUD_COOKIE_KEY_HEX` | A separate 32 random bytes in hex for session digests, CSRF and refresh-token encryption. |
 | `KRNL_CLOUD_LISTEN` | Local HTTP listener. Defaults to `127.0.0.1:8080`. |
+| `KRNL_CLOUD_TRUSTED_FLY_PROXIES` | Optional comma-separated proxy addresses or CIDRs. List only ingress peers trusted to set `Fly-Client-IP`. With no list, the gateway uses the TCP peer address. |
 
-Serve HTTPS at the edge and preserve the callback host when forwarding to the listener. The
+Serve HTTPS at the edge and preserve the incoming host when forwarding to the listener. The
 dashboard pins the configured issuer and the dashboard client's JWKS. It checks the signed
 `client_id` and requires any `aud` claim to include that same ID. Register the exact callback and
 sign-out return URL in WorkOS before use.
@@ -81,3 +83,54 @@ Provisioning can attach resources to the immutable workspace ID, record actual p
 `observed_state` and compare `generation` before applying changes. Billing tracks its own state in
 `billing_state`. The control database keeps accounts and an audit trail for registration,
 session changes and workspace reservations.
+
+## Workspace gateway
+
+The dashboard uses `app.<base-domain>`. A tenant uses one exact `<slug>.<base-domain>` host.
+The gateway opens a route when the assigned workspace slug is active and its `resources` row
+has a canonical private IP and port. Write the IPv6 form as `[address]:port`. The resource
+row also holds the app and machine IDs. Keep tenant listeners on private ingress.
+
+The gateway removes incoming forwarding headers and sends its own client IP and canonical host
+to the core. It streams HTTP bodies and relays WebSocket upgrades. Admin, maintenance and
+internal routes, deep health probes and legacy `__path` rewrites stay off tenant ingress.
+The edge proxy in front of the gateway must enforce header-read timeouts.
+
+For each Solo core set `KRNL_AUTH_MODE=workos`. Set `KRNL_ALLOWED_HOSTS` and `KRNL_PUBLIC_ORIGIN`
+to the tenant host and its HTTPS origin. Set `KRNL_WORKOS_SUBJECT` to the owner's immutable
+WorkOS ID. Pin `KRNL_WORKOS_JWKS_URL` and `KRNL_WORKOS_ISSUER` to the dashboard's WorkOS client. Configure
+`KRNL_WORKOS_AUDIENCE` when that client issues an audience claim, and set
+`KRNL_WORKOS_ALLOWED_ORIGIN` to the exact dashboard HTTPS origin.
+
+Opening a workspace refreshes the owner's WorkOS session. The browser gets a one-use handle
+valid for up to a minute. It posts the handle to the tenant's `/auth/session` with credentials.
+The gateway checks ownership and routing again and passes the WorkOS token to the private core.
+The core sets the workspace's host-only session cookie. WorkOS bearer tokens enter through the
+handoff. The tenant's own session token authorises its browser API calls. When the core asks the
+browser to sign in again, the gateway sends it back to the dashboard.
+
+## Billing in test mode
+
+Set `KRNL_CLOUD_DODO_MODE=test` and supply `BASE_URL`, `API_KEY`, `WEBHOOK_SECRET`,
+`SOLO_PRODUCT_ID` and `TEAM_PRODUCT_ID` with the prefix `KRNL_CLOUD_DODO_TEST_`.
+Test mode accepts Dodo's test API origin or a local double on a loopback address.
+The live adapter reads the same suffixes under `KRNL_CLOUD_DODO_LIVE_` and uses a
+separate database. Leave the mode unset to keep billing disabled.
+
+Register `POST /webhooks/dodo` on the dashboard origin. Use distinct monthly USD
+products with a 14-day free trial and leave “Start the trial without a card” unchecked.
+Enable “Prevent Trial Misuse” under Settings → Subscriptions. Disable Adaptive
+Currency in the Dodo dashboard. Verify checkout charges USD with a non-US billing
+address before opening paid signup.
+Keep “Allow Subscription Updates” in the Customer Portal off while seat changes are
+unavailable. Set Dodo's retry and grace period for the launch terms. The local cap is
+seven days. Checkout shows the recurring amount before tax and the estimated first
+charge date if the owner qualifies for a trial. Dodo shows any amount due immediately
+before the owner confirms.
+
+An interrupted checkout stays on hold while the worker looks for its provider records.
+If Dodo supplies neither a session ID nor a matching subscription and payment,
+an operator must verify the outcome before releasing the hold. The control database's
+`billing_review` table lists non-USD payments and conflicts with multiple matching
+subscriptions. Use the provider references to review the affected charges in Dodo.
+The worker queues provisioning once and leaves the job for the provisioning step.
