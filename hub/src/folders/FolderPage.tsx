@@ -247,7 +247,8 @@ export function FolderPage() {
           />
         )}
         {contents !== undefined && !subfolders.length && !items.length && (
-          <Empty title={`Nothing in ${folder.name} yet`}>
+          // The header already names the folder, and a long name made a two-line heading here.
+          <Empty title="Nothing in this folder yet">
             Add something with New, drag things onto the folder in the sidebar, or use Move to on any channel, issue, doc or board.
           </Empty>
         )}
