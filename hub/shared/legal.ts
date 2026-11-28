@@ -1,4 +1,4 @@
-// The legal and trust pages (KOB-16), and which version of the Terms a person must have accepted.
+// The public pages and which version of the Terms a person must have accepted.
 
 /** Controls whether the pages and Terms acceptance are live in production. While off, production has no
  *  pages, no footer links and no Terms to accept; local development and verification show the pages. */
@@ -15,6 +15,10 @@ export const LEGAL_PAGES = [
   { slug: 'security', label: 'Security', title: 'Security' },
   { slug: 'pricing', label: 'Pricing', title: 'Pricing' },
   { slug: 'contact', label: 'Contact', title: 'Contact' },
+  { slug: 'docs', label: 'Docs', title: 'Getting started with KRNL Cloud' },
+  { slug: 'docs/billing', label: 'Billing', title: 'KRNL Cloud billing' },
+  { slug: 'docs/export', label: 'Export and support', title: 'Exporting your workspace and getting help' },
+  { slug: 'download', label: 'Download', title: 'Download KRNL OS' },
 ] as const;
 
 export type LegalSlug = (typeof LEGAL_PAGES)[number]['slug'];

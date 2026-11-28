@@ -133,7 +133,11 @@ If Dodo supplies neither a session ID nor a matching subscription and payment,
 an operator must verify the outcome before releasing the hold. The control database's
 `billing_review` table lists non-USD payments and conflicts with multiple matching
 subscriptions. Use the provider references to review the affected charges in Dodo.
-The worker queues provisioning once and leaves the job for the provisioning step.
+The first verified entitlement queues one provisioning job. An embedding service enables the
+worker with `Config::with_provisioning_escrow` and an independent recovery escrow. The
+stock binary keeps the jobs queued. Owners see `provisioning`, `ready` or
+`needs_attention` while billing access is active. The current core lacks a one-shot
+verified backup endpoint, so the worker stops for operator review before opening ingress.
 
 ## Customer email
 

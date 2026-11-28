@@ -5,7 +5,7 @@ use anyhow::{ensure, Result};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::Connection;
 
-use crate::{configure_connection, connect_with_sync, migrate, DbLock, Store, SyncMode};
+use crate::{configure_connection, connect_with_sync, migrate, open_sqlite, DbLock, Store, SyncMode};
 
 pub use tempfile::TempDir;
 
@@ -76,7 +76,7 @@ impl Store {
 fn copy_template(dest: &mut Connection) -> Result<()> {
     let mut template = TEMPLATE.lock().unwrap();
     if template.is_none() {
-        let conn = Connection::open_in_memory()?;
+        let conn = open_sqlite(Path::new(":memory:"), Default::default())?;
         // SQLCipher needs the same page size and codec reserve on both sides of a page copy.
         // This key only configures the in-memory source. The destination has the caller's key.
         configure_connection(&conn, &[0; 32], SyncMode::Off)?;
@@ -103,7 +103,7 @@ mod tests {
 
     #[test]
     fn unit_tests_disable_sqlite_allocation_statistics() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = open_sqlite(Path::new(":memory:"), Default::default()).unwrap();
         conn.execute_batch("create table fixture (id integer primary key)").unwrap();
         // SAFETY: SQLite supports querying its allocation count concurrently.
         assert_eq!(unsafe { rusqlite::ffi::sqlite3_memory_used() }, 0);

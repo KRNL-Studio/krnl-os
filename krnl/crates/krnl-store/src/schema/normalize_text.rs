@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn normalization_does_not_rewrite_a_literal_escape() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::open_sqlite(std::path::Path::new(":memory:"), Default::default()).unwrap();
         conn.execute_batch(
             "create table docs (id text primary key, doc text);
              create table updated (id text);

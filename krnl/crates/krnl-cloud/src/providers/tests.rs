@@ -6,13 +6,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::fly::{self, Fly, MachineSettings, MachineState, WorkosIdentity};
+use super::fly::{self, Fly, MachineSettings, MachineState, ProvisioningFly, WorkosIdentity};
 use super::http::{check_status, Transport};
 use super::r2::{self, CredentialEscrow, Credentials, R2};
 use super::secrets::{KeyEscrow, WorkspaceSecrets};
 use super::*;
 
-const WORKSPACE: Uuid = Uuid::from_u128(0xfaff_f240_931b_49d1_9760_ca9b_c765_cf54);
+pub(crate) const WORKSPACE: Uuid = Uuid::from_u128(0xfaff_f240_931b_49d1_9760_ca9b_c765_cf54);
 const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PERMISSION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TOKEN_ID: &str = "cccccccccccccccccccccccccccccccc";
@@ -61,10 +61,16 @@ impl CreationJournal for Journal {
 }
 
 #[derive(Default)]
-struct Escrow {
+pub(crate) struct Escrow {
     fail: bool,
     workspace: Mutex<HashMap<Uuid, WorkspaceSecrets>>,
     r2: Mutex<HashMap<Uuid, Credentials>>,
+}
+
+impl Escrow {
+    pub(crate) fn unavailable() -> Self {
+        Self { fail: true, ..Self::default() }
+    }
 }
 
 #[async_trait]
@@ -76,6 +82,15 @@ impl KeyEscrow for Escrow {
         let mut secrets = self.workspace.lock().unwrap();
         let keys = secrets.entry(workspace).or_insert(proposed);
         Ok(WorkspaceSecrets::from_escrow(Zeroizing::new(*keys.db_key()), Zeroizing::new(keys.admin_token().into())))
+    }
+
+    async fn load(&self, workspace: Uuid) -> Result<Option<WorkspaceSecrets>> {
+        if self.fail {
+            return Err(Error::Escrow);
+        }
+        Ok(self.workspace.lock().unwrap().get(&workspace).map(|keys| {
+            WorkspaceSecrets::from_escrow(Zeroizing::new(*keys.db_key()), Zeroizing::new(keys.admin_token().into()))
+        }))
     }
 }
 
@@ -115,6 +130,7 @@ enum Fault {
     Rejected(u16),
     RejectedWithForeignBucket(u16),
     ReplacedBucket,
+    LostConfirmation,
 }
 
 #[derive(Default)]
@@ -129,6 +145,15 @@ struct Cloud {
     bucket_lists: usize,
     token_pages: Vec<Value>,
     retain_deleted_token: bool,
+    lose_app_listing: bool,
+    machine_updates: usize,
+    configured_image_digest: Option<String>,
+}
+
+fn add_mount_details(config: &mut Value, volume: &Value) {
+    for field in ["name", "size_gb", "encrypted"] {
+        config["mounts"][0][field] = volume[field].clone();
+    }
 }
 
 impl Cloud {
@@ -153,6 +178,10 @@ impl Cloud {
         }
         self.resources.entry(resource).or_default().push(row);
         match fault {
+            Some(Fault::LostConfirmation) => {
+                self.lose_app_listing = true;
+                Ok(answer)
+            }
             Some(Fault::LostResponse) => Err(Error::Uncertain),
             Some(Fault::LostHttpResponse(status) | Fault::RejectedWithForeignBucket(status)) => {
                 check_status(reqwest::StatusCode::from_u16(status).unwrap())?;
@@ -166,6 +195,9 @@ impl Cloud {
         let name = resource_name(WORKSPACE);
         let response = match (method, path) {
             (Method::GET, ["apps"]) => {
+                if std::mem::take(&mut self.lose_app_listing) {
+                    return Err(Error::Uncertain);
+                }
                 assert!(url.query_pairs().any(|(key, value)| key == "org_slug" && value == "krnl-paid"));
                 json!({"apps": self.rows(Resource::App)})
             }
@@ -176,10 +208,11 @@ impl Cloud {
                 assert_eq!(body["idempotency_key"], name);
                 return self.add(
                     Resource::App,
-                    json!({"id": "app-id", "name": name, "network": name}),
-                    json!({"id": "app-id"}),
+                    json!({"id": "app-id", "name": name, "network": name, "organization": {"slug": "krnl-paid"}}),
+                    json!({"id": name}),
                 );
             }
+            (Method::GET, ["apps", app]) if *app == name => self.rows(Resource::App).pop().ok_or(Error::Http(404))?,
             (Method::GET, ["apps", app, "ip_assignments"]) if *app == name => {
                 json!({"ips": self.rows(Resource::Flycast)})
             }
@@ -213,6 +246,8 @@ impl Cloud {
                 let mut machine = body;
                 machine["id"] = json!("machine-id");
                 machine["state"] = json!("created");
+                machine["version"] = json!("version-1");
+                add_mount_details(&mut machine["config"], &self.resources[&Resource::Volume][0]);
                 let result = self.add(Resource::Machine, machine.clone(), machine);
                 if !self.rows(Resource::Machine).is_empty() {
                     self.resources.get_mut(&Resource::Volume).unwrap()[0]["attached_machine_id"] = json!("machine-id");
@@ -220,9 +255,18 @@ impl Cloud {
                 return result;
             }
             (Method::POST, ["apps", app, "machines", "machine-id"]) if *app == name => {
+                let volume = self.resources[&Resource::Volume][0].clone();
                 let machine = &mut self.resources.get_mut(&Resource::Machine).unwrap()[0];
-                assert_eq!(body["config"]["mounts"], machine["config"]["mounts"]);
+                if body["current_version"] != machine["version"] {
+                    return Err(Error::Http(409));
+                }
+                assert_eq!(body["skip_launch"], true);
+                assert_eq!(body["config"]["mounts"], json!([{"volume": "vol_123", "path": "/data"}]));
                 machine["config"] = body["config"].clone();
+                add_mount_details(&mut machine["config"], &volume);
+                self.machine_updates += 1;
+                machine["version"] = json!(format!("version-{}", self.machine_updates + 1));
+                machine["state"] = json!("stopped");
                 machine.clone()
             }
             (Method::POST, ["apps", app, "machines", "machine-id", action @ ("start" | "stop")]) if *app == name => {
@@ -360,6 +404,73 @@ impl Transport for TestTransport {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ProvisioningCloud(Arc<TestTransport>);
+
+impl ProvisioningCloud {
+    pub(crate) fn new() -> Self {
+        let api = Arc::new(TestTransport::default());
+        api.0.lock().unwrap().raw_r2_token = WorkspaceSecrets::generate().unwrap().admin_token().into();
+        Self(api)
+    }
+
+    pub(crate) fn connect(&self, journal: Arc<dyn CreationJournal>) -> (Box<dyn ProvisioningFly>, Box<dyn R2>) {
+        let mut fly = fly::Client::with_test_transport(journal.clone(), self.0.clone());
+        if let Some(digest) = &self.0 .0.lock().unwrap().configured_image_digest {
+            fly.use_image_digest(digest).unwrap();
+        }
+        (Box::new(fly), Box::new(r2::Client::with_test_transport(journal, self.0.clone())))
+    }
+
+    pub(crate) fn configure_image_digest(&self, digest: String) {
+        self.0 .0.lock().unwrap().configured_image_digest = Some(digest);
+    }
+
+    pub(crate) fn lose_app_confirmation(&self) {
+        self.0 .0.lock().unwrap().faults.insert(Resource::App, Fault::LostConfirmation);
+    }
+
+    pub(crate) fn lose_create_response(&self) {
+        self.0 .0.lock().unwrap().faults.insert(Resource::App, Fault::LostResponse);
+    }
+
+    pub(crate) fn duplicate_app(&self) {
+        let mut cloud = self.0 .0.lock().unwrap();
+        let rows = cloud.resources.get_mut(&Resource::App).unwrap();
+        let mut duplicate = rows[0].clone();
+        duplicate["id"] = json!("foreign-app");
+        rows.push(duplicate);
+    }
+
+    pub(crate) fn replace_volume(&self) {
+        self.0 .0.lock().unwrap().resources.get_mut(&Resource::Volume).unwrap()[0]["id"] = json!("foreign-volume");
+    }
+
+    pub(crate) fn replace_flycast(&self) {
+        self.0 .0.lock().unwrap().resources.get_mut(&Resource::Flycast).unwrap()[0]["ip"] = json!("fdaa:0:1::4");
+    }
+
+    pub(crate) fn creates(&self, resource: Resource) -> usize {
+        self.0 .0.lock().unwrap().creates.get(&resource).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn key_stages(&self) -> usize {
+        self.0 .0.lock().unwrap().staged.len()
+    }
+
+    pub(crate) fn machine_env(&self) -> Value {
+        self.0 .0.lock().unwrap().resources[&Resource::Machine][0]["config"]["env"].clone()
+    }
+
+    pub(crate) fn machine_state(&self) -> String {
+        self.0 .0.lock().unwrap().resources[&Resource::Machine][0]["state"].as_str().unwrap().into()
+    }
+
+    pub(crate) fn machine_image(&self) -> String {
+        self.0 .0.lock().unwrap().resources[&Resource::Machine][0]["config"]["image"].as_str().unwrap().into()
+    }
+}
+
 struct Harness {
     journal: Arc<Journal>,
     api: Arc<TestTransport>,
@@ -401,6 +512,7 @@ fn settings() -> MachineSettings<'static> {
         identity: WorkosIdentity::Solo("user_solo"),
         workos_issuer: "https://auth.krnlcloud.test",
         workos_jwks_url: "https://api.workos.test/sso/jwks/client",
+        workos_audience: None,
         workos_allowed_origin: "https://cloud.krnlcloud.test",
         initialise: true,
     }
@@ -418,6 +530,7 @@ async fn fly_creates_once_and_replays_recorded_resources() {
     for kind in [Resource::App, Resource::Flycast, Resource::Volume, Resource::Machine] {
         assert_eq!(h.creates(kind), 1);
     }
+    assert_eq!(h.journal.read(WORKSPACE, Resource::App).await.unwrap(), Some(Creation::Recorded("app-id".into())));
 
     h.fly.start_machine(WORKSPACE, settings()).await.unwrap();
     h.fly.wait_for_machine(WORKSPACE, MachineState::Started).await.unwrap();
@@ -425,6 +538,7 @@ async fn fly_creates_once_and_replays_recorded_resources() {
     h.fly.wait_for_machine(WORKSPACE, MachineState::Stopped).await.unwrap();
     let updated = h.fly.update_machine(WORKSPACE, MachineSettings { initialise: false, ..settings() }).await.unwrap();
     assert_eq!(updated.id, first.1);
+    assert_eq!(h.api.0.lock().unwrap().resources[&Resource::Machine][0]["config"]["mounts"][0]["encrypted"], true);
     h.fly.delete_machine(WORKSPACE).await.unwrap();
     h.fly.wait_for_machine(WORKSPACE, MachineState::Destroyed).await.unwrap();
     review(h.fly.ensure_machine(WORKSPACE, settings()).await);
@@ -435,6 +549,48 @@ async fn fly_creates_once_and_replays_recorded_resources() {
     h.fly.delete_app(WORKSPACE).await.unwrap();
     assert_eq!(h.creates(Resource::Machine), 1);
     assert_eq!(h.creates(Resource::Volume), 1);
+}
+
+#[tokio::test]
+async fn fly_rejects_a_delayed_update_after_a_replacement_worker_restarts() {
+    struct DelayedUpdate {
+        api: Arc<TestTransport>,
+        received: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Transport for DelayedUpdate {
+        async fn send(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>> {
+            if method == Method::POST && url.path().ends_with("/machines/machine-id") {
+                self.received.notify_one();
+                self.release.notified().await;
+            }
+            self.api.send(method, url, body).await
+        }
+    }
+
+    let h = Harness::new();
+    h.fly_resources().await;
+    h.fly.stop_machine(WORKSPACE).await.unwrap();
+    let delayed = Arc::new(DelayedUpdate {
+        api: h.api.clone(),
+        received: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let stale = fly::Client::with_test_transport(h.journal.clone(), delayed.clone());
+    let regular = || MachineSettings { initialise: false, ..settings() };
+    let (result, ()) = tokio::join!(stale.update_machine(WORKSPACE, regular()), async {
+        delayed.received.notified().await;
+        h.fly.update_machine(WORKSPACE, regular()).await.unwrap();
+        h.fly.start_machine(WORKSPACE, regular()).await.unwrap();
+        delayed.release.notify_one();
+    });
+    assert!(matches!(result, Err(Error::Http(409))));
+
+    let replay = h.fly.update_machine(WORKSPACE, regular()).await.unwrap();
+    assert_eq!(replay.state, "started");
+    assert_eq!(h.api.0.lock().unwrap().machine_updates, 1);
 }
 
 #[tokio::test]
@@ -583,6 +739,19 @@ async fn provisioning_keeps_secrets_out_of_logs_and_waits_for_escrow() {
 }
 
 #[tokio::test]
+async fn fly_stages_only_keys_loaded_from_escrow_for_its_workspace() {
+    let h = Harness::new();
+    h.fly.ensure_app(WORKSPACE).await.unwrap();
+    WorkspaceSecrets::escrow(Uuid::nil(), &h.escrow).await.unwrap();
+    review(h.fly.stage_escrowed_secrets(WORKSPACE, settings(), &h.escrow, None).await);
+    assert!(h.api.0.lock().unwrap().staged.is_empty());
+
+    WorkspaceSecrets::escrow(WORKSPACE, &h.escrow).await.unwrap();
+    h.fly.stage_escrowed_secrets(WORKSPACE, settings(), &h.escrow, None).await.unwrap();
+    assert_eq!(h.api.0.lock().unwrap().staged.len(), 1);
+}
+
+#[tokio::test]
 async fn fly_stages_no_secrets_if_an_unrecorded_machine_is_in_the_app() {
     let h = Harness::new();
     let app = h.fly.ensure_app(WORKSPACE).await.unwrap();
@@ -610,6 +779,9 @@ async fn fly_rejects_drift_on_the_recorded_machine_before_start_or_acceptance() 
         ("/image", json!(format!("registry.fly.io/krnl-serve@sha256:{}", "b".repeat(64)))),
         ("/guest/memory_mb", json!(1024)),
         ("/mounts/0/path", json!("/other")),
+        ("/mounts/0/name", json!("foreign-volume")),
+        ("/mounts/0/size_gb", json!(4)),
+        ("/mounts/0/encrypted", json!(false)),
         ("/services/0/ports/0/start_port", json!(80)),
         ("/env/KRNL_ALLOWED_HOSTS", json!("foreign.example.com")),
         ("/env/KRNL_INIT", json!("0")),

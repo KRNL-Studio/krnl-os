@@ -60,6 +60,10 @@ impl Config {
         }
         Ok(Self { base_domain, dashboard_host, trusted_fly_proxies })
     }
+
+    pub(crate) fn base_domain(&self) -> &str {
+        &self.base_domain
+    }
 }
 
 pub(crate) struct Gateway {
@@ -203,6 +207,13 @@ const ROUTABLE: &str = "
     SELECT w.id, w.slug, r.upstream_addr, w.generation
       FROM workspaces w JOIN resources r ON r.workspace_id = w.id
      WHERE w.access_state = 'active' AND w.slug IS NOT NULL AND r.upstream_addr IS NOT NULL
+       AND (
+         (r.provision_step IS NULL AND NOT EXISTS (
+           SELECT 1 FROM jobs j WHERE j.action = 'provision' AND j.workspace_id = w.id
+         ))
+         OR (r.provision_step = 'complete' AND r.provision_generation = w.generation)
+       )
+       AND r.provision_review IS NULL
        AND (w.billing_access_until IS NULL OR w.billing_access_until > unixepoch())";
 
 fn target_row(row: &krnl_store::rusqlite::Row<'_>) -> krnl_store::rusqlite::Result<Option<Target>> {
@@ -228,6 +239,11 @@ fn private_upstream(text: &str) -> Option<SocketAddr> {
 
 fn by_slug(conn: &Connection, slug: &str) -> Result<Option<Target>> {
     Ok(conn.query_row(&format!("{ROUTABLE} AND w.slug = ?1"), [slug], target_row).optional()?.flatten())
+}
+
+#[cfg(test)]
+pub(crate) fn test_route(conn: &Connection, slug: &str) -> Result<Option<String>> {
+    Ok(by_slug(conn, slug)?.map(|target| target.upstream.to_string()))
 }
 
 fn owned_target(conn: &Connection, owner: &str, id: &str) -> Result<Option<Target>> {

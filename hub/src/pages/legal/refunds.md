@@ -18,9 +18,9 @@ Every plan starts with a 14-day free trial. You need a card to start. Your first
 
 ## Cancelling
 
-- You can cancel at any time using the link in your Dodo Payments receipt emails or by emailing [team@krnl.studio](mailto:team@krnl.studio). We confirm cancellations within 2 business days.
+- You can cancel at any time using the link in your Dodo Payments receipt emails or by emailing [support@krnl.studio](mailto:support@krnl.studio). We confirm cancellations within 2 business days.
 - Cancelling stops the next renewal. You keep access until the end of the month you've paid for.
-- When your paid plan ends, we suspend the workspace and it becomes read-only. We keep the workspace for 30 days after suspension for recovery or export. We show you the deletion date at suspension and delete the workspace at the end of the 30 days. Email [team@krnl.studio](mailto:team@krnl.studio) to request an export.
+- When your paid plan ends, we suspend the workspace and it becomes read-only. We keep the workspace for 30 days after suspension for recovery or export. We show you the deletion date at suspension and delete the workspace at the end of the 30 days. Email [support@krnl.studio](mailto:support@krnl.studio) to request an export.
 
 ## Refunds
 
@@ -34,7 +34,7 @@ You can request a refund within 7 days of a paid charge.
 
 ## How to ask
 
-Write to [team@krnl.studio](mailto:team@krnl.studio) from the email address on your account, with the date of the charge. We reply within 2 business days. Dodo Payments sends the refund to the card or account you paid with, including the tax on it. It normally reaches you within 5 to 10 working days, depending on your bank.
+Write to [support@krnl.studio](mailto:support@krnl.studio) from the email address on your account, with the date of the charge. We reply within 2 business days. Dodo Payments sends the refund to the card or account you paid with, including the tax on it. It normally reaches you within 5 to 10 working days, depending on your bank.
 
 Please write to us before disputing a charge with your bank. It is usually faster, and we will fix a mistake.
 

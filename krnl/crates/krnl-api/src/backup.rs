@@ -48,7 +48,7 @@ mod format;
 mod pages;
 
 pub(crate) fn check_dbpage() -> Result<()> {
-    pages::require_dbpage(&Connection::open_in_memory()?)
+    pages::require_dbpage(&krnl_store::open_sqlite(Path::new(":memory:"), OpenFlags::default())?)
 }
 
 /// The backup job's settings.

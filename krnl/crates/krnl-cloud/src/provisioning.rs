@@ -1,0 +1,464 @@
+mod core;
+mod journal;
+
+#[cfg(test)]
+mod tests;
+
+use std::net::{Ipv6Addr, SocketAddrV6};
+use std::sync::Arc;
+
+use anyhow::{ensure, Context};
+use krnl_store::rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use uuid::Uuid;
+
+use crate::billing::queue::{self, Job};
+use crate::db::{normalise_slug, ControlDb};
+use crate::providers::fly::{self, MachineSettings, MachineState, ProvisioningFly, WorkosIdentity};
+use crate::providers::r2::{self, CredentialEscrow, R2};
+use crate::providers::secrets::{KeyEscrow, WorkspaceSecrets};
+use crate::providers::{CreationJournal, Error, Result};
+
+use self::core::{Core, PrivateCore, Target, VerifiedBackup};
+use self::journal::Lease;
+
+type Providers = (Box<dyn ProvisioningFly>, Box<dyn R2>);
+type Connect = dyn Fn(Arc<dyn CreationJournal>) -> Result<Providers> + Send + Sync;
+
+pub(crate) struct Worker {
+    connect: Box<Connect>,
+    keys: Arc<dyn KeyEscrow>,
+    storage_keys: Arc<dyn CredentialEscrow>,
+    core: Box<dyn Core>,
+    binding: Binding,
+}
+
+struct Binding {
+    base_domain: String,
+    origin: String,
+    issuer: String,
+    jwks: String,
+    audience: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    App,
+    Flycast,
+    Volume,
+    Escrow,
+    FlySecrets,
+    Bucket,
+    BucketToken,
+    StorageSecrets,
+    Machine,
+    RequestInitialStart,
+    StartInitial,
+    InitialHealth,
+    StopInitial,
+    RemoveInit,
+    StartRegular,
+    VerifyIdentity,
+    VerifyBackup,
+    Open,
+    Complete,
+}
+
+impl Step {
+    const CHECKPOINTS: [(Self, &'static str); 19] = [
+        (Self::App, "app"),
+        (Self::Flycast, "flycast"),
+        (Self::Volume, "volume"),
+        (Self::Escrow, "escrow"),
+        (Self::FlySecrets, "fly_secrets"),
+        (Self::Bucket, "bucket"),
+        (Self::BucketToken, "bucket_token"),
+        (Self::StorageSecrets, "storage_secrets"),
+        (Self::Machine, "machine"),
+        (Self::RequestInitialStart, "request_initial_start"),
+        (Self::StartInitial, "start_initial"),
+        (Self::InitialHealth, "initial_health"),
+        (Self::StopInitial, "stop_initial"),
+        (Self::RemoveInit, "remove_init"),
+        (Self::StartRegular, "start_regular"),
+        (Self::VerifyIdentity, "verify_identity"),
+        (Self::VerifyBackup, "verify_backup"),
+        (Self::Open, "open"),
+        (Self::Complete, "complete"),
+    ];
+
+    fn name(self) -> &'static str {
+        Self::CHECKPOINTS[self as usize].1
+    }
+
+    fn next(self) -> Self {
+        Self::CHECKPOINTS[self as usize + 1].0
+    }
+
+    fn read(name: &str) -> Option<Self> {
+        Self::CHECKPOINTS.iter().find_map(|&(step, label)| (label == name).then_some(step))
+    }
+}
+
+struct State {
+    step: Step,
+    entitled: bool,
+    host: String,
+    subject: String,
+    flycast: Option<String>,
+    image_digest: Option<String>,
+}
+
+impl State {
+    fn target(&self) -> Result<Target<'_>> {
+        let ip: Ipv6Addr = self
+            .flycast
+            .as_deref()
+            .and_then(|ip| ip.parse().ok())
+            .filter(|ip: &Ipv6Addr| ip.segments()[0] == 0xfdaa)
+            .ok_or(Error::OperatorReview("recorded private Flycast address is invalid"))?;
+        Ok(Target { address: SocketAddrV6::new(ip, 80, 0, 0), host: &self.host })
+    }
+
+    fn verified_target(&self, ip: Ipv6Addr) -> Result<Target<'_>> {
+        let target = self.target()?;
+        if target.address.ip() != &ip {
+            return Err(Error::OperatorReview("private Flycast address changed"));
+        }
+        Ok(target)
+    }
+}
+
+enum Work {
+    Done,
+    Paused,
+    Review(&'static str),
+    Run(State),
+}
+
+#[derive(Default)]
+struct Evidence {
+    network: Option<String>,
+    bucket: Option<String>,
+    backup: Option<VerifiedBackup>,
+    upstream: Option<String>,
+}
+
+impl Worker {
+    pub(crate) fn from_env(
+        base_domain: &str,
+        origin: String,
+        issuer: String,
+        jwks: String,
+        audience: Option<String>,
+        escrow: Arc<impl KeyEscrow + CredentialEscrow + 'static>,
+    ) -> Result<Self> {
+        Ok(Self {
+            connect: Box::new(|journal| {
+                let fly = fly::Client::from_env(journal.clone())?;
+                let r2 = r2::Client::from_env(journal)?;
+                Ok((Box::new(fly), Box::new(r2)))
+            }),
+            keys: escrow.clone(),
+            storage_keys: escrow,
+            core: Box::new(PrivateCore::new()?),
+            binding: Binding { base_domain: base_domain.into(), origin, issuer, jwks, audience },
+        })
+    }
+
+    pub(crate) async fn run_step(
+        &self,
+        db: &ControlDb,
+        job: Job,
+        clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> anyhow::Result<()> {
+        let lease = Lease::new(db.clone(), &job, clock).context("invalid provisioning job")?;
+        let setup = lease.clone();
+        let domain = self.binding.base_domain.clone();
+        let work = db
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let work = prepare(&tx, &setup, &domain)?;
+                tx.commit()?;
+                Ok(work)
+            })
+            .await?;
+        let result = match &work {
+            Work::Run(state) => tokio::time::timeout(queue::WORK_TIMEOUT, self.advance(&lease, state))
+                .await
+                .unwrap_or(Err(Error::Uncertain)),
+            _ => Ok(Evidence::default()),
+        };
+        db.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = lease.now();
+            if lease.held(&tx, now)? {
+                finish(&tx, &lease, &job, work, result, now)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load_keys(&self, lease: &Lease) -> Result<WorkspaceSecrets> {
+        WorkspaceSecrets::load_escrowed(lease.workspace, &*self.keys).await
+    }
+
+    async fn verify_identity(&self, id: Uuid, target: &Target<'_>, admin_token: &str) -> Result<()> {
+        if self.core.workspace_id(target, admin_token).await? != id {
+            return Err(Error::OperatorReview("core reported a different workspace ID"));
+        }
+        Ok(())
+    }
+
+    async fn advance(&self, lease: &Lease, state: &State) -> Result<Evidence> {
+        let (mut fly, r2) = (self.connect)(Arc::new(lease.clone()))?;
+        let id = lease.workspace;
+        match state.step {
+            Step::Machine => {
+                let digest = lease.pin_image_digest(fly.configured_image_digest()).await?;
+                fly.use_image_digest(&digest)?;
+            }
+            Step::StartInitial if state.entitled => fly.use_image_digest(recorded_image(state)?)?,
+            Step::RemoveInit | Step::StartRegular | Step::VerifyIdentity | Step::VerifyBackup | Step::Open => {
+                fly.use_image_digest(recorded_image(state)?)?;
+            }
+            _ => {}
+        }
+        let regular = MachineSettings {
+            host: &state.host,
+            identity: WorkosIdentity::Solo(&state.subject),
+            workos_issuer: &self.binding.issuer,
+            workos_jwks_url: &self.binding.jwks,
+            workos_audience: self.binding.audience.as_deref(),
+            workos_allowed_origin: &self.binding.origin,
+            initialise: false,
+        };
+        let initial = || MachineSettings { initialise: true, ..regular };
+        if matches!(state.step, Step::StartInitial | Step::StartRegular) && state.entitled && !lease.entitled().await? {
+            return Err(Error::Uncertain);
+        }
+        let mut evidence = Evidence::default();
+        match state.step {
+            Step::App => evidence.network = Some(fly.ensure_app(id).await?.network),
+            Step::Flycast => {
+                fly.ensure_flycast(id).await?;
+            }
+            Step::Volume => {
+                fly.ensure_volume(id).await?;
+            }
+            Step::Escrow => {
+                WorkspaceSecrets::escrow(id, &*self.keys).await?;
+            }
+            Step::FlySecrets => {
+                fly.stage_escrowed_secrets(id, initial(), &*self.keys, None).await?;
+            }
+            Step::Bucket => evidence.bucket = Some(r2.ensure_bucket(id).await?.name),
+            Step::BucketToken => {
+                r2.allocate(id, &*self.storage_keys).await?;
+            }
+            Step::StorageSecrets => {
+                let storage = r2.allocate(id, &*self.storage_keys).await?;
+                fly.stage_escrowed_secrets(id, initial(), &*self.keys, Some(&storage)).await?;
+            }
+            Step::Machine => {
+                fly.ensure_machine(id, initial()).await?;
+            }
+            // Checkpoint the start intent so suspension can clean up after a lost reply.
+            Step::RequestInitialStart => {}
+            Step::StartInitial if state.entitled => {
+                fly.start_machine(id, initial()).await?;
+            }
+            Step::InitialHealth if state.entitled => self.core.ready(&state.target()?).await?,
+            Step::StartInitial | Step::InitialHealth => {}
+            Step::StopInitial => {
+                fly.stop_machine(id).await?;
+                fly.wait_for_machine(id, MachineState::Stopped).await?;
+            }
+            Step::RemoveInit => {
+                fly.update_machine(id, regular).await?;
+            }
+            Step::StartRegular => {
+                fly.start_machine(id, regular).await?;
+            }
+            Step::VerifyIdentity => {
+                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
+                self.core.ready(&target).await?;
+                let keys = self.load_keys(lease).await?;
+                self.verify_identity(id, &target, keys.admin_token()).await?;
+            }
+            Step::VerifyBackup => {
+                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
+                let keys = self.load_keys(lease).await?;
+                self.verify_identity(id, &target, keys.admin_token()).await?;
+                let backup = self.core.first_verified_backup(&target, keys.admin_token()).await?;
+                if backup.reference.trim().is_empty() {
+                    return Err(Error::OperatorReview("verified backup reference is missing"));
+                }
+                evidence.backup = Some(backup);
+            }
+            Step::Open => {
+                let target = state.verified_target(fly.verify_running_machine(id, regular).await?)?;
+                let keys = self.load_keys(lease).await?;
+                self.verify_identity(id, &target, keys.admin_token()).await?;
+                evidence.upstream = Some(target.address.to_string());
+            }
+            Step::Complete => unreachable!("a completed provision is not runnable"),
+        }
+        Ok(evidence)
+    }
+}
+
+fn recorded_image(state: &State) -> Result<&str> {
+    state.image_digest.as_deref().ok_or(Error::OperatorReview("workspace image digest is missing"))
+}
+
+fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Work> {
+    let now = lease.now();
+    if !lease.held(conn, now)? {
+        return Ok(Work::Done);
+    }
+    let workspace = lease.workspace.to_string();
+    let workspace_row = conn
+        .query_row(
+            "SELECT w.slug, w.plan, w.access_state, w.billing_access_until, a.workos_subject
+             FROM workspaces w JOIN accounts a ON a.id = w.owner_id
+             WHERE w.id = ?1 AND w.generation = ?2",
+            params![workspace, lease.generation],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((slug, plan, access, until, subject)) = workspace_row else { return Ok(Work::Done) };
+    if access == "deleted" {
+        return Ok(Work::Done);
+    }
+    let entitled = access == "active" && until.is_some_and(|end| end > now);
+    if entitled {
+        conn.execute(
+            "INSERT INTO resources (workspace_id, provision_step, provision_generation) VALUES (?1, ?2, ?3)
+             ON CONFLICT (workspace_id) DO NOTHING",
+            params![workspace, Step::App.name(), lease.generation],
+        )?;
+    }
+    let resource = conn
+        .query_row(
+            "SELECT provision_step, provision_generation, flycast_ip, provision_review, installed_image_digest
+             FROM resources WHERE workspace_id = ?1",
+            [&workspace],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((step, generation, flycast, review, image_digest)) = resource else { return Ok(Work::Paused) };
+    if review.is_some() {
+        return Ok(Work::Done);
+    }
+    let step = step.as_deref().and_then(Step::read).filter(|_| generation == Some(lease.generation));
+    if !entitled
+        && !matches!(step, Some(Step::StartInitial | Step::InitialHealth | Step::StopInitial | Step::RemoveInit))
+    {
+        return Ok(Work::Paused);
+    }
+    let Some(step) = step else {
+        return Ok(Work::Review("workspace has resources outside this provisioning attempt"));
+    };
+    if step == Step::Complete {
+        return Ok(Work::Done);
+    }
+    if plan != "solo" {
+        return Ok(Work::Review("workspace has no WorkOS organisation binding"));
+    }
+    let Some(slug) = slug.filter(|slug| normalise_slug(slug).as_ref() == Some(slug)) else {
+        return Ok(Work::Review("workspace has no valid assigned slug"));
+    };
+    Ok(Work::Run(State { step, entitled, host: format!("{slug}.{domain}"), subject, flycast, image_digest }))
+}
+
+fn finish(
+    conn: &Connection,
+    lease: &Lease,
+    job: &Job,
+    work: Work,
+    result: Result<Evidence>,
+    now: i64,
+) -> anyhow::Result<()> {
+    let workspace = lease.workspace.to_string();
+    let fence: Option<bool> = conn
+        .query_row(
+            "SELECT access_state = 'active' AND coalesce(billing_access_until > ?3, 0)
+         FROM workspaces WHERE id = ?1 AND generation = ?2 AND access_state <> 'deleted'",
+            params![workspace, lease.generation, now],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut review = None;
+    match (work, result, fence) {
+        (_, _, None) | (Work::Done, _, _) => {}
+        (Work::Paused, _, _) => return queue::reschedule(conn, job, now + 60, 0),
+        (Work::Review(reason), _, _) | (Work::Run(_), Err(Error::OperatorReview(reason)), _) => review = Some(reason),
+        (Work::Run(_), Err(Error::Config(_)), _) => review = Some("provisioning configuration is invalid"),
+        (Work::Run(state), Err(_), _) => {
+            if job.attempts == 5 {
+                tracing::warn!(job_id = job.id, step = state.step.name(), "workspace provisioning is still retrying");
+            }
+            return queue::retry(conn, job, now);
+        }
+        (Work::Run(state), Ok(evidence), Some(entitled)) => {
+            if state.step == Step::Open && !entitled {
+                return queue::reschedule(conn, job, now + 60, 0);
+            }
+            let next = state.step.next();
+            let changed = conn.execute(
+                "UPDATE resources SET provision_step = ?2,
+                    fly_network = coalesce(?3, fly_network), r2_bucket_name = coalesce(?4, r2_bucket_name),
+                    last_verified_backup = coalesce(?5, last_verified_backup),
+                    last_verified_backup_at = CASE WHEN ?5 IS NOT NULL THEN ?6 ELSE last_verified_backup_at END,
+                    upstream_addr = ?7
+                 WHERE workspace_id = ?1 AND provision_step = ?8 AND provision_generation = ?9
+                   AND provision_review IS NULL AND (?7 IS NULL OR (
+                      fly_app_id IS NOT NULL AND fly_network IS NOT NULL AND flycast_ip IS NOT NULL
+                      AND fly_volume_id IS NOT NULL AND fly_machine_id IS NOT NULL AND installed_image_digest IS NOT NULL
+                      AND r2_bucket_id IS NOT NULL AND r2_bucket_name IS NOT NULL AND r2_token_id IS NOT NULL
+                      AND last_verified_backup IS NOT NULL AND last_verified_backup_at IS NOT NULL
+                   ))",
+                params![
+                    workspace, next.name(), evidence.network, evidence.bucket,
+                    evidence.backup.as_ref().map(|backup| &backup.reference),
+                    now, evidence.upstream, state.step.name(), lease.generation
+                ],
+            )?;
+            if changed == 0 {
+                review = Some("workspace is missing a recorded provisioning checkpoint");
+            } else if next != Step::Complete {
+                return queue::reschedule(conn, job, now, 0);
+            } else {
+                ensure!(evidence.upstream.is_some());
+                conn.execute("UPDATE workspaces SET observed_state = 'ready' WHERE id = ?1", [&workspace])?;
+            }
+        }
+    }
+    if let Some(reason) = review {
+        conn.execute(
+            "UPDATE resources SET provision_review = ?2, upstream_addr = NULL WHERE workspace_id = ?1",
+            params![workspace, reason],
+        )?;
+        tracing::warn!(job_id = job.id, "workspace provisioning needs operator review");
+    }
+    conn.execute("DELETE FROM jobs WHERE id = ?1", [job.id])?;
+    Ok(())
+}

@@ -1,0 +1,28 @@
+name: Transfer release files
+description: Send release files through a private OCI package, and receive them by digest.
+inputs:
+  path:
+    description: Directory to send or receive.
+    required: true
+  name:
+    description: Name of the files to send. Required when sending.
+  digest:
+    description: Manifest digest of the files to receive. Required when receiving.
+outputs:
+  digest:
+    description: Manifest digest of the files sent.
+    value: ${{ steps.transfer.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+      with:
+        version: '1.3.2'
+    - id: transfer
+      shell: bash
+      env:
+        REGISTRY_TOKEN: ${{ github.token }}
+        TRANSFER_PATH: ${{ inputs.path }}
+        TRANSFER_NAME: ${{ inputs.name }}
+        TRANSFER_DIGEST: ${{ inputs.digest }}
+      run: bash "$GITHUB_ACTION_PATH/transfer.sh"

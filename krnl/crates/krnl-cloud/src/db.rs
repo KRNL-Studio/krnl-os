@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/005-resources.sql"),
     include_str!("../migrations/006-billing.sql"),
     include_str!("../migrations/007-billing-review.sql"),
+    include_str!("../migrations/008-provisioning.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
@@ -92,24 +93,31 @@ pub(crate) struct Workspace {
     pub checkout_available: bool,
     #[serde(skip)]
     pub billing_portal_available: bool,
-    #[serde(skip)]
-    pub billing_provision_pending: bool,
 }
 
 // An expired attempt keeps its ID and audit history. Only a live reservation or an assigned
 // slug is shown, and only the assigned slug will be routable.
 const WORKSPACE_VIEW: &str = "
     SELECT w.id, w.display_name, coalesce(w.slug, r.slug), w.plan, w.seats, w.region,
-           CASE WHEN w.access_state = 'pending_checkout' AND w.slug IS NULL AND r.slug IS NULL
-                THEN 'reservation_expired' ELSE w.access_state END,
+           CASE
+               WHEN w.access_state = 'pending_checkout' AND w.slug IS NULL AND r.slug IS NULL
+                   THEN 'reservation_expired'
+               WHEN w.access_state = 'active' AND w.billing_access_until <= ?1 THEN 'suspended'
+               WHEN w.access_state = 'active' AND p.provision_review IS NOT NULL THEN 'needs_attention'
+               WHEN w.access_state = 'active' AND p.provision_step = 'complete'
+                   AND p.provision_generation = w.generation THEN 'ready'
+               WHEN w.access_state = 'active' AND EXISTS
+                   (SELECT 1 FROM jobs j WHERE j.workspace_id = w.id AND j.generation = w.generation
+                    AND j.action = 'provision') THEN 'provisioning'
+               ELSE w.access_state END,
            r.expires_at,
            (r.workspace_id IS NOT NULL AND w.access_state = 'pending_checkout'
              OR w.access_state = 'suspended' AND EXISTS
                  (SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.current = 1
                    AND s.state IN ('cancelled', 'expired', 'failed'))),
-           EXISTS (SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.current = 1),
-           (coalesce(w.billing_access_until > ?1, 0) AND w.access_state = 'active' AND w.observed_state = 'unprovisioned')
+           EXISTS (SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.current = 1)
       FROM workspaces w
+      LEFT JOIN resources p ON p.workspace_id = w.id
       LEFT JOIN slug_reservations r ON r.workspace_id = w.id AND (r.expires_at > ?1 OR EXISTS
            (SELECT 1 FROM checkout_attempts a WHERE a.workspace_id = w.id AND a.state IN ('open', 'bound')))
      WHERE w.owner_id = ?2";
@@ -126,7 +134,6 @@ fn workspace_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Workspace> {
         reservation_expires_at: row.get(7)?,
         checkout_available: row.get(8)?,
         billing_portal_available: row.get(9)?,
-        billing_provision_pending: row.get(10)?,
     })
 }
 

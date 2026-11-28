@@ -37,7 +37,7 @@ node --input-type=module -e 'import { manifestFor } from "./hub/scripts/kit-sign
 curl -fsSL https://os.krnl.studio/agent/kit.json | jq -r .version
 ```
 
-Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Restore or renew any missing or expired item in the owner console. Check that the public `KRNL_GITHUB_APP_CLIENT_ID` variable names the right GitHub App and that **GitHub App settings → General → Device Flow** is enabled. Keep these build inputs fixed from rehearsal through publication.
+Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Restore or renew any missing or expired item in the owner console. Check that the public `KRNL_GITHUB_APP_CLIENT_ID` variable names the right GitHub App and that **GitHub App settings → General → Device Flow** is enabled. Keep these build inputs fixed from rehearsal through publication.
 
 The health commit must match the chosen hosted deployment. The kit signature and all file hashes must pass. Compare the two kit versions when deploying the same checkout. The kit version is a content hash and the web version is a Git commit. The GitHub releases and their manifests carry the desktop and krnld version. If the web rollout needs a new deploy, use `npm run deploy` in `hub/` with the owner's approved credentials as described in [Go live](go-live.md), then repeat the checks. If the hosted kit stays on an earlier deploy by design, record its SHA and kit hash.
 
@@ -76,22 +76,47 @@ gh run list --repo "$source_repo" --workflow krnl-release.yml --event workflow_d
 gh run list --repo "$source_repo" --workflow krnld-release.yml --event workflow_dispatch --commit "$release_sha"
 gh run view "$desktop_run" --repo "$source_repo" --json headSha,conclusion,jobs
 gh run view "$runner_run" --repo "$source_repo" --json headSha,conclusion,jobs
-gh run download "$desktop_run" --repo "$source_repo" -n mac-packages-signed -D "$test_dir/mac"
-gh run download "$desktop_run" --repo "$source_repo" -n linux-packages -D "$test_dir/linux"
 ```
 
-Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, both Mac package checks, all Linux installs and opens, and the Linux fixture update job. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If artifact upload reports a storage quota, check organisation **Billing and licensing → Usage**, free or raise Actions storage and wait for recalculation before retrying. If the repo or inputs change, rehearse the new candidate.
+Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, both Mac package checks, all Linux installs and opens, and the Linux fixture update job. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If the repo or inputs change, rehearse the new candidate.
 
-Before tagging, download the Mac updater fixture and run it from the source checkout on a disposable test Mac or VM with a clean login keychain. Do this before the first launch of the signed app.
+From the frozen source checkout, use Bash with ORAS 1.3.2, Python 3 and OpenSSL. Use a GitHub account with read access to the private staging package and a classic PAT with `read:packages`. Get the `ghcr.io/...@sha256:...` references from the rehearsal's transfer steps. After a partial retry, use the references from the successful producer jobs.
+
+```bash
+gh run view "$desktop_run" --repo "$source_repo" --log |
+  grep -E -- '-(mac-packages-signed|linux-packages|update-test-mac|update-live-mac) \(ghcr.io/'
+
+restore_staged() {
+  local ref=$1 dest=$2 scratch token actor result=0
+  local registry=ghcr.io/krnl-studio/krnl-os-release-staging
+  [[ "$ref" == "$registry"@sha256:* && ! -e "$dest" ]] || return 2
+  actor=$(gh api user --jq .login) || return
+  read -rs -p 'GitHub Packages PAT: ' token || return
+  printf '\n'
+  scratch=$(mktemp -d) || return
+  GITHUB_ACTOR="$actor" REGISTRY_TOKEN="$token" GITHUB_REPOSITORY="$source_repo" \
+    GITHUB_WORKSPACE="$PWD" RUNNER_TEMP="$scratch" TRANSFER_PATH="$dest" \
+    TRANSFER_NAME= TRANSFER_DIGEST="${ref#*@}" \
+    bash .github/actions/release-transfer/transfer.sh || result=$?
+  rmdir "$scratch"
+  return "$result"
+}
+
+# Set the three *_ref variables to the corresponding digest references from the log.
+restore_staged "$mac_signed_ref" "$test_dir/mac"
+restore_staged "$linux_packages_ref" "$test_dir/linux"
+restore_staged "$mac_update_ref" "$test_dir/update-test-mac"
+```
+
+The transfer script authenticates to GHCR, checks the manifest and the `files.tar` payload against their SHA-256 digests, and extracts the verified files into the requested folder. Run the Mac fixture on a disposable test Mac or VM with a clean login keychain before the first launch of the signed app.
 
 ```sh
-gh run download "$desktop_run" --repo "$source_repo" -n update-test-mac -D "$test_dir/update-test-mac"
 CI=true UPDATE_TEST_CI_MAC=1 krnl/tools/update-test.sh run "$test_dir/update-test-mac"
 ```
 
 ### Signed Mac checklist
 
-On a disposable test Mac or VM, set `dmg` to the signed image from the artifact and `test_dir` to a private, empty test folder. Use a fresh login keychain for this user. Open from a writable copy of the signed app so it can restart normally.
+On a disposable test Mac or VM, set `dmg` to the signed image in `$test_dir/mac/dmg` and `test_dir` to a private, empty test folder. Use a fresh login keychain for this user. Open from a writable copy of the signed app so it can restart normally.
 
 ```sh
 codesign --verify --verbose=2 "$dmg"
@@ -183,7 +208,20 @@ for feed in app krnld; do
 done
 ```
 
-Expect `app-v0.1.0` as latest, two public releases and both feeds at `0.1.0`. Expect the Mac DMG and app archive, the Linux packages, the four krnld archives, their update signatures and the respective manifest. The live AppImage job must update its fixture from `0.0.1` and relaunch on `0.1.0`. On a disposable Mac or VM with a clean login keychain, download `update-live-mac` from the tag run and verify the Mac update with `CI=true UPDATE_TEST_CI_MAC=1 krnl/tools/update-test.sh live "$test_dir/update-live-mac" "$version"`. Prepare a disposable runner with an older test binary that pins the production feed and key, since this is the first public release. Use `krnld update --check` to see the offer and `krnld update` while idle to exercise verification and installation. Confirm `krnld version` says `krnld 0.1.0`. The hosted Node kit does not install the Rust runner; its separate smoke check is in step 2.
+Expect `app-v0.1.0` as latest, two public releases and both feeds at `0.1.0`. Expect the Mac DMG and app archive, the Linux packages, the four krnld archives, their update signatures and the respective manifest. The live AppImage job must update its fixture from `0.0.1` and relaunch on `0.1.0`. Prepare a disposable runner with an older test binary that pins the production feed and key, since this is the first public release. Use `krnld update --check` to see the offer and `krnld update` while idle to exercise verification and installation. Confirm `krnld version` says `krnld 0.1.0`. The hosted Node kit does not install the Rust runner; its separate smoke check is in step 2.
+
+On a disposable Mac or VM with a clean login keychain, load the `restore_staged` function above from the frozen source checkout. Set `mac_live_ref` to the rehearsal's `update-live-mac` digest. The rehearsal uses the same commit as the tag and keeps this fixture available after the tag run cleans up its own bundles.
+
+```bash
+restore_staged "$mac_live_ref" "$test_dir/update-live-mac" &&
+  CI=true UPDATE_TEST_CI_MAC=1 krnl/tools/update-test.sh live "$test_dir/update-live-mac" "$version"
+```
+
+The desktop tag run deletes its staging versions after publication and the live Linux update check succeed. The krnld tag run deletes them after publication succeeds. The source repository needs admin access under **Manage Actions access** on the staging package for its workflow token to delete versions. Failed tag runs keep their files for diagnosis or retry. After finishing the Mac live check and any diagnosis, clean each rehearsal or abandoned run by ID. Use an account with package admin access and a classic PAT with `read:packages` and `delete:packages` supplied through `GH_TOKEN`.
+
+```sh
+bash .github/actions/release-transfer/cleanup.sh "$source_repo" "$run_id"
+```
 
 If a feed or asset still serves an older version, allow the publisher's ten-minute readback to finish. Check its log before retrying. If an already-offered artifact fails the live update or the signed app checks, withdraw the affected release.
 

@@ -1,0 +1,188 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use krnl_store::rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use uuid::Uuid;
+
+use crate::billing::queue::{self, Job};
+use crate::db::ControlDb;
+use crate::providers::{Creation, CreationJournal, Error, Resource, Result};
+
+#[derive(Clone)]
+pub(super) struct Lease {
+    pub db: ControlDb,
+    pub workspace: Uuid,
+    pub generation: i64,
+    pub job_id: i64,
+    token: String,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+impl Lease {
+    pub(super) fn new(db: ControlDb, job: &Job, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Option<Self> {
+        let id = job.workspace.as_deref()?;
+        let workspace = Uuid::parse_str(id).ok()?;
+        if id != workspace.to_string() || job.reference != id {
+            return None;
+        }
+        Some(Self {
+            db,
+            workspace,
+            generation: job.generation?,
+            job_id: job.id,
+            token: job.token.clone(),
+            clock: Arc::new(clock),
+        })
+    }
+
+    pub(super) fn held(&self, conn: &Connection, now: i64) -> anyhow::Result<bool> {
+        queue::lease_held(conn, self.job_id, &self.token, now)
+    }
+
+    pub(super) fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    pub(super) async fn entitled(&self) -> Result<bool> {
+        let lease = self.clone();
+        self.journal(self.workspace, move |conn, id| {
+            Ok(conn.query_row(
+                "SELECT access_state = 'active' AND coalesce(billing_access_until > ?2, 0)
+                 FROM workspaces WHERE id = ?1",
+                params![id, lease.now()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Persist the intended digest before the machine create request.
+    pub(super) async fn pin_image_digest(&self, configured: &str) -> Result<String> {
+        let configured = configured.to_owned();
+        self.journal(self.workspace, move |conn, id| {
+            Ok(conn.query_row(
+                "UPDATE resources SET installed_image_digest = coalesce(installed_image_digest, ?2)
+                 WHERE workspace_id = ?1 RETURNING installed_image_digest",
+                params![id, configured],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    async fn journal<T: Send + 'static>(
+        &self,
+        workspace: Uuid,
+        f: impl FnOnce(&Connection, &str) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        if self.workspace != workspace {
+            return Err(Error::Journal);
+        }
+        let lease = self.clone();
+        self.db
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let id = workspace.to_string();
+                let current: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM workspaces w JOIN resources r ON r.workspace_id = w.id
+                        WHERE w.id = ?1 AND w.generation = ?2 AND r.provision_generation = ?2)",
+                    params![id, lease.generation],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(current && lease.held(&tx, lease.now())?);
+                let result = f(&tx, &id)?;
+                tx.commit()?;
+                Ok(result)
+            })
+            .await
+            .map_err(|_| Error::Journal)
+    }
+}
+
+// Only these fixed column names may be interpolated in SQL.
+fn column(resource: Resource) -> &'static str {
+    match resource {
+        Resource::App => "fly_app_id",
+        Resource::Flycast => "flycast_ip",
+        Resource::Volume => "fly_volume_id",
+        Resource::Machine => "fly_machine_id",
+        Resource::Bucket => "r2_bucket_id",
+        Resource::BucketToken => "r2_token_id",
+    }
+}
+
+fn read_id(conn: &Connection, workspace: &str, column: &str) -> krnl_store::rusqlite::Result<Option<String>> {
+    conn.query_row(&format!("SELECT {column} FROM resources WHERE workspace_id = ?1"), [workspace], |row| row.get(0))
+}
+
+#[async_trait]
+impl CreationJournal for Lease {
+    async fn read(&self, workspace: Uuid, resource: Resource) -> Result<Option<Creation>> {
+        let column = column(resource);
+        self.journal(workspace, move |conn, id| {
+            if let Some(record) = read_id(conn, id, column)? {
+                return Ok(Some(Creation::Recorded(record)));
+            }
+            let attempt: Option<Option<u16>> = conn
+                .query_row(
+                    "SELECT rejection FROM resource_create_attempts WHERE workspace_id = ?1 AND kind = ?2",
+                    params![id, column],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(attempt.map(|rejection| rejection.map_or(Creation::Pending, Creation::Rejected)))
+        })
+        .await
+    }
+
+    async fn claim(&self, workspace: Uuid, resource: Resource) -> Result<bool> {
+        let column = column(resource);
+        self.journal(workspace, move |conn, id| {
+            if read_id(conn, id, column)?.is_some() {
+                return Ok(false);
+            }
+            Ok(conn.execute(
+                "INSERT INTO resource_create_attempts (workspace_id, kind) VALUES (?1, ?2)
+                 ON CONFLICT (workspace_id, kind) DO UPDATE SET rejection = NULL WHERE rejection <> 409",
+                params![id, column],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn reject(&self, workspace: Uuid, resource: Resource, status: u16) -> Result<()> {
+        let column = column(resource);
+        self.journal(workspace, move |conn, id| {
+            anyhow::ensure!(
+                conn.execute(
+                    "UPDATE resource_create_attempts SET rejection = ?3
+                     WHERE workspace_id = ?1 AND kind = ?2 AND rejection IS NULL",
+                    params![id, column, status],
+                )? == 1
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn record(&self, workspace: Uuid, resource: Resource, record: &str) -> Result<()> {
+        let column = column(resource);
+        let record = record.to_owned();
+        self.journal(workspace, move |conn, id| {
+            anyhow::ensure!(!record.is_empty());
+            if let Some(original) = read_id(conn, id, column)? {
+                anyhow::ensure!(original == record);
+                return Ok(());
+            }
+            anyhow::ensure!(
+                conn.execute(
+                    "DELETE FROM resource_create_attempts WHERE workspace_id = ?1 AND kind = ?2 AND rejection IS NULL",
+                    params![id, column],
+                )? == 1
+            );
+            conn.execute(&format!("UPDATE resources SET {column} = ?2 WHERE workspace_id = ?1"), params![id, record])?;
+            Ok(())
+        })
+        .await
+    }
+}

@@ -15,7 +15,7 @@ test('an account creates three workspaces and is then refused a fourth, with a p
   const fourth = await refusal(rohit.mutation(api.workspaces.create, { name: 'Four' }));
   expect(fourth).toMatchObject({ code: 'limit_reached' });
   expect(fourth!.message).toBe(
-    'One account can create up to 3 workspaces, and you have 3. To make room for another, email team@krnl.studio. You can still join any workspace you are invited to.',
+    'One account can create up to 3 workspaces, and you have 3. To make room for another, email support@krnl.studio. You can still join any workspace you are invited to.',
   );
   expect(await rohit.query(api.workspaces.mine, {})).toHaveLength(3);
   // The cap is per account.

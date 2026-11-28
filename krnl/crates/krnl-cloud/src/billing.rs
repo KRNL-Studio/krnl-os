@@ -1,6 +1,6 @@
 mod checkout;
 mod dodo;
-mod queue;
+pub(crate) mod queue;
 mod reconcile;
 
 #[cfg(test)]
@@ -120,8 +120,12 @@ impl Billing {
         targets
     }
 
-    pub(crate) async fn run(self: Arc<Self>, db: crate::db::ControlDb) {
-        queue::run(db, self).await;
+    pub(crate) async fn run(
+        self: Arc<Self>,
+        db: crate::db::ControlDb,
+        provisioning: Option<Arc<crate::provisioning::Worker>>,
+    ) {
+        queue::run(db, self, provisioning).await;
     }
 }
 

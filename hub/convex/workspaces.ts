@@ -42,8 +42,8 @@ export const create = mutation({
       fail(
         'limit_reached',
         cap
-          ? `One account can create up to ${cap} ${cap === 1 ? 'workspace' : 'workspaces'}, and you have ${made.length === 1 ? 'one' : made.length}. To make room for another, email team@krnl.studio. You can still join any workspace you are invited to.`
-          : 'Creating workspaces is closed right now. Email team@krnl.studio, or join a workspace you are invited to.',
+          ? `One account can create up to ${cap} ${cap === 1 ? 'workspace' : 'workspaces'}, and you have ${made.length === 1 ? 'one' : made.length}. To make room for another, email support@krnl.studio. You can still join any workspace you are invited to.`
+          : 'Creating workspaces is closed right now. Email support@krnl.studio, or join a workspace you are invited to.',
       );
     const workspaceId = await ctx.db.insert('workspaces', { name: clean, color: pickColor(clean), createdBy: user._id });
     await ctx.db.insert('members', { workspaceId, kind: 'human', userId: user._id, name: user.name, role: 'owner' });

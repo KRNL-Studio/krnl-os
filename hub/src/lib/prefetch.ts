@@ -23,6 +23,10 @@ export const prefetchFor: Record<string, ((path?: string) => void) | undefined> 
 
 /** Load the page a path will open, ahead of the click. Only the one page, never the lot. */
 export function prefetchRoute(path: string) {
+  // A signed-in visit to / lands on the inbox; any other path outside /w/ is a public page.
+  if (path === '/') { void import('@/inbox/Inbox'); return; }
+  const workspace = /^\/w\/[^/]+(?:\/|$)/.exec(path);
+  if (!workspace) return;
   // A page inside a project opens through the project's page, which is code of its own: warming
   // only the board under it left the project's page to load after the shell, then the board (KOB-83).
   const inProject = /^\/w\/[^/]+\/p\/[^/]+/.test(path);
@@ -31,8 +35,8 @@ export function prefetchRoute(path: string) {
   if (/\/databases\/[^/]+/.test(path)) { void import('@/databases/DatabasePage'); return; }
   if (/\/docs\/[^/]+/.test(path)) return prefetchDocs();
   if (/\/boards\/[^/]+/.test(path)) return prefetchBoards();
-  const page = path.replace(/^\/w\/[^/]+\/?/, '').split('/')[0];
-  if (path === '/' || page === '' || page === 'inbox') void import('@/inbox/Inbox');
+  const page = path.slice(workspace[0].length).split('/')[0];
+  if (page === '' || page === 'inbox') void import('@/inbox/Inbox');
   else if (page === 'chat') void import('@/chat/ChatPage');
   else if (page === 'my-issues') void import('@/issues/MyIssues');
   else if (page === 'agents') void import('@/agents/AgentsPage');
