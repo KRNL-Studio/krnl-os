@@ -275,6 +275,7 @@ pub(super) fn expire_unverified(conn: &Transaction<'_>, env: &str, job: &Job, no
         .optional()?;
     if let Some((workspace, deadline)) = suspended {
         enqueue_suspension(conn, &workspace, deadline, now)?;
+        email::supersede_stale_billing_notices(conn, &workspace, None)?;
     }
     Ok(())
 }
@@ -636,6 +637,7 @@ fn apply_subscription(
         let cycle = format!("{}:{due}", attempt.id);
         email::enqueue(conn, &attempt.workspace, &cycle, Notice::PaymentFailed { grace_end }, now)?;
     }
+    email::supersede_stale_billing_notices(conn, &attempt.workspace, None)?;
     if qualifies && access.billing == "trialing" && sub.status == Status::Active && !sub.cancel_at_next_billing_date {
         let charge_at = sub.next_billing_date.as_second();
         let remind_at = charge_at - TRIAL_NOTICE_SECS;

@@ -49,6 +49,13 @@ pub(crate) async fn send_one(db: &ControlDb, now: i64) -> Value {
     serde_json::from_str(accepted.values().next().unwrap()).unwrap()
 }
 
+pub(crate) async fn assert_no_delivery(db: &ControlDb, now: i64) {
+    let dashboard = DASHBOARD.parse().unwrap();
+    let sender = FakeResend::default();
+    assert!(!tick(db, &dashboard, FROM, &sender, move || now).await.unwrap());
+    assert!(sender.accepted.into_inner().unwrap().is_empty());
+}
+
 fn db() -> (tempfile::TempDir, ControlDb) {
     let dir = tempfile::tempdir().unwrap();
     let db = ControlDb::open(&dir.path().join("control.db"), &[1; 32]).unwrap();
@@ -147,6 +154,25 @@ async fn an_unresolved_send_is_held_before_resend_forgets_the_idempotency_key() 
     assert!(tick(&db, &dashboard, FROM, &sender, || NOW).await.unwrap());
     assert!(!tick(&db, &dashboard, FROM, &sender, || NOW + RETRY_WINDOW_SECS).await.unwrap());
     assert_eq!(state(&db), (1, "held".into(), None));
+}
+
+#[tokio::test]
+async fn worker_supersedes_a_notice_for_an_earlier_suspension() {
+    let (_dir, db) = db();
+    let deadline = NOW + 30 * 24 * 60 * 60;
+    db.with_connection(|conn| {
+        let tx = conn.transaction()?;
+        enqueue(&tx, "ws", "previous-suspension", Notice::Suspended { retention_deadline: deadline }, NOW)?;
+        tx.execute(
+            "UPDATE workspaces SET access_state = 'suspended', suspended_at = ?1, retention_deadline = ?2",
+            params![NOW + 1, deadline + 1],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .unwrap();
+    assert_no_delivery(&db, NOW + 1).await;
+    assert_eq!(state(&db), (1, "superseded".into(), None));
 }
 
 #[test]

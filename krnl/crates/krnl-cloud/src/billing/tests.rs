@@ -527,6 +527,46 @@ async fn failed_collection_expires_grace_and_sets_retention() {
 }
 
 #[tokio::test]
+async fn reconciliation_supersedes_a_payment_failure_on_settlement() {
+    let fixture = Fixture::new().await;
+    let (id, _, due) = fixture.start_trial().await;
+    fixture.renewal("sub_first", "pay_failed", due, "failed");
+    fixture.drain(due).await;
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_failed' AND state = 'pending'"),
+        1
+    );
+
+    fixture.renewal("sub_first", "pay_recovered", due, "succeeded");
+    fixture.event("msg_recovered", "payment.succeeded", due + 60, json!({"payment_id": "pay_recovered"})).await;
+    fixture.drain(due + 60).await;
+    assert_eq!(fixture.workspace(&id).0, "paid");
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_failed' AND state = 'superseded'"),
+        1
+    );
+    crate::email::tests::assert_no_delivery(&fixture.state.db, due + 60).await;
+}
+
+#[tokio::test]
+async fn worker_supersedes_a_payment_failure_for_an_earlier_cycle() {
+    let fixture = Fixture::new().await;
+    let (id, _, due) = fixture.start_trial().await;
+    fixture.renewal("sub_first", "pay_failed", due, "failed");
+    fixture.drain(due).await;
+    fixture.conn(|conn| {
+        conn.execute("UPDATE subscriptions SET grace_due = grace_due + 1 WHERE current = 1", []).unwrap();
+    });
+
+    assert_eq!(fixture.workspace(&id).0, "past_due");
+    crate::email::tests::assert_no_delivery(&fixture.state.db, due).await;
+    assert_eq!(
+        fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_failed' AND state = 'superseded'"),
+        1
+    );
+}
+
+#[tokio::test]
 async fn cancellation_honours_the_paid_period_and_recovery_has_no_trial() {
     let fixture = Fixture::new().await;
     let (id, owner, due) = fixture.start_trial().await;
@@ -540,6 +580,7 @@ async fn cancellation_honours_the_paid_period_and_recovery_has_no_trial() {
     assert_eq!(fixture.workspace(&id).1, "active");
     fixture.drain(until).await;
     assert_eq!(fixture.workspace(&id).1, "suspended");
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'suspended' AND state = 'pending'"), 1);
     assert_eq!(fixture.checkout(&owner, &id, "1", "0").await, StatusCode::SEE_OTHER);
     {
         let fake = fixture.fake.lock().unwrap();
@@ -553,6 +594,7 @@ async fn cancellation_honours_the_paid_period_and_recovery_has_no_trial() {
     );
     fixture.drain(until).await;
     assert_eq!(fixture.workspace(&id).3, Some(until + 30 * DAY));
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'suspended' AND state = 'superseded'"), 1);
     assert_eq!(
         fixture
             .event("msg_old_cancellation", "subscription.cancelled", due, json!({"subscription_id": "sub_first"}))

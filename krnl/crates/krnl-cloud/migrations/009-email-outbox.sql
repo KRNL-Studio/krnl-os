@@ -16,7 +16,7 @@ CREATE TABLE email_outbox (
     notice TEXT NOT NULL,
     run_after INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'sent', 'expired', 'held')),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'sent', 'expired', 'held', 'superseded')),
     attempts INTEGER NOT NULL DEFAULT 0,
     first_attempt_at INTEGER,
     recipient TEXT,

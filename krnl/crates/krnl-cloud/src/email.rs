@@ -146,6 +146,29 @@ pub(crate) fn enqueue(tx: &Transaction<'_>, workspace: &str, event_key: &str, no
     Ok(())
 }
 
+pub(crate) fn supersede_stale_billing_notices(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    notice_id: Option<&str>,
+) -> Result<usize> {
+    Ok(tx.execute(
+        "UPDATE email_outbox AS e SET state = 'superseded', payload = NULL, recipient = NULL,
+            lease_token = NULL, lease_until = NULL
+         WHERE e.workspace_id = ?1 AND (?2 IS NULL OR e.id = ?2)
+           AND e.state IN ('pending', 'held') AND e.kind IN ('payment_failed', 'suspended')
+           AND NOT EXISTS (
+               SELECT 1 FROM workspaces w LEFT JOIN subscriptions s ON s.workspace_id = w.id AND s.current = 1
+               WHERE w.id = e.workspace_id AND CASE e.kind
+                   WHEN 'suspended' THEN w.access_state = 'suspended' AND w.suspended_at IS NOT NULL
+                       AND w.retention_deadline = e.expires_at
+                   ELSE w.billing_state = 'past_due' AND w.access_state = 'active'
+                       AND e.event_key = s.attempt_id || ':' || s.grace_due
+               END
+           )",
+        params![workspace, notice_id],
+    )?)
+}
+
 pub(crate) fn withdraw_trial(tx: &Transaction<'_>, workspace: &str, attempt_id: &str, now: i64) -> Result<()> {
     // A reminder that has never been attempted can be queued again if the owner reverses cancellation.
     tx.execute(

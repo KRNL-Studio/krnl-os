@@ -6,7 +6,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::resend::{SendError, Sender};
-use super::{Notice, Resend};
+use super::{supersede_stale_billing_notices, Notice, Resend};
 use crate::db::ControlDb;
 
 const LEASE_SECS: i64 = 90;
@@ -43,50 +43,55 @@ fn claim(conn: &mut Connection, dashboard: &Url, from: &str, now: i64) -> Result
         tracing::warn!(count = held, "customer email held after retry window expired or verified recipient changed");
     }
 
-    let row = tx
-        .query_row(
-            "SELECT e.id, e.workspace_id, w.display_name, e.notice, a.verified_email, e.payload, e.attempts
-         FROM email_outbox e JOIN workspaces w ON w.id = e.workspace_id
-         JOIN accounts a ON a.id = w.owner_id
-         WHERE e.state = 'pending' AND e.run_after <= ?1 AND coalesce(e.lease_until, 0) <= ?1
-           AND w.access_state <> 'deleted' AND a.verified_email IS NOT NULL
-         ORDER BY e.run_after, e.id LIMIT 1",
-            [now],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, u32>(6)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((id, workspace, name, notice, recipient, payload, attempts)) = row else {
+    loop {
+        let row = tx
+            .query_row(
+                "SELECT e.id, e.workspace_id, w.display_name, e.notice, a.verified_email, e.payload, e.attempts
+             FROM email_outbox e JOIN workspaces w ON w.id = e.workspace_id
+             JOIN accounts a ON a.id = w.owner_id
+             WHERE e.state = 'pending' AND e.run_after <= ?1 AND coalesce(e.lease_until, 0) <= ?1
+               AND w.access_state <> 'deleted' AND a.verified_email IS NOT NULL
+             ORDER BY e.run_after, e.id LIMIT 1",
+                [now],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, u32>(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, workspace, name, notice, recipient, payload, attempts)) = row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if supersede_stale_billing_notices(&tx, &workspace, Some(&id))? != 0 {
+            continue;
+        }
+        let payload = match payload {
+            Some(payload) => payload,
+            None => serde_json::to_string(&serde_json::from_str::<Notice>(&notice)?.render(
+                dashboard,
+                &workspace,
+                &name,
+                from,
+                recipient.clone(),
+            )?)?,
+        };
+        let token = Uuid::new_v4().to_string();
+        tx.execute(
+            "UPDATE email_outbox SET lease_token = ?2, lease_until = ?3, payload = ?4, recipient = ?5,
+                first_attempt_at = coalesce(first_attempt_at, ?6) WHERE id = ?1",
+            params![id, token, now + LEASE_SECS, payload, recipient, now],
+        )?;
         tx.commit()?;
-        return Ok(None);
-    };
-    let payload = match payload {
-        Some(payload) => payload,
-        None => serde_json::to_string(&serde_json::from_str::<Notice>(&notice)?.render(
-            dashboard,
-            &workspace,
-            &name,
-            from,
-            recipient.clone(),
-        )?)?,
-    };
-    let token = Uuid::new_v4().to_string();
-    tx.execute(
-        "UPDATE email_outbox SET lease_token = ?2, lease_until = ?3, payload = ?4, recipient = ?5,
-            first_attempt_at = coalesce(first_attempt_at, ?6) WHERE id = ?1",
-        params![id, token, now + LEASE_SECS, payload, recipient, now],
-    )?;
-    tx.commit()?;
-    Ok(Some(Delivery { id, token, payload, attempts }))
+        return Ok(Some(Delivery { id, token, payload, attempts }));
+    }
 }
 
 pub(crate) async fn run(db: ControlDb, dashboard: Url, sender: Resend) {
