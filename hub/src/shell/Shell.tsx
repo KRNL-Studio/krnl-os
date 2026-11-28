@@ -61,7 +61,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Kbd } from '@/components/ui/kbd';
 import { Loading, PageLoading } from './Loading';
-import { WorkspaceContext, isAdmin, atLeast, type WorkspaceData, ShellActions, useShellActions } from './workspace';
+import { WorkspaceContext, isAdmin, type WorkspaceData, ShellActions, useShellActions } from './workspace';
 import { CommandMenu } from './CommandMenu';
 import { NewProjectDialog } from './NewProjectDialog';
 import { InviteDialog } from './InviteDialog';
@@ -73,7 +73,7 @@ import { PageHeader } from './PageHeader';
 import { PanelBoundary } from './PanelBoundary';
 import { SkipLink } from './SkipLink';
 import { MAIN_ID } from './skipTarget';
-import { projectPages } from './projectPages';
+import { listedProjects, offersAgents, offersKnowledge, projectPages } from './projectPages';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
@@ -192,6 +192,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
   const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;
   const general = data.channels.find((c) => !c.projectId);
   const canCreateProject = data.me.role !== 'guest';
+  const projects = listedProjects(data);
 
   return (
     <Sidebar variant="inset" collapsible="offcanvas" aria-label="Workspace navigation">
@@ -232,13 +233,8 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
               <NavItem to={`${base}/inbox`} icon={InboxIcon} label="Inbox" badge={inboxCount || undefined} />
               <NavItem to={`${base}/my-issues`} icon={CircleDot} label="My issues" />
               {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} label="general" />}
-              {(atLeast(data.perms.docs, 'view') ||
-                data.projects.some((project) => atLeast(project.perms.docs, 'view'))) && (
-                <NavItem to={`${base}/docs`} icon={FileText} label="Knowledge" />
-              )}
-              {atLeast(data.perms.agents, 'view') && (
-                <NavItem to={`${base}/agents`} icon={Bot} label="Agents" />
-              )}
+              {offersKnowledge(data) && <NavItem to={`${base}/docs`} icon={FileText} label="Knowledge" />}
+              {offersAgents(data) && <NavItem to={`${base}/agents`} icon={Bot} label="Agents" />}
               <NavItem to={`${base}/history`} icon={History} label="History" />
             </SidebarMenu>
           </SidebarGroupContent>
@@ -260,12 +256,11 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
           </div>
           <SidebarGroupContent>
             <SidebarMenu>
-              {data.projects
-                .filter((p) => p.project.status !== 'archived')
-                .map(({ project, perms }) => (
-                  <ProjectItem key={project._id} base={base} project={project} perms={perms} />
-                ))}
-              {!data.projects.length && (
+              {projects.map(({ project, perms }) => (
+                <ProjectItem key={project._id} base={base} project={project} perms={perms} />
+              ))}
+              {/* Every project archived reads the same as none: the archive is in Settings. */}
+              {!projects.length && (
                 <p className="px-2 py-1.5 text-base text-muted-foreground">
                   {canCreateProject ? 'No projects yet. Press + to add one.' : 'No projects shared with you yet.'}
                 </p>

@@ -1,13 +1,20 @@
 import { Component, type ReactNode } from 'react';
-import { useLocation } from 'react-router';
+import { Link, useLocation } from 'react-router';
 import { ConvexError } from 'convex/values';
 import { useConvex } from 'convex/react';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
 import { errorText } from '@/lib/errors';
 import { reportClientError } from '@/lib/reportError';
 
-type Props = { children: ReactNode; label: string; header?: ReactNode; resetKey: string; onRetry: () => void };
+type Props = {
+  children: ReactNode;
+  label: string;
+  header?: ReactNode;
+  home?: boolean;
+  resetKey: string;
+  onRetry: () => void;
+};
 type State = { error: unknown; key: string };
 
 class Boundary extends Component<Props, State> {
@@ -50,9 +57,17 @@ class Boundary extends Component<Props, State> {
                 ? errorText(error)
                 : 'Something went wrong. Try again.'}
           </p>
-          <Button variant="outline" onClick={chunk ? () => window.location.reload() : this.retry}>
-            {chunk ? 'Reload' : 'Try again'}
-          </Button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button variant="outline" onClick={chunk ? () => window.location.reload() : this.retry}>
+              {chunk ? 'Reload' : 'Try again'}
+            </Button>
+            {/* A link to a workspace that is gone or mistyped fails again on every try: offer the way out. */}
+            {this.props.home && !chunk && this.props.resetKey !== '/' && (
+              <Link to="/" className={buttonVariants({ variant: 'ghost' })}>
+                Go to your workspace
+              </Link>
+            )}
+          </div>
         </div>
       </>
     );
@@ -61,12 +76,23 @@ class Boundary extends Component<Props, State> {
 
 /** Keeps a failure inside one page or panel: the rest of the app stays usable, and "Try again"
  *  fetches the failed queries again. `header` is shown above the message (a page's header, so
- *  the navigation stays reachable on a phone). */
-export function PanelBoundary({ label, header, children }: { label: string; header?: ReactNode; children: ReactNode }) {
+ *  the navigation stays reachable on a phone). `home` adds a link to the start, for a boundary with no
+ *  navigation around it. */
+export function PanelBoundary({
+  label,
+  header,
+  home,
+  children,
+}: {
+  label: string;
+  header?: ReactNode;
+  home?: boolean;
+  children: ReactNode;
+}) {
   const client = useConvex() as { retryFailed?: () => void };
   const { pathname } = useLocation();
   return (
-    <Boundary label={label} header={header} resetKey={pathname} onRetry={() => client.retryFailed?.()}>
+    <Boundary label={label} header={header} home={home} resetKey={pathname} onRetry={() => client.retryFailed?.()}>
       {children}
     </Boundary>
   );

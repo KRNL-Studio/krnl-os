@@ -17,12 +17,19 @@ export function NewProjectDialog({ open, onOpenChange }: { open: boolean; onOpen
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // A refusal is about the name that was sent: it goes once the name changes or the dialog closes.
+  const setOpen = (o: boolean) => {
+    if (!o) setError(null);
+    onOpenChange(o);
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
+    setError(null);
     try {
       const id = await create({ workspaceId: w.workspace._id, name });
-      onOpenChange(false);
+      setOpen(false);
       setName('');
       navigate(`/w/${w.workspace._id}/p/${id}`);
     } catch (err) {
@@ -33,7 +40,7 @@ export function NewProjectDialog({ open, onOpenChange }: { open: boolean; onOpen
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent>
         <form onSubmit={submit}>
           <DialogHeader>
@@ -42,11 +49,14 @@ export function NewProjectDialog({ open, onOpenChange }: { open: boolean; onOpen
           </DialogHeader>
           <div className="my-5 space-y-2">
             <Label htmlFor="project-name">Name</Label>
-            <Input id="project-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Website relaunch" />
+            <Input id="project-name" aria-invalid={!!error} value={name} onChange={(e) => {
+                setName(e.target.value);
+                setError(null);
+              }} placeholder="e.g. Website relaunch" />
             {error && <p role="alert" className="text-base text-destructive">{error}</p>}
           </div>
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
+            <Button type="button" variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
             <Button type="submit" disabled={!name.trim() || busy}>{busy ? 'Creating…' : 'Create project'}</Button>
           </DialogFooter>
         </form>
