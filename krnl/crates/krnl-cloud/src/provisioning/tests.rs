@@ -374,6 +374,91 @@ async fn refuses_to_initialise_a_replacement_volume() {
 }
 
 #[tokio::test]
+async fn replays_machine_creation_and_all_later_steps_with_the_attempts_pinned_digest() {
+    let mut f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::Machine).await;
+    let at = f.now;
+    let job = f.sql(|conn| queue::claim(conn, "test", at, true)).unwrap();
+    let lease = Lease::new(f.db.clone(), &job, move || at).unwrap();
+    let Work::Run(state) = f.sql(|conn| prepare(conn, &lease, "krnlcloud.test")) else {
+        panic!("expected the machine step");
+    };
+    f.worker.advance(&lease, &state).await.unwrap();
+    let pinned = format!("sha256:{}", "a".repeat(64));
+    assert_eq!(f.text("SELECT installed_image_digest FROM resources").as_deref(), Some(pinned.as_str()));
+    assert_eq!(f.step(), Some(Step::Machine));
+
+    f.cloud.configure_image_digest(format!("sha256:{}", "b".repeat(64)));
+    f.now += 91;
+    f.run_to(Step::Complete).await;
+    assert!(f.cloud.machine_image().ends_with(&pinned));
+    assert!(f.route().is_some());
+    f.assert_once();
+}
+
+#[tokio::test]
+async fn suspension_cleans_up_the_first_boot_before_pausing_even_if_the_start_reply_was_lost() {
+    for lost_reply in [false, true] {
+        let mut f = Fixture::new(Escrow::default(), false);
+        if lost_reply {
+            f.run_to(Step::StartInitial).await;
+            let at = f.now;
+            let job = f.sql(|conn| queue::claim(conn, "test", at, true)).unwrap();
+            let lease = Lease::new(f.db.clone(), &job, move || at).unwrap();
+            let Work::Run(state) = f.sql(|conn| prepare(conn, &lease, "krnlcloud.test")) else {
+                panic!("expected the start step");
+            };
+            f.worker.advance(&lease, &state).await.unwrap();
+            f.now += 91;
+        } else {
+            f.run_to(Step::InitialHealth).await;
+        }
+        assert_eq!(f.cloud.machine_state(), "started");
+        assert_eq!(f.cloud.machine_env()["KRNL_INIT"], "1");
+        f.sql(|conn| {
+            conn.execute("UPDATE workspaces SET access_state = 'suspended'", [])?;
+            Ok(())
+        });
+
+        f.run_to(Step::StartRegular).await;
+        assert!(f.tick().await);
+        assert!(!f.tick().await);
+        assert_eq!(f.step(), Some(Step::StartRegular));
+        assert_eq!(f.cloud.machine_state(), "stopped");
+        assert!(f.cloud.machine_env().get("KRNL_INIT").is_none());
+        assert!(f.route().is_none());
+
+        f.sql(|conn| {
+            conn.execute("UPDATE workspaces SET access_state = 'active'", [])?;
+            Ok(())
+        });
+        f.now += 60;
+        f.run_to(Step::Complete).await;
+        assert!(f.cloud.machine_env().get("KRNL_INIT").is_none());
+        assert_eq!(f.cloud.machine_state(), "started");
+        f.assert_once();
+    }
+}
+
+#[tokio::test]
+async fn a_prepared_restart_checks_entitlement_again_before_starting() {
+    let f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::StartRegular).await;
+    let at = f.now;
+    let job = f.sql(|conn| queue::claim(conn, "test", at, true)).unwrap();
+    let lease = Lease::new(f.db.clone(), &job, move || at).unwrap();
+    let Work::Run(state) = f.sql(|conn| prepare(conn, &lease, "krnlcloud.test")) else {
+        panic!("expected the restart step");
+    };
+    f.sql(|conn| {
+        conn.execute("UPDATE workspaces SET access_state = 'suspended'", [])?;
+        Ok(())
+    });
+    assert!(matches!(f.worker.advance(&lease, &state).await, Err(Error::Uncertain)));
+    assert_eq!(f.cloud.machine_state(), "stopped");
+}
+
+#[tokio::test]
 async fn rechecks_entitlement_before_opening_and_does_not_reinitialise_on_resumption() {
     let mut f = Fixture::new(Escrow::default(), false);
     f.run_to(Step::Open).await;

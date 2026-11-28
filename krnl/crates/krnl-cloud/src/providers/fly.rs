@@ -55,12 +55,6 @@ pub struct Machine {
     config: Value,
 }
 
-impl Machine {
-    pub(crate) fn image_digest(&self) -> Option<&str> {
-        self.config["image"].as_str()?.rsplit_once('@').map(|(_, digest)| digest)
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum MachineState {
     Started,
@@ -125,6 +119,9 @@ pub trait Fly: Send + Sync {
 
 #[async_trait]
 pub(crate) trait ProvisioningFly: Fly {
+    fn configured_image_digest(&self) -> &str;
+    fn use_image_digest(&mut self, digest: &str) -> Result<()>;
+
     async fn stage_escrowed_secrets(
         &self,
         workspace: Uuid,
@@ -172,11 +169,10 @@ impl Client {
             return Err(Error::Config(NETWORK_ENV));
         }
         let image = required(&get, IMAGE_ENV)?;
-        if !image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+        if !image.rsplit_once('@').is_some_and(|(name, digest)| {
             !name.is_empty()
                 && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._/:".contains(&byte))
-                && digest.len() == 64
-                && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                && valid_digest(digest)
         }) {
             return Err(Error::Config(IMAGE_ENV));
         }
@@ -362,6 +358,12 @@ fn label(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
+}
+
 fn volume_name(workspace: Uuid) -> String {
     // The full ID is already in the app namespace.
     format!("data_{}", &workspace.simple().to_string()[..24])
@@ -529,7 +531,7 @@ impl Fly for Client {
         }
         let app = self.app(workspace).await?;
         let (before, volume) = self.machine(&app, workspace).await?;
-        let config = self.machine_config(workspace, &volume, &settings)?;
+        let mut config = self.machine_config(workspace, &volume, &settings)?;
         match verify_config(&before, &config) {
             Ok(()) => return Ok(before),
             Err(Error::OperatorReview(_)) => {}
@@ -537,6 +539,7 @@ impl Fly for Client {
         }
         let initial = MachineSettings { initialise: true, ..settings };
         verify_config(&before, &self.machine_config(workspace, &volume, &initial)?)?;
+        config["image"] = before.config["image"].clone();
         if before.state != "stopped" {
             return Err(Error::Uncertain);
         }
@@ -694,6 +697,19 @@ impl Fly for Client {
 
 #[async_trait]
 impl ProvisioningFly for Client {
+    fn configured_image_digest(&self) -> &str {
+        self.image.rsplit_once('@').expect("validated image").1
+    }
+
+    fn use_image_digest(&mut self, digest: &str) -> Result<()> {
+        if !valid_digest(digest) {
+            return Err(Error::OperatorReview("recorded workspace image digest is invalid"));
+        }
+        let registry_image = self.image.rsplit_once('@').expect("validated image").0;
+        self.image = format!("{registry_image}@{digest}");
+        Ok(())
+    }
+
     async fn stage_escrowed_secrets(
         &self,
         workspace: Uuid,

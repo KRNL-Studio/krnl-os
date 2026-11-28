@@ -51,6 +51,7 @@ enum Step {
     BucketToken,
     StorageSecrets,
     Machine,
+    RequestInitialStart,
     StartInitial,
     InitialHealth,
     StopInitial,
@@ -63,7 +64,7 @@ enum Step {
 }
 
 impl Step {
-    const CHECKPOINTS: [(Self, &'static str); 18] = [
+    const CHECKPOINTS: [(Self, &'static str); 19] = [
         (Self::App, "app"),
         (Self::Flycast, "flycast"),
         (Self::Volume, "volume"),
@@ -73,6 +74,7 @@ impl Step {
         (Self::BucketToken, "bucket_token"),
         (Self::StorageSecrets, "storage_secrets"),
         (Self::Machine, "machine"),
+        (Self::RequestInitialStart, "request_initial_start"),
         (Self::StartInitial, "start_initial"),
         (Self::InitialHealth, "initial_health"),
         (Self::StopInitial, "stop_initial"),
@@ -99,9 +101,11 @@ impl Step {
 
 struct State {
     step: Step,
+    entitled: bool,
     host: String,
     subject: String,
     flycast: Option<String>,
+    image_digest: Option<String>,
 }
 
 impl State {
@@ -135,7 +139,6 @@ enum Work {
 struct Evidence {
     network: Option<String>,
     bucket: Option<String>,
-    image: Option<String>,
     backup: Option<VerifiedBackup>,
     upstream: Option<String>,
 }
@@ -209,8 +212,19 @@ impl Worker {
     }
 
     async fn advance(&self, lease: &Lease, state: &State) -> Result<Evidence> {
-        let (fly, r2) = (self.connect)(Arc::new(lease.clone()))?;
+        let (mut fly, r2) = (self.connect)(Arc::new(lease.clone()))?;
         let id = lease.workspace;
+        match state.step {
+            Step::Machine => {
+                let digest = lease.pin_image_digest(fly.configured_image_digest()).await?;
+                fly.use_image_digest(&digest)?;
+            }
+            Step::StartInitial if state.entitled => fly.use_image_digest(recorded_image(state)?)?,
+            Step::RemoveInit | Step::StartRegular | Step::VerifyIdentity | Step::VerifyBackup | Step::Open => {
+                fly.use_image_digest(recorded_image(state)?)?;
+            }
+            _ => {}
+        }
         let regular = MachineSettings {
             host: &state.host,
             identity: WorkosIdentity::Solo(&state.subject),
@@ -221,6 +235,9 @@ impl Worker {
             initialise: false,
         };
         let initial = || MachineSettings { initialise: true, ..regular };
+        if matches!(state.step, Step::StartInitial | Step::StartRegular) && state.entitled && !lease.entitled().await? {
+            return Err(Error::Uncertain);
+        }
         let mut evidence = Evidence::default();
         match state.step {
             Step::App => evidence.network = Some(fly.ensure_app(id).await?.network),
@@ -245,15 +262,15 @@ impl Worker {
                 fly.stage_escrowed_secrets(id, initial(), &*self.keys, Some(&storage)).await?;
             }
             Step::Machine => {
-                let machine = fly.ensure_machine(id, initial()).await?;
-                evidence.image = Some(
-                    machine.image_digest().ok_or(Error::OperatorReview("machine has no pinned image digest"))?.into(),
-                );
+                fly.ensure_machine(id, initial()).await?;
             }
-            Step::StartInitial => {
+            // Checkpoint the start intent so suspension can clean up after a lost reply.
+            Step::RequestInitialStart => {}
+            Step::StartInitial if state.entitled => {
                 fly.start_machine(id, initial()).await?;
             }
-            Step::InitialHealth => self.core.ready(&state.target()?).await?,
+            Step::InitialHealth if state.entitled => self.core.ready(&state.target()?).await?,
+            Step::StartInitial | Step::InitialHealth => {}
             Step::StopInitial => {
                 fly.stop_machine(id).await?;
                 fly.wait_for_machine(id, MachineState::Stopped).await?;
@@ -290,6 +307,10 @@ impl Worker {
     }
 }
 
+fn recorded_image(state: &State) -> Result<&str> {
+    state.image_digest.as_deref().ok_or(Error::OperatorReview("workspace image digest is missing"))
+}
+
 fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Work> {
     let now = lease.now();
     if !lease.held(conn, now)? {
@@ -317,24 +338,41 @@ fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Wor
     if access == "deleted" {
         return Ok(Work::Done);
     }
-    if access != "active" || until.is_none_or(|end| end <= now) {
-        return Ok(Work::Paused);
-    }
-    conn.execute(
-        "INSERT INTO resources (workspace_id, provision_step, provision_generation) VALUES (?1, ?2, ?3)
-         ON CONFLICT (workspace_id) DO NOTHING",
-        params![workspace, Step::App.name(), lease.generation],
-    )?;
-    let (step, generation, flycast, review): (Option<String>, Option<i64>, Option<String>, Option<String>) = conn
-        .query_row(
-            "SELECT provision_step, provision_generation, flycast_ip, provision_review FROM resources WHERE workspace_id = ?1",
-            [&workspace],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    let entitled = access == "active" && until.is_some_and(|end| end > now);
+    if entitled {
+        conn.execute(
+            "INSERT INTO resources (workspace_id, provision_step, provision_generation) VALUES (?1, ?2, ?3)
+             ON CONFLICT (workspace_id) DO NOTHING",
+            params![workspace, Step::App.name(), lease.generation],
         )?;
+    }
+    let resource = conn
+        .query_row(
+            "SELECT provision_step, provision_generation, flycast_ip, provision_review, installed_image_digest
+             FROM resources WHERE workspace_id = ?1",
+            [&workspace],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((step, generation, flycast, review, image_digest)) = resource else { return Ok(Work::Paused) };
     if review.is_some() {
         return Ok(Work::Done);
     }
-    let Some(step) = step.as_deref().and_then(Step::read).filter(|_| generation == Some(lease.generation)) else {
+    let step = step.as_deref().and_then(Step::read).filter(|_| generation == Some(lease.generation));
+    if !entitled
+        && !matches!(step, Some(Step::StartInitial | Step::InitialHealth | Step::StopInitial | Step::RemoveInit))
+    {
+        return Ok(Work::Paused);
+    }
+    let Some(step) = step else {
         return Ok(Work::Review("workspace has resources outside this provisioning attempt"));
     };
     if step == Step::Complete {
@@ -346,7 +384,7 @@ fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Wor
     let Some(slug) = slug.filter(|slug| normalise_slug(slug).as_ref() == Some(slug)) else {
         return Ok(Work::Review("workspace has no valid assigned slug"));
     };
-    Ok(Work::Run(State { step, host: format!("{slug}.{domain}"), subject, flycast }))
+    Ok(Work::Run(State { step, entitled, host: format!("{slug}.{domain}"), subject, flycast, image_digest }))
 }
 
 fn finish(
@@ -386,19 +424,18 @@ fn finish(
             let changed = conn.execute(
                 "UPDATE resources SET provision_step = ?2,
                     fly_network = coalesce(?3, fly_network), r2_bucket_name = coalesce(?4, r2_bucket_name),
-                    installed_image_digest = coalesce(?5, installed_image_digest),
-                    last_verified_backup = coalesce(?6, last_verified_backup),
-                    last_verified_backup_at = CASE WHEN ?6 IS NOT NULL THEN ?7 ELSE last_verified_backup_at END,
-                    upstream_addr = ?8
-                 WHERE workspace_id = ?1 AND provision_step = ?9 AND provision_generation = ?10
-                   AND provision_review IS NULL AND (?8 IS NULL OR (
+                    last_verified_backup = coalesce(?5, last_verified_backup),
+                    last_verified_backup_at = CASE WHEN ?5 IS NOT NULL THEN ?6 ELSE last_verified_backup_at END,
+                    upstream_addr = ?7
+                 WHERE workspace_id = ?1 AND provision_step = ?8 AND provision_generation = ?9
+                   AND provision_review IS NULL AND (?7 IS NULL OR (
                       fly_app_id IS NOT NULL AND fly_network IS NOT NULL AND flycast_ip IS NOT NULL
                       AND fly_volume_id IS NOT NULL AND fly_machine_id IS NOT NULL AND installed_image_digest IS NOT NULL
                       AND r2_bucket_id IS NOT NULL AND r2_bucket_name IS NOT NULL AND r2_token_id IS NOT NULL
                       AND last_verified_backup IS NOT NULL AND last_verified_backup_at IS NOT NULL
                    ))",
                 params![
-                    workspace, next.name(), evidence.network, evidence.bucket, evidence.image,
+                    workspace, next.name(), evidence.network, evidence.bucket,
                     evidence.backup.as_ref().map(|backup| &backup.reference),
                     now, evidence.upstream, state.step.name(), lease.generation
                 ],

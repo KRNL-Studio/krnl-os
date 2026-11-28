@@ -147,6 +147,7 @@ struct Cloud {
     retain_deleted_token: bool,
     lose_app_listing: bool,
     machine_updates: usize,
+    configured_image_digest: Option<String>,
 }
 
 fn add_mount_details(config: &mut Value, volume: &Value) {
@@ -414,10 +415,15 @@ impl ProvisioningCloud {
     }
 
     pub(crate) fn connect(&self, journal: Arc<dyn CreationJournal>) -> (Box<dyn ProvisioningFly>, Box<dyn R2>) {
-        (
-            Box::new(fly::Client::with_test_transport(journal.clone(), self.0.clone())),
-            Box::new(r2::Client::with_test_transport(journal, self.0.clone())),
-        )
+        let mut fly = fly::Client::with_test_transport(journal.clone(), self.0.clone());
+        if let Some(digest) = &self.0 .0.lock().unwrap().configured_image_digest {
+            fly.use_image_digest(digest).unwrap();
+        }
+        (Box::new(fly), Box::new(r2::Client::with_test_transport(journal, self.0.clone())))
+    }
+
+    pub(crate) fn configure_image_digest(&self, digest: String) {
+        self.0 .0.lock().unwrap().configured_image_digest = Some(digest);
     }
 
     pub(crate) fn lose_app_confirmation(&self) {
@@ -454,6 +460,14 @@ impl ProvisioningCloud {
 
     pub(crate) fn machine_env(&self) -> Value {
         self.0 .0.lock().unwrap().resources[&Resource::Machine][0]["config"]["env"].clone()
+    }
+
+    pub(crate) fn machine_state(&self) -> String {
+        self.0 .0.lock().unwrap().resources[&Resource::Machine][0]["state"].as_str().unwrap().into()
+    }
+
+    pub(crate) fn machine_image(&self) -> String {
+        self.0 .0.lock().unwrap().resources[&Resource::Machine][0]["config"]["image"].as_str().unwrap().into()
     }
 }
 

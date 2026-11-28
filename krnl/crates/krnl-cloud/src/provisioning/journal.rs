@@ -43,6 +43,33 @@ impl Lease {
         (self.clock)()
     }
 
+    pub(super) async fn entitled(&self) -> Result<bool> {
+        let lease = self.clone();
+        self.journal(self.workspace, move |conn, id| {
+            Ok(conn.query_row(
+                "SELECT access_state = 'active' AND coalesce(billing_access_until > ?2, 0)
+                 FROM workspaces WHERE id = ?1",
+                params![id, lease.now()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Persist the intended digest before the machine create request.
+    pub(super) async fn pin_image_digest(&self, configured: &str) -> Result<String> {
+        let configured = configured.to_owned();
+        self.journal(self.workspace, move |conn, id| {
+            Ok(conn.query_row(
+                "UPDATE resources SET installed_image_digest = coalesce(installed_image_digest, ?2)
+                 WHERE workspace_id = ?1 RETURNING installed_image_digest",
+                params![id, configured],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
     async fn journal<T: Send + 'static>(
         &self,
         workspace: Uuid,
