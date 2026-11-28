@@ -138,3 +138,14 @@ worker with `Config::with_provisioning_escrow` and an independent recovery escro
 stock binary keeps the jobs queued. Owners see `provisioning`, `ready` or
 `needs_attention` while billing access is active. The current core lacks a one-shot
 verified backup endpoint, so the worker stops for operator review before opening ingress.
+
+## Customer email
+
+Set `KRNL_CLOUD_RESEND_API_KEY` to enable delivery. `KRNL_CLOUD_RESEND_FROM` defaults
+to `KRNL Cloud <support@krnl.studio>`. Verify the sending domain in Resend first.
+Replies go to `support@krnl.studio`.
+
+Billing continues to queue notices while email is unconfigured. Notices wait
+for a verified owner address and expire at their relevant deadline. The outbox
+holds unresolved attempts after 23 hours or when the verified recipient changes.
+Use the outbox ID to investigate delivery in Resend before taking any action.

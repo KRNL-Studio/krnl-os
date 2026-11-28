@@ -2,6 +2,7 @@
 
 mod billing;
 mod db;
+mod email;
 mod gateway;
 mod invites;
 pub mod policy;
@@ -58,6 +59,7 @@ pub struct Config {
     database: DatabaseConfig,
     billing: Option<Arc<billing::Billing>>,
     provisioning: Option<Arc<provisioning::Worker>>,
+    email_sender: Option<email::Resend>,
     cookie_key: Zeroizing<[u8; 32]>,
 }
 
@@ -97,6 +99,7 @@ impl Config {
             database,
             billing,
             provisioning: None,
+            email_sender: email::Resend::read(&get),
             cookie_key,
         })
     }
@@ -325,13 +328,22 @@ pub fn require_fresh_sign_in(authenticated_at: Option<i64>, now: i64, max_age: D
     }
 }
 
-pub fn router(config: Config) -> Result<Router> {
+pub fn router(mut config: Config) -> Result<Router> {
     let provisioning = config.provisioning.clone();
+    let email_sender = config.email_sender.take();
+    let dashboard_url = config.callback.join("/")?;
     let state = Arc::new(Dashboard::new(config)?);
     if let Some(billing) = &state.billing {
         tokio::runtime::Handle::try_current()
             .context("KRNL Cloud billing requires a Tokio runtime")?
             .spawn(billing.clone().run(state.db.clone(), provisioning));
+    }
+    if let Some(sender) = email_sender {
+        tokio::runtime::Handle::try_current().context("KRNL Cloud email requires a Tokio runtime")?.spawn(email::run(
+            state.db.clone(),
+            dashboard_url,
+            sender,
+        ));
     }
     Ok(dashboard_router(state))
 }
@@ -775,13 +787,7 @@ async fn dashboard(
                 .expect("writing to a string");
         }
         if state.billing.is_some() && workspace.billing_portal_available {
-            write!(
-                action,
-                r#"<form action="/workspaces/{}/billing-portal" method="post">
-<input type="hidden" name="csrf_token" value="{csrf}"><button type="submit">Manage billing</button></form>"#,
-                workspace.id
-            )
-            .expect("writing to a string");
+            action.push_str(&billing::portal_form(&workspace.id, &csrf));
         }
         write!(list, r#"<li><a href="/workspaces/{}/status">{name}</a> {slug} · {status}{action}</li>"#, workspace.id)
             .expect("writing to a string");

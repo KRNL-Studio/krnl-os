@@ -203,6 +203,7 @@ impl Harness {
             database: DatabaseConfig { path: db_path.clone(), key: Zeroizing::new([2; 32]) },
             provisioning: None,
             billing: None,
+            email_sender: None,
             cookie_key: Zeroizing::new([3; 32]),
         };
         let app = router(config).unwrap();
@@ -570,6 +571,8 @@ async fn workos_must_affirm_email_verification_on_sign_in_and_refresh() {
     let h = Harness::new();
     let invite = h.issue(EMAIL);
     let conn = h.conn();
+    let owner_email =
+        || conn.query_row("SELECT verified_email FROM accounts", [], |row| row.get::<_, Option<String>>(0)).unwrap();
     let mut payload = solo("Name", "the-slug");
     payload["invite"] = json!(invite);
     for verified in [json!(false), json!("true"), Value::Null] {
@@ -583,9 +586,11 @@ async fn workos_must_affirm_email_verification_on_sign_in_and_refresh() {
             StatusCode::FORBIDDEN,
         );
         assert_eq!(reservation_counts(&conn), counts);
+        assert_eq!(owner_email(), None);
     }
 
     let cookie = h.signin("user_alice").await;
+    assert_eq!(owner_email().as_deref(), Some(EMAIL));
     let page = h.dashboard(&cookie).await;
     conn.execute("UPDATE dashboard_sessions SET access_until = 0 WHERE digest = ?1", [fixture_digest(&cookie)])
         .unwrap();
@@ -597,6 +602,7 @@ async fn workos_must_affirm_email_verification_on_sign_in_and_refresh() {
         StatusCode::FORBIDDEN,
     );
     assert_eq!(h.workos.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(owner_email(), None);
     assert_eq!(reservation_counts(&conn), counts);
 }
 
