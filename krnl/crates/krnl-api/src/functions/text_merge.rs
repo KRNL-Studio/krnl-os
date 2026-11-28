@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::functions::js::js_space;
+
 /// A stretch of the old text: kept as it is, or replaced by new characters.
 #[derive(Clone, Debug, PartialEq)]
 enum Run {
@@ -119,11 +121,6 @@ fn hunks(a: &[char], b: &[char]) -> Vec<Hunk> {
         at += len;
     }
     out
-}
-
-/// JavaScript's `\s`: Unicode's white space without U+0085, and U+FEFF.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 /// A word added or deleted next to a space takes the space before it, as on the canvas.

@@ -1,6 +1,6 @@
 //! hub/convex/lib/devmode.ts: origins, pin bounds, issue text and browser names.
 pub(super) use crate::functions::js::{engine_number, number_in};
-use crate::functions::js::{js_len, js_number, js_trim};
+use crate::functions::js::{js_len, js_number, js_space as space, js_trim};
 use regex::Regex;
 use serde_json::{json, Value};
 use url::Url;
@@ -142,9 +142,6 @@ pub(super) fn clean_pin(p: &Value) -> Value {
         out["build"] = json!(clip(s, 100));
     }
     out
-}
-fn space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 fn one_line(s: &str) -> String {
     s.split(space).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")

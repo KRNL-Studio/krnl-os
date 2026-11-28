@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::agent_api::args::string_to_number;
 use super::database_shared::{automatic, field, parse_cell, string};
-use super::js::{date_parse, js_slice, js_trim};
+use super::js::{date_parse, js_slice, js_space, js_trim};
 use serde_json::{json, Map, Value};
 
 // TS: hub/shared/databaseCsv.ts:57 (csvValues)
@@ -98,11 +98,6 @@ pub(super) fn read_csv(text: &str) -> Result<Csv, String> {
         return Err("A row has more cells than the header.".into());
     }
     Ok(Csv { headers, records })
-}
-
-/// JavaScript's `\s`.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 /// `/^[^\s@]+@[^\s@]+\.[^\s@]+$/`: one `@` with something before it, and after it a dot with something

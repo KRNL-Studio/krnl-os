@@ -15,7 +15,7 @@ use super::agent_api::shapes::plain;
 use super::chat::note_reply;
 use super::doc_content::shared_workspace;
 use super::issue_bulk::BULK_MAX;
-use super::js::{js_len, js_number, js_number_text, js_trim, truthy};
+use super::js::{js_len, js_number, js_number_text, js_space, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::people::mention_ids;
 use super::prosemirror::take_rows;
@@ -352,8 +352,7 @@ pub(crate) fn restart_at(body: &str, agent_id: &str) -> Option<(usize, usize)> {
     body.match_indices(mention.as_str()).find_map(|(at, m)| {
         let end_of_mention = at + m.len();
         let rest = &body[end_of_mention..];
-        let spaces = rest.len()
-            - rest.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}').len();
+        let spaces = rest.len() - rest.trim_start_matches(js_space).len();
         let after = rest[spaces..].strip_prefix("/new")?;
         let word = after.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
         (!word).then_some((end_of_mention, end_of_mention + spaces + 4))

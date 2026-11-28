@@ -17,7 +17,7 @@ use crate::access::{access, folder_path, viewer_for, Feature, Folders, Level, Pl
 use crate::functions::channels::{archive_channel, create_channel, update_channel};
 use crate::functions::chat::not_archived;
 use crate::functions::folders::{create_folder, move_folder, remove_folder, rename_folder, set_folder_access};
-use crate::functions::js::{js_trim, truthy};
+use crate::functions::js::{js_space, js_trim, truthy};
 use crate::functions::str_of;
 use crate::rpc::Ctx;
 
@@ -122,11 +122,7 @@ pub(super) fn folder_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verifi
     let ac = access(ctx, w, me);
     let folder = folder_for(&ac, Some(&project), Some(need_max(a, "folder", 200)?))?.expect("a named folder");
     let name = new_text(a, "name", 60, |x| {
-        js_trim(x)
-            .split(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-            .filter(|x| !x.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+        js_trim(x).split(js_space).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ")
     })?;
     let moving = a.contains_key("parent") || a.contains_key("before");
     if name.is_none() && !moving {

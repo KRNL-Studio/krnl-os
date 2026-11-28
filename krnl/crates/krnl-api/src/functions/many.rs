@@ -11,8 +11,8 @@ pub(crate) const MANY_MAX: usize = 100;
 /// lib/many.ts `eachOnce`: does `act` to each id once. One refused is skipped in the refusal's own
 /// words, and the rest still go; `act` may also return a reason of its own to skip one. Each
 /// refusal comes before its writes, so a skipped one leaves nothing half done. Returns `manyV`: how
-/// many it made, and each it skipped, saying why.
-#[allow(dead_code, reason = "T4's runs port (runs:cancelMany) is its first caller")]
+/// many it made, and each it skipped, saying why. What is not a refusal (a path not ported, a fault)
+/// fails the whole change, as TS rethrows what is not a ConvexError.
 pub(crate) fn each_once(
     ids: &[String],
     what: &str,

@@ -18,7 +18,7 @@ use super::{
 };
 use crate::access::require_account_user;
 use crate::functions::args::{args, id_arg, no_args, optional};
-use crate::functions::js::{js_len, js_number, js_number_text, js_slice, js_trim};
+use crate::functions::js::{js_len, js_number, js_number_text, js_slice, js_space, js_trim};
 use crate::functions::paging::{paginated, PageOpts};
 use crate::functions::str_of;
 use crate::rpc::{Ctx, Reply};
@@ -39,11 +39,6 @@ fn facet_ok(s: &Doc, f: &Facets) -> bool {
         Some(want) => opt_str(s, field) == Some(want),
     };
     fits(&f.kind, "kind") && fits(&f.outcome, "outcome") && fits(&f.topic, "topic")
-}
-
-/// JavaScript's `\s`: the whitespace `trim` takes off.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 /// The text around the first word of the query it holds, in one line. Positions are UTF-16 units, as
