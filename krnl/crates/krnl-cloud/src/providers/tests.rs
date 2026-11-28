@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::fly::{self, Fly, MachineSettings, MachineState, WorkosIdentity};
+use super::fly::{self, Fly, MachineSettings, MachineState, ProvisioningFly, WorkosIdentity};
 use super::http::{check_status, Transport};
 use super::r2::{self, CredentialEscrow, Credentials, R2};
 use super::secrets::{KeyEscrow, WorkspaceSecrets};
@@ -413,7 +413,7 @@ impl ProvisioningCloud {
         Self(api)
     }
 
-    pub(crate) fn connect(&self, journal: Arc<dyn CreationJournal>) -> (Box<dyn Fly>, Box<dyn R2>) {
+    pub(crate) fn connect(&self, journal: Arc<dyn CreationJournal>) -> (Box<dyn ProvisioningFly>, Box<dyn R2>) {
         (
             Box::new(fly::Client::with_test_transport(journal.clone(), self.0.clone())),
             Box::new(r2::Client::with_test_transport(journal, self.0.clone())),
@@ -718,6 +718,19 @@ async fn provisioning_keeps_secrets_out_of_logs_and_waits_for_escrow() {
     for secret in [db, admin, storage.credentials().secret_access_key(), &cloud.raw_r2_token] {
         assert!(!log.contains(secret));
     }
+}
+
+#[tokio::test]
+async fn fly_stages_only_keys_loaded_from_escrow_for_its_workspace() {
+    let h = Harness::new();
+    h.fly.ensure_app(WORKSPACE).await.unwrap();
+    WorkspaceSecrets::escrow(Uuid::nil(), &h.escrow).await.unwrap();
+    review(h.fly.stage_escrowed_secrets(WORKSPACE, settings(), &h.escrow, None).await);
+    assert!(h.api.0.lock().unwrap().staged.is_empty());
+
+    WorkspaceSecrets::escrow(WORKSPACE, &h.escrow).await.unwrap();
+    h.fly.stage_escrowed_secrets(WORKSPACE, settings(), &h.escrow, None).await.unwrap();
+    assert_eq!(h.api.0.lock().unwrap().staged.len(), 1);
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ use krnl_store::rusqlite::{params, Connection, OptionalExtension, TransactionBeh
 
 use crate::billing::queue::{self, Job};
 use crate::db::{normalise_slug, ControlDb};
-use crate::providers::fly::{self, Fly, MachineSettings, MachineState, WorkosIdentity};
+use crate::providers::fly::{self, MachineSettings, MachineState, ProvisioningFly, WorkosIdentity};
 use crate::providers::r2::{self, CredentialEscrow, R2};
 use crate::providers::secrets::{KeyEscrow, WorkspaceSecrets};
 use crate::providers::{CreationJournal, Error, Result};
@@ -20,7 +20,7 @@ use crate::providers::{CreationJournal, Error, Result};
 use self::core::{Core, PrivateCore, Target, VerifiedBackup};
 use self::journal::Lease;
 
-type Providers = (Box<dyn Fly>, Box<dyn R2>);
+type Providers = (Box<dyn ProvisioningFly>, Box<dyn R2>);
 type Connect = dyn Fn(Arc<dyn CreationJournal>) -> Result<Providers> + Send + Sync;
 
 pub(crate) struct Worker {
@@ -189,11 +189,7 @@ impl Worker {
     }
 
     async fn load_keys(&self, lease: &Lease) -> Result<WorkspaceSecrets> {
-        self.keys
-            .load(lease.workspace)
-            .await
-            .map_err(|_| Error::Escrow)?
-            .ok_or(Error::OperatorReview("escrowed workspace keys are missing"))
+        WorkspaceSecrets::load_escrowed(lease.workspace, &*self.keys).await
     }
 
     async fn advance(&self, lease: &Lease, state: &State) -> Result<Evidence> {
@@ -222,17 +218,15 @@ impl Worker {
                 WorkspaceSecrets::escrow(id, &*self.keys).await?;
             }
             Step::FlySecrets => {
-                let keys = self.load_keys(lease).await?;
-                fly.stage_escrowed_secrets(id, initial(), &keys, None).await?;
+                fly.stage_escrowed_secrets(id, initial(), &*self.keys, None).await?;
             }
             Step::Bucket => evidence.bucket = Some(r2.ensure_bucket(id).await?.name),
             Step::BucketToken => {
                 r2.allocate(id, &*self.storage_keys).await?;
             }
             Step::StorageSecrets => {
-                let keys = self.load_keys(lease).await?;
                 let storage = r2.allocate(id, &*self.storage_keys).await?;
-                fly.stage_escrowed_secrets(id, initial(), &keys, Some(&storage)).await?;
+                fly.stage_escrowed_secrets(id, initial(), &*self.keys, Some(&storage)).await?;
             }
             Step::Machine => {
                 let machine = fly.ensure_machine(id, initial()).await?;

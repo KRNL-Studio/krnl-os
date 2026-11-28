@@ -45,7 +45,17 @@ impl WorkspaceSecrets {
         Ok(secrets)
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(crate) async fn load_escrowed(workspace: Uuid, escrow: &dyn KeyEscrow) -> Result<Self> {
+        let secrets = escrow
+            .load(workspace)
+            .await
+            .map_err(|_| Error::Escrow)?
+            .ok_or(Error::OperatorReview("escrowed workspace keys are missing"))?;
+        secrets.validate()?;
+        Ok(secrets)
+    }
+
+    fn validate(&self) -> Result<()> {
         let db_key = Zeroizing::new(hex::encode(self.db_key()));
         if *self.db_key() == [0; 32]
             || self.admin_token().len() != 64

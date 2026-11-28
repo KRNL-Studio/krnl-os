@@ -107,16 +107,6 @@ pub trait Fly: Send + Sync {
         settings: MachineSettings<'_>,
         escrow: &dyn KeyEscrow,
         storage: &Allocation,
-    ) -> Result<()> {
-        let secrets = WorkspaceSecrets::escrow(workspace, escrow).await?;
-        self.stage_escrowed_secrets(workspace, settings, &secrets, Some(storage)).await
-    }
-    async fn stage_escrowed_secrets(
-        &self,
-        workspace: Uuid,
-        settings: MachineSettings<'_>,
-        secrets: &WorkspaceSecrets,
-        storage: Option<&Allocation>,
     ) -> Result<()>;
     async fn ensure_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
     async fn update_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
@@ -131,6 +121,17 @@ pub trait Fly: Send + Sync {
     async fn delete_machine(&self, workspace: Uuid) -> Result<()>;
     async fn delete_volume(&self, workspace: Uuid) -> Result<()>;
     async fn delete_app(&self, workspace: Uuid) -> Result<()>;
+}
+
+#[async_trait]
+pub(crate) trait ProvisioningFly: Fly {
+    async fn stage_escrowed_secrets(
+        &self,
+        workspace: Uuid,
+        settings: MachineSettings<'_>,
+        escrow: &dyn KeyEscrow,
+        storage: Option<&Allocation>,
+    ) -> Result<()>;
 }
 
 pub struct Client {
@@ -476,52 +477,15 @@ impl Fly for Client {
         .await
     }
 
-    async fn stage_escrowed_secrets(
+    async fn stage_secrets(
         &self,
         workspace: Uuid,
         settings: MachineSettings<'_>,
-        secrets: &WorkspaceSecrets,
-        storage: Option<&Allocation>,
+        escrow: &dyn KeyEscrow,
+        storage: &Allocation,
     ) -> Result<()> {
-        let app = self.app(workspace).await?;
-        if storage.is_some_and(|allocation| allocation.workspace() != workspace) {
-            return Err(Error::OperatorReview("R2 credentials belong to another workspace"));
-        }
-        secrets.validate()?;
-        let db_key = Zeroizing::new(hex::encode(secrets.db_key()));
-        let mut values = std::collections::BTreeMap::from([
-            ("KRNL_DB_KEY_HEX", db_key.as_str()),
-            ("KRNL_ADMIN_TOKEN", secrets.admin_token()),
-        ]);
-        if let Some(storage) = storage {
-            values.extend([
-                ("KRNL_S3_BUCKET", storage.bucket()),
-                ("KRNL_S3_ENDPOINT", storage.endpoint()),
-                ("KRNL_S3_ACCESS_KEY_ID", storage.credentials().access_key_id()),
-                ("KRNL_S3_SECRET_ACCESS_KEY", storage.credentials().secret_access_key()),
-            ]);
-        }
-        #[derive(serde::Serialize)]
-        struct Body<'a> {
-            values: std::collections::BTreeMap<&'a str, &'a str>,
-        }
-        let machines = self.machines(&app).await?;
-        let recorded = self.journal.read(workspace, Resource::Machine).await?;
-        match (machines.as_slice(), recorded.as_ref()) {
-            ([], None) => {}
-            ([], Some(Creation::Rejected(status))) if *status != 409 => {}
-            ([machine], Some(Creation::Recorded(id))) if machine.id == *id => {
-                let volume = self.volume(&app, workspace).await?;
-                if !bound_machine(machine, &app, workspace, &volume) {
-                    return Err(Error::OperatorReview("unexpected machine binding for Fly secret staging"));
-                }
-                verify_config(machine, &self.machine_config(workspace, &volume, &settings)?)?;
-            }
-            _ => return Err(Error::OperatorReview("unexpected machine inventory for Fly secret staging")),
-        }
-        let body = serde_json::to_vec(&Body { values }).map_err(|_| Error::Uncertain)?;
-        tracing::info!(%workspace, "Staging escrowed workspace secrets");
-        self.http.command(Method::POST, &["apps", &app.name, "secrets"], &[], Some(body)).await
+        WorkspaceSecrets::escrow(workspace, escrow).await?;
+        self.stage_escrowed_secrets(workspace, settings, escrow, Some(storage)).await
     }
 
     async fn ensure_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine> {
@@ -727,6 +691,57 @@ impl Fly for Client {
             return Err(Error::OperatorReview("Fly app still has workspace resources"));
         }
         self.http.command(Method::DELETE, &["apps", &app.name], &[], None).await
+    }
+}
+
+#[async_trait]
+impl ProvisioningFly for Client {
+    async fn stage_escrowed_secrets(
+        &self,
+        workspace: Uuid,
+        settings: MachineSettings<'_>,
+        escrow: &dyn KeyEscrow,
+        storage: Option<&Allocation>,
+    ) -> Result<()> {
+        let secrets = WorkspaceSecrets::load_escrowed(workspace, escrow).await?;
+        let app = self.app(workspace).await?;
+        if storage.is_some_and(|allocation| allocation.workspace() != workspace) {
+            return Err(Error::OperatorReview("R2 credentials belong to another workspace"));
+        }
+        let db_key = Zeroizing::new(hex::encode(secrets.db_key()));
+        let mut values = std::collections::BTreeMap::from([
+            ("KRNL_DB_KEY_HEX", db_key.as_str()),
+            ("KRNL_ADMIN_TOKEN", secrets.admin_token()),
+        ]);
+        if let Some(storage) = storage {
+            values.extend([
+                ("KRNL_S3_BUCKET", storage.bucket()),
+                ("KRNL_S3_ENDPOINT", storage.endpoint()),
+                ("KRNL_S3_ACCESS_KEY_ID", storage.credentials().access_key_id()),
+                ("KRNL_S3_SECRET_ACCESS_KEY", storage.credentials().secret_access_key()),
+            ]);
+        }
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            values: std::collections::BTreeMap<&'a str, &'a str>,
+        }
+        let machines = self.machines(&app).await?;
+        let recorded = self.journal.read(workspace, Resource::Machine).await?;
+        match (machines.as_slice(), recorded.as_ref()) {
+            ([], None) => {}
+            ([], Some(Creation::Rejected(status))) if *status != 409 => {}
+            ([machine], Some(Creation::Recorded(id))) if machine.id == *id => {
+                let volume = self.volume(&app, workspace).await?;
+                if !bound_machine(machine, &app, workspace, &volume) {
+                    return Err(Error::OperatorReview("unexpected machine binding for Fly secret staging"));
+                }
+                verify_config(machine, &self.machine_config(workspace, &volume, &settings)?)?;
+            }
+            _ => return Err(Error::OperatorReview("unexpected machine inventory for Fly secret staging")),
+        }
+        let body = serde_json::to_vec(&Body { values }).map_err(|_| Error::Uncertain)?;
+        tracing::info!(%workspace, "Staging escrowed workspace secrets");
+        self.http.command(Method::POST, &["apps", &app.name, "secrets"], &[], Some(body)).await
     }
 }
 
