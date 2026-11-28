@@ -655,12 +655,10 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
     }
     state.account(digest).await?;
     let payload = if is_form {
-        Form::<WorkspaceRequest>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST).and_then(
-            |Form(form)| {
-                state.check_csrf(&digest, &headers, form.csrf_token.as_deref())?;
-                Ok(form)
-            },
-        )
+        let Form(form) =
+            Form::<WorkspaceRequest>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST)?;
+        state.check_csrf(&digest, &headers, form.csrf_token.as_deref())?;
+        Ok(form)
     } else {
         Json::<WorkspaceRequest>::from_request(request, &state)
             .await
