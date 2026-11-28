@@ -18,16 +18,15 @@ pub(crate) use worker::run;
 
 pub(crate) const TRIAL_NOTICE_SECS: i64 = 3 * 24 * 60 * 60;
 
-// Migration 008 is reserved for provisioning. Apply 009 independently so
-// installations that receive this change first can still run 008 later.
-pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+// Older builds applied 009 without advancing user_version.
+pub(crate) fn migrate(tx: &Transaction<'_>, sql: &str) -> Result<()> {
     let applied: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'email_outbox')",
         [],
         |row| row.get(0),
     )?;
     if !applied {
-        tx.execute_batch(include_str!("../migrations/009-email-outbox.sql"))?;
+        tx.execute_batch(sql)?;
     }
     Ok(())
 }

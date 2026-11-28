@@ -1,7 +1,9 @@
 # KRNL Cloud control plane
 
 `krnl-cloud` is the account dashboard and HTTP gateway for hosted KRNL OS workspaces. Owners
-sign in with WorkOS AuthKit, reserve a slug and open their provisioned Solo workspaces.
+sign in with WorkOS AuthKit, reserve a slug and open their provisioned Solo or Team workspaces.
+Team access is currently limited to the owner. Member management, invites to join a Team
+workspace and seat changes are not yet available.
 
 ## Launch terms
 
@@ -30,7 +32,7 @@ environment and keep the keys in VaultOS.
 | `KRNL_CLOUD_LOGOUT_RETURN_URL` | One exact HTTPS sign-out return URL on the dashboard origin. The production value is `https://app.krnlcloud.app/`. |
 | `KRNL_CLOUD_WORKOS_CLIENT_ID` | The WorkOS client ID for the dashboard. |
 | `KRNL_CLOUD_WORKOS_ISSUER` | The exact HTTPS issuer URL for the WorkOS environment, such as `https://api.workos.com/user_management/client_123456789`. |
-| `KRNL_WORKOS_API_KEY` | That client's server-side WorkOS API key. |
+| `KRNL_WORKOS_API_KEY` | The server-side API key for AuthKit, Team organisations and owner memberships. |
 | `KRNL_CLOUD_DB_PATH` | Path to the control SQLCipher file on a persistent volume. |
 | `KRNL_CLOUD_DB_KEY_HEX` | 32 random bytes in hex for SQLCipher. |
 | `KRNL_CLOUD_COOKIE_KEY_HEX` | A separate 32 random bytes in hex for session digests, CSRF and refresh-token encryption. |
@@ -96,14 +98,18 @@ to the core. It streams HTTP bodies and relays WebSocket upgrades. Admin, mainte
 internal routes, deep health probes and legacy `__path` rewrites stay off tenant ingress.
 The edge proxy in front of the gateway must enforce header-read timeouts.
 
-For each Solo core set `KRNL_AUTH_MODE=workos`. Set `KRNL_ALLOWED_HOSTS` and `KRNL_PUBLIC_ORIGIN`
-to the tenant host and its HTTPS origin. Set `KRNL_WORKOS_SUBJECT` to the owner's immutable
-WorkOS ID. Pin `KRNL_WORKOS_JWKS_URL` and `KRNL_WORKOS_ISSUER` to the dashboard's WorkOS client. Configure
+For each hosted core set `KRNL_AUTH_MODE=workos`. Set `KRNL_ALLOWED_HOSTS` and `KRNL_PUBLIC_ORIGIN`
+to the tenant host and its HTTPS origin. Solo cores bind the owner's immutable WorkOS ID
+with `KRNL_WORKOS_SUBJECT`. Team cores bind their organisation with `KRNL_WORKOS_ORG_ID` and
+map the WorkOS admin role with `KRNL_WORKOS_ADMIN_ROLES=admin`. Pin `KRNL_WORKOS_JWKS_URL`
+and `KRNL_WORKOS_ISSUER` to the dashboard's WorkOS client. Configure
 `KRNL_WORKOS_AUDIENCE` when that client issues an audience claim, and set
 `KRNL_WORKOS_ALLOWED_ORIGIN` to the exact dashboard HTTPS origin.
 
-Opening a workspace refreshes the owner's WorkOS session. The browser gets a one-use handle
-valid for up to a minute. It posts the handle to the tenant's `/auth/session` with credentials.
+Opening a workspace refreshes the owner's WorkOS session. For Team the dashboard requests a
+token for the workspace's organisation and checks the signed `org_id` against its binding.
+The browser gets a one-use handle valid for up to a minute. It posts the handle to the tenant's
+`/auth/session` with credentials.
 The gateway checks ownership and routing again and passes the WorkOS token to the private core.
 The core sets the workspace's host-only session cookie. WorkOS bearer tokens enter through the
 handoff. The tenant's own session token authorises its browser API calls. When the core asks the
@@ -135,7 +141,11 @@ an operator must verify the outcome before releasing the hold. The control datab
 subscriptions. Use the provider references to review the affected charges in Dodo.
 The first verified entitlement queues one provisioning job. The stock binary runs the worker
 when billing and workspace escrow are configured. With no escrow settings it leaves the jobs
-queued. Owners see `provisioning`, `ready` or
+queued. Before allocating Fly resources for Team, the worker creates one WorkOS organisation
+using the workspace UUID as its external ID and as the basis for its idempotency key. It records
+the unique, immutable `workspaces.workos_org_id` binding and assigns the WorkOS `admin` role
+to the owner. A missing or conflicting WorkOS organisation sends the job to operator review.
+Owners see `provisioning`, `ready` or
 `needs_attention` while billing access is active. The worker sets
 `KRNL_CLOUD_WORKSPACE_ID` to the workspace's canonical lowercase hyphenated UUID on each
 boot. The core binds it to the database on first init. Before opening ingress, the worker

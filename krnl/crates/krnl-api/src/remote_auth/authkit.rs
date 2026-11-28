@@ -245,6 +245,7 @@ pub struct DashboardAuth {
 /// The verified subject and server-side material from a dashboard sign-in.
 pub struct DashboardIdentity {
     pub subject: String,
+    pub org_id: Option<String>,
     pub verified_email: Option<String>,
     pub sid: String,
     pub access_until: i64,
@@ -303,8 +304,12 @@ impl DashboardAuth {
         self.accept(&answer).await
     }
 
-    pub async fn refresh(&self, refresh: &str) -> Result<DashboardIdentity, DashboardAuthError> {
-        let answer = self.kit.refresh(refresh, None).await?;
+    pub async fn refresh(
+        &self,
+        refresh: &str,
+        organization: Option<&str>,
+    ) -> Result<DashboardIdentity, DashboardAuthError> {
+        let answer = self.kit.refresh(refresh, organization).await?;
         self.accept(&answer).await
     }
 
@@ -332,6 +337,7 @@ impl DashboardAuth {
             .ok_or(DashboardAuthError::Refused)?;
         Ok(DashboardIdentity {
             subject: answer["user"]["id"].as_str().expect("checked subject").to_owned(),
+            org_id: claims["org_id"].as_str().map(str::to_owned),
             verified_email: answer["user"]["email"]
                 .as_str()
                 .filter(|_| answer["user"]["email_verified"] == json!(true))

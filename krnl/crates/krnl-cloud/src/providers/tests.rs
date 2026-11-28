@@ -394,7 +394,14 @@ struct TestTransport(Mutex<Cloud>);
 
 #[async_trait]
 impl Transport for TestTransport {
-    async fn send(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>> {
+    async fn send(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<Vec<u8>>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        assert!(idempotency_key.is_none());
         let body = body.map(|body| serde_json::from_slice(&Zeroizing::new(body)).unwrap()).unwrap_or_default();
         let path: Vec<_> = url.path_segments().unwrap().collect();
         let mut cloud = self.0.lock().unwrap();
@@ -566,12 +573,18 @@ async fn fly_rejects_a_delayed_update_after_a_replacement_worker_restarts() {
 
     #[async_trait]
     impl Transport for DelayedUpdate {
-        async fn send(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>> {
+        async fn send(
+            &self,
+            method: Method,
+            url: Url,
+            body: Option<Vec<u8>>,
+            idempotency_key: Option<&str>,
+        ) -> Result<Zeroizing<Vec<u8>>> {
             if method == Method::POST && url.path().ends_with("/machines/machine-id") {
                 self.received.notify_one();
                 self.release.notified().await;
             }
-            self.api.send(method, url, body).await
+            self.api.send(method, url, body, idempotency_key).await
         }
     }
 

@@ -22,6 +22,7 @@ const OPEN_SCRIPT: &str = include_str!("open.js");
 pub(crate) struct Refresh {
     pub session: db::RefreshedSession,
     pub access_token: Zeroizing<String>,
+    pub org_id: Option<String>,
 }
 
 struct Handoff {
@@ -61,7 +62,8 @@ impl Pending {
 }
 
 pub(crate) fn open_link(workspace: &db::Workspace) -> String {
-    if workspace.plan == "solo" && matches!(workspace.status.as_str(), "active" | "ready") {
+    if matches!((workspace.plan.as_str(), workspace.status.as_str()), ("solo", "active" | "ready") | ("team", "ready"))
+    {
         format!(r#" <a href="/workspaces/{}/open">Open workspace</a>"#, workspace.id)
     } else {
         String::new()
@@ -139,7 +141,7 @@ pub(crate) async fn issue_handoff(
         .await;
     let (session, target) = db_result(lookup)?.ok_or(StatusCode::UNAUTHORIZED)?;
     let target = target.ok_or(StatusCode::NOT_FOUND)?;
-    let refresh = state.refresh_session(digest, session).await?;
+    let refresh = state.refresh_session(digest, session, target.workos_org.as_deref()).await?;
     let current = state
         .db
         .run(move |conn| {
@@ -151,6 +153,10 @@ pub(crate) async fn issue_handoff(
     let current = db_result(current)?.ok_or(StatusCode::UNAUTHORIZED)?;
     if current.as_ref() != Some(&target) {
         return Err(StatusCode::NOT_FOUND);
+    }
+    // Keep any rotated refresh token, even when this access token cannot open the workspace.
+    if target.workos_org.is_some() && target.workos_org != refresh.org_id {
+        return Err(StatusCode::FORBIDDEN);
     }
     let origin = format!("https://{}", state.gateway.host(&target.slug));
     let handoff = state.gateway.handoffs.insert(Handoff {

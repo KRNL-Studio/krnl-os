@@ -12,11 +12,11 @@ use krnl_store::rusqlite::{params, Connection, OptionalExtension, TransactionBeh
 use uuid::Uuid;
 
 use crate::billing::queue::{self, Job};
-use crate::db::{normalise_slug, ControlDb};
+use crate::db::{normalise_slug, ControlDb, Plan};
 use crate::providers::fly::{self, MachineSettings, MachineState, ProvisioningFly, WorkosIdentity};
 use crate::providers::r2::{self, CredentialEscrow, R2};
 use crate::providers::secrets::{KeyEscrow, WorkspaceSecrets};
-use crate::providers::{CreationJournal, Error, Result};
+use crate::providers::{workos, CreationJournal, Error, Result};
 
 use self::core::{Core, PrivateCore, Target, VerifiedBackup};
 use self::journal::Lease;
@@ -26,6 +26,7 @@ type Connect = dyn Fn(Arc<dyn CreationJournal>) -> Providers + Send + Sync;
 
 pub(crate) struct Worker {
     connect: Box<Connect>,
+    workos: workos::Client,
     keys: Arc<dyn KeyEscrow>,
     storage_keys: Arc<dyn CredentialEscrow>,
     core: Box<dyn Core>,
@@ -42,6 +43,8 @@ struct Binding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    WorkosOrganisation,
+    WorkosOwner,
     App,
     Flycast,
     Volume,
@@ -64,7 +67,9 @@ enum Step {
 }
 
 impl Step {
-    const CHECKPOINTS: [(Self, &'static str); 19] = [
+    const CHECKPOINTS: [(Self, &'static str); 21] = [
+        (Self::WorkosOrganisation, "workos_organisation"),
+        (Self::WorkosOwner, "workos_owner"),
         (Self::App, "app"),
         (Self::Flycast, "flycast"),
         (Self::Volume, "volume"),
@@ -104,11 +109,18 @@ struct State {
     entitled: bool,
     host: String,
     subject: String,
+    plan: Plan,
+    display_name: String,
+    workos_org: Option<String>,
     flycast: Option<String>,
     image_digest: Option<String>,
 }
 
 impl State {
+    fn workos_org(&self) -> Result<&str> {
+        self.workos_org.as_deref().ok_or(Error::OperatorReview("workspace has no WorkOS organisation binding"))
+    }
+
     fn target(&self) -> Result<Target<'_>> {
         let ip: Ipv6Addr = self
             .flycast
@@ -157,6 +169,7 @@ impl Worker {
         let r2 = r2::Client::read(get)?;
         Ok(Self {
             connect: Box::new(move |journal| (Box::new(fly(journal.clone())), Box::new(r2(journal)))),
+            workos: workos::Client::read(get)?,
             keys: escrow.clone(),
             storage_keys: escrow,
             core: Box::new(PrivateCore::new()?),
@@ -211,8 +224,26 @@ impl Worker {
     }
 
     async fn advance(&self, lease: &Lease, state: &State) -> Result<Evidence> {
-        let (mut fly, r2) = (self.connect)(Arc::new(lease.clone()));
         let id = lease.workspace;
+        match state.step {
+            Step::WorkosOrganisation => {
+                if let Some(org) = &state.workos_org {
+                    self.workos.confirm_organisation(id, org).await?;
+                } else {
+                    let org = self.workos.create_organisation(id, &state.display_name).await?;
+                    lease.record_workos_org(org).await?;
+                }
+                return Ok(Evidence::default());
+            }
+            Step::WorkosOwner => {
+                let org = state.workos_org()?;
+                self.workos.confirm_organisation(id, org).await?;
+                self.workos.ensure_owner(id, org, &state.subject).await?;
+                return Ok(Evidence::default());
+            }
+            _ => {}
+        }
+        let (mut fly, r2) = (self.connect)(Arc::new(lease.clone()));
         match state.step {
             Step::Machine => {
                 let digest = lease.pin_image_digest(fly.configured_image_digest()).await?;
@@ -226,7 +257,10 @@ impl Worker {
         }
         let regular = MachineSettings {
             host: &state.host,
-            identity: WorkosIdentity::Solo(&state.subject),
+            identity: match state.plan {
+                Plan::Solo => WorkosIdentity::Solo(&state.subject),
+                Plan::Team => WorkosIdentity::Team(state.workos_org()?),
+            },
             workos_issuer: &self.binding.issuer,
             workos_jwks_url: &self.binding.jwks,
             workos_audience: self.binding.audience.as_deref(),
@@ -302,7 +336,7 @@ impl Worker {
                 self.verify_identity(id, &target, keys.admin_token()).await?;
                 evidence.upstream = Some(target.address.to_string());
             }
-            Step::Complete => unreachable!("a completed provision is not runnable"),
+            Step::WorkosOrganisation | Step::WorkosOwner | Step::Complete => unreachable!("not a Fly or R2 step"),
         }
         Ok(evidence)
     }
@@ -320,7 +354,8 @@ fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Wor
     let workspace = lease.workspace.to_string();
     let workspace_row = conn
         .query_row(
-            "SELECT w.slug, w.plan, w.access_state, w.billing_access_until, a.workos_subject
+            "SELECT w.slug, w.plan, w.access_state, w.billing_access_until, a.workos_subject,
+                    w.display_name, w.workos_org_id
              FROM workspaces w JOIN accounts a ON a.id = w.owner_id
              WHERE w.id = ?1 AND w.generation = ?2",
             params![workspace, lease.generation],
@@ -331,20 +366,29 @@ fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Wor
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<i64>>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((slug, plan, access, until, subject)) = workspace_row else { return Ok(Work::Done) };
+    let Some((slug, plan, access, until, subject, display_name, workos_org)) = workspace_row else {
+        return Ok(Work::Done);
+    };
     if access == "deleted" {
         return Ok(Work::Done);
     }
     let entitled = access == "active" && until.is_some_and(|end| end > now);
+    let (plan, first) = match plan.as_str() {
+        "solo" => (Plan::Solo, Step::App),
+        "team" => (Plan::Team, Step::WorkosOrganisation),
+        _ => return Ok(Work::Review("workspace plan is invalid")),
+    };
     if entitled {
         conn.execute(
             "INSERT INTO resources (workspace_id, provision_step, provision_generation) VALUES (?1, ?2, ?3)
              ON CONFLICT (workspace_id) DO NOTHING",
-            params![workspace, Step::App.name(), lease.generation],
+            params![workspace, first.name(), lease.generation],
         )?;
     }
     let resource = conn
@@ -379,13 +423,23 @@ fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Wor
     if step == Step::Complete {
         return Ok(Work::Done);
     }
-    if plan != "solo" {
-        return Ok(Work::Review("workspace has no WorkOS organisation binding"));
+    if matches!(plan, Plan::Solo) && matches!(step, Step::WorkosOrganisation | Step::WorkosOwner) {
+        return Ok(Work::Review("solo workspace has a Team provisioning checkpoint"));
     }
     let Some(slug) = slug.filter(|slug| normalise_slug(slug).as_ref() == Some(slug)) else {
         return Ok(Work::Review("workspace has no valid assigned slug"));
     };
-    Ok(Work::Run(State { step, entitled, host: format!("{slug}.{domain}"), subject, flycast, image_digest }))
+    Ok(Work::Run(State {
+        step,
+        entitled,
+        host: format!("{slug}.{domain}"),
+        plan,
+        subject,
+        display_name,
+        workos_org,
+        flycast,
+        image_digest,
+    }))
 }
 
 fn finish(

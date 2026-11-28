@@ -13,7 +13,13 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 
 #[async_trait]
 pub(super) trait Transport: Send + Sync {
-    async fn send(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>>;
+    async fn send(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<Vec<u8>>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>>;
 }
 
 struct Https {
@@ -23,8 +29,17 @@ struct Https {
 
 #[async_trait]
 impl Transport for Https {
-    async fn send(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>> {
+    async fn send(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<Vec<u8>>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let mut request = self.client.request(method, url).header(AUTHORIZATION, self.bearer.clone());
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
         if let Some(body) = body {
             request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
@@ -59,11 +74,20 @@ pub(super) struct Http {
 
 impl Http {
     pub(super) fn new(base: &str, token: Zeroizing<String>, key: &'static str) -> Result<Self> {
+        Self::with_client(base, token, key, client(true)?)
+    }
+
+    pub(super) fn with_client(
+        base: &str,
+        token: Zeroizing<String>,
+        key: &'static str,
+        client: reqwest::Client,
+    ) -> Result<Self> {
         let mut value = Zeroizing::new(format!("Bearer {}", token.as_str()));
         let mut bearer = HeaderValue::from_str(&value).map_err(|_| Error::Config(key))?;
         value.zeroize();
         bearer.set_sensitive(true);
-        Ok(Self::with_transport(base, Arc::new(Https { client: client(true)?, bearer })))
+        Ok(Self::with_transport(base, Arc::new(Https { client, bearer })))
     }
 
     pub(super) fn with_transport(base: &str, transport: Arc<dyn Transport>) -> Self {
@@ -80,18 +104,27 @@ impl Http {
     }
 
     pub(super) async fn get<T: DeserializeOwned>(&self, path: &[&str], query: &[(&str, &str)]) -> Result<T> {
-        let body = self.transport.send(Method::GET, self.url(path, query), None).await?;
+        let body = self.transport.send(Method::GET, self.url(path, query), None, None).await?;
         serde_json::from_slice(&body).map_err(|_| Error::Uncertain)
     }
 
     pub(super) async fn post<T: DeserializeOwned>(&self, path: &[&str], body: impl Serialize) -> Result<T> {
+        self.post_json(path, body, None).await
+    }
+
+    pub(super) async fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        body: impl Serialize,
+        idempotency_key: Option<&str>,
+    ) -> Result<T> {
         let bytes = serde_json::to_vec(&body).map_err(|_| Error::Uncertain)?;
-        let body = self.transport.send(Method::POST, self.url(path, &[]), Some(bytes)).await?;
+        let body = self.transport.send(Method::POST, self.url(path, &[]), Some(bytes), idempotency_key).await?;
         serde_json::from_slice(&body).map_err(|_| Error::Uncertain)
     }
 
     pub(super) async fn delete_json<T: DeserializeOwned>(&self, path: &[&str]) -> Result<Option<T>> {
-        match self.transport.send(Method::DELETE, self.url(path, &[]), None).await {
+        match self.transport.send(Method::DELETE, self.url(path, &[]), None, None).await {
             Ok(body) => serde_json::from_slice(&body).map(Some).map_err(|_| Error::Uncertain),
             Err(Error::Http(404)) => Ok(None),
             Err(error) => Err(error),
@@ -105,7 +138,7 @@ impl Http {
         query: &[(&str, &str)],
         body: Option<Vec<u8>>,
     ) -> Result<()> {
-        match self.transport.send(method.clone(), self.url(path, query), body).await {
+        match self.transport.send(method.clone(), self.url(path, query), body, None).await {
             Ok(_) => Ok(()),
             Err(Error::Http(404)) if method == Method::DELETE => Ok(()),
             Err(error) => Err(error),

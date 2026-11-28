@@ -6,6 +6,7 @@ pub mod secrets;
 
 pub(crate) mod escrow;
 mod http;
+pub(crate) mod workos;
 
 use std::future::Future;
 
