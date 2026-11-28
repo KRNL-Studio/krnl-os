@@ -5,6 +5,7 @@ mod db;
 mod email;
 mod gateway;
 mod invites;
+mod ops;
 pub mod policy;
 pub mod providers;
 mod provisioning;
@@ -39,6 +40,7 @@ use zeroize::Zeroizing;
 use db::{AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
 
 pub use invites::run_invite_command;
+pub use ops::run_ops_command;
 pub use providers::escrow::run_escrow_command;
 
 const FLOW_COOKIE: &str = "__Host-krnl_cloud_flow";
@@ -160,6 +162,7 @@ fn config_key(get: impl Fn(&str) -> Option<String>, name: &str) -> Result<Zeroiz
     Ok(key)
 }
 
+#[derive(Clone)]
 struct DatabaseConfig {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
@@ -170,7 +173,7 @@ impl DatabaseConfig {
         Ok(Self { path: required(&get, "KRNL_CLOUD_DB_PATH")?.into(), key: config_key(get, "KRNL_CLOUD_DB_KEY_HEX")? })
     }
 
-    fn open(self) -> Result<ControlDb> {
+    fn open(&self) -> Result<ControlDb> {
         ControlDb::open(&self.path, &self.key)
     }
 }
@@ -212,6 +215,7 @@ type RefreshLocks = Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>;
 
 struct Dashboard {
     db: ControlDb,
+    ops: ops::Operations,
     billing: Option<Arc<billing::Billing>>,
     gateway: gateway::Gateway,
     auth: DashboardAuth,
@@ -229,12 +233,15 @@ impl Dashboard {
     fn new(config: Config) -> Result<Self> {
         let derive = |purpose: &str| Zeroizing::new(keyed_hash(&config.cookie_key, purpose.as_bytes()));
         let refresh_key = derive("krnl-cloud refresh/v1");
+        let mut ops = ops::Operations::new(ops::Config::from_env()?);
         let db = config.database.open()?;
         if let Some(billing) = &config.billing {
             billing.pin_environment(&db)?;
         }
+        ops.start_backup_worker(&config.database)?;
         Ok(Self {
             db,
+            ops,
             billing: config.billing,
             gateway: gateway::Gateway::new(config.gateway),
             origin: config.callback.origin().ascii_serialization(),
@@ -393,11 +400,15 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
         .route("/workspaces/{id}/status", get(workspace_status))
         .route("/workspaces/{id}/open", get(gateway::open_workspace).post(gateway::issue_handoff))
         .route("/workspace-open.js", get(gateway::open_script))
+        .route("/api/operator/ops", get(ops::status))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .merge(billing::routes())
         .layer(middleware::from_fn_with_state(state.clone(), dashboard_boundary))
         .with_state(state.clone());
-    Router::new().fallback_service(dashboard).layer(middleware::from_fn_with_state(state, gateway::route_host))
+    Router::new()
+        .fallback_service(dashboard)
+        .layer(middleware::from_fn_with_state(state.clone(), gateway::route_host))
+        .layer(middleware::from_fn_with_state(state, ops::boundary))
 }
 
 async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, next: Next) -> Response {
