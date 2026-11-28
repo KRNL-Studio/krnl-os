@@ -415,20 +415,30 @@ fn write<T>(app: &App, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<
     f()
 }
 
-/// A mutation and the mark that it ran, in one transaction: a job never commits twice.
+/// `f`, with a panic turned into an error that says `what`. The store rolls back a write that
+/// panicked (krnl-store `write_tracked`), so nothing of it is kept.
+fn unpanicked<T>(what: &'static str, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow!(what)))
+}
+
+/// A mutation and the mark that it ran, in one transaction: a job never commits twice. One that
+/// panics is failed, as an action is: left pending, it would run again on every pass and hold back
+/// each job due after it.
 fn run_mutation(app: &App, id: &str, name: &str, f: functions::Internal, args: Value) {
     if app.shutdown.writes_closed() {
         return;
     }
-    let ran = write(app, || {
-        app.store.write_tracked(|w| {
-            let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
-            if state_of(&job) != "pending" {
-                return Ok(false);
-            }
-            f(app, w, args).map_err(anyhow::Error::from)?;
-            set_state(w, id, json!({ "kind": "success" }))?;
-            Ok(true)
+    let ran = unpanicked("the mutation panicked", || {
+        write(app, || {
+            app.store.write_tracked(|w| {
+                let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
+                if state_of(&job) != "pending" {
+                    return Ok(false);
+                }
+                f(app, w, args).map_err(anyhow::Error::from)?;
+                set_state(w, id, json!({ "kind": "success" }))?;
+                Ok(true)
+            })
         })
     });
     match ran {
@@ -680,13 +690,16 @@ pub(crate) fn run_periodic(app: &Arc<App>) {
 
 fn run_periodic_jobs(app: &Arc<App>, paths: &[&str]) {
     for path in paths {
+        // A job that panics is reported like one that fails, and the next still runs.
         let ran = match functions::job(path) {
-            Some(Job::Mutation(f)) => {
+            Some(Job::Mutation(f)) => unpanicked("the job panicked", || {
                 write(app, || app.store.write_tracked(|w| f(app, w, json!({})).map_err(anyhow::Error::from)))
-                    .map(|(_, writes)| announce(app, &writes))
-                    .map_err(app_error)
-            }
-            Some(Job::Action(f)) => f(&ActionCtx::new(app, None), json!({})).map(|_| ()),
+            })
+            .map(|(_, writes)| announce(app, &writes))
+            .map_err(app_error),
+            Some(Job::Action(f)) => unpanicked("the job panicked", || Ok(f(&ActionCtx::new(app, None), json!({}))?))
+                .map(|_| ())
+                .map_err(app_error),
             None => Err(AppError::Internal(anyhow!("Could not find function for '{path}'"))),
         };
         if let Err(e) = ran {
