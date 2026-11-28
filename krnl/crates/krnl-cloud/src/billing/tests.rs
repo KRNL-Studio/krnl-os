@@ -152,6 +152,7 @@ impl Fixture {
         ];
         let config =
             Config::read(|key| config.iter().find(|(name, _)| key == *name).map(|(_, value)| value.clone())).unwrap();
+        assert!(config.email_sender.is_none());
         let state = Arc::new(Dashboard::new(config).unwrap());
         let app = dashboard_router(state.clone());
         Self { _dir: dir, _server: server, app, state, fake, since: now() }
@@ -170,8 +171,8 @@ impl Fixture {
         let digest = crate::keyed_hash(&self.state.session_key, token.as_bytes());
         self.conn(|db| {
             db.execute(
-                "INSERT INTO accounts (id, workos_subject, created_at) VALUES (?1, ?1, ?2)",
-                params![owner, self.since],
+                "INSERT INTO accounts (id, workos_subject, created_at, verified_email) VALUES (?1, ?1, ?2, ?3)",
+                params![owner, self.since, email],
             ).unwrap();
             db.execute(
                 "INSERT INTO dashboard_sessions (digest, account_id, refresh_ciphertext, expires_at, workos_sid, access_until, verified_email)
@@ -447,15 +448,49 @@ async fn day_fourteen_settlement_and_reordered_deliveries_provision_once() {
 }
 
 #[tokio::test]
+async fn trial_reminder_queues_once_without_resend_configuration() {
+    let fixture = Fixture::new().await;
+    let (workspace, _, due) = fixture.start_trial().await;
+    let remind_at = due - 3 * DAY;
+    fixture.drain(remind_at - 1).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox"), 0);
+    assert_eq!(fixture.count("SELECT run_after FROM jobs WHERE action = 'subscription'"), remind_at);
+    fixture.drain(remind_at).await;
+
+    for _ in 0..2 {
+        assert_eq!(
+            fixture
+                .event("repeat_trial", "subscription.active", remind_at, json!({"subscription_id": "sub_first"}))
+                .await,
+            StatusCode::NO_CONTENT
+        );
+    }
+    fixture.drain(remind_at + 1).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox"), 1);
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'trial' AND state = 'pending' AND attempts = 0 AND first_attempt_at IS NULL"), 1);
+
+    let message = crate::email::tests::send_one(&fixture.state.db, remind_at + 1).await;
+    assert!(message["text"].as_str().unwrap().contains("US$19.00 before tax"));
+    assert!(message["text"].as_str().unwrap().contains(&format!("{ORIGIN}/workspaces/{workspace}/billing-portal")));
+}
+
+#[tokio::test]
 async fn failed_collection_expires_grace_and_sets_retention() {
     let fixture = Fixture::new().await;
     let (id, _, due) = fixture.start_trial().await;
     fixture.renewal("sub_first", "pay_failed", due, "failed");
     let grace_end = due + 7 * DAY;
-    assert_eq!(
-        fixture.event("msg_failed", "payment.failed", due, json!({"payment_id": "pay_failed"})).await,
-        StatusCode::NO_CONTENT
-    );
+    let failure = json!({
+        "payment_id": "pay_failed",
+        "customer": {"customer_id": "cus_alice", "email": "webhook-address@example.test"}
+    });
+    fixture.conn(|conn| {
+        conn.execute("UPDATE accounts SET verified_email = 'new-owner@example.test' WHERE id = 'owner_alice'", [])
+            .unwrap();
+    });
+    for _ in 0..2 {
+        assert_eq!(fixture.event("msg_failed", "payment.failed", due, failure.clone()).await, StatusCode::NO_CONTENT);
+    }
     fixture.drain(due).await;
     assert_eq!(
         fixture.workspace(&id),
@@ -476,12 +511,19 @@ async fn failed_collection_expires_grace_and_sets_retention() {
     );
     fixture.drain(grace_end - 1).await;
     assert_eq!(fixture.workspace(&id).1, "active");
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_failed'"), 1);
+    assert_eq!(fixture.count("SELECT expires_at FROM email_outbox WHERE kind = 'payment_failed'"), grace_end);
+    let notice = crate::email::tests::send_one(&fixture.state.db, grace_end - 1).await;
+    assert_eq!(notice["to"], json!(["new-owner@example.test"]));
     fixture.fake.lock().unwrap().subscriptions.get_mut("sub_first").unwrap()["status"] = json!("on_hold");
     fixture.drain(grace_end + DAY).await;
     assert_eq!(
         fixture.workspace(&id),
         ("on_hold".into(), "suspended".into(), "unprovisioned".into(), None, Some(grace_end + 30 * DAY))
     );
+    fixture.drain(grace_end + 2 * DAY).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'suspended'"), 1);
+    assert_eq!(fixture.count("SELECT expires_at FROM email_outbox WHERE kind = 'suspended'"), grace_end + 30 * DAY);
 }
 
 #[tokio::test]
@@ -704,6 +746,27 @@ async fn only_the_bound_billing_owner_can_open_the_portal() {
     let (id, owner, _) = fixture.start_trial().await;
     let other = fixture.owner("owner_bob");
     let path = format!("/workspaces/{id}/billing-portal");
+    for (cookie, expected) in [(&owner.0, StatusCode::OK), (&other.0, StatusCode::NOT_FOUND)] {
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&path)
+                    .header(header::HOST, HOST)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(&format!(r#"action="{path}" method="post""#)));
+        }
+    }
+    assert!(fixture.fake.lock().unwrap().portals.is_empty());
     assert_eq!(fixture.post(&other, &path, ORIGIN, &[("csrf_token", &other.1)]).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(fixture.post(&owner, &path, ORIGIN, &[("csrf_token", "bad")]).await.status(), StatusCode::FORBIDDEN);
     let response = fixture.post(&owner, &path, ORIGIN, &[("csrf_token", &owner.1)]).await;
@@ -925,6 +988,9 @@ async fn delayed_outage_processing_counts_retention_from_the_access_deadline() {
     fixture.drain(due + 5 * DAY).await;
     assert_eq!(fixture.workspace(&id).4, Some(due + 30 * DAY));
     assert_eq!(fixture.count("SELECT suspended_at FROM workspaces"), due);
+    fixture.drain(due + 6 * DAY).await;
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'suspended'"), 1);
+    assert_eq!(fixture.count("SELECT expires_at FROM email_outbox WHERE kind = 'suspended'"), due + 30 * DAY);
 }
 
 #[tokio::test]
@@ -1008,6 +1074,9 @@ async fn reordered_past_due_update_keeps_the_shorter_provider_deadline() {
     let fixture = Fixture::new().await;
     let (id, _, due) = fixture.start_trial().await;
     let deadline = due + 2 * DAY;
+    fixture.renewal("sub_first", "pay_failed", due, "failed");
+    fixture.drain(due).await;
+    assert_eq!(fixture.count("SELECT expires_at FROM email_outbox WHERE kind = 'payment_failed'"), due + 7 * DAY);
     fixture
         .event(
             "msg_update_first",
@@ -1030,6 +1099,8 @@ async fn reordered_past_due_update_keeps_the_shorter_provider_deadline() {
         .await;
     fixture.drain(due + DAY).await;
     assert_eq!(fixture.workspace(&id).3, Some(deadline));
+    assert_eq!(fixture.count("SELECT count(*) FROM email_outbox WHERE kind = 'payment_failed'"), 1);
+    assert_eq!(fixture.count("SELECT expires_at FROM email_outbox WHERE kind = 'payment_failed'"), deadline);
 }
 
 #[tokio::test]

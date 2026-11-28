@@ -134,3 +134,14 @@ an operator must verify the outcome before releasing the hold. The control datab
 `billing_review` table lists non-USD payments and conflicts with multiple matching
 subscriptions. Use the provider references to review the affected charges in Dodo.
 The worker queues provisioning once and leaves the job for the provisioning step.
+
+## Customer email
+
+Set `KRNL_CLOUD_RESEND_API_KEY` to enable delivery. `KRNL_CLOUD_RESEND_FROM` defaults
+to `KRNL Cloud <support@krnl.studio>`. Verify the sending domain in Resend first.
+Replies go to `support@krnl.studio`.
+
+Billing continues to queue notices while email is unconfigured. Notices wait
+for a verified owner address and expire at their relevant deadline. The outbox
+holds unresolved attempts after 23 hours or when the verified recipient changes.
+Use the outbox ID to investigate delivery in Resend before taking any action.

@@ -1,0 +1,149 @@
+use std::time::Duration;
+
+use anyhow::Result;
+use krnl_store::rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use url::Url;
+use uuid::Uuid;
+
+use super::resend::{SendError, Sender};
+use super::{Notice, Resend};
+use crate::db::ControlDb;
+
+const LEASE_SECS: i64 = 90;
+// Resend keeps idempotency keys for 24 hours. Leave a margin for in-flight requests.
+pub(super) const RETRY_WINDOW_SECS: i64 = 23 * 60 * 60;
+
+struct Delivery {
+    id: String,
+    token: String,
+    payload: String,
+    attempts: u32,
+}
+
+fn claim(conn: &mut Connection, dashboard: &Url, from: &str, now: i64) -> Result<Option<Delivery>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE email_outbox SET state = 'expired', payload = NULL, recipient = NULL,
+            lease_token = NULL, lease_until = NULL
+         WHERE state = 'pending' AND expires_at <= ?1 AND coalesce(lease_until, 0) <= ?1",
+        [now],
+    )?;
+    let held = tx.execute(
+        "UPDATE email_outbox SET state = 'held', payload = NULL, recipient = NULL,
+            lease_token = NULL, lease_until = NULL
+         WHERE state = 'pending' AND coalesce(lease_until, 0) <= ?1 AND (
+             first_attempt_at <= ?2 OR recipient IS NOT NULL AND recipient IS NOT (
+                 SELECT a.verified_email FROM workspaces w JOIN accounts a ON a.id = w.owner_id
+                 WHERE w.id = email_outbox.workspace_id
+             )
+         )",
+        [now, now - RETRY_WINDOW_SECS],
+    )?;
+    if held != 0 {
+        tracing::warn!(count = held, "customer email held after retry window expired or verified recipient changed");
+    }
+
+    let row = tx
+        .query_row(
+            "SELECT e.id, e.workspace_id, w.display_name, e.notice, a.verified_email, e.payload, e.attempts
+         FROM email_outbox e JOIN workspaces w ON w.id = e.workspace_id
+         JOIN accounts a ON a.id = w.owner_id
+         WHERE e.state = 'pending' AND e.run_after <= ?1 AND coalesce(e.lease_until, 0) <= ?1
+           AND w.access_state <> 'deleted' AND a.verified_email IS NOT NULL
+         ORDER BY e.run_after, e.id LIMIT 1",
+            [now],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, u32>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, workspace, name, notice, recipient, payload, attempts)) = row else {
+        tx.commit()?;
+        return Ok(None);
+    };
+    let payload = match payload {
+        Some(payload) => payload,
+        None => serde_json::to_string(&serde_json::from_str::<Notice>(&notice)?.render(
+            dashboard,
+            &workspace,
+            &name,
+            from,
+            recipient.clone(),
+        )?)?,
+    };
+    let token = Uuid::new_v4().to_string();
+    tx.execute(
+        "UPDATE email_outbox SET lease_token = ?2, lease_until = ?3, payload = ?4, recipient = ?5,
+            first_attempt_at = coalesce(first_attempt_at, ?6) WHERE id = ?1",
+        params![id, token, now + LEASE_SECS, payload, recipient, now],
+    )?;
+    tx.commit()?;
+    Ok(Some(Delivery { id, token, payload, attempts }))
+}
+
+pub(crate) async fn run(db: ControlDb, dashboard: Url, sender: Resend) {
+    loop {
+        match tick(&db, &dashboard, &sender.from, &sender, crate::now).await {
+            Ok(true) => continue,
+            Ok(false) => (),
+            Err(_) => tracing::error!("customer email outbox operation failed"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+pub(super) async fn tick(
+    db: &ControlDb,
+    dashboard: &Url,
+    from: &str,
+    sender: &dyn Sender,
+    clock: impl Fn() -> i64 + Copy + Send + 'static,
+) -> Result<bool> {
+    let dashboard = dashboard.clone();
+    let from = from.to_owned();
+    let Some(Delivery { id, token, payload, attempts }) =
+        db.run(move |conn| claim(conn, &dashboard, &from, clock())).await?
+    else {
+        return Ok(false);
+    };
+    let result = sender.send(&id, payload).await;
+    let status = match &result {
+        Ok(()) | Err(SendError::Transport) => None,
+        Err(SendError::Rejected(status)) => Some(status.as_u16()),
+    };
+    if result.is_err() {
+        tracing::warn!(email_id = id, http_status = status, "customer email send failed");
+    }
+    db.run(move |conn| {
+        let now = clock();
+        match result {
+            Ok(()) => {
+                conn.execute(
+                    "UPDATE email_outbox SET state = 'sent', sent_at = ?3, lease_token = NULL, lease_until = NULL,
+                        payload = NULL, recipient = NULL
+                     WHERE id = ?1 AND lease_token = ?2",
+                    params![id, token, now],
+                )?;
+            }
+            Err(_) => {
+                let delay = (30 * (1_i64 << attempts.min(7))).min(3600);
+                conn.execute(
+                    "UPDATE email_outbox SET run_after = ?3, attempts = attempts + 1,
+                        lease_token = NULL, lease_until = NULL WHERE id = ?1 AND lease_token = ?2",
+                    params![id, token, now + delay],
+                )?;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(true)
+}

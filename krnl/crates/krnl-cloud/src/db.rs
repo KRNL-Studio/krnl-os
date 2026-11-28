@@ -167,6 +167,7 @@ impl ControlDb {
             }
             tx.pragma_update(None, "user_version", index + 1)?;
         }
+        crate::email::migrate(&tx)?;
         tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
@@ -247,6 +248,7 @@ pub(crate) fn start_session(
     )?;
     let account: String =
         tx.query_row("SELECT id FROM accounts WHERE workos_subject = ?1", [subject], |row| row.get(0))?;
+    tx.execute("UPDATE accounts SET verified_email = ?2 WHERE id = ?1", params![account, new.verified_email])?;
     if registered != 0 {
         audit(&tx, &account, None, "account.registered", now)?;
     }
@@ -340,6 +342,9 @@ pub(crate) fn keep_refresh(
         )
         .optional()?
     };
+    if let Some(account) = &owner {
+        tx.execute("UPDATE accounts SET verified_email = ?2 WHERE id = ?1", params![account, refresh.verified_email])?;
+    }
     tx.commit()?;
     Ok(owner)
 }

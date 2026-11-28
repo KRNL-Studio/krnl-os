@@ -20,6 +20,7 @@ use standardwebhooks::{Webhook, HEADER_WEBHOOK_ID, HEADER_WEBHOOK_SIGNATURE, HEA
 use url::Url;
 use zeroize::Zeroizing;
 
+pub(crate) use self::checkout::portal_form;
 use self::dodo::{Customer, Dodo, HttpDodo, Metadata};
 use crate::{db_result, now, required, Dashboard, HttpResult};
 
@@ -137,7 +138,7 @@ fn valid_id(value: &str) -> bool {
 pub(crate) fn routes() -> Router<Arc<Dashboard>> {
     Router::new()
         .route("/workspaces/{id}/checkout", get(checkout::quote).post(checkout::submit))
-        .route("/workspaces/{id}/billing-portal", post(checkout::portal))
+        .route("/workspaces/{id}/billing-portal", get(checkout::portal_page).post(checkout::portal))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024))
         .route("/webhooks/dodo", post(webhook).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)))
 }
