@@ -331,6 +331,7 @@ impl Client {
                 "KRNL_PUBLIC_ORIGIN": format!("https://{}", settings.host),
                 "KRNL_ALLOWED_HOSTS": settings.host,
                 "KRNL_AUTH_MODE": "workos",
+                (krnl_api::hosted::provisioning::WORKSPACE_ID_ENV): workspace.to_string(),
                 "KRNL_WORKOS_ISSUER": settings.workos_issuer,
                 "KRNL_WORKOS_JWKS_URL": settings.workos_jwks_url,
                 "KRNL_WORKOS_ALLOWED_ORIGIN": workos_origin,

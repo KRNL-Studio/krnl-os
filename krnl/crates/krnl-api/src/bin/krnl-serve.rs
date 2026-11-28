@@ -41,7 +41,7 @@
 //! KRNL_WORKOS_API_KEY (no flag: a flag shows in the process list), KRNL_ADMIN_TOKEN, KRNL_CORS_ORIGINS and
 //! KRNL_ALLOWED_HOSTS (comma separated), KRNL_BACKUP_INTERVAL_SECS, KRNL_BACKUP_RETAIN,
 //! KRNL_BLOB_DELETE_GRACE_SECS, KRNL_MAX_IMPORT_BYTES, KRNL_SHUTDOWN_GRACE_SECS, KRNL_TRUST_PROXY (1),
-//! KRNL_TRUST_PROXY_HEADER, KRNL_TRUSTED_PROXIES (comma separated), KRNL_INIT (1), KRNL_RESTORE (1), KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
+//! KRNL_TRUST_PROXY_HEADER, KRNL_TRUSTED_PROXIES (comma separated), KRNL_INIT (1), KRNL_RESTORE (1), KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, KRNL_CLOUD_WORKSPACE_ID, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
 //! (storage_s3.rs).
 //! The server defaults to two Tokio workers and up to 16 blocking threads. Set KRNL_WORKER_THREADS or
 //! TOKIO_WORKER_THREADS to change the worker count, and KRNL_MAX_BLOCKING_THREADS for the blocking pool.
@@ -95,7 +95,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use krnl_api::backup::BackupConfig;
-use krnl_api::hosted::{Cors, TrustProxy};
+use krnl_api::hosted::{provisioning, Cors, TrustProxy};
 use krnl_api::remote_auth::{AuthKitConfig, AuthMode, RemoteAuth, WorkosConfig};
 use krnl_api::snapshot::{ExportOptions, ImportOptions, Rebind};
 use krnl_api::storage_s3::{S3Client, S3Config};
@@ -482,7 +482,15 @@ fn backups_and_grace(args: &[String], blobs: bool) -> Result<(Option<BackupConfi
     Ok((Some(config), grace))
 }
 
-fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Config>) -> Result<(Store, [u8; 32])> {
+fn open_workspace(
+    args: &[String],
+    db: &Path,
+    hosted: bool,
+    blobs: Option<&S3Config>,
+    cloud_id: Option<&str>,
+) -> Result<(Store, [u8; 32], Option<uuid::Uuid>)> {
+    let cloud_id = cloud_id.map(provisioning::parse_workspace_id).transpose()?;
+    ensure!(hosted || cloud_id.is_none(), "{} needs hosted authentication", provisioning::WORKSPACE_ID_ENV);
     let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
     ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
     let (db, lock) = krnl_api::snapshot::lock_destination(db)?;
@@ -498,15 +506,19 @@ fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Con
         if new {
             let key = database_key(args, true)?;
             let client = S3Client::new(config.clone());
-            let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options, hosted)?;
+            let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options, hosted, cloud_id)?;
             tracing::info!(backup_format = info.format, backup_bytes = info.bytes, database_bytes = ?info.database_bytes,
                 "restored {} onto {} before starting", info.object, db.display());
-            return Ok((store, key));
+            return Ok((store, key, cloud_id));
         }
         tracing::info!("--restore: {} has data already, so nothing was restored", db.display());
     }
     let key = database_key(args, new)?;
-    Ok((Store::open_for_serving(lock, &db, &key, hosted)?, key))
+    let store = Store::open_for_serving(lock, &db, &key, hosted)?;
+    if hosted {
+        provisioning::bind_workspace(&store, cloud_id, init)?;
+    }
+    Ok((store, key, cloud_id))
 }
 
 async fn serve(args: &[String]) -> Result<()> {
@@ -526,7 +538,13 @@ async fn serve(args: &[String]) -> Result<()> {
     );
     let (backups, grace) = backups_and_grace(args, blobs.is_some())?;
     let trust = trust_proxy(args)?;
-    let (store, key) = open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref())?;
+    let cloud_id = std::env::var_os(provisioning::WORKSPACE_ID_ENV)
+        .map(|value| {
+            value.into_string().map_err(|_| anyhow::anyhow!("{} must be valid UTF-8", provisioning::WORKSPACE_ID_ENV))
+        })
+        .transpose()?;
+    let (store, key, workspace_id) =
+        open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref(), cloud_id.as_deref())?;
     let identity = Identity {
         token_identifier: format!("local|{}", store.device()),
         name: arg(args, "--name", None).unwrap_or_default(),
@@ -534,6 +552,7 @@ async fn serve(args: &[String]) -> Result<()> {
     };
     // A fence kept from before a restart is back in force here, before anything is served or runs.
     let mut app = App::new(store, identity, arg(args, "--ui", Some("KRNL_UI_DIR")).map(PathBuf::from));
+    app.set_provisioned_workspace(workspace_id);
     if let Some(t) = arg(args, "--token", None) {
         app.token = t;
     }
@@ -848,7 +867,7 @@ mod tests {
             let log = dir.join(name);
             std::fs::write(&log, b"pages").unwrap();
             for flag in ["--init", "--restore"] {
-                let err = open_workspace(&args(&[flag]), &db, true, Some(&restore_config())).err().unwrap();
+                let err = open_workspace(&args(&[flag]), &db, true, Some(&restore_config()), None).err().unwrap();
                 assert!(err.to_string().contains(kind), "{flag}: {err:#}");
                 assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
                 assert_eq!(std::fs::read(&log).unwrap(), b"pages");
@@ -868,15 +887,110 @@ mod tests {
             if name == "empty.db" {
                 std::fs::write(&db, []).unwrap();
             }
-            let (store, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+            let (store, _, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None, None).unwrap();
             assert!(std::fs::metadata(&db).unwrap().len() > 0);
             let device = store.device().to_owned();
             drop(store);
-            let (store, _) =
-                open_workspace(&args(&["--restore", "--key-hex", &key]), &db, true, Some(&restore_config())).unwrap();
+            let (store, _, _) =
+                open_workspace(&args(&["--restore", "--key-hex", &key]), &db, true, Some(&restore_config()), None)
+                    .unwrap();
             assert_eq!(store.device(), device);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cloud_workspace_persists_its_identity_on_init_and_checks_it_on_restart() {
+        let dir = krnl_store::test_support::test_dir("krnl-serve-cloud-id-");
+        let db = dir.path().join("krnl.db");
+        let key = hex::encode([4; 32]);
+        let id = uuid::Uuid::from_u128(1);
+        let setting = id.to_string();
+        let mut config = restore_config();
+        config.prefix = format!("workspaces/{id}");
+        let initial = args(&["--init", "--key-hex", &key]);
+        let regular = args(&["--key-hex", &key]);
+        let restore = args(&["--restore", "--key-hex", &key]);
+        let (store, _, persisted) = open_workspace(&initial, &db, true, Some(&config), Some(&setting)).unwrap();
+        assert_eq!(persisted, Some(id));
+        drop(store);
+
+        let other = uuid::Uuid::from_u128(2).to_string();
+        for args in [&regular, &initial, &restore] {
+            for (setting, message) in
+                [(None, "KRNL_CLOUD_WORKSPACE_ID is missing"), (Some(other.as_str()), "workspace ID differs")]
+            {
+                let err = open_workspace(args, &db, true, Some(&config), setting).err().unwrap();
+                assert!(err.to_string().contains(message), "{err:#}");
+            }
+        }
+        config.prefix = "another-prefix".into();
+        for args in [&regular, &initial] {
+            let (_, _, persisted) = open_workspace(args, &db, true, Some(&config), Some(&setting)).unwrap();
+            assert_eq!(persisted, Some(id));
+        }
+    }
+
+    #[test]
+    fn cloud_init_validates_the_setting_before_creation_and_can_retry_after_schema_creation() {
+        let dir = krnl_store::test_support::test_dir("krnl-serve-cloud-init-");
+        let db = dir.path().join("krnl.db");
+        let key = [4; 32];
+        let key_hex = hex::encode(key);
+        let initial = args(&["--init", "--key-hex", &key_hex]);
+        let regular = args(&["--key-hex", &key_hex]);
+        let id = uuid::Uuid::parse_str("abcd1234-5678-4abc-8def-1234567890ab").unwrap();
+        let setting = id.to_string();
+        for invalid in [
+            String::new(),
+            "bad-uuid".into(),
+            setting.to_uppercase(),
+            id.simple().to_string(),
+            format!(" {setting}"),
+            format!("{{{setting}}}"),
+            format!("urn:uuid:{setting}"),
+        ] {
+            let err = open_workspace(&initial, &db, true, None, Some(&invalid)).err().unwrap();
+            assert!(err.to_string().contains("KRNL_CLOUD_WORKSPACE_ID must be a canonical lowercase hyphenated UUID"));
+            assert!(!db.exists());
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        }
+
+        // Stop at the point where the schema is durable but its workspace ID has not been bound.
+        let (db, lock) = krnl_api::snapshot::lock_destination(&db).unwrap();
+        let store = Store::open_for_serving(lock, &db, &key, true).unwrap();
+        let device = store.device().to_owned();
+        drop(store);
+        let err = open_workspace(&regular, &db, true, None, Some(&setting)).err().unwrap();
+        assert!(err.to_string().contains("no persisted cloud workspace ID"));
+        let (store, _, persisted) = open_workspace(&initial, &db, true, None, Some(&setting)).unwrap();
+        assert_eq!(store.device(), device);
+        assert_eq!(persisted, Some(id));
+    }
+
+    #[test]
+    fn an_existing_hosted_database_stays_unbound_with_a_uuid_prefix_and_cannot_bind_over_data() {
+        let dir = krnl_store::test_support::test_dir("krnl-serve-cloud-legacy-");
+        let db = dir.path().join("krnl.db");
+        let key = hex::encode([4; 32]);
+        let id = uuid::Uuid::from_u128(1).to_string();
+        let mut config = restore_config();
+        config.prefix = format!("workspaces/{id}");
+        let initial = args(&["--init", "--key-hex", &key]);
+        let regular = args(&["--key-hex", &key]);
+        let (store, _, persisted) = open_workspace(&initial, &db, true, Some(&config), None).unwrap();
+        assert_eq!(persisted, None);
+        store
+            .write(|w| {
+                w.conn().execute("INSERT INTO workspaces VALUES ('existing', 1, '{}')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let err = open_workspace(&initial, &db, true, Some(&config), Some(&id)).err().unwrap();
+        assert!(err.to_string().contains("database with existing data"));
+        let (_, _, persisted) = open_workspace(&regular, &db, true, Some(&config), None).unwrap();
+        assert_eq!(persisted, None);
     }
 
     #[cfg(unix)]
@@ -887,7 +1001,7 @@ mod tests {
         let db = dir.join("actual.db");
         let alias = dir.join("workspace.db");
         let key = hex::encode([4; 32]);
-        let (store, key) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+        let (store, key, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None, None).unwrap();
         std::os::unix::fs::symlink(&db, &alias).unwrap();
         let client = S3Client::new(restore_config());
         let options = krnl_api::backup::RestoreOptions { force: true, ..Default::default() };
@@ -991,7 +1105,7 @@ mod tests {
         krnl_api::snapshot::check_interrupted(&db).unwrap();
         std::fs::write(krnl_api::snapshot::import_sentinel(&db), br#"{"rollback":"/data/krnl.db.replaced-1-ab"}"#)
             .unwrap();
-        let err = open_workspace(&args(&["--init"]), &db, true, None).err().unwrap().to_string();
+        let err = open_workspace(&args(&["--init"]), &db, true, None, None).err().unwrap().to_string();
         assert!(err.contains("interrupted") && err.contains("/data/krnl.db.replaced-1-ab"), "{err}");
         assert!(!db.exists(), "an empty database was made in its place");
     }
@@ -1035,21 +1149,21 @@ mod tests {
         let error = maintenance(&command(db_arg)).unwrap_err();
         assert!(error.to_string().contains("confirmed hosted single-writer workspace"), "{error:#}");
         assert_eq!(std::fs::read(&db).unwrap(), before);
-        let (existing, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap();
+        let (existing, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None, None).unwrap();
         assert!(existing.records_legacy_ops());
         drop(existing);
         let confirm =
             args(&["krnl-serve", "maintenance", "confirm-single-writer", "--db", db_arg, "--key-hex", &key_hex]);
         maintenance(&confirm).unwrap();
         maintenance(&confirm).unwrap();
-        let (hosted, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None).unwrap();
+        let (hosted, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None, None).unwrap();
         assert!(!hosted.records_legacy_ops());
         drop(hosted);
         maintenance(&command(db_arg)).unwrap();
         krnl_api::hosted::vacuum_workspace(&db, &key).unwrap();
         // Vacuum preserves hosted eligibility. Opening through local serving revokes it.
         maintenance(&command(db_arg)).unwrap();
-        let (local, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, false, None).unwrap();
+        let (local, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, false, None, None).unwrap();
         assert!(local.records_legacy_ops());
         assert!(local.retained_ops_for_test(0, 10).unwrap().0.is_empty());
         local.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
@@ -1104,7 +1218,7 @@ mod tests {
         for path in [&db, &alias] {
             let sentinel = krnl_api::snapshot::import_sentinel(path);
             std::fs::write(&sentinel, br#"{"rollback":"kept.db"}"#).unwrap();
-            let err = open_workspace(&args(&["--init"]), &alias, true, None).err().unwrap().to_string();
+            let err = open_workspace(&args(&["--init"]), &alias, true, None, None).err().unwrap().to_string();
             assert!(err.contains("interrupted") && err.contains("kept.db"), "{err}");
             assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
             std::fs::remove_file(sentinel).unwrap();

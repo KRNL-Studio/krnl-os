@@ -37,6 +37,7 @@ use crate::{json_answer, App};
 
 mod ops;
 pub use ops::{confirm_workspace_single_writer, prune_workspace_ops, vacuum_workspace};
+pub mod provisioning;
 
 // ----- CORS -----
 
@@ -582,6 +583,10 @@ pub(crate) fn is_admin(app: &App, headers: &HeaderMap) -> bool {
     if crate::authorized(app, headers) {
         return true;
     }
+    has_admin_token(app, headers)
+}
+
+fn has_admin_token(app: &App, headers: &HeaderMap) -> bool {
     crate::functions::bearer_token(headers).is_some_and(|t| app.remote_auth.is_admin_token(&t))
 }
 

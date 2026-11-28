@@ -64,14 +64,21 @@ A machine that comes up on a fresh or unmounted volume therefore stops with an e
 does not serve a blank workspace, and it does not back that blank workspace up over the real ones.
 Two one-off settings let it start:
 
-- `KRNL_INIT=1`: this is a new workspace. The core makes an empty database.
+- `KRNL_INIT=1`: this is a new workspace. The core makes an empty database. A
+  provisioned KRNL Cloud core also records its `KRNL_CLOUD_WORKSPACE_ID`. First
+  init can be retried on the same volume if the database still has no user data.
 - `KRNL_RESTORE=1`: this start is a restore. The core restores the newest verified backup in R2 (or
   the one `KRNL_BACKUP_KEY` names) onto the volume, then starts. With a database already there, it
-  does nothing.
+  starts from that database. A hosted restore checks the binding before installing the backup.
 
-Set one of them for the one deploy that needs it, then unset it. Left set, `KRNL_INIT` would let
-an unmounted volume start empty again. Left set, `KRNL_RESTORE` would quietly bring back an older
-copy on a wrong volume.
+Every hosted start of a bound database requires the same `KRNL_CLOUD_WORKSPACE_ID`.
+If the setting is missing or different, the core refuses to start. Leave it unset
+for legacy, unbound cores such as `krnl-os-next`. `KRNL_S3_PREFIX` selects where
+files and backups are stored.
+
+Set `KRNL_INIT` or `KRNL_RESTORE` for the one deploy that needs it, then unset it. Left set,
+`KRNL_INIT` would let an unmounted volume start empty again. Left set, `KRNL_RESTORE` would
+quietly bring back an older copy on a wrong volume.
 
 ## Secrets
 
@@ -83,7 +90,8 @@ never in a commit, never pasted into an issue.
 | `KRNL_DB_KEY_HEX` | The database key, 64 hex digits. Hosted backups need this key to restore. Keep it in VaultOS before making the first backup |
 | `KRNL_AUTH_TOKENS` | With `KRNL_AUTH_MODE=token` (the image's default): the JSON list of sign-in tokens |
 | `KRNL_AUTH_MODE`, `KRNL_WORKOS_JWKS_URL`, `KRNL_WORKOS_ISSUER`, `KRNL_WORKOS_ORG_ID` | With WorkOS sign-in instead of tokens (see `krnl/Dockerfile.serve`) |
-| `KRNL_ADMIN_TOKEN` | Opens `/api/admin/fence` |
+| `KRNL_ADMIN_TOKEN` | Opens `/api/admin/fence` and the private KRNL Cloud provisioning routes |
+| `KRNL_CLOUD_WORKSPACE_ID` | Set by the worker on provisioned cores. A canonical lowercase hyphenated UUID |
 | `KRNL_S3_ENDPOINT` | `https://<account id>.r2.cloudflarestorage.com` |
 | `KRNL_S3_BUCKET` | The R2 bucket for this core's files and backups |
 | `KRNL_S3_PREFIX` | This workspace's own prefix in it, e.g. `workspaces/<id>` |
@@ -214,6 +222,19 @@ the reader and the copy lock. The private temporary file contains the compressed
 The core uploads it as
 `<KRNL_S3_PREFIX>/backups/<timestamp>-<random>.krnl-db.zenc`
 and reads it back to check the size and SHA-256 before writing the `.ok` marker.
+
+The KRNL Cloud worker uses two routes on the private Flycast address of cores configured with
+`KRNL_CLOUD_WORKSPACE_ID`. Both require
+`Host: provisioning.krnl.internal` and the workspace's `KRNL_ADMIN_TOKEN` as a bearer token.
+The public tenant gateway blocks these routes.
+
+- `GET /api/admin/workspace-identity` returns the database's `workspaceId`.
+- `POST /api/admin/first-verified-backup` runs one hosted backup with the same readback
+  checks and also decrypts and verifies the backup with the database key. It returns
+  `reference` (the object key) and `createdAt` (Unix seconds). The receipt survives a
+  restart with the same database key, bucket and prefix. Overlapping calls share the result.
+  Changing any of those settings requires a new verified backup. The object follows the
+  usual backup retention policy. A failed backup returns an error.
 
 Legacy `.krnl-db` backups remain eligible for restore. Pruning waits for 24 checked recovery
 points with `recoveryChecks: 1` (`KRNL_BACKUP_RETAIN`) before deleting earlier backups.
