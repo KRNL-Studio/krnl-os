@@ -61,7 +61,7 @@ impl Pending {
 }
 
 pub(crate) fn open_link(workspace: &db::Workspace) -> String {
-    if workspace.plan == "solo" && workspace.status == "active" {
+    if workspace.plan == "solo" && matches!(workspace.status.as_str(), "active" | "ready") {
         format!(r#" <a href="/workspaces/{}/open">Open workspace</a>"#, workspace.id)
     } else {
         String::new()

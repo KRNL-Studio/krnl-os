@@ -6,6 +6,7 @@ mod gateway;
 mod invites;
 pub mod policy;
 pub mod providers;
+mod provisioning;
 
 use std::collections::HashMap;
 use std::env;
@@ -56,6 +57,7 @@ pub struct Config {
     auth: DashboardAuth,
     database: DatabaseConfig,
     billing: Option<Arc<billing::Billing>>,
+    provisioning: Option<Arc<provisioning::Worker>>,
     cookie_key: Zeroizing<[u8; 32]>,
 }
 
@@ -94,8 +96,29 @@ impl Config {
             )?,
             database,
             billing,
+            provisioning: None,
             cookie_key,
         })
+    }
+
+    /// Enable the workspace worker with an independent, durable recovery escrow.
+    pub fn with_provisioning_escrow(
+        mut self,
+        escrow: Arc<impl providers::secrets::KeyEscrow + providers::r2::CredentialEscrow + 'static>,
+    ) -> Result<Self> {
+        ensure!(self.billing.is_some(), "KRNL Cloud provisioning requires billing");
+        let get = |key: &str| env::var(key).ok();
+        let issuer = required(get, "KRNL_CLOUD_WORKOS_ISSUER")?;
+        let client = required(get, "KRNL_CLOUD_WORKOS_CLIENT_ID")?;
+        self.provisioning = Some(Arc::new(provisioning::Worker::from_env(
+            self.gateway.base_domain(),
+            self.callback.origin().ascii_serialization(),
+            issuer,
+            AuthKitConfig::default_jwks_url(&client),
+            get("KRNL_CLOUD_WORKOS_AUDIENCE"),
+            escrow,
+        )?));
+        Ok(self)
     }
 }
 
@@ -303,11 +326,12 @@ pub fn require_fresh_sign_in(authenticated_at: Option<i64>, now: i64, max_age: D
 }
 
 pub fn router(config: Config) -> Result<Router> {
+    let provisioning = config.provisioning.clone();
     let state = Arc::new(Dashboard::new(config)?);
     if let Some(billing) = &state.billing {
         tokio::runtime::Handle::try_current()
             .context("KRNL Cloud billing requires a Tokio runtime")?
-            .spawn(billing.clone().run(state.db.clone()));
+            .spawn(billing.clone().run(state.db.clone(), provisioning));
     }
     Ok(dashboard_router(state))
 }
@@ -736,15 +760,16 @@ async fn dashboard(
     for workspace in workspaces {
         let name = escape_html(&workspace.display_name);
         let slug = escape_html(workspace.slug.as_deref().unwrap_or_default());
-        let provisioning = workspace.billing_provision_pending;
         let status = match workspace.status.as_str() {
-            "active" if provisioning => "Provisioning queued",
+            "provisioning" => "Provisioning",
+            "ready" => "Ready",
+            "needs_attention" => "Needs attention",
             "pending_checkout" => "Pending checkout",
             "reservation_expired" => "Reservation expired",
             other => other,
         };
         let status = escape_html(status);
-        let mut action = if provisioning { String::new() } else { gateway::open_link(&workspace) };
+        let mut action = gateway::open_link(&workspace);
         if state.billing.is_some() && workspace.checkout_available {
             write!(action, r#" <a href="/workspaces/{}/checkout">Review checkout</a>"#, workspace.id)
                 .expect("writing to a string");

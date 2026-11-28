@@ -35,6 +35,27 @@ impl WorkspaceSecrets {
     pub fn admin_token(&self) -> &str {
         &self.admin_token
     }
+
+    pub(crate) async fn escrow(workspace: Uuid, escrow: &dyn KeyEscrow) -> Result<Self> {
+        let secrets = match escrow.load(workspace).await.map_err(|_| Error::Escrow)? {
+            Some(secrets) => secrets,
+            None => escrow.load_or_store(workspace, Self::generate()?).await.map_err(|_| Error::Escrow)?,
+        };
+        secrets.validate()?;
+        Ok(secrets)
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        let db_key = Zeroizing::new(hex::encode(self.db_key()));
+        if *self.db_key() == [0; 32]
+            || self.admin_token().len() != 64
+            || !self.admin_token().bytes().all(|byte| byte.is_ascii_hexdigit())
+            || db_key.eq_ignore_ascii_case(self.admin_token())
+        {
+            return Err(Error::Escrow);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -42,4 +63,8 @@ pub trait KeyEscrow: Send + Sync {
     /// Persist both secrets before returning them. Atomically return the original
     /// pair on replay, even if a prior caller did not receive the response.
     async fn load_or_store(&self, workspace: Uuid, proposed: WorkspaceSecrets) -> Result<WorkspaceSecrets>;
+
+    /// Retrieve keys after the worker has checkpointed escrow. A missing pair
+    /// requires operator review so the worker cannot replace a database key.
+    async fn load(&self, workspace: Uuid) -> Result<Option<WorkspaceSecrets>>;
 }

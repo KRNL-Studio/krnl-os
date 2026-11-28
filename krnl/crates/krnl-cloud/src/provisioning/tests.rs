@@ -1,0 +1,368 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde_json::json;
+use tracing::instrument::WithSubscriber;
+
+use super::*;
+use crate::billing::Billing;
+use crate::providers::tests::{Escrow, ProvisioningCloud, WORKSPACE};
+use crate::providers::Resource;
+
+const HOST: &str = "hello.krnlcloud.test";
+const OWNER: &str = "owner_account";
+const BACKUP: &str = "verified-first-backup";
+const RESOURCES: [Resource; 6] =
+    [Resource::App, Resource::Flycast, Resource::Volume, Resource::Bucket, Resource::BucketToken, Resource::Machine];
+
+struct CoreDouble {
+    fail_backup: bool,
+    cloud: ProvisioningCloud,
+    escrow: Arc<Escrow>,
+}
+
+#[async_trait::async_trait]
+impl Core for CoreDouble {
+    async fn ready(&self, target: &Target<'_>) -> Result<()> {
+        assert_eq!(target.host, HOST);
+        assert_eq!(target.address.to_string(), "[fdaa:0:1::3]:80");
+        Ok(())
+    }
+
+    async fn verify_binding(&self, target: &Target<'_>, admin_token: &str) -> Result<()> {
+        self.ready(target).await?;
+        let env = self.cloud.machine_env();
+        assert_eq!(env["KRNL_WORKOS_SUBJECT"], "user_owner");
+        assert!(env.get("KRNL_INIT").is_none());
+        let original = KeyEscrow::load(&*self.escrow, WORKSPACE).await?.unwrap();
+        assert!(original.admin_token() == admin_token);
+        Ok(())
+    }
+
+    async fn first_verified_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup> {
+        self.verify_binding(target, admin_token).await?;
+        if self.fail_backup {
+            return Err(Error::OperatorReview("first backup verification failed"));
+        }
+        Ok(VerifiedBackup { reference: BACKUP.into() })
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    db: ControlDb,
+    billing: Arc<Billing>,
+    escrow: Arc<Escrow>,
+    cloud: ProvisioningCloud,
+    worker: Worker,
+    now: i64,
+    fail_backup: bool,
+}
+
+impl Fixture {
+    fn new(escrow: Escrow, fail_backup: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.db");
+        let db = ControlDb::open(&path, &[7; 32]).unwrap();
+        let at = crate::now();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, workos_subject, created_at) VALUES (?1, 'user_owner', ?2)",
+                params![OWNER, at],
+            )?;
+            let id = WORKSPACE.to_string();
+            conn.execute(
+                "INSERT INTO workspaces (id, slug, owner_id, display_name, plan, seats, region,
+                                         billing_state, access_state, observed_state, generation, created_at,
+                                         billing_access_until)
+                 VALUES (?1, 'hello', ?2, 'Hello', 'solo', 1, 'sin', 'trialing', 'active', 'unprovisioned', 1, ?3, ?4)",
+                params![id, OWNER, at, at + 86_400],
+            )?;
+            queue::enqueue(conn, "test", "provision", &id, Some((&id, 1)), at)?;
+            Ok(())
+        })
+        .unwrap();
+        let billing = Billing::read(
+            &|key| {
+                Some(
+                    match key {
+                        "KRNL_CLOUD_DODO_MODE" => "test",
+                        "KRNL_CLOUD_DODO_TEST_BASE_URL" => "http://127.0.0.1:1",
+                        "KRNL_CLOUD_DODO_TEST_API_KEY" => "test-dodo-fake",
+                        "KRNL_CLOUD_DODO_TEST_WEBHOOK_SECRET" => "whsec_YWJj",
+                        "KRNL_CLOUD_DODO_TEST_SOLO_PRODUCT_ID" => "pdt_solo",
+                        "KRNL_CLOUD_DODO_TEST_TEAM_PRODUCT_ID" => "pdt_team",
+                        _ => return None,
+                    }
+                    .into(),
+                )
+            },
+            &"https://app.krnlcloud.test/auth/callback".parse().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let cloud = ProvisioningCloud::new();
+        let escrow = Arc::new(escrow);
+        let worker = Self::worker(&cloud, &escrow, fail_backup);
+        Self { _dir: dir, path, db, billing, escrow, cloud, worker, now: at, fail_backup }
+    }
+
+    fn worker(cloud: &ProvisioningCloud, escrow: &Arc<Escrow>, fail_backup: bool) -> Worker {
+        let provider = cloud.clone();
+        Worker {
+            connect: Box::new(move |journal| Ok(provider.connect(journal))),
+            keys: escrow.clone(),
+            storage_keys: escrow.clone(),
+            core: Box::new(CoreDouble { fail_backup, cloud: cloud.clone(), escrow: escrow.clone() }),
+            binding: Binding {
+                base_domain: "krnlcloud.test".into(),
+                origin: "https://app.krnlcloud.test".into(),
+                issuer: "https://api.workos.test/issuer".into(),
+                jwks: "https://api.workos.test/sso/jwks/client".into(),
+                audience: Some("test-client".into()),
+            },
+        }
+    }
+
+    fn sql<T>(&self, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> T {
+        self.db.with_connection(f).unwrap()
+    }
+
+    fn text(&self, sql: &str) -> Option<String> {
+        self.sql(|conn| Ok(conn.query_row(sql, [], |row| row.get(0)).optional()?.flatten()))
+    }
+
+    fn route(&self) -> Option<String> {
+        self.sql(|conn| crate::gateway::test_route(conn, "hello"))
+    }
+
+    fn step(&self) -> Option<Step> {
+        self.text("SELECT provision_step FROM resources").and_then(|s| Step::read(&s))
+    }
+
+    fn status(&self) -> serde_json::Value {
+        let data = self.sql(|conn| crate::db::workspace_status(conn, OWNER, &WORKSPACE.to_string(), self.now)).unwrap();
+        serde_json::to_value(data).unwrap()
+    }
+
+    async fn tick(&self) -> bool {
+        let at = self.now;
+        queue::tick(&self.db, &self.billing, Some(&self.worker), move || at).await.unwrap()
+    }
+
+    async fn run_to(&self, step: Step) {
+        for _ in Step::CHECKPOINTS {
+            if self.step() == Some(step) {
+                return;
+            }
+            assert!(self.route().is_none());
+            assert!(self.tick().await);
+        }
+        panic!("job did not reach {step:?}");
+    }
+
+    fn assert_once(&self) {
+        for resource in RESOURCES {
+            assert_eq!(self.cloud.creates(resource), 1, "{resource:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn provisions_through_the_shared_queue_and_opens_only_after_verified_backup() {
+    let f = Fixture::new(Escrow::default(), false);
+    assert_eq!(f.status()["status"], "provisioning");
+    f.run_to(Step::Open).await;
+    assert_eq!(f.text("SELECT last_verified_backup FROM resources").as_deref(), Some(BACKUP));
+    assert!(f.route().is_none());
+    assert!(f.tick().await);
+    assert_eq!(f.route().as_deref(), Some("[fdaa:0:1::3]:80"));
+    assert_eq!(
+        f.status(),
+        json!({
+            "id": WORKSPACE.to_string(), "display_name": "Hello", "slug": "hello", "plan": "solo", "seats": 1, "region": "sin",
+            "status": "ready", "reservation_expires_at": null,
+        })
+    );
+    let machine = f.cloud.machine_env();
+    assert!(machine.get("KRNL_INIT").is_none());
+    assert_eq!(machine["KRNL_WORKOS_AUDIENCE"], "test-client");
+    assert_eq!(f.cloud.key_stages(), 2);
+    assert!(!f.tick().await);
+    f.assert_once();
+}
+
+#[tokio::test]
+async fn recovers_after_each_step_side_effect_before_the_checkpoint() {
+    let mut f = Fixture::new(Escrow::default(), false);
+    for (step, _) in Step::CHECKPOINTS.into_iter().take_while(|(step, _)| *step != Step::Complete) {
+        let at = f.now;
+        let job = f.sql(|conn| queue::claim(conn, "test", at, true)).unwrap();
+        let lease = Lease::new(f.db.clone(), &job, move || at).unwrap();
+        let Work::Run(state) = f.sql(|conn| prepare(conn, &lease, "krnlcloud.test")) else {
+            panic!("expected runnable step");
+        };
+        assert_eq!(state.step, step);
+        f.worker.advance(&lease, &state).await.unwrap();
+        // Process exit before the step checkpoint. Provider IDs already proved by a create are durable.
+        drop(lease);
+        f.db = ControlDb::open(&f.path, &[7; 32]).unwrap();
+        f.worker = Fixture::worker(&f.cloud, &f.escrow, f.fail_backup);
+        assert!(f.route().is_none());
+        assert!(!f.tick().await);
+        f.now += 91;
+        assert!(f.tick().await);
+        assert_eq!(f.step(), Some(step.next()));
+    }
+    assert_eq!(f.route().as_deref(), Some("[fdaa:0:1::3]:80"));
+    assert!(!f.tick().await);
+    f.assert_once();
+}
+
+#[tokio::test]
+async fn adopts_a_recorded_app_after_losing_the_inventory_response() {
+    let mut f = Fixture::new(Escrow::default(), false);
+    f.cloud.lose_app_confirmation();
+    assert!(f.tick().await);
+    assert_eq!(f.step(), Some(Step::App));
+    assert_eq!(f.text("SELECT fly_app_id FROM resources").as_deref(), Some("app-id"));
+    f.now += 15;
+    f.run_to(Step::Complete).await;
+    f.assert_once();
+}
+
+#[tokio::test]
+async fn expired_worker_cannot_write_a_create_result_with_an_old_lease() {
+    let f = Fixture::new(Escrow::default(), false);
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(f.now));
+    let old = f.sql(|conn| queue::claim(conn, "test", f.now, true)).unwrap();
+    let time = clock.clone();
+    let previous = Lease::new(f.db.clone(), &old, move || time.load(std::sync::atomic::Ordering::Relaxed)).unwrap();
+    f.sql(|conn| prepare(conn, &previous, "krnlcloud.test"));
+    assert!(previous.claim(WORKSPACE, Resource::App).await.unwrap());
+
+    let at = f.now + 91;
+    clock.store(at, std::sync::atomic::Ordering::Relaxed);
+    let new = f.sql(|conn| queue::claim(conn, "test", at, true)).unwrap();
+    assert!(matches!(previous.record(WORKSPACE, Resource::App, "late-id").await, Err(Error::Journal)));
+    let current = Lease::new(f.db.clone(), &new, move || at).unwrap();
+    assert_eq!(current.read(WORKSPACE, Resource::App).await.unwrap(), Some(crate::providers::Creation::Pending));
+    assert!(f.route().is_none());
+}
+
+#[tokio::test]
+async fn no_create_proof_or_multiple_candidates_require_review() {
+    for multiple in [false, true] {
+        let mut f = Fixture::new(Escrow::default(), false);
+        if multiple {
+            f.cloud.lose_app_confirmation();
+            assert!(f.tick().await);
+            f.cloud.duplicate_app();
+            f.now += 15;
+        } else {
+            f.cloud.lose_create_response();
+        }
+        assert!(f.tick().await);
+        let reason = if multiple {
+            "multiple or unexpected provider resources"
+        } else {
+            "provider resource exists but its creation is unproved"
+        };
+        assert_eq!(f.text("SELECT provision_review FROM resources").as_deref(), Some(reason));
+        assert_eq!(f.status()["status"], "needs_attention");
+        assert!(!f.status().to_string().contains(reason));
+        assert!(!f.tick().await);
+        assert!(f.route().is_none());
+        assert_eq!(f.cloud.creates(Resource::App), 1);
+    }
+}
+
+#[tokio::test]
+async fn escrow_failure_stages_no_secrets_and_missing_backup_keeps_ingress_closed() {
+    let f = Fixture::new(Escrow::unavailable(), false);
+    f.run_to(Step::Escrow).await;
+    assert!(f.tick().await);
+    assert_eq!(f.step(), Some(Step::Escrow));
+    assert_eq!(f.cloud.key_stages(), 0);
+    assert!(f.route().is_none());
+
+    let f = Fixture::new(Escrow::default(), true);
+    f.run_to(Step::VerifyBackup).await;
+    assert!(f.tick().await);
+    assert!(f.route().is_none());
+    assert!(f.text("SELECT last_verified_backup FROM resources").is_none());
+    assert_eq!(f.status()["status"], "needs_attention");
+    assert!(!f.tick().await);
+}
+
+#[tokio::test]
+async fn refuses_to_initialise_a_replacement_volume() {
+    let f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::Machine).await;
+    f.cloud.replace_volume();
+    assert!(f.tick().await);
+    assert_eq!(f.cloud.creates(Resource::Machine), 0);
+    assert_eq!(f.cloud.creates(Resource::Volume), 1);
+    assert_eq!(f.status()["status"], "needs_attention");
+    assert!(f.route().is_none());
+}
+
+#[tokio::test]
+async fn rechecks_entitlement_before_opening_and_does_not_reinitialise_on_resumption() {
+    let mut f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::Open).await;
+    let at = f.now;
+    let job = f.sql(|conn| queue::claim(conn, "test", at, true)).unwrap();
+    let lease = Lease::new(f.db.clone(), &job, move || at).unwrap();
+    let work = f.sql(|conn| prepare(conn, &lease, "krnlcloud.test"));
+    let Work::Run(state) = &work else { panic!("expected open step") };
+    let evidence = f.worker.advance(&lease, state).await;
+    f.sql(|conn| {
+        conn.execute("UPDATE workspaces SET billing_access_until = ?1", [at])?;
+        finish(conn, &lease, &job, work, evidence, at)
+    });
+    assert!(f.route().is_none());
+    assert_eq!(f.status()["status"], "suspended");
+    f.sql(|conn| {
+        conn.execute("UPDATE workspaces SET billing_access_until = ?1", [at + 1000])?;
+        Ok(())
+    });
+    f.now += 60;
+    assert!(f.tick().await);
+    assert!(f.route().is_some());
+    f.assert_once();
+}
+
+#[tokio::test]
+async fn worker_does_not_log_escrowed_values() {
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let f = Fixture::new(Escrow::default(), false);
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let capture = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || Capture(capture.clone()))
+        .finish();
+    f.run_to(Step::Complete).with_subscriber(subscriber).await;
+    let log = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+    let keys = KeyEscrow::load(&*f.escrow, WORKSPACE).await.unwrap().unwrap();
+    let storage = CredentialEscrow::load(&*f.escrow, WORKSPACE).await.unwrap().unwrap();
+    let db_key = zeroize::Zeroizing::new(hex::encode(keys.db_key()));
+    assert!(log.contains("Staging escrowed workspace secrets"));
+    for value in [db_key.as_str(), keys.admin_token(), storage.secret_access_key()] {
+        assert!(!log.contains(value));
+    }
+}

@@ -12,7 +12,7 @@ use super::r2::{self, CredentialEscrow, Credentials, R2};
 use super::secrets::{KeyEscrow, WorkspaceSecrets};
 use super::*;
 
-const WORKSPACE: Uuid = Uuid::from_u128(0xfaff_f240_931b_49d1_9760_ca9b_c765_cf54);
+pub(crate) const WORKSPACE: Uuid = Uuid::from_u128(0xfaff_f240_931b_49d1_9760_ca9b_c765_cf54);
 const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PERMISSION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TOKEN_ID: &str = "cccccccccccccccccccccccccccccccc";
@@ -61,10 +61,16 @@ impl CreationJournal for Journal {
 }
 
 #[derive(Default)]
-struct Escrow {
+pub(crate) struct Escrow {
     fail: bool,
     workspace: Mutex<HashMap<Uuid, WorkspaceSecrets>>,
     r2: Mutex<HashMap<Uuid, Credentials>>,
+}
+
+impl Escrow {
+    pub(crate) fn unavailable() -> Self {
+        Self { fail: true, ..Self::default() }
+    }
 }
 
 #[async_trait]
@@ -76,6 +82,15 @@ impl KeyEscrow for Escrow {
         let mut secrets = self.workspace.lock().unwrap();
         let keys = secrets.entry(workspace).or_insert(proposed);
         Ok(WorkspaceSecrets::from_escrow(Zeroizing::new(*keys.db_key()), Zeroizing::new(keys.admin_token().into())))
+    }
+
+    async fn load(&self, workspace: Uuid) -> Result<Option<WorkspaceSecrets>> {
+        if self.fail {
+            return Err(Error::Escrow);
+        }
+        Ok(self.workspace.lock().unwrap().get(&workspace).map(|keys| {
+            WorkspaceSecrets::from_escrow(Zeroizing::new(*keys.db_key()), Zeroizing::new(keys.admin_token().into()))
+        }))
     }
 }
 
@@ -115,6 +130,7 @@ enum Fault {
     Rejected(u16),
     RejectedWithForeignBucket(u16),
     ReplacedBucket,
+    LostConfirmation,
 }
 
 #[derive(Default)]
@@ -129,6 +145,7 @@ struct Cloud {
     bucket_lists: usize,
     token_pages: Vec<Value>,
     retain_deleted_token: bool,
+    lose_app_listing: bool,
 }
 
 impl Cloud {
@@ -153,6 +170,10 @@ impl Cloud {
         }
         self.resources.entry(resource).or_default().push(row);
         match fault {
+            Some(Fault::LostConfirmation) => {
+                self.lose_app_listing = true;
+                Ok(answer)
+            }
             Some(Fault::LostResponse) => Err(Error::Uncertain),
             Some(Fault::LostHttpResponse(status) | Fault::RejectedWithForeignBucket(status)) => {
                 check_status(reqwest::StatusCode::from_u16(status).unwrap())?;
@@ -166,6 +187,9 @@ impl Cloud {
         let name = resource_name(WORKSPACE);
         let response = match (method, path) {
             (Method::GET, ["apps"]) => {
+                if std::mem::take(&mut self.lose_app_listing) {
+                    return Err(Error::Uncertain);
+                }
                 assert!(url.query_pairs().any(|(key, value)| key == "org_slug" && value == "krnl-paid"));
                 json!({"apps": self.rows(Resource::App)})
             }
@@ -360,6 +384,56 @@ impl Transport for TestTransport {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ProvisioningCloud(Arc<TestTransport>);
+
+impl ProvisioningCloud {
+    pub(crate) fn new() -> Self {
+        let api = Arc::new(TestTransport::default());
+        api.0.lock().unwrap().raw_r2_token = WorkspaceSecrets::generate().unwrap().admin_token().into();
+        Self(api)
+    }
+
+    pub(crate) fn connect(&self, journal: Arc<dyn CreationJournal>) -> (Box<dyn Fly>, Box<dyn R2>) {
+        (
+            Box::new(fly::Client::with_test_transport(journal.clone(), self.0.clone())),
+            Box::new(r2::Client::with_test_transport(journal, self.0.clone())),
+        )
+    }
+
+    pub(crate) fn lose_app_confirmation(&self) {
+        self.0 .0.lock().unwrap().faults.insert(Resource::App, Fault::LostConfirmation);
+    }
+
+    pub(crate) fn lose_create_response(&self) {
+        self.0 .0.lock().unwrap().faults.insert(Resource::App, Fault::LostResponse);
+    }
+
+    pub(crate) fn duplicate_app(&self) {
+        let mut cloud = self.0 .0.lock().unwrap();
+        let rows = cloud.resources.get_mut(&Resource::App).unwrap();
+        let mut duplicate = rows[0].clone();
+        duplicate["id"] = json!("foreign-app");
+        rows.push(duplicate);
+    }
+
+    pub(crate) fn replace_volume(&self) {
+        self.0 .0.lock().unwrap().resources.get_mut(&Resource::Volume).unwrap()[0]["id"] = json!("foreign-volume");
+    }
+
+    pub(crate) fn creates(&self, resource: Resource) -> usize {
+        self.0 .0.lock().unwrap().creates.get(&resource).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn key_stages(&self) -> usize {
+        self.0 .0.lock().unwrap().staged.len()
+    }
+
+    pub(crate) fn machine_env(&self) -> Value {
+        self.0 .0.lock().unwrap().resources[&Resource::Machine][0]["config"]["env"].clone()
+    }
+}
+
 struct Harness {
     journal: Arc<Journal>,
     api: Arc<TestTransport>,
@@ -401,6 +475,7 @@ fn settings() -> MachineSettings<'static> {
         identity: WorkosIdentity::Solo("user_solo"),
         workos_issuer: "https://auth.krnlcloud.test",
         workos_jwks_url: "https://api.workos.test/sso/jwks/client",
+        workos_audience: None,
         workos_allowed_origin: "https://cloud.krnlcloud.test",
         initialise: true,
     }

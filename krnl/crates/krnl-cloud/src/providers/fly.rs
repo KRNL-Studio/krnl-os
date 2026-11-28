@@ -54,6 +54,12 @@ pub struct Machine {
     config: Value,
 }
 
+impl Machine {
+    pub(crate) fn image_digest(&self) -> Option<&str> {
+        self.config["image"].as_str()?.rsplit_once('@').map(|(_, digest)| digest)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum MachineState {
     Started,
@@ -83,6 +89,7 @@ pub struct MachineSettings<'a> {
     pub identity: WorkosIdentity<'a>,
     pub workos_issuer: &'a str,
     pub workos_jwks_url: &'a str,
+    pub workos_audience: Option<&'a str>,
     pub workos_allowed_origin: &'a str,
     /// Set only for a recorded new workspace.
     pub initialise: bool,
@@ -99,10 +106,21 @@ pub trait Fly: Send + Sync {
         settings: MachineSettings<'_>,
         escrow: &dyn KeyEscrow,
         storage: &Allocation,
+    ) -> Result<()> {
+        let secrets = WorkspaceSecrets::escrow(workspace, escrow).await?;
+        self.stage_escrowed_secrets(workspace, settings, &secrets, Some(storage)).await
+    }
+    async fn stage_escrowed_secrets(
+        &self,
+        workspace: Uuid,
+        settings: MachineSettings<'_>,
+        secrets: &WorkspaceSecrets,
+        storage: Option<&Allocation>,
     ) -> Result<()>;
     async fn ensure_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
     async fn update_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Machine>;
     async fn start_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()>;
+    async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()>;
     async fn stop_machine(&self, workspace: Uuid) -> Result<()>;
     async fn wait_for_machine(&self, workspace: Uuid, state: MachineState) -> Result<()>;
     async fn list_apps(&self, workspace: Uuid) -> Result<Vec<App>>;
@@ -322,6 +340,12 @@ impl Client {
             }],
         });
         config["env"][identity_key] = json!(identity);
+        if let Some(audience) = settings.workos_audience {
+            if audience.is_empty() || audience.trim() != audience {
+                return Err(Error::Config("KRNL_WORKOS_AUDIENCE"));
+            }
+            config["env"]["KRNL_WORKOS_AUDIENCE"] = json!(audience);
+        }
         if settings.initialise {
             config["env"]["KRNL_INIT"] = json!("1");
         }
@@ -435,31 +459,31 @@ impl Fly for Client {
         .await
     }
 
-    async fn stage_secrets(
+    async fn stage_escrowed_secrets(
         &self,
         workspace: Uuid,
         settings: MachineSettings<'_>,
-        escrow: &dyn KeyEscrow,
-        storage: &Allocation,
+        secrets: &WorkspaceSecrets,
+        storage: Option<&Allocation>,
     ) -> Result<()> {
         let app = self.app(workspace).await?;
-        if storage.workspace() != workspace {
+        if storage.is_some_and(|allocation| allocation.workspace() != workspace) {
             return Err(Error::OperatorReview("R2 credentials belong to another workspace"));
         }
-        let secrets =
-            escrow.load_or_store(workspace, WorkspaceSecrets::generate()?).await.map_err(|_| Error::Escrow)?;
+        secrets.validate()?;
         let db_key = Zeroizing::new(hex::encode(secrets.db_key()));
-        if *secrets.db_key() == [0; 32] || secrets.admin_token().is_empty() || *db_key == secrets.admin_token() {
-            return Err(Error::Escrow);
-        }
-        let values = std::collections::BTreeMap::from([
+        let mut values = std::collections::BTreeMap::from([
             ("KRNL_DB_KEY_HEX", db_key.as_str()),
             ("KRNL_ADMIN_TOKEN", secrets.admin_token()),
-            ("KRNL_S3_BUCKET", storage.bucket()),
-            ("KRNL_S3_ENDPOINT", storage.endpoint()),
-            ("KRNL_S3_ACCESS_KEY_ID", storage.credentials().access_key_id()),
-            ("KRNL_S3_SECRET_ACCESS_KEY", storage.credentials().secret_access_key()),
         ]);
+        if let Some(storage) = storage {
+            values.extend([
+                ("KRNL_S3_BUCKET", storage.bucket()),
+                ("KRNL_S3_ENDPOINT", storage.endpoint()),
+                ("KRNL_S3_ACCESS_KEY_ID", storage.credentials().access_key_id()),
+                ("KRNL_S3_SECRET_ACCESS_KEY", storage.credentials().secret_access_key()),
+            ]);
+        }
         #[derive(serde::Serialize)]
         struct Body<'a> {
             values: std::collections::BTreeMap<&'a str, &'a str>,
@@ -551,6 +575,17 @@ impl Fly for Client {
             return Ok(());
         }
         self.http.command(Method::POST, &["apps", &app.name, "machines", &machine.id, "start"], &[], None).await
+    }
+
+    async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<()> {
+        let app = self.app(workspace).await?;
+        let (machine, volume) = self.machine(&app, workspace).await?;
+        verify_config(&machine, &self.machine_config(workspace, &volume, &settings)?)?;
+        self.verify_private_ingress(&app, workspace).await?;
+        if machine.state != "started" {
+            return Err(Error::Uncertain);
+        }
+        Ok(())
     }
 
     async fn stop_machine(&self, workspace: Uuid) -> Result<()> {
@@ -696,9 +731,12 @@ fn verify_config(machine: &Machine, expected: &Value) -> Result<()> {
         || actual["env"] != expected["env"]
         || services != expected["services"]
         || !no_overrides
-        || !matches!(machine.state.as_str(), "created" | "stopped" | "started")
     {
-        return Err(Error::OperatorReview("unexpected Fly machine configuration or state"));
+        return Err(Error::OperatorReview("unexpected Fly machine configuration"));
     }
-    Ok(())
+    match machine.state.as_str() {
+        "created" | "stopped" | "started" => Ok(()),
+        "starting" | "stopping" | "replacing" => Err(Error::Uncertain),
+        _ => Err(Error::OperatorReview("unexpected Fly machine state")),
+    }
 }
