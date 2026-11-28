@@ -251,11 +251,11 @@ function InboxBar({
   const reopen = useReopen();
   const [busy, setBusy] = useState(false);
   const ids = picked.flatMap((e) => e.ids);
-  const run = async (act: () => Promise<void>) => {
+  // A failed action keeps the selection, so trying again is one click.
+  const run = async (act: () => Promise<boolean>) => {
     setBusy(true);
     try {
-      await act();
-      onClear();
+      if (await act()) onClear();
     } finally {
       setBusy(false);
     }
