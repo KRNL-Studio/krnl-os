@@ -157,7 +157,7 @@ function SignedIn() {
       </Suspense>
     );
   return (
-    <PanelBoundary label="page">
+    <PanelBoundary label="page" home>
       <Suspense fallback={<Loading />}>
         <Routes>
           <Route path="/" element={<Home />} />

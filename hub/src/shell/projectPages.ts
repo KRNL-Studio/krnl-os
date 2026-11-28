@@ -1,5 +1,6 @@
 import { CircleDot, FileCheck2, FileText, Hash, LayoutDashboard, MapPin, ScrollText, Waypoints, type LucideIcon } from 'lucide-react';
 import type { Perms } from '../../convex/lib/access';
+import { atLeast, type WorkspaceData } from './workspace';
 
 export type ProjectPage = {
   key: string;
@@ -69,3 +70,15 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
     },
   ];
 }
+
+/** The projects the navigation lists: an archived one is reached from Settings, Archive. */
+export const listedProjects = (w: WorkspaceData) => w.projects.filter((p) => p.project.status !== 'archived');
+
+/** Whether the workspace's Knowledge page is offered: someone who can read docs somewhere. */
+export const offersKnowledge = (w: WorkspaceData) =>
+  atLeast(w.perms.docs, 'view') || w.projects.some((p) => atLeast(p.perms.docs, 'view'));
+
+/** Whether the Agents page is offered: someone who can see agents' runs in the workspace or in one project. The
+ *  page lists the runs the server lets them see (lib/access.ts runVisible), so a project grant is enough. */
+export const offersAgents = (w: WorkspaceData) =>
+  atLeast(w.perms.agents, 'view') || w.projects.some((p) => atLeast(p.perms.agents, 'view'));

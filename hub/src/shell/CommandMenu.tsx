@@ -17,6 +17,10 @@ import {
   CommandShortcut,
 } from '@/components/ui/command';
 import { isAdmin, useWorkspace } from './workspace';
+import { listedProjects, offersAgents, offersKnowledge, projectPages } from './projectPages';
+
+/** A project's pages the palette jumps to: the main ones, as the sidebar offers them to this person. */
+const PALETTE_PAGES = new Set(['overview', 'chat', 'issues', 'docs', 'boards']);
 
 export function CommandMenu({
   open,
@@ -34,6 +38,7 @@ export function CommandMenu({
   const { resolvedTheme, setTheme } = useTheme();
   const base = `/w/${w.workspace._id}`;
   const general = w.channels.find((c) => !c.projectId);
+  const projects = listedProjects(w);
   const [q, setQ] = useState('');
   const [debounced, setDebounced] = useState('');
   useEffect(() => {
@@ -93,30 +98,29 @@ export function CommandMenu({
             {general && (
               <CommandItem value="general chat" onSelect={run(() => navigate(`${base}/chat/${general._id}`))}><Hash /> #general</CommandItem>
             )}
-            <CommandItem value="knowledge docs" onSelect={run(() => navigate(`${base}/docs`))}><FileText /> Knowledge</CommandItem>
+            {offersKnowledge(w) && (
+              <CommandItem value="knowledge docs" onSelect={run(() => navigate(`${base}/docs`))}><FileText /> Knowledge</CommandItem>
+            )}
             <CommandItem value="history" onSelect={run(() => navigate(`${base}/history`))}><History /> History</CommandItem>
-            <CommandItem onSelect={run(() => navigate(`${base}/agents`))}><Bot /> Agents</CommandItem>
+            {offersAgents(w) && <CommandItem onSelect={run(() => navigate(`${base}/agents`))}><Bot /> Agents</CommandItem>}
             <CommandItem onSelect={run(() => navigate(`${base}/settings`))}><Settings /> Settings</CommandItem>
           </CommandGroup>
-          {w.projects.length > 0 && (
+          {projects.length > 0 && (
             <CommandGroup heading="Projects">
-              {w.projects.map(({ project }) => (
+              {projects.map(({ project, perms }) => (
                 <div key={project._id}>
-                  <CommandItem value={`${project.name} overview`} onSelect={run(() => navigate(`${base}/p/${project._id}`))}>
-                    <span className="size-3 rounded-sm" style={{ background: project.color }} aria-hidden /> {project.name} · Overview
-                  </CommandItem>
-                  <CommandItem value={`${project.name} chat`} onSelect={run(() => navigate(`${base}/p/${project._id}/chat`))}>
-                    <Hash /> {project.name} · Chat
-                  </CommandItem>
-                  <CommandItem value={`${project.name} issues`} onSelect={run(() => navigate(`${base}/p/${project._id}/issues`))}>
-                    <CircleDot /> {project.name} · Issues
-                  </CommandItem>
-                  <CommandItem value={`${project.name} docs`} onSelect={run(() => navigate(`${base}/p/${project._id}/docs`))}>
-                    <FileText /> {project.name} · Knowledge
-                  </CommandItem>
-                  <CommandItem value={`${project.name} boards`} onSelect={run(() => navigate(`${base}/p/${project._id}/boards`))}>
-                    <Waypoints /> {project.name} · Boards
-                  </CommandItem>
+                  {projectPages(`${base}/p/${project._id}`, perms)
+                    .filter((t) => t.show && PALETTE_PAGES.has(t.key))
+                    .map((t) => (
+                      <CommandItem key={t.key} value={`${project.name} ${t.label} ${t.key}`} onSelect={run(() => navigate(t.to))}>
+                        {t.key === 'overview' ? (
+                          <span className="size-3 rounded-sm" style={{ background: project.color }} aria-hidden />
+                        ) : (
+                          <t.icon />
+                        )}{' '}
+                        {project.name} · {t.label}
+                      </CommandItem>
+                    ))}
                 </div>
               ))}
             </CommandGroup>
