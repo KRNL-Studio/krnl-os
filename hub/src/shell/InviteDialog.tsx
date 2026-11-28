@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
+import { useCopy } from '@/lib/clipboard';
 import { INVITE_DEFAULTS, INVITE_EXPIRY, INVITE_USES } from './access';
 import { PermsEditor } from './PermsEditor';
 import { useWorkspace } from './workspace';
@@ -32,7 +33,9 @@ export function InviteDialog({
   const [days, setDays] = useState(INVITE_DEFAULTS.days);
   const [made, setMade] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState<'code' | 'link' | null>(null);
+  const { copied, copy } = useCopy<'code' | 'link'>();
+  // The link is not on screen until copying it is refused: then it is shown, so it can be selected by hand.
+  const [linkShown, setLinkShown] = useState(false);
   const [who, setWho] = useState<'person' | 'agent'>('person');
   const [agentName, setAgentName] = useState('');
   const [agentInvite, setAgentInvite] = useState<{ pairingId: Id<'pairings'>; code: string; name: string } | null>(null);
@@ -40,8 +43,8 @@ export function InviteDialog({
 
   const reset = () => {
     setMade(null);
-    setCopied(null);
     setAgentInvite(null);
+    setLinkShown(false);
   };
   // What was picked for one code is not carried to the next time the dialog opens: a leaked code
   // should be the narrow one unless someone chooses otherwise again.
@@ -88,11 +91,6 @@ export function InviteDialog({
   };
 
   const link = made ? `${window.location.origin}/join/${made}` : '';
-  const copy = async (what: 'code' | 'link') => {
-    await navigator.clipboard.writeText(what === 'code' ? made! : link);
-    setCopied(what);
-    setTimeout(() => setCopied(null), 1500);
-  };
   const roomName = room === 'workspace' ? w.workspace.name : w.projects.find((p) => p.project._id === room)?.project.name;
 
   return (
@@ -155,13 +153,26 @@ export function InviteDialog({
               {made}
             </div>
             <div className="grid grid-cols-2 gap-2">
-              <Button variant="outline" onClick={() => void copy('code')}>
+              <Button variant="outline" onClick={() => void copy(made, 'code')}>
                 {copied === 'code' ? <Check /> : <Copy />} Copy code
               </Button>
-              <Button variant="outline" onClick={() => void copy('link')}>
+              <Button
+                variant="outline"
+                onClick={() => void copy(link, 'link').then((ok) => ok || setLinkShown(true))}
+              >
                 {copied === 'link' ? <Check /> : <Copy />} Copy link
               </Button>
             </div>
+            {linkShown && (
+              <Input
+                readOnly
+                value={link}
+                autoFocus
+                aria-label="Invite link"
+                className="font-mono text-xs"
+                onFocus={(e) => e.currentTarget.select()}
+              />
+            )}
             <p className="text-center text-xs text-muted-foreground" aria-live="polite">
               {copied ? 'Copied' : 'Manage and revoke codes in Settings → Room codes.'}
             </p>
@@ -244,7 +255,7 @@ function AgentInviteReady({
   workspace: string;
 }) {
   const status = useQuery(api.keys.pairing, { pairingId: invite.pairingId });
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   const origin = window.location.origin;
   const device = invite.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'agent';
   const message = [
@@ -270,11 +281,7 @@ function AgentInviteReady({
       <Button
         variant="outline"
         className="w-full"
-        onClick={async () => {
-          await navigator.clipboard.writeText(message);
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
-        }}
+        onClick={() => void copy(message)}
       >
         {copied ? <Check /> : <Copy />} {copied ? 'Copied' : 'Copy message for the agent'}
       </Button>

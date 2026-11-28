@@ -18,6 +18,7 @@ import { AssigneePicker, PriorityPicker } from '@/issues/pickers';
 import { PRIORITIES, priorityOf } from '@/issues/meta';
 import { FolderPicker } from '@/folders/FolderUI';
 import { useFolders } from '@/folders/model';
+import { useCopy } from '@/lib/clipboard';
 import { useMentionables } from '@/chat/Composer';
 import { agentDevice, agentOwnName, type Candidate } from '@/chat/mentionPicker';
 import { useRunAvailability } from '@/agents/useRunAvailability';
@@ -101,22 +102,13 @@ export function DevmodePage() {
 
 /** A snippet with its copy button. `label` says what is copied, for screen readers. */
 function CopyBlock({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      toast.error('Could not copy. Select the text and copy it.');
-    }
-  };
+  const { copied, copy } = useCopy();
   return (
     <div className="flex items-start gap-2">
       <code className="block min-w-0 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted px-3 py-2 font-mono text-xs">
         {text}
       </code>
-      <Button size="sm" variant="outline" onClick={() => void copy()} aria-label={`Copy ${label}`}>
+      <Button size="sm" variant="outline" onClick={() => void copy(text)} aria-label={`Copy ${label}`}>
         {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
       </Button>
     </div>

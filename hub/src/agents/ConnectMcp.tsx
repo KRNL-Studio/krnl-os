@@ -16,6 +16,7 @@ import { AuthFrame, AuthHeading, authTitleClass } from '@/shell/AuthFrame';
 import { PRESETS, presetOf, type Perms } from '@/shell/access';
 import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
+import { copyText } from '@/lib/clipboard';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
 import { useGoBack } from '@/lib/back';
 import { rowAction } from '@/lib/labels';
@@ -645,12 +646,7 @@ export function McpConnections({
             variant="outline"
             aria-label="Copy server URL"
             onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(endpoint);
-                toast.success('Server URL copied');
-              } catch {
-                toast.error('Could not copy. Select the server URL and copy it manually.');
-              }
+              if (await copyText(endpoint)) toast.success('Server URL copied');
             }}
           >
             <Copy />

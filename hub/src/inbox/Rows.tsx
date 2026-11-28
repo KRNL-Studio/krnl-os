@@ -37,6 +37,7 @@ import { Avatar } from '@/shell/Avatar';
 import { rowAction } from '@/lib/labels';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
+import { toastError } from '@/lib/errors';
 import { noticeKind, type SnoozeChoice } from '../../shared/inbox';
 import { useMarkDone, useMarkRead, useSnooze, useUnsnooze, when, type Item } from './actions';
 import { SnoozeItems } from './SnoozeItems';
@@ -118,7 +119,7 @@ export function Row({ item, mode, nested, tick }: { item: Item; mode: Mode; nest
         void markRead({ id: n._id });
         openItem(item);
       }}
-      onDone={() => (mode === 'done' ? void setDone({ id: n._id, done: false }) : void markDone([n._id]))}
+      onDone={() => (mode === 'done' ? void setDone({ id: n._id, done: false }).catch(toastError) : void markDone([n._id]))}
       onSnooze={(choice) => void snooze([n._id], choice)}
       onWake={() => void unsnooze([n._id])}
       tick={tick}
