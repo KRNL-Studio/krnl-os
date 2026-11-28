@@ -20,7 +20,7 @@
 //! While fenced, a request that may write is refused before its body is read, unless it is signed in: an
 //! `/api/rpc` body is read (32 MiB at most) only for a signed-in caller, to see whether it only asks.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -390,8 +390,8 @@ fn clear_fence(path: &std::path::Path) -> Result<()> {
     crate::snapshot::sync_dir(&dir)
 }
 
-fn maintenance_connection(path: &PathBuf, key: &[u8; 32]) -> Result<Connection> {
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+fn maintenance_connection(path: &Path, key: &[u8; 32]) -> Result<Connection> {
+    let conn = krnl_store::open_sqlite(path, Default::default())?;
     conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
     conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0))
         .context("the database key does not open this file")?;
@@ -445,7 +445,7 @@ impl App {
         if held.is_some() {
             return Ok(None);
         }
-        let conn = maintenance_connection(&self.store.path().to_owned(), key)?;
+        let conn = maintenance_connection(self.store.path(), key)?;
         let done = checkpoint_on(&conn)?;
         anyhow::ensure!(!done.busy, "the WAL could not be folded in for the fence: the database is busy");
         conn.execute_batch("begin immediate").context("taking the database's write lock")?;
@@ -467,7 +467,7 @@ impl App {
             // Fenced: the WAL was folded in as the fence went up, and nothing has been written since.
             return Ok(None);
         }
-        Ok(Some(checkpoint_on(&maintenance_connection(&self.store.path().to_owned(), key)?)?))
+        Ok(Some(checkpoint_on(&maintenance_connection(self.store.path(), key)?)?))
     }
 
     /// Put the fence up or take it down. Blocks: putting it up waits for a write in progress. The fence

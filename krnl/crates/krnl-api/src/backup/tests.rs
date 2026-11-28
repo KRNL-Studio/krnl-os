@@ -407,7 +407,7 @@ fn the_test_build_supports_sqlite_dbpage() {
 
 #[test]
 fn bundled_sqlcipher_includes_the_wal_reset_fix() {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = krnl_store::open_sqlite(Path::new(":memory:"), OpenFlags::default()).unwrap();
     let cipher: String = conn.query_row("pragma cipher_version", [], |row| row.get(0)).unwrap();
     let version: Vec<u32> = cipher.split_whitespace().next().unwrap().split('.').map(|n| n.parse().unwrap()).collect();
     assert!(version.as_slice() >= [4, 14, 0].as_slice(), "SQLCipher {cipher}");

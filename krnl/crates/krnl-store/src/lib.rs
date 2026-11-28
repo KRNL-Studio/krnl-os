@@ -31,12 +31,12 @@ pub mod track;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, ensure, Context, Result};
 use krnl_core::sync_types::{ApplyReceipt, BatchProvenance, Change, Operation, RowMutation, TransactionId, TypedRowId};
 use krnl_core::{Clock, Hlc, Table};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{ffi, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 pub use db_identity::{require_single_database_link, DatabaseFileId};
 pub use docs::{refuse_nul, strip_nul, CapturedV2Mutation, Doc, Order, Page, Tracked};
@@ -735,7 +735,7 @@ impl Store {
     ) -> std::result::Result<Store, (DbLock, anyhow::Error)> {
         Self::try_open_with(lock, key, SyncMode::Full, journal_mode, defer_backfill, |path| {
             if matches!(journal_mode, JournalMode::Hosted { new: false } | JournalMode::Confirm | JournalMode::Prune) {
-                let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let reader = open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 unlock_connection(&reader, key)?;
                 let has_meta: bool = reader.query_row(
                     "select exists(select 1 from sqlite_schema where type = 'table' and name = 'meta')",
@@ -962,19 +962,28 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     connect_with_sync(path, key, SyncMode::Full)
 }
 
-fn open_database(path: &Path) -> Result<Connection> {
-    Connection::open(path).with_context(|| format!("opening {}", path.display()))
+/// Open a SQLite connection after SQLCipher has finished initialising.
+/// Use this for unkeyed connections too, because any connection can initialise SQLite.
+pub fn open_sqlite(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    // SQLite can report that it is ready before its SQLCipher initialisation hook returns.
+    static INITIALISED: OnceLock<i32> = OnceLock::new();
+    // SAFETY: SQLite exposes this call for process-wide initialisation. All callers wait for it.
+    let status = *INITIALISED.get_or_init(|| unsafe { ffi::sqlite3_initialize() });
+    if status != ffi::SQLITE_OK {
+        return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(status), None)).context("initialising SQLCipher");
+    }
+    Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))
 }
 
 fn connect_with_sync(path: &Path, key: &[u8; 32], sync_mode: SyncMode) -> Result<Connection> {
-    let conn = open_database(path)?;
+    let conn = open_sqlite(path, OpenFlags::default())?;
     configure_connection(&conn, key, sync_mode)?;
     Ok(conn)
 }
 
 /// Open a SQLCipher database with the store's durability settings and no workspace schema.
 pub fn open_encrypted_connection(path: &Path, key: &[u8; 32]) -> Result<Connection> {
-    let conn = open_database(path)?;
+    let conn = open_sqlite(path, OpenFlags::default())?;
     configure_encrypted_connection(&conn, key, SyncMode::Full)?;
     Ok(conn)
 }
