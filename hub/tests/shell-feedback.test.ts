@@ -9,12 +9,14 @@ vi.mock('sonner', () => ({
   toast: Object.assign((m: string) => void toasts.plain.push(m), { error: (m: string) => void toasts.error.push(m) }),
 }));
 const mutation = vi.hoisted(() => ({ fn: vi.fn() }));
-vi.mock('../src/backend/react', () => ({ useMutation: () => mutation.fn }));
+vi.mock('../src/backend/react', () => ({ useMutation: () => mutation.fn, useQuery: () => undefined }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 
 const { copyText, useCopy } = await import('../src/lib/clipboard');
 const { ErrorBoundary } = await import('../src/ErrorBoundary');
 const { useMarkRead, useUnsnooze } = await import('../src/inbox/actions');
+const { InboxBar } = await import('../src/inbox/Inbox');
+const { InviteDialog } = await import('../src/shell/InviteDialog');
 
 let root: ReturnType<typeof createRoot>;
 let host: HTMLDivElement;
@@ -66,6 +68,31 @@ test('a copy button shows its tick only after the text was copied', async () => 
   clipboard(() => Promise.resolve());
   await act(() => copy('code'));
   expect(host.textContent).toBe('Copied');
+});
+
+test('when copying the invite link is refused, the link is shown to select by hand', async () => {
+  const w = { workspace: { _id: 'w1', name: 'Verify' }, projects: [] } as unknown as WorkspaceData;
+  mutation.fn = vi.fn().mockResolvedValue({ display: 'ABCD-1234' });
+  await act(() =>
+    root.render(
+      createElement(
+        WorkspaceContext,
+        { value: w },
+        createElement(InviteDialog, { open: true, onOpenChange: () => {} }),
+      ),
+    ),
+  );
+  const button = (name: string) =>
+    [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === name)!;
+  await act(async () => button('Make code').click());
+  expect(document.querySelector('input[aria-label="Invite link"]')).toBeNull();
+
+  clipboard(() => Promise.reject(new DOMException('Document is not focused', 'NotAllowedError')));
+  await act(async () => button('Copy link').click());
+  const link = document.querySelector<HTMLInputElement>('input[aria-label="Invite link"]');
+  expect(link?.value).toBe(`${window.location.origin}/join/ABCD-1234`);
+  expect(link?.readOnly).toBe(true);
+  expect(toasts.error).toEqual(['Could not copy. Select the text and copy it by hand.']);
 });
 
 test('the last error screen speaks to a person, reports the error, and offers a way back', async () => {
@@ -122,4 +149,64 @@ test('an inbox action resolves to whether it worked, so a failed one keeps the s
   mutation.fn = vi.fn().mockResolvedValue(null);
   await render('wake');
   await vi.waitFor(() => expect(results).toEqual([false, true]));
+});
+
+/** The selection bar over one ticked group, with an inbox that fails until `online` is set. */
+function inboxBar(onClear = vi.fn()) {
+  const w = { workspace: { _id: 'w1' } } as unknown as WorkspaceData;
+  const state = { sent: [] as string[][], online: false, onClear };
+  mutation.fn = vi.fn(async ({ ids }: { ids: string[] }) => {
+    state.sent.push(ids);
+    if (!state.online) throw new Error('offline');
+    return 1;
+  });
+  // The live inbox decides what the group holds on each render.
+  const render = (ids: string[]) =>
+    act(() =>
+      root.render(
+        createElement(
+          WorkspaceContext,
+          { value: w },
+          createElement(InboxBar, {
+            mode: 'open',
+            picked: [{ key: 'group:issue:LAU-1', ids: ids as never, unread: false }],
+            shown: 1,
+            onSelectAll: () => {},
+            onClear,
+          }),
+        ),
+      ),
+    );
+  const markDone = async () => {
+    const before = state.sent.length;
+    await act(async () =>
+      [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Mark done'))!.click(),
+    );
+    await vi.waitFor(() => expect(state.sent).toHaveLength(before + 1));
+    return state.sent.at(-1);
+  };
+  return { state, render, markDone };
+}
+
+test('trying a failed inbox action again acts on the items chosen, not on ones that arrived since', async () => {
+  const { state, render, markDone } = inboxBar();
+  await render(['n1', 'n2']);
+  expect(await markDone()).toEqual(['n1', 'n2']);
+  expect(state.onClear).not.toHaveBeenCalled();
+
+  // A third item from the same source arrives, and the action is tried again.
+  await render(['n1', 'n2', 'n3']);
+  state.online = true;
+  expect(await markDone()).toEqual(['n1', 'n2']);
+  expect(state.onClear).toHaveBeenCalledOnce();
+});
+
+test('a retry leaves out a chosen item that is no longer listed', async () => {
+  const { state, render, markDone } = inboxBar();
+  await render(['n1', 'n2']);
+  await markDone();
+  // n1 was moved on another device, and n3 arrived.
+  await render(['n2', 'n3']);
+  state.online = true;
+  expect(await markDone()).toEqual(['n2']);
 });

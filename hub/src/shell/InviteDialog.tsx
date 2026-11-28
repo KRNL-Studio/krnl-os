@@ -34,6 +34,8 @@ export function InviteDialog({
   const [made, setMade] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const { copied, copy } = useCopy<'code' | 'link'>();
+  // The link is not on screen until copying it is refused: then it is shown, so it can be selected by hand.
+  const [linkShown, setLinkShown] = useState(false);
   const [who, setWho] = useState<'person' | 'agent'>('person');
   const [agentName, setAgentName] = useState('');
   const [agentInvite, setAgentInvite] = useState<{ pairingId: Id<'pairings'>; code: string; name: string } | null>(null);
@@ -42,6 +44,7 @@ export function InviteDialog({
   const reset = () => {
     setMade(null);
     setAgentInvite(null);
+    setLinkShown(false);
   };
   // What was picked for one code is not carried to the next time the dialog opens: a leaked code
   // should be the narrow one unless someone chooses otherwise again.
@@ -153,10 +156,23 @@ export function InviteDialog({
               <Button variant="outline" onClick={() => void copy(made, 'code')}>
                 {copied === 'code' ? <Check /> : <Copy />} Copy code
               </Button>
-              <Button variant="outline" onClick={() => void copy(link, 'link')}>
+              <Button
+                variant="outline"
+                onClick={() => void copy(link, 'link').then((ok) => ok || setLinkShown(true))}
+              >
                 {copied === 'link' ? <Check /> : <Copy />} Copy link
               </Button>
             </div>
+            {linkShown && (
+              <Input
+                readOnly
+                value={link}
+                autoFocus
+                aria-label="Invite link"
+                className="font-mono text-xs"
+                onFocus={(e) => e.currentTarget.select()}
+              />
+            )}
             <p className="text-center text-xs text-muted-foreground" aria-live="polite">
               {copied ? 'Copied' : 'Manage and revoke codes in Settings → Room codes.'}
             </p>
