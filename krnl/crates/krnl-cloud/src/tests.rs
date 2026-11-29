@@ -735,7 +735,7 @@ async fn rejected_workspace_form_csrf_does_not_use_reservation_quota() {
     let conn = h.conn();
     let attempts = || conn.query_row("SELECT count(*) FROM workspace_attempts", [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(attempts(), 0);
-    assert_eq!(h.request(submit_malformed(Some(csrf(&page)))).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(h.request(submit_malformed(Some(csrf(&page)))).await.status(), StatusCode::BAD_REQUEST);
     assert_eq!(attempts(), 1);
     assert_eq!(h.request(submit(Some(csrf(&page)))).await.status(), StatusCode::SEE_OTHER);
     assert_eq!(attempts(), 2);

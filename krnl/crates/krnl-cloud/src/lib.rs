@@ -672,7 +672,7 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
         Form::<WorkspaceRequest>::from_request(form_request, &state)
             .await
             .map(|Form(form)| form)
-            .map_err(|error| error.status())
+            .map_err(|_| StatusCode::BAD_REQUEST)
     } else {
         Json::<WorkspaceRequest>::from_request(request, &state)
             .await
