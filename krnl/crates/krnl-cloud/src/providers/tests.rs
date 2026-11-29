@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use reqwest::{Method, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use super::fly::{self, Fly, MachineSettings, MachineState, ProvisioningFly, WorkosIdentity};
@@ -20,6 +21,11 @@ const TOKEN_ID: &str = "cccccccccccccccccccccccccccccccc";
 const BUCKET_ID: &str = "dddddddddddddddddddddddddddddddd";
 const FOREIGN_BUCKET_ID: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const ADDRESS: &str = "fdaa:0:1::3";
+
+struct TokenReplyPause {
+    issued: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
 
 #[derive(Default)]
 struct Journal(Mutex<HashMap<(Uuid, Resource), Creation>>);
@@ -147,6 +153,7 @@ struct Cloud {
     public_bucket: bool,
     foreign_bucket: bool,
     raw_r2_token: String,
+    token_reply_pause: Option<TokenReplyPause>,
     bucket_lists: usize,
     token_pages: Vec<Value>,
     retain_deleted_token: bool,
@@ -404,14 +411,25 @@ impl Transport for TestTransport {
         assert!(idempotency_key.is_none());
         let body = body.map(|body| serde_json::from_slice(&Zeroizing::new(body)).unwrap()).unwrap_or_default();
         let path: Vec<_> = url.path_segments().unwrap().collect();
-        let mut cloud = self.0.lock().unwrap();
-        let response = match (url.host_str(), path.as_slice()) {
-            (Some("api.machines.dev"), ["v1", tail @ ..]) => cloud.fly(method, tail, &url, body),
-            (Some("api.cloudflare.com"), ["client", "v4", "accounts", ACCOUNT, tail @ ..]) => {
-                cloud.r2(method, tail, &url, body)
-            }
-            _ => panic!("unexpected provider base URL"),
-        }?;
+        let (response, pause) = {
+            let mut cloud = self.0.lock().unwrap();
+            let mut pause = None;
+            let response = match (url.host_str(), path.as_slice()) {
+                (Some("api.machines.dev"), ["v1", tail @ ..]) => cloud.fly(method, tail, &url, body),
+                (Some("api.cloudflare.com"), ["client", "v4", "accounts", ACCOUNT, tail @ ..]) => {
+                    if method == Method::POST && tail == ["tokens"] {
+                        pause = cloud.token_reply_pause.take();
+                    }
+                    cloud.r2(method, tail, &url, body)
+                }
+                _ => panic!("unexpected provider base URL"),
+            }?;
+            (response, pause)
+        };
+        if let Some(pause) = pause {
+            pause.issued.send(()).unwrap();
+            pause.release.await.unwrap();
+        }
         Ok(Zeroizing::new(serde_json::to_vec(&response).unwrap()))
     }
 }
@@ -436,6 +454,19 @@ impl ProvisioningCloud {
 
     pub(crate) fn configure_image_digest(&self, digest: String) {
         self.0 .0.lock().unwrap().configured_image_digest = Some(digest);
+    }
+
+    pub(crate) fn pause_token_reply(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (issued, waiting) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        self.0 .0.lock().unwrap().token_reply_pause = Some(TokenReplyPause { issued, release });
+        (waiting, resume)
+    }
+
+    pub(crate) fn matches_storage_credentials(&self, keys: &Credentials) -> bool {
+        let cloud = self.0 .0.lock().unwrap();
+        let expected = Zeroizing::new(hex::encode(Sha256::digest(cloud.raw_r2_token.as_bytes())));
+        keys.access_key_id() == TOKEN_ID && keys.secret_access_key() == expected.as_str()
     }
 
     pub(crate) fn lose_app_confirmation(&self) {

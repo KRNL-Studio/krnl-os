@@ -124,8 +124,9 @@ impl Billing {
         self: Arc<Self>,
         db: crate::db::ControlDb,
         provisioning: Option<Arc<crate::provisioning::Worker>>,
+        gateway: Arc<crate::gateway::Gateway>,
     ) {
-        queue::run(db, self, provisioning).await;
+        queue::run(db, self, provisioning, gateway).await;
     }
 }
 

@@ -3,8 +3,9 @@
 mod handoff;
 mod proxy;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Result};
 use axum::extract::{ConnectInfo, Request, State};
@@ -13,6 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use krnl_api::hosted::ProxyNet;
 use krnl_store::rusqlite::{params, Connection, OptionalExtension};
+use tokio::sync::watch;
 use url::Url;
 
 use crate::{db, db_result, Dashboard};
@@ -66,14 +68,61 @@ impl Config {
     }
 }
 
+type RouteKey = (String, i64);
+type ActiveRoutes = Arc<Mutex<HashMap<RouteKey, ConnectionGroup>>>;
+
+struct ConnectionGroup {
+    signal: Arc<watch::Sender<bool>>,
+    count: usize,
+}
+
+struct ConnectionGuard {
+    routes: ActiveRoutes,
+    key: RouteKey,
+    group: Arc<watch::Sender<bool>>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let mut routes = self.routes.lock().unwrap();
+        if let Some(group) = routes.get_mut(&self.key).filter(|group| Arc::ptr_eq(&group.signal, &self.group)) {
+            group.count -= 1;
+            if group.count == 0 {
+                routes.remove(&self.key);
+            }
+        }
+    }
+}
+
 pub(crate) struct Gateway {
     config: Config,
     handoffs: handoff::Pending,
+    active: ActiveRoutes,
 }
 
 impl Gateway {
     pub(crate) fn new(config: Config) -> Self {
-        Self { config, handoffs: Default::default() }
+        Self { config, handoffs: Default::default(), active: Default::default() }
+    }
+
+    fn track(&self, target: &Target) -> ConnectionGuard {
+        let key = (target.id.clone(), target.generation);
+        let mut routes = self.active.lock().unwrap();
+        let group = routes
+            .entry(key.clone())
+            .or_insert_with(|| ConnectionGroup { signal: Arc::new(watch::Sender::new(false)), count: 0 });
+        group.count += 1;
+        ConnectionGuard { routes: self.active.clone(), key, group: group.signal.clone() }
+    }
+
+    pub(crate) fn disconnect_workspace(&self, workspace_id: &str, max_generation: Option<i64>) {
+        self.active.lock().unwrap().retain(|(id, generation), group| {
+            if id == workspace_id && max_generation.is_none_or(|max| *generation <= max) {
+                group.signal.send_replace(true);
+                return false;
+            }
+            true
+        });
     }
 
     fn slug(&self, host: &str) -> Option<String> {
@@ -107,8 +156,16 @@ pub(crate) async fn route_host(State(state): State<Arc<Dashboard>>, mut req: Req
         return not_found();
     }
     let Some(client) = state.gateway.client_ip(&req) else { return not_found() };
-    let target = match db_result(state.db.run(move |conn| by_slug(conn, &slug)).await) {
-        Ok(Some(target)) => target,
+    let router = state.clone();
+    // Register before releasing the same control database lock used to close the route.
+    let lookup = state.db.run(move |conn| {
+        Ok(by_slug(conn, &slug)?.map(|target| {
+            let guard = router.gateway.track(&target);
+            (target, guard)
+        }))
+    });
+    let (target, guard) = match db_result(lookup.await) {
+        Ok(Some(route)) => route,
         Ok(None) => return not_found(),
         Err(status) => return status.into_response(),
     };
@@ -135,7 +192,7 @@ pub(crate) async fn route_host(State(state): State<Arc<Dashboard>>, mut req: Req
         "/auth/session" => return not_found(),
         _ => {}
     }
-    proxy::send(req, target.upstream, &host, client).await
+    proxy::send(req, target.upstream, &host, client, guard).await
 }
 
 fn request_host(req: &Request) -> Option<String> {
@@ -209,14 +266,15 @@ const ROUTABLE: &str = "
       FROM workspaces w JOIN resources r ON r.workspace_id = w.id
      WHERE w.access_state = 'active' AND w.slug IS NOT NULL AND r.upstream_addr IS NOT NULL
        AND (
-         (r.provision_step IS NULL AND NOT EXISTS (
+         (r.provision_step IS NULL AND (w.billing_access_until IS NULL OR w.billing_access_until > unixepoch())
+           AND NOT EXISTS (
            SELECT 1 FROM jobs j WHERE j.action = 'provision' AND j.workspace_id = w.id
          ))
-         OR (r.provision_step = 'complete' AND r.provision_generation = w.generation)
+         OR (r.provision_step = 'complete' AND r.provision_generation = w.generation
+           AND w.billing_access_until IS NOT NULL AND w.billing_access_until > unixepoch())
        )
        AND (w.plan = 'solo' OR (w.plan = 'team' AND w.workos_org_id IS NOT NULL AND r.provision_step = 'complete'))
-       AND r.provision_review IS NULL
-       AND (w.billing_access_until IS NULL OR w.billing_access_until > unixepoch())";
+       AND r.provision_review IS NULL";
 
 fn target_row(row: &krnl_store::rusqlite::Row<'_>) -> krnl_store::rusqlite::Result<Option<Target>> {
     let id: String = row.get(0)?;

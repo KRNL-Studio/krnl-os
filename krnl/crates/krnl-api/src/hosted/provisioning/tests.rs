@@ -92,6 +92,38 @@ async fn no_provisioning_routes_are_registered_for_a_legacy_core() {
 }
 
 #[tokio::test]
+async fn only_the_private_host_and_admin_bearer_can_change_a_provisioned_fence() {
+    let dir = test_dir("krnl-provision-fence-auth-");
+    let s3 = mock_s3();
+    let app = workspace(&dir.path().join("krnl.db"), &s3, true);
+    let set_fence = |host, path, token| {
+        let app = app.clone();
+        async move {
+            let request = Request::post(path)
+                .header(header::HOST, host)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(r#"{"readOnly":true}"#))
+                .unwrap();
+            crate::router(app).oneshot(request).await.unwrap().status()
+        }
+    };
+    for path in [
+        FENCE_PATH,
+        "/api/health/../admin/fence",
+        "/api/health/%2e%2e/admin/fence",
+        "/api/admin/%66ence",
+        "/api/health?__path=admin%2Ffence",
+    ] {
+        assert_eq!(set_fence(PUBLIC_HOST, path, USER).await, StatusCode::NOT_FOUND, "{path}");
+        assert!(!app.read_only());
+    }
+    assert_eq!(set_fence(PUBLIC_HOST, FENCE_PATH, ADMIN).await, StatusCode::NOT_FOUND);
+    assert_eq!(set_fence(HOST, FENCE_PATH, USER).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(set_fence(HOST, FENCE_PATH, ADMIN).await, StatusCode::OK);
+    assert!(app.read_only());
+}
+
+#[tokio::test]
 async fn concurrent_requests_and_a_replay_after_restart_share_one_verified_backup() {
     let dir = test_dir("krnl-provision-backup-");
     let s3 = mock_s3();
@@ -253,4 +285,65 @@ async fn a_failed_upload_or_verification_never_returns_a_receipt() {
         assert_eq!(done.0, StatusCode::OK);
         assert_eq!(first(app).await, done);
     }
+}
+
+#[tokio::test]
+async fn a_final_backup_is_fresh_and_requires_the_durable_private_fence() {
+    let dir = test_dir("krnl-provision-final-");
+    let s3 = mock_s3();
+    let db = dir.path().join("krnl.db");
+    let app = workspace(&db, &s3, true);
+    let first = first(app.clone()).await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(
+        ask(app.clone(), Method::POST, HOST, FINAL_BACKUP_PATH, Some(ADMIN)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        ask(app.clone(), Method::POST, PUBLIC_HOST, FINAL_BACKUP_PATH, Some(ADMIN)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(ask(app.clone(), Method::POST, HOST, FINAL_BACKUP_PATH, Some(USER)).await.0, StatusCode::UNAUTHORIZED);
+
+    let set_fence = |app, token, on| async move {
+        let request = Request::post(FENCE_PATH)
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(json!({ "readOnly": on }).to_string()))
+            .unwrap();
+        crate::router(app).oneshot(request).await.unwrap().status()
+    };
+    assert_eq!(set_fence(app.clone(), USER, true).await, StatusCode::UNAUTHORIZED);
+    // A row written after the first backup must survive restoration of the final backup.
+    app.store
+        .write(|w| {
+            w.conn().execute("INSERT INTO meta VALUES ('final_backup_test', 'new')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(set_fence(app.clone(), ADMIN, true).await, StatusCode::OK);
+    drop(app);
+    let app = workspace(&db, &s3, false);
+    assert!(app.read_only());
+    let final_copy = ask(app.clone(), Method::POST, HOST, FINAL_BACKUP_PATH, Some(ADMIN)).await;
+    assert_eq!(final_copy.0, StatusCode::OK);
+    assert_ne!(final_copy.1["reference"], first.1["reference"]);
+    let client = S3Client::new(s3.config(&format!("workspaces/{ID}")));
+    let restored = dir.path().join("restored.db");
+    let reference = final_copy.1["reference"].as_str().unwrap();
+    assert!(s3.keys().contains(&format!("{reference}.ok")));
+    // Remove the first copy from inventory so selection is independent of the backup clock.
+    let original = first.1["reference"].as_str().unwrap();
+    client.delete(&format!("{original}.ok")).unwrap();
+    backup::restore_latest(&client, &restored, &KEY, false).unwrap();
+    let restored = Store::open(&restored, &KEY).unwrap();
+    let row = restored
+        .read(|r| {
+            Ok(r.conn()
+                .query_row("SELECT value FROM meta WHERE key = 'final_backup_test'", [], |r| r.get::<_, String>(0))?)
+        })
+        .unwrap();
+    assert_eq!(row, "new");
+    assert_eq!(set_fence(app.clone(), ADMIN, false).await, StatusCode::OK);
+    assert!(!app.read_only());
 }

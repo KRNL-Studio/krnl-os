@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::*;
 
 #[path = "gateway/tests.rs"]
-mod gateway_tests;
+pub(crate) mod gateway_tests;
 
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";
@@ -198,6 +198,7 @@ impl WorkosApi for FakeWorkos {
 struct Harness {
     _dir: TempDir,
     app: Router,
+    state: Arc<Dashboard>,
     db_path: PathBuf,
     workos: Arc<FakeWorkos>,
 }
@@ -224,8 +225,9 @@ impl Harness {
             email_sender: None,
             cookie_key: Zeroizing::new([3; 32]),
         };
-        let app = router(config).unwrap();
-        Self { _dir: dir, app, db_path, workos }
+        let state = Arc::new(Dashboard::new(config).unwrap());
+        let app = dashboard_router(state.clone());
+        Self { _dir: dir, app, state, db_path, workos }
     }
 
     fn conn(&self) -> Connection {
