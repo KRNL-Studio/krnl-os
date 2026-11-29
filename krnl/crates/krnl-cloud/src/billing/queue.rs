@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use super::{reconcile, Billing};
 use crate::db::ControlDb;
-use crate::provisioning;
+use crate::gateway::Gateway;
+use crate::{lifecycle, provisioning};
 
 const LEASE: i64 = 90;
 pub(crate) const WORK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -54,19 +55,27 @@ pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: boo
     let token = Uuid::new_v4().to_string();
     let job = tx
         .query_row(
-            &format!("UPDATE jobs AS j SET lease_token = CASE WHEN action = 'subscription'
+            &format!(
+                "UPDATE jobs AS j SET lease_token = CASE WHEN action = 'subscription'
                 THEN ({SUBSCRIPTION_PENDING_SINCE}) || ':' || ?3 ELSE ?3 END,
                 lease_until = ?4 WHERE id = (
            SELECT j.id FROM jobs j WHERE j.environment = ?1 AND j.run_after <= ?2
               AND (j.lease_until IS NULL OR j.lease_until <= ?2)
               AND (
-                (j.action <> 'provision' AND NOT EXISTS
-                  (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2 AND action <> 'provision'))
-                OR (j.action = 'provision' AND ?5 AND NOT EXISTS
-                  (SELECT 1 FROM jobs WHERE workspace_id = j.workspace_id AND lease_until > ?2 AND action = 'provision'))
+                (j.action IN ('webhook', 'checkout', 'subscription') AND NOT EXISTS
+                  (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2
+                     AND action IN ('webhook', 'checkout', 'subscription')))
+                OR (j.action IN ('provision', 'suspend', 'resume') AND ?5 AND NOT EXISTS
+                  (SELECT 1 FROM jobs WHERE workspace_id = j.workspace_id AND (
+                     (lease_until > ?2 AND action IN ('provision', 'suspend', 'resume', 'purge', 'delete'))
+                     OR (j.action = 'resume' AND action = 'suspend')
+                  )))
               )
-            ORDER BY j.run_after, j.id LIMIT 1
-         ) RETURNING id, action, reference, workspace_id, generation, attempts, lease_token"),
+            ORDER BY CASE WHEN j.action = 'suspend' AND EXISTS (
+                SELECT 1 FROM resources WHERE workspace_id = j.workspace_id AND lifecycle_step IS NULL
+            ) THEN 0 ELSE 1 END, j.run_after, j.id LIMIT 1
+         ) RETURNING id, action, reference, workspace_id, generation, attempts, lease_token"
+            ),
             params![env, clock, token, clock + LEASE, provision],
             |row| {
                 Ok(Job {
@@ -85,9 +94,14 @@ pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: boo
     Ok(job)
 }
 
-pub(super) async fn run(db: ControlDb, billing: Arc<Billing>, provisioning: Option<Arc<provisioning::Worker>>) {
+pub(super) async fn run(
+    db: ControlDb,
+    billing: Arc<Billing>,
+    provisioning: Option<Arc<provisioning::Worker>>,
+    gateway: Arc<Gateway>,
+) {
     loop {
-        match tick(&db, &billing, provisioning.as_deref(), crate::now).await {
+        match tick(&db, &billing, provisioning.as_deref(), &gateway, crate::now).await {
             Ok(true) => continue,
             Ok(false) => (),
             Err(_) => tracing::error!("cloud worker database operation failed"),
@@ -100,6 +114,7 @@ pub(crate) async fn tick(
     db: &ControlDb,
     billing: &Billing,
     provisioning: Option<&provisioning::Worker>,
+    gateway: &Arc<Gateway>,
     clock: impl Fn() -> i64 + Copy + Send + Sync + 'static,
 ) -> Result<bool> {
     let env = billing.environment;
@@ -109,15 +124,44 @@ pub(crate) async fn tick(
         provisioning.expect("provisioning was enabled when claiming the job").run_step(db, job, clock).await?;
         return Ok(true);
     }
+    if matches!(job.action.as_str(), "suspend" | "resume") {
+        lifecycle::run_step(
+            db,
+            provisioning.expect("provisioning was enabled when claiming the job"),
+            gateway,
+            job,
+            clock,
+        )
+        .await?;
+        return Ok(true);
+    }
     let result = tokio::time::timeout(WORK_TIMEOUT, reconcile::fetch(db, billing, &job)).await;
+    let gateway = gateway.clone();
     db.run(move |conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock();
         if !lease_held(&tx, job.id, &job.token, now)? {
             return Ok(());
         }
+        if job.action == "subscription" {
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT generation FROM workspaces WHERE id = ?1 AND generation IS NOT ?2 AND access_state <> 'deleted'",
+                    params![job.workspace, job.generation],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(generation) = current {
+                // Discard work fetched for the old generation and keep the recurring job.
+                tx.execute("UPDATE jobs SET generation = ?2 WHERE id = ?1", params![job.id, generation])?;
+                reschedule(&tx, &job, now, 0)?;
+                tx.commit()?;
+                return Ok(());
+            }
+        }
+        let mut revocation = None;
         let outcome = match result {
-            Ok(Ok(work)) => reconcile::apply(&tx, env, &job, work, now)?,
+            Ok(Ok(work)) => reconcile::apply(&tx, env, &job, work, now, &mut revocation)?,
             Ok(Err(error))
                 if job.action == "webhook"
                     && job.attempts >= 3
@@ -140,7 +184,7 @@ pub(crate) async fn tick(
                 tx.execute("DELETE FROM jobs WHERE id = ?1", [job.id])?;
             }
             reconcile::Outcome::Retry => {
-                reconcile::expire_unverified(&tx, env, &job, now)?;
+                revocation = reconcile::expire_unverified(&tx, env, &job, now)?;
                 if job.attempts == 5 {
                     tracing::warn!(job_id = job.id, "billing reconciliation still needs verification");
                 }
@@ -149,6 +193,9 @@ pub(crate) async fn tick(
             reconcile::Outcome::At(time) => reschedule(&tx, &job, time, 0)?,
         }
         tx.commit()?;
+        if let Some((workspace, old_generation)) = revocation {
+            gateway.disconnect_workspace(&workspace, Some(old_generation));
+        }
         Ok(())
     })
     .await?;

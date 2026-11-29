@@ -5,6 +5,7 @@ mod db;
 mod email;
 mod gateway;
 mod invites;
+mod lifecycle;
 mod ops;
 pub mod policy;
 pub mod providers;
@@ -217,7 +218,7 @@ struct Dashboard {
     db: ControlDb,
     ops: ops::Operations,
     billing: Option<Arc<billing::Billing>>,
-    gateway: gateway::Gateway,
+    gateway: Arc<gateway::Gateway>,
     auth: DashboardAuth,
     callback: Url,
     logout_return: Url,
@@ -243,7 +244,7 @@ impl Dashboard {
             db,
             ops,
             billing: config.billing,
-            gateway: gateway::Gateway::new(config.gateway),
+            gateway: Arc::new(gateway::Gateway::new(config.gateway)),
             origin: config.callback.origin().ascii_serialization(),
             callback: config.callback,
             logout_return: config.logout_return,
@@ -375,7 +376,7 @@ pub fn router(mut config: Config) -> Result<Router> {
     if let Some(billing) = &state.billing {
         tokio::runtime::Handle::try_current()
             .context("KRNL Cloud billing requires a Tokio runtime")?
-            .spawn(billing.clone().run(state.db.clone(), provisioning));
+            .spawn(billing.clone().run(state.db.clone(), provisioning, state.gateway.clone()));
     }
     if let Some(sender) = email_sender {
         tokio::runtime::Handle::try_current().context("KRNL Cloud email requires a Tokio runtime")?.spawn(email::run(

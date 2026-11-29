@@ -21,6 +21,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/008-provisioning.sql"),
     include_str!("../migrations/009-email-outbox.sql"),
     include_str!("../migrations/010-workos-organisation.sql"),
+    include_str!("../migrations/011-lifecycle.sql"),
+    include_str!("../migrations/012-removal-started.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
@@ -105,6 +107,7 @@ const WORKSPACE_VIEW: &str = "
            CASE
                WHEN w.access_state = 'pending_checkout' AND w.slug IS NULL AND r.slug IS NULL
                    THEN 'reservation_expired'
+               WHEN w.access_state = 'suspended' AND p.lifecycle_review IS NOT NULL THEN 'needs_attention'
                WHEN w.access_state = 'active' AND w.billing_access_until <= ?1 THEN 'suspended'
                WHEN w.access_state = 'active' AND p.provision_review IS NOT NULL THEN 'needs_attention'
                WHEN w.access_state = 'active' AND p.provision_step = 'complete'

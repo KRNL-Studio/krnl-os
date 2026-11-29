@@ -135,3 +135,39 @@ async fn a_timeout_is_uncertain() {
     tokio::time::advance(REQUEST_TIMEOUT).await;
     assert!(matches!(request.await.unwrap(), Err(Error::Uncertain)));
 }
+
+#[tokio::test]
+async fn sets_and_clears_the_private_fence() {
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let address = listen(Router::new().route(
+        FENCE_PATH,
+        post(move |headers: HeaderMap, Json(input): Json<Value>| async move {
+            check_request(&headers);
+            assert_eq!(input.as_object().unwrap().len(), 1);
+            sent.send(input["readOnly"].as_bool().unwrap()).unwrap();
+            Json(input)
+        }),
+    ))
+    .await;
+    let core = PrivateCore::new().unwrap();
+    for read_only in [true, false] {
+        core.set_fence(Target { address, host: "solo.krnl.cloud" }, TOKEN, read_only).await.unwrap();
+        assert_eq!(received.try_recv().unwrap(), read_only);
+    }
+}
+
+#[tokio::test]
+async fn classifies_private_fence_rejections() {
+    use axum::http::StatusCode;
+
+    let core = PrivateCore::new().unwrap();
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR] {
+        let address = listen(Router::new().route(FENCE_PATH, post(move || async move { status }))).await;
+        let error = core.set_fence(Target { address, host: "solo.krnl.cloud" }, TOKEN, true).await.unwrap_err();
+        if status.is_server_error() {
+            assert!(matches!(error, Error::Http(500)));
+        } else {
+            assert!(matches!(error, Error::OperatorReview(_)));
+        }
+    }
+}

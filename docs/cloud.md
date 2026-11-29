@@ -17,8 +17,8 @@ workspace and seat changes are not yet available.
 - The launch region is Singapore (`sin`).
 
 The constants live in `krnl/crates/krnl-cloud/src/policy.rs`. The dashboard applies the plan's
-seat limits and launch region when it reserves a workspace. Billing and lifecycle workers
-will use the remaining terms.
+seat limits and launch region when it reserves a workspace. The billing and lifecycle workers
+apply the payment grace and retention periods.
 
 ## Dashboard configuration
 
@@ -161,6 +161,25 @@ The worker records the backup reference and its creation time before opening ing
 A rejected private request (HTTP 401 or 403) or a bootstrap conflict moves provisioning to `needs_attention`.
 If a reply is lost, the core returns the same receipt on retry with the same database key,
 bucket and prefix.
+
+### Suspend and resume
+
+When verified billing no longer grants access, reconciliation closes ingress and queues
+suspension for a provisioned workspace. The worker advances the route generation and
+disconnects in-flight HTTP streams and WebSockets from the old generation. It fences the
+private core, takes a fresh verified backup, then stops the Fly machine. Provisioned machines
+have autostart disabled. Once Fly confirms the stop, the worker records a 30-day retention
+deadline and queues the owner's suspension email. If the final backup fails, ingress stays
+closed and the machine and volume are held for operator review.
+
+If billing recovers during retention, the billing transaction cancels unclaimed removal jobs.
+If a removal has already been claimed or started, the workspace stays closed for operator review.
+The resume worker checks for removal again, starts the original machine and verifies readiness
+and the mounted workspace identity. It lifts the write fence before reopening ingress and
+clearing the retention deadline.
+Removal and purge execution are outside this worker. Before deploying the updated control
+plane, upgrade existing machines to a core build with the private fence and final backup
+endpoints and record the installed image digest.
 
 ## Workspace key escrow
 
