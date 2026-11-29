@@ -99,6 +99,9 @@ async fn recover_checkout(db: &ControlDb, billing: &Billing, attempt: Attempt) -
         if let Some(subscription) = payment.subscription_id.clone() {
             return verify_subscription(db, billing, &subscription, Some(payment), None).await;
         }
+        if !matches!(payment.status.as_deref(), Some("failed" | "cancelled")) {
+            return Ok(Work::Retry);
+        }
     }
     let expires = checkout.created_at.as_second() + SESSION_TTL;
     match checkout.payment_status.as_deref() {
@@ -639,7 +642,10 @@ fn apply_subscription(
     conn.execute(
         "UPDATE workspaces SET billing_state = ?2, access_state = ?3, billing_access_until = ?4,
             suspended_at = CASE WHEN ?9 THEN coalesce(suspended_at, ?5) ELSE ?5 END,
-            retention_deadline = CASE WHEN ?9 THEN retention_deadline ELSE ?5 + ?8 END,
+            retention_deadline = CASE
+                WHEN ?9 AND ?4 > ?10 AND retention_deadline <= ?10 THEN ?4 + ?8
+                WHEN ?9 THEN retention_deadline ELSE ?5 + ?8 END,
+            retention_billing_verified_at = ?10,
             slug = coalesce(slug, ?6)
           WHERE id = ?1 AND generation = ?7",
         params![
@@ -651,7 +657,8 @@ fn apply_subscription(
             first_provision.then_some(workspace.reservation).flatten(),
             workspace.generation,
             i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY,
-            managed
+            managed,
+            now
         ],
     )?;
     let generation = if desired == "suspended" && workspace.access != "suspended" {

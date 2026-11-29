@@ -19,6 +19,7 @@ use crate::provisioning::{journal::Lease, Worker};
 use crate::{db_result, now, session_digest, Dashboard, HttpResult};
 
 const TTL: i64 = 86_400;
+const MAX_OUTSTANDING: usize = 2;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(55 * 60);
 
 const ELIGIBLE: &str = "w.slug IS NOT NULL AND r.provision_step = 'complete'
@@ -57,6 +58,29 @@ pub(crate) async fn request(
                 if !eligible {
                     return Ok(Err(StatusCode::CONFLICT));
                 }
+                let pending: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT id, expires_at FROM workspace_exports WHERE workspace_id = ?1 AND state = 'pending'",
+                        [&workspace],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((export, expiry)) = pending {
+                    if now >= expiry {
+                        return Ok(Err(StatusCode::TOO_MANY_REQUESTS));
+                    }
+                    return Ok(Ok(
+                        (StatusCode::ACCEPTED, Json(json!({"export_id": export, "status": "pending"}))).into_response()
+                    ));
+                }
+                let outstanding: usize = tx.query_row(
+                    "SELECT count(*) FROM jobs WHERE workspace_id = ?1 AND action = 'export'",
+                    [&workspace],
+                    |row| row.get(0),
+                )?;
+                if outstanding >= MAX_OUTSTANDING {
+                    return Ok(Err(StatusCode::TOO_MANY_REQUESTS));
+                }
                 let export = Uuid::new_v4().to_string();
                 tx.execute(
                     "INSERT INTO workspace_exports (id, workspace_id, owner_id, state, created_at, expires_at)
@@ -79,12 +103,13 @@ struct Export {
     bytes: Option<u64>,
     key: Option<Vec<u8>>,
     error: Option<String>,
+    generation: i64,
 }
 
 fn read(conn: &Connection, workspace: &str, export: &str, owner: &str) -> Result<Option<Export>> {
     Ok(conn
         .query_row(
-            "SELECT e.state, e.expires_at, e.object_key, e.sha256, e.bytes, e.encrypted_unlock_key, e.error
+            "SELECT e.state, e.expires_at, e.object_key, e.sha256, e.bytes, e.encrypted_unlock_key, e.error, w.generation
          FROM workspace_exports e JOIN workspaces w ON w.id = e.workspace_id
          WHERE e.workspace_id = ?1 AND e.id = ?2 AND e.owner_id = ?3 AND w.owner_id = ?3",
             params![workspace, export, owner],
@@ -97,30 +122,42 @@ fn read(conn: &Connection, workspace: &str, export: &str, owner: &str) -> Result
                     bytes: row.get(4)?,
                     key: row.get(5)?,
                     error: row.get(6)?,
+                    generation: row.get(7)?,
                 })
             },
         )
         .optional()?)
 }
 
-async fn authorised(state: &Dashboard, headers: &HeaderMap, workspace: String, export: String) -> HttpResult<Export> {
+async fn authorised(
+    state: &Dashboard,
+    headers: &HeaderMap,
+    workspace: String,
+    export: String,
+    track: bool,
+) -> HttpResult<(Export, Option<crate::gateway::ConnectionGuard>)> {
     let digest = session_digest(state, headers)?;
     state.account(digest).await?;
-    let record = db_result(
+    let gateway = state.gateway.clone();
+    db_result(
         state
             .db
             .run(move |conn| {
                 let Some(owner) = crate::db::session_owner(conn, digest, now())? else {
                     return Ok(Err(StatusCode::UNAUTHORIZED));
                 };
-                Ok(read(conn, &workspace, &export, &owner)?.ok_or(StatusCode::NOT_FOUND))
+                let Some(record) = read(conn, &workspace, &export, &owner)? else {
+                    return Ok(Err(StatusCode::NOT_FOUND));
+                };
+                if now() >= record.expires_at || record.state == "expired" {
+                    return Ok(Err(StatusCode::GONE));
+                }
+                // Register under the same database lock used to commit deletion and revoke ingress.
+                let guard = track.then(|| gateway.track(&workspace, record.generation));
+                Ok(Ok((record, guard)))
             })
             .await,
-    )??;
-    if now() >= record.expires_at || record.state == "expired" {
-        return Err(StatusCode::GONE);
-    }
-    Ok(record)
+    )?
 }
 
 pub(crate) async fn status(
@@ -128,7 +165,7 @@ pub(crate) async fn status(
     Path((workspace, export)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> HttpResult<Json<Value>> {
-    let row = authorised(&state, &headers, workspace.clone(), export.clone()).await?;
+    let (row, _) = authorised(&state, &headers, workspace.clone(), export.clone(), false).await?;
     let mut result = json!({"export_id": export, "status": row.state, "expires_at": row.expires_at});
     if row.state == "ready" {
         let envelope = row.key.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -155,17 +192,38 @@ pub(crate) async fn download(
     Path((workspace, export)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> HttpResult<Response> {
-    let row = authorised(&state, &headers, workspace.clone(), export).await?;
+    let (row, guard) = authorised(&state, &headers, workspace.clone(), export.clone(), true).await?;
+    let guard = guard.expect("registered export download");
     if row.state != "ready" {
         return Err(StatusCode::CONFLICT);
     }
     let id = Uuid::parse_str(&workspace).map_err(|_| StatusCode::NOT_FOUND)?;
     let worker = state.provisioning.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let storage = worker.storage(id).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let bytes = row.bytes.filter(|&bytes| bytes > 0).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     let key = row.object.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let body = storage.stream_object(&key, bytes).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if now() >= row.expires_at {
+    let body = tokio::select! {
+        biased;
+        _ = guard.revoked() => return Err(StatusCode::GONE),
+        result = async {
+            let storage = worker.storage(id).await?;
+            storage.stream_object(&key, bytes).await
+        } => result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    };
+    let generation = row.generation;
+    let ready: bool = db_result(
+        state
+            .db
+            .run(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM workspace_exports e JOIN workspaces w ON w.id = e.workspace_id
+                  WHERE e.id = ?1 AND e.state = 'ready' AND e.expires_at > ?2 AND w.generation = ?3)",
+                    params![export, now(), generation],
+                    |row| row.get(0),
+                )?)
+            })
+            .await,
+    )?;
+    if !ready {
         return Err(StatusCode::GONE);
     }
     Ok((
@@ -174,7 +232,7 @@ pub(crate) async fn download(
             (header::CONTENT_DISPOSITION, "attachment; filename=\"workspace.krnl\""),
             (header::CONTENT_LENGTH, &bytes.to_string()),
         ],
-        body,
+        guard.wrap(body),
     )
         .into_response())
 }

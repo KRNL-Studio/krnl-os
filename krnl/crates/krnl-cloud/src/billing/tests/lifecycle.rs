@@ -18,6 +18,7 @@ const ATTACHMENT_KEY: &str = "workspace-attachment";
 struct Objects {
     objects: HashMap<String, Vec<u8>>,
     multipart: Option<String>,
+    pause_download: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 async fn s3(State(storage): State<Arc<Mutex<Objects>>>, request: Request) -> Response {
@@ -26,6 +27,13 @@ async fn s3(State(storage): State<Arc<Mutex<Objects>>>, request: Request) -> Res
     let key = parts.uri.path().trim_start_matches('/').split_once('/').map_or("", |(_, key)| key).to_owned();
     let query: HashMap<_, _> = url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
     let body = to_bytes(body, 16 * 1024 * 1024).await.unwrap();
+    if parts.method == Method::GET && key.contains("/exports/") && parts.headers.contains_key(header::RANGE) {
+        let pause = storage.lock().unwrap().pause_download.take();
+        if let Some((started, release)) = pause {
+            started.send(()).unwrap();
+            let _ = release.await;
+        }
+    }
     let mut storage = storage.lock().unwrap();
     let prefix = query.get("prefix").map_or("", |p| p.as_ref());
     match parts.method {
@@ -487,7 +495,7 @@ async fn retention_expiry_sweeps_at_the_deadline_and_defers_paid_recovery() {
         assert!(crate::lifecycle::removal::sweep(c, "test", deadline - 1)?.is_none());
         c.execute("UPDATE workspaces SET billing_access_until = ?1", [deadline + 1])?;
         assert!(crate::lifecycle::removal::sweep(c, "test", deadline)?.is_none());
-        c.execute("UPDATE workspaces SET billing_access_until = ?1", [deadline])?;
+        c.execute("UPDATE workspaces SET billing_access_until = ?1, retention_billing_verified_at = ?1", [deadline])?;
         // Isolate the payment event from checkout and subscription polling in the fixture.
         c.execute("UPDATE jobs SET run_after = ?1", [deadline + 1])?;
         queue::enqueue(c, "test", "webhook", "payment-recovery", None, deadline)?;
@@ -534,4 +542,216 @@ async fn retained_export_uses_the_final_backup_even_if_the_core_is_unreachable()
     let response = f.request(&f.owner, Method::GET, &format!("exports/{id}"), Value::Null, HOST).await;
     assert_eq!(json_body(response).await["status"], "ready");
     assert_eq!(f.dashboard.workspace(&f.id).1, "suspended");
+}
+
+async fn confirm_delete(f: &Fixture, id: &str, owner: &(String, String), slug: &str) -> Response {
+    f.conn(|c| c.execute("UPDATE dashboard_sessions SET authenticated_at = ?1", [now()]).unwrap());
+    f.app
+        .clone()
+        .oneshot(
+            Request::post(format!("/workspaces/{id}/delete"))
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &owner.0)
+                .header("x-csrf-token", &owner.1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"confirm_slug": slug}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn confirmed_deletion_revokes_an_open_stream_with_provisioning_disabled() {
+    use http_body_util::BodyExt as _;
+
+    let f = Fixture::new().await;
+    assert!(f.state.provisioning.is_none());
+    let owner = f.owner(OWNER);
+    let id = WORKSPACE.to_string();
+    f.reserve_with_id(OWNER, "solo", 1, &id, "hello");
+    let core = Server::start(
+        Router::new().route("/probe-upload", axum::routing::post(|req| echo_upload(req, Arc::new(Notify::new())))),
+    )
+    .await;
+    f.conn(|c| {
+        c.execute(
+            "UPDATE workspaces SET slug = 'hello', access_state = 'active', observed_state = 'ready',
+             billing_access_until = ?1",
+            [f.since + DAY],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO resources (workspace_id, provision_step, provision_generation, upstream_addr)
+             VALUES (?1, 'complete', 1, ?2)",
+            params![id, core.address.to_string()],
+        )
+        .unwrap();
+    });
+    let gateway = Server::start(f.app.clone()).await;
+    let (mut stream, _upload) = open_stream(&gateway, "hello.krnlcloud.test").await;
+    assert_eq!(confirm_delete(&f, &id, &owner, "hello").await.status(), StatusCode::ACCEPTED);
+    let frame = timeout(Duration::from_secs(2), stream.frame()).await.expect("deletion left the stream open");
+    assert!(frame.is_none_or(|frame| frame.is_err()));
+    assert_eq!(f.count("SELECT count(*) FROM deletion_journal"), 1);
+    assert_eq!(f.count("SELECT generation FROM workspaces"), 2);
+    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'delete' AND environment = 'test'"), 1);
+}
+
+#[tokio::test]
+async fn a_renewal_lookup_timeout_cannot_trigger_purge_and_recovery_reopens_the_workspace() {
+    let f = Workspace::new().await;
+    let deadline = f.dashboard.since + 120;
+    f.dashboard.conn(|c| {
+        c.execute(
+            "UPDATE workspaces SET access_state = 'suspended', retention_deadline = ?1, billing_access_until = ?2",
+            params![deadline, deadline - 1],
+        )
+        .unwrap();
+        c.execute("UPDATE resources SET lifecycle_step = 'suspended', upstream_addr = NULL", []).unwrap();
+        c.execute("UPDATE jobs SET run_after = ?1 WHERE action = 'subscription'", [deadline + DAY]).unwrap();
+    });
+    let end = f.dashboard.renewal("sub_first", "pay_retention", deadline - 1, "succeeded");
+    assert_eq!(
+        f.dashboard
+            .event(
+                "msg_retention",
+                "payment.succeeded",
+                deadline - 1,
+                json!({"subscription_id": "sub_first", "payment_id": "pay_retention"})
+            )
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    f.dashboard.fake.lock().unwrap().lookup_timeout = true;
+    assert!(f.tick(deadline).await);
+    assert_eq!(f.dashboard.count("SELECT attempts FROM jobs WHERE action = 'webhook'"), 1);
+    f.drain(deadline).await;
+    f.drain(deadline + 14).await;
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
+    assert_eq!(f.dashboard.workspace(&f.id).1, "suspended");
+
+    f.dashboard.fake.lock().unwrap().lookup_timeout = false;
+    f.drain(deadline + 15).await;
+    assert_eq!(f.dashboard.workspace(&f.id).1, "active");
+    assert_eq!(f.dashboard.workspace(&f.id).3, Some(end));
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM billing_payments WHERE payment_id = 'pay_retention'"), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_workspace_waits_for_checkout_payment_and_cancels_its_late_subscription() {
+    let provision = ProvisioningFixture::new(Escrow::default(), false);
+    let worker = ProvisioningFixture::worker(&provision.cloud, &provision.escrow, false, None);
+    let f = Fixture::with_worker(Some(Arc::new(worker))).await;
+    let owner = f.owner(OWNER);
+    let id = WORKSPACE.to_string();
+    f.reserve_with_id(OWNER, "solo", 1, &id, "hello");
+    assert_eq!(f.checkout(&owner, &id, "1", "14").await, StatusCode::SEE_OTHER);
+    f.activate(0, "sub_late", "cus_alice", f.since);
+    let late = {
+        let mut fake = f.fake.lock().unwrap();
+        fake.sessions.get_mut("cks_1").unwrap()["payment_id"] = json!("pay_initial_0");
+        fake.sessions.get_mut("cks_1").unwrap()["payment_status"] = json!("processing");
+        fake.payments.get_mut("pay_initial_0").unwrap()["subscription_id"] = Value::Null;
+        fake.payments.get_mut("pay_initial_0").unwrap()["status"] = json!("processing");
+        fake.subscriptions.remove("sub_late").unwrap()
+    };
+    f.conn(|c| c.execute("UPDATE workspaces SET slug = 'hello', access_state = 'active'", []).unwrap());
+    assert_eq!(confirm_delete(&f, &id, &owner, "hello").await.status(), StatusCode::ACCEPTED);
+    let after_expiry = now() + super::super::CHECKOUT_TTL + 1;
+    let state = &f.state;
+    let tick = |at| {
+        queue::tick(
+            &state.db,
+            state.billing.as_deref().unwrap(),
+            state.provisioning.as_deref(),
+            &state.gateway,
+            move || at,
+        )
+    };
+    for _ in 0..4 {
+        if !tick(after_expiry).await.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE billing_cancelled_at IS NOT NULL"), 0);
+    assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE state = 'open'"), 1);
+
+    {
+        let mut fake = f.fake.lock().unwrap();
+        fake.subscriptions.insert("sub_late".into(), late);
+        fake.payments.get_mut("pay_initial_0").unwrap()["subscription_id"] = json!("sub_late");
+        fake.payments.get_mut("pay_initial_0").unwrap()["status"] = json!("succeeded");
+        fake.sessions.get_mut("cks_1").unwrap()["payment_status"] = json!("succeeded");
+    }
+    for _ in 0..20 {
+        if !tick(after_expiry + 15).await.unwrap() {
+            break;
+        }
+        assert_ne!(f.workspace(&id).1, "active");
+    }
+    assert_eq!(f.fake.lock().unwrap().subscriptions["sub_late"]["status"], "cancelled");
+    assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE state = 'open'"), 0);
+    assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE completed_at IS NOT NULL"), 1);
+}
+
+#[tokio::test]
+async fn deletion_aborts_a_download_waiting_for_r2_headers() {
+    let f = Arc::new(Workspace::new().await);
+    let response = f.request(&f.owner, Method::POST, "export", Value::Null, HOST).await;
+    let export = json_body(response).await["export_id"].as_str().unwrap().to_owned();
+    let state = &f.dashboard.state;
+    let at = now();
+    assert!(queue::export_tick(&state.db, "test", state.provisioning.as_deref().unwrap(), move || at).await.unwrap());
+
+    let (started, reached) = oneshot::channel();
+    let (_release, wait) = oneshot::channel();
+    f.objects.lock().unwrap().pause_download = Some((started, wait));
+    let dashboard = f.clone();
+    let download = tokio::spawn(async move {
+        dashboard.request(&dashboard.owner, Method::GET, &format!("exports/{export}/download"), Value::Null, HOST).await
+    });
+    timeout(Duration::from_secs(2), reached).await.unwrap().unwrap();
+    assert_eq!(confirm_delete(&f.dashboard, &f.id, &f.owner, "hello").await.status(), StatusCode::ACCEPTED);
+    let response = timeout(Duration::from_secs(2), download).await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn repeat_exports_coalesce_and_another_workspace_is_served_before_a_retry() {
+    let f = Workspace::new().await;
+    let request = || f.request(&f.owner, Method::POST, "export", Value::Null, HOST);
+    let (first, second) = tokio::join!(request(), request());
+    let first = json_body(first).await;
+    assert_eq!(json_body(second).await["export_id"], first["export_id"]);
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM jobs WHERE action = 'export'"), 1);
+
+    let other = f.dashboard.reserve(OWNER, "solo", 1);
+    let at = now();
+    f.dashboard
+        .state
+        .db
+        .with_connection(|c| {
+            let job = queue::claim_lane(c, "test", at, true, true)?.unwrap();
+            assert_eq!(job.workspace.as_deref(), Some(f.id.as_str()));
+            queue::retry(c, &job, at)?;
+            c.execute(
+                "INSERT INTO workspace_exports (id, workspace_id, owner_id, state, created_at, expires_at)
+             VALUES ('export-other', ?1, ?2, 'pending', ?3, ?4)",
+                params![other, OWNER, at + 16, at + DAY],
+            )?;
+            queue::enqueue(c, "test", "export", "export-other", Some((&other, 1)), at + 16)?;
+            let next = queue::claim_lane(c, "test", at + 16, true, true)?.unwrap();
+            assert_eq!(next.workspace.as_deref(), Some(other.as_str()));
+            c.execute("UPDATE workspace_exports SET state = 'ready' WHERE workspace_id = ?1", [&f.id])?;
+            queue::enqueue(c, "test", "export", "old-cleanup", Some((&f.id, 1)), at + DAY)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(request().await.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        f.dashboard.count(&format!("SELECT count(*) FROM jobs WHERE action = 'export' AND workspace_id = '{}'", f.id)),
+        2
+    );
 }

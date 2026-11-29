@@ -870,6 +870,7 @@ async fn fly_rejects_drift_on_the_recorded_machine_before_start_or_acceptance() 
         ("/mounts/0/encrypted", json!(false)),
         ("/services/0/ports/0/start_port", json!(80)),
         ("/env/KRNL_ALLOWED_HOSTS", json!("foreign.example.com")),
+        ("/env/KRNL_EXPORT_SCRATCH_DIR", json!("/data")),
         ("/env/KRNL_INIT", json!("0")),
         ("/containers", json!([{"image": "other-image"}])),
         ("/init", json!({"entrypoint": ["/other"]})),
@@ -1046,6 +1047,7 @@ async fn fly_template_supplies_krnl_serve_startup_settings() {
     );
     assert!(S3Config::from_env(|name| get(name).map(str::to_owned)).unwrap().is_some());
     assert_eq!(get("KRNL_S3_PREFIX"), Some(format!("workspaces/{WORKSPACE}").as_str()));
+    assert_eq!(get(krnl_api::backup::EXPORT_SCRATCH_ENV), Some("/tmp"));
     let interval = get("KRNL_BACKUP_INTERVAL_SECS").unwrap().parse().unwrap();
     let backups = BackupConfig::new(Duration::from_secs(interval), 24).unwrap();
     assert_eq!(interval, 3600);
@@ -1121,4 +1123,18 @@ async fn fly_team_template_binds_the_organisation() {
     let env = &cloud.resources[&Resource::Machine][0]["config"]["env"];
     assert_eq!(env["KRNL_WORKOS_ORG_ID"], "org_team");
     assert!(env.get("KRNL_WORKOS_SUBJECT").is_none());
+}
+
+#[tokio::test]
+async fn fly_accepts_an_existing_machine_with_the_default_export_scratch_directory() {
+    let h = Harness::new();
+    h.fly_resources().await;
+    {
+        let mut cloud = h.api.0.lock().unwrap();
+        cloud.resources.get_mut(&Resource::Machine).unwrap()[0]["config"]["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove(krnl_api::backup::EXPORT_SCRATCH_ENV);
+    }
+    h.fly.start_machine(WORKSPACE, settings()).await.unwrap();
 }

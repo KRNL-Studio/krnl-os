@@ -184,12 +184,15 @@ Include the dashboard CSRF value in `X-CSRF-Token` on POST requests.
 
 | Method and path | Result |
 | --- | --- |
-| `POST /workspaces/{id}/export` | Queues an export and returns HTTP 202 with `export_id` and `status`. The workspace must be provisioned and active or suspended within retention. |
+| `POST /workspaces/{id}/export` | Queues an export or returns the existing pending request with HTTP 202, `export_id` and `status`. Returns HTTP 429 when the workspace has two outstanding exports awaiting generation or cleanup. |
 | `GET /workspaces/{id}/exports/{export_id}` | Returns status. A ready export includes `unlock_key_hex`, `sha256`, `bytes`, `expires_at` and `download_url`. |
 | `GET /workspaces/{id}/exports/{export_id}/download` | Streams the encrypted archive to the authenticated owner. |
 
 Active workspaces export a consistent live snapshot. Suspended workspaces export from the
-verified final backup while the machine stays stopped. The archive includes attachment bytes.
+verified final backup while the machine stays stopped. The workspace must be provisioned and
+active or suspended within retention. The archive includes attachment bytes. Live Fly exports
+use `KRNL_EXPORT_SCRATCH_DIR=/tmp` on the machine filesystem, separate from the mounted
+database volume. The core checks scratch capacity for the database, hydrated files and archive.
 It excludes browser sessions, device grants, hosted credentials and the cloud workspace binding.
 The worker uses a new AES-256-GCM export key and seals it in the control database. The owner
 receives an email when the archive is ready. Status and download return HTTP 410 from 24 hours
@@ -208,12 +211,14 @@ must be within five minutes. HTTP 403 with `reauth_required` links to `/reauth`,
 fresh WorkOS authentication. A confirmed request returns HTTP 202 and closes access immediately.
 `recovery_deadline` is the time removal started. A repeat request after completion returns
 HTTP 200 with `physical_expiry_at`. At the end of 30-day retention, the worker starts the same
-deletion process for suspended workspaces with no active billing recovery.
+deletion process for suspended workspaces after billing reconciliation confirms that access has
+expired. A provider outage defers retention deletion.
 
 The control database records each completed deletion step and retries from the journal. The
 worker verifies future billing is cancelled, closes routing, clears pending handoffs, and
 removes Fly machines, volumes and apps. It then removes R2 objects and multipart uploads,
-deletes the bucket and revokes its token. If escrow is locked, the journal records an operator
+deletes the bucket and revokes its token. For team workspaces, the worker verifies and
+deletes the WorkOS organisation before recording completion. If escrow is locked, the journal records an operator
 tombstone for the escrow records that remain. The physical expiry date accounts for Fly's
 residual encrypted copies. The workspace UUID and slug remain permanently reserved, with
 billing and invoice references intact. Late payment and resume requests cannot reopen it.

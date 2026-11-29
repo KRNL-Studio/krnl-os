@@ -135,17 +135,47 @@ impl Billing {
                 Ok((rows.collect::<krnl_store::rusqlite::Result<Vec<_>>>()?, checkout::open_attempt(conn, env, &id)?))
             })
             .await?;
+        let mut checkout_resolved = attempt.is_none();
         if let Some(attempt) = &attempt {
             let matches = self
                 .provider
                 .find_subscriptions(attempt.created_at - 60, &attempt.product, &attempt.metadata())
                 .await?;
-            ids.extend(
-                matches
-                    .into_iter()
-                    .filter(|sub| sub.metadata.matches(&workspace, &attempt.id))
-                    .map(|sub| sub.subscription_id),
-            );
+            let discovered: Vec<_> = matches
+                .into_iter()
+                .filter(|sub| sub.metadata.matches(&workspace, &attempt.id))
+                .map(|sub| sub.subscription_id)
+                .collect();
+            checkout_resolved = if let Some(session) = &attempt.session {
+                let checkout = self.provider.checkout(session).await?;
+                ensure!(checkout.id == *session, "Dodo checkout has a different session binding");
+                let expired = checkout.created_at.as_second() + CHECKOUT_TTL <= now;
+                match checkout.payment_id {
+                    Some(id) => {
+                        ensure!(valid_id(&id), "invalid Dodo checkout payment binding");
+                        let payment = self.provider.payment(&id).await?;
+                        ensure!(
+                            payment.payment_id == id && payment.checkout_session_id.as_ref() == Some(session),
+                            "Dodo payment has a different checkout binding"
+                        );
+                        if let Some(subscription) = payment.subscription_id {
+                            ids.push(subscription);
+                            true
+                        } else {
+                            expired
+                                && matches!(payment.status.as_deref(), Some("failed" | "cancelled"))
+                                && matches!(checkout.payment_status.as_deref(), Some("failed" | "cancelled"))
+                        }
+                    }
+                    None => {
+                        expired && matches!(checkout.payment_status.as_deref(), None | Some("failed" | "cancelled"))
+                    }
+                }
+            } else {
+                // A lost checkout reply can only be reconciled through its exact subscription metadata.
+                !discovered.is_empty()
+            };
+            ids.extend(discovered);
         }
         ids.sort();
         ids.dedup();
@@ -168,10 +198,7 @@ impl Billing {
             }
             confirmed.push((id, sub.status.name()));
         }
-        // An issued checkout can still create a subscription until the provider session expires.
-        if let Some(attempt) = &attempt {
-            ensure!(attempt.created_at + CHECKOUT_TTL <= now, "workspace checkout is still recoverable");
-        }
+        ensure!(checkout_resolved, "workspace checkout is still settling");
         db.run(move |conn| {
             let tx = conn.transaction()?;
             for (id, status) in confirmed {
@@ -299,7 +326,33 @@ async fn webhook(State(state): State<Arc<Dashboard>>, headers: HeaderMap, body: 
                     params![env, id, event.kind, clock, details],
                 )? == 1
                 {
-                    queue::enqueue(&tx, env, "webhook", &id, None, clock)?;
+                    use krnl_store::rusqlite::OptionalExtension as _;
+                    let workspace: Option<(String, i64)> = tx
+                        .query_row(
+                            "SELECT w.id, w.generation FROM workspaces w
+                             WHERE EXISTS (SELECT 1 FROM subscriptions s WHERE s.environment = ?1
+                                           AND s.subscription_id = ?2 AND s.workspace_id = w.id)
+                                OR EXISTS (SELECT 1 FROM checkout_attempts a WHERE a.environment = ?1
+                                           AND a.id = ?3 AND a.workspace_id = w.id AND w.id = ?4)
+                             ORDER BY EXISTS (SELECT 1 FROM subscriptions s WHERE s.environment = ?1
+                                           AND s.subscription_id = ?2 AND s.workspace_id = w.id) DESC LIMIT 1",
+                            params![
+                                env,
+                                event.subscription,
+                                event.metadata.checkout_attempt_id,
+                                event.metadata.workspace_id
+                            ],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    queue::enqueue(
+                        &tx,
+                        env,
+                        "webhook",
+                        &id,
+                        workspace.as_ref().map(|(id, gen)| (id.as_str(), *gen)),
+                        clock,
+                    )?;
                 }
                 tx.commit()?;
                 Ok(())

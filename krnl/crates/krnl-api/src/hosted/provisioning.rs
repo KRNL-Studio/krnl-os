@@ -144,7 +144,7 @@ pub(crate) fn router(app: Arc<App>, public: Router) -> Router {
         .route(FENCE_PATH, axum::routing::any(super::admin_fence))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorise))
         .with_state(app)
-        .fallback_service(public.layer(middleware::from_fn(reject_fence_alias)))
+        .fallback_service(public.layer(middleware::from_fn(reject_private_alias)))
 }
 
 async fn authorise(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
@@ -162,8 +162,8 @@ fn private_host(request: &Request) -> bool {
     matches!((hosts.next(), hosts.next()), (Some(host), None) if host == HOST)
 }
 
-async fn reject_fence_alias(request: Request, next: Next) -> Response {
-    if crate::is_api_path_alias(request.uri(), |path| path == FENCE_PATH) {
+async fn reject_private_alias(request: Request, next: Next) -> Response {
+    if crate::is_api_path_alias(request.uri(), |path| matches!(path, FENCE_PATH | EXPORT_PATH)) {
         return no_route();
     }
     next.run(request).await

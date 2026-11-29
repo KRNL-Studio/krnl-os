@@ -40,7 +40,7 @@ pub(super) async fn send(
     }
 }
 
-async fn disconnected(mut revoked: watch::Receiver<bool>) {
+pub(super) async fn disconnected(mut revoked: watch::Receiver<bool>) {
     let _ = revoked.wait_for(|value| *value).await;
 }
 
@@ -91,13 +91,7 @@ async fn exchange(
         response.map(|_| Body::empty())
     } else {
         strip_headers(response.headers_mut());
-        response.map(|body| {
-            Body::new(RevocableBody {
-                body: Body::from_stream(Body::new(body).into_data_stream()),
-                revoked: Box::pin(disconnected(guard.group.subscribe())),
-                guard: Some(guard),
-            })
-        })
+        response.map(|body| guard.wrap(Body::from_stream(Body::new(body).into_data_stream())))
     }
 }
 
@@ -207,6 +201,10 @@ fn strip_dashboard_cookies(headers: &mut HeaderMap) {
     if !kept.is_empty() {
         headers.insert(header::COOKIE, HeaderValue::from_str(&kept).expect("valid cookie header"));
     }
+}
+
+pub(super) fn revocable_body(body: Body, guard: ConnectionGuard) -> Body {
+    Body::new(RevocableBody { body, revoked: Box::pin(guard.revoked()), guard: Some(guard) })
 }
 
 struct RevocableBody {

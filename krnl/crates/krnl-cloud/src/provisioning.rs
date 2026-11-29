@@ -282,6 +282,18 @@ impl Worker {
             }
             Step::Token => r2.delete_token(id).await?,
             Step::Escrow => return self.keys.remove(id).await,
+            Step::Workos => {
+                let (plan, org): (String, Option<String>) = lease
+                    .journal(id, |conn, id| {
+                        Ok(conn.query_row("SELECT plan, workos_org_id FROM workspaces WHERE id = ?1", [id], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })?)
+                    })
+                    .await?;
+                if plan == "team" {
+                    self.workos.delete_organisation(id, org.as_deref()).await?;
+                }
+            }
             _ => unreachable!("control plane removal step"),
         }
         Ok(false)

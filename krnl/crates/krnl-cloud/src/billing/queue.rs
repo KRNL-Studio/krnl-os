@@ -44,7 +44,13 @@ pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: boo
     claim_lane(conn, env, clock, provision, false)
 }
 
-fn claim_lane(conn: &mut Connection, env: &str, clock: i64, provision: bool, exports: bool) -> Result<Option<Job>> {
+pub(crate) fn claim_lane(
+    conn: &mut Connection,
+    env: &str,
+    clock: i64,
+    provision: bool,
+    exports: bool,
+) -> Result<Option<Job>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A webhook's workspace may be unknown before the provider lookup. One billing lease
     // also serialises those deliveries with checkout recovery and scheduled reconciliation.
@@ -80,7 +86,9 @@ fn claim_lane(conn: &mut Connection, env: &str, clock: i64, provision: bool, exp
               )
             ORDER BY CASE WHEN j.action = 'suspend' AND EXISTS (
                 SELECT 1 FROM resources WHERE workspace_id = j.workspace_id AND lifecycle_step IS NULL
-            ) THEN 0 ELSE 1 END, j.run_after, j.id LIMIT 1
+            ) THEN 0 ELSE 1 END,
+            CASE WHEN ?7 THEN (SELECT export_last_claim FROM workspaces WHERE id = j.workspace_id) END,
+            j.run_after, j.id LIMIT 1
          ) RETURNING id, action, reference, workspace_id, generation, attempts, lease_token",
             params![env, clock, token, clock + LEASE, provision, clock + EXPORT_LEASE, exports],
             |row| {
@@ -96,6 +104,15 @@ fn claim_lane(conn: &mut Connection, env: &str, clock: i64, provision: bool, exp
             },
         )
         .optional()?;
+    if exports {
+        if let Some(job) = &job {
+            tx.execute(
+                "UPDATE workspaces SET export_last_claim = (SELECT max(export_last_claim) + 1 FROM workspaces)
+                 WHERE id = ?1",
+                [&job.workspace],
+            )?;
+        }
+    }
     tx.commit()?;
     Ok(job)
 }
@@ -150,6 +167,7 @@ pub(crate) async fn tick(
 ) -> Result<bool> {
     let env = billing.environment;
     let provision = provisioning.is_some();
+    let sweep_gateway = gateway.clone();
     let (job, purged) = db
         .run(move |conn| {
             let now = clock();
@@ -164,12 +182,12 @@ pub(crate) async fn tick(
             } else {
                 None
             };
+            if let Some(id) = &purged {
+                sweep_gateway.disconnect_workspace(id, None);
+            }
             Ok((job, purged))
         })
         .await?;
-    if let Some(id) = &purged {
-        gateway.disconnect_workspace(id, None);
-    }
     let Some(job) = job else { return Ok(purged.is_some()) };
     if matches!(job.action.as_str(), "purge" | "delete") {
         lifecycle::removal::run_step(db, provisioning.expect("removal worker"), billing, gateway, job, clock).await?;

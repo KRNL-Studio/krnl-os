@@ -41,6 +41,7 @@ struct FakeState {
     unlisted_payments: Vec<String>,
     lose_checkout_response: bool,
     unavailable: bool,
+    lookup_timeout: bool,
     pause_payments: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
@@ -59,6 +60,9 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
         }
     }
     let mut state = state.lock().unwrap();
+    if state.lookup_timeout {
+        return StatusCode::GATEWAY_TIMEOUT.into_response();
+    }
     if state.unavailable {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }

@@ -80,8 +80,28 @@ impl Core for CoreDouble {
         Ok(self.workspace)
     }
 
-    async fn set_fence(&self, _: Target<'_>, _: &str, _: bool) -> Result<()> {
-        unreachable!("the provisioning worker never fences a core")
+    async fn set_fence(&self, _: Target<'_>, admin_token: &str, read_only: bool) -> Result<()> {
+        use axum::body::Body;
+        use axum::http::Request;
+        use krnl_api::hosted::provisioning::{FENCE_PATH, HOST};
+        use tower::ServiceExt;
+
+        let router = self.export_router.clone().expect("test core fence router");
+        let reply = router
+            .oneshot(
+                Request::post(FENCE_PATH)
+                    .header("host", HOST)
+                    .header("authorization", format!("Bearer {admin_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"readOnly": read_only}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if !reply.status().is_success() {
+            return Err(Error::Http(reply.status().as_u16()));
+        }
+        Ok(())
     }
 
     async fn verify_backup(&self, _: &Target<'_>, _: &str) -> Result<VerifiedBackup> {
@@ -689,4 +709,57 @@ async fn worker_does_not_log_escrowed_values() {
     for value in [db_key.as_str(), keys.admin_token(), storage.secret_access_key()] {
         assert!(!log.contains(value));
     }
+}
+
+fn expire_for_removal(f: &Fixture) {
+    f.sql(|conn| {
+        conn.execute(
+            "UPDATE workspaces SET access_state = 'suspended', billing_access_until = ?1, retention_deadline = ?1",
+            [f.now],
+        )?;
+        assert_eq!(
+            crate::lifecycle::removal::sweep(conn, "test", f.now)?.as_deref(),
+            Some(WORKSPACE.to_string().as_str())
+        );
+        Ok(())
+    });
+}
+
+async fn finish_removal(f: &Fixture) {
+    for _ in 0..20 {
+        if !f.tick().await {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn deletion_before_fly_app_creation_confirms_no_children_and_completes() {
+    let f = Fixture::new(Escrow::default(), false);
+    assert_eq!(f.cloud.creates(Resource::App), 0);
+    expire_for_removal(&f);
+    finish_removal(&f).await;
+    assert!(f.text("SELECT CAST(machine_deleted_at AS TEXT) FROM deletion_journal").is_some());
+    assert!(f.text("SELECT CAST(volume_deleted_at AS TEXT) FROM deletion_journal").is_some());
+    assert!(f.text("SELECT CAST(completed_at AS TEXT) FROM deletion_journal").is_some());
+    assert_eq!(f.cloud.creates(Resource::App), 0);
+}
+
+#[tokio::test]
+async fn deletion_between_bucket_creation_and_token_issuance_removes_the_empty_bucket() {
+    let f = Fixture::new(Escrow::default(), false);
+    for _ in 0..15 {
+        if f.step() == Some(Step::BucketToken) {
+            break;
+        }
+        assert!(f.tick().await);
+    }
+    assert_eq!(f.step(), Some(Step::BucketToken));
+    assert_eq!(f.cloud.creates(Resource::Bucket), 1);
+    assert_eq!(f.cloud.creates(Resource::BucketToken), 0);
+    expire_for_removal(&f);
+    finish_removal(&f).await;
+    assert!(f.text("SELECT CAST(completed_at AS TEXT) FROM deletion_journal").is_some());
+    assert!(f.cloud.deletions().contains(&Resource::Bucket));
+    assert_eq!(f.cloud.creates(Resource::BucketToken), 0);
 }

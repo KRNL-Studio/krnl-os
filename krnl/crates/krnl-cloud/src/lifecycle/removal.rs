@@ -35,7 +35,6 @@ pub(crate) async fn request(
     let digest = session_digest(&state, &headers)?;
     state.check_csrf(&digest, &headers, headers.get("x-csrf-token").and_then(|v| v.to_str().ok()))?;
     let owner = state.account(digest).await?;
-    let env = state.lifecycle_environment()?;
     let gateway = state.gateway.clone();
     db_result(
         state
@@ -73,7 +72,11 @@ pub(crate) async fn request(
                     ));
                 }
                 if matches!(access.as_str(), "active" | "suspended") {
-                    begin(&tx, env, &id, generation, Some(&owner), now)?;
+                    let env: String =
+                        tx.query_row("SELECT environment FROM billing_installation WHERE singleton = 1", [], |row| {
+                            row.get(0)
+                        })?;
+                    begin(&tx, &env, &id, generation, Some(&owner), now)?;
                 } else if !matches!(access.as_str(), "deleting" | "deleted") {
                     return Ok(Err(StatusCode::CONFLICT));
                 }
@@ -130,25 +133,41 @@ fn begin(tx: &Transaction<'_>, env: &str, id: &str, generation: i64, owner: Opti
 
 pub(crate) fn sweep(conn: &mut Connection, env: &str, now: i64) -> Result<Option<String>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Give fresh billing work a chance to verify a recovery before committing removal.
-    // Failed attempts with a future retry do not extend a workspace's retention.
+    // Bring forward the first poll at the deadline. Preserve backoff once a lookup fails.
+    tx.execute(
+        "INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after)
+         SELECT s.environment, 'subscription', s.subscription_id, w.id, w.generation, ?1
+         FROM workspaces w JOIN subscriptions s ON s.workspace_id = w.id
+         WHERE s.environment = ?2 AND s.current = 1 AND w.access_state = 'suspended'
+           AND w.slug IS NOT NULL AND w.retention_deadline <= ?1
+           AND coalesce(w.billing_access_until, 0) <= ?1
+           AND coalesce(w.retention_billing_verified_at, 0) < w.retention_deadline
+         ON CONFLICT (environment, action, reference) DO UPDATE SET run_after = excluded.run_after
+         WHERE jobs.attempts = 0 AND jobs.run_after > ?1 AND coalesce(jobs.lease_until, 0) <= ?1",
+        params![now, env],
+    )?;
     let due: Option<(String, i64)> = tx
         .query_row(
             "SELECT w.id, w.generation FROM workspaces w
          WHERE w.access_state = 'suspended' AND w.slug IS NOT NULL AND w.retention_deadline <= ?1
            AND coalesce(w.billing_access_until, 0) <= ?1
+           AND (w.retention_billing_verified_at >= w.retention_deadline OR NOT EXISTS (
+                 SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.environment = ?2 AND s.current = 1))
            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.environment = ?2
-                           AND j.action IN ('webhook', 'checkout', 'subscription')
                            AND (j.workspace_id = w.id OR j.workspace_id IS NULL)
-                           AND (j.lease_until > ?1 OR (j.run_after <= ?1 AND j.attempts = 0)))
+                           AND (j.action = 'webhook' OR (j.action = 'subscription'
+                                AND (j.attempts > 0 OR j.lease_until > ?1 OR j.run_after <= ?1))))
            AND NOT EXISTS (SELECT 1 FROM checkout_attempts a
-                           WHERE a.workspace_id = w.id AND a.state = 'open' AND a.created_at + ?3 > ?1)
+                           WHERE a.workspace_id = w.id AND a.environment = ?2 AND a.state = 'open')
          ORDER BY w.retention_deadline, w.id LIMIT 1",
-            params![now, env, crate::billing::CHECKOUT_TTL],
+            params![now, env],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((id, generation)) = due else { return Ok(None) };
+    let Some((id, generation)) = due else {
+        tx.commit()?;
+        return Ok(None);
+    };
     begin(&tx, env, &id, generation, None, now)?;
     tx.commit()?;
     Ok(Some(id))
@@ -165,10 +184,11 @@ pub(crate) enum Step {
     Bucket,
     Token,
     Escrow,
+    Workos,
     Complete,
 }
 
-const STEPS: [(Step, &str); 10] = [
+const STEPS: [(Step, &str); 11] = [
     (Step::Billing, "billing_cancelled_at"),
     (Step::Freeze, "routing_frozen_at"),
     (Step::Machine, "machine_deleted_at"),
@@ -178,6 +198,7 @@ const STEPS: [(Step, &str); 10] = [
     (Step::Bucket, "r2_bucket_deleted_at"),
     (Step::Token, "r2_token_deleted_at"),
     (Step::Escrow, "escrow_deleted_at"),
+    (Step::Workos, "workos_deleted_at"),
     (Step::Complete, "completed_at"),
 ];
 

@@ -341,6 +341,8 @@ fn upload_file(client: &S3Client, object: &str, path: &Path, size: u64, sha256: 
     )
 }
 
+pub const EXPORT_SCRATCH_ENV: &str = "KRNL_EXPORT_SCRATCH_DIR";
+
 // A transfer archive uses the backup frame codec with a fixed binding so it can
 // be opened offline. Its key is unique to this export and also opens the inner bundle.
 const PORTABLE_BINDING: &str = "krnl-cloud-portable-export-v1";
@@ -361,8 +363,10 @@ fn publish_portable(
     client: &S3Client,
     object: &str,
     unlock_key: &[u8; 32],
+    scratch: &Path,
 ) -> Result<PortableReceipt> {
-    let bundle = PrivateFile::new(db, "portable-bundle")?;
+    let near = scratch.join("krnl-export");
+    let bundle = PrivateFile::new(&near, "portable-bundle")?;
     // Keep the private placeholder and atomically replace it with the checked bundle.
     snapshot::portable_bundle(
         db,
@@ -370,7 +374,7 @@ fn publish_portable(
         &bundle.0,
         snapshot::ExportOptions { snapshot_key: Some(unlock_key), blobs: Some(client), force: true },
     )?;
-    let archive = PrivateFile::new(db, "portable-archive")?;
+    let archive = PrivateFile::new(&near, "portable-archive")?;
     let mut output = std::fs::OpenOptions::new().write(true).open(&archive.0)?;
     let mut input = File::open(&bundle.0)?;
     let mut remaining = input.metadata()?.len();
@@ -402,7 +406,22 @@ pub(crate) fn live_portable_export(
     let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
     app.backup_gc.began(jiff::Timestamp::now().as_millisecond());
     let _running = RunningBackup(&app.backup_gc);
-    publish_portable(app.store.path(), &key, client, &portable_object(client, export, attempt), unlock_key)
+    let db = app.store.path();
+    let scratch = if let Some(dir) = std::env::var_os(EXPORT_SCRATCH_ENV) {
+        let dir = PathBuf::from(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                std::fs::metadata(db)?.dev() != std::fs::metadata(&dir)?.dev(),
+                "workspace export scratch must be on a separate filesystem"
+            );
+        }
+        dir
+    } else {
+        std::env::temp_dir()
+    };
+    publish_portable(db, &key, client, &portable_object(client, export, attempt), unlock_key, &scratch)
 }
 
 pub fn retained_portable_export(
@@ -412,9 +431,10 @@ pub fn retained_portable_export(
     object: &str,
     unlock_key: &[u8; 32],
 ) -> Result<PortableReceipt> {
-    let near = std::env::temp_dir().join("krnl-retained-export");
+    let scratch = std::env::temp_dir();
+    let near = scratch.join("krnl-retained-export");
     let (_, staged) = fetch_database(client, backup, &near, db_key, snapshot::DEFAULT_MAX_IMPORT_BYTES, 0)?;
-    let result = publish_portable(&staged.0, db_key, client, object, unlock_key);
+    let result = publish_portable(&staged.0, db_key, client, object, unlock_key, &scratch);
     for suffix in [".krnl-copy-lock", ".krnl-backfill-lock"] {
         snapshot::remove_if_there(&snapshot::sibling(&staged.0, suffix)).ok();
     }

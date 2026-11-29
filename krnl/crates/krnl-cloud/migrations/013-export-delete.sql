@@ -1,3 +1,6 @@
+ALTER TABLE workspaces ADD COLUMN retention_billing_verified_at INTEGER;
+ALTER TABLE workspaces ADD COLUMN export_last_claim INTEGER NOT NULL DEFAULT 0;
+
 CREATE TABLE workspace_exports (
     id TEXT PRIMARY KEY NOT NULL,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
@@ -12,6 +15,7 @@ CREATE TABLE workspace_exports (
     completed_at INTEGER,
     error TEXT
 ) STRICT;
+CREATE UNIQUE INDEX workspace_exports_pending ON workspace_exports(workspace_id) WHERE state = 'pending';
 CREATE INDEX workspace_exports_by_workspace ON workspace_exports(workspace_id);
 
 CREATE TABLE deletion_journal (
@@ -29,6 +33,7 @@ CREATE TABLE deletion_journal (
     r2_bucket_deleted_at INTEGER,
     r2_token_deleted_at INTEGER,
     escrow_deleted_at INTEGER,
+    workos_deleted_at INTEGER,
     escrow_tombstoned INTEGER NOT NULL DEFAULT 0 CHECK (escrow_tombstoned IN (0, 1)),
     completed_at INTEGER,
     physical_expiry_at INTEGER,
@@ -68,3 +73,18 @@ ALTER TABLE jobs_upgrade RENAME TO jobs;
 CREATE INDEX billing_jobs_due ON jobs(environment, run_after);
 CREATE INDEX jobs_by_workspace ON jobs(workspace_id, action, lease_until);
 CREATE INDEX workspaces_retention_due ON workspaces(retention_deadline) WHERE access_state = 'suspended';
+
+DROP TRIGGER workspaces_keep_workos_org_id;
+CREATE TRIGGER workspaces_keep_workos_org_id
+BEFORE UPDATE OF workos_org_id ON workspaces
+WHEN OLD.workos_org_id IS NOT NULL AND NEW.workos_org_id IS NOT OLD.workos_org_id
+  AND NOT (
+    NEW.workos_org_id IS NULL AND OLD.access_state = 'deleted'
+    AND EXISTS (
+      SELECT 1 FROM deletion_journal j
+      WHERE j.workspace_id = OLD.id AND j.workos_deleted_at IS NOT NULL AND j.completed_at IS NOT NULL
+    )
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'workspace WorkOS organisation is immutable');
+END;

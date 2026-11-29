@@ -690,6 +690,27 @@ fn fetch_into(
     Ok(size)
 }
 
+fn portable_space(conn: &Connection, dir: &Path) -> Result<()> {
+    let pages: u64 = conn.query_row("pragma page_count", [], |row| row.get(0))?;
+    let page_size = conn.query_row("pragma cipher_page_size", [], |row| row.get::<_, String>(0))?.parse::<u64>()?;
+    let mut remote = stored_files(conn)?
+        .into_iter()
+        .filter(|file| file.legacy)
+        .fold(0u64, |total, file| total.saturating_add(file.size));
+    if table_exists(conn, "blobObjects")? {
+        let bytes: u64 = conn.query_row("select coalesce(sum(size), 0) from blobObjects", [], |row| row.get(0))?;
+        remote = remote.saturating_add(bytes);
+    }
+    check_portable_space(available_bytes(dir), pages.saturating_mul(page_size), remote)
+}
+
+fn check_portable_space(free: Option<u64>, database: u64, remote: u64) -> Result<()> {
+    // Budget for hydrated pages, a rollback journal, the bundle and the encrypted archive.
+    let need = database.saturating_add(remote).saturating_mul(4).saturating_add(256 * 1024 * 1024);
+    ensure!(free.is_some_and(|bytes| bytes >= need), "workspace export needs {need} bytes of scratch space");
+    Ok(())
+}
+
 /// Bring the bytes `blobObjects` points at, and those of every legacy hosted row (`store: "r2"`, from the
 /// bucket it is bound to), back into the copy's `fileChunks`, each checked against the hash noted for it;
 /// check every stored file the workspace lists has its bytes (`check_inventory`); list every key's size
@@ -699,6 +720,9 @@ fn self_contained(path: &Path, key: &[u8; 32], blobs: Option<&S3Client>, portabl
     conn.execute_batch("pragma secure_delete = on")?;
     let mut carried = Carried::default();
     let tx = conn.transaction()?;
+    if portable {
+        portable_space(&tx, &dir_of(path))?;
+    }
     if table_exists(&tx, "blobObjects")? {
         let remote: Vec<(String, String, String, i64, String)> = {
             let mut stmt = tx.prepare("select key, bucket, object, size, sha256 from blobObjects order by key")?;
@@ -776,19 +800,27 @@ fn strip_host_bindings(conn: &Connection) -> Result<()> {
         Table::McpTokens,
         Table::McpCodes,
         Table::SiteConnections,
-        Table::GithubLinks,
         Table::WhatsTrueLinks,
         Table::ApiKeys,
         Table::Pairings,
         Table::RoomCodes,
     ] {
         conn.execute(&format!("delete from {}", table.name()), [])?;
-        for journal in ["ops", "sync_journal_v2", "sync_origins_v2"] {
-            conn.execute(&format!("delete from {journal} where tbl = ?1"), [table as u16])?;
-        }
+        strip_history(conn, table, &[])?;
+        conn.execute("delete from sync_origins_v2 where tbl = ?1", [table.number()])?;
     }
+    strip_history(conn, Table::Projects, &["whatChanged"])?;
+    strip_history(conn, Table::GithubLinks, &["credential", "tokenId", "token", "accessToken"])?;
     conn.execute_batch(
-        "delete from productCredentials;
+        "update projects set doc = json_set(doc, '$.whatChanged', json(
+             case json_type(doc, '$.whatChanged')
+               when 'object' then json_remove(doc -> '$.whatChanged', '$.credential', '$.tokenId')
+               when 'array' then (select json_group_array(json(json_remove(doc -> ('$.whatChanged[' || key || ']'),
+                    '$.credential', '$.tokenId'))) from json_each(doc, '$.whatChanged'))
+             end))
+           where json_type(doc, '$.whatChanged') in ('object', 'array');
+         update githubLinks set doc = json_remove(doc, '$.credential', '$.tokenId', '$.token', '$.accessToken');
+         delete from productCredentials;
          update productSealingKey set secret = randomblob(32);
          delete from databaseFormPublications;
          delete from fileUploadChunks;
@@ -798,6 +830,47 @@ fn strip_host_bindings(conn: &Connection) -> Result<()> {
          delete from meta where key like 'cloud_workspace_%' or key like 'hosted_%';",
     )?;
     crate::backup::clear_first_backup_receipts(conn)?;
+    Ok(())
+}
+
+fn strip_history(conn: &Connection, table: Table, fields: &[&str]) -> Result<()> {
+    let fields = serde_json::to_string(fields)?;
+    conn.execute(
+        "delete from ops where tbl = ?1
+           and (?2 = '[]' or field in (select value from json_each(?2)))",
+        params![table.number(), fields],
+    )?;
+    // Operation IDs encode the field change. Remove references before deleting those IDs.
+    let ids = "select op_id from sync_journal_v2 where tbl = ?1 and (?2 = '[]' or
+        case when json_valid(cast(op_id as text))
+          then json_extract(cast(op_id as text), '$[6].set.field.column') in (select value from json_each(?2))
+          else 0 end)";
+    for journal in ["sync_retained_ops_v2", "sync_batch_ops_v2", "sync_journal_v2"] {
+        if table_exists(conn, journal)? {
+            conn.execute(&format!("delete from {journal} where op_id in ({ids})"), params![table.number(), fields])?;
+        }
+    }
+    conn.execute(
+        "delete from legacy_sync_exclusions where
+           case when json_valid(cast(op_id as text)) then json_extract(cast(op_id as text), '$[2]') = ?1
+              and (?2 = '[]' or json_extract(cast(op_id as text), '$[4]') in (select value from json_each(?2)))
+           else 0 end",
+        params![table.number(), fields],
+    )?;
+    if table_exists(conn, "sync_projection_fields_v2")? {
+        conn.execute(
+            "delete from sync_projection_fields_v2 where tbl = ?1
+               and (?2 = '[]' or field in (select value from json_each(?2)))",
+            params![table.number(), fields],
+        )?;
+    }
+    if table_exists(conn, "sync_outbox_rows_v2")? {
+        conn.execute(
+            "delete from sync_outbox_rows_v2 where tbl = ?1
+               and (?2 = '[]' or exists (select 1 from json_each(?2) where instr(mutation, value) > 0))",
+            params![table.number(), fields],
+        )?;
+    }
     Ok(())
 }
 
@@ -862,6 +935,11 @@ fn export_bundle(
     // Never over the database being read, or a file beside it, whatever `force` says.
     refuse_source(db, out)?;
     ensure!(options.force || !out.exists(), "{} exists already: export to a new file, or pass --force", out.display());
+    if portable {
+        let mut conn = open_keyed(db, key, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let tx = conn.transaction()?;
+        portable_space(&tx, &dir_of(out))?;
+    }
     let staged_db = private_file(out, "db")?;
     let staged_bundle = private_file(out, "bundle")?;
     let made = (|| {

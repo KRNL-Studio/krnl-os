@@ -4,6 +4,7 @@ mod handoff;
 mod proxy;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -76,10 +77,20 @@ struct ConnectionGroup {
     count: usize,
 }
 
-struct ConnectionGuard {
+pub(crate) struct ConnectionGuard {
     routes: ActiveRoutes,
     key: RouteKey,
     group: Arc<watch::Sender<bool>>,
+}
+
+impl ConnectionGuard {
+    pub(crate) fn revoked(&self) -> impl Future<Output = ()> + use<> {
+        proxy::disconnected(self.group.subscribe())
+    }
+
+    pub(crate) fn wrap(self, body: axum::body::Body) -> axum::body::Body {
+        proxy::revocable_body(body, self)
+    }
 }
 
 impl Drop for ConnectionGuard {
@@ -105,8 +116,8 @@ impl Gateway {
         Self { config, handoffs: Default::default(), active: Default::default() }
     }
 
-    fn track(&self, target: &Target) -> ConnectionGuard {
-        let key = (target.id.clone(), target.generation);
+    pub(crate) fn track(&self, workspace: &str, generation: i64) -> ConnectionGuard {
+        let key = (workspace.to_owned(), generation);
         let mut routes = self.active.lock().unwrap();
         let group = routes
             .entry(key.clone())
@@ -161,7 +172,7 @@ pub(crate) async fn route_host(State(state): State<Arc<Dashboard>>, mut req: Req
     // Register before releasing the same control database lock used to close the route.
     let lookup = state.db.run(move |conn| {
         Ok(by_slug(conn, &slug)?.map(|target| {
-            let guard = router.gateway.track(&target);
+            let guard = router.gateway.track(&target.id, target.generation);
             (target, guard)
         }))
     });

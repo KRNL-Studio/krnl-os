@@ -508,12 +508,23 @@ impl R2 for Client {
     }
 
     async fn clear_workspace(&self, workspace: Uuid, escrow: &dyn CredentialEscrow) -> Result<()> {
-        let Some(bucket) = self.find_bucket(workspace).await? else { return Ok(()) };
         let recorded = self.journal.read(workspace, Resource::Bucket).await?;
+        if matches!(recorded, Some(Creation::Pending)) {
+            return Err(Error::OperatorReview("R2 bucket creation is unresolved"));
+        }
+        let Some(bucket) = self.find_bucket(workspace).await? else { return Ok(()) };
         if recorded_id(recorded.as_ref()) != Some(&bucket.id) {
             return Err(Error::OperatorReview("unexpected R2 bucket ID"));
         }
-        let credentials = escrow.load(workspace).await?.ok_or(Error::Escrow)?;
+        let Some(credentials) = escrow.load(workspace).await? else {
+            // Without a recorded token, the management API can prove the bucket was empty
+            // by deleting it. An unresolved token must be reconciled before taking this path.
+            match self.journal.read(workspace, Resource::BucketToken).await? {
+                Some(Creation::Recorded(_)) => return Err(Error::Escrow),
+                _ => self.delete_token(workspace).await?,
+            }
+            return self.delete_workspace_bucket(workspace).await;
+        };
         let mut client = self.storage(workspace, &credentials)?;
         client.config.prefix.clear();
         tokio::task::spawn_blocking(move || client.clear(""))
