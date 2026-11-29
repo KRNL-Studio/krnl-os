@@ -18,6 +18,7 @@ struct Store {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     modified: Mutex<BTreeMap<String, jiff::Timestamp>>,
     fail_delete: Mutex<Option<String>>,
+    fail_head_sqlite: Mutex<Option<StatusCode>>,
 }
 
 fn cloud(dir: &Path) -> Command {
@@ -117,6 +118,11 @@ async fn fake_s3(State(store): State<Arc<Store>>, req: Request) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
     if req.method() == Method::HEAD {
+        if path.ends_with(".sqlite") {
+            if let Some(status) = *store.fail_head_sqlite.lock().unwrap() {
+                return status.into_response();
+            }
+        }
         return ([(header::CONTENT_LENGTH, bytes.len().to_string())], Body::empty()).into_response();
     }
     let range = req.headers()[header::RANGE].to_str().unwrap().strip_prefix("bytes=").unwrap();
@@ -271,5 +277,19 @@ async fn commands_verify_encrypted_backup_bytes_and_restore_in_isolation() {
     assert!(std::fs::read_dir(dir.path())
         .unwrap()
         .all(|entry| { !entry.unwrap().file_name().to_string_lossy().starts_with("krnl-cloud-ops-") }));
+
+    // Transient 503 on post-marker HEAD fails the backup while preserving the marker.
+    objects.lock().unwrap().clear();
+    *store.fail_head_sqlite.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+    assert!(error(run(&["ops-backup-control"])).contains("could not confirm"));
+    assert_eq!(objects.lock().unwrap().keys().filter(|k| k.ends_with(".verified.json")).count(), 1);
+
+    // Confirmed 404 on post-marker HEAD fails the backup and deletes the dangling marker.
+    objects.lock().unwrap().clear();
+    *store.fail_head_sqlite.lock().unwrap() = Some(StatusCode::NOT_FOUND);
+    assert!(error(run(&["ops-backup-control"])).contains("disappeared"));
+    assert_eq!(objects.lock().unwrap().keys().filter(|k| k.ends_with(".verified.json")).count(), 0);
+    *store.fail_head_sqlite.lock().unwrap() = None;
+
     server.abort();
 }

@@ -251,9 +251,19 @@ impl Bucket {
         self.client
             .put(&marker_key, marker.into())
             .map_err(|_| anyhow::anyhow!("could not publish the verified control database backup marker"))?;
-        if self.client.head(&key).ok().flatten() != Some(bytes) {
-            let _ = self.client.delete(&marker_key);
-            anyhow::bail!("control database backup object disappeared before marker confirmation");
+        match self.client.head(&key) {
+            Ok(Some(size)) if size == bytes => {}
+            Ok(_) => {
+                if let Err(error) = self.client.delete(&marker_key) {
+                    anyhow::bail!(
+                        "control database backup object disappeared before marker confirmation, and marker cleanup failed: {error}"
+                    );
+                }
+                anyhow::bail!("control database backup object disappeared before marker confirmation");
+            }
+            Err(_) => {
+                anyhow::bail!("could not confirm control database backup object after marker publication");
+            }
         }
         if self.retain(&marker_key, &key, now()).is_err() {
             tracing::warn!("could not prune old control database backups");

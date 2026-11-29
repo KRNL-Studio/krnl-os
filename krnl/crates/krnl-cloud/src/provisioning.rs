@@ -491,7 +491,7 @@ fn finish(
                     fly_network = coalesce(?3, fly_network), r2_bucket_name = coalesce(?4, r2_bucket_name),
                     last_verified_backup = CASE
                         WHEN ?5 IS NULL THEN last_verified_backup
-                        WHEN last_verified_backup_at IS NULL OR ?6 >= last_verified_backup_at THEN ?5
+                        WHEN last_verified_backup IS NULL OR last_verified_backup_at IS NULL OR ?6 >= last_verified_backup_at THEN ?5
                         ELSE last_verified_backup
                     END,
                     last_verified_backup_at = CASE
