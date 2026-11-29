@@ -179,6 +179,8 @@ pub struct App {
     pub(crate) backup_gc: backup::BackupGc,
     /// The ID read from a provisioned workspace's database before serving.
     pub(crate) provisioned_workspace: Option<uuid::Uuid>,
+    #[cfg(any(test, feature = "export-testkit"))]
+    pub(crate) shared_export_scratch_for_test: bool,
     /// The origin a hosted core is reached at (`set_public_origin`), for the links it makes.
     pub(crate) public_origin: std::sync::OnceLock<url::Url>,
     /// The one other origin (a KRNL Cloud dashboard) that may hand a browser a session at
@@ -295,6 +297,8 @@ impl App {
             backups: Default::default(),
             backup_gc: Default::default(),
             provisioned_workspace: None,
+            #[cfg(any(test, feature = "export-testkit"))]
+            shared_export_scratch_for_test: false,
             public_origin: Default::default(),
             session_origin: Default::default(),
             trust_proxy: Default::default(),
@@ -307,6 +311,11 @@ impl App {
     }
 
     /// Install the ID read from the workspace database during hosted startup.
+    #[cfg(any(test, feature = "export-testkit"))]
+    pub fn allow_shared_export_scratch_for_test(&mut self) {
+        self.shared_export_scratch_for_test = true;
+    }
+
     pub fn set_provisioned_workspace(&mut self, id: Option<uuid::Uuid>) {
         self.provisioned_workspace = id;
     }

@@ -277,7 +277,7 @@ pub(crate) async fn run_step(
                     )?;
                     tx.execute("DELETE FROM resource_create_attempts WHERE workspace_id = ?1", [id])?;
                     tx.execute("DELETE FROM resources WHERE workspace_id = ?1", [id])?;
-                    tx.execute("DELETE FROM jobs WHERE workspace_id = ?1", [id])?;
+                    tx.execute("DELETE FROM jobs WHERE workspace_id = ?1 AND action <> 'webhook'", [id])?;
                     tx.execute(
                         "UPDATE workspace_exports SET object_key = NULL, sha256 = NULL, bytes = NULL WHERE workspace_id = ?1",
                         [id],

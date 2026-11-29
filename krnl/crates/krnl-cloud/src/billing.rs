@@ -172,8 +172,25 @@ impl Billing {
                     }
                 }
             } else {
-                // A lost checkout reply can only be reconciled through its exact subscription metadata.
-                !discovered.is_empty()
+                // Dodo can only retrieve a checkout by ID. Discover its effects by
+                // exact attempt metadata and let any unseen session expire.
+                let payments = self
+                    .provider
+                    .find_checkout_payments(attempt.created_at - 60, attempt.customer.as_deref(), &attempt.metadata())
+                    .await?;
+                let mut settled = true;
+                for payment in payments {
+                    ensure!(
+                        attempt.customer.as_ref().is_none_or(|id| id == &payment.customer.customer_id),
+                        "Dodo payment has a different customer binding"
+                    );
+                    if let Some(subscription) = payment.subscription_id {
+                        ids.push(subscription);
+                    } else {
+                        settled &= matches!(payment.status.as_deref(), Some("failed" | "cancelled"));
+                    }
+                }
+                settled && attempt.create_until.max(attempt.created_at) + CHECKOUT_TTL <= now
             };
             ids.extend(discovered);
         }
@@ -181,22 +198,8 @@ impl Billing {
         ids.dedup();
         let mut confirmed = Vec::new();
         for id in ids {
-            ensure!(valid_id(&id), "invalid Dodo subscription binding");
-            let mut sub = self.provider.subscription(&id).await?;
-            ensure!(
-                sub.reference.subscription_id == id
-                    && sub.reference.metadata.workspace_id.as_deref() == Some(&workspace),
-                "Dodo subscription has a different workspace binding"
-            );
-            if !sub.status.is_terminal() {
-                let cancellation = self.provider.cancel_subscription(&id).await;
-                sub = self.provider.subscription(&id).await?;
-                if !sub.status.is_terminal() {
-                    cancellation?;
-                    anyhow::bail!("Dodo cancellation has not settled");
-                }
-            }
-            confirmed.push((id, sub.status.name()));
+            let status = self.cancel_subscription(&workspace, &id).await?;
+            confirmed.push((id, status));
         }
         ensure!(checkout_resolved, "workspace checkout is still settling");
         db.run(move |conn| {
@@ -214,6 +217,30 @@ impl Billing {
             tx.commit()?;
             Ok(())
         }).await
+    }
+
+    async fn cancel_subscription(&self, workspace: &str, id: &str) -> Result<&'static str> {
+        ensure!(valid_id(id), "invalid Dodo subscription binding");
+        let verify_binding = |sub: &dodo::Subscription| {
+            ensure!(
+                sub.reference.subscription_id == id
+                    && sub.reference.metadata.workspace_id.as_deref() == Some(workspace),
+                "Dodo subscription has a different workspace binding"
+            );
+            Ok(())
+        };
+        let mut sub = self.provider.subscription(id).await?;
+        verify_binding(&sub)?;
+        if !sub.status.is_terminal() {
+            let cancellation = self.provider.cancel_subscription(id).await;
+            sub = self.provider.subscription(id).await?;
+            verify_binding(&sub)?;
+            if !sub.status.is_terminal() {
+                cancellation?;
+                anyhow::bail!("Dodo cancellation has not settled");
+            }
+        }
+        Ok(sub.status.name())
     }
 
     pub(crate) async fn run(

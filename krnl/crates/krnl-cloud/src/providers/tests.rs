@@ -28,7 +28,7 @@ struct TokenReplyPause {
 }
 
 #[derive(Default)]
-struct Journal(Mutex<HashMap<(Uuid, Resource), Creation>>);
+pub(crate) struct Journal(Mutex<HashMap<(Uuid, Resource), Creation>>);
 
 #[async_trait]
 impl CreationJournal for Journal {
@@ -54,6 +54,15 @@ impl CreationJournal for Journal {
         Ok(())
     }
 
+    async fn clear_pending(&self, workspace: Uuid, resource: Resource) -> Result<()> {
+        let mut entries = self.0.lock().unwrap();
+        if entries.get(&(workspace, resource)) != Some(&Creation::Pending) {
+            return Err(Error::Journal);
+        }
+        entries.remove(&(workspace, resource));
+        Ok(())
+    }
+
     async fn record(&self, workspace: Uuid, resource: Resource, id: &str) -> Result<()> {
         let mut entries = self.0.lock().unwrap();
         match entries.get(&(workspace, resource)) {
@@ -71,6 +80,7 @@ impl CreationJournal for Journal {
 pub(crate) struct Escrow {
     fail: bool,
     lose_r2_ack: AtomicBool,
+    pub(crate) fail_r2_store: AtomicBool,
     workspace: Mutex<HashMap<Uuid, WorkspaceSecrets>>,
     r2: Mutex<HashMap<Uuid, Credentials>>,
 }
@@ -114,7 +124,7 @@ impl KeyEscrow for Escrow {
 #[async_trait]
 impl CredentialEscrow for Escrow {
     async fn store(&self, workspace: Uuid, keys: &Credentials) -> Result<()> {
-        if self.fail {
+        if self.fail || self.fail_r2_store.load(Ordering::Relaxed) {
             return Err(Error::Escrow);
         }
         let mut credentials = self.r2.lock().unwrap();
@@ -398,6 +408,9 @@ impl Cloud {
                 return self.add(Resource::BucketToken, record, envelope(answer));
             }
             (Method::DELETE, ["tokens", TOKEN_ID]) => {
+                if self.rows(Resource::BucketToken).is_empty() {
+                    return Err(Error::Http(404));
+                }
                 if !self.retain_deleted_token {
                     self.resources.remove(&Resource::BucketToken);
                     self.deletes.push(Resource::BucketToken);
@@ -483,6 +496,10 @@ impl ProvisioningCloud {
 
     pub(crate) fn lose_volume_delete_response(&self) {
         self.0 .0.lock().unwrap().lose_volume_delete = true;
+    }
+
+    pub(crate) fn has_resource(&self, resource: Resource) -> bool {
+        !self.0 .0.lock().unwrap().rows(resource).is_empty()
     }
 
     pub(crate) fn deletions(&self) -> Vec<Resource> {
@@ -755,9 +772,24 @@ async fn lost_r2_token_value_requires_review_without_another_token() {
     review(h.r2.allocate(WORKSPACE, &h.escrow).await);
     review(h.r2.allocate(WORKSPACE, &h.escrow).await);
     assert_eq!(h.r2.list_tokens(WORKSPACE).await.unwrap().len(), 1);
-    review(h.r2.delete_token(WORKSPACE).await);
-    review(h.r2.delete_bucket(WORKSPACE).await);
+    h.r2.delete_token(WORKSPACE).await.unwrap();
+    assert!(h.r2.list_tokens(WORKSPACE).await.unwrap().is_empty());
+    h.r2.delete_bucket(WORKSPACE).await.unwrap();
     assert_eq!(h.creates(Resource::BucketToken), 1);
+}
+
+#[tokio::test]
+async fn removal_refuses_an_unrecorded_token_with_a_foreign_scope() {
+    let h = Harness::new();
+    h.fault(Resource::BucketToken, Fault::LostResponse);
+    review(h.r2.allocate(WORKSPACE, &h.escrow).await);
+    {
+        let mut cloud = h.api.0.lock().unwrap();
+        cloud.resources.get_mut(&Resource::BucketToken).unwrap()[0]["policies"][0]["resources"] =
+            json!({format!("com.cloudflare.api.account.{ACCOUNT}"): "*"});
+    }
+    review(h.r2.delete_token(WORKSPACE).await);
+    assert_eq!(h.r2.list_tokens(WORKSPACE).await.unwrap().len(), 1);
 }
 
 #[tokio::test]

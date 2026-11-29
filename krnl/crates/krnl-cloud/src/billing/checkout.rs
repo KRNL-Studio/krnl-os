@@ -15,6 +15,7 @@ use crate::policy::{SOLO_MONTHLY_USD_CENTS, TEAM_MONTHLY_USD_CENTS_PER_SEAT, TRI
 use crate::{db_result, now, page, session_digest, Dashboard, HttpResult};
 
 pub(super) const SESSION_TTL: i64 = DAY;
+const CREATE_WINDOW: i64 = 60;
 
 #[derive(Clone)]
 pub(super) struct Attempt {
@@ -29,6 +30,7 @@ pub(super) struct Attempt {
     pub customer: Option<String>,
     pub verified_email: Option<String>,
     pub created_at: i64,
+    pub create_until: i64,
     pub session: Option<String>,
     pub url: Option<String>,
     pub state: String,
@@ -42,7 +44,7 @@ impl Attempt {
 
 const ATTEMPT_COLUMNS: &str = "
     SELECT id, workspace_id, owner_id, generation, product_id, quantity, amount,
-           trial_days, expected_customer, created_at, session_id, checkout_url, state, verified_email
+           trial_days, expected_customer, created_at, session_id, checkout_url, state, verified_email, create_until
       FROM checkout_attempts WHERE environment = ?1";
 
 fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
@@ -61,6 +63,7 @@ fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
         url: row.get(11)?,
         state: row.get(12)?,
         verified_email: row.get(13)?,
+        create_until: row.get(14)?,
     })
 }
 
@@ -214,14 +217,15 @@ fn start(
         customer: offer.customer,
         verified_email: Some(email),
         created_at: clock,
+        create_until: clock + CREATE_WINDOW,
         session: None,
         url: None,
         state: "open".into(),
     };
     tx.execute(
         "INSERT INTO checkout_attempts (id, workspace_id, owner_id, environment, generation, product_id,
-                                        quantity, amount, trial_days, expected_customer, created_at, state, verified_email)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12)",
+                                        quantity, amount, trial_days, expected_customer, created_at, state, verified_email, create_until)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12, ?13)",
         params![
             attempt.id,
             attempt.workspace,
@@ -234,7 +238,8 @@ fn start(
             attempt.trial_days,
             attempt.customer,
             clock,
-            attempt.verified_email
+            attempt.verified_email,
+            attempt.create_until
         ],
     )?;
     if attempt.trial_days != 0 {
@@ -318,9 +323,13 @@ pub(super) async fn submit(
         Start::Resume(url) => return Ok(Redirect::to(billing.provider_link(&url, "checkout")?.as_str())),
         Start::Pending => return Err(StatusCode::CONFLICT),
     };
-    let checkout = billing
-        .provider
-        .create_checkout(super::dodo::CheckoutRequest {
+    let remaining = attempt.create_until - now();
+    if remaining <= 0 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let checkout = tokio::time::timeout(
+        std::time::Duration::from_secs(remaining as u64),
+        billing.provider.create_checkout(super::dodo::CheckoutRequest {
             product: &attempt.product,
             quantity: attempt.quantity,
             trial_days: attempt.trial_days,
@@ -328,8 +337,10 @@ pub(super) async fn submit(
             verified_email: attempt.verified_email.as_deref().ok_or(StatusCode::FORBIDDEN)?,
             metadata: attempt.metadata(),
             return_url: &billing.return_url,
-        })
-        .await;
+        }),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let env = billing.environment;
     let checkout = match checkout {
         Ok(CheckoutCreation::Created(checkout)) => checkout,

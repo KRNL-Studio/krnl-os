@@ -1165,3 +1165,29 @@ fn a_snapshot_whose_parts_are_not_the_width_a_download_reads_is_refused() {
     // Split where a download reads them, it is taken.
     rechunk("even", &large, &[width, 10]).unwrap();
 }
+
+#[test]
+fn portable_capacity_counts_reservations_until_the_export_releases_them() {
+    let reserved = AtomicU64::new(0);
+    let free = || Some(EXPORT_SCRATCH_HEADROOM + 100);
+    let mut first = ScratchReservation { reserved: &reserved, bytes: 0 };
+    first.grow(60, free).unwrap();
+
+    let mut second = ScratchReservation { reserved: &reserved, bytes: 0 };
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert!(second.grow(60, free).is_err());
+                second.grow(40, free).unwrap();
+            })
+            .join()
+            .unwrap();
+    });
+    assert_eq!(reserved.load(Ordering::Relaxed), 100);
+    drop(first);
+    second.grow(60, free).unwrap();
+    drop(second);
+    assert_eq!(reserved.load(Ordering::Relaxed), 0);
+    let mut below_floor = ScratchReservation { reserved: &reserved, bytes: 0 };
+    assert!(below_floor.grow(0, || Some(EXPORT_SCRATCH_HEADROOM - 1)).is_err());
+}

@@ -195,6 +195,29 @@ impl CreationJournal for Lease {
         .await
     }
 
+    async fn clear_pending(&self, workspace: Uuid, resource: Resource) -> Result<()> {
+        let column = column(resource);
+        let now = self.now();
+        let job_id = self.job_id;
+        self.journal(workspace, move |conn, id| {
+            // The deletion generation fences new creates. An older worker can still record a
+            // receipt under its original lease, so wait for that lease to expire.
+            anyhow::ensure!(
+                conn.execute(
+                    "DELETE FROM resource_create_attempts
+                 WHERE workspace_id = ?1 AND kind = ?2 AND rejection IS NULL
+                   AND EXISTS (SELECT 1 FROM deletion_journal WHERE workspace_id = ?1)
+                   AND EXISTS (SELECT 1 FROM jobs WHERE id = ?4 AND action IN ('delete', 'purge'))
+                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = ?1
+                                   AND action = 'provision' AND lease_until > ?3)",
+                    params![id, column, now, job_id],
+                )? == 1
+            );
+            Ok(())
+        })
+        .await
+    }
+
     async fn record(&self, workspace: Uuid, resource: Resource, record: &str) -> Result<()> {
         let column = column(resource);
         let record = record.to_owned();

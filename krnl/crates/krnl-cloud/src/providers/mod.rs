@@ -63,6 +63,11 @@ pub trait CreationJournal: Send + Sync {
     /// Atomically replace Pending with a definitive HTTP rejection.
     async fn reject(&self, workspace: Uuid, resource: Resource, status: u16) -> Result<()>;
 
+    /// Clear an unresolved create after fenced removal has verified provider absence.
+    async fn clear_pending(&self, _workspace: Uuid, _resource: Resource) -> Result<()> {
+        Err(Error::Journal)
+    }
+
     /// Replace Pending with an ID proved by the create response, or keep the same ID on replay.
     /// Reject a missing claim or a different recorded ID.
     async fn record(&self, workspace: Uuid, resource: Resource, id: &str) -> Result<()>;

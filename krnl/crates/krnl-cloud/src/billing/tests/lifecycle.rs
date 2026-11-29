@@ -157,6 +157,7 @@ impl Workspace {
             .unwrap(),
         );
         core.set_provisioned_workspace(Some(WORKSPACE));
+        core.allow_shared_export_scratch_for_test();
         core.install_maintenance(*keys.db_key()).unwrap();
         core.install_blob_store(S3Config {
             endpoint,
@@ -754,4 +755,204 @@ async fn repeat_exports_coalesce_and_another_workspace_is_served_before_a_retry(
         f.dashboard.count(&format!("SELECT count(*) FROM jobs WHERE action = 'export' AND workspace_id = '{}'", f.id)),
         2
     );
+}
+
+#[tokio::test]
+async fn retention_waits_for_the_exact_processing_renewal_at_the_deadline() {
+    let f = Workspace::new().await;
+    let deadline = f.dashboard.workspace(&f.id).3.unwrap() + 31 * DAY;
+    f.dashboard.conn(|c| {
+        c.execute(
+            "UPDATE workspaces SET access_state = 'suspended', retention_deadline = ?1, billing_access_until = ?2",
+            params![deadline, deadline - 1],
+        )
+        .unwrap();
+        c.execute("UPDATE resources SET lifecycle_step = 'suspended', upstream_addr = NULL", []).unwrap();
+        c.execute("UPDATE jobs SET run_after = ?1 WHERE action = 'subscription'", [deadline + DAY]).unwrap();
+    });
+    f.dashboard.renewal("sub_first", "pay_processing", deadline, "processing");
+    f.dashboard.fake.lock().unwrap().unlisted_payments.push("pay_processing".into());
+    assert_eq!(
+        f.dashboard
+            .event("msg_processing", "payment.succeeded", deadline, json!({"payment_id": "pay_processing"}))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    let at = deadline.max(f.dashboard.last_delivery());
+    f.drain(at).await;
+    assert_eq!(f.dashboard.count("SELECT attempts FROM jobs WHERE action = 'webhook'"), 1);
+    f.drain(at + 14).await;
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
+    assert_eq!(f.dashboard.workspace(&f.id).1, "suspended");
+
+    let end = f.dashboard.renewal("sub_first", "pay_processing", deadline, "succeeded");
+    f.drain(at + 15).await;
+    assert_eq!(f.dashboard.workspace(&f.id).1, "active");
+    assert_eq!(f.dashboard.workspace(&f.id).3, Some(end));
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
+}
+
+async fn new_removal_fixture(provision: &ProvisioningFixture) -> (Fixture, (String, String), String) {
+    let worker = ProvisioningFixture::worker(&provision.cloud, &provision.escrow, false, None);
+    let f = Fixture::with_worker(Some(Arc::new(worker))).await;
+    let owner = f.owner(OWNER);
+    let id = WORKSPACE.to_string();
+    f.reserve_with_id(OWNER, "solo", 1, &id, "hello");
+    (f, owner, id)
+}
+
+async fn drain_removal(f: &Fixture, at: i64) {
+    let state = &f.state;
+    for _ in 0..40 {
+        if !queue::tick(
+            &state.db,
+            state.billing.as_deref().unwrap(),
+            state.provisioning.as_deref(),
+            &state.gateway,
+            move || at,
+        )
+        .await
+        .unwrap()
+        {
+            return;
+        }
+    }
+    panic!("removal jobs did not drain");
+}
+
+#[tokio::test]
+async fn deletion_reconciles_a_lost_fly_app_receipt_after_the_provisioning_lease() {
+    use crate::providers::tests::Journal;
+
+    for created in [false, true] {
+        let provision = ProvisioningFixture::new(Escrow::default(), false);
+        let (f, owner, id) = new_removal_fixture(&provision).await;
+        if created {
+            let (fly, _) = provision.cloud.connect(Arc::new(Journal::default()));
+            fly.ensure_app(WORKSPACE).await.unwrap();
+        }
+        let lease_until = now() + 90;
+        f.conn(|c| {
+            c.execute("INSERT INTO resources (workspace_id, provision_generation)
+                       SELECT id, generation FROM workspaces", []).unwrap();
+            c.execute("INSERT INTO resource_create_attempts (workspace_id, kind) VALUES (?1, 'fly_app_id')", [&id]).unwrap();
+            c.execute("INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after, lease_token, lease_until)
+                       SELECT 'test', 'provision', id, id, generation, 0, 'in-flight', ?1 FROM workspaces", [lease_until]).unwrap();
+        });
+        f.conn(|c| c.execute("UPDATE workspaces SET slug = 'hello', access_state = 'active'", []).unwrap());
+        assert_eq!(confirm_delete(&f, &id, &owner, "hello").await.status(), StatusCode::ACCEPTED);
+        drain_removal(&f, lease_until - 1).await;
+        assert_eq!(f.count("SELECT count(*) FROM resource_create_attempts WHERE kind = 'fly_app_id'"), 1);
+        assert_eq!(provision.cloud.has_resource(Resource::App), created);
+
+        drain_removal(&f, lease_until).await;
+        assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE completed_at IS NOT NULL"), 1);
+        assert!(!provision.cloud.has_resource(Resource::App));
+        assert_eq!(provision.cloud.deletions().contains(&Resource::App), created);
+    }
+}
+
+#[tokio::test]
+async fn deletion_revokes_pending_and_unescrowed_r2_tokens_before_removing_the_bucket() {
+    use crate::providers::tests::Journal;
+    use crate::providers::{Creation, CreationJournal, Error};
+
+    for pending in [true, false] {
+        let provision = ProvisioningFixture::new(Escrow::default(), false);
+        let (f, owner, id) = new_removal_fixture(&provision).await;
+        provision.escrow.fail_r2_store.store(true, std::sync::atomic::Ordering::Relaxed);
+        let journal = Arc::new(Journal::default());
+        let (_, r2) = provision.cloud.connect(journal.clone());
+        assert!(matches!(r2.allocate(WORKSPACE, &*provision.escrow).await, Err(Error::Escrow)));
+        let Some(Creation::Recorded(bucket)) = journal.read(WORKSPACE, Resource::Bucket).await.unwrap() else {
+            panic!("missing bucket receipt");
+        };
+        let Some(Creation::Recorded(token)) = journal.read(WORKSPACE, Resource::BucketToken).await.unwrap() else {
+            panic!("missing token receipt");
+        };
+        f.conn(|c| {
+            c.execute(
+                "INSERT INTO resources (workspace_id, provision_generation, r2_bucket_id, r2_token_id)
+                       SELECT id, generation, ?1, ?2 FROM workspaces",
+                params![bucket, (!pending).then_some(token)],
+            )
+            .unwrap();
+            if pending {
+                c.execute(
+                    "INSERT INTO resource_create_attempts (workspace_id, kind) VALUES (?1, 'r2_token_id')",
+                    [&id],
+                )
+                .unwrap();
+            }
+        });
+        f.conn(|c| c.execute("UPDATE workspaces SET slug = 'hello', access_state = 'active'", []).unwrap());
+        assert_eq!(confirm_delete(&f, &id, &owner, "hello").await.status(), StatusCode::ACCEPTED);
+        drain_removal(&f, now()).await;
+
+        assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE completed_at IS NOT NULL"), 1);
+        assert!(!provision.cloud.has_resource(Resource::BucketToken));
+        assert!(!provision.cloud.has_resource(Resource::Bucket));
+        assert_eq!(provision.cloud.deletions(), [Resource::BucketToken, Resource::Bucket]);
+    }
+}
+
+#[tokio::test]
+async fn deletion_closes_a_lost_checkout_after_expiry_and_cancels_a_late_subscription() {
+    let provision = ProvisioningFixture::new(Escrow::default(), false);
+    let (f, owner, id) = new_removal_fixture(&provision).await;
+    f.fake.lock().unwrap().lose_checkout_response = true;
+    assert_eq!(f.checkout(&owner, &id, "1", "14").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE session_id IS NULL AND state = 'open'"), 1);
+    f.conn(|c| c.execute("UPDATE workspaces SET slug = 'hello', access_state = 'active'", []).unwrap());
+    assert_eq!(confirm_delete(&f, &id, &owner, "hello").await.status(), StatusCode::ACCEPTED);
+    let expiry = f.count("SELECT create_until FROM checkout_attempts") + super::super::CHECKOUT_TTL;
+    drain_removal(&f, expiry - 1).await;
+    assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE billing_cancelled_at IS NOT NULL"), 0);
+
+    let settled = expiry + 15;
+    drain_removal(&f, settled).await;
+    assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE state = 'closed'"), 1);
+    assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE completed_at IS NOT NULL"), 1);
+
+    f.activate(0, "sub_after_removal", "cus_alice", settled);
+    assert_eq!(
+        f.event("msg_after_removal", "subscription.active", settled, json!({"subscription_id": "sub_after_removal"}))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    drain_removal(&f, settled.max(f.last_delivery())).await;
+    assert_eq!(f.fake.lock().unwrap().subscriptions["sub_after_removal"]["status"], "cancelled");
+    assert_eq!(f.workspace(&id).1, "deleted");
+}
+
+#[tokio::test]
+async fn deletion_finds_a_processing_payment_when_the_checkout_reply_was_lost() {
+    let provision = ProvisioningFixture::new(Escrow::default(), false);
+    let (f, owner, id) = new_removal_fixture(&provision).await;
+    f.fake.lock().unwrap().lose_checkout_response = true;
+    assert_eq!(f.checkout(&owner, &id, "1", "14").await, StatusCode::SERVICE_UNAVAILABLE);
+    f.activate(0, "sub_late", "cus_alice", f.since);
+    let late = {
+        let mut fake = f.fake.lock().unwrap();
+        fake.payments.get_mut("pay_initial_0").unwrap()["subscription_id"] = Value::Null;
+        fake.payments.get_mut("pay_initial_0").unwrap()["status"] = json!("processing");
+        fake.subscriptions.remove("sub_late").unwrap()
+    };
+    f.conn(|c| c.execute("UPDATE workspaces SET slug = 'hello', access_state = 'active'", []).unwrap());
+    assert_eq!(confirm_delete(&f, &id, &owner, "hello").await.status(), StatusCode::ACCEPTED);
+    let expiry = f.count("SELECT create_until FROM checkout_attempts") + super::super::CHECKOUT_TTL;
+    drain_removal(&f, expiry).await;
+    assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE billing_cancelled_at IS NOT NULL"), 0);
+    assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE state = 'open'"), 1);
+
+    {
+        let mut fake = f.fake.lock().unwrap();
+        fake.subscriptions.insert("sub_late".into(), late);
+        fake.payments.get_mut("pay_initial_0").unwrap()["subscription_id"] = json!("sub_late");
+        fake.payments.get_mut("pay_initial_0").unwrap()["status"] = json!("succeeded");
+    }
+    drain_removal(&f, expiry + 15).await;
+    assert_eq!(f.fake.lock().unwrap().subscriptions["sub_late"]["status"], "cancelled");
+    assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE completed_at IS NOT NULL"), 1);
+    assert_eq!(f.workspace(&id).1, "deleted");
 }

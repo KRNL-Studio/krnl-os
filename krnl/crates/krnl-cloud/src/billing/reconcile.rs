@@ -202,6 +202,22 @@ async fn verify_subscription(
     {
         return Ok(QUARANTINED);
     }
+    let workspace_id = attempt.workspace.clone();
+    let deleting = db
+        .run(move |conn| {
+            Ok(conn.query_row(
+                "SELECT access_state IN ('deleting', 'deleted') FROM workspaces WHERE id = ?1",
+                [&workspace_id],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .await?;
+    if deleting {
+        // A subscription can become visible after a checkout was abandoned. Handle the
+        // provider cancellation without passing through entitlement or provisioning.
+        billing.cancel_subscription(&attempt.workspace, id).await?;
+        return Ok(Work::Done("cancelled_for_deletion"));
+    }
     if attempt.session.is_none() && attempt.state == "open" && event.is_some() {
         let matches =
             provider.find_subscriptions(attempt.created_at - 60, &attempt.product, &attempt.metadata()).await?;
@@ -316,11 +332,13 @@ struct Workspace {
     reservation: Option<String>,
     access_until: Option<i64>,
     suspended_at: Option<i64>,
+    retention_deadline: Option<i64>,
 }
 
 fn workspace(conn: &Connection, id: &str) -> Result<Workspace> {
     Ok(conn.query_row(
-        "SELECT w.generation, w.owner_id, w.access_state, w.slug, r.slug, w.billing_access_until, w.suspended_at FROM workspaces w
+        "SELECT w.generation, w.owner_id, w.access_state, w.slug, r.slug, w.billing_access_until,
+                w.suspended_at, w.retention_deadline FROM workspaces w
           LEFT JOIN slug_reservations r ON r.workspace_id = w.id WHERE w.id = ?1",
         [id],
         |r| {
@@ -332,6 +350,7 @@ fn workspace(conn: &Connection, id: &str) -> Result<Workspace> {
                 reservation: r.get(4)?,
                 access_until: r.get(5)?,
                 suspended_at: r.get(6)?,
+                retention_deadline: r.get(7)?,
             })
         },
     )?)
@@ -566,6 +585,7 @@ fn apply_subscription(
     if !bound.current {
         return Ok(Outcome::Done("superseded"));
     }
+    let billing_settled = sub.status != Status::Pending && verified.payments.iter().all(|payment| payment.is_settled());
     let cancelled_at =
         sub.cancelled_at.map(|date| date.as_second()).filter(|&date| date >= sub.created_at.as_second() && date <= now);
     let (paid, revoked): (Option<i64>, bool) = conn.query_row(
@@ -645,7 +665,7 @@ fn apply_subscription(
             retention_deadline = CASE
                 WHEN ?9 AND ?4 > ?10 AND retention_deadline <= ?10 THEN ?4 + ?8
                 WHEN ?9 THEN retention_deadline ELSE ?5 + ?8 END,
-            retention_billing_verified_at = ?10,
+            retention_billing_verified_at = CASE WHEN ?11 THEN ?10 END,
             slug = coalesce(slug, ?6)
           WHERE id = ?1 AND generation = ?7",
         params![
@@ -658,7 +678,8 @@ fn apply_subscription(
             workspace.generation,
             i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY,
             managed,
-            now
+            now,
+            billing_settled && sub.status.is_terminal()
         ],
     )?;
     let generation = if desired == "suspended" && workspace.access != "suspended" {
@@ -704,8 +725,19 @@ fn apply_subscription(
     } else if bound.trial_end.is_some_and(|end| end > now) {
         email::withdraw_trial(conn, &attempt.workspace, &attempt.id, now)?;
     }
+    // Keep retrying the same webhook even if the payment is missing from the subscription list.
+    if !billing_settled {
+        return Ok(Outcome::Retry);
+    }
     let next = access.until.filter(|&end| end > now).map_or(next, |end| end.min(next));
     if job.action == "subscription" {
+        if !qualifies
+            && !sub.status.is_terminal()
+            && workspace.retention_deadline.is_some_and(|deadline| deadline <= now)
+        {
+            // A deadline check must back off while the subscription can still renew.
+            return Ok(Outcome::Retry);
+        }
         return Ok(Outcome::At(next));
     }
     schedule_subscription(conn, env, id, (&attempt.workspace, generation), next)?;

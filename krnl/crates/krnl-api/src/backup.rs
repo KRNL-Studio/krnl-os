@@ -366,9 +366,10 @@ fn publish_portable(
     scratch: &Path,
 ) -> Result<PortableReceipt> {
     let near = scratch.join("krnl-export");
+    let _reservation;
     let bundle = PrivateFile::new(&near, "portable-bundle")?;
     // Keep the private placeholder and atomically replace it with the checked bundle.
-    snapshot::portable_bundle(
+    (_, _reservation) = snapshot::portable_bundle(
         db,
         db_key,
         &bundle.0,
@@ -407,21 +408,27 @@ pub(crate) fn live_portable_export(
     app.backup_gc.began(jiff::Timestamp::now().as_millisecond());
     let _running = RunningBackup(&app.backup_gc);
     let db = app.store.path();
-    let scratch = if let Some(dir) = std::env::var_os(EXPORT_SCRATCH_ENV) {
-        let dir = PathBuf::from(dir);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                std::fs::metadata(db)?.dev() != std::fs::metadata(&dir)?.dev(),
-                "workspace export scratch must be on a separate filesystem"
-            );
-        }
-        dir
-    } else {
-        std::env::temp_dir()
-    };
+    let hosted = app.provisioned_workspace.is_some();
+    #[cfg(any(test, feature = "export-testkit"))]
+    let hosted = hosted && !app.shared_export_scratch_for_test;
+    let configured = std::env::var_os(EXPORT_SCRATCH_ENV).map(PathBuf::from);
+    let scratch = export_scratch(db, configured, hosted)?;
     publish_portable(db, &key, client, &portable_object(client, export, attempt), unlock_key, &scratch)
+}
+
+fn export_scratch(db: &Path, configured: Option<PathBuf>, hosted: bool) -> Result<PathBuf> {
+    let scratch = configured.unwrap_or_else(std::env::temp_dir);
+    #[cfg(unix)]
+    if hosted {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            std::fs::metadata(db)?.dev() != std::fs::metadata(&scratch)?.dev(),
+            "workspace export scratch must be on a separate filesystem"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = (db, hosted);
+    Ok(scratch)
 }
 
 pub fn retained_portable_export(
@@ -433,7 +440,12 @@ pub fn retained_portable_export(
 ) -> Result<PortableReceipt> {
     let scratch = std::env::temp_dir();
     let near = scratch.join("krnl-retained-export");
-    let (_, staged) = fetch_database(client, backup, &near, db_key, snapshot::DEFAULT_MAX_IMPORT_BYTES, 0)?;
+    let info = read_marker(client, backup)?;
+    let fetch_bytes = info.bytes.saturating_add(info.database_bytes.unwrap_or(0));
+    let reservation = snapshot::ScratchReservation::new(&scratch, fetch_bytes)?;
+    let (_, staged) = fetch_marked_database(client, info, &near, db_key, snapshot::DEFAULT_MAX_IMPORT_BYTES, 0)?;
+    // The staged database now counts against the filesystem's available bytes.
+    drop(reservation);
     let result = publish_portable(&staged.0, db_key, client, object, unlock_key, &scratch);
     for suffix in [".krnl-copy-lock", ".krnl-backfill-lock"] {
         snapshot::remove_if_there(&snapshot::sibling(&staged.0, suffix)).ok();
@@ -852,7 +864,16 @@ fn download_reserving(
     max_bytes: u64,
     reserve: u64,
 ) -> Result<BackupInfo> {
-    let info = read_marker(client, object)?;
+    download_marked(client, read_marker(client, object)?, into, max_bytes, reserve)
+}
+
+fn download_marked(
+    client: &S3Client,
+    info: BackupInfo,
+    into: &Path,
+    max_bytes: u64,
+    reserve: u64,
+) -> Result<BackupInfo> {
     let database_bytes = info.database_bytes.unwrap_or(info.bytes);
     let largest = info.bytes.max(database_bytes);
     ensure!(
@@ -920,8 +941,20 @@ fn fetch_database(
     max_bytes: u64,
     replaced: u64,
 ) -> Result<(BackupInfo, PrivateFile)> {
+    fetch_marked_database(client, read_marker(client, object)?, db, key, max_bytes, replaced)
+}
+
+fn fetch_marked_database(
+    client: &S3Client,
+    info: BackupInfo,
+    db: &Path,
+    key: &[u8; 32],
+    max_bytes: u64,
+    replaced: u64,
+) -> Result<(BackupInfo, PrivateFile)> {
     let spool = PrivateFile::new(db, "backup-read")?;
-    let info = download_reserving(client, object, &spool.0, max_bytes, replaced)?;
+    let info = download_marked(client, info, &spool.0, max_bytes, replaced)?;
+    let object = &info.object;
     let mut input = File::open(&spool.0)?;
     let mut magic = [0; format::MAGIC.len()];
     if info.bytes >= magic.len() as u64 {

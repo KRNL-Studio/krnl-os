@@ -159,6 +159,16 @@ struct PageInfo {
 }
 
 impl Client {
+    async fn revoke_token(&self, id: &str) -> Result<()> {
+        if !hex_id(id) {
+            return Err(Error::OperatorReview("invalid recorded R2 token ID"));
+        }
+        match self.delete(&["accounts", &self.account, "tokens", id]).await {
+            Ok(()) | Err(Error::Uncertain) => self.confirm_token_absent(id).await,
+            Err(error) => Err(error),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn with_test_transport(
         journal: Arc<dyn CreationJournal>,
@@ -277,6 +287,24 @@ impl Client {
             return Err(Error::OperatorReview("R2 token has an unexpected scope or status"));
         }
         Ok(Some(detail))
+    }
+
+    async fn revoke_pending_token(&self, workspace: Uuid, token: &Token) -> Result<()> {
+        let detail: Result<Envelope<Token>> =
+            self.http.get(&["accounts", &self.account, "tokens", &token.id], &[]).await;
+        let detail = match detail {
+            Ok(detail) => detail.result()?,
+            Err(Error::Http(404)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let scope = self.bucket_resource(workspace);
+        let scoped = detail.policies.as_deref().is_some_and(|policies| {
+            matches!(policies, [policy] if policy.resources.len() == 1 && policy.resources.contains_key(&scope))
+        });
+        if detail.id != token.id || !scoped {
+            return Err(Error::OperatorReview("unrecorded R2 token has an unexpected scope"));
+        }
+        self.revoke_token(&token.id).await
     }
 
     async fn confirm_token_absent(&self, id: &str) -> Result<()> {
@@ -474,16 +502,19 @@ impl R2 for Client {
     async fn delete_token(&self, workspace: Uuid) -> Result<()> {
         let recorded = self.journal.read(workspace, Resource::BucketToken).await?;
         if let Some(id) = recorded_id(recorded.as_ref()) {
-            if !hex_id(id) {
-                return Err(Error::OperatorReview("invalid recorded R2 token ID"));
-            }
-            match self.delete(&["accounts", &self.account, "tokens", id]).await {
-                Ok(()) | Err(Error::Uncertain) => return self.confirm_token_absent(id).await,
-                Err(error) => return Err(error),
-            }
+            self.revoke_token(id).await?;
         }
-        if matches!(recorded, Some(Creation::Pending)) || !self.list_tokens(workspace).await?.is_empty() {
-            return Err(Error::OperatorReview("R2 token creation is unresolved or has an unexpected ID"));
+        let tokens = self.list_tokens(workspace).await?;
+        if matches!(recorded, Some(Creation::Pending)) {
+            for token in tokens {
+                self.revoke_pending_token(workspace, &token).await?;
+            }
+            if !self.list_tokens(workspace).await?.is_empty() {
+                return Err(Error::Uncertain);
+            }
+            self.journal.clear_pending(workspace, Resource::BucketToken).await?;
+        } else if !tokens.is_empty() {
+            return Err(Error::OperatorReview("unexpected R2 token ID"));
         }
         Ok(())
     }
@@ -517,12 +548,9 @@ impl R2 for Client {
             return Err(Error::OperatorReview("unexpected R2 bucket ID"));
         }
         let Some(credentials) = escrow.load(workspace).await? else {
-            // Without a recorded token, the management API can prove the bucket was empty
-            // by deleting it. An unresolved token must be reconciled before taking this path.
-            match self.journal.read(workspace, Resource::BucketToken).await? {
-                Some(Creation::Recorded(_)) => return Err(Error::Escrow),
-                _ => self.delete_token(workspace).await?,
-            }
+            // The management API will only delete an empty bucket. Revoke the token
+            // first because its receipt can survive a failed write to escrow.
+            self.delete_token(workspace).await?;
             return self.delete_workspace_bucket(workspace).await;
         };
         let mut client = self.storage(workspace, &credentials)?;

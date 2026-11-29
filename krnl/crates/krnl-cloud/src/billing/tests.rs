@@ -110,7 +110,14 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
             }).collect::<Vec<_>>() }))
         }
         (Method::GET, ["payments"]) => Some(json!({
-            "items": state.payments.values().filter(|item| item["subscription_id"] == query["subscription_id"].as_ref() && !state.unlisted_payments.iter().any(|id| item["payment_id"] == *id)).collect::<Vec<_>>()
+            "items": state.payments.values().filter(|item| query.get("subscription_id").is_none_or(|id| item["subscription_id"] == id.as_ref())
+                && query.get("customer_id").is_none_or(|id| item["customer"]["customer_id"] == id.as_ref())
+                && query.get("created_at_gte").is_none_or(|start| {
+                    item["created_at"].as_str().is_none_or(|at| {
+                        at.parse::<Timestamp>().unwrap() >= start.parse::<Timestamp>().unwrap()
+                    })
+                })
+                && !state.unlisted_payments.iter().any(|id| item["payment_id"] == *id)).collect::<Vec<_>>()
         })),
         (Method::GET, ["customers", id]) => state.customers.get(*id).map(|email| {
             json!({

@@ -138,10 +138,23 @@ pub(super) struct Payment {
 }
 
 impl Payment {
+    pub fn is_settled(&self) -> bool {
+        matches!(self.status.as_deref(), Some("succeeded" | "failed" | "cancelled"))
+    }
+
     pub fn belongs_to(&self, sub: &Subscription) -> bool {
         self.subscription_id.as_deref() == Some(&sub.reference.subscription_id)
             && self.customer.customer_id == sub.customer.customer_id
     }
+}
+
+#[derive(Deserialize)]
+pub(super) struct CheckoutPayment {
+    pub customer: Customer,
+    pub subscription_id: Option<String>,
+    pub status: Option<String>,
+    #[serde(default)]
+    pub metadata: Metadata,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -162,6 +175,12 @@ pub(super) trait Dodo: Send + Sync {
     async fn subscription(&self, id: &str) -> Result<Subscription>;
     async fn cancel_subscription(&self, id: &str) -> Result<()>;
     async fn payments(&self, subscription: &str) -> Result<Vec<Payment>>;
+    async fn find_checkout_payments(
+        &self,
+        since: i64,
+        customer: Option<&str>,
+        metadata: &Metadata,
+    ) -> Result<Vec<CheckoutPayment>>;
     async fn payment(&self, id: &str) -> Result<Payment>;
     async fn refund(&self, id: &str) -> Result<Refund>;
     async fn portal(&self, customer: &str, return_url: &Url) -> Result<String>;
@@ -302,6 +321,22 @@ impl Dodo for HttpDodo {
 
     async fn payments(&self, subscription: &str) -> Result<Vec<Payment>> {
         self.list("payments", &[("subscription_id", subscription)]).await
+    }
+
+    async fn find_checkout_payments(
+        &self,
+        since: i64,
+        customer: Option<&str>,
+        metadata: &Metadata,
+    ) -> Result<Vec<CheckoutPayment>> {
+        let since = Timestamp::from_second(since).context("invalid checkout creation time")?.to_string();
+        let mut filters = vec![("created_at_gte", since.as_str())];
+        if let Some(customer) = customer {
+            filters.push(("customer_id", customer));
+        }
+        let mut items: Vec<CheckoutPayment> = self.list("payments", &filters).await?;
+        items.retain(|item| &item.metadata == metadata);
+        Ok(items)
     }
 
     async fn payment(&self, id: &str) -> Result<Payment> {

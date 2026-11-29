@@ -58,6 +58,7 @@ use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
+use krnl_core::sync_types::{Change, Field, Operation};
 use krnl_core::Table;
 use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension, Statement};
 use krnl_store::{open_sqlite, sign_in, DbLock, Store};
@@ -690,7 +691,7 @@ fn fetch_into(
     Ok(size)
 }
 
-fn portable_space(conn: &Connection, dir: &Path) -> Result<()> {
+fn portable_bytes(conn: &Connection) -> Result<u64> {
     let pages: u64 = conn.query_row("pragma page_count", [], |row| row.get(0))?;
     let page_size = conn.query_row("pragma cipher_page_size", [], |row| row.get::<_, String>(0))?.parse::<u64>()?;
     let mut remote = stored_files(conn)?
@@ -701,27 +702,68 @@ fn portable_space(conn: &Connection, dir: &Path) -> Result<()> {
         let bytes: u64 = conn.query_row("select coalesce(sum(size), 0) from blobObjects", [], |row| row.get(0))?;
         remote = remote.saturating_add(bytes);
     }
-    check_portable_space(available_bytes(dir), pages.saturating_mul(page_size), remote)
+    // Budget for hydrated pages, a rollback journal, the bundle and the encrypted archive.
+    Ok(pages.saturating_mul(page_size).saturating_add(remote).saturating_mul(4))
 }
 
-fn check_portable_space(free: Option<u64>, database: u64, remote: u64) -> Result<()> {
-    // Budget for hydrated pages, a rollback journal, the bundle and the encrypted archive.
-    let need = database.saturating_add(remote).saturating_mul(4).saturating_add(256 * 1024 * 1024);
-    ensure!(free.is_some_and(|bytes| bytes >= need), "workspace export needs {need} bytes of scratch space");
-    Ok(())
+use std::sync::atomic::{AtomicU64, Ordering};
+static EXPORT_SCRATCH_RESERVED: AtomicU64 = AtomicU64::new(0);
+const EXPORT_SCRATCH_HEADROOM: u64 = 256 * 1024 * 1024;
+
+pub(crate) struct ScratchReservation<'a> {
+    reserved: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl ScratchReservation<'static> {
+    pub(crate) fn new(dir: &Path, bytes: u64) -> Result<Self> {
+        let mut reservation = Self { reserved: &EXPORT_SCRATCH_RESERVED, bytes: 0 };
+        reservation.grow(bytes, || available_bytes(dir))?;
+        Ok(reservation)
+    }
+}
+
+impl ScratchReservation<'_> {
+    fn grow(&mut self, bytes: u64, free: impl Fn() -> Option<u64>) -> Result<()> {
+        let extra = bytes.saturating_sub(self.bytes);
+        let need = bytes.saturating_add(EXPORT_SCRATCH_HEADROOM);
+        self.reserved
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                let total = active.checked_add(extra)?;
+                (free()?.checked_sub(EXPORT_SCRATCH_HEADROOM)? >= total).then_some(total)
+            })
+            .map_err(|_| anyhow::anyhow!("workspace export needs {need} bytes of scratch space"))?;
+        self.bytes += extra;
+        Ok(())
+    }
+}
+
+impl Drop for ScratchReservation<'_> {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// Bring the bytes `blobObjects` points at, and those of every legacy hosted row (`store: "r2"`, from the
 /// bucket it is bound to), back into the copy's `fileChunks`, each checked against the hash noted for it;
 /// check every stored file the workspace lists has its bytes (`check_inventory`); list every key's size
 /// and SHA-256 in `_snapshotBlobs`; and drop the object store tables, so the copy reaches into no bucket.
-fn self_contained(path: &Path, key: &[u8; 32], blobs: Option<&S3Client>, portable: bool) -> Result<Carried> {
+fn self_contained(
+    path: &Path,
+    key: &[u8; 32],
+    blobs: Option<&S3Client>,
+    reservation: Option<&mut ScratchReservation<'_>>,
+) -> Result<Carried> {
     let mut conn = open_keyed(path, key, read_write())?;
     conn.execute_batch("pragma secure_delete = on")?;
     let mut carried = Carried::default();
     let tx = conn.transaction()?;
-    if portable {
-        portable_space(&tx, &dir_of(path))?;
+    let portable = reservation.is_some();
+    if let Some(reservation) = reservation {
+        let need = portable_bytes(&tx)?;
+        if need > reservation.bytes {
+            reservation.grow(need, || available_bytes(&dir_of(path)))?;
+        }
     }
     if table_exists(&tx, "blobObjects")? {
         let remote: Vec<(String, String, String, i64, String)> = {
@@ -809,17 +851,10 @@ fn strip_host_bindings(conn: &Connection) -> Result<()> {
         strip_history(conn, table, &[])?;
         conn.execute("delete from sync_origins_v2 where tbl = ?1", [table.number()])?;
     }
-    strip_history(conn, Table::Projects, &["whatChanged"])?;
+    scrub_release_history(conn)?;
     strip_history(conn, Table::GithubLinks, &["credential", "tokenId", "token", "accessToken"])?;
     conn.execute_batch(
-        "update projects set doc = json_set(doc, '$.whatChanged', json(
-             case json_type(doc, '$.whatChanged')
-               when 'object' then json_remove(doc -> '$.whatChanged', '$.credential', '$.tokenId')
-               when 'array' then (select json_group_array(json(json_remove(doc -> ('$.whatChanged[' || key || ']'),
-                    '$.credential', '$.tokenId'))) from json_each(doc, '$.whatChanged'))
-             end))
-           where json_type(doc, '$.whatChanged') in ('object', 'array');
-         update githubLinks set doc = json_remove(doc, '$.credential', '$.tokenId', '$.token', '$.accessToken');
+        "update githubLinks set doc = json_remove(doc, '$.credential', '$.tokenId', '$.token', '$.accessToken');
          delete from productCredentials;
          update productSealingKey set secret = randomblob(32);
          delete from databaseFormPublications;
@@ -830,6 +865,146 @@ fn strip_host_bindings(conn: &Connection) -> Result<()> {
          delete from meta where key like 'cloud_workspace_%' or key like 'hosted_%';",
     )?;
     crate::backup::clear_first_backup_receipts(conn)?;
+    Ok(())
+}
+
+fn scrub_release_value(value: &mut serde_json::Value) -> bool {
+    fn scrub_link(link: &mut serde_json::Value) -> bool {
+        link.as_object_mut().is_some_and(|link| {
+            let credential = link.remove("credential");
+            let token_id = link.remove("tokenId");
+            credential.is_some() || token_id.is_some()
+        })
+    }
+    if let Some(links) = value.as_array_mut() {
+        let mut changed = false;
+        for link in links {
+            changed |= scrub_link(link);
+        }
+        changed
+    } else {
+        scrub_link(value)
+    }
+}
+
+fn scrub_release_change(change: &mut Change) -> bool {
+    match change {
+        Change::Set { field: Field::Column(field), value } if field == "whatChanged" => scrub_release_value(value),
+        _ => false,
+    }
+}
+
+fn scrub_release_history(conn: &Connection) -> Result<()> {
+    use serde_json::Value;
+    let table = Table::Projects.number();
+    let mut projects =
+        conn.prepare("select id, doc from projects where json_type(doc, '$.whatChanged') is not null")?;
+    let mut rows = projects.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut doc: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        if doc.get_mut("whatChanged").is_some_and(scrub_release_value) {
+            conn.execute("update projects set doc = ?2 where id = ?1", (row.get::<_, String>(0)?, doc.to_string()))?;
+        }
+    }
+
+    let mut legacy = conn.prepare(
+        "select seq, value, op_id from legacy_sync_ops
+                                   where tbl = ?1 and field = 'whatChanged' and value is not null",
+    )?;
+    let mut rows = legacy.query([table])?;
+    while let Some(row) = rows.next()? {
+        let mut value: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        if scrub_release_value(&mut value) {
+            let seq: i64 = row.get(0)?;
+            let old: Vec<u8> = row.get(2)?;
+            conn.execute("update ops set value = ?2 where seq = ?1", (seq, value.to_string()))?;
+            conn.execute(
+                "update or ignore legacy_sync_exclusions set op_id = (select op_id from legacy_sync_ops where seq = ?1)
+                 where op_id = ?2",
+                params![seq, old],
+            )?;
+        }
+    }
+    // An exclusion may outlive a pruned row. Its old ID still contains the legacy value.
+    conn.execute(
+        "delete from legacy_sync_exclusions
+         where json_extract(cast(op_id as text), '$[2]') = ?1
+           and json_extract(cast(op_id as text), '$[4]') = 'whatChanged'
+           and op_id not in (select op_id from legacy_sync_ops where tbl = ?1 and field = 'whatChanged')",
+        [table],
+    )?;
+
+    let mut journal = conn.prepare(
+        "select op_id from sync_journal_v2 where tbl = ?1
+         and case when json_valid(cast(op_id as text))
+           then json_extract(cast(op_id as text), '$[6].set.field.column') = 'whatChanged' else 0 end",
+    )?;
+    let identities = journal
+        .query_map([table], |row| row.get::<_, Vec<u8>>(0))?
+        .collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+    let retained = table_exists(conn, "sync_retained_ops_v2")?;
+    let batches = table_exists(conn, "sync_batch_ops_v2")?;
+    conn.execute_batch("pragma defer_foreign_keys = on")?;
+    for old in identities {
+        let (origin, row, mut operation) = Operation::from_id(&old)?;
+        if scrub_release_change(&mut operation.change) {
+            let identity = operation.id(&origin, &row);
+            let new = identity.as_bytes();
+            conn.execute("update or ignore sync_journal_v2 set op_id = ?2 where op_id = ?1", params![old, new])?;
+            for (exists, journal) in [(retained, "sync_retained_ops_v2"), (batches, "sync_batch_ops_v2")] {
+                if exists {
+                    conn.execute(
+                        &format!("update or ignore {journal} set op_id = ?2 where op_id = ?1"),
+                        params![old, new],
+                    )?;
+                    conn.execute(&format!("delete from {journal} where op_id = ?1"), [&old])?;
+                }
+            }
+            conn.execute("delete from sync_journal_v2 where op_id = ?1", [&old])?;
+        }
+    }
+
+    if table_exists(conn, "sync_projection_fields_v2")? {
+        let mut fields = conn.prepare(
+            "select id, shared_value from sync_projection_fields_v2
+                                       where tbl = ?1 and field = 'whatChanged' and shared_value is not null",
+        )?;
+        let mut rows = fields.query([table])?;
+        while let Some(row) = rows.next()? {
+            let mut value: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            if scrub_release_value(&mut value) {
+                conn.execute(
+                    "update sync_projection_fields_v2 set shared_value = ?3 where tbl = ?1 and id = ?2 and field = 'whatChanged'",
+                    params![table, row.get::<_, String>(0)?, value.to_string()],
+                )?;
+            }
+        }
+    }
+    if table_exists(conn, "sync_outbox_rows_v2")? {
+        let has_plan = table_exists(conn, "sync_outbox_plan_v2")?;
+        let mut outbox = conn.prepare("select seq, id, mutation from sync_outbox_rows_v2 where tbl = ?1")?;
+        let mut rows = outbox.query([table])?;
+        while let Some(row) = rows.next()? {
+            let mut captured: krnl_store::CapturedV2Mutation = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+            let mut changed = false;
+            for doc in [captured.before.as_mut(), captured.after.as_mut()].into_iter().flatten() {
+                changed |= doc.get_mut("whatChanged").is_some_and(scrub_release_value);
+            }
+            for operation in &mut captured.mutation.operations {
+                changed |= scrub_release_change(&mut operation.change);
+            }
+            if changed {
+                let seq: i64 = row.get(0)?;
+                conn.execute(
+                    "update sync_outbox_rows_v2 set mutation = ?4 where seq = ?1 and tbl = ?2 and id = ?3",
+                    params![seq, table, row.get::<_, String>(1)?, serde_json::to_string(&captured)?],
+                )?;
+                if has_plan {
+                    conn.execute("delete from sync_outbox_plan_v2 where seq = ?1", [seq])?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -914,11 +1089,22 @@ fn publish(staged: &Path, out: &Path, force: bool) -> Result<()> {
 /// Write a self-contained `.krnl` bundle of the database at `db` (opened with `key`) to `out` (the
 /// module's documentation). The core may be serving the database meanwhile.
 pub fn export(db: &Path, key: &[u8; 32], out: &Path, options: ExportOptions) -> Result<SnapshotInfo> {
-    export_bundle(db, key, out, options, false)
+    export_bundle(db, key, out, options, None)
 }
 
-pub(crate) fn portable_bundle(db: &Path, key: &[u8; 32], out: &Path, options: ExportOptions) -> Result<SnapshotInfo> {
-    export_bundle(db, key, out, options, true)
+pub(crate) fn portable_bundle(
+    db: &Path,
+    key: &[u8; 32],
+    out: &Path,
+    options: ExportOptions,
+) -> Result<(SnapshotInfo, ScratchReservation<'static>)> {
+    let mut conn = open_keyed(db, key, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = conn.transaction()?;
+    let mut reservation = ScratchReservation::new(&dir_of(out), portable_bytes(&tx)?)?;
+    tx.commit()?;
+    drop(conn);
+    let info = export_bundle(db, key, out, options, Some(&mut reservation))?;
+    Ok((info, reservation))
 }
 
 fn export_bundle(
@@ -926,7 +1112,7 @@ fn export_bundle(
     key: &[u8; 32],
     out: &Path,
     options: ExportOptions,
-    portable: bool,
+    reservation: Option<&mut ScratchReservation<'_>>,
 ) -> Result<SnapshotInfo> {
     ensure!(db.is_file(), "there is no database at {}", db.display());
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -935,16 +1121,11 @@ fn export_bundle(
     // Never over the database being read, or a file beside it, whatever `force` says.
     refuse_source(db, out)?;
     ensure!(options.force || !out.exists(), "{} exists already: export to a new file, or pass --force", out.display());
-    if portable {
-        let mut conn = open_keyed(db, key, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let tx = conn.transaction()?;
-        portable_space(&tx, &dir_of(out))?;
-    }
     let staged_db = private_file(out, "db")?;
     let staged_bundle = private_file(out, "bundle")?;
     let made = (|| {
         vacuum_into(db, key, &staged_db)?;
-        let carried = self_contained(&staged_db, key, options.blobs, portable)?;
+        let carried = self_contained(&staged_db, key, options.blobs, reservation)?;
         let final_key = options.snapshot_key.unwrap_or(key);
         if final_key != key {
             rekey(&staged_db, key, final_key)?;

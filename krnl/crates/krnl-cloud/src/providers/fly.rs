@@ -204,7 +204,13 @@ impl Client {
 
     async fn removal_app(&self, workspace: Uuid) -> Result<Option<App>> {
         let app = self.find_app(workspace).await?;
-        self.check_removal_intent(workspace, Resource::App).await?;
+        if matches!(self.journal.read(workspace, Resource::App).await?, Some(Creation::Pending)) {
+            // Removal holds the fenced deletion lease after provisioning has drained.
+            match &app {
+                Some(app) => self.journal.record(workspace, Resource::App, &app.id).await?,
+                None => self.journal.clear_pending(workspace, Resource::App).await?,
+            }
+        }
         self.check_record(workspace, Resource::App, app, |app| &app.id).await
     }
 

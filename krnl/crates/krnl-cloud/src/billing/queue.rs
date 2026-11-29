@@ -257,7 +257,7 @@ pub(crate) async fn tick(
                 tx.execute("DELETE FROM jobs WHERE id = ?1", [job.id])?;
             }
             reconcile::Outcome::Retry => {
-                revocation = reconcile::expire_unverified(&tx, env, &job, now)?;
+                revocation = reconcile::expire_unverified(&tx, env, &job, now)?.or(revocation);
                 if job.attempts == 5 {
                     tracing::warn!(job_id = job.id, "billing reconciliation still needs verification");
                 }

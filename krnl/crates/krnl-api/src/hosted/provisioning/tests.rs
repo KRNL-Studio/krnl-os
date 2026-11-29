@@ -33,6 +33,7 @@ fn configured_workspace(db: &Path, key: [u8; 32], config: S3Config, id: Option<U
     app.install_remote_auth(RemoteAuth::tokens(&tokens.to_string(), Some(ADMIN)).unwrap());
     app.set_allowed_hosts(vec![PUBLIC_HOST.into()]);
     app.set_provisioned_workspace(id);
+    app.allow_shared_export_scratch_for_test();
     app.install_maintenance(key).unwrap();
     app.install_blob_store(config);
     let mut backups = backup::BackupConfig::new(Duration::from_secs(3600), 24).unwrap();
@@ -515,12 +516,6 @@ async fn portable_archive_scrubs_both_legacy_release_shapes_and_their_history() 
                     "INSERT INTO legacy_sync_exclusions SELECT op_id FROM legacy_sync_ops WHERE id = ?1",
                     [id],
                 )?;
-                let operation = json!([2, id, null, null, null, null,
-                {"set": {"field": {"column": "whatChanged"}, "value": shape}}]);
-                conn.execute(
-                    "INSERT INTO sync_journal_v2 (op_id, tbl, id, transaction_id) VALUES (?1, ?2, ?3, zeroblob(16))",
-                    (operation.to_string().into_bytes(), Table::Projects.number(), id),
-                )?;
             }
             conn.execute(
                 "INSERT INTO productCredentials VALUES ('releases', 'legacy-array', 'release',
@@ -623,4 +618,71 @@ async fn portable_import_keeps_a_github_pull_request_visible_on_its_issue() {
     assert_eq!(links[0]["title"], "Fix fixture");
     assert_eq!(links[0]["url"], "https://github.com/fixture/repo/pull/5");
     assert_eq!(links[0]["number"], 5);
+}
+
+#[tokio::test]
+async fn portable_import_rematerialises_release_metadata_from_a_scrubbed_v2_journal() {
+    let dir = test_dir("krnl-export-v2-releases-");
+    let s3 = mock_s3();
+    let app = workspace(&dir.path().join("source.db"), &s3, true);
+    let links = json!([
+        {"productId": "release", "origin": "https://changes.example.test", "repo": "fixture/releases"},
+        {"productId": "another", "origin": "https://changes.example.test/second"}
+    ]);
+    let mut legacy = links.clone();
+    legacy[0]["credential"] = json!("synthetic-release-credential");
+    legacy[1]["tokenId"] = json!("synthetic-release-token-id");
+    let project = app
+        .store
+        .write(|w| {
+            let fields = crate::functions::fields;
+            w.enable_sync_capture_v2([3; 32])?;
+            let owner = w.insert(Table::Users, fields(json!({"name": "Owner", "tokenIdentifier": "local|owner"})))?;
+            krnl_store::sign_in::bind(w, "local|owner", &owner, krnl_store::sign_in::Via::Ensure)?;
+            let workspace = w.insert(Table::Workspaces, fields(json!({"name": "Fixture", "createdBy": owner})))?;
+            w.insert(
+                Table::Members,
+                fields(json!({"userId": owner, "workspaceId": workspace, "role": "owner", "kind": "human"})),
+            )?;
+            w.insert(
+                Table::Projects,
+                fields(json!({"workspaceId": workspace, "name": "Fixture", "whatChanged": legacy})),
+            )
+        })
+        .unwrap();
+    let unlock = [22; 32];
+    let archive = create_test_portable_archive(app, dir.path(), &s3, unlock).await;
+    let restored = dir.path().join("restored.db");
+    snapshot::import(
+        &archive,
+        &restored,
+        &KEY,
+        snapshot::ImportOptions {
+            snapshot_key: Some(&unlock),
+            rebind: Some("auto:local".parse().unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let store = Store::open(&restored, &KEY).unwrap();
+    store
+        .write(|w| {
+            assert_eq!(w.get(Table::Projects, &project)?.unwrap()["whatChanged"], links);
+            // Force the imported project to be rebuilt from the same eligible operations.
+            w.conn().execute("delete from projects where id = ?1", [&project])?;
+            assert!(w.rematerialize_if_journaled_v2(Table::Projects, &project)?);
+            assert_eq!(w.get(Table::Projects, &project)?.unwrap()["whatChanged"], links);
+            for sql in [
+                "select doc from projects where id = ?1",
+                "select group_concat(cast(op_id as text)) from sync_journal_v2 where id = ?1",
+                "select group_concat(mutation) from sync_outbox_rows_v2 where id = ?1",
+            ] {
+                let text: String = w.conn().query_row(sql, [&project], |row| row.get(0))?;
+                for secret in ["credential", "tokenId", "synthetic-release-credential", "synthetic-release-token-id"] {
+                    assert!(!text.contains(secret), "{sql} retained a release credential");
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
 }
