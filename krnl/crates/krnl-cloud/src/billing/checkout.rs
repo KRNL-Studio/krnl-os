@@ -9,12 +9,16 @@ use krnl_store::rusqlite::{params, Connection, OptionalExtension, Row, Transacti
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{dodo::CheckoutCreation, queue, Billing, DAY};
+use super::{
+    dodo::{CheckoutCreation, CheckoutPaymentBatch},
+    queue, Billing, DAY,
+};
 use crate::db::Plan;
 use crate::policy::{SOLO_MONTHLY_USD_CENTS, TEAM_MONTHLY_USD_CENTS_PER_SEAT, TRIAL_DAYS};
 use crate::{db_result, now, page, session_digest, Dashboard, HttpResult};
 
 pub(super) const SESSION_TTL: i64 = DAY;
+pub(super) const CLOCK_SKEW: i64 = 60;
 const CREATE_WINDOW: i64 = 60;
 
 #[derive(Clone)]
@@ -31,6 +35,7 @@ pub(super) struct Attempt {
     pub verified_email: Option<String>,
     pub created_at: i64,
     pub create_until: i64,
+    pub payment_scan_page: u64,
     pub session: Option<String>,
     pub url: Option<String>,
     pub state: String,
@@ -40,11 +45,46 @@ impl Attempt {
     pub fn metadata(&self) -> super::dodo::Metadata {
         super::dodo::Metadata { workspace_id: Some(self.workspace.clone()), checkout_attempt_id: Some(self.id.clone()) }
     }
+
+    pub fn payment_scan_end(&self) -> i64 {
+        // The last possible session can live for a full TTL after the create window.
+        self.create_until.max(self.created_at) + SESSION_TTL + CLOCK_SKEW
+    }
+
+    pub async fn scan_payments(&self, billing: &Billing) -> Result<CheckoutPaymentBatch> {
+        let page = billing
+            .provider
+            .find_checkout_payments(
+                self.created_at - CLOCK_SKEW,
+                self.payment_scan_end(),
+                self.customer.as_deref(),
+                &self.metadata(),
+                self.payment_scan_page,
+            )
+            .await?;
+        anyhow::ensure!(
+            page.payments
+                .iter()
+                .all(|payment| self.customer.as_ref().is_none_or(|id| id == &payment.customer.customer_id)),
+            "Dodo payment has a different customer binding"
+        );
+        Ok(page)
+    }
+
+    pub fn advance_payment_scan(&self, conn: &Connection, next_page: u64) -> Result<()> {
+        conn.execute(
+            "UPDATE checkout_attempts SET payment_scan_page = ?2
+             WHERE id = ?1 AND state = 'open' AND session_id IS NULL AND payment_scan_page = ?3",
+            params![self.id, next_page, self.payment_scan_page],
+        )?;
+        Ok(())
+    }
 }
 
 const ATTEMPT_COLUMNS: &str = "
     SELECT id, workspace_id, owner_id, generation, product_id, quantity, amount,
-           trial_days, expected_customer, created_at, session_id, checkout_url, state, verified_email, create_until
+           trial_days, expected_customer, created_at, session_id, checkout_url, state, verified_email, create_until,
+           payment_scan_page
       FROM checkout_attempts WHERE environment = ?1";
 
 fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
@@ -64,6 +104,7 @@ fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
         state: row.get(12)?,
         verified_email: row.get(13)?,
         create_until: row.get(14)?,
+        payment_scan_page: row.get(15)?,
     })
 }
 
@@ -218,6 +259,7 @@ fn start(
         verified_email: Some(email),
         created_at: clock,
         create_until: clock + CREATE_WINDOW,
+        payment_scan_page: 0,
         session: None,
         url: None,
         state: "open".into(),

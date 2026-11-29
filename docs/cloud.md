@@ -212,7 +212,10 @@ fresh WorkOS authentication. A confirmed request returns HTTP 202 and closes acc
 `recovery_deadline` is the time removal started. A repeat request after completion returns
 HTTP 200 with `physical_expiry_at`. At the end of 30-day retention, the worker starts the same
 deletion process for suspended workspaces after billing reconciliation confirms that access has
-expired. A provider outage defers retention deletion.
+expired. A processing renewal defers deletion for its workspace. If it settles without
+extending access, retention deletion can proceed even if the subscription is still on hold
+or paused. A missing checkout reply defers removal until the checkout expires and the worker
+checks for matching subscriptions and payments. A provider outage defers retention deletion.
 
 The control database records each completed deletion step and retries from the journal. The
 worker verifies future billing is cancelled, closes routing, clears pending handoffs, and

@@ -208,7 +208,7 @@ pub(crate) async fn tick(
         .await?;
         return Ok(true);
     }
-    let result = tokio::time::timeout(WORK_TIMEOUT, reconcile::fetch(db, billing, &job)).await;
+    let result = tokio::time::timeout(WORK_TIMEOUT, reconcile::fetch(db, billing, &job, clock())).await;
     let gateway = gateway.clone();
     db.run(move |conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

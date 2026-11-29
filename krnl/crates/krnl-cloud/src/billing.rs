@@ -121,10 +121,16 @@ impl Billing {
         targets
     }
 
-    pub(crate) async fn cancel_workspace(&self, db: &crate::db::ControlDb, workspace: &str, now: i64) -> Result<()> {
+    pub(crate) async fn cancel_workspace(
+        &self,
+        db: &crate::db::ControlDb,
+        job: &queue::Job,
+        clock: impl Fn() -> i64 + Copy + Send + Sync + 'static,
+    ) -> Result<bool> {
         use krnl_store::rusqlite::params;
         let env = self.environment;
-        let workspace = workspace.to_owned();
+        let now = clock();
+        let workspace = job.reference.clone();
         let id = workspace.clone();
         let (mut ids, attempt) = db
             .run(move |conn| {
@@ -136,10 +142,11 @@ impl Billing {
             })
             .await?;
         let mut checkout_resolved = attempt.is_none();
+        let mut next_page = None;
         if let Some(attempt) = &attempt {
             let matches = self
                 .provider
-                .find_subscriptions(attempt.created_at - 60, &attempt.product, &attempt.metadata())
+                .find_subscriptions(attempt.created_at - checkout::CLOCK_SKEW, &attempt.product, &attempt.metadata())
                 .await?;
             let discovered: Vec<_> = matches
                 .into_iter()
@@ -171,26 +178,20 @@ impl Billing {
                         expired && matches!(checkout.payment_status.as_deref(), None | Some("failed" | "cancelled"))
                     }
                 }
-            } else {
-                // Dodo can only retrieve a checkout by ID. Discover its effects by
-                // exact attempt metadata and let any unseen session expire.
-                let payments = self
-                    .provider
-                    .find_checkout_payments(attempt.created_at - 60, attempt.customer.as_deref(), &attempt.metadata())
-                    .await?;
+            } else if now >= attempt.payment_scan_end() {
+                let page = attempt.scan_payments(self).await?;
+                next_page = page.next_page;
                 let mut settled = true;
-                for payment in payments {
-                    ensure!(
-                        attempt.customer.as_ref().is_none_or(|id| id == &payment.customer.customer_id),
-                        "Dodo payment has a different customer binding"
-                    );
+                for payment in page.payments {
                     if let Some(subscription) = payment.subscription_id {
                         ids.push(subscription);
                     } else {
-                        settled &= matches!(payment.status.as_deref(), Some("failed" | "cancelled"));
+                        settled &= payment.failed_without_subscription();
                     }
                 }
-                settled && attempt.create_until.max(attempt.created_at) + CHECKOUT_TTL <= now
+                settled
+            } else {
+                false
             };
             ids.extend(discovered);
         }
@@ -202,21 +203,35 @@ impl Billing {
             confirmed.push((id, status));
         }
         ensure!(checkout_resolved, "workspace checkout is still settling");
+        let job_id = job.id;
+        let token = job.token.clone();
         db.run(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !queue::lease_held(&tx, job_id, &token, clock())? {
+                return Ok(false);
+            }
             for (id, status) in confirmed {
                 tx.execute(
                     "UPDATE subscriptions SET state = ?3 WHERE environment = ?1 AND subscription_id = ?2",
                     params![env, id, status],
                 )?;
             }
-            tx.execute(
-                "UPDATE checkout_attempts SET state = 'closed', checkout_url = NULL WHERE workspace_id = ?1 AND state = 'open'",
-                [workspace],
-            )?;
+            if let Some(attempt) = attempt {
+                if let Some(next_page) = next_page {
+                    attempt.advance_payment_scan(&tx, next_page)?;
+                } else if tx.execute(
+                    "UPDATE checkout_attempts SET state = 'closed', checkout_url = NULL
+                     WHERE id = ?1 AND state = 'open' AND session_id IS ?2",
+                    params![attempt.id, attempt.session],
+                )? == 0
+                {
+                    return Ok(false);
+                }
+            }
             tx.commit()?;
-            Ok(())
-        }).await
+            Ok(next_page.is_none())
+        })
+        .await
     }
 
     async fn cancel_subscription(&self, workspace: &str, id: &str) -> Result<&'static str> {

@@ -157,6 +157,17 @@ pub(super) struct CheckoutPayment {
     pub metadata: Metadata,
 }
 
+impl CheckoutPayment {
+    pub fn failed_without_subscription(&self) -> bool {
+        self.subscription_id.is_none() && matches!(self.status.as_deref(), Some("failed" | "cancelled"))
+    }
+}
+
+pub(super) struct CheckoutPaymentBatch {
+    pub payments: Vec<CheckoutPayment>,
+    pub next_page: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Refund {
     pub refund_id: String,
@@ -178,9 +189,11 @@ pub(super) trait Dodo: Send + Sync {
     async fn find_checkout_payments(
         &self,
         since: i64,
+        until: i64,
         customer: Option<&str>,
         metadata: &Metadata,
-    ) -> Result<Vec<CheckoutPayment>>;
+        first_page: u64,
+    ) -> Result<CheckoutPaymentBatch>;
     async fn payment(&self, id: &str) -> Result<Payment>;
     async fn refund(&self, id: &str) -> Result<Refund>;
     async fn portal(&self, customer: &str, return_url: &Url) -> Result<String>;
@@ -195,6 +208,13 @@ pub(super) struct HttpDodo {
     client: Client,
     base: Url,
     key: Zeroizing<String>,
+}
+
+const PAGE_SIZE: usize = 100;
+
+#[derive(Deserialize)]
+struct Page<T> {
+    items: Vec<T>,
 }
 
 impl HttpDodo {
@@ -223,23 +243,23 @@ impl HttpDodo {
         response.json().await.map_err(|_| anyhow::anyhow!("invalid Dodo response"))
     }
 
+    async fn page<T: DeserializeOwned>(&self, path: &str, filters: &[(&str, &str)], page: u64) -> Result<Vec<T>> {
+        let response: Page<T> = self
+            .send(
+                self.request(Method::GET, &[path])?
+                    .query(filters)
+                    .query(&[("page_size", PAGE_SIZE as u64), ("page_number", page)]),
+            )
+            .await?;
+        Ok(response.items)
+    }
+
     async fn list<T: DeserializeOwned>(&self, path: &str, filters: &[(&str, &str)]) -> Result<Vec<T>> {
-        #[derive(Deserialize)]
-        struct Page<T> {
-            items: Vec<T>,
-        }
-        const PAGE_SIZE: usize = 100;
         let mut items = Vec::new();
         for page in 0..20 {
-            let response: Page<T> = self
-                .send(
-                    self.request(Method::GET, &[path])?
-                        .query(filters)
-                        .query(&[("page_size", PAGE_SIZE), ("page_number", page)]),
-                )
-                .await?;
-            let has_more = response.items.len() >= PAGE_SIZE;
-            items.extend(response.items);
+            let page = self.page(path, filters, page).await?;
+            let has_more = page.len() >= PAGE_SIZE;
+            items.extend(page);
             if !has_more {
                 return Ok(items);
             }
@@ -326,17 +346,29 @@ impl Dodo for HttpDodo {
     async fn find_checkout_payments(
         &self,
         since: i64,
+        until: i64,
         customer: Option<&str>,
         metadata: &Metadata,
-    ) -> Result<Vec<CheckoutPayment>> {
+        first_page: u64,
+    ) -> Result<CheckoutPaymentBatch> {
+        // Four requests leave room for subscription verification within the worker timeout.
+        const SCAN_PAGES: u64 = 4;
         let since = Timestamp::from_second(since).context("invalid checkout creation time")?.to_string();
-        let mut filters = vec![("created_at_gte", since.as_str())];
+        let until = Timestamp::from_second(until).context("invalid checkout expiry time")?.to_string();
+        let mut filters = vec![("created_at_gte", since.as_str()), ("created_at_lte", until.as_str())];
         if let Some(customer) = customer {
             filters.push(("customer_id", customer));
         }
-        let mut items: Vec<CheckoutPayment> = self.list("payments", &filters).await?;
-        items.retain(|item| &item.metadata == metadata);
-        Ok(items)
+        let mut payments = Vec::new();
+        for page in first_page..first_page + SCAN_PAGES {
+            let items: Vec<CheckoutPayment> = self.page("payments", &filters, page).await?;
+            let has_more = items.len() >= PAGE_SIZE;
+            payments.extend(items.into_iter().filter(|item| &item.metadata == metadata));
+            if !has_more {
+                return Ok(CheckoutPaymentBatch { payments, next_page: None });
+            }
+        }
+        Ok(CheckoutPaymentBatch { payments, next_page: Some(first_page + SCAN_PAGES) })
     }
 
     async fn payment(&self, id: &str) -> Result<Payment> {

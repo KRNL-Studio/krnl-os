@@ -237,9 +237,9 @@ pub(crate) async fn run_step(
     let Some((step, column)) = next else { return Ok(()) };
     let result = tokio::time::timeout(queue::WORK_TIMEOUT, async {
         match step {
-            Step::Billing => billing.cancel_workspace(db, &job.reference, clock()).await.map(|()| false),
-            Step::Freeze | Step::Complete => Ok(false),
-            _ => worker.remove_workspace_resource(&lease, step).await.map_err(anyhow::Error::from),
+            Step::Billing => billing.cancel_workspace(db, &job, clock).await.map(|complete| complete.then_some(false)),
+            Step::Freeze | Step::Complete => Ok(Some(false)),
+            _ => worker.remove_workspace_resource(&lease, step).await.map(Some).map_err(anyhow::Error::from),
         }
     })
     .await;
@@ -249,7 +249,8 @@ pub(crate) async fn run_step(
         if !lease.held(&tx, now)? { return Ok(()) }
         let id = &job.reference;
         match result {
-            Ok(Ok(escrow_tombstoned)) => {
+            Ok(Ok(None)) => queue::reschedule(&tx, &job, now, 0)?,
+            Ok(Ok(Some(escrow_tombstoned))) => {
                 tx.execute(
                     &format!("UPDATE deletion_journal SET {column} = ?2 WHERE workspace_id = ?1"),
                     params![id, now],

@@ -109,16 +109,30 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
                     && item["created_at"].as_str().unwrap().parse::<Timestamp>().unwrap() >= after
             }).collect::<Vec<_>>() }))
         }
-        (Method::GET, ["payments"]) => Some(json!({
-            "items": state.payments.values().filter(|item| query.get("subscription_id").is_none_or(|id| item["subscription_id"] == id.as_ref())
-                && query.get("customer_id").is_none_or(|id| item["customer"]["customer_id"] == id.as_ref())
-                && query.get("created_at_gte").is_none_or(|start| {
-                    item["created_at"].as_str().is_none_or(|at| {
-                        at.parse::<Timestamp>().unwrap() >= start.parse::<Timestamp>().unwrap()
-                    })
+        (Method::GET, ["payments"]) => {
+            let page_size = query["page_size"].parse::<usize>().unwrap();
+            let page_number = query["page_number"].parse::<usize>().unwrap();
+            let created = |item: &Value| item["created_at"].as_str().map(|at| at.parse::<Timestamp>().unwrap());
+            let start = query.get("created_at_gte").map(|date| date.parse::<Timestamp>().unwrap());
+            let end = query.get("created_at_lte").map(|date| date.parse::<Timestamp>().unwrap());
+            let mut items: Vec<_> = state
+                .payments
+                .values()
+                .filter(|item| {
+                    query.get("subscription_id").is_none_or(|id| item["subscription_id"] == id.as_ref())
+                        && query.get("customer_id").is_none_or(|id| item["customer"]["customer_id"] == id.as_ref())
+                        && created(item)
+                            .is_none_or(|at| start.is_none_or(|start| at >= start) && end.is_none_or(|end| at <= end))
+                        && !state.unlisted_payments.iter().any(|id| item["payment_id"] == *id)
                 })
-                && !state.unlisted_payments.iter().any(|id| item["payment_id"] == *id)).collect::<Vec<_>>()
-        })),
+                .collect();
+            items.sort_unstable_by(|a, b| {
+                created(b).cmp(&created(a)).then_with(|| a["payment_id"].as_str().cmp(&b["payment_id"].as_str()))
+            });
+            Some(
+                json!({ "items": items.into_iter().skip(page_number * page_size).take(page_size).collect::<Vec<_>>() }),
+            )
+        }
         (Method::GET, ["customers", id]) => state.customers.get(*id).map(|email| {
             json!({
                 "customer_id": id, "email": email

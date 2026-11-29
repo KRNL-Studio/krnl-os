@@ -2,7 +2,7 @@ use anyhow::Result;
 use krnl_store::rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
-use super::checkout::{self, Attempt, SESSION_TTL};
+use super::checkout::{self, Attempt, CLOCK_SKEW, SESSION_TTL};
 use super::dodo::{Payment, Refund, Status, Subscription};
 use super::queue::{enqueue, Job};
 use super::{valid_id, Billing, Event, DAY};
@@ -15,6 +15,7 @@ pub(super) enum Work {
     Retry,
     Done(&'static str),
     CheckoutOpen(i64),
+    LostCheckoutScanned(Option<u64>),
     CheckoutConflict(String, Vec<String>),
     Subscription(Box<Verification>),
     Refund(Box<(Refund, Payment)>),
@@ -40,7 +41,7 @@ const IGNORED: Work = Work::Done("ignored");
 const RENEWAL_POLL: i64 = 15 * 60;
 const RENEWAL_WINDOW: i64 = 2 * 60 * 60;
 
-pub(super) async fn fetch(db: &ControlDb, billing: &Billing, job: &Job) -> Result<Work> {
+pub(super) async fn fetch(db: &ControlDb, billing: &Billing, job: &Job, now: i64) -> Result<Work> {
     let env = billing.environment;
     match job.action.as_str() {
         "checkout" => {
@@ -50,7 +51,7 @@ pub(super) async fn fetch(db: &ControlDb, billing: &Billing, job: &Job) -> Resul
             if job.workspace.as_deref() != Some(&attempt.workspace) || job.generation != Some(attempt.generation) {
                 return Ok(QUARANTINED);
             }
-            recover_checkout(db, billing, attempt).await
+            recover_checkout(db, billing, attempt, now).await
         }
         "subscription" => verify_subscription(db, billing, &job.reference, None, None).await,
         "webhook" => {
@@ -65,20 +66,28 @@ pub(super) async fn fetch(db: &ControlDb, billing: &Billing, job: &Job) -> Resul
                     Ok(serde_json::from_str(&json)?)
                 })
                 .await?;
-            verify_event(db, billing, event).await
+            verify_event(db, billing, job, event).await
         }
         _ => unreachable!("only billing jobs can be leased"),
     }
 }
 
-async fn recover_checkout(db: &ControlDb, billing: &Billing, attempt: Attempt) -> Result<Work> {
+async fn recover_checkout(db: &ControlDb, billing: &Billing, attempt: Attempt, now: i64) -> Result<Work> {
     let provider = &billing.provider;
     let Some(id) = &attempt.session else {
         // There is no documented lookup for an unknown checkout session ID. Once a subscription
         // exists, use the exact metadata and its attributed checkout payment to recover it.
         let matches =
-            provider.find_subscriptions(attempt.created_at - 60, &attempt.product, &attempt.metadata()).await?;
+            provider.find_subscriptions(attempt.created_at - CLOCK_SKEW, &attempt.product, &attempt.metadata()).await?;
         return match matches.as_slice() {
+            [] if now >= attempt.payment_scan_end() => {
+                let page = attempt.scan_payments(billing).await?;
+                if page.payments.iter().all(|payment| payment.failed_without_subscription()) {
+                    Ok(Work::LostCheckoutScanned(page.next_page))
+                } else {
+                    Ok(Work::Retry)
+                }
+            }
             [] => Ok(Work::Retry),
             [matched] => verify_subscription(db, billing, &matched.subscription_id, None, None).await,
             _ => Ok(Work::CheckoutConflict(attempt.id, matches.into_iter().map(|sub| sub.subscription_id).collect())),
@@ -110,7 +119,7 @@ async fn recover_checkout(db: &ControlDb, billing: &Billing, attempt: Attempt) -
     }
 }
 
-async fn verify_event(db: &ControlDb, billing: &Billing, event: Event) -> Result<Work> {
+async fn verify_event(db: &ControlDb, billing: &Billing, job: &Job, event: Event) -> Result<Work> {
     let provider = &billing.provider;
     if matches!(event.kind.as_str(), "refund.succeeded" | "refund.failed") {
         let (Some(refund_id), Some(payment_id)) = (&event.refund, &event.payment) else { return Ok(QUARANTINED) };
@@ -157,7 +166,7 @@ async fn verify_event(db: &ControlDb, billing: &Billing, event: Event) -> Result
     };
     let subscription = event.subscription.clone().or_else(|| payment.as_ref()?.subscription_id.clone());
     let Some(subscription) = subscription else { return Ok(QUARANTINED) };
-    verify_subscription(db, billing, &subscription, payment, Some(event)).await
+    verify_subscription(db, billing, &subscription, payment, Some((event, job))).await
 }
 
 async fn verify_subscription(
@@ -165,7 +174,7 @@ async fn verify_subscription(
     billing: &Billing,
     id: &str,
     payment: Option<Payment>,
-    event: Option<Event>,
+    event: Option<(Event, &Job)>,
 ) -> Result<Work> {
     if !valid_id(id) {
         return Ok(QUARANTINED);
@@ -177,7 +186,7 @@ async fn verify_subscription(
     if sub.reference.subscription_id != id
         || !valid_id(customer)
         || payment.as_ref().is_some_and(|p| !p.belongs_to(&sub))
-        || event.as_ref().is_some_and(|event| {
+        || event.as_ref().is_some_and(|(event, _)| {
             event.customer.as_ref().is_some_and(|id| id != customer)
                 || event.product.as_ref().is_some_and(|id| id != &sub.product_id)
                 || event.quantity.is_some_and(|qty| qty != sub.quantity)
@@ -198,13 +207,22 @@ async fn verify_subscription(
         || sub.payment_frequency_count != 1
         || sub.payment_frequency_interval != "Month"
         || (sub.trial_period_days != 0 && sub.trial_period_days != attempt.trial_days)
-        || sub.created_at.as_second() < attempt.created_at - 60
+        || sub.created_at.as_second() < attempt.created_at - CLOCK_SKEW
     {
         return Ok(QUARANTINED);
     }
     let workspace_id = attempt.workspace.clone();
+    let webhook = event.as_ref().map(|(_, job)| (job.id, job.token.clone()));
     let deleting = db
         .run(move |conn| {
+            if let Some((id, token)) = webhook {
+                // Once verified, a retry only holds retention for this workspace.
+                conn.execute(
+                    "UPDATE jobs SET workspace_id = ?2, generation = (SELECT generation FROM workspaces WHERE id = ?2)
+                     WHERE id = ?1 AND lease_token = ?3",
+                    params![id, workspace_id, token],
+                )?;
+            }
             Ok(conn.query_row(
                 "SELECT access_state IN ('deleting', 'deleted') FROM workspaces WHERE id = ?1",
                 [&workspace_id],
@@ -220,7 +238,7 @@ async fn verify_subscription(
     }
     if attempt.session.is_none() && attempt.state == "open" && event.is_some() {
         let matches =
-            provider.find_subscriptions(attempt.created_at - 60, &attempt.product, &attempt.metadata()).await?;
+            provider.find_subscriptions(attempt.created_at - CLOCK_SKEW, &attempt.product, &attempt.metadata()).await?;
         match matches.as_slice() {
             [] => return Ok(Work::Retry),
             [matched] if matched.subscription_id == id => (),
@@ -239,7 +257,12 @@ async fn verify_subscription(
         payments.retain(|listed| listed.payment_id != payment.payment_id);
         payments.push(payment);
     }
-    Ok(Work::Subscription(Box::new(Verification { attempt, subscription: sub, payments, event })))
+    Ok(Work::Subscription(Box::new(Verification {
+        attempt,
+        subscription: sub,
+        payments,
+        event: event.map(|(event, _)| event),
+    })))
 }
 
 fn metadata_agrees(event: &super::Metadata, verified: &super::Metadata) -> bool {
@@ -266,6 +289,21 @@ pub(super) fn apply(
             };
             close_attempt(conn, &attempt)?;
             Outcome::Done("expired")
+        }
+        Work::LostCheckoutScanned(next_page) => {
+            let Some(attempt) = checkout::attempt(conn, env, &job.reference)?.filter(|attempt| attempt.state == "open")
+            else {
+                return Ok(Outcome::Done("ignored"));
+            };
+            if attempt.session.is_some() {
+                Outcome::At(now)
+            } else if let Some(next_page) = next_page {
+                attempt.advance_payment_scan(conn, next_page)?;
+                Outcome::At(now)
+            } else {
+                close_attempt(conn, &attempt)?;
+                Outcome::Done("expired")
+            }
         }
         Work::CheckoutConflict(attempt, subscriptions) => {
             for id in subscriptions.iter().filter(|id| valid_id(id)).map(String::as_str).chain([attempt.as_str()]) {
@@ -643,6 +681,10 @@ fn apply_subscription(
     )?;
     let qualifies =
         access.until.is_some_and(|end| end > now) && (workspace.slug.is_some() || workspace.reservation.is_some());
+    let retention_verified = billing_settled
+        && !qualifies
+        && (sub.status.is_terminal()
+            || (matches!(sub.status, Status::OnHold | Status::Paused) && due.is_none_or(|end| end <= now)));
     let managed = lifecycle::managed(conn, &attempt.workspace)?;
     let desired = if !qualifies {
         "suspended"
@@ -679,7 +721,7 @@ fn apply_subscription(
             i64::from(SUSPENDED_DATA_RETENTION_DAYS) * DAY,
             managed,
             now,
-            billing_settled && sub.status.is_terminal()
+            retention_verified
         ],
     )?;
     let generation = if desired == "suspended" && workspace.access != "suspended" {
@@ -731,11 +773,8 @@ fn apply_subscription(
     }
     let next = access.until.filter(|&end| end > now).map_or(next, |end| end.min(next));
     if job.action == "subscription" {
-        if !qualifies
-            && !sub.status.is_terminal()
-            && workspace.retention_deadline.is_some_and(|deadline| deadline <= now)
-        {
-            // A deadline check must back off while the subscription can still renew.
+        if !qualifies && !retention_verified && workspace.retention_deadline.is_some_and(|deadline| deadline <= now) {
+            // A deadline check backs off while billing remains unresolved.
             return Ok(Outcome::Retry);
         }
         return Ok(Outcome::At(next));
