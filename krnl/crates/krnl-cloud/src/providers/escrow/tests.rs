@@ -38,6 +38,7 @@ struct Objects {
     fail_after_put: bool,
     corrupt_on_put: bool,
     lock_on_conflict: bool,
+    locked_key: Option<String>,
     puts: usize,
 }
 
@@ -61,6 +62,15 @@ impl Store {
             )
                 .into_response(),
         }
+    }
+
+    async fn delete(State(store): State<Self>, Path(key): Path<String>) -> Response {
+        let mut objects = store.objects.lock().unwrap();
+        if objects.locked_key.as_deref() == Some(key.as_str()) {
+            return (StatusCode::CONFLICT, "<Error><Code>ObjectLockedByBucketPolicy</Code></Error>").into_response();
+        }
+        objects.records.remove(&key);
+        StatusCode::NO_CONTENT.into_response()
     }
 
     async fn put(State(store): State<Self>, Path(key): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
@@ -107,7 +117,9 @@ impl MockS3 {
     async fn start(race: bool) -> Self {
         let objects = Arc::new(Mutex::new(Objects::default()));
         let state = Store { objects: objects.clone(), race: race.then(|| Arc::new(Barrier::new(2))) };
-        let app = Router::new().route("/test-escrow/{*key}", get(Store::get).put(Store::put)).with_state(state);
+        let app = Router::new()
+            .route("/test-escrow/{*key}", get(Store::get).put(Store::put).delete(Store::delete))
+            .with_state(state);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -372,4 +384,22 @@ fn configuration_rejects_unusable_recovery_points() {
         variables.insert(RECOVERY_KEY, hex::encode(bad));
         assert!(matches!(BucketEscrow::read(|name| variables.get(name).cloned()), Err(Error::Config(RECOVERY_KEY))));
     }
+}
+
+#[tokio::test]
+async fn deletion_keeps_only_locked_records_and_is_replayable() {
+    let s3 = MockS3::start(false).await;
+    let escrow = s3.escrow(WORKER);
+    escrow.load_or_store(WORKSPACE, proposal(11)).await.unwrap();
+    escrow.store(WORKSPACE, &credentials('a')).await.unwrap();
+    s3.objects.lock().unwrap().locked_key = Some(Kind::Keys.object(WORKSPACE));
+    for _ in 0..2 {
+        assert!(escrow.remove(WORKSPACE).await.unwrap());
+        assert!(KeyEscrow::load(&escrow, WORKSPACE).await.unwrap().is_some());
+        assert!(CredentialEscrow::load(&escrow, WORKSPACE).await.unwrap().is_none());
+    }
+    s3.objects.lock().unwrap().locked_key = None;
+    assert!(!escrow.remove(WORKSPACE).await.unwrap());
+    assert!(!escrow.remove(WORKSPACE).await.unwrap());
+    assert!(s3.objects.lock().unwrap().records.is_empty());
 }

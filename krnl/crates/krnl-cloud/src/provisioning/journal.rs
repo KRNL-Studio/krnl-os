@@ -22,7 +22,7 @@ impl Lease {
     pub(crate) fn new(db: ControlDb, job: &Job, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Option<Self> {
         let id = job.workspace.as_deref()?;
         let workspace = Uuid::parse_str(id).ok()?;
-        if id != workspace.to_string() || job.reference != id {
+        if id != workspace.to_string() || (job.action != "export" && job.reference != id) {
             return None;
         }
         Some(Self {
@@ -75,7 +75,7 @@ impl Lease {
             .journal(self.workspace, move |conn, id| {
                 Ok(conn.execute(
                     "UPDATE workspaces SET workos_org_id = ?2
-                 WHERE id = ?1 AND plan = 'team' AND access_state <> 'deleted'
+                 WHERE id = ?1 AND plan = 'team' AND access_state NOT IN ('deleting', 'deleted')
                    AND (workos_org_id IS NULL OR workos_org_id = ?2)
                    AND NOT EXISTS (SELECT 1 FROM workspaces WHERE workos_org_id = ?2 AND id <> ?1)",
                     params![id, org],
@@ -188,6 +188,29 @@ impl CreationJournal for Lease {
                     "UPDATE resource_create_attempts SET rejection = ?3
                      WHERE workspace_id = ?1 AND kind = ?2 AND rejection IS NULL",
                     params![id, column, status],
+                )? == 1
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn clear_pending(&self, workspace: Uuid, resource: Resource) -> Result<()> {
+        let column = column(resource);
+        let now = self.now();
+        let job_id = self.job_id;
+        self.journal(workspace, move |conn, id| {
+            // The deletion generation fences new creates. An older worker can still record a
+            // receipt under its original lease, so wait for that lease to expire.
+            anyhow::ensure!(
+                conn.execute(
+                    "DELETE FROM resource_create_attempts
+                 WHERE workspace_id = ?1 AND kind = ?2 AND rejection IS NULL
+                   AND EXISTS (SELECT 1 FROM deletion_journal WHERE workspace_id = ?1)
+                   AND EXISTS (SELECT 1 FROM jobs WHERE id = ?4 AND action IN ('delete', 'purge'))
+                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = ?1
+                                   AND action = 'provision' AND lease_until > ?3)",
+                    params![id, column, now, job_id],
                 )? == 1
             );
             Ok(())

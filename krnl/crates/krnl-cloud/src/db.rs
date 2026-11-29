@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/010-workos-organisation.sql"),
     include_str!("../migrations/011-lifecycle.sql"),
     include_str!("../migrations/012-removal-started.sql"),
+    include_str!("../migrations/013-export-delete.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
@@ -107,6 +108,7 @@ const WORKSPACE_VIEW: &str = "
            CASE
                WHEN w.access_state = 'pending_checkout' AND w.slug IS NULL AND r.slug IS NULL
                    THEN 'reservation_expired'
+               WHEN w.access_state = 'deleted' AND w.observed_state = 'deleting' THEN 'deleting'
                WHEN w.access_state = 'suspended' AND p.lifecycle_review IS NOT NULL THEN 'needs_attention'
                WHEN w.access_state = 'active' AND w.billing_access_until <= ?1 THEN 'suspended'
                WHEN w.access_state = 'active' AND p.provision_review IS NOT NULL THEN 'needs_attention'
@@ -121,7 +123,8 @@ const WORKSPACE_VIEW: &str = "
              OR w.access_state = 'suspended' AND EXISTS
                  (SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.current = 1
                    AND s.state IN ('cancelled', 'expired', 'failed'))),
-           EXISTS (SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.current = 1)
+           w.access_state NOT IN ('deleting', 'deleted')
+             AND EXISTS (SELECT 1 FROM subscriptions s WHERE s.workspace_id = w.id AND s.current = 1)
       FROM workspaces w
       LEFT JOIN resources p ON p.workspace_id = w.id
       LEFT JOIN slug_reservations r ON r.workspace_id = w.id AND (r.expires_at > ?1 OR EXISTS
@@ -144,7 +147,10 @@ fn workspace_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Workspace> {
 }
 
 #[derive(Clone)]
-pub(crate) struct ControlDb(Arc<Mutex<Connection>>);
+pub(crate) struct ControlDb {
+    connection: Arc<Mutex<Connection>>,
+    pub(crate) export_cipher: Arc<aes_gcm::Aes256Gcm>,
+}
 
 impl ControlDb {
     pub(crate) fn open(path: &Path, key: &[u8; 32]) -> Result<Self> {
@@ -183,11 +189,16 @@ impl ControlDb {
             tx.pragma_update(None, "user_version", index + 1)?;
         }
         tx.commit()?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        use aes_gcm::KeyInit as _;
+        let export_key = zeroize::Zeroizing::new(crate::keyed_hash(key, b"krnl-cloud export unlock/v1"));
+        Ok(Self {
+            connection: Arc::new(Mutex::new(conn)),
+            export_cipher: Arc::new(aes_gcm::Aes256Gcm::new((&*export_key).into())),
+        })
     }
 
     pub(crate) fn with_connection<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut conn = self.0.lock().map_err(|_| anyhow::anyhow!("control database lock failed"))?;
+        let mut conn = self.connection.lock().map_err(|_| anyhow::anyhow!("control database lock failed"))?;
         f(&mut conn)
     }
 
@@ -506,7 +517,8 @@ pub(crate) fn reserve_workspace(
     }
     let taken: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM workspaces WHERE slug = ?1)
-             OR EXISTS (SELECT 1 FROM slug_reservations WHERE slug = ?1)",
+             OR EXISTS (SELECT 1 FROM slug_reservations WHERE slug = ?1)
+             OR EXISTS (SELECT 1 FROM deletion_journal WHERE slug = ?1)",
         [&request.slug],
         |row| row.get(0),
     )?;

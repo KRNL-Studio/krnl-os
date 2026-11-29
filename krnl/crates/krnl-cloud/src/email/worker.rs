@@ -52,7 +52,7 @@ fn claim(conn: &mut Connection, dashboard: &Url, from: &str, now: i64) -> Result
              FROM email_outbox e JOIN workspaces w ON w.id = e.workspace_id
              JOIN accounts a ON a.id = w.owner_id
              WHERE e.state = 'pending' AND e.run_after <= ?1 AND coalesce(e.lease_until, 0) <= ?1
-               AND w.access_state <> 'deleted' AND a.verified_email IS NOT NULL
+               AND w.access_state NOT IN ('deleting', 'deleted') AND a.verified_email IS NOT NULL
              ORDER BY e.run_after, e.id LIMIT 1",
                 [now],
                 |row| {

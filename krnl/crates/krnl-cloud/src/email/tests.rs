@@ -95,7 +95,7 @@ fn db() -> (tempfile::TempDir, ControlDb) {
 fn queue_export(db: &ControlDb) {
     db.with_connection(|conn| {
         let tx = conn.transaction()?;
-        enqueue_export_ready(&tx, "ws", "private-export-reference", NOW)?;
+        enqueue_export_ready(&tx, "ws", "private-export-reference", NOW, NOW + 86_400)?;
         tx.commit()?;
         Ok(())
     })
@@ -349,7 +349,7 @@ fn enqueue_uses_the_callers_transaction() {
     let (_dir, db) = db();
     db.with_connection(|conn| {
         let tx = conn.transaction()?;
-        enqueue_export_ready(&tx, "ws", "export", NOW)?;
+        enqueue_export_ready(&tx, "ws", "export", NOW, NOW + 86_400)?;
         tx.rollback()?;
         assert_eq!(conn.query_row("SELECT count(*) FROM email_outbox", [], |r| r.get::<_, u32>(0))?, 0);
         Ok(())

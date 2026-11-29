@@ -63,6 +63,11 @@ pub trait CreationJournal: Send + Sync {
     /// Atomically replace Pending with a definitive HTTP rejection.
     async fn reject(&self, workspace: Uuid, resource: Resource, status: u16) -> Result<()>;
 
+    /// Clear an unresolved create after fenced removal has verified provider absence.
+    async fn clear_pending(&self, _workspace: Uuid, _resource: Resource) -> Result<()> {
+        Err(Error::Journal)
+    }
+
     /// Replace Pending with an ID proved by the create response, or keep the same ID on replay.
     /// Reject a missing claim or a different recorded ID.
     async fn record(&self, workspace: Uuid, resource: Resource, id: &str) -> Result<()>;
@@ -166,3 +171,25 @@ fn unproved_create(found: bool) -> Error {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Used when constructing a provider client solely to read a recorded object.
+pub(crate) struct NoCreationJournal;
+
+#[async_trait]
+impl CreationJournal for NoCreationJournal {
+    async fn read(&self, _: Uuid, _: Resource) -> Result<Option<Creation>> {
+        Err(Error::Journal)
+    }
+
+    async fn claim(&self, _: Uuid, _: Resource) -> Result<bool> {
+        Err(Error::Journal)
+    }
+
+    async fn reject(&self, _: Uuid, _: Resource, _: u16) -> Result<()> {
+        Err(Error::Journal)
+    }
+
+    async fn record(&self, _: Uuid, _: Resource, _: &str) -> Result<()> {
+        Err(Error::Journal)
+    }
+}

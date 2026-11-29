@@ -14,6 +14,8 @@ struct WorkosState {
     org: Option<Value>,
     org_posts: usize,
     org_creates: usize,
+    org_deletes: usize,
+    delay_org_delete: bool,
     org_key: Option<String>,
     expire_org_key: bool,
     membership: Option<Value>,
@@ -39,6 +41,7 @@ impl WorkosDouble {
             escrow: f.escrow.clone(),
             workspace: WORKSPACE,
             workos_org: Some(ORG),
+            export_router: None,
         });
         let state = Arc::new(Mutex::new(WorkosState::default()));
         let router = Router::new().fallback(workos_request).with_state(state.clone());
@@ -92,6 +95,13 @@ async fn workos_request(AxumState(state): AxumState<Arc<Mutex<WorkosState>>>, re
                 Some(org) => Json(org.clone()).into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             }
+        }
+        (&Method::DELETE, path) if path == format!("/organizations/{ORG}") => {
+            state.org_deletes += 1;
+            if !state.delay_org_delete {
+                state.org = None;
+            }
+            StatusCode::NO_CONTENT.into_response()
         }
         (&Method::GET, "/user_management/organization_memberships") => {
             let query: std::collections::HashMap<_, _> =
@@ -346,4 +356,37 @@ fn migration_requeues_previously_blocked_teams_and_protects_the_binding() {
         Ok(())
     })
     .unwrap();
+}
+
+#[tokio::test]
+async fn deletion_verifies_the_workos_organisation_binding_and_waits_for_absence() {
+    let mut f = Fixture::new(Escrow::default(), false);
+    let workos = WorkosDouble::start(&mut f).await;
+    assert!(f.tick().await);
+    assert_eq!(f.text("SELECT workos_org_id FROM workspaces").as_deref(), Some(ORG));
+    workos.state.lock().unwrap().org.as_mut().unwrap()["external_id"] = json!(Uuid::nil());
+    expire_for_removal(&f);
+    finish_removal(&f).await;
+    assert_eq!(workos.state.lock().unwrap().org_deletes, 0);
+    assert_eq!(f.text("SELECT workos_org_id FROM workspaces").as_deref(), Some(ORG));
+    assert!(f.text("SELECT CAST(workos_deleted_at AS TEXT) FROM deletion_journal").is_none());
+
+    {
+        let mut state = workos.state.lock().unwrap();
+        state.org.as_mut().unwrap()["external_id"] = json!(WORKSPACE);
+        state.delay_org_delete = true;
+    }
+    f.now += 15;
+    finish_removal(&f).await;
+    assert_eq!(workos.state.lock().unwrap().org_deletes, 1);
+    assert!(f.text("SELECT CAST(completed_at AS TEXT) FROM deletion_journal").is_none());
+    assert_eq!(f.text("SELECT workos_org_id FROM workspaces").as_deref(), Some(ORG));
+
+    workos.state.lock().unwrap().delay_org_delete = false;
+    f.now += 30;
+    finish_removal(&f).await;
+    assert!(workos.state.lock().unwrap().org.is_none());
+    assert!(f.text("SELECT CAST(workos_deleted_at AS TEXT) FROM deletion_journal").is_some());
+    assert!(f.text("SELECT CAST(completed_at AS TEXT) FROM deletion_journal").is_some());
+    assert!(f.text("SELECT workos_org_id FROM workspaces").is_none());
 }

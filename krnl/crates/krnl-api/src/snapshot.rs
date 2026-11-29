@@ -58,6 +58,7 @@ use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
+use krnl_core::sync_types::{Change, Field, Operation};
 use krnl_core::Table;
 use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension, Statement};
 use krnl_store::{open_sqlite, sign_in, DbLock, Store};
@@ -690,14 +691,80 @@ fn fetch_into(
     Ok(size)
 }
 
+fn portable_bytes(conn: &Connection) -> Result<u64> {
+    let pages: u64 = conn.query_row("pragma page_count", [], |row| row.get(0))?;
+    let page_size = conn.query_row("pragma cipher_page_size", [], |row| row.get::<_, String>(0))?.parse::<u64>()?;
+    let mut remote = stored_files(conn)?
+        .into_iter()
+        .filter(|file| file.legacy)
+        .fold(0u64, |total, file| total.saturating_add(file.size));
+    if table_exists(conn, "blobObjects")? {
+        let bytes: u64 = conn.query_row("select coalesce(sum(size), 0) from blobObjects", [], |row| row.get(0))?;
+        remote = remote.saturating_add(bytes);
+    }
+    // Budget for hydrated pages, a rollback journal, the bundle and the encrypted archive.
+    Ok(pages.saturating_mul(page_size).saturating_add(remote).saturating_mul(4))
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+static EXPORT_SCRATCH_RESERVED: AtomicU64 = AtomicU64::new(0);
+const EXPORT_SCRATCH_HEADROOM: u64 = 256 * 1024 * 1024;
+
+pub(crate) struct ScratchReservation<'a> {
+    reserved: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl ScratchReservation<'static> {
+    pub(crate) fn new(dir: &Path, bytes: u64) -> Result<Self> {
+        let mut reservation = Self { reserved: &EXPORT_SCRATCH_RESERVED, bytes: 0 };
+        reservation.grow(bytes, || available_bytes(dir))?;
+        Ok(reservation)
+    }
+}
+
+impl ScratchReservation<'_> {
+    fn grow(&mut self, bytes: u64, free: impl Fn() -> Option<u64>) -> Result<()> {
+        let extra = bytes.saturating_sub(self.bytes);
+        let need = bytes.saturating_add(EXPORT_SCRATCH_HEADROOM);
+        self.reserved
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                let total = active.checked_add(extra)?;
+                (free()?.checked_sub(EXPORT_SCRATCH_HEADROOM)? >= total).then_some(total)
+            })
+            .map_err(|_| anyhow::anyhow!("workspace export needs {need} bytes of scratch space"))?;
+        self.bytes += extra;
+        Ok(())
+    }
+}
+
+impl Drop for ScratchReservation<'_> {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// Bring the bytes `blobObjects` points at, and those of every legacy hosted row (`store: "r2"`, from the
 /// bucket it is bound to), back into the copy's `fileChunks`, each checked against the hash noted for it;
 /// check every stored file the workspace lists has its bytes (`check_inventory`); list every key's size
 /// and SHA-256 in `_snapshotBlobs`; and drop the object store tables, so the copy reaches into no bucket.
-fn self_contained(path: &Path, key: &[u8; 32], blobs: Option<&S3Client>) -> Result<Carried> {
+fn self_contained(
+    path: &Path,
+    key: &[u8; 32],
+    blobs: Option<&S3Client>,
+    reservation: Option<&mut ScratchReservation<'_>>,
+) -> Result<Carried> {
     let mut conn = open_keyed(path, key, read_write())?;
+    conn.execute_batch("pragma secure_delete = on")?;
     let mut carried = Carried::default();
     let tx = conn.transaction()?;
+    let portable = reservation.is_some();
+    if let Some(reservation) = reservation {
+        let need = portable_bytes(&tx)?;
+        if need > reservation.bytes {
+            reservation.grow(need, || available_bytes(&dir_of(path)))?;
+        }
+    }
     if table_exists(&tx, "blobObjects")? {
         let remote: Vec<(String, String, String, i64, String)> = {
             let mut stmt = tx.prepare("select key, bucket, object, size, sha256 from blobObjects order by key")?;
@@ -748,6 +815,9 @@ fn self_contained(path: &Path, key: &[u8; 32], blobs: Option<&S3Client>) -> Resu
          drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
          drop table if exists browserSessions; drop table if exists browserSessionKey;",
     )?;
+    if portable {
+        strip_host_bindings(&tx)?;
+    }
     {
         let mut keys: Vec<(&String, &(u64, [u8; 32]))> = digests.iter().collect();
         keys.sort();
@@ -762,6 +832,221 @@ fn self_contained(path: &Path, key: &[u8; 32], blobs: Option<&S3Client>) -> Resu
     drop(conn);
     single_file(path, key)?;
     Ok(carried)
+}
+
+fn strip_host_bindings(conn: &Connection) -> Result<()> {
+    for table in [
+        Table::DeviceSignIns,
+        Table::McpClients,
+        Table::McpGrants,
+        Table::McpTokens,
+        Table::McpCodes,
+        Table::SiteConnections,
+        Table::WhatsTrueLinks,
+        Table::ApiKeys,
+        Table::Pairings,
+        Table::RoomCodes,
+    ] {
+        conn.execute(&format!("delete from {}", table.name()), [])?;
+        strip_history(conn, table, &[])?;
+        conn.execute("delete from sync_origins_v2 where tbl = ?1", [table.number()])?;
+    }
+    scrub_release_history(conn)?;
+    strip_history(conn, Table::GithubLinks, &["credential", "tokenId", "token", "accessToken"])?;
+    conn.execute_batch(
+        "update githubLinks set doc = json_remove(doc, '$.credential', '$.tokenId', '$.token', '$.accessToken');
+         delete from productCredentials;
+         update productSealingKey set secret = randomblob(32);
+         delete from databaseFormPublications;
+         delete from fileUploadChunks;
+         delete from fileUploads;
+         delete from fileUploadNonces;
+         delete from receipts;
+         delete from meta where key like 'cloud_workspace_%' or key like 'hosted_%';",
+    )?;
+    crate::backup::clear_first_backup_receipts(conn)?;
+    Ok(())
+}
+
+fn scrub_release_value(value: &mut serde_json::Value) -> bool {
+    fn scrub_link(link: &mut serde_json::Value) -> bool {
+        link.as_object_mut().is_some_and(|link| {
+            let credential = link.remove("credential");
+            let token_id = link.remove("tokenId");
+            credential.is_some() || token_id.is_some()
+        })
+    }
+    if let Some(links) = value.as_array_mut() {
+        let mut changed = false;
+        for link in links {
+            changed |= scrub_link(link);
+        }
+        changed
+    } else {
+        scrub_link(value)
+    }
+}
+
+fn scrub_release_change(change: &mut Change) -> bool {
+    match change {
+        Change::Set { field: Field::Column(field), value } if field == "whatChanged" => scrub_release_value(value),
+        _ => false,
+    }
+}
+
+fn scrub_release_history(conn: &Connection) -> Result<()> {
+    use serde_json::Value;
+    let table = Table::Projects.number();
+    let mut projects =
+        conn.prepare("select id, doc from projects where json_type(doc, '$.whatChanged') is not null")?;
+    let mut rows = projects.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut doc: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        if doc.get_mut("whatChanged").is_some_and(scrub_release_value) {
+            conn.execute("update projects set doc = ?2 where id = ?1", (row.get::<_, String>(0)?, doc.to_string()))?;
+        }
+    }
+
+    let mut legacy = conn.prepare(
+        "select seq, value, op_id from legacy_sync_ops
+                                   where tbl = ?1 and field = 'whatChanged' and value is not null",
+    )?;
+    let mut rows = legacy.query([table])?;
+    while let Some(row) = rows.next()? {
+        let mut value: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        if scrub_release_value(&mut value) {
+            let seq: i64 = row.get(0)?;
+            let old: Vec<u8> = row.get(2)?;
+            conn.execute("update ops set value = ?2 where seq = ?1", (seq, value.to_string()))?;
+            conn.execute(
+                "update or ignore legacy_sync_exclusions set op_id = (select op_id from legacy_sync_ops where seq = ?1)
+                 where op_id = ?2",
+                params![seq, old],
+            )?;
+        }
+    }
+    // An exclusion may outlive a pruned row. Its old ID still contains the legacy value.
+    conn.execute(
+        "delete from legacy_sync_exclusions
+         where json_extract(cast(op_id as text), '$[2]') = ?1
+           and json_extract(cast(op_id as text), '$[4]') = 'whatChanged'
+           and op_id not in (select op_id from legacy_sync_ops where tbl = ?1 and field = 'whatChanged')",
+        [table],
+    )?;
+
+    let mut journal = conn.prepare(
+        "select op_id from sync_journal_v2 where tbl = ?1
+         and case when json_valid(cast(op_id as text))
+           then json_extract(cast(op_id as text), '$[6].set.field.column') = 'whatChanged' else 0 end",
+    )?;
+    let identities = journal
+        .query_map([table], |row| row.get::<_, Vec<u8>>(0))?
+        .collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+    let retained = table_exists(conn, "sync_retained_ops_v2")?;
+    let batches = table_exists(conn, "sync_batch_ops_v2")?;
+    conn.execute_batch("pragma defer_foreign_keys = on")?;
+    for old in identities {
+        let (origin, row, mut operation) = Operation::from_id(&old)?;
+        if scrub_release_change(&mut operation.change) {
+            let identity = operation.id(&origin, &row);
+            let new = identity.as_bytes();
+            conn.execute("update or ignore sync_journal_v2 set op_id = ?2 where op_id = ?1", params![old, new])?;
+            for (exists, journal) in [(retained, "sync_retained_ops_v2"), (batches, "sync_batch_ops_v2")] {
+                if exists {
+                    conn.execute(
+                        &format!("update or ignore {journal} set op_id = ?2 where op_id = ?1"),
+                        params![old, new],
+                    )?;
+                    conn.execute(&format!("delete from {journal} where op_id = ?1"), [&old])?;
+                }
+            }
+            conn.execute("delete from sync_journal_v2 where op_id = ?1", [&old])?;
+        }
+    }
+
+    if table_exists(conn, "sync_projection_fields_v2")? {
+        let mut fields = conn.prepare(
+            "select id, shared_value from sync_projection_fields_v2
+                                       where tbl = ?1 and field = 'whatChanged' and shared_value is not null",
+        )?;
+        let mut rows = fields.query([table])?;
+        while let Some(row) = rows.next()? {
+            let mut value: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            if scrub_release_value(&mut value) {
+                conn.execute(
+                    "update sync_projection_fields_v2 set shared_value = ?3 where tbl = ?1 and id = ?2 and field = 'whatChanged'",
+                    params![table, row.get::<_, String>(0)?, value.to_string()],
+                )?;
+            }
+        }
+    }
+    if table_exists(conn, "sync_outbox_rows_v2")? {
+        let has_plan = table_exists(conn, "sync_outbox_plan_v2")?;
+        let mut outbox = conn.prepare("select seq, id, mutation from sync_outbox_rows_v2 where tbl = ?1")?;
+        let mut rows = outbox.query([table])?;
+        while let Some(row) = rows.next()? {
+            let mut captured: krnl_store::CapturedV2Mutation = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+            let mut changed = false;
+            for doc in [captured.before.as_mut(), captured.after.as_mut()].into_iter().flatten() {
+                changed |= doc.get_mut("whatChanged").is_some_and(scrub_release_value);
+            }
+            for operation in &mut captured.mutation.operations {
+                changed |= scrub_release_change(&mut operation.change);
+            }
+            if changed {
+                let seq: i64 = row.get(0)?;
+                conn.execute(
+                    "update sync_outbox_rows_v2 set mutation = ?4 where seq = ?1 and tbl = ?2 and id = ?3",
+                    params![seq, table, row.get::<_, String>(1)?, serde_json::to_string(&captured)?],
+                )?;
+                if has_plan {
+                    conn.execute("delete from sync_outbox_plan_v2 where seq = ?1", [seq])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strip_history(conn: &Connection, table: Table, fields: &[&str]) -> Result<()> {
+    let fields = serde_json::to_string(fields)?;
+    conn.execute(
+        "delete from ops where tbl = ?1
+           and (?2 = '[]' or field in (select value from json_each(?2)))",
+        params![table.number(), fields],
+    )?;
+    // Operation IDs encode the field change. Remove references before deleting those IDs.
+    let ids = "select op_id from sync_journal_v2 where tbl = ?1 and (?2 = '[]' or
+        case when json_valid(cast(op_id as text))
+          then json_extract(cast(op_id as text), '$[6].set.field.column') in (select value from json_each(?2))
+          else 0 end)";
+    for journal in ["sync_retained_ops_v2", "sync_batch_ops_v2", "sync_journal_v2"] {
+        if table_exists(conn, journal)? {
+            conn.execute(&format!("delete from {journal} where op_id in ({ids})"), params![table.number(), fields])?;
+        }
+    }
+    conn.execute(
+        "delete from legacy_sync_exclusions where
+           case when json_valid(cast(op_id as text)) then json_extract(cast(op_id as text), '$[2]') = ?1
+              and (?2 = '[]' or json_extract(cast(op_id as text), '$[4]') in (select value from json_each(?2)))
+           else 0 end",
+        params![table.number(), fields],
+    )?;
+    if table_exists(conn, "sync_projection_fields_v2")? {
+        conn.execute(
+            "delete from sync_projection_fields_v2 where tbl = ?1
+               and (?2 = '[]' or field in (select value from json_each(?2)))",
+            params![table.number(), fields],
+        )?;
+    }
+    if table_exists(conn, "sync_outbox_rows_v2")? {
+        conn.execute(
+            "delete from sync_outbox_rows_v2 where tbl = ?1
+               and (?2 = '[]' or exists (select 1 from json_each(?2) where instr(mutation, value) > 0))",
+            params![table.number(), fields],
+        )?;
+    }
+    Ok(())
 }
 
 fn write_bundle(bundle: &Path, db: &Path, db_info: &SnapshotInfo, carried: &Carried) -> Result<()> {
@@ -804,6 +1089,31 @@ fn publish(staged: &Path, out: &Path, force: bool) -> Result<()> {
 /// Write a self-contained `.krnl` bundle of the database at `db` (opened with `key`) to `out` (the
 /// module's documentation). The core may be serving the database meanwhile.
 pub fn export(db: &Path, key: &[u8; 32], out: &Path, options: ExportOptions) -> Result<SnapshotInfo> {
+    export_bundle(db, key, out, options, None)
+}
+
+pub(crate) fn portable_bundle(
+    db: &Path,
+    key: &[u8; 32],
+    out: &Path,
+    options: ExportOptions,
+) -> Result<(SnapshotInfo, ScratchReservation<'static>)> {
+    let mut conn = open_keyed(db, key, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = conn.transaction()?;
+    let mut reservation = ScratchReservation::new(&dir_of(out), portable_bytes(&tx)?)?;
+    tx.commit()?;
+    drop(conn);
+    let info = export_bundle(db, key, out, options, Some(&mut reservation))?;
+    Ok((info, reservation))
+}
+
+fn export_bundle(
+    db: &Path,
+    key: &[u8; 32],
+    out: &Path,
+    options: ExportOptions,
+    reservation: Option<&mut ScratchReservation<'_>>,
+) -> Result<SnapshotInfo> {
     ensure!(db.is_file(), "there is no database at {}", db.display());
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
@@ -815,7 +1125,7 @@ pub fn export(db: &Path, key: &[u8; 32], out: &Path, options: ExportOptions) -> 
     let staged_bundle = private_file(out, "bundle")?;
     let made = (|| {
         vacuum_into(db, key, &staged_db)?;
-        let carried = self_contained(&staged_db, key, options.blobs)?;
+        let carried = self_contained(&staged_db, key, options.blobs, reservation)?;
         let final_key = options.snapshot_key.unwrap_or(key);
         if final_key != key {
             rekey(&staged_db, key, final_key)?;
@@ -1128,7 +1438,7 @@ fn prepare(
     key: &[u8; 32],
     format: u32,
     pointers: &Pointers,
-    rebind: Option<&Rebind>,
+    rebind: Option<(&Rebind, bool)>,
     defer_backfill: bool,
 ) -> Result<(u64, u64, Option<Rebound>)> {
     let (count, bytes, checks) = {
@@ -1159,7 +1469,7 @@ fn prepare(
         if matches!(pointers, Pointers::None) {
             store.write(|w| crate::backup::clear_first_backup_receipts(w.conn()))?;
         }
-        let rebound = rebind.map(|r| rebind_owner(&store, r)).transpose()?;
+        let rebound = rebind.map(|(r, portable)| rebind_owner_mode(&store, r, portable)).transpose()?;
         drop(store);
         rebound
     };
@@ -1411,15 +1721,19 @@ pub fn import(input: &Path, destination: &Path, key: &[u8; 32], options: ImportO
         installed: Installed,
     }
     let placed = (|| -> Result<Placed> {
-        let (format, _) = stage(input, &staged, options.max_bytes)?;
         let from = options.snapshot_key.unwrap_or(key);
+        let decoded = crate::backup::open_portable_export(input, &staged, from, options.max_bytes)?;
+        let portable = decoded.is_some();
+        let input = decoded.as_ref().map_or(input, |file| file.0.as_path());
+        let (format, _) = stage(input, &staged, options.max_bytes)?;
+        drop(decoded);
         check(&staged, from).context("the snapshot does not open with the key given for it")?;
         if from != key {
             rekey(&staged, from, key)?;
             check(&staged, key)?;
         }
         let (attachments, attachment_bytes, rebound) =
-            prepare(&staged, key, format, &Pointers::None, options.rebind.as_ref(), false)?;
+            prepare(&staged, key, format, &Pointers::None, options.rebind.as_ref().map(|r| (r, portable)), false)?;
         let installed = install(db, &staged, key, has_data)?;
         Ok(Placed { format, attachments, attachment_bytes, rebound, installed })
     })();
@@ -1500,13 +1814,25 @@ pub struct Rebound {
 /// no longer signs anyone in here. Refused when `to` already signs in someone else, or another person's
 /// row already carries it.
 pub fn rebind_owner(store: &Store, rebind: &Rebind) -> Result<Rebound> {
+    rebind_owner_mode(store, rebind, false)
+}
+
+fn rebind_owner_mode(store: &Store, rebind: &Rebind, portable: bool) -> Result<Rebound> {
     let to = if rebind.to == "local" { format!("local|{}", store.device()) } else { rebind.to.clone() };
     store.write(|w| {
-        let bindings: Vec<(String, String, String)> = {
-            let mut stmt = w.conn().prepare(&format!(
-                "select id, doc ->> '$.tokenIdentifier', doc ->> '$.userId' from {} order by created",
-                Table::DeviceSignIns.name()
-            ))?;
+        // Portable exports strip sign-in bindings. On explicit import rebind,
+        // choose from the carried owner rows and create a local binding.
+        let bindings: Vec<(Option<String>, String, String)> = {
+            let sql = if portable {
+                "select null, u.doc ->> '$.tokenIdentifier', u.id from users u
+                 where json_type(u.doc, '$.tokenIdentifier') = 'text'
+                   and exists (select 1 from members m
+                     where m.doc ->> '$.userId' = u.id and m.doc ->> '$.role' = 'owner'
+                       and coalesce(m.doc ->> '$.removed', 0) not in (1, 'true'))"
+            } else {
+                "select id, doc ->> '$.tokenIdentifier', doc ->> '$.userId' from deviceSignIns order by created"
+            };
+            let mut stmt = w.conn().prepare(sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect::<krnl_store::rusqlite::Result<_>>()?
         };
@@ -1547,7 +1873,7 @@ pub fn rebind_owner(store: &Store, rebind: &Rebind) -> Result<Rebound> {
         };
         let (row_id, from_token, user_id) = from;
         let workspaces = owns(&user_id)?;
-        if from_token == to {
+        if row_id.is_some() && from_token == to {
             return Ok(Rebound { from: from_token, to, user_id, workspaces });
         }
         if let Some((_, _, other)) = bindings.iter().find(|(_, t, _)| *t == to) {
@@ -1566,7 +1892,9 @@ pub fn rebind_owner(store: &Store, rebind: &Rebind) -> Result<Rebound> {
             .optional()?;
         ensure!(taken.is_none(), "another person here already carries {to}: nothing was changed");
         ensure!(w.get(Table::Users, &user_id)?.is_some(), "the owner's account is missing from this workspace");
-        w.delete(Table::DeviceSignIns, &row_id)?;
+        if let Some(row_id) = row_id {
+            w.delete(Table::DeviceSignIns, &row_id)?;
+        }
         sign_in::bind(w, &to, &user_id, sign_in::Via::Import)?;
         w.patch(Table::Users, &user_id, crate::functions::fields(json!({ "tokenIdentifier": to })))?;
         Ok(Rebound { from: from_token, to, user_id, workspaces })

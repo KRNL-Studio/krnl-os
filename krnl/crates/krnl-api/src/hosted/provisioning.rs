@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use krnl_core::Table;
@@ -25,6 +25,7 @@ use crate::{backup, json_answer, no_route, App, Identity};
 pub const HOST: &str = "provisioning.krnl.internal";
 pub const IDENTITY_PATH: &str = "/api/admin/workspace-identity";
 pub const BACKUP_PATH: &str = "/api/admin/first-verified-backup";
+pub const EXPORT_PATH: &str = "/api/admin/export";
 pub const FENCE_PATH: &str = super::ADMIN_FENCE;
 pub const FINAL_BACKUP_PATH: &str = "/api/admin/final-verified-backup";
 pub const BOOTSTRAP_PATH: &str = "/api/admin/bootstrap-workspace";
@@ -138,11 +139,12 @@ pub(crate) fn router(app: Arc<App>, public: Router) -> Router {
         .route(IDENTITY_PATH, get(identity))
         .route(BACKUP_PATH, post(first_backup))
         .route(FINAL_BACKUP_PATH, post(final_backup))
+        .route(EXPORT_PATH, post(export))
         .route(BOOTSTRAP_PATH, post(bootstrap_and_backup))
         .route(FENCE_PATH, axum::routing::any(super::admin_fence))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorise))
         .with_state(app)
-        .fallback_service(public.layer(middleware::from_fn(reject_fence_alias)))
+        .fallback_service(public.layer(middleware::from_fn(reject_private_alias)))
 }
 
 async fn authorise(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
@@ -160,11 +162,37 @@ fn private_host(request: &Request) -> bool {
     matches!((hosts.next(), hosts.next()), (Some(host), None) if host == HOST)
 }
 
-async fn reject_fence_alias(request: Request, next: Next) -> Response {
-    if crate::is_api_path_alias(request.uri(), |path| path == FENCE_PATH) {
+async fn reject_private_alias(request: Request, next: Next) -> Response {
+    if crate::is_api_path_alias(request.uri(), |path| matches!(path, FENCE_PATH | EXPORT_PATH)) {
         return no_route();
     }
     next.run(request).await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableRequest {
+    pub export_id: Uuid,
+    pub attempt: Uuid,
+    pub unlock_key_hex: String,
+}
+
+async fn export(State(app): State<Arc<App>>, Json(input): Json<PortableRequest>) -> Response {
+    use zeroize::Zeroizing;
+    let hex = Zeroizing::new(input.unlock_key_hex);
+    let mut key = Zeroizing::new([0; 32]);
+    if hex::decode_to_slice(hex.as_bytes(), key.as_mut()).is_err() {
+        return json_answer(StatusCode::BAD_REQUEST, json!({"error": "invalid_unlock_key"}));
+    }
+    let exported = tokio::task::spawn_blocking(move || {
+        let _work = app.shutdown.blocking_work();
+        backup::live_portable_export(&app, input.export_id, input.attempt, &key)
+    })
+    .await;
+    match exported {
+        Ok(Ok(receipt)) => Json(receipt).into_response(),
+        _ => json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "export_unavailable"})),
+    }
 }
 
 async fn final_backup(State(app): State<Arc<App>>) -> Response {

@@ -65,6 +65,8 @@ nix = { version = "=0.31.3", default-features = false, features = ["time", "fs"]
 test-identities = []
 # In-process AuthKit and JWKS fixtures for krnl-cloud tests.
 workos-testkit = []
+# In-process export fixtures have no separate filesystem.
+export-testkit = []
 
 [dev-dependencies]
 ctor = { version = "1.0.13", default-features = false }

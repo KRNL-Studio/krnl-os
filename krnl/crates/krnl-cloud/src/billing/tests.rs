@@ -21,6 +21,8 @@ use super::DAY;
 use crate::tests::gateway_tests::{echo_upload, open_stream, Server};
 use crate::{dashboard_router, now, Config, Dashboard, SESSION_COOKIE};
 
+mod lifecycle;
+
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";
 const KEY: &str = "synthetic-local-dodo-api-key";
@@ -39,6 +41,7 @@ struct FakeState {
     unlisted_payments: Vec<String>,
     lose_checkout_response: bool,
     unavailable: bool,
+    lookup_timeout: bool,
     pause_payments: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
@@ -57,6 +60,9 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
         }
     }
     let mut state = state.lock().unwrap();
+    if state.lookup_timeout {
+        return StatusCode::GATEWAY_TIMEOUT.into_response();
+    }
     if state.unavailable {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -89,18 +95,60 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
         }
         (Method::GET, ["checkouts", id]) => state.sessions.get(*id).cloned(),
         (Method::GET, ["subscriptions", id]) => state.subscriptions.get(*id).cloned(),
+        (Method::PATCH, ["subscriptions", id]) => {
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"status": "cancelled"}));
+            state.subscriptions.get_mut(*id).unwrap()["status"] = json!("cancelled");
+            return StatusCode::NO_CONTENT.into_response();
+        }
         (Method::GET, ["payments", id]) => state.payments.get(*id).cloned(),
         (Method::GET, ["refunds", id]) => state.refunds.get(*id).cloned(),
         (Method::GET, ["subscriptions"]) => {
+            let page_size = query["page_size"].parse::<usize>().unwrap();
+            let page_number = query["page_number"].parse::<usize>().unwrap();
             let after = query["created_at_gte"].parse::<Timestamp>().unwrap();
-            Some(json!({ "items": state.subscriptions.values().filter(|item| {
-                item["product_id"] == query["product_id"].as_ref()
-                    && item["created_at"].as_str().unwrap().parse::<Timestamp>().unwrap() >= after
-            }).collect::<Vec<_>>() }))
+            let created = |item: &Value| item["created_at"].as_str().unwrap().parse::<Timestamp>().unwrap();
+            let mut items: Vec<_> = state
+                .subscriptions
+                .values()
+                .filter(|item| {
+                    item["product_id"] == query["product_id"].as_ref()
+                        && query.get("customer_id").is_none_or(|id| item["customer"]["customer_id"] == id.as_ref())
+                        && created(item) >= after
+                })
+                .collect();
+            items.sort_unstable_by(|a, b| {
+                created(b)
+                    .cmp(&created(a))
+                    .then_with(|| a["subscription_id"].as_str().cmp(&b["subscription_id"].as_str()))
+            });
+            Some(
+                json!({ "items": items.into_iter().skip(page_number * page_size).take(page_size).collect::<Vec<_>>() }),
+            )
         }
-        (Method::GET, ["payments"]) => Some(json!({
-            "items": state.payments.values().filter(|item| item["subscription_id"] == query["subscription_id"].as_ref() && !state.unlisted_payments.iter().any(|id| item["payment_id"] == *id)).collect::<Vec<_>>()
-        })),
+        (Method::GET, ["payments"]) => {
+            let page_size = query["page_size"].parse::<usize>().unwrap();
+            let page_number = query["page_number"].parse::<usize>().unwrap();
+            let created = |item: &Value| item["created_at"].as_str().map(|at| at.parse::<Timestamp>().unwrap());
+            let start = query.get("created_at_gte").map(|date| date.parse::<Timestamp>().unwrap());
+            let end = query.get("created_at_lte").map(|date| date.parse::<Timestamp>().unwrap());
+            let mut items: Vec<_> = state
+                .payments
+                .values()
+                .filter(|item| {
+                    query.get("subscription_id").is_none_or(|id| item["subscription_id"] == id.as_ref())
+                        && query.get("customer_id").is_none_or(|id| item["customer"]["customer_id"] == id.as_ref())
+                        && created(item)
+                            .is_none_or(|at| start.is_none_or(|start| at >= start) && end.is_none_or(|end| at <= end))
+                        && !state.unlisted_payments.iter().any(|id| item["payment_id"] == *id)
+                })
+                .collect();
+            items.sort_unstable_by(|a, b| {
+                created(b).cmp(&created(a)).then_with(|| a["payment_id"].as_str().cmp(&b["payment_id"].as_str()))
+            });
+            Some(
+                json!({ "items": items.into_iter().skip(page_number * page_size).take(page_size).collect::<Vec<_>>() }),
+            )
+        }
         (Method::GET, ["customers", id]) => state.customers.get(*id).map(|email| {
             json!({
                 "customer_id": id, "email": email
@@ -138,6 +186,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_worker(None).await
+    }
+
+    async fn with_worker(provisioning: Option<Arc<crate::provisioning::Worker>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let fake = Arc::new(Mutex::new(FakeState::default()));
         let router = Router::new().fallback(dodo).with_state(fake.clone());
@@ -161,9 +213,10 @@ impl Fixture {
             ("KRNL_CLOUD_DODO_TEST_SOLO_PRODUCT_ID", "pdt_solo".into()),
             ("KRNL_CLOUD_DODO_TEST_TEAM_PRODUCT_ID", "pdt_team".into()),
         ];
-        let config =
+        let mut config =
             Config::read(|key| config.iter().find(|(name, _)| key == *name).map(|(_, value)| value.clone())).unwrap();
         assert!(config.email_sender.is_none());
+        config.provisioning = provisioning;
         let state = Arc::new(Dashboard::new(config).unwrap());
         let app = dashboard_router(state.clone());
         Self { _dir: dir, _server: server, app, state, fake, since: now() }
@@ -196,6 +249,11 @@ impl Fixture {
 
     fn reserve(&self, owner: &str, plan: &str, quantity: u32) -> String {
         let id = Uuid::new_v4().to_string();
+        self.reserve_with_id(owner, plan, quantity, &id, &format!("fixture-{}", &id[..8]));
+        id
+    }
+
+    fn reserve_with_id(&self, owner: &str, plan: &str, quantity: u32, id: &str, slug: &str) {
         self.conn(|db| {
             db.execute(
                 "INSERT INTO workspaces (id, owner_id, display_name, plan, seats, region, billing_state, access_state,
@@ -206,11 +264,10 @@ impl Fixture {
             .unwrap();
             db.execute(
                 "INSERT INTO slug_reservations (slug, workspace_id, expires_at) VALUES (?1, ?2, ?3)",
-                params![format!("fixture-{}", &id[..8]), id, self.since + 3600],
+                params![slug, id, self.since + 3600],
             )
             .unwrap();
         });
-        id
     }
 
     async fn post(&self, owner: &(String, String), path: &str, origin: &str, fields: &[(&str, &str)]) -> Response {

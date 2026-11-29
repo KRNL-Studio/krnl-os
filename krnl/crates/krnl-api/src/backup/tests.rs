@@ -1382,3 +1382,16 @@ fn restore_for_serving_keeps_legacy_history_pending_until_the_worker_runs() {
     assert!(!store.legacy_history_pending().unwrap());
     assert!(store.read(|r| r.tombstoned(&issue)).unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn hosted_export_rejects_same_filesystem_with_or_without_configured_scratch() {
+    let dir = scratch("same-export-filesystem");
+    let db = dir.path().join("workspace.db");
+    std::fs::File::create(&db).unwrap();
+    for scratch in [None, Some(dir.path().to_owned())] {
+        let error = export_scratch(&db, scratch.clone(), true).unwrap_err();
+        assert!(error.to_string().contains("separate filesystem"));
+        assert!(export_scratch(&db, scratch, false).is_ok());
+    }
+}

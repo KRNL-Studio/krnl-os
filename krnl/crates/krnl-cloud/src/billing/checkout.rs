@@ -9,12 +9,17 @@ use krnl_store::rusqlite::{params, Connection, OptionalExtension, Row, Transacti
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{dodo::CheckoutCreation, queue, Billing, DAY};
+use super::{
+    dodo::{CheckoutCreation, CheckoutPaymentBatch, SubscriptionBatch},
+    queue, Billing, DAY,
+};
 use crate::db::Plan;
 use crate::policy::{SOLO_MONTHLY_USD_CENTS, TEAM_MONTHLY_USD_CENTS_PER_SEAT, TRIAL_DAYS};
 use crate::{db_result, now, page, session_digest, Dashboard, HttpResult};
 
 pub(super) const SESSION_TTL: i64 = DAY;
+pub(super) const CLOCK_SKEW: i64 = 60;
+const CREATE_WINDOW: i64 = 60;
 
 #[derive(Clone)]
 pub(super) struct Attempt {
@@ -29,6 +34,10 @@ pub(super) struct Attempt {
     pub customer: Option<String>,
     pub verified_email: Option<String>,
     pub created_at: i64,
+    pub create_until: i64,
+    pub subscription_scan_page: Option<u64>,
+    pub subscription_scan_match: Option<String>,
+    pub payment_scan_page: u64,
     pub session: Option<String>,
     pub url: Option<String>,
     pub state: String,
@@ -38,11 +47,73 @@ impl Attempt {
     pub fn metadata(&self) -> super::dodo::Metadata {
         super::dodo::Metadata { workspace_id: Some(self.workspace.clone()), checkout_attempt_id: Some(self.id.clone()) }
     }
+
+    pub fn payment_scan_end(&self) -> i64 {
+        // The last possible session can live for a full TTL after the create window.
+        self.create_until.max(self.created_at) + SESSION_TTL + CLOCK_SKEW
+    }
+
+    pub async fn scan_subscriptions(&self, billing: &Billing) -> Result<SubscriptionBatch> {
+        billing
+            .provider
+            .find_subscriptions(
+                self.created_at - CLOCK_SKEW,
+                &self.product,
+                self.customer.as_deref(),
+                &self.metadata(),
+                self.subscription_scan_page.unwrap_or(0),
+            )
+            .await
+    }
+
+    pub fn set_subscription_scan(
+        &self,
+        conn: &Connection,
+        next_page: Option<u64>,
+        matched: Option<&str>,
+    ) -> Result<()> {
+        conn.execute(
+            "UPDATE checkout_attempts SET subscription_scan_page = ?2, subscription_scan_match = ?3
+             WHERE id = ?1 AND state = 'open' AND subscription_scan_page IS ?4",
+            params![self.id, next_page, matched, self.subscription_scan_page],
+        )?;
+        Ok(())
+    }
+
+    pub async fn scan_payments(&self, billing: &Billing) -> Result<CheckoutPaymentBatch> {
+        let page = billing
+            .provider
+            .find_checkout_payments(
+                self.created_at - CLOCK_SKEW,
+                self.payment_scan_end(),
+                self.customer.as_deref(),
+                &self.metadata(),
+                self.payment_scan_page,
+            )
+            .await?;
+        anyhow::ensure!(
+            page.payments
+                .iter()
+                .all(|payment| self.customer.as_ref().is_none_or(|id| id == &payment.customer.customer_id)),
+            "Dodo payment has a different customer binding"
+        );
+        Ok(page)
+    }
+
+    pub fn advance_payment_scan(&self, conn: &Connection, next_page: u64) -> Result<()> {
+        conn.execute(
+            "UPDATE checkout_attempts SET payment_scan_page = ?2
+             WHERE id = ?1 AND state = 'open' AND session_id IS NULL AND payment_scan_page = ?3",
+            params![self.id, next_page, self.payment_scan_page],
+        )?;
+        Ok(())
+    }
 }
 
 const ATTEMPT_COLUMNS: &str = "
     SELECT id, workspace_id, owner_id, generation, product_id, quantity, amount,
-           trial_days, expected_customer, created_at, session_id, checkout_url, state, verified_email
+           trial_days, expected_customer, created_at, session_id, checkout_url, state, verified_email, create_until,
+           payment_scan_page, subscription_scan_page, subscription_scan_match
       FROM checkout_attempts WHERE environment = ?1";
 
 fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
@@ -61,6 +132,10 @@ fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
         url: row.get(11)?,
         state: row.get(12)?,
         verified_email: row.get(13)?,
+        create_until: row.get(14)?,
+        payment_scan_page: row.get(15)?,
+        subscription_scan_page: row.get(16)?,
+        subscription_scan_match: row.get(17)?,
     })
 }
 
@@ -68,7 +143,7 @@ pub(super) fn attempt(conn: &Connection, env: &str, id: &str) -> Result<Option<A
     Ok(conn.query_row(&format!("{ATTEMPT_COLUMNS} AND id = ?2"), params![env, id], attempt_row).optional()?)
 }
 
-fn open_attempt(conn: &Connection, env: &str, workspace: &str) -> Result<Option<Attempt>> {
+pub(super) fn open_attempt(conn: &Connection, env: &str, workspace: &str) -> Result<Option<Attempt>> {
     Ok(conn
         .query_row(
             &format!("{ATTEMPT_COLUMNS} AND workspace_id = ?2 AND state = 'open'"),
@@ -102,7 +177,7 @@ fn offer(conn: &Connection, billing: &Billing, owner: &str, workspace: &str, clo
         .query_row(
             "SELECT plan, seats, generation, access_state,
                     EXISTS (SELECT 1 FROM slug_reservations WHERE workspace_id = w.id AND expires_at > ?3)
-               FROM workspaces w WHERE id = ?1 AND owner_id = ?2 AND access_state <> 'deleted'",
+               FROM workspaces w WHERE id = ?1 AND owner_id = ?2 AND access_state NOT IN ('deleting', 'deleted')",
             params![workspace, owner, clock],
             |row| {
                 Ok((
@@ -214,14 +289,18 @@ fn start(
         customer: offer.customer,
         verified_email: Some(email),
         created_at: clock,
+        create_until: clock + CREATE_WINDOW,
+        subscription_scan_page: Some(0),
+        subscription_scan_match: None,
+        payment_scan_page: 0,
         session: None,
         url: None,
         state: "open".into(),
     };
     tx.execute(
         "INSERT INTO checkout_attempts (id, workspace_id, owner_id, environment, generation, product_id,
-                                        quantity, amount, trial_days, expected_customer, created_at, state, verified_email)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12)",
+                                        quantity, amount, trial_days, expected_customer, created_at, state, verified_email, create_until)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12, ?13)",
         params![
             attempt.id,
             attempt.workspace,
@@ -234,7 +313,8 @@ fn start(
             attempt.trial_days,
             attempt.customer,
             clock,
-            attempt.verified_email
+            attempt.verified_email,
+            attempt.create_until
         ],
     )?;
     if attempt.trial_days != 0 {
@@ -318,9 +398,13 @@ pub(super) async fn submit(
         Start::Resume(url) => return Ok(Redirect::to(billing.provider_link(&url, "checkout")?.as_str())),
         Start::Pending => return Err(StatusCode::CONFLICT),
     };
-    let checkout = billing
-        .provider
-        .create_checkout(super::dodo::CheckoutRequest {
+    let remaining = attempt.create_until - now();
+    if remaining <= 0 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let checkout = tokio::time::timeout(
+        std::time::Duration::from_secs(remaining as u64),
+        billing.provider.create_checkout(super::dodo::CheckoutRequest {
             product: &attempt.product,
             quantity: attempt.quantity,
             trial_days: attempt.trial_days,
@@ -328,8 +412,10 @@ pub(super) async fn submit(
             verified_email: attempt.verified_email.as_deref().ok_or(StatusCode::FORBIDDEN)?,
             metadata: attempt.metadata(),
             return_url: &billing.return_url,
-        })
-        .await;
+        }),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let env = billing.environment;
     let checkout = match checkout {
         Ok(CheckoutCreation::Created(checkout)) => checkout,
@@ -442,7 +528,7 @@ async fn portal_customer(state: &Dashboard, env: &'static str, workspace: String
                JOIN billing_customers c ON c.environment = s.environment AND c.owner_id = w.owner_id
                   AND c.customer_id = s.customer_id
               WHERE s.environment = ?1 AND s.workspace_id = ?2 AND s.current = 1 AND w.owner_id = ?3
-                    AND w.access_state <> 'deleted'",
+                    AND w.access_state NOT IN ('deleting', 'deleted')",
                         params![env, workspace, owner],
                         |row| row.get(0),
                     )

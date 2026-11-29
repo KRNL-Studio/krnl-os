@@ -27,6 +27,15 @@ struct RetainedCore {
 
 #[async_trait::async_trait]
 impl Core for RetainedCore {
+    async fn export(
+        &self,
+        _: &Target<'_>,
+        _: &str,
+        _: krnl_api::hosted::provisioning::PortableRequest,
+    ) -> crate::providers::Result<krnl_api::backup::PortableReceipt> {
+        Err(crate::providers::Error::Uncertain)
+    }
+
     async fn ready(&self, _: &Target<'_>) -> providers::Result<()> {
         self.state.lock().unwrap().calls.push("ready");
         Ok(())

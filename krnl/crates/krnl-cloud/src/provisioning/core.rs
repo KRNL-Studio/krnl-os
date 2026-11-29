@@ -2,8 +2,10 @@ use std::net::SocketAddrV6;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use krnl_api::backup::PortableReceipt;
 use krnl_api::hosted::provisioning::{
-    WorkspaceBootstrap, BOOTSTRAP_PATH, FENCE_PATH, FINAL_BACKUP_PATH, HOST as PRIVATE_HOST, IDENTITY_PATH,
+    PortableRequest, WorkspaceBootstrap, BOOTSTRAP_PATH, EXPORT_PATH, FENCE_PATH, FINAL_BACKUP_PATH,
+    HOST as PRIVATE_HOST, IDENTITY_PATH,
 };
 use reqwest::header::HOST;
 use serde::Deserialize;
@@ -29,6 +31,7 @@ pub(crate) struct VerifiedBackup {
 #[async_trait]
 pub(crate) trait Core: Send + Sync {
     async fn ready(&self, target: &Target<'_>) -> Result<()>;
+    async fn export(&self, target: &Target<'_>, admin_token: &str, input: PortableRequest) -> Result<PortableReceipt>;
     /// The workspace ID persisted by the core on its own volume.
     async fn workspace_id(&self, target: &Target<'_>, admin_token: &str) -> Result<Uuid>;
     async fn set_fence(&self, target: Target<'_>, admin_token: &str, read_only: bool) -> Result<()>;
@@ -94,6 +97,19 @@ fn verified_backup(body: &[u8]) -> Result<VerifiedBackup> {
 
 #[async_trait]
 impl Core for PrivateCore {
+    async fn export(&self, target: &Target<'_>, admin_token: &str, input: PortableRequest) -> Result<PortableReceipt> {
+        let body = bounded_reply(
+            self.0
+                .post(format!("http://{}{EXPORT_PATH}", target.address))
+                .header(HOST, PRIVATE_HOST)
+                .bearer_auth(admin_token)
+                .timeout(crate::lifecycle::export::TIMEOUT)
+                .json(&input),
+        )
+        .await?;
+        serde_json::from_slice(&body).map_err(|_| Error::Uncertain)
+    }
+
     async fn ready(&self, target: &Target<'_>) -> Result<()> {
         let body =
             bounded_reply(self.0.get(format!("http://{}/healthz", target.address)).header(HOST, target.host)).await?;

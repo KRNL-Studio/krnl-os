@@ -110,6 +110,31 @@ impl Client {
         organisation.check(&workspace.to_string(), Some(id))
     }
 
+    pub(crate) async fn delete_organisation(&self, workspace: Uuid, binding: Option<&str>) -> Result<()> {
+        let external = workspace.to_string();
+        let path = ["organizations", "external_id", &external];
+        let response: Result<Organisation> = match binding {
+            Some(id) => self.0.get(&["organizations", id], &[]).await,
+            None => self.0.get(&path, &[]).await,
+        };
+        let organisation = match response {
+            Ok(organisation) => organisation,
+            Err(Error::Http(404)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        organisation.check(&external, binding)?;
+        let path = ["organizations", &organisation.id];
+        match self.0.command(reqwest::Method::DELETE, &path, &[], None).await {
+            Ok(()) | Err(Error::Uncertain) => (),
+            Err(error) => return Err(error),
+        }
+        match self.0.get::<Organisation>(&path, &[]).await {
+            Err(Error::Http(404)) => Ok(()),
+            Ok(_) => Err(Error::Uncertain),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn owner_is_admin(&self, organisation: &str, user: &str) -> Result<bool> {
         let memberships: Memberships = self
             .0

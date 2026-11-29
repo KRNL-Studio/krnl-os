@@ -202,6 +202,25 @@ impl Client {
             .ok_or(Error::OperatorReview("recorded Fly app is missing"))
     }
 
+    async fn removal_app(&self, workspace: Uuid) -> Result<Option<App>> {
+        let app = self.find_app(workspace).await?;
+        if matches!(self.journal.read(workspace, Resource::App).await?, Some(Creation::Pending)) {
+            // Removal holds the fenced deletion lease after provisioning has drained.
+            match &app {
+                Some(app) => self.journal.record(workspace, Resource::App, &app.id).await?,
+                None => self.journal.clear_pending(workspace, Resource::App).await?,
+            }
+        }
+        self.check_record(workspace, Resource::App, app, |app| &app.id).await
+    }
+
+    async fn check_removal_intent(&self, workspace: Uuid, resource: Resource) -> Result<()> {
+        if matches!(self.journal.read(workspace, resource).await?, Some(Creation::Pending)) {
+            return Err(Error::OperatorReview("Fly resource creation is unresolved"));
+        }
+        Ok(())
+    }
+
     async fn check_record<T>(
         &self,
         workspace: Uuid,
@@ -327,6 +346,7 @@ impl Client {
             "metadata": {"krnl_workspace_id": workspace.to_string()},
             "env": {
                 "KRNL_DB": "/data/krnl.db",
+                (krnl_api::backup::EXPORT_SCRATCH_ENV): "/tmp",
                 "KRNL_LISTEN": "0.0.0.0:8080",
                 "KRNL_PUBLIC_ORIGIN": format!("https://{}", settings.host),
                 "KRNL_ALLOWED_HOSTS": settings.host,
@@ -649,13 +669,15 @@ impl Fly for Client {
     }
 
     async fn list_volumes(&self, workspace: Uuid) -> Result<Vec<Volume>> {
-        let app = self.app(workspace).await?;
+        self.check_removal_intent(workspace, Resource::Volume).await?;
+        let Some(app) = self.removal_app(workspace).await? else { return Ok(Vec::new()) };
         let name = volume_name(workspace);
         Ok(self.volumes(&app).await?.into_iter().filter(|volume| volume.name == name).collect())
     }
 
     async fn list_machines(&self, workspace: Uuid) -> Result<Vec<Machine>> {
-        let app = self.app(workspace).await?;
+        self.check_removal_intent(workspace, Resource::Machine).await?;
+        let Some(app) = self.removal_app(workspace).await? else { return Ok(Vec::new()) };
         let id = workspace.to_string();
         Ok(self
             .machines(&app)
@@ -666,8 +688,8 @@ impl Fly for Client {
     }
 
     async fn delete_flycast(&self, workspace: Uuid) -> Result<()> {
-        let Some(app) = self.find_app(workspace).await? else { return Ok(()) };
-        self.check_record(workspace, Resource::App, Some(&app), |app| &app.id).await?;
+        self.check_removal_intent(workspace, Resource::Flycast).await?;
+        let Some(app) = self.removal_app(workspace).await? else { return Ok(()) };
         let Some(ip) = self.find_ip(&app).await? else { return Ok(()) };
         let ip = ip.to_string();
         self.check_record(workspace, Resource::Flycast, Some(&ip), |ip| ip).await?;
@@ -675,18 +697,20 @@ impl Fly for Client {
     }
 
     async fn delete_machine(&self, workspace: Uuid) -> Result<()> {
-        let Some(app) = self.find_app(workspace).await? else { return Ok(()) };
-        self.check_record(workspace, Resource::App, Some(&app), |app| &app.id).await?;
+        self.check_removal_intent(workspace, Resource::Machine).await?;
+        let Some(app) = self.removal_app(workspace).await? else { return Ok(()) };
         if self.machines(&app).await?.is_empty() {
             return Ok(());
         }
         let (machine, _) = self.machine(&app, workspace).await?;
-        self.http.command(Method::DELETE, &["apps", &app.name, "machines", &machine.id], &[], None).await
+        self.http
+            .command(Method::DELETE, &["apps", &app.name, "machines", &machine.id], &[("force", "true")], None)
+            .await
     }
 
     async fn delete_volume(&self, workspace: Uuid) -> Result<()> {
-        let Some(app) = self.find_app(workspace).await? else { return Ok(()) };
-        self.check_record(workspace, Resource::App, Some(&app), |app| &app.id).await?;
+        self.check_removal_intent(workspace, Resource::Volume).await?;
+        let Some(app) = self.removal_app(workspace).await? else { return Ok(()) };
         let Some(volume) = self.find_volume(&app, workspace).await? else { return Ok(()) };
         self.check_record(workspace, Resource::Volume, Some(&volume), |vol| &vol.id).await?;
         if volume.attached_machine_id.is_some() || !self.machines(&app).await?.is_empty() {
@@ -696,8 +720,7 @@ impl Fly for Client {
     }
 
     async fn delete_app(&self, workspace: Uuid) -> Result<()> {
-        let Some(app) = self.find_app(workspace).await? else { return Ok(()) };
-        self.check_record(workspace, Resource::App, Some(&app), |app| &app.id).await?;
+        let Some(app) = self.removal_app(workspace).await? else { return Ok(()) };
         if self.find_ip(&app).await?.is_some()
             || !self.machines(&app).await?.is_empty()
             || !self.volumes(&app).await?.is_empty()
@@ -792,6 +815,12 @@ fn verify_config(machine: &Machine, expected: &Value) -> Result<()> {
     let digest = actual["image"].as_str().and_then(|image| image.rsplit_once('@')).map(|(_, digest)| digest);
     let expected_digest = expected["image"].as_str().and_then(|image| image.rsplit_once('@')).map(|(_, digest)| digest);
 
+    let mut env = expected["env"].clone();
+    if actual["env"].get(krnl_api::backup::EXPORT_SCRATCH_ENV).is_none() {
+        // Older machines use the system temporary directory on the same scratch filesystem.
+        env.as_object_mut().expect("machine template environment").remove(krnl_api::backup::EXPORT_SCRATCH_ENV);
+    }
+
     let mut services = actual["services"].clone();
     if services[0]["autostop"] == false {
         services[0]["autostop"] = json!("off");
@@ -806,7 +835,7 @@ fn verify_config(machine: &Machine, expected: &Value) -> Result<()> {
         && (actual["init"].is_null() || actual["init"].as_object().is_some_and(serde_json::Map::is_empty));
     if digest != expected_digest
         || actual["guest"] != expected["guest"]
-        || actual["env"] != expected["env"]
+        || actual["env"] != env
         || services != expected["services"]
         || !no_overrides
     {

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use krnl_api::storage_s3::{S3Client, S3Config, MULTIPART_THRESHOLD, PART_BYTES};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -119,12 +120,17 @@ pub trait R2: Send + Sync {
     async fn list_tokens(&self, workspace: Uuid) -> Result<Vec<Token>>;
     async fn delete_token(&self, workspace: Uuid) -> Result<()>;
     async fn delete_bucket(&self, workspace: Uuid) -> Result<()>;
+    async fn delete_workspace_bucket(&self, workspace: Uuid) -> Result<()>;
+    async fn clear_workspace(&self, workspace: Uuid, escrow: &dyn CredentialEscrow) -> Result<()>;
+    fn storage(&self, workspace: Uuid, credentials: &Credentials) -> Result<S3Client>;
 }
 
 pub struct Client {
     http: Http,
     journal: Arc<dyn CreationJournal>,
     account: String,
+    #[cfg(test)]
+    pub(super) storage_endpoint: Option<url::Url>,
 }
 
 #[derive(Deserialize)]
@@ -153,12 +159,22 @@ struct PageInfo {
 }
 
 impl Client {
+    async fn revoke_token(&self, id: &str) -> Result<()> {
+        if !hex_id(id) {
+            return Err(Error::OperatorReview("invalid recorded R2 token ID"));
+        }
+        match self.delete(&["accounts", &self.account, "tokens", id]).await {
+            Ok(()) | Err(Error::Uncertain) => self.confirm_token_absent(id).await,
+            Err(error) => Err(error),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn with_test_transport(
         journal: Arc<dyn CreationJournal>,
         transport: Arc<dyn super::http::Transport>,
     ) -> Self {
-        Self { http: Http::with_transport(BASE, transport), journal, account: "a".repeat(32) }
+        Self { http: Http::with_transport(BASE, transport), journal, account: "a".repeat(32), storage_endpoint: None }
     }
 
     pub fn from_env(journal: Arc<dyn CreationJournal>) -> Result<Self> {
@@ -174,7 +190,13 @@ impl Client {
         }
         let token = Zeroizing::new(required(&get, TOKEN_ENV)?);
         let http = Http::new(BASE, token, TOKEN_ENV)?;
-        Ok(move |journal| Self { http: http.clone(), journal, account: account.clone() })
+        Ok(move |journal| Self {
+            http: http.clone(),
+            journal,
+            account: account.clone(),
+            #[cfg(test)]
+            storage_endpoint: None,
+        })
     }
 
     fn bucket_resource(&self, workspace: Uuid) -> String {
@@ -265,6 +287,24 @@ impl Client {
             return Err(Error::OperatorReview("R2 token has an unexpected scope or status"));
         }
         Ok(Some(detail))
+    }
+
+    async fn revoke_pending_token(&self, workspace: Uuid, token: &Token) -> Result<()> {
+        let detail: Result<Envelope<Token>> =
+            self.http.get(&["accounts", &self.account, "tokens", &token.id], &[]).await;
+        let detail = match detail {
+            Ok(detail) => detail.result()?,
+            Err(Error::Http(404)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let scope = self.bucket_resource(workspace);
+        let scoped = detail.policies.as_deref().is_some_and(|policies| {
+            matches!(policies, [policy] if policy.resources.len() == 1 && policy.resources.contains_key(&scope))
+        });
+        if detail.id != token.id || !scoped {
+            return Err(Error::OperatorReview("unrecorded R2 token has an unexpected scope"));
+        }
+        self.revoke_token(&token.id).await
     }
 
     async fn confirm_token_absent(&self, id: &str) -> Result<()> {
@@ -462,16 +502,74 @@ impl R2 for Client {
     async fn delete_token(&self, workspace: Uuid) -> Result<()> {
         let recorded = self.journal.read(workspace, Resource::BucketToken).await?;
         if let Some(id) = recorded_id(recorded.as_ref()) {
-            if !hex_id(id) {
-                return Err(Error::OperatorReview("invalid recorded R2 token ID"));
-            }
-            match self.delete(&["accounts", &self.account, "tokens", id]).await {
-                Ok(()) | Err(Error::Uncertain) => return self.confirm_token_absent(id).await,
-                Err(error) => return Err(error),
-            }
+            self.revoke_token(id).await?;
         }
-        if matches!(recorded, Some(Creation::Pending)) || !self.list_tokens(workspace).await?.is_empty() {
-            return Err(Error::OperatorReview("R2 token creation is unresolved or has an unexpected ID"));
+        let tokens = self.list_tokens(workspace).await?;
+        if matches!(recorded, Some(Creation::Pending)) {
+            for token in tokens {
+                self.revoke_pending_token(workspace, &token).await?;
+            }
+            if !self.list_tokens(workspace).await?.is_empty() {
+                return Err(Error::Uncertain);
+            }
+            self.journal.clear_pending(workspace, Resource::BucketToken).await?;
+        } else if !tokens.is_empty() {
+            return Err(Error::OperatorReview("unexpected R2 token ID"));
+        }
+        Ok(())
+    }
+
+    fn storage(&self, workspace: Uuid, credentials: &Credentials) -> Result<S3Client> {
+        let endpoint = format!("https://{}.r2.cloudflarestorage.com", self.account)
+            .parse()
+            .map_err(|_| Error::Config(ACCOUNT_ENV))?;
+        #[cfg(test)]
+        let endpoint = self.storage_endpoint.clone().unwrap_or(endpoint);
+        Ok(S3Client::new(S3Config {
+            endpoint,
+            bucket: resource_name(workspace),
+            prefix: format!("workspaces/{workspace}"),
+            access_key_id: credentials.access_key_id().to_owned(),
+            secret_access_key: credentials.secret_access_key().to_owned(),
+            region: "auto".into(),
+            multipart_threshold: MULTIPART_THRESHOLD,
+            part_bytes: PART_BYTES,
+            legacy_bucket: None,
+        }))
+    }
+
+    async fn clear_workspace(&self, workspace: Uuid, escrow: &dyn CredentialEscrow) -> Result<()> {
+        let recorded = self.journal.read(workspace, Resource::Bucket).await?;
+        if matches!(recorded, Some(Creation::Pending)) {
+            return Err(Error::OperatorReview("R2 bucket creation is unresolved"));
+        }
+        let Some(bucket) = self.find_bucket(workspace).await? else { return Ok(()) };
+        if recorded_id(recorded.as_ref()) != Some(&bucket.id) {
+            return Err(Error::OperatorReview("unexpected R2 bucket ID"));
+        }
+        let Some(credentials) = escrow.load(workspace).await? else {
+            // The management API will only delete an empty bucket. Revoke the token
+            // first because its receipt can survive a failed write to escrow.
+            self.delete_token(workspace).await?;
+            return self.delete_workspace_bucket(workspace).await;
+        };
+        let mut client = self.storage(workspace, &credentials)?;
+        client.config.prefix.clear();
+        tokio::task::spawn_blocking(move || client.clear(""))
+            .await
+            .map_err(|_| Error::Uncertain)?
+            .map_err(|_| Error::Uncertain)
+    }
+
+    async fn delete_workspace_bucket(&self, workspace: Uuid) -> Result<()> {
+        let Some(bucket) = self.find_bucket(workspace).await? else { return Ok(()) };
+        let recorded = self.journal.read(workspace, Resource::Bucket).await?;
+        if recorded_id(recorded.as_ref()) != Some(&bucket.id) {
+            return Err(Error::OperatorReview("unexpected R2 bucket ID"));
+        }
+        self.delete(&["accounts", &self.account, "r2", "buckets", &bucket.name]).await?;
+        if self.find_bucket(workspace).await?.is_some() {
+            return Err(Error::Uncertain);
         }
         Ok(())
     }

@@ -61,6 +61,24 @@ impl Bucket {
         }
     }
 
+    pub(super) async fn remove(&self, key: &str) -> Result<bool> {
+        if self.get(key).await?.is_none() {
+            return Ok(false);
+        }
+        let response = self.request(Method::DELETE, key, None).await?;
+        let status = response.status();
+        if status == StatusCode::CONFLICT && has_error_code(response, "ObjectLockedByBucketPolicy").await? {
+            return Ok(true);
+        }
+        if !status.is_success() && status != StatusCode::NOT_FOUND {
+            return Err(unexpected(status));
+        }
+        if self.get(key).await?.is_some() {
+            return Err(Error::Uncertain);
+        }
+        Ok(false)
+    }
+
     pub(super) async fn create(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
         let response = self.request(Method::PUT, key, Some(bytes)).await?;
         match response.status() {
