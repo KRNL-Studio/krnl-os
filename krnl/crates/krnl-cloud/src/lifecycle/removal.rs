@@ -133,7 +133,8 @@ fn begin(tx: &Transaction<'_>, env: &str, id: &str, generation: i64, owner: Opti
 
 pub(crate) fn sweep(conn: &mut Connection, env: &str, now: i64) -> Result<Option<String>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Bring forward the first poll at the deadline. Preserve backoff once a lookup fails.
+    // Bring forward a long-horizon poll at the deadline without clobbering backoff or renewal polls.
+    const RENEWAL_POLL_WINDOW: i64 = 15 * 60;
     tx.execute(
         "INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after)
          SELECT s.environment, 'subscription', s.subscription_id, w.id, w.generation, ?1
@@ -143,8 +144,8 @@ pub(crate) fn sweep(conn: &mut Connection, env: &str, now: i64) -> Result<Option
            AND coalesce(w.billing_access_until, 0) <= ?1
            AND coalesce(w.retention_billing_verified_at, 0) < w.retention_deadline
          ON CONFLICT (environment, action, reference) DO UPDATE SET run_after = excluded.run_after
-         WHERE jobs.attempts = 0 AND jobs.run_after > ?1 AND coalesce(jobs.lease_until, 0) <= ?1",
-        params![now, env],
+         WHERE jobs.attempts = 0 AND jobs.run_after > ?1 + ?3 AND coalesce(jobs.lease_until, 0) <= ?1",
+        params![now, env, RENEWAL_POLL_WINDOW],
     )?;
     let due: Option<(String, i64)> = tx
         .query_row(

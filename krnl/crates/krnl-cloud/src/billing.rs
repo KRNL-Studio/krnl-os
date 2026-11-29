@@ -146,6 +146,9 @@ impl Billing {
         let mut next_page = None;
         let mut continue_scan = false;
         if let Some(attempt) = &attempt {
+            if let Some(matched) = &attempt.subscription_scan_match {
+                ids.push(matched.clone());
+            }
             if attempt.subscription_scan_page.is_some() {
                 let batch = attempt.scan_subscriptions(self).await?;
                 ids.extend(

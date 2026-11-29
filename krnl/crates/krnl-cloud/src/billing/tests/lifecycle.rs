@@ -828,7 +828,12 @@ async fn retention_removes_suspended_workspaces_when_failed_renewals_settle() {
         let retry = f.dashboard.count("SELECT run_after FROM jobs WHERE action = 'subscription'");
         assert!(retry > deadline);
         f.drain(retry).await;
-        assert_eq!(f.dashboard.count("SELECT retention_billing_verified_at FROM workspaces"), retry);
+        assert_eq!(f.dashboard.count("SELECT count(retention_billing_verified_at) FROM workspaces"), 0);
+        assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
+
+        let quiet_end = deadline + 2 * 60 * 60;
+        f.drain(quiet_end).await;
+        assert_eq!(f.dashboard.count("SELECT retention_billing_verified_at FROM workspaces"), quiet_end);
         assert_eq!(
             f.dashboard.count(
                 "SELECT count(*) FROM deletion_journal WHERE reason = 'retention_expired' AND completed_at IS NOT NULL"
@@ -1174,6 +1179,8 @@ async fn retention_waits_for_omitted_processing_renewal_when_webhook_is_delayed(
             fake.subscriptions.get_mut("sub_first").unwrap()["status"] = json!(status);
             fake.unlisted_payments.push("pay_delayed".into());
         }
+        // An earlier failed renewal at `due` must not allow purge while a later retry is omitted.
+        f.dashboard.renewal("sub_first", "pay_failed_at_due", due, "failed");
         f.dashboard.renewal("sub_first", "pay_delayed", deadline, "processing");
         f.drain(deadline).await;
         let deadline_poll = f.dashboard.count("SELECT run_after FROM jobs WHERE action = 'subscription'");
@@ -1184,7 +1191,7 @@ async fn retention_waits_for_omitted_processing_renewal_when_webhook_is_delayed(
         assert_eq!(f.dashboard.workspace(&f.id).1, "suspended");
 
         let retry = f.dashboard.count("SELECT run_after FROM jobs WHERE action = 'subscription'");
-        assert!(retry > deadline);
+        assert!(retry > deadline && retry < deadline + 2 * 60 * 60);
         f.drain(retry).await;
         assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
         assert_eq!(f.dashboard.count("SELECT count(retention_billing_verified_at) FROM workspaces"), 0);
@@ -1202,6 +1209,61 @@ async fn retention_waits_for_omitted_processing_renewal_when_webhook_is_delayed(
         assert_eq!(f.dashboard.workspace(&f.id).3, Some(end));
         assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
     }
+}
+
+#[tokio::test]
+async fn deletion_cancels_subscription_saved_during_recovery_scan() {
+    let provision = ProvisioningFixture::new(Escrow::default(), false);
+    let (f, owner, id) = new_removal_fixture(&provision).await;
+    f.fake.lock().unwrap().lose_checkout_response = true;
+    assert_eq!(f.checkout(&owner, &id, "1", "14").await, StatusCode::SERVICE_UNAVAILABLE);
+    f.activate(0, "sub_000_early", "cus_alice", f.since);
+    {
+        let mut fake = f.fake.lock().unwrap();
+        // Omit the payment so deletion can only learn about `sub_000_early` from `subscription_scan_match`.
+        fake.payments.remove("pay_initial_0");
+        for i in 0..500 {
+            let sub_id = format!("sub_dense_{i:04}");
+            fake.subscriptions.insert(
+                sub_id.clone(),
+                json!({
+                    "subscription_id": sub_id,
+                    "product_id": "pdt_solo",
+                    "customer": {"customer_id": "cus_other"},
+                    "status": "active",
+                    "currency": "USD",
+                    "recurring_pre_tax_amount": 900,
+                    "quantity": 1,
+                    "trial_period_days": 0,
+                    "created_at": stamp(f.since),
+                    "next_billing_date": stamp(f.since + 30 * DAY),
+                    "cancel_at_next_billing_date": false,
+                    "metadata": {}
+                }),
+            );
+        }
+    }
+    let state = &f.state;
+    let first_tick = f.count("SELECT run_after FROM jobs WHERE action = 'checkout'");
+    assert!(queue::tick(
+        &state.db,
+        state.billing.as_deref().unwrap(),
+        state.provisioning.as_deref(),
+        &state.gateway,
+        move || first_tick
+    )
+    .await
+    .unwrap());
+    assert_eq!(f.count("SELECT subscription_scan_page FROM checkout_attempts"), 4);
+    assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE subscription_scan_match = 'sub_000_early'"), 1);
+
+    f.conn(|c| c.execute("UPDATE workspaces SET slug = 'hello', access_state = 'active'", []).unwrap());
+    assert_eq!(confirm_delete(&f, &id, &owner, "hello").await.status(), StatusCode::ACCEPTED);
+    let expiry = lost_checkout_scan_end(&f);
+    drain_removal(&f, expiry).await;
+    assert_eq!(f.fake.lock().unwrap().subscriptions["sub_000_early"]["status"], "cancelled");
+    assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE completed_at IS NOT NULL"), 1);
+    assert_eq!(f.workspace(&id).1, "deleted");
 }
 
 #[tokio::test]

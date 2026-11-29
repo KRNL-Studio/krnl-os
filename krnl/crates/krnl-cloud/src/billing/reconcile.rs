@@ -739,12 +739,12 @@ fn apply_subscription(
         matches!(payment.status.as_deref(), Some("failed" | "cancelled"))
             && due.is_none_or(|end| payment.created_at.is_some_and(|at| at.as_second() >= end - CLOCK_SKEW))
     });
+    let quiet_until = workspace.retention_deadline.map(|deadline| deadline + RENEWAL_WINDOW);
+    let non_terminal_settled =
+        matches!(sub.status, Status::OnHold | Status::Paused) && due.is_none_or(|end| end <= now) && renewal_settled;
     let retention_verified = billing_settled
         && !qualifies
-        && (sub.status.is_terminal()
-            || (matches!(sub.status, Status::OnHold | Status::Paused)
-                && due.is_none_or(|end| end <= now)
-                && renewal_settled));
+        && (sub.status.is_terminal() || (non_terminal_settled && quiet_until.is_some_and(|until| now >= until)));
     let managed = lifecycle::managed(conn, &attempt.workspace)?;
     let desired = if !qualifies {
         "suspended"
@@ -834,6 +834,11 @@ fn apply_subscription(
     let next = access.until.filter(|&end| end > now).map_or(next, |end| end.min(next));
     if job.action == "subscription" {
         if !qualifies && !retention_verified && workspace.retention_deadline.is_some_and(|deadline| deadline <= now) {
+            if non_terminal_settled {
+                if let Some(until) = quiet_until.filter(|&until| now < until) {
+                    return Ok(Outcome::At((now + RENEWAL_POLL).min(until)));
+                }
+            }
             // A deadline check backs off while billing remains unresolved.
             return Ok(Outcome::Retry);
         }
