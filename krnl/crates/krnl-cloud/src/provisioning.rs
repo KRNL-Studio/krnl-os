@@ -489,8 +489,16 @@ fn finish(
             let changed = conn.execute(
                 "UPDATE resources SET provision_step = ?2,
                     fly_network = coalesce(?3, fly_network), r2_bucket_name = coalesce(?4, r2_bucket_name),
-                    last_verified_backup = coalesce(?5, last_verified_backup),
-                    last_verified_backup_at = coalesce(?6, last_verified_backup_at),
+                    last_verified_backup = CASE
+                        WHEN ?5 IS NULL THEN last_verified_backup
+                        WHEN last_verified_backup_at IS NULL OR ?6 >= last_verified_backup_at THEN ?5
+                        ELSE last_verified_backup
+                    END,
+                    last_verified_backup_at = CASE
+                        WHEN ?6 IS NULL THEN last_verified_backup_at
+                        WHEN last_verified_backup_at IS NULL OR ?6 > last_verified_backup_at THEN ?6
+                        ELSE last_verified_backup_at
+                    END,
                     upstream_addr = ?7
                  WHERE workspace_id = ?1 AND provision_step = ?8 AND provision_generation = ?9
                    AND provision_review IS NULL AND (?7 IS NULL OR (

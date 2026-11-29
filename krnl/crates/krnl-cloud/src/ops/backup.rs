@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use krnl_api::storage_s3::{Listed, S3Client, S3Config};
@@ -27,6 +27,7 @@ const INTERVAL: &str = "KRNL_CLOUD_OPS_BACKUP_INTERVAL_SECS";
 const DEFAULT_INTERVAL: u64 = 900;
 const RETAIN: usize = 96;
 const ORPHAN_GRACE_SECS: i64 = 3600;
+const MAX_VERIFY_SECS: u64 = 1800;
 const DIRECTORY: &str = "control-db";
 const MARKER_SUFFIX: &str = ".verified.json";
 const PART_SIZE: u64 = 16 * 1024 * 1024;
@@ -220,6 +221,7 @@ impl Bucket {
         let key = self.object_key(&object);
         let manifest = Manifest { version: 1, created_at, object, sha256, bytes };
 
+        let started = Instant::now();
         let mut file = File::open(&snapshot.path)?;
         let uploaded = if bytes <= PART_SIZE {
             let mut body = Vec::new();
@@ -240,11 +242,19 @@ impl Bucket {
         uploaded.map_err(|_| anyhow::anyhow!("could not upload the control database snapshot"))?;
 
         self.verified_download(&manifest, io::sink())?;
+        ensure!(
+            started.elapsed() < Duration::from_secs(MAX_VERIFY_SECS),
+            "control database backup verification exceeded the orphan grace window"
+        );
         let marker = serde_json::to_vec(&manifest)?;
         let marker_key = format!("{key}{MARKER_SUFFIX}");
         self.client
             .put(&marker_key, marker.into())
             .map_err(|_| anyhow::anyhow!("could not publish the verified control database backup marker"))?;
+        if self.client.head(&key).ok().flatten() != Some(bytes) {
+            let _ = self.client.delete(&marker_key);
+            anyhow::bail!("control database backup object disappeared before marker confirmation");
+        }
         if self.retain(&marker_key, &key, now()).is_err() {
             tracing::warn!("could not prune old control database backups");
         }
@@ -254,19 +264,26 @@ impl Bucket {
     fn retain(&self, current_marker: &str, current_object: &str, clock: i64) -> Result<()> {
         let prefix = format!("{}/", self.directory());
         let objects = self.list(&prefix)?;
+        let modified_at: HashMap<&str, Option<i64>> =
+            objects.iter().map(|entry| (entry.key.as_str(), entry.last_modified.map(|at| at.as_second()))).collect();
+        let cutoff = clock.saturating_sub(ORPHAN_GRACE_SECS);
         let markers = Self::markers(&prefix, &objects);
         let referenced: HashSet<_> = markers.iter().map(|&(_, object, _)| object).collect();
         let mut result = Ok(());
-        for (_, object, marker) in markers
-            .into_iter()
-            .filter(|&(_, object, marker)| object != current_object && marker != current_marker)
-            .skip(RETAIN - 1)
+        let protected = |object: &str, marker: &str| {
+            object == current_object
+                || marker == current_marker
+                || modified_at.get(marker).copied().flatten().is_some_and(|at| at >= cutoff)
+        };
+        let protected_count = markers.iter().filter(|&&(_, object, marker)| protected(object, marker)).count();
+        let keep_older = RETAIN.saturating_sub(protected_count.max(1));
+        for (_, object, marker) in
+            markers.into_iter().filter(|&(_, object, marker)| !protected(object, marker)).skip(keep_older)
         {
             if let Err(error) = self.client.delete(object).and_then(|()| self.client.delete(marker)) {
                 result = Err(error);
             }
         }
-        let cutoff = clock.saturating_sub(ORPHAN_GRACE_SECS);
         for entry in &objects {
             if entry.key == current_object
                 || referenced.contains(entry.key.as_str())

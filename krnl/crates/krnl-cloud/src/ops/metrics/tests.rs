@@ -133,3 +133,20 @@ fn payment_lag_excludes_healthy_future_polls_and_includes_subscription_retries()
     })
     .unwrap();
 }
+
+#[test]
+fn partial_telemetry_reports_order_each_field_independently() {
+    let mut telemetry = WorkspaceTelemetry::default();
+    telemetry.record(WorkspaceTelemetry { cpu_seconds: Some(12.5), observed_at: Some(101), ..Default::default() });
+    telemetry.record(WorkspaceTelemetry {
+        writer_active: Some(false),
+        volume_used_pct: Some(95.0),
+        cpu_seconds: Some(1.0),
+        observed_at: Some(100),
+        ..Default::default()
+    });
+    assert_eq!(telemetry.cpu_seconds, Some(12.5));
+    assert_eq!(telemetry.writer_active, Some(false));
+    assert_eq!(telemetry.volume_used_pct, Some(95.0));
+    assert_eq!(telemetry.observed_at, Some(101));
+}

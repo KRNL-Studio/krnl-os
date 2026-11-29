@@ -11,20 +11,38 @@ use crate::billing::queue::SUBSCRIPTION_PENDING_SINCE;
 #[derive(Default, Deserialize)]
 pub(super) struct WorkspaceTelemetry {
     pub writer_active: Option<bool>,
+    #[serde(skip)]
+    writer_active_at: Option<i64>,
     pub volume_used_pct: Option<f64>,
+    #[serde(skip)]
+    volume_used_pct_at: Option<i64>,
     pub cpu_seconds: Option<f64>,
+    #[serde(skip)]
+    cpu_seconds_at: Option<i64>,
     pub r2_bytes: Option<u64>,
+    #[serde(skip)]
+    r2_bytes_at: Option<i64>,
     pub observed_at: Option<i64>,
+}
+
+fn merge_field<T>(slot: &mut Option<T>, slot_at: &mut Option<i64>, value: Option<T>, reported_at: Option<i64>) {
+    if let Some(value) = value {
+        if slot.is_none() || reported_at >= *slot_at {
+            *slot = Some(value);
+            *slot_at = reported_at;
+        }
+    }
 }
 
 impl WorkspaceTelemetry {
     pub(super) fn record(&mut self, report: Self) {
-        if report.observed_at >= self.observed_at {
-            self.writer_active = report.writer_active.or(self.writer_active);
-            self.volume_used_pct = report.volume_used_pct.or(self.volume_used_pct);
-            self.cpu_seconds = report.cpu_seconds.or(self.cpu_seconds);
-            self.r2_bytes = report.r2_bytes.or(self.r2_bytes);
-            self.observed_at = report.observed_at;
+        let at = report.observed_at;
+        merge_field(&mut self.writer_active, &mut self.writer_active_at, report.writer_active, at);
+        merge_field(&mut self.volume_used_pct, &mut self.volume_used_pct_at, report.volume_used_pct, at);
+        merge_field(&mut self.cpu_seconds, &mut self.cpu_seconds_at, report.cpu_seconds, at);
+        merge_field(&mut self.r2_bytes, &mut self.r2_bytes_at, report.r2_bytes, at);
+        if at > self.observed_at {
+            self.observed_at = at;
         }
     }
 }

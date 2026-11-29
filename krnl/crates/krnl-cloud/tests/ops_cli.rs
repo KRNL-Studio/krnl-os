@@ -100,7 +100,8 @@ async fn fake_s3(State(store): State<Arc<Store>>, req: Request) -> Response {
         let digest = req.headers()["x-amz-content-sha256"].clone();
         let bytes = to_bytes(req.into_body(), 16 * 1024 * 1024).await.unwrap();
         assert_eq!(digest, hex::encode(Sha256::digest(&bytes)));
-        store.objects.lock().unwrap().insert(path, bytes.to_vec());
+        store.objects.lock().unwrap().insert(path.clone(), bytes.to_vec());
+        store.modified.lock().unwrap().insert(path, jiff::Timestamp::now());
         return StatusCode::OK.into_response();
     }
 
@@ -253,10 +254,13 @@ async fn commands_verify_encrypted_backup_bytes_and_restore_in_isolation() {
         assert!(objects.contains_key(&expired_marker));
     }
     *store.fail_delete.lock().unwrap() = None;
+    let first_rollback = current;
     let next = json(&["ops-backup-control"]);
     let current = format!("{DIRECTORY}{}", next["object"].as_str().unwrap());
     {
         let objects = objects.lock().unwrap();
+        assert!(objects.contains_key(&first_rollback));
+        assert!(objects.contains_key(&format!("{first_rollback}.verified.json")));
         assert!(objects.contains_key(&current));
         assert!(objects.contains_key(&format!("{current}.verified.json")));
         assert!(objects.contains_key(&in_flight));
