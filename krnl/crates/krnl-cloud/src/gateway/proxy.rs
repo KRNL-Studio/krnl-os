@@ -1,29 +1,56 @@
-use std::future::Future as _;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{Body, HttpBody};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
+use hyper::body::Frame;
 use hyper::client::conn::http1;
 use hyper::upgrade::{self, OnUpgrade};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout, Instant, Sleep};
 
 use crate::{FLOW_COOKIE, SESSION_COOKIE};
 
-use super::one;
+use super::{one, ConnectionGuard};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(super) async fn send(mut req: Request, upstream: SocketAddr, host: &str, client: IpAddr) -> Response {
+pub(super) async fn send(
+    req: Request,
+    upstream: SocketAddr,
+    host: &str,
+    client: IpAddr,
+    guard: ConnectionGuard,
+) -> Response {
+    let revoked = guard.group.subscribe();
+    tokio::select! {
+        biased;
+        _ = disconnected(revoked) => unavailable(StatusCode::SERVICE_UNAVAILABLE),
+        response = exchange(req, upstream, host, client, guard) => response,
+    }
+}
+
+async fn disconnected(mut revoked: watch::Receiver<bool>) {
+    let _ = revoked.wait_for(|value| *value).await;
+}
+
+async fn exchange(
+    mut req: Request,
+    upstream: SocketAddr,
+    host: &str,
+    client: IpAddr,
+    guard: ConnectionGuard,
+) -> Response {
     let websocket = req.method() == Method::GET && is_websocket(req.headers());
     if websocket
         && req.headers().contains_key(header::ORIGIN)
@@ -42,7 +69,14 @@ pub(super) async fn send(mut req: Request, upstream: SocketAddr, host: &str, cli
         Ok(pair) => pair,
         Err(_) => return unavailable(StatusCode::BAD_GATEWAY),
     };
-    tokio::spawn(connection.with_upgrades());
+    let revoked = guard.group.subscribe();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = disconnected(revoked) => (),
+            _ = connection.with_upgrades() => (),
+        }
+    });
     let mut response = match sender.send_request(req).await {
         Ok(response) => response,
         Err(_) => return unavailable(StatusCode::BAD_GATEWAY),
@@ -51,13 +85,20 @@ pub(super) async fn send(mut req: Request, upstream: SocketAddr, host: &str, cli
         let Some(downstream) = downstream.filter(|_| is_websocket(response.headers())) else {
             return unavailable(StatusCode::BAD_GATEWAY);
         };
-        tokio::spawn(tunnel(downstream, upgrade::on(&mut response)));
+        tokio::spawn(tunnel(downstream, upgrade::on(&mut response), guard));
         strip_headers(response.headers_mut());
         set_websocket(response.headers_mut());
+        response.map(|_| Body::empty())
     } else {
         strip_headers(response.headers_mut());
+        response.map(|body| {
+            Body::new(RevocableBody {
+                body: Body::from_stream(Body::new(body).into_data_stream()),
+                revoked: Box::pin(disconnected(guard.group.subscribe())),
+                guard: Some(guard),
+            })
+        })
     }
-    response.map(|body| Body::from_stream(Body::new(body).into_data_stream()))
 }
 
 fn upstream_request(req: Request, host: &str, client: IpAddr, websocket: bool) -> Request {
@@ -168,7 +209,44 @@ fn strip_dashboard_cookies(headers: &mut HeaderMap) {
     }
 }
 
-async fn tunnel(downstream: OnUpgrade, upstream: OnUpgrade) {
+struct RevocableBody {
+    body: Body,
+    revoked: Pin<Box<dyn Future<Output = ()> + Send>>,
+    guard: Option<ConnectionGuard>,
+}
+
+impl HttpBody for RevocableBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.guard.is_none() {
+            return Poll::Ready(None);
+        }
+        if self.revoked.as_mut().poll(cx).is_ready() {
+            self.guard.take();
+            return Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "workspace route revoked",
+            )))));
+        }
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None | Some(Err(_)))) {
+            self.guard.take();
+        }
+        frame
+    }
+}
+
+async fn tunnel(downstream: OnUpgrade, upstream: OnUpgrade, guard: ConnectionGuard) {
+    tokio::select! {
+        biased;
+        _ = disconnected(guard.group.subscribe()) => (),
+        _ = bridge(downstream, upstream) => (),
+    }
+}
+
+async fn bridge(downstream: OnUpgrade, upstream: OnUpgrade) {
     if let Ok(Ok((downstream, upstream))) =
         timeout(CONNECT_TIMEOUT, async { tokio::try_join!(downstream, upstream) }).await
     {

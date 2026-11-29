@@ -20,14 +20,14 @@ const BRAVO: &str = "bravo.krnlcloud.test";
 const ALICE: &str = "user_alice";
 const ADMIN: &str = "synthetic-core-admin-token-with-sufficient-length";
 
-struct Server {
-    address: SocketAddr,
+pub(crate) struct Server {
+    pub(crate) address: SocketAddr,
     requests: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
 impl Server {
-    async fn start(router: Router) -> Self {
+    pub(crate) async fn start(router: Router) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -118,6 +118,11 @@ impl Cloud {
             conn.execute(
                 "UPDATE workspaces SET plan = 'team', seats = 2, workos_org_id = ?2 WHERE id = ?1",
                 params![alpha_id, org],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE workspaces SET billing_access_until = ?2 WHERE id = ?1",
+                params![alpha_id, ACCESS_UNTIL],
             )
             .unwrap();
             conn.execute(
@@ -224,7 +229,7 @@ fn echo_headers(headers: HeaderMap) -> impl IntoResponse {
         .into_response()
 }
 
-async fn echo_upload(req: Request, first_bytes: Arc<Notify>) -> Response {
+pub(crate) async fn echo_upload(req: Request, first_bytes: Arc<Notify>) -> Response {
     let mut incoming = req.into_body().into_data_stream();
     let Some(Ok(first)) = incoming.next().await else { return StatusCode::BAD_REQUEST.into_response() };
     first_bytes.notify_one();
@@ -609,4 +614,105 @@ async fn websocket_and_multi_megabyte_bodies_are_streamed() {
     let rest = timeout(Duration::from_secs(10), response.into_body().collect()).await.unwrap().unwrap().to_bytes();
     assert_eq!(rest.len(), count);
     assert!(rest.iter().all(|byte| *byte == 0xa5));
+}
+
+pub(crate) async fn open_stream(gateway: &Server, host: &str) -> (Incoming, Arc<Notify>) {
+    let proceed = Arc::new(Notify::new());
+    let send_more = proceed.clone();
+    let body = futures_util::stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"first"))]).chain(
+        futures_util::stream::once(async move {
+            send_more.notified().await;
+            Ok(Bytes::from_static(b"second"))
+        }),
+    );
+    let request = Request::post("/probe-upload").header(header::HOST, host).body(Body::from_stream(body)).unwrap();
+    let response = gateway.send(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = timeout(Duration::from_secs(5), body.frame()).await.unwrap().unwrap().unwrap();
+    assert_eq!(first.into_data().unwrap(), "first");
+    (body, proceed)
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn open_socket(cloud: &Cloud, host: &str) -> Socket {
+    let mut request =
+        format!("ws://{}/realtime/v1/websocket?vsn=1.0.0", cloud.gateway.address).into_client_request().unwrap();
+    request.headers_mut().insert(header::HOST, HeaderValue::from_str(host).unwrap());
+    tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+
+async fn assert_revoked(mut stream: Incoming, mut socket: Socket) {
+    let (http, websocket) =
+        tokio::join!(timeout(Duration::from_secs(2), stream.frame()), timeout(Duration::from_secs(2), socket.next()),);
+    assert!(http.expect("response was still open").is_some_and(|frame| frame.is_err()));
+    match websocket.expect("tunnel was still open") {
+        None | Some(Err(_)) | Some(Ok(Message::Close(_))) => (),
+        other => panic!("unexpected WebSocket message after revocation: {other:?}"),
+    }
+}
+
+async fn assert_connected(stream: Incoming, proceed: Arc<Notify>, socket: &mut Socket) {
+    proceed.notify_one();
+    let body = timeout(Duration::from_secs(2), stream.collect()).await.unwrap().unwrap().to_bytes();
+    assert_eq!(body, "second");
+    socket
+        .send(Message::Text(r#"{"topic":"phoenix","event":"heartbeat","payload":{},"ref":"1"}"#.into()))
+        .await
+        .unwrap();
+    let reply = timeout(Duration::from_secs(2), socket.next()).await.unwrap().unwrap().unwrap();
+    let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+    assert_eq!(reply["event"], "phx_reply");
+}
+
+#[tokio::test]
+async fn suspension_cuts_active_http_and_websocket_without_touching_other_workspaces() {
+    let cloud = Cloud::start().await;
+    let (alpha_stream, _alpha_upload) = open_stream(&cloud.gateway, ALPHA).await;
+    let alpha_socket = open_socket(&cloud, ALPHA).await;
+    let (bravo_stream, bravo_upload) = open_stream(&cloud.gateway, BRAVO).await;
+    let mut bravo_socket = open_socket(&cloud, BRAVO).await;
+
+    let db = &cloud.h.state.db;
+    let id = &cloud.alpha_id;
+    let now = crate::now();
+    let job = db
+        .with_connection(|conn| {
+            // The gateway fixture has a live HTTP core but no Fly resources. The
+            // worker must revoke ingress even when it cannot proceed to fencing.
+            conn.execute(
+                "UPDATE resources SET provision_step = 'complete', provision_generation = 1 WHERE workspace_id = ?1",
+                [id],
+            )?;
+            billing::queue::enqueue(conn, "test", "suspend", id, Some((id, 1)), now)?;
+            billing::queue::claim(conn, "test", now, true)
+        })
+        .unwrap()
+        .unwrap();
+    let worker = crate::provisioning::tests::Fixture::new(crate::providers::tests::Escrow::default(), false);
+    crate::lifecycle::run_step(db, &worker.worker, &cloud.h.state.gateway, job, move || now).await.unwrap();
+    assert_revoked(alpha_stream, alpha_socket).await;
+    assert_connected(bravo_stream, bravo_upload, &mut bravo_socket).await;
+    let denied = Request::get("/probe-headers").header(header::HOST, ALPHA).body(Body::empty()).unwrap();
+    assert_eq!(cloud.gateway.send(denied).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_delayed_revocation_preserves_the_new_generation() {
+    let cloud = Cloud::start().await;
+    let (old_stream, _old_upload) = open_stream(&cloud.gateway, ALPHA).await;
+    let old_socket = open_socket(&cloud, ALPHA).await;
+
+    cloud.h.conn().execute("UPDATE workspaces SET generation = 2 WHERE id = ?1", [&cloud.alpha_id]).unwrap();
+    let (new_stream, new_upload) = open_stream(&cloud.gateway, ALPHA).await;
+    let mut new_socket = open_socket(&cloud, ALPHA).await;
+
+    cloud.h.state.gateway.disconnect_workspace(&cloud.alpha_id, Some(1));
+    assert_revoked(old_stream, old_socket).await;
+    assert_connected(new_stream, new_upload, &mut new_socket).await;
+
+    let (new_stream, _upload) = open_stream(&cloud.gateway, ALPHA).await;
+    cloud.h.state.gateway.disconnect_workspace(&cloud.alpha_id, None);
+    assert_revoked(new_stream, new_socket).await;
 }

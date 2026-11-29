@@ -9,7 +9,7 @@ use crate::db::ControlDb;
 use crate::providers::{Creation, CreationJournal, Error, Resource, Result};
 
 #[derive(Clone)]
-pub(super) struct Lease {
+pub(crate) struct Lease {
     pub db: ControlDb,
     pub workspace: Uuid,
     pub generation: i64,
@@ -19,7 +19,7 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    pub(super) fn new(db: ControlDb, job: &Job, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Option<Self> {
+    pub(crate) fn new(db: ControlDb, job: &Job, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Option<Self> {
         let id = job.workspace.as_deref()?;
         let workspace = Uuid::parse_str(id).ok()?;
         if id != workspace.to_string() || job.reference != id {
@@ -35,15 +35,15 @@ impl Lease {
         })
     }
 
-    pub(super) fn held(&self, conn: &Connection, now: i64) -> anyhow::Result<bool> {
+    pub(crate) fn held(&self, conn: &Connection, now: i64) -> anyhow::Result<bool> {
         queue::lease_held(conn, self.job_id, &self.token, now)
     }
 
-    pub(super) fn now(&self) -> i64 {
+    pub(crate) fn now(&self) -> i64 {
         (self.clock)()
     }
 
-    pub(super) async fn entitled(&self) -> Result<bool> {
+    pub(crate) async fn entitled(&self) -> Result<bool> {
         let lease = self.clone();
         self.journal(self.workspace, move |conn, id| {
             Ok(conn.query_row(
@@ -57,7 +57,7 @@ impl Lease {
     }
 
     /// Persist the intended digest before the machine create request.
-    pub(super) async fn pin_image_digest(&self, configured: &str) -> Result<String> {
+    pub(crate) async fn pin_image_digest(&self, configured: &str) -> Result<String> {
         let configured = configured.to_owned();
         self.journal(self.workspace, move |conn, id| {
             Ok(conn.query_row(
@@ -70,7 +70,7 @@ impl Lease {
         .await
     }
 
-    pub(super) async fn record_workos_org(&self, org: String) -> Result<()> {
+    pub(crate) async fn record_workos_org(&self, org: String) -> Result<()> {
         let changed = self
             .journal(self.workspace, move |conn, id| {
                 Ok(conn.execute(
@@ -88,7 +88,26 @@ impl Lease {
         Ok(())
     }
 
-    async fn journal<T: Send + 'static>(
+    pub(crate) async fn journal<T: Send + 'static>(
+        &self,
+        workspace: Uuid,
+        f: impl FnOnce(&Connection, &str) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let generation = self.generation;
+        self.with_lease(workspace, move |conn, id| {
+            let current: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM workspaces w JOIN resources r ON r.workspace_id = w.id
+                    WHERE w.id = ?1 AND w.generation = ?2 AND r.provision_generation = ?2)",
+                params![id, generation],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(current);
+            f(conn, id)
+        })
+        .await
+    }
+
+    async fn with_lease<T: Send + 'static>(
         &self,
         workspace: Uuid,
         f: impl FnOnce(&Connection, &str) -> anyhow::Result<T> + Send + 'static,
@@ -100,15 +119,8 @@ impl Lease {
         self.db
             .run(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let id = workspace.to_string();
-                let current: bool = tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM workspaces w JOIN resources r ON r.workspace_id = w.id
-                        WHERE w.id = ?1 AND w.generation = ?2 AND r.provision_generation = ?2)",
-                    params![id, lease.generation],
-                    |row| row.get(0),
-                )?;
-                anyhow::ensure!(current && lease.held(&tx, lease.now())?);
-                let result = f(&tx, &id)?;
+                anyhow::ensure!(lease.held(&tx, lease.now())?);
+                let result = f(&tx, &workspace.to_string())?;
                 tx.commit()?;
                 Ok(result)
             })
@@ -186,7 +198,9 @@ impl CreationJournal for Lease {
     async fn record(&self, workspace: Uuid, resource: Resource, record: &str) -> Result<()> {
         let column = column(resource);
         let record = record.to_owned();
-        self.journal(workspace, move |conn, id| {
+        // Billing can revoke ingress while a create is in flight. Keep the receipt
+        // under the original lease so R2 can escrow the one-time credential.
+        self.with_lease(workspace, move |conn, id| {
             anyhow::ensure!(!record.is_empty());
             if let Some(original) = read_id(conn, id, column)? {
                 anyhow::ensure!(original == record);

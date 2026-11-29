@@ -25,6 +25,8 @@ use crate::{backup, json_answer, no_route, App, Identity};
 pub const HOST: &str = "provisioning.krnl.internal";
 pub const IDENTITY_PATH: &str = "/api/admin/workspace-identity";
 pub const BACKUP_PATH: &str = "/api/admin/first-verified-backup";
+pub const FENCE_PATH: &str = super::ADMIN_FENCE;
+pub const FINAL_BACKUP_PATH: &str = "/api/admin/final-verified-backup";
 pub const BOOTSTRAP_PATH: &str = "/api/admin/bootstrap-workspace";
 pub const WORKSPACE_ID_ENV: &str = "KRNL_CLOUD_WORKSPACE_ID";
 const WORKSPACE_ROW: &str = "cloud_workspace_row";
@@ -135,21 +137,52 @@ pub(crate) fn router(app: Arc<App>, public: Router) -> Router {
     Router::new()
         .route(IDENTITY_PATH, get(identity))
         .route(BACKUP_PATH, post(first_backup))
+        .route(FINAL_BACKUP_PATH, post(final_backup))
         .route(BOOTSTRAP_PATH, post(bootstrap_and_backup))
+        .route(FENCE_PATH, axum::routing::any(super::admin_fence))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorise))
         .with_state(app)
-        .fallback_service(public)
+        .fallback_service(public.layer(middleware::from_fn(reject_fence_alias)))
 }
 
 async fn authorise(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    let mut hosts = request.headers().get_all(header::HOST).iter();
-    if !matches!((hosts.next(), hosts.next()), (Some(host), None) if host == HOST) {
+    if !private_host(&request) {
         return no_route();
     }
     if !super::has_admin_token(&app, request.headers()) {
         return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" }));
     }
     next.run(request).await
+}
+
+fn private_host(request: &Request) -> bool {
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    matches!((hosts.next(), hosts.next()), (Some(host), None) if host == HOST)
+}
+
+async fn reject_fence_alias(request: Request, next: Next) -> Response {
+    if crate::is_api_path_alias(request.uri(), |path| path == FENCE_PATH) {
+        return no_route();
+    }
+    next.run(request).await
+}
+
+async fn final_backup(State(app): State<Arc<App>>) -> Response {
+    let made = tokio::task::spawn_blocking(move || {
+        let _work = app.shutdown.blocking_work();
+        let _fence = app.fence.transition.lock().unwrap_or_else(|e| e.into_inner());
+        backup::final_verified(&app)
+    })
+    .await;
+    match made {
+        Ok(Ok(backup)) => {
+            json_answer(StatusCode::OK, json!({ "reference": backup.object, "createdAt": backup.created_at }))
+        }
+        _ => {
+            tracing::warn!("[backup] could not verify the final backup");
+            json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "backup_unavailable" }))
+        }
+    }
 }
 
 async fn identity(State(app): State<Arc<App>>) -> Response {

@@ -2,7 +2,9 @@ use std::net::SocketAddrV6;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krnl_api::hosted::provisioning::{WorkspaceBootstrap, BOOTSTRAP_PATH, HOST as PRIVATE_HOST, IDENTITY_PATH};
+use krnl_api::hosted::provisioning::{
+    WorkspaceBootstrap, BOOTSTRAP_PATH, FENCE_PATH, FINAL_BACKUP_PATH, HOST as PRIVATE_HOST, IDENTITY_PATH,
+};
 use reqwest::header::HOST;
 use serde::Deserialize;
 use serde_json::Value;
@@ -14,21 +16,23 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKUP_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_REPLY_BYTES: usize = 4096;
 
-pub(super) struct Target<'a> {
+pub(crate) struct Target<'a> {
     pub address: SocketAddrV6,
     pub host: &'a str,
 }
 
-pub(super) struct VerifiedBackup {
+pub(crate) struct VerifiedBackup {
     pub reference: String,
     pub created_at: i64,
 }
 
 #[async_trait]
-pub(super) trait Core: Send + Sync {
+pub(crate) trait Core: Send + Sync {
     async fn ready(&self, target: &Target<'_>) -> Result<()>;
     /// The workspace ID persisted by the core on its own volume.
     async fn workspace_id(&self, target: &Target<'_>, admin_token: &str) -> Result<Uuid>;
+    async fn set_fence(&self, target: Target<'_>, admin_token: &str, read_only: bool) -> Result<()>;
+    async fn verify_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup>;
     /// Bootstrap the purchased workspace and reuse its verified first backup on replay.
     async fn bootstrap_and_backup(
         &self,
@@ -38,10 +42,10 @@ pub(super) trait Core: Send + Sync {
     ) -> Result<VerifiedBackup>;
 }
 
-pub(super) struct PrivateCore(reqwest::Client);
+pub(crate) struct PrivateCore(reqwest::Client);
 
 impl PrivateCore {
-    pub(super) fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         reqwest::Client::builder()
             .no_proxy()
@@ -71,6 +75,21 @@ async fn bounded_reply(request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+fn verified_backup(body: &[u8]) -> Result<VerifiedBackup> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Backup {
+        reference: String,
+        created_at: i64,
+    }
+    let backup: Backup =
+        serde_json::from_slice(body).map_err(|_| Error::OperatorReview("invalid core backup receipt"))?;
+    if backup.reference.trim().is_empty() || backup.reference.len() > 1024 || backup.created_at <= 0 {
+        return Err(Error::OperatorReview("invalid core backup receipt"));
+    }
+    Ok(VerifiedBackup { reference: backup.reference, created_at: backup.created_at })
 }
 
 #[async_trait]
@@ -103,18 +122,40 @@ impl Core for PrivateCore {
         Ok(identity.workspace_id)
     }
 
+    async fn set_fence(&self, target: Target<'_>, admin_token: &str, read_only: bool) -> Result<()> {
+        let body = bounded_reply(
+            self.0
+                .post(format!("http://{}{FENCE_PATH}", target.address))
+                .header(HOST, PRIVATE_HOST)
+                .bearer_auth(admin_token)
+                .json(&serde_json::json!({ "readOnly": read_only })),
+        )
+        .await?;
+        let reply: Value = serde_json::from_slice(&body).map_err(|_| Error::Uncertain)?;
+        if reply["readOnly"] != read_only {
+            return Err(Error::Uncertain);
+        }
+        Ok(())
+    }
+
+    async fn verify_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup> {
+        let body = bounded_reply(
+            self.0
+                .post(format!("http://{}{FINAL_BACKUP_PATH}", target.address))
+                .header(HOST, PRIVATE_HOST)
+                .bearer_auth(admin_token)
+                .timeout(BACKUP_TIMEOUT),
+        )
+        .await?;
+        verified_backup(&body)
+    }
+
     async fn bootstrap_and_backup(
         &self,
         target: &Target<'_>,
         admin_token: &str,
         input: WorkspaceBootstrap,
     ) -> Result<VerifiedBackup> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Backup {
-            reference: String,
-            created_at: i64,
-        }
         let body = bounded_reply(
             self.0
                 .post(format!("http://{}{BOOTSTRAP_PATH}", target.address))
@@ -129,12 +170,7 @@ impl Core for PrivateCore {
             Error::Http(400 | 409 | 415 | 422) => Error::OperatorReview("the private core refused workspace bootstrap"),
             other => other,
         })?;
-        let backup: Backup =
-            serde_json::from_slice(&body).map_err(|_| Error::OperatorReview("invalid core backup receipt"))?;
-        if backup.reference.trim().is_empty() || backup.reference.len() > 1024 || backup.created_at <= 0 {
-            return Err(Error::OperatorReview("invalid core backup receipt"));
-        }
-        Ok(VerifiedBackup { reference: backup.reference, created_at: backup.created_at })
+        verified_backup(&body)
     }
 }
 

@@ -473,16 +473,41 @@ pub(crate) fn first_verified(app: &App, before_snapshot: impl FnOnce() -> Result
             let now = snapshot_time(app)?;
             let object = new_object(client, now)?;
             record_first_backup(app, FIRST_PENDING, &object, &scope, None)?;
-            let info = write_backup(app.store.path(), &key, client, config, now, object, true)?;
-            with_retry("reading the first backup's marker", config.attempts, config.backoff, || {
-                ensure!(read_marker(client, &info.object)? == info, "the first backup's marker differs");
-                Ok(())
-            })?;
-            info
+            write_verified_copy(app.store.path(), &key, client, config, now, object)?
         }
     };
     record_first_backup(app, FIRST_VERIFIED, &done.object, &scope, Some(&done))?;
     Ok(FirstBackup { reference: done.object, created_at: done.created_at })
+}
+
+/// Take a fresh, verified copy while the caller holds the workspace fence.
+pub(crate) fn final_verified(app: &App) -> Result<BackupInfo> {
+    ensure!(app.read_only(), "the core must be fenced before the final backup");
+    let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
+    let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
+    let config = app.backups.get().context("the final backup needs hosted backups enabled")?;
+    let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
+    app.backup_gc.began(jiff::Timestamp::now().as_millisecond());
+    let _running = RunningBackup(&app.backup_gc);
+    // The fence already holds the SQLite writer lock. Taking another write transaction would block.
+    let now = jiff::Timestamp::now();
+    write_verified_copy(app.store.path(), &key, client, config, now, new_object(client, now)?)
+}
+
+fn write_verified_copy(
+    db: &Path,
+    key: &[u8; 32],
+    client: &S3Client,
+    config: &BackupConfig,
+    now: jiff::Timestamp,
+    object: String,
+) -> Result<BackupInfo> {
+    let info = write_backup(db, key, client, config, now, object, true)?;
+    with_retry("reading the verified backup marker", config.attempts, config.backoff, || {
+        ensure!(read_marker(client, &info.object)? == info, "the verified backup marker differs");
+        Ok(())
+    })?;
+    Ok(info)
 }
 
 fn record_first_backup(

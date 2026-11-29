@@ -1099,14 +1099,26 @@ pub fn is_hosted_sign_in_alias(uri: &Uri) -> bool {
         return true;
     }
     // Also refuse escaped spellings and redundant separators of these reserved routes.
-    let Ok(decoded) = percent_encoding::percent_decode_str(raw).decode_utf8() else { return false };
+    normalise_path_alias(&mut effective.url, raw).is_some_and(reserved)
+}
+
+fn is_api_path_alias(uri: &Uri, matches: impl Fn(&str) -> bool) -> bool {
+    let EffectivePath { mut url, route } = EffectivePath::of(uri);
+    let paths = [uri.path(), route.as_str()];
+    paths
+        .iter()
+        .any(|path| normalise_path_alias(&mut url, path).is_some_and(|path| matches(path.trim_end_matches('/'))))
+}
+
+fn normalise_path_alias<'a>(url: &'a mut url::Url, raw: &str) -> Option<&'a str> {
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8().ok()?;
     let mut path = String::new();
     for segment in decoded.split(['/', '\\']).filter(|segment| !segment.is_empty()) {
         path.push('/');
         path.push_str(segment);
     }
-    effective.url.set_path(&path);
-    reserved(effective.url.path())
+    url.set_path(&path);
+    Some(url.path())
 }
 
 // TS: hub/server/handler.ts:245-251,308. The parsed pathname or the rewrite selects the route.
@@ -1163,7 +1175,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/attachments/{*path}", any(attachments::handle))
         .route("/api/health", axum::routing::any(health))
         .route("/healthz", get(health))
-        .route(hosted::ADMIN_FENCE, any(hosted::admin_fence))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
@@ -1176,6 +1187,9 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
         .fallback(static_ui);
+    if app.provisioned_workspace.is_none() {
+        routes = routes.route(hosted::ADMIN_FENCE, any(hosted::admin_fence));
+    }
     if app.github_desktop {
         routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
     }
