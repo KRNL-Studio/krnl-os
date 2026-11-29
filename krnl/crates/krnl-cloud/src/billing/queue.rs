@@ -13,6 +13,15 @@ use crate::{lifecycle, provisioning};
 const LEASE: i64 = 90;
 pub(crate) const WORK_TIMEOUT: Duration = Duration::from_secs(60);
 
+// Subscription leases carry the first due time before the nonce. During backoff
+// the nonce is empty and lease_until is NULL. For older rows, subtract the minimum
+// time spent in backoff to estimate when this reconciliation first became due.
+pub(crate) const SUBSCRIPTION_PENDING_SINCE: &str = "
+    CASE WHEN instr(j.lease_token, ':') > 0
+         THEN CAST(substr(j.lease_token, 1, instr(j.lease_token, ':') - 1) AS INTEGER)
+         ELSE j.run_after - 15 * ((1 << min(j.attempts, 8)) - 1) - 3600 * max(j.attempts - 8, 0)
+    END";
+
 pub(crate) struct Job {
     pub id: i64,
     pub action: String,
@@ -46,7 +55,10 @@ pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: boo
     let token = Uuid::new_v4().to_string();
     let job = tx
         .query_row(
-            "UPDATE jobs SET lease_token = ?3, lease_until = ?4 WHERE id = (
+            &format!(
+                "UPDATE jobs AS j SET lease_token = CASE WHEN action = 'subscription'
+                THEN ({SUBSCRIPTION_PENDING_SINCE}) || ':' || ?3 ELSE ?3 END,
+                lease_until = ?4 WHERE id = (
            SELECT j.id FROM jobs j WHERE j.environment = ?1 AND j.run_after <= ?2
               AND (j.lease_until IS NULL OR j.lease_until <= ?2)
               AND (
@@ -62,7 +74,8 @@ pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: boo
             ORDER BY CASE WHEN j.action = 'suspend' AND EXISTS (
                 SELECT 1 FROM resources WHERE workspace_id = j.workspace_id AND lifecycle_step IS NULL
             ) THEN 0 ELSE 1 END, j.run_after, j.id LIMIT 1
-         ) RETURNING id, action, reference, workspace_id, generation, attempts, lease_token",
+         ) RETURNING id, action, reference, workspace_id, generation, attempts, lease_token"
+            ),
             params![env, clock, token, clock + LEASE, provision],
             |row| {
                 Ok(Job {
@@ -203,9 +216,14 @@ pub(crate) fn retry(conn: &Connection, job: &Job, now: i64) -> Result<()> {
 }
 
 pub(crate) fn reschedule(conn: &Connection, job: &Job, at: i64, attempts: u32) -> Result<()> {
+    let pending_token = if job.action == "subscription" && attempts > 0 {
+        job.token.split_once(':').map(|(since, _)| format!("{since}:"))
+    } else {
+        None
+    };
     conn.execute(
-        "UPDATE jobs SET run_after = ?2, attempts = ?3, lease_token = NULL, lease_until = NULL WHERE id = ?1",
-        params![job.id, at, attempts],
+        "UPDATE jobs SET run_after = ?2, attempts = ?3, lease_token = ?4, lease_until = NULL WHERE id = ?1",
+        params![job.id, at, attempts, pending_token],
     )?;
     Ok(())
 }

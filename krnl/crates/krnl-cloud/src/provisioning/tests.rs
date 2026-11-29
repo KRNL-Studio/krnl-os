@@ -653,3 +653,28 @@ async fn worker_does_not_log_escrowed_values() {
         assert!(!log.contains(value));
     }
 }
+
+#[tokio::test]
+async fn telemetry_backup_timestamp_before_verify_backup_still_allows_open() {
+    let f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::VerifyBackup).await;
+    let newer = 9_999_999_999_i64;
+    let ws = WORKSPACE.to_string();
+    f.sql(|conn| {
+        conn.execute("UPDATE resources SET last_verified_backup_at = ?1 WHERE workspace_id = ?2", params![newer, &ws])?;
+        Ok(())
+    });
+    f.run_to(Step::Complete).await;
+    assert!(f.route().is_some());
+    let (reference, at): (Option<String>, Option<i64>) =
+        f.db.with_connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT last_verified_backup, last_verified_backup_at FROM resources WHERE workspace_id = ?1",
+                [&ws],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(reference.is_some());
+    assert_eq!(at, Some(newer));
+}
