@@ -1153,3 +1153,121 @@ async fn deletion_scans_past_two_thousand_unrelated_payments_after_a_lost_first_
         assert_eq!(f.workspace(&id).1, "deleted");
     }
 }
+
+#[tokio::test]
+async fn retention_waits_for_omitted_processing_renewal_when_webhook_is_delayed() {
+    for status in ["on_hold", "paused"] {
+        let f = Workspace::new().await;
+        let due = f.dashboard.workspace(&f.id).3.unwrap();
+        let deadline = due + 30 * DAY;
+        f.dashboard.conn(|c| {
+            c.execute(
+                "UPDATE workspaces SET access_state = 'suspended', suspended_at = ?1, retention_deadline = ?2",
+                params![due, deadline],
+            )
+            .unwrap();
+            c.execute("UPDATE resources SET lifecycle_step = 'suspended', upstream_addr = NULL", []).unwrap();
+            c.execute("UPDATE jobs SET run_after = ?1 WHERE action = 'subscription'", [deadline + DAY]).unwrap();
+        });
+        {
+            let mut fake = f.dashboard.fake.lock().unwrap();
+            fake.subscriptions.get_mut("sub_first").unwrap()["status"] = json!(status);
+            fake.unlisted_payments.push("pay_delayed".into());
+        }
+        f.dashboard.renewal("sub_first", "pay_delayed", deadline, "processing");
+        f.drain(deadline).await;
+        let deadline_poll = f.dashboard.count("SELECT run_after FROM jobs WHERE action = 'subscription'");
+        assert_eq!(deadline_poll, deadline);
+        f.drain(deadline_poll).await;
+        assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
+        assert_eq!(f.dashboard.count("SELECT count(retention_billing_verified_at) FROM workspaces"), 0);
+        assert_eq!(f.dashboard.workspace(&f.id).1, "suspended");
+
+        let retry = f.dashboard.count("SELECT run_after FROM jobs WHERE action = 'subscription'");
+        assert!(retry > deadline);
+        f.drain(retry).await;
+        assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
+        assert_eq!(f.dashboard.count("SELECT count(retention_billing_verified_at) FROM workspaces"), 0);
+
+        let end = f.dashboard.renewal("sub_first", "pay_delayed", deadline, "succeeded");
+        f.dashboard.fake.lock().unwrap().subscriptions.get_mut("sub_first").unwrap()["status"] = json!("active");
+        assert_eq!(
+            f.dashboard
+                .event("msg_delayed", "payment.succeeded", retry + 30, json!({"payment_id": "pay_delayed"}))
+                .await,
+            StatusCode::NO_CONTENT
+        );
+        f.drain((retry + 30).max(f.dashboard.last_delivery())).await;
+        assert_eq!(f.dashboard.workspace(&f.id).1, "active");
+        assert_eq!(f.dashboard.workspace(&f.id).3, Some(end));
+        assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
+    }
+}
+
+#[tokio::test]
+async fn lost_checkout_scans_past_two_thousand_subscriptions_and_payments() {
+    for owner_delete in [false, true] {
+        let provision = ProvisioningFixture::new(Escrow::default(), false);
+        let (f, owner, id) = new_removal_fixture(&provision).await;
+        f.fake.lock().unwrap().lose_checkout_response = true;
+        assert_eq!(f.checkout(&owner, &id, "1", "14").await, StatusCode::SERVICE_UNAVAILABLE);
+        f.activate(0, "sub_late", "cus_alice", f.since);
+        {
+            let mut fake = f.fake.lock().unwrap();
+            fake.subscriptions.remove("sub_late");
+            let payment = fake.payments.get_mut("pay_initial_0").unwrap();
+            payment["subscription_id"] = Value::Null;
+            payment["status"] = json!("processing");
+            for i in 0..2000 {
+                let sub_id = format!("sub_dense_{i:04}");
+                fake.subscriptions.insert(
+                    sub_id.clone(),
+                    json!({
+                        "subscription_id": sub_id,
+                        "product_id": "pdt_solo",
+                        "customer": {"customer_id": "cus_other"},
+                        "status": "active",
+                        "currency": "USD",
+                        "recurring_pre_tax_amount": 900,
+                        "quantity": 1,
+                        "trial_period_days": 0,
+                        "created_at": stamp(f.since),
+                        "next_billing_date": stamp(f.since + 30 * DAY),
+                        "cancel_at_next_billing_date": false,
+                        "metadata": {}
+                    }),
+                );
+                let pay_id = format!("pay_dense_{i:04}");
+                fake.payments.insert(
+                    pay_id.clone(),
+                    json!({
+                        "payment_id": pay_id,
+                        "customer": {"customer_id": "cus_other"},
+                        "status": "succeeded",
+                        "created_at": stamp(f.since)
+                    }),
+                );
+            }
+        }
+        let expiry = lost_checkout_scan_end(&f);
+        if owner_delete {
+            f.conn(|c| c.execute("UPDATE workspaces SET slug = 'hello', access_state = 'active'", []).unwrap());
+            assert_eq!(confirm_delete(&f, &id, &owner, "hello").await.status(), StatusCode::ACCEPTED);
+        }
+        drain_removal(&f, expiry).await;
+        assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE subscription_scan_page IS NULL"), 1);
+        assert_eq!(f.count("SELECT payment_scan_page FROM checkout_attempts"), 20);
+        assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE state = 'open'"), 1);
+        if owner_delete {
+            assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE billing_cancelled_at IS NOT NULL"), 0);
+        }
+
+        f.fake.lock().unwrap().payments.get_mut("pay_initial_0").unwrap()["status"] = json!("failed");
+        drain_removal(&f, expiry + 15).await;
+        assert_eq!(f.count("SELECT count(*) FROM checkout_attempts WHERE state = 'closed'"), 1);
+        if owner_delete {
+            assert_eq!(f.count("SELECT count(*) FROM deletion_journal WHERE completed_at IS NOT NULL"), 1);
+            assert_eq!(f.workspace(&id).1, "deleted");
+        }
+    }
+}

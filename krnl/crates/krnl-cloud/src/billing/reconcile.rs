@@ -15,6 +15,7 @@ pub(super) enum Work {
     Retry,
     Done(&'static str),
     CheckoutOpen(i64),
+    LostCheckoutSubscriptionScanned { next_page: Option<u64>, matched: Option<String>, retry: bool },
     LostCheckoutScanned(Option<u64>),
     CheckoutConflict(String, Vec<String>),
     Subscription(Box<Verification>),
@@ -77,20 +78,43 @@ async fn recover_checkout(db: &ControlDb, billing: &Billing, attempt: Attempt, n
     let Some(id) = &attempt.session else {
         // There is no documented lookup for an unknown checkout session ID. Once a subscription
         // exists, use the exact metadata and its attributed checkout payment to recover it.
-        let matches =
-            provider.find_subscriptions(attempt.created_at - CLOCK_SKEW, &attempt.product, &attempt.metadata()).await?;
-        return match matches.as_slice() {
-            [] if now >= attempt.payment_scan_end() => {
-                let page = attempt.scan_payments(billing).await?;
-                if page.payments.iter().all(|payment| payment.failed_without_subscription()) {
-                    Ok(Work::LostCheckoutScanned(page.next_page))
-                } else {
-                    Ok(Work::Retry)
-                }
+        if attempt.subscription_scan_page.is_some() {
+            let batch = attempt.scan_subscriptions(billing).await?;
+            let mut matches: Vec<String> = attempt
+                .subscription_scan_match
+                .iter()
+                .cloned()
+                .chain(batch.subscriptions.into_iter().map(|sub| sub.subscription_id))
+                .collect();
+            matches.sort_unstable();
+            matches.dedup();
+            if matches.len() > 1 {
+                return Ok(Work::CheckoutConflict(attempt.id, matches));
             }
-            [] => Ok(Work::Retry),
-            [matched] => verify_subscription(db, billing, &matched.subscription_id, None, None).await,
-            _ => Ok(Work::CheckoutConflict(attempt.id, matches.into_iter().map(|sub| sub.subscription_id).collect())),
+            if let Some(next_page) = batch.next_page {
+                return Ok(Work::LostCheckoutSubscriptionScanned {
+                    next_page: Some(next_page),
+                    matched: matches.into_iter().next(),
+                    retry: false,
+                });
+            }
+            if let [matched] = matches.as_slice() {
+                return verify_subscription(db, billing, matched, None, None).await;
+            }
+            return if now >= attempt.payment_scan_end() {
+                Ok(Work::LostCheckoutSubscriptionScanned { next_page: None, matched: None, retry: false })
+            } else {
+                Ok(Work::LostCheckoutSubscriptionScanned { next_page: Some(0), matched: None, retry: true })
+            };
+        }
+        let page = attempt.scan_payments(billing).await?;
+        if let Some(subscription) = page.payments.iter().find_map(|payment| payment.subscription_id.as_deref()) {
+            return verify_subscription(db, billing, subscription, None, None).await;
+        }
+        return if page.payments.iter().all(|payment| payment.failed_without_subscription()) {
+            Ok(Work::LostCheckoutScanned(page.next_page))
+        } else {
+            Ok(Work::Retry)
         };
     };
     let checkout = provider.checkout(id).await?;
@@ -237,18 +261,32 @@ async fn verify_subscription(
         return Ok(Work::Done("cancelled_for_deletion"));
     }
     if attempt.session.is_none() && attempt.state == "open" && event.is_some() {
-        let matches =
-            provider.find_subscriptions(attempt.created_at - CLOCK_SKEW, &attempt.product, &attempt.metadata()).await?;
+        let mut matches = Vec::new();
+        let mut page = 0;
+        loop {
+            let batch = provider
+                .find_subscriptions(
+                    attempt.created_at - CLOCK_SKEW,
+                    &attempt.product,
+                    Some(&sub.customer.customer_id),
+                    &attempt.metadata(),
+                    page,
+                )
+                .await?;
+            matches.extend(batch.subscriptions.into_iter().map(|sub| sub.subscription_id));
+            matches.sort_unstable();
+            matches.dedup();
+            if matches.len() > 1 {
+                break;
+            }
+            let Some(next) = batch.next_page else { break };
+            page = next;
+        }
         match matches.as_slice() {
             [] => return Ok(Work::Retry),
-            [matched] if matched.subscription_id == id => (),
+            [matched] if matched == id => (),
             [_] => return Ok(QUARANTINED),
-            _ => {
-                return Ok(Work::CheckoutConflict(
-                    attempt.id,
-                    matches.into_iter().map(|sub| sub.subscription_id).collect(),
-                ))
-            }
+            _ => return Ok(Work::CheckoutConflict(attempt.id, matches)),
         }
     }
     let mut payments = provider.payments(id).await?;
@@ -289,6 +327,22 @@ pub(super) fn apply(
             };
             close_attempt(conn, &attempt)?;
             Outcome::Done("expired")
+        }
+        Work::LostCheckoutSubscriptionScanned { next_page, matched, retry } => {
+            let Some(attempt) = checkout::attempt(conn, env, &job.reference)?.filter(|attempt| attempt.state == "open")
+            else {
+                return Ok(Outcome::Done("ignored"));
+            };
+            if attempt.session.is_some() {
+                Outcome::At(now)
+            } else {
+                attempt.set_subscription_scan(conn, next_page, matched.as_deref())?;
+                if retry {
+                    Outcome::Retry
+                } else {
+                    Outcome::At(now)
+                }
+            }
         }
         Work::LostCheckoutScanned(next_page) => {
             let Some(attempt) = checkout::attempt(conn, env, &job.reference)?.filter(|attempt| attempt.state == "open")
@@ -681,10 +735,16 @@ fn apply_subscription(
     )?;
     let qualifies =
         access.until.is_some_and(|end| end > now) && (workspace.slug.is_some() || workspace.reservation.is_some());
+    let renewal_settled = verified.payments.iter().any(|payment| {
+        matches!(payment.status.as_deref(), Some("failed" | "cancelled"))
+            && due.is_none_or(|end| payment.created_at.is_some_and(|at| at.as_second() >= end - CLOCK_SKEW))
+    });
     let retention_verified = billing_settled
         && !qualifies
         && (sub.status.is_terminal()
-            || (matches!(sub.status, Status::OnHold | Status::Paused) && due.is_none_or(|end| end <= now)));
+            || (matches!(sub.status, Status::OnHold | Status::Paused)
+                && due.is_none_or(|end| end <= now)
+                && renewal_settled));
     let managed = lifecycle::managed(conn, &attempt.workspace)?;
     let desired = if !qualifies {
         "suspended"

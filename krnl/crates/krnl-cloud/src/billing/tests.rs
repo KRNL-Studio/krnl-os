@@ -103,11 +103,27 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
         (Method::GET, ["payments", id]) => state.payments.get(*id).cloned(),
         (Method::GET, ["refunds", id]) => state.refunds.get(*id).cloned(),
         (Method::GET, ["subscriptions"]) => {
+            let page_size = query["page_size"].parse::<usize>().unwrap();
+            let page_number = query["page_number"].parse::<usize>().unwrap();
             let after = query["created_at_gte"].parse::<Timestamp>().unwrap();
-            Some(json!({ "items": state.subscriptions.values().filter(|item| {
-                item["product_id"] == query["product_id"].as_ref()
-                    && item["created_at"].as_str().unwrap().parse::<Timestamp>().unwrap() >= after
-            }).collect::<Vec<_>>() }))
+            let created = |item: &Value| item["created_at"].as_str().unwrap().parse::<Timestamp>().unwrap();
+            let mut items: Vec<_> = state
+                .subscriptions
+                .values()
+                .filter(|item| {
+                    item["product_id"] == query["product_id"].as_ref()
+                        && query.get("customer_id").is_none_or(|id| item["customer"]["customer_id"] == id.as_ref())
+                        && created(item) >= after
+                })
+                .collect();
+            items.sort_unstable_by(|a, b| {
+                created(b)
+                    .cmp(&created(a))
+                    .then_with(|| a["subscription_id"].as_str().cmp(&b["subscription_id"].as_str()))
+            });
+            Some(
+                json!({ "items": items.into_iter().skip(page_number * page_size).take(page_size).collect::<Vec<_>>() }),
+            )
         }
         (Method::GET, ["payments"]) => {
             let page_size = query["page_size"].parse::<usize>().unwrap();

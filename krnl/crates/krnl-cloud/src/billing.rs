@@ -142,58 +142,80 @@ impl Billing {
             })
             .await?;
         let mut checkout_resolved = attempt.is_none();
+        let mut sub_scan_update: Option<Option<u64>> = None;
         let mut next_page = None;
+        let mut continue_scan = false;
         if let Some(attempt) = &attempt {
-            let matches = self
-                .provider
-                .find_subscriptions(attempt.created_at - checkout::CLOCK_SKEW, &attempt.product, &attempt.metadata())
-                .await?;
-            let discovered: Vec<_> = matches
-                .into_iter()
-                .filter(|sub| sub.metadata.matches(&workspace, &attempt.id))
-                .map(|sub| sub.subscription_id)
-                .collect();
-            checkout_resolved = if let Some(session) = &attempt.session {
-                let checkout = self.provider.checkout(session).await?;
-                ensure!(checkout.id == *session, "Dodo checkout has a different session binding");
-                let expired = checkout.created_at.as_second() + CHECKOUT_TTL <= now;
-                match checkout.payment_id {
-                    Some(id) => {
-                        ensure!(valid_id(&id), "invalid Dodo checkout payment binding");
-                        let payment = self.provider.payment(&id).await?;
-                        ensure!(
-                            payment.payment_id == id && payment.checkout_session_id.as_ref() == Some(session),
-                            "Dodo payment has a different checkout binding"
-                        );
+            if attempt.subscription_scan_page.is_some() {
+                let batch = attempt.scan_subscriptions(self).await?;
+                ids.extend(
+                    batch
+                        .subscriptions
+                        .into_iter()
+                        .filter(|sub| sub.metadata.matches(&workspace, &attempt.id))
+                        .map(|sub| sub.subscription_id),
+                );
+                if let Some(next) = batch.next_page {
+                    sub_scan_update = Some(Some(next));
+                    continue_scan = true;
+                    checkout_resolved = true;
+                }
+            }
+            if !continue_scan {
+                checkout_resolved = if let Some(session) = &attempt.session {
+                    let checkout = self.provider.checkout(session).await?;
+                    ensure!(checkout.id == *session, "Dodo checkout has a different session binding");
+                    let expired = checkout.created_at.as_second() + CHECKOUT_TTL <= now;
+                    let resolved = match checkout.payment_id {
+                        Some(id) => {
+                            ensure!(valid_id(&id), "invalid Dodo checkout payment binding");
+                            let payment = self.provider.payment(&id).await?;
+                            ensure!(
+                                payment.payment_id == id && payment.checkout_session_id.as_ref() == Some(session),
+                                "Dodo payment has a different checkout binding"
+                            );
+                            if let Some(subscription) = payment.subscription_id {
+                                ids.push(subscription);
+                                true
+                            } else {
+                                expired
+                                    && matches!(payment.status.as_deref(), Some("failed" | "cancelled"))
+                                    && matches!(checkout.payment_status.as_deref(), Some("failed" | "cancelled"))
+                            }
+                        }
+                        None => {
+                            expired && matches!(checkout.payment_status.as_deref(), None | Some("failed" | "cancelled"))
+                        }
+                    };
+                    if !resolved && attempt.subscription_scan_page != Some(0) {
+                        sub_scan_update = Some(Some(0));
+                    }
+                    resolved
+                } else if now >= attempt.payment_scan_end() {
+                    if attempt.subscription_scan_page.is_some() {
+                        sub_scan_update = Some(None);
+                    }
+                    let page = attempt.scan_payments(self).await?;
+                    next_page = page.next_page;
+                    let mut settled = true;
+                    for payment in page.payments {
                         if let Some(subscription) = payment.subscription_id {
                             ids.push(subscription);
-                            true
                         } else {
-                            expired
-                                && matches!(payment.status.as_deref(), Some("failed" | "cancelled"))
-                                && matches!(checkout.payment_status.as_deref(), Some("failed" | "cancelled"))
+                            settled &= payment.failed_without_subscription();
                         }
                     }
-                    None => {
-                        expired && matches!(checkout.payment_status.as_deref(), None | Some("failed" | "cancelled"))
+                    if settled && next_page.is_some() {
+                        continue_scan = true;
                     }
-                }
-            } else if now >= attempt.payment_scan_end() {
-                let page = attempt.scan_payments(self).await?;
-                next_page = page.next_page;
-                let mut settled = true;
-                for payment in page.payments {
-                    if let Some(subscription) = payment.subscription_id {
-                        ids.push(subscription);
-                    } else {
-                        settled &= payment.failed_without_subscription();
+                    settled
+                } else {
+                    if attempt.subscription_scan_page != Some(0) {
+                        sub_scan_update = Some(Some(0));
                     }
-                }
-                settled
-            } else {
-                false
-            };
-            ids.extend(discovered);
+                    false
+                };
+            }
         }
         ids.sort();
         ids.dedup();
@@ -202,9 +224,31 @@ impl Billing {
             let status = self.cancel_subscription(&workspace, &id).await?;
             confirmed.push((id, status));
         }
-        ensure!(checkout_resolved, "workspace checkout is still settling");
         let job_id = job.id;
         let token = job.token.clone();
+        if !checkout_resolved {
+            if !confirmed.is_empty() || sub_scan_update.is_some() {
+                db.run(move |conn| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    if !queue::lease_held(&tx, job_id, &token, clock())? {
+                        return Ok(());
+                    }
+                    for (id, status) in confirmed {
+                        tx.execute(
+                            "UPDATE subscriptions SET state = ?3 WHERE environment = ?1 AND subscription_id = ?2",
+                            params![env, id, status],
+                        )?;
+                    }
+                    if let (Some(attempt), Some(next_sub)) = (attempt, sub_scan_update) {
+                        attempt.set_subscription_scan(&tx, next_sub, None)?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await?;
+            }
+            anyhow::bail!("workspace checkout is still settling");
+        }
         db.run(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if !queue::lease_held(&tx, job_id, &token, clock())? {
@@ -217,19 +261,23 @@ impl Billing {
                 )?;
             }
             if let Some(attempt) = attempt {
+                if let Some(next_sub) = sub_scan_update {
+                    attempt.set_subscription_scan(&tx, next_sub, None)?;
+                }
                 if let Some(next_page) = next_page {
                     attempt.advance_payment_scan(&tx, next_page)?;
-                } else if tx.execute(
-                    "UPDATE checkout_attempts SET state = 'closed', checkout_url = NULL
-                     WHERE id = ?1 AND state = 'open' AND session_id IS ?2",
-                    params![attempt.id, attempt.session],
-                )? == 0
+                } else if !continue_scan
+                    && tx.execute(
+                        "UPDATE checkout_attempts SET state = 'closed', checkout_url = NULL
+                         WHERE id = ?1 AND state = 'open' AND session_id IS ?2",
+                        params![attempt.id, attempt.session],
+                    )? == 0
                 {
                     return Ok(false);
                 }
             }
             tx.commit()?;
-            Ok(next_page.is_none())
+            Ok(!continue_scan)
         })
         .await
     }

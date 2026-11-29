@@ -168,6 +168,11 @@ pub(super) struct CheckoutPaymentBatch {
     pub next_page: Option<u64>,
 }
 
+pub(super) struct SubscriptionBatch {
+    pub subscriptions: Vec<SubscriptionRef>,
+    pub next_page: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Refund {
     pub refund_id: String,
@@ -182,7 +187,14 @@ pub(super) struct Refund {
 pub(super) trait Dodo: Send + Sync {
     async fn create_checkout(&self, request: CheckoutRequest<'_>) -> Result<CheckoutCreation>;
     async fn checkout(&self, id: &str) -> Result<CheckoutStatus>;
-    async fn find_subscriptions(&self, since: i64, product: &str, metadata: &Metadata) -> Result<Vec<SubscriptionRef>>;
+    async fn find_subscriptions(
+        &self,
+        since: i64,
+        product: &str,
+        customer: Option<&str>,
+        metadata: &Metadata,
+        first_page: u64,
+    ) -> Result<SubscriptionBatch>;
     async fn subscription(&self, id: &str) -> Result<Subscription>;
     async fn cancel_subscription(&self, id: &str) -> Result<()>;
     async fn payments(&self, subscription: &str) -> Result<Vec<Payment>>;
@@ -316,14 +328,34 @@ impl Dodo for HttpDodo {
         self.send(self.request(Method::GET, &["checkouts", id])?).await
     }
 
-    async fn find_subscriptions(&self, since: i64, product: &str, metadata: &Metadata) -> Result<Vec<SubscriptionRef>> {
+    async fn find_subscriptions(
+        &self,
+        since: i64,
+        product: &str,
+        customer: Option<&str>,
+        metadata: &Metadata,
+        first_page: u64,
+    ) -> Result<SubscriptionBatch> {
+        const SCAN_PAGES: u64 = 4;
         let since = Timestamp::from_second(since).context("invalid checkout creation time")?.to_string();
-        let mut items: Vec<SubscriptionRef> =
-            self.list("subscriptions", &[("created_at_gte", &since), ("product_id", product)]).await?;
-        items.retain(|item| &item.metadata == metadata);
-        items.sort_unstable_by(|a, b| a.subscription_id.cmp(&b.subscription_id));
-        items.dedup_by(|a, b| a.subscription_id == b.subscription_id);
-        Ok(items)
+        let mut filters = vec![("created_at_gte", since.as_str()), ("product_id", product)];
+        if let Some(customer) = customer {
+            filters.push(("customer_id", customer));
+        }
+        let mut subscriptions = Vec::new();
+        let mut next_page = Some(first_page + SCAN_PAGES);
+        for page in first_page..first_page + SCAN_PAGES {
+            let items: Vec<SubscriptionRef> = self.page("subscriptions", &filters, page).await?;
+            let has_more = items.len() >= PAGE_SIZE;
+            subscriptions.extend(items.into_iter().filter(|item| &item.metadata == metadata));
+            if !has_more {
+                next_page = None;
+                break;
+            }
+        }
+        subscriptions.sort_unstable_by(|a, b| a.subscription_id.cmp(&b.subscription_id));
+        subscriptions.dedup_by(|a, b| a.subscription_id == b.subscription_id);
+        Ok(SubscriptionBatch { subscriptions, next_page })
     }
 
     async fn subscription(&self, id: &str) -> Result<Subscription> {

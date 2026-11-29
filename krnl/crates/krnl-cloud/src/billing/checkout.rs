@@ -10,7 +10,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{
-    dodo::{CheckoutCreation, CheckoutPaymentBatch},
+    dodo::{CheckoutCreation, CheckoutPaymentBatch, SubscriptionBatch},
     queue, Billing, DAY,
 };
 use crate::db::Plan;
@@ -35,6 +35,8 @@ pub(super) struct Attempt {
     pub verified_email: Option<String>,
     pub created_at: i64,
     pub create_until: i64,
+    pub subscription_scan_page: Option<u64>,
+    pub subscription_scan_match: Option<String>,
     pub payment_scan_page: u64,
     pub session: Option<String>,
     pub url: Option<String>,
@@ -49,6 +51,33 @@ impl Attempt {
     pub fn payment_scan_end(&self) -> i64 {
         // The last possible session can live for a full TTL after the create window.
         self.create_until.max(self.created_at) + SESSION_TTL + CLOCK_SKEW
+    }
+
+    pub async fn scan_subscriptions(&self, billing: &Billing) -> Result<SubscriptionBatch> {
+        billing
+            .provider
+            .find_subscriptions(
+                self.created_at - CLOCK_SKEW,
+                &self.product,
+                self.customer.as_deref(),
+                &self.metadata(),
+                self.subscription_scan_page.unwrap_or(0),
+            )
+            .await
+    }
+
+    pub fn set_subscription_scan(
+        &self,
+        conn: &Connection,
+        next_page: Option<u64>,
+        matched: Option<&str>,
+    ) -> Result<()> {
+        conn.execute(
+            "UPDATE checkout_attempts SET subscription_scan_page = ?2, subscription_scan_match = ?3
+             WHERE id = ?1 AND state = 'open' AND subscription_scan_page IS ?4",
+            params![self.id, next_page, matched, self.subscription_scan_page],
+        )?;
+        Ok(())
     }
 
     pub async fn scan_payments(&self, billing: &Billing) -> Result<CheckoutPaymentBatch> {
@@ -84,7 +113,7 @@ impl Attempt {
 const ATTEMPT_COLUMNS: &str = "
     SELECT id, workspace_id, owner_id, generation, product_id, quantity, amount,
            trial_days, expected_customer, created_at, session_id, checkout_url, state, verified_email, create_until,
-           payment_scan_page
+           payment_scan_page, subscription_scan_page, subscription_scan_match
       FROM checkout_attempts WHERE environment = ?1";
 
 fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
@@ -105,6 +134,8 @@ fn attempt_row(row: &Row<'_>) -> krnl_store::rusqlite::Result<Attempt> {
         verified_email: row.get(13)?,
         create_until: row.get(14)?,
         payment_scan_page: row.get(15)?,
+        subscription_scan_page: row.get(16)?,
+        subscription_scan_match: row.get(17)?,
     })
 }
 
@@ -259,6 +290,8 @@ fn start(
         verified_email: Some(email),
         created_at: clock,
         create_until: clock + CREATE_WINDOW,
+        subscription_scan_page: Some(0),
+        subscription_scan_match: None,
         payment_scan_page: 0,
         session: None,
         url: None,

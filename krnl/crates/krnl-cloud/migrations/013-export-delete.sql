@@ -1,5 +1,7 @@
 ALTER TABLE workspaces ADD COLUMN retention_billing_verified_at INTEGER;
 ALTER TABLE checkout_attempts ADD COLUMN create_until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE checkout_attempts ADD COLUMN subscription_scan_page INTEGER DEFAULT 0;
+ALTER TABLE checkout_attempts ADD COLUMN subscription_scan_match TEXT;
 ALTER TABLE checkout_attempts ADD COLUMN payment_scan_page INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE workspaces ADD COLUMN export_last_claim INTEGER NOT NULL DEFAULT 0;
 
