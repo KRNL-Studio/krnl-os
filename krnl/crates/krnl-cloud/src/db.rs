@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/009-email-outbox.sql"),
     include_str!("../migrations/010-workos-organisation.sql"),
     include_str!("../migrations/011-lifecycle.sql"),
+    include_str!("../migrations/012-removal-started.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;

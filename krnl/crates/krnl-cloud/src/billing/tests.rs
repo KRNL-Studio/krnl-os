@@ -1266,15 +1266,20 @@ async fn checkout_checks_provider_email_on_binding_and_before_reusing_a_customer
 
 #[tokio::test]
 async fn verified_billing_suspension_revokes_an_open_gateway_stream() {
-    check_billing_suspension(false).await;
+    check_billing_suspension(false, false).await;
 }
 
 #[tokio::test]
 async fn unverified_entitlement_expiry_revokes_an_open_gateway_stream() {
-    check_billing_suspension(true).await;
+    check_billing_suspension(true, false).await;
 }
 
-async fn check_billing_suspension(provider_unavailable: bool) {
+#[tokio::test]
+async fn paid_recovery_preserves_a_claimed_purge_for_review() {
+    check_billing_suspension(false, true).await;
+}
+
+async fn check_billing_suspension(provider_unavailable: bool, purge_claimed: bool) {
     use http_body_util::BodyExt;
 
     let f = Fixture::new().await;
@@ -1315,9 +1320,9 @@ async fn check_billing_suspension(provider_unavailable: bool) {
 
     f.conn(|conn| {
         conn.execute(
-            "INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after)
-             VALUES ('test', 'purge', ?1, ?1, 2, ?2)",
-            params![id, due],
+            "INSERT INTO jobs (environment, action, reference, workspace_id, generation, run_after, attempts)
+             VALUES ('test', 'purge', ?1, ?1, 2, ?2, ?3)",
+            params![id, due, purge_claimed],
         )
         .unwrap();
     });
@@ -1331,8 +1336,15 @@ async fn check_billing_suspension(provider_unavailable: bool) {
     f.drain(due.max(f.last_delivery())).await;
     assert_eq!(f.workspace(&id).1, "suspended");
     assert_eq!(f.workspace(&id).3, Some(end));
-    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'resume' AND generation = 2"), 1);
-    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'purge'"), 1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM jobs WHERE action = 'resume' AND generation = 2"),
+        i64::from(!purge_claimed)
+    );
+    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'purge'"), i64::from(purge_claimed));
+    assert_eq!(
+        f.count("SELECT count(*) FROM resources WHERE lifecycle_review = 'workspace removal was already claimed'"),
+        i64::from(purge_claimed)
+    );
 }
 
 #[tokio::test]

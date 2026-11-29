@@ -172,9 +172,11 @@ have autostart disabled. Once Fly confirms the stop, the worker records a 30-day
 deadline and queues the owner's suspension email. If the final backup fails, ingress stays
 closed and the machine and volume are held for operator review.
 
-If billing recovers during retention, the worker cancels queued removal under the workspace
-lease, starts the original machine and verifies readiness and the mounted workspace identity.
-It lifts the write fence before reopening ingress and clearing the retention deadline.
+If billing recovers during retention, the billing transaction cancels unclaimed removal jobs.
+If a removal has already been claimed or started, the workspace stays closed for operator review.
+The resume worker checks for removal again, starts the original machine and verifies readiness
+and the mounted workspace identity. It lifts the write fence before reopening ingress and
+clearing the retention deadline.
 Removal and purge execution are outside this worker. Before deploying the updated control
 plane, upgrade existing machines to a core build with the private fence and final backup
 endpoints and record the installed image digest.

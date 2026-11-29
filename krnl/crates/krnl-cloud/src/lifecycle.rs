@@ -35,13 +35,13 @@ pub(crate) fn managed(conn: &Connection, id: &str) -> Result<bool> {
 }
 
 pub(crate) fn request_resume(tx: &Transaction<'_>, env: &str, id: &str, generation: i64, now: i64) -> Result<()> {
-    let recoverable: bool = tx.query_row(
-        "SELECT r.lifecycle_review IS NULL AND (w.retention_deadline IS NULL OR w.retention_deadline > ?2)
+    let (within_retention, needs_review): (bool, bool) = tx.query_row(
+        "SELECT w.retention_deadline IS NULL OR w.retention_deadline > ?2, r.lifecycle_review IS NOT NULL
             FROM workspaces w JOIN resources r ON w.id = r.workspace_id WHERE w.id = ?1",
         params![id, now],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if recoverable {
+    if within_retention && cancel_pending_removal(tx, id)? && !needs_review {
         queue::enqueue(tx, env, "resume", id, Some((id, generation)), now)?;
     }
     Ok(())
@@ -190,7 +190,7 @@ fn cancel_pending_removal(tx: &Transaction<'_>, id: &str) -> Result<bool> {
     // An expired lease still records a claim. Attempts cover removals waiting to retry.
     tx.execute(
         "DELETE FROM jobs WHERE workspace_id = ?1 AND action IN ('purge', 'delete')
-           AND attempts = 0 AND lease_token IS NULL AND lease_until IS NULL",
+           AND attempts = 0 AND deletion_started = 0 AND lease_token IS NULL AND lease_until IS NULL",
         [id],
     )?;
     let started: bool = tx.query_row(
@@ -200,7 +200,8 @@ fn cancel_pending_removal(tx: &Transaction<'_>, id: &str) -> Result<bool> {
     )?;
     if started {
         tx.execute(
-            "UPDATE resources SET lifecycle_review = 'workspace removal was already claimed' WHERE workspace_id = ?1",
+            "UPDATE resources SET lifecycle_review = 'workspace removal was already claimed'
+             WHERE workspace_id = ?1 AND lifecycle_review IS NULL",
             [id],
         )?;
     }

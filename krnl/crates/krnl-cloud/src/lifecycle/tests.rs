@@ -86,6 +86,15 @@ fn enqueue(f: &Fixture, action: &str, generation: i64) {
     f.sql(|conn| queue::enqueue(conn, "test", action, &id, Some((&id, generation)), f.now));
 }
 
+fn recover(f: &Fixture) {
+    f.sql(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        request_resume(&tx, "test", &WORKSPACE.to_string(), 2, f.now)?;
+        tx.commit()?;
+        Ok(())
+    });
+}
+
 #[tokio::test]
 async fn checkpoints_backup_before_stop_and_cancels_unclaimed_removal_before_reopening() {
     let (f, core) = setup(false).await;
@@ -104,14 +113,17 @@ async fn checkpoints_backup_before_stop_and_cancels_unclaimed_removal_before_reo
 
     // Recovery can arrive before the suspension job has finished. The original stop
     // checkpoint still has to finish before the resume job can take the same lease.
-    enqueue(&f, "resume", 2);
+    enqueue(&f, "purge", 2);
+    enqueue(&f, "delete", 2);
+    recover(&f);
+    assert_eq!(f.text("SELECT action FROM jobs WHERE action IN ('purge', 'delete')"), None);
     assert!(f.tick().await);
     assert_eq!(f.cloud.machine_state(), "stopped");
     let deadline = f.text("SELECT CAST(retention_deadline AS TEXT) FROM workspaces").unwrap();
     assert_eq!(deadline.parse::<i64>().unwrap(), f.now + RETENTION);
     assert_eq!(f.text("SELECT state FROM email_outbox WHERE kind = 'suspended'").as_deref(), Some("pending"));
 
-    enqueue(&f, "purge", 2);
+    // A removal queued after billing recovery still has to pass the worker's check.
     enqueue(&f, "delete", 2);
     assert!(f.tick().await);
     assert!(f.route().is_none());
@@ -154,32 +166,28 @@ async fn failed_final_backup_leaves_ingress_closed_and_the_original_volume_runni
 }
 
 #[tokio::test]
-async fn recovery_waits_for_a_removal_lease_and_requires_review_after_it_expires() {
-    let (mut f, core) = setup(false).await;
-    while f.tick().await {}
-    enqueue(&f, "purge", 2);
-    f.sql(|conn| {
-        conn.execute(
-            "UPDATE jobs SET attempts = 1, lease_until = ?1, lease_token = 'purge-lease' WHERE action = 'purge'",
-            [f.now + 1],
-        )?;
-        Ok(())
-    });
-    enqueue(&f, "resume", 2);
-    assert!(!f.tick().await);
-    assert_eq!(f.cloud.machine_state(), "stopped");
-
-    f.now += 1;
-    assert!(f.tick().await);
-    assert_eq!(f.text("SELECT action FROM jobs WHERE action = 'purge'").as_deref(), Some("purge"));
-    assert_eq!(
-        f.text("SELECT lifecycle_review FROM resources").as_deref(),
-        Some("workspace removal was already claimed")
-    );
-    assert!(!f.tick().await);
-    assert_eq!(f.cloud.machine_state(), "stopped");
-    assert!(core.lock().unwrap().fenced);
-    assert!(f.route().is_none());
+async fn recovery_preserves_started_removal_and_flags_it_before_queueing_resume() {
+    for claimed_by in ["attempts = 1", "deletion_started = 1", "lease_token = 'purge-lease', lease_until = 1"] {
+        let (f, core) = setup(false).await;
+        while f.tick().await {}
+        enqueue(&f, "purge", 2);
+        enqueue(&f, "delete", 2);
+        f.sql(|conn| {
+            conn.execute(&format!("UPDATE jobs SET {claimed_by} WHERE action = 'purge'"), [])?;
+            Ok(())
+        });
+        recover(&f);
+        assert_eq!(f.text("SELECT action FROM jobs WHERE action = 'purge'").as_deref(), Some("purge"));
+        assert_eq!(f.text("SELECT action FROM jobs WHERE action IN ('delete', 'resume')"), None);
+        assert_eq!(
+            f.text("SELECT lifecycle_review FROM resources").as_deref(),
+            Some("workspace removal was already claimed")
+        );
+        assert!(!f.tick().await);
+        assert_eq!(f.cloud.machine_state(), "stopped");
+        assert!(core.lock().unwrap().fenced);
+        assert!(f.route().is_none());
+    }
 }
 
 #[tokio::test]

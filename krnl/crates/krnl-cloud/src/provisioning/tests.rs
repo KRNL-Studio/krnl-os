@@ -523,6 +523,49 @@ async fn completed_workspace_requires_a_billing_deadline_to_route() {
 }
 
 #[tokio::test]
+async fn billing_suspension_preserves_a_token_issued_during_provisioning() {
+    let f = Fixture::new(Escrow::default(), false);
+    f.run_to(Step::BucketToken).await;
+    let (issued, reply) = f.cloud.pause_token_reply();
+    let tick = f.tick();
+    tokio::pin!(tick);
+    tokio::select! {
+        issued = issued => issued.unwrap(),
+        result = &mut tick => panic!("provisioning finished before the token reply: {result:?}"),
+    }
+    assert_eq!(f.text("SELECT r2_token_id FROM resources"), None);
+    f.sql(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE workspaces SET access_state = 'suspended', billing_access_until = ?1", [f.now])?;
+        assert_eq!(crate::lifecycle::revoke_ingress(&tx, &WORKSPACE.to_string(), 1)?, 2);
+        tx.commit()?;
+        Ok(())
+    });
+    reply.send(()).unwrap();
+    assert!(tick.await);
+
+    let keys = CredentialEscrow::load(&*f.escrow, WORKSPACE).await.unwrap().expect("issued token must be escrowed");
+    assert!(f.cloud.matches_storage_credentials(&keys));
+    assert_eq!(f.text("SELECT r2_token_id FROM resources").as_deref(), Some(keys.access_key_id()));
+    assert_eq!(f.step(), Some(Step::BucketToken));
+    assert_eq!(
+        f.text("SELECT CAST(generation AS TEXT) FROM jobs WHERE action = 'provision' AND lease_token IS NULL")
+            .as_deref(),
+        Some("2")
+    );
+    assert_eq!(f.text("SELECT upstream_addr FROM resources"), None);
+    assert!(f.route().is_none());
+
+    f.sql(|conn| {
+        conn.execute("UPDATE workspaces SET access_state = 'active', billing_access_until = ?1", [f.now + 86_400])?;
+        Ok(())
+    });
+    f.run_to(Step::Complete).await;
+    assert!(f.route().is_some());
+    f.assert_once();
+}
+
+#[tokio::test]
 async fn billing_suspension_keeps_a_provisioning_job_with_an_in_flight_checkpoint() {
     let f = Fixture::new(Escrow::default(), false);
     f.run_to(Step::Open).await;
