@@ -228,6 +228,7 @@ pub fn client_for(db: Option<&Path>, bucket: &str) -> Result<Arc<S3Client>> {
 pub struct Listed {
     pub key: String,
     pub size: u64,
+    pub last_modified: Option<jiff::Timestamp>,
 }
 
 /// An answer from the bucket, read whole.
@@ -709,8 +710,9 @@ impl S3Client {
             for block in xml_blocks(&text, "Contents") {
                 let key = xml_value(block, "Key").context("a listed object had no key")?;
                 let size = xml_value(block, "Size").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                let last_modified = xml_value(block, "LastModified").and_then(|s| s.trim().parse().ok());
                 ensure!(key.starts_with(under), "the listing named {key:?}, outside {under:?}");
-                out.push(Listed { key, size });
+                out.push(Listed { key, size, last_modified });
             }
             if xml_value(&text, "IsTruncated").as_deref() != Some("true") {
                 return Ok(out);

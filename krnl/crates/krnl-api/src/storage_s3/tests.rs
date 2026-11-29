@@ -872,7 +872,7 @@ fn a_listing_follows_its_pages_and_stays_in_its_prefix() {
     client.put("ws/other", Bytes::from_static(b"x")).unwrap();
     let listed = client.list("ws/backups/").unwrap();
     assert_eq!(listed.len(), 5);
-    assert_eq!(listed[4], Listed { key: "ws/backups/b4".into(), size: 5 });
+    assert_eq!(listed[4], Listed { key: "ws/backups/b4".into(), size: 5, last_modified: None });
 }
 
 #[tokio::test]

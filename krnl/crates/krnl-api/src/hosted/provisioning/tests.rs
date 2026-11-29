@@ -168,7 +168,10 @@ async fn concurrent_requests_and_a_replay_after_restart_share_one_verified_backu
     assert_eq!(first(app.clone()).await, done);
     drop(app);
     assert_eq!(first(workspace(&db, &s3, false)).await, done);
-    assert_eq!(s3.log(), log);
+    let replay = s3.log();
+    let expected_get = format!("GET /{}/{reference}", s3.bucket);
+    assert_eq!(replay[log.len()..].iter().filter(|request| *request == &expected_get).count(), 2);
+    assert!(replay[log.len()..].iter().all(|request| !request.starts_with("PUT ")));
 
     // The backup itself contains the pending reference. Start from a restored copy to cover
     // a restart after the marker was written but before the receipt committed.

@@ -974,7 +974,7 @@ async fn expired_job_lease_is_reclaimed_and_provider_outage_fails_closed() {
     assert_eq!(fixture.workspace(&id).2, "unprovisioned");
     assert_eq!(
         fixture
-            .count("SELECT count(*) FROM jobs WHERE action = 'subscription' AND attempts = 1 AND lease_token IS NULL"),
+            .count("SELECT count(*) FROM jobs WHERE action = 'subscription' AND attempts = 1 AND lease_until IS NULL"),
         1
     );
     fixture.fake.lock().unwrap().unavailable = false;

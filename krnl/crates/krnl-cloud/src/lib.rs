@@ -6,6 +6,7 @@ mod email;
 mod gateway;
 mod invites;
 mod lifecycle;
+mod ops;
 pub mod policy;
 pub mod providers;
 mod provisioning;
@@ -40,6 +41,7 @@ use zeroize::Zeroizing;
 use db::{AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
 
 pub use invites::run_invite_command;
+pub use ops::run_ops_command;
 pub use providers::escrow::run_escrow_command;
 
 const FLOW_COOKIE: &str = "__Host-krnl_cloud_flow";
@@ -161,6 +163,7 @@ fn config_key(get: impl Fn(&str) -> Option<String>, name: &str) -> Result<Zeroiz
     Ok(key)
 }
 
+#[derive(Clone)]
 struct DatabaseConfig {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
@@ -171,7 +174,7 @@ impl DatabaseConfig {
         Ok(Self { path: required(&get, "KRNL_CLOUD_DB_PATH")?.into(), key: config_key(get, "KRNL_CLOUD_DB_KEY_HEX")? })
     }
 
-    fn open(self) -> Result<ControlDb> {
+    fn open(&self) -> Result<ControlDb> {
         ControlDb::open(&self.path, &self.key)
     }
 }
@@ -213,6 +216,7 @@ type RefreshLocks = Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>;
 
 struct Dashboard {
     db: ControlDb,
+    ops: ops::Operations,
     billing: Option<Arc<billing::Billing>>,
     provisioning: Option<Arc<provisioning::Worker>>,
     gateway: Arc<gateway::Gateway>,
@@ -231,12 +235,15 @@ impl Dashboard {
     fn new(config: Config) -> Result<Self> {
         let derive = |purpose: &str| Zeroizing::new(keyed_hash(&config.cookie_key, purpose.as_bytes()));
         let refresh_key = derive("krnl-cloud refresh/v1");
+        let mut ops = ops::Operations::new(ops::Config::from_env()?);
         let db = config.database.open()?;
         if let Some(billing) = &config.billing {
             billing.pin_environment(&db)?;
         }
+        ops.start_backup_worker(&config.database)?;
         Ok(Self {
             db,
+            ops,
             billing: config.billing,
             provisioning: config.provisioning,
             gateway: Arc::new(gateway::Gateway::new(config.gateway)),
@@ -409,11 +416,16 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
         .route("/workspaces/{id}/exports/{export_id}", get(lifecycle::export::status))
         .route("/workspaces/{id}/exports/{export_id}/download", get(lifecycle::export::download))
         .route("/workspace-open.js", get(gateway::open_script))
+        .route("/api/operator/ops", get(ops::status))
+        .route("/api/operator/workspaces/{id}/telemetry", post(ops::record_telemetry))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .merge(billing::routes())
         .layer(middleware::from_fn_with_state(state.clone(), dashboard_boundary))
         .with_state(state.clone());
-    Router::new().fallback_service(dashboard).layer(middleware::from_fn_with_state(state, gateway::route_host))
+    Router::new()
+        .fallback_service(dashboard)
+        .layer(middleware::from_fn_with_state(state.clone(), gateway::route_host))
+        .layer(middleware::from_fn_with_state(state, ops::boundary))
 }
 
 async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, next: Next) -> Response {
@@ -664,7 +676,8 @@ struct WorkspaceRequest {
     slug: String,
     plan: Plan,
     seats: u32,
-    csrf_token: Option<String>,
+    #[serde(rename = "csrf_token")]
+    _csrf_token: Option<String>,
     invite: Option<String>,
 }
 
@@ -684,12 +697,23 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
     }
     state.account(digest).await?;
     let payload = if is_form {
-        Form::<WorkspaceRequest>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST).and_then(
-            |Form(form)| {
-                state.check_csrf(&digest, &headers, form.csrf_token.as_deref())?;
-                Ok(form)
-            },
-        )
+        let body = axum::body::Bytes::from_request(request, &state).await.map_err(|error| error.status())?;
+        let mut tokens =
+            url::form_urlencoded::parse(&body).filter_map(|(key, value)| (key == "csrf_token").then_some(value));
+        let token = match (tokens.next(), tokens.next()) {
+            (Some(token), None) => Some(token),
+            _ => None,
+        };
+        state.check_csrf(&digest, &headers, token.as_deref())?;
+        let form_request = Request::builder()
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(body))
+            .expect("valid form request");
+        Form::<WorkspaceRequest>::from_request(form_request, &state)
+            .await
+            .map(|Form(form)| form)
+            .map_err(|_| StatusCode::BAD_REQUEST)
     } else {
         Json::<WorkspaceRequest>::from_request(request, &state)
             .await
