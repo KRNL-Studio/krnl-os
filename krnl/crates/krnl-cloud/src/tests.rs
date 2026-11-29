@@ -720,6 +720,30 @@ async fn urlencoded_forms_reject_missing_foreign_and_cross_origin_csrf() {
 }
 
 #[tokio::test]
+async fn rejected_workspace_form_csrf_does_not_use_reservation_quota() {
+    let h = Harness::new();
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    let invite = h.issue(EMAIL);
+    let fields =
+        [("display_name", "Name"), ("slug", "some-slug"), ("plan", "solo"), ("seats", "1"), ("invite", &invite)];
+    let malformed = [("slug", "some-slug"), ("seats", "not-a-number")];
+    let submit = |token| form_request("/workspaces", &cookie, ORIGIN, token, &fields);
+    let submit_malformed = |token| form_request("/workspaces", &cookie, ORIGIN, token, &malformed);
+    for token in [None, Some("invalid")] {
+        assert_eq!(h.request(submit(token)).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(h.request(submit_malformed(token)).await.status(), StatusCode::FORBIDDEN);
+    }
+    let conn = h.conn();
+    let attempts = || conn.query_row("SELECT count(*) FROM workspace_attempts", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(attempts(), 0);
+    assert_eq!(h.request(submit_malformed(Some(csrf(&page)))).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(attempts(), 1);
+    assert_eq!(h.request(submit(Some(csrf(&page)))).await.status(), StatusCode::SEE_OTHER);
+    assert_eq!(attempts(), 2);
+}
+
+#[tokio::test]
 async fn logout_form_ends_the_local_session_and_redirects_to_workos() {
     let h = Harness::new();
     let cookie = h.signin("user_alice").await;

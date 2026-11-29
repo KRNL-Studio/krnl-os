@@ -636,7 +636,8 @@ struct WorkspaceRequest {
     slug: String,
     plan: Plan,
     seats: u32,
-    csrf_token: Option<String>,
+    #[serde(rename = "csrf_token")]
+    _csrf_token: Option<String>,
     invite: Option<String>,
 }
 
@@ -656,12 +657,23 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
     }
     state.account(digest).await?;
     let payload = if is_form {
-        Form::<WorkspaceRequest>::from_request(request, &state).await.map_err(|_| StatusCode::BAD_REQUEST).and_then(
-            |Form(form)| {
-                state.check_csrf(&digest, &headers, form.csrf_token.as_deref())?;
-                Ok(form)
-            },
-        )
+        let body = axum::body::Bytes::from_request(request, &state).await.map_err(|error| error.status())?;
+        let mut tokens =
+            url::form_urlencoded::parse(&body).filter_map(|(key, value)| (key == "csrf_token").then_some(value));
+        let token = match (tokens.next(), tokens.next()) {
+            (Some(token), None) => Some(token),
+            _ => None,
+        };
+        state.check_csrf(&digest, &headers, token.as_deref())?;
+        let form_request = Request::builder()
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(body))
+            .expect("valid form request");
+        Form::<WorkspaceRequest>::from_request(form_request, &state)
+            .await
+            .map(|Form(form)| form)
+            .map_err(|_| StatusCode::BAD_REQUEST)
     } else {
         Json::<WorkspaceRequest>::from_request(request, &state)
             .await

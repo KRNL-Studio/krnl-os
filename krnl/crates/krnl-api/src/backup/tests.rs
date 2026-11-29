@@ -854,6 +854,93 @@ fn scheduled_workspace(name: &str) -> (World, MockS3) {
     (w, s3)
 }
 
+fn first_backup_workspace() -> (World, MockS3, FirstBackup) {
+    let (w, s3) = scheduled_workspace("first-verified");
+    w.app.install_backups(quick(2)).unwrap();
+    let first = first_verified(&w.app, || Ok(())).unwrap();
+    (w, s3, first)
+}
+
+#[test]
+fn first_verified_backup_reuses_the_cached_receipt_after_reading_the_object() {
+    let (w, s3, first) = first_backup_workspace();
+    let before = s3.log().len();
+    let repeated = first_verified(&w.app, || Ok(())).unwrap();
+    assert_eq!(repeated.reference, first.reference);
+    assert_eq!(repeated.created_at, first.created_at);
+    let log = s3.log();
+    assert!(log[before..].iter().any(|request| request == &format!("GET /{}/{}", s3.bucket, first.reference)));
+    assert!(log[before..].iter().all(|request| !request.starts_with("PUT ")));
+}
+
+#[test]
+fn first_verified_backup_revalidates_a_receipt_written_without_local_checksum() {
+    let (w, s3, first) = first_backup_workspace();
+    w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "UPDATE meta SET value = json_remove(value, '$.verification') WHERE key = ?1",
+                [FIRST_VERIFIED],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(first_verified(&w.app, || Ok(())).unwrap().reference, first.reference);
+    assert_eq!(s3.log().iter().filter(|request| request.starts_with("PUT ")).count(), 2);
+
+    // A rewritten marker can match damaged bytes without authenticating the archive.
+    let client = w.app.blobs.get().unwrap();
+    let mut info = read_marker(client, &first.reference).unwrap();
+    {
+        let mut mock = s3.state.lock().unwrap();
+        let backup = mock.objects.get_mut(&first.reference).unwrap();
+        backup[0] ^= 1;
+        info.sha256 = hex::encode(Sha256::digest(backup));
+        mock.objects.insert(format!("{}{MARKER}", first.reference), serde_json::to_vec(&info).unwrap());
+    }
+    assert_ne!(first_verified(&w.app, || Ok(())).unwrap().reference, first.reference);
+}
+
+#[test]
+fn first_verified_backup_replaces_a_missing_or_damaged_object() {
+    for damage in ["missing", "size", "hash"] {
+        let (w, s3, first) = first_backup_workspace();
+        let client = w.app.blobs.get().unwrap();
+        match damage {
+            "missing" => client.delete(&first.reference).unwrap(),
+            "size" => {
+                s3.state.lock().unwrap().objects.get_mut(&first.reference).unwrap().pop().unwrap();
+            }
+            "hash" => s3.state.lock().unwrap().objects.get_mut(&first.reference).unwrap()[0] ^= 1,
+            _ => unreachable!(),
+        }
+
+        let replacement = first_verified(&w.app, || Ok(())).unwrap();
+        assert_ne!(replacement.reference, first.reference, "{damage}");
+        let info = read_marker(client, &replacement.reference).unwrap();
+        let stored = s3.object(&replacement.reference).unwrap();
+        assert_eq!(info.bytes, stored.len() as u64);
+        assert_eq!(info.sha256, hex::encode(Sha256::digest(&stored)));
+        assert_eq!(info.created_at, replacement.created_at);
+        assert_eq!(first_verified(&w.app, || Ok(())).unwrap().reference, replacement.reference);
+    }
+}
+
+#[test]
+fn first_verified_backup_fails_closed_on_a_transient_store_error() {
+    let (w, s3, first) = first_backup_workspace();
+    let keys = s3.keys();
+    let before = s3.log().len();
+    s3.state.lock().unwrap().fail_head_once = Some(first.reference.clone());
+    let error = first_verified(&w.app, || Ok(())).err().unwrap();
+    assert!(error.to_string().contains("503"), "{error:#}");
+    assert_eq!(s3.keys(), keys);
+    assert!(s3.log()[before..].iter().all(|request| !request.starts_with("PUT ")));
+    assert_eq!(first_verified(&w.app, || Ok(())).unwrap().reference, first.reference);
+}
+
 #[test]
 fn scheduled_backups_skip_unchanged_data_and_see_writes_from_jobs_and_offload() {
     let (w, s3) = scheduled_workspace("backup-changes");

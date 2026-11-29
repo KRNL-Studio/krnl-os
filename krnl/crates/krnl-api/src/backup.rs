@@ -372,17 +372,71 @@ struct ReceiptScope {
 struct Receipt {
     scope: ReceiptScope,
     reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification: Option<BackupInfo>,
 }
 
-fn first_backup_meta(app: &App, name: &str, scope: &ReceiptScope) -> Result<Option<String>> {
+fn first_backup_meta(app: &App, name: &str, scope: &ReceiptScope) -> Result<Option<Receipt>> {
     let value: Option<String> = app.store.read(|r| {
         Ok(r.conn().query_row("SELECT value FROM meta WHERE key = ?1", [name], |row| row.get(0)).optional()?)
     })?;
     // Receipts from before scoping also need a new verified backup.
-    Ok(value
-        .and_then(|value| serde_json::from_str::<Receipt>(&value).ok())
-        .filter(|receipt| &receipt.scope == scope)
-        .map(|receipt| receipt.reference))
+    Ok(value.and_then(|value| serde_json::from_str::<Receipt>(&value).ok()).filter(|receipt| &receipt.scope == scope))
+}
+
+/// Read the marker and the same object bytes checked after upload. Older receipts and pending
+/// backups have no local checksum, so also authenticate the downloaded copy with the database key.
+fn revalidate_first_backup(
+    app: &App,
+    client: &S3Client,
+    key: &[u8; 32],
+    receipt: &Receipt,
+) -> Result<Option<BackupInfo>> {
+    let object = &receipt.reference;
+    let created_at = jiff::Timestamp::from_millisecond(created_ms(client, object)?)?.as_second();
+    let check = || -> Result<Option<BackupInfo>> {
+        let Some(info) = find_marker(client, object)? else { return Ok(None) };
+        if info.format != 2
+            || info.recovery_checks != RECOVERY_CHECKS
+            || info.created_at != created_at
+            || receipt.verification.as_ref().is_some_and(|saved| saved != &info)
+        {
+            return Ok(None);
+        }
+        check_object_size(client, object, info.bytes)?;
+        if receipt.verification.is_some() {
+            read_object(client, object, info.bytes, &info.sha256, &mut std::io::sink())?;
+        } else {
+            let spool = PrivateFile::new(app.store.path(), "backup-check")?;
+            let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&spool.0)?;
+            read_object(client, object, info.bytes, &info.sha256, &mut file)?;
+            let size = info.database_bytes.context("the first backup marker has no database size")?;
+            if let Err(err) = format::read(&mut file, key, &client.config.bucket, object, size, |_| Ok(())) {
+                // The full download matched the marker. A truncated or unauthenticated archive is
+                // stale, while an I/O failure reading the private copy leaves its validity unknown.
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() != std::io::ErrorKind::UnexpectedEof)
+                {
+                    return Err(err);
+                }
+                return Ok(None);
+            }
+        }
+        Ok(Some(info))
+    };
+    match check() {
+        Err(err)
+            if err.is::<BackupMismatch>()
+                || matches!(
+                    err.downcast_ref::<krnl_core::AppError>(),
+                    Some(krnl_core::AppError::App { code: "not_found", .. })
+                ) =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
 }
 
 /// The first verified backup and its durable receipt. The lock lives on the blocking thread,
@@ -397,37 +451,19 @@ pub(crate) fn first_verified(app: &App, before_snapshot: impl FnOnce() -> Result
     };
     let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
     before_snapshot()?;
-    let receipt = |reference: String| {
-        let created_at = jiff::Timestamp::from_millisecond(created_ms(client, &reference)?)?.as_second();
-        Ok(FirstBackup { reference, created_at })
-    };
-    if let Some(object) = first_backup_meta(app, FIRST_VERIFIED, &scope)? {
-        return receipt(object);
+    if let Some(receipt) = first_backup_meta(app, FIRST_VERIFIED, &scope)? {
+        if let Some(info) = revalidate_first_backup(app, client, &key, &receipt)? {
+            return Ok(FirstBackup { reference: info.object, created_at: info.created_at });
+        }
     }
 
     ensure!(!app.read_only(), "the core is fenced");
     let config = app.backups.get().context("the first backup needs hosted backups enabled")?;
     app.backup_gc.began(jiff::Timestamp::now().as_millisecond());
     let _running = RunningBackup(&app.backup_gc);
-    let db = app.store.path();
-    let recovered = if let Some(object) = first_backup_meta(app, FIRST_PENDING, &scope)? {
-        let pending = receipt(object)?;
-        if let Some(info) = find_marker(client, &pending.reference)? {
-            // The previous core wrote the marker but stopped before it recorded the receipt.
-            ensure!(
-                info.recovery_checks == RECOVERY_CHECKS && info.created_at == pending.created_at,
-                "the first backup has an invalid verification marker"
-            );
-            let spool = PrivateFile::new(db, "backup-check")?;
-            let mut out = std::fs::OpenOptions::new().write(true).open(&spool.0)?;
-            check_object_size(client, &info.object, info.bytes)?;
-            read_object(client, &info.object, info.bytes, &info.sha256, &mut out)?;
-            let size = info.database_bytes.context("the first backup marker has no database size")?;
-            format::read(&mut File::open(&spool.0)?, &key, &client.config.bucket, &info.object, size, |_| Ok(()))?;
-            Some(pending)
-        } else {
-            None
-        }
+    let recovered = if let Some(receipt) = first_backup_meta(app, FIRST_PENDING, &scope)? {
+        // The previous core may have published the marker before it recorded the receipt.
+        revalidate_first_backup(app, client, &key, &receipt)?
     } else {
         None
     };
@@ -436,13 +472,12 @@ pub(crate) fn first_verified(app: &App, before_snapshot: impl FnOnce() -> Result
         None => {
             let now = snapshot_time(app)?;
             let object = new_object(client, now)?;
-            record_first_backup(app, FIRST_PENDING, &object, &scope)?;
-            let info = write_verified_copy(db, &key, client, config, now, object)?;
-            receipt(info.object)?
+            record_first_backup(app, FIRST_PENDING, &object, &scope, None)?;
+            write_verified_copy(app.store.path(), &key, client, config, now, object)?
         }
     };
-    record_first_backup(app, FIRST_VERIFIED, &done.reference, &scope)?;
-    Ok(done)
+    record_first_backup(app, FIRST_VERIFIED, &done.object, &scope, Some(&done))?;
+    Ok(FirstBackup { reference: done.object, created_at: done.created_at })
 }
 
 /// Take a fresh, verified copy while the caller holds the workspace fence.
@@ -475,8 +510,18 @@ fn write_verified_copy(
     Ok(info)
 }
 
-fn record_first_backup(app: &App, name: &str, object: &str, scope: &ReceiptScope) -> Result<()> {
-    let receipt = serde_json::to_string(&Receipt { scope: scope.clone(), reference: object.to_owned() })?;
+fn record_first_backup(
+    app: &App,
+    name: &str,
+    object: &str,
+    scope: &ReceiptScope,
+    verification: Option<&BackupInfo>,
+) -> Result<()> {
+    let receipt = serde_json::to_string(&Receipt {
+        scope: scope.clone(),
+        reference: object.to_owned(),
+        verification: verification.cloned(),
+    })?;
     let _permit = app.shutdown.write_permit().context("the core is stopping")?;
     ensure!(!app.read_only(), "the core is fenced");
     app.store.write(|w| {
@@ -681,20 +726,33 @@ fn read_marker(client: &S3Client, object: &str) -> Result<BackupInfo> {
     find_marker(client, object)?.context("the backup's marker went away")
 }
 
+/// An observed mismatch, distinct from an error that prevented verification.
+#[derive(Debug)]
+struct BackupMismatch(String);
+
+impl std::fmt::Display for BackupMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BackupMismatch {}
+
 fn find_marker(client: &S3Client, object: &str) -> Result<Option<BackupInfo>> {
     let marker_key = format!("{object}{MARKER}");
     let Some(size) = client.head(&marker_key)? else { return Ok(None) };
-    ensure!((2..=64 * 1024).contains(&size), "the backup's marker is not a marker");
+    ensure!((2..=64 * 1024).contains(&size), BackupMismatch("the backup's marker is not a marker".into()));
     let marker = client.get_range_of(&marker_key, 0, size - 1, Some(size))?;
-    let info: BackupInfo = serde_json::from_slice(&marker).context("the backup's marker is not valid")?;
-    ensure!(info.object == object, "the backup's marker names another backup");
+    let info: BackupInfo =
+        serde_json::from_slice(&marker).context(BackupMismatch("the backup's marker is not valid".into()))?;
+    ensure!(info.object == object, BackupMismatch("the backup's marker names another backup".into()));
     ensure!(
         matches!((info.format, info.database_bytes), (1, None) | (2, Some(1..))),
-        "the backup's marker has an invalid format or database size"
+        BackupMismatch("the backup's marker has an invalid format or database size".into())
     );
     ensure!(
         info.sha256.len() == 64 && info.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-        "the backup's marker holds no SHA-256"
+        BackupMismatch("the backup's marker holds no SHA-256".into())
     );
     Ok(Some(info))
 }
@@ -751,8 +809,11 @@ fn download_reserving(
 }
 
 fn check_object_size(client: &S3Client, object: &str, bytes: u64) -> Result<()> {
-    let stored = client.head(object)?.context("the backup's database went away")?;
-    ensure!(stored == bytes, "the bucket holds {stored} bytes of the backup, not the {bytes} expected");
+    let Some(stored) = client.head(object)? else { bail!(BackupMismatch("the backup's database went away".into())) };
+    ensure!(
+        stored == bytes,
+        BackupMismatch(format!("the bucket holds {stored} bytes of the backup, not the {bytes} expected"))
+    );
     Ok(())
 }
 
@@ -769,7 +830,7 @@ fn read_object(client: &S3Client, object: &str, bytes: u64, sha256: &str, out: &
             while let Some(frame) = body.frame().await {
                 if let Ok(part) = frame?.into_data() {
                     written = written.saturating_add(part.len() as u64);
-                    ensure!(written <= bytes, "the backup grew while it was downloaded");
+                    ensure!(written <= bytes, BackupMismatch("the backup grew while it was downloaded".into()));
                     hash.update(&part);
                     out.write_all(&part)?;
                 }
@@ -778,8 +839,11 @@ fn read_object(client: &S3Client, object: &str, bytes: u64, sha256: &str, out: &
         })?;
         offset += received;
     }
-    ensure!(written == bytes, "the downloaded backup is {written} bytes, not {bytes}");
-    ensure!(hex::encode(hash.finalize()) == sha256, "the downloaded backup does not match its hash");
+    ensure!(written == bytes, BackupMismatch(format!("the downloaded backup is {written} bytes, not {bytes}")));
+    ensure!(
+        hex::encode(hash.finalize()) == sha256,
+        BackupMismatch("the downloaded backup does not match its hash".into())
+    );
     Ok(())
 }
 
