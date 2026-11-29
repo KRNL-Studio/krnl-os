@@ -92,6 +92,10 @@ pub(super) enum Status {
 }
 
 impl Status {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Cancelled | Self::Failed | Self::Expired)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Pending => "pending",
@@ -156,6 +160,7 @@ pub(super) trait Dodo: Send + Sync {
     async fn checkout(&self, id: &str) -> Result<CheckoutStatus>;
     async fn find_subscriptions(&self, since: i64, product: &str, metadata: &Metadata) -> Result<Vec<SubscriptionRef>>;
     async fn subscription(&self, id: &str) -> Result<Subscription>;
+    async fn cancel_subscription(&self, id: &str) -> Result<()>;
     async fn payments(&self, subscription: &str) -> Result<Vec<Payment>>;
     async fn payment(&self, id: &str) -> Result<Payment>;
     async fn refund(&self, id: &str) -> Result<Refund>;
@@ -284,6 +289,15 @@ impl Dodo for HttpDodo {
 
     async fn subscription(&self, id: &str) -> Result<Subscription> {
         self.send(self.request(Method::GET, &["subscriptions", id])?).await
+    }
+
+    async fn cancel_subscription(&self, id: &str) -> Result<()> {
+        self.request(Method::PATCH, &["subscriptions", id])?
+            .json(&serde_json::json!({"status": "cancelled"}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 
     async fn payments(&self, subscription: &str) -> Result<Vec<Payment>> {

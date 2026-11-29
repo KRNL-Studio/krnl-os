@@ -508,7 +508,7 @@ fn apply_subscription(
         || workspace.owner != attempt.owner
         || workspace.generation != attempt.generation
         || workspace.generation != fresh.generation
-        || workspace.access == "deleted"
+        || matches!(workspace.access.as_str(), "deleting" | "deleted")
         || fresh.state == "closed"
         || (fresh.session.is_some() && fresh.session != attempt.session)
     {

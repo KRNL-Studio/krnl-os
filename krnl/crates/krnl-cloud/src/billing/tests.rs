@@ -21,6 +21,8 @@ use super::DAY;
 use crate::tests::gateway_tests::{echo_upload, open_stream, Server};
 use crate::{dashboard_router, now, Config, Dashboard, SESSION_COOKIE};
 
+mod lifecycle;
+
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";
 const KEY: &str = "synthetic-local-dodo-api-key";
@@ -89,6 +91,11 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
         }
         (Method::GET, ["checkouts", id]) => state.sessions.get(*id).cloned(),
         (Method::GET, ["subscriptions", id]) => state.subscriptions.get(*id).cloned(),
+        (Method::PATCH, ["subscriptions", id]) => {
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"status": "cancelled"}));
+            state.subscriptions.get_mut(*id).unwrap()["status"] = json!("cancelled");
+            return StatusCode::NO_CONTENT.into_response();
+        }
         (Method::GET, ["payments", id]) => state.payments.get(*id).cloned(),
         (Method::GET, ["refunds", id]) => state.refunds.get(*id).cloned(),
         (Method::GET, ["subscriptions"]) => {
@@ -138,6 +145,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_worker(None).await
+    }
+
+    async fn with_worker(provisioning: Option<Arc<crate::provisioning::Worker>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let fake = Arc::new(Mutex::new(FakeState::default()));
         let router = Router::new().fallback(dodo).with_state(fake.clone());
@@ -161,9 +172,10 @@ impl Fixture {
             ("KRNL_CLOUD_DODO_TEST_SOLO_PRODUCT_ID", "pdt_solo".into()),
             ("KRNL_CLOUD_DODO_TEST_TEAM_PRODUCT_ID", "pdt_team".into()),
         ];
-        let config =
+        let mut config =
             Config::read(|key| config.iter().find(|(name, _)| key == *name).map(|(_, value)| value.clone())).unwrap();
         assert!(config.email_sender.is_none());
+        config.provisioning = provisioning;
         let state = Arc::new(Dashboard::new(config).unwrap());
         let app = dashboard_router(state.clone());
         Self { _dir: dir, _server: server, app, state, fake, since: now() }
@@ -196,6 +208,11 @@ impl Fixture {
 
     fn reserve(&self, owner: &str, plan: &str, quantity: u32) -> String {
         let id = Uuid::new_v4().to_string();
+        self.reserve_with_id(owner, plan, quantity, &id, &format!("fixture-{}", &id[..8]));
+        id
+    }
+
+    fn reserve_with_id(&self, owner: &str, plan: &str, quantity: u32, id: &str, slug: &str) {
         self.conn(|db| {
             db.execute(
                 "INSERT INTO workspaces (id, owner_id, display_name, plan, seats, region, billing_state, access_state,
@@ -206,11 +223,10 @@ impl Fixture {
             .unwrap();
             db.execute(
                 "INSERT INTO slug_reservations (slug, workspace_id, expires_at) VALUES (?1, ?2, ?3)",
-                params![format!("fixture-{}", &id[..8]), id, self.since + 3600],
+                params![slug, id, self.since + 3600],
             )
             .unwrap();
         });
-        id
     }
 
     async fn post(&self, owner: &(String, String), path: &str, origin: &str, fields: &[(&str, &str)]) -> Response {

@@ -24,10 +24,40 @@ struct CoreDouble {
     escrow: Arc<Escrow>,
     workspace: Uuid,
     workos_org: Option<&'static str>,
+    export_router: Option<axum::Router>,
 }
 
 #[async_trait::async_trait]
 impl Core for CoreDouble {
+    async fn export(
+        &self,
+        _: &Target<'_>,
+        admin_token: &str,
+        input: krnl_api::hosted::provisioning::PortableRequest,
+    ) -> Result<krnl_api::backup::PortableReceipt> {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use krnl_api::hosted::provisioning::{EXPORT_PATH, HOST};
+        use tower::ServiceExt;
+        let router = self.export_router.clone().expect("test core export router");
+        let reply = router
+            .oneshot(
+                Request::post(EXPORT_PATH)
+                    .header("host", HOST)
+                    .header("authorization", format!("Bearer {admin_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&input).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if !reply.status().is_success() {
+            return Err(Error::Http(reply.status().as_u16()));
+        }
+        let bytes = to_bytes(reply.into_body(), 4096).await.unwrap();
+        Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+
     async fn ready(&self, target: &Target<'_>) -> Result<()> {
         assert_eq!(target.host, HOST);
         assert_eq!(target.address.to_string(), "[fdaa:0:1::3]:80");
@@ -133,7 +163,7 @@ impl Fixture {
         .unwrap();
         let cloud = ProvisioningCloud::new();
         let escrow = Arc::new(escrow);
-        let worker = Self::worker(&cloud, &escrow, fail_backup);
+        let worker = Self::worker(&cloud, &escrow, fail_backup, None);
         let gateway = Arc::new(crate::gateway::Gateway::new(
             crate::gateway::Config::new(
                 "krnlcloud.test".into(),
@@ -145,7 +175,12 @@ impl Fixture {
         Self { _dir: dir, path, db, gateway, billing, escrow, cloud, worker, now: at, fail_backup }
     }
 
-    fn worker(cloud: &ProvisioningCloud, escrow: &Arc<Escrow>, fail_backup: bool) -> Worker {
+    pub(crate) fn worker(
+        cloud: &ProvisioningCloud,
+        escrow: &Arc<Escrow>,
+        fail_backup: bool,
+        export_router: Option<axum::Router>,
+    ) -> Worker {
         let provider = cloud.clone();
         Worker {
             connect: Box::new(move |journal| provider.connect(journal)),
@@ -158,6 +193,7 @@ impl Fixture {
                 escrow: escrow.clone(),
                 workspace: WORKSPACE,
                 workos_org: None,
+                export_router,
             }),
             binding: Binding {
                 base_domain: "krnlcloud.test".into(),
@@ -288,7 +324,7 @@ async fn recovers_after_each_step_side_effect_before_the_checkpoint() {
         // Process exit before the step checkpoint. Provider IDs already proved by a create are durable.
         drop(lease);
         f.db = ControlDb::open(&f.path, &[7; 32]).unwrap();
-        f.worker = Fixture::worker(&f.cloud, &f.escrow, f.fail_backup);
+        f.worker = Fixture::worker(&f.cloud, &f.escrow, f.fail_backup, None);
         assert!(f.route().is_none());
         assert!(!f.tick().await);
         f.now += 91;
@@ -387,6 +423,7 @@ async fn a_different_persisted_workspace_id_blocks_backup_or_ingress() {
             escrow: f.escrow.clone(),
             workspace: Uuid::nil(),
             workos_org: None,
+            export_router: None,
         });
         assert!(f.tick().await);
         assert_eq!(

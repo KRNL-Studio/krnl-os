@@ -116,6 +116,7 @@ impl Gateway {
     }
 
     pub(crate) fn disconnect_workspace(&self, workspace_id: &str, max_generation: Option<i64>) {
+        self.handoffs.clear(workspace_id, max_generation);
         self.active.lock().unwrap().retain(|(id, generation), group| {
             if id == workspace_id && max_generation.is_none_or(|max| *generation <= max) {
                 group.signal.send_replace(true);
@@ -224,13 +225,17 @@ fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn restricted(uri: &Uri) -> bool {
     let private = |path: &str| {
-        let billing_page = path
-            .trim_end_matches('/')
-            .strip_prefix("/workspaces/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(_, action)| matches!(action, "checkout" | "billing-portal"));
+        let billing_page =
+            path.trim_end_matches('/').strip_prefix("/workspaces/").and_then(|rest| rest.split_once('/')).is_some_and(
+                |(_, action)| {
+                    matches!(
+                        action.split('/').next(),
+                        Some("checkout" | "billing-portal" | "export" | "exports" | "delete")
+                    )
+                },
+            );
         billing_page
-            || path.trim_end_matches('/') == "/webhooks/dodo"
+            || matches!(path.trim_end_matches('/'), "/webhooks/dodo" | "/reauth")
             || ["/api/admin", "/api/internal", "/api/maintenance", "/api/test"]
                 .iter()
                 .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))

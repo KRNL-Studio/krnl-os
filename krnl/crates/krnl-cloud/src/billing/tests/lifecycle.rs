@@ -1,0 +1,537 @@
+use axum::http::Request as HttpRequest;
+use krnl_api::hosted::provisioning;
+use krnl_api::storage_s3::{S3Config, MULTIPART_THRESHOLD, PART_BYTES};
+use krnl_store::Store;
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::providers::secrets::{KeyEscrow, WorkspaceSecrets};
+use crate::providers::tests::{Escrow, ProvisioningCloud, WORKSPACE};
+use crate::providers::{r2::CredentialEscrow, Resource};
+use crate::provisioning::tests::Fixture as ProvisioningFixture;
+
+const OWNER: &str = "owner_alice";
+const ATTACHMENT: &[u8] = b"workspace attachment";
+const ATTACHMENT_KEY: &str = "workspace-attachment";
+
+#[derive(Default)]
+struct Objects {
+    objects: HashMap<String, Vec<u8>>,
+    multipart: Option<String>,
+}
+
+async fn s3(State(storage): State<Arc<Mutex<Objects>>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    assert!(parts.headers[header::AUTHORIZATION].to_str().unwrap().starts_with("AWS4-HMAC-SHA256 "));
+    let key = parts.uri.path().trim_start_matches('/').split_once('/').map_or("", |(_, key)| key).to_owned();
+    let query: HashMap<_, _> = url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
+    let body = to_bytes(body, 16 * 1024 * 1024).await.unwrap();
+    let mut storage = storage.lock().unwrap();
+    let prefix = query.get("prefix").map_or("", |p| p.as_ref());
+    match parts.method {
+        Method::PUT => {
+            storage.objects.insert(key, body.to_vec());
+            StatusCode::OK.into_response()
+        }
+        Method::DELETE if query.contains_key("uploadId") => {
+            assert_eq!(storage.multipart.take().as_deref(), Some(key.as_str()));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Method::DELETE => {
+            storage.objects.remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Method::GET if query.contains_key("uploads") => {
+            let upload =
+                storage.multipart.as_ref().filter(|key| key.starts_with(prefix)).map_or_else(String::new, |key| {
+                    format!("<Upload><Key>{key}</Key><UploadId>test-upload</UploadId></Upload>")
+                });
+            format!(r#"<?xml version="1.0"?><ListMultipartUploadsResult>{upload}</ListMultipartUploadsResult>"#)
+                .into_response()
+        }
+        Method::GET if query.contains_key("list-type") => {
+            let entries = storage
+                .objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| format!("<Contents><Key>{key}</Key><Size>{}</Size></Contents>", value.len()))
+                .collect::<String>();
+            format!("<ListBucketResult>{entries}</ListBucketResult>").into_response()
+        }
+        Method::HEAD => storage.objects.get(&key).map_or_else(
+            || StatusCode::NOT_FOUND.into_response(),
+            |value| ([(header::CONTENT_LENGTH, value.len().to_string())], "").into_response(),
+        ),
+        Method::GET => {
+            let Some(value) = storage.objects.get(&key) else { return StatusCode::NOT_FOUND.into_response() };
+            let Some(range) = parts.headers.get(header::RANGE) else {
+                return value.clone().into_response();
+            };
+            let range = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+            let (start, end) = range.split_once('-').unwrap();
+            let (start, end) = (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap());
+            (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (header::CONTENT_RANGE, format!("bytes {start}-{end}/{}", value.len())),
+                    (header::CONTENT_LENGTH, (end - start + 1).to_string()),
+                ],
+                value[start..=end].to_vec(),
+            )
+                .into_response()
+        }
+        _ => panic!("unexpected S3 request"),
+    }
+}
+
+struct Workspace {
+    _dir: tempfile::TempDir,
+    _s3: Server,
+    core: Arc<krnl_api::App>,
+    objects: Arc<Mutex<Objects>>,
+    cloud: ProvisioningCloud,
+    escrow: Arc<Escrow>,
+    dashboard: Fixture,
+    owner: (String, String),
+    id: String,
+}
+
+impl Workspace {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let id = WORKSPACE.to_string();
+        let objects = Arc::new(Mutex::new(Objects::default()));
+        let storage = Server::start(Router::new().fallback(s3).with_state(objects.clone())).await;
+        let endpoint: Url = format!("http://{}/", storage.address).parse().unwrap();
+        let cloud = ProvisioningCloud::new();
+        cloud.use_storage(endpoint.clone());
+        let escrow = Arc::new(Escrow::default());
+        let keys = escrow
+            .load_or_store(
+                WORKSPACE,
+                WorkspaceSecrets::from_escrow(
+                    zeroize::Zeroizing::new([27; 32]),
+                    zeroize::Zeroizing::new("ab".repeat(32)),
+                ),
+            )
+            .await
+            .unwrap();
+        let store = Store::open(&dir.path().join("live.db"), keys.db_key()).unwrap();
+        provisioning::bind_workspace(&store, Some(WORKSPACE), true).unwrap();
+        store.write(|w| {
+            let c = w.conn();
+            c.execute("INSERT INTO docs (id, created, doc) VALUES ('test-doc', 1, '{\"title\":\"portable title\"}')", [])?;
+            c.execute("INSERT INTO _storage (id, created, doc) VALUES ('test-file', 1, ?1)",
+                [json!({"key": ATTACHMENT_KEY, "size": ATTACHMENT.len(), "store": "postgres"}).to_string()])?;
+            c.execute("INSERT INTO fileChunks VALUES (?1, 0, ?2)", params![ATTACHMENT_KEY, ATTACHMENT])?;
+            c.execute_batch(
+                "CREATE TABLE browserSessions (token TEXT);
+                 INSERT INTO browserSessions VALUES ('synthetic browser token');
+                 CREATE TABLE browserSessionKey (key TEXT);
+                 INSERT INTO browserSessionKey VALUES ('synthetic browser key');
+                 INSERT INTO apiKeys (id, created, doc) VALUES ('test-device', 1, '{\"tokenHash\":\"synthetic-device\"}');
+                 INSERT INTO mcpGrants (id, created, doc) VALUES ('test-grant', 1, '{}');
+                 INSERT INTO productCredentials (integration, ownerId, productId, origin, credential, tokenId, legacy)
+                    VALUES ('fixture', 'test-workspace', 'workspace', 'https://example.test', 'synthetic credential', NULL, 1);",
+            )?;
+            Ok(())
+        }).unwrap();
+        let mut core = krnl_api::App::new(
+            store,
+            krnl_api::Identity { token_identifier: "local|fixture".into(), name: String::new(), email: String::new() },
+            None,
+        );
+        core.install_remote_auth(
+            krnl_api::remote_auth::RemoteAuth::tokens(
+                r#"[{"id":"fixture","token":"synthetic-fixture-workspace-user-token","admin":false}]"#,
+                Some(keys.admin_token()),
+            )
+            .unwrap(),
+        );
+        core.set_provisioned_workspace(Some(WORKSPACE));
+        core.install_maintenance(*keys.db_key()).unwrap();
+        core.install_blob_store(S3Config {
+            endpoint,
+            bucket: format!("krnl-ws-{}", WORKSPACE.simple()),
+            prefix: format!("workspaces/{WORKSPACE}"),
+            access_key_id: "fixture".into(),
+            secret_access_key: "synthetic fixture key".into(),
+            region: "auto".into(),
+            multipart_threshold: MULTIPART_THRESHOLD,
+            part_bytes: PART_BYTES,
+            legacy_bucket: None,
+        });
+        let core = Arc::new(core);
+        let worker = ProvisioningFixture::worker(&cloud, &escrow, false, Some(krnl_api::router(core.clone())));
+        let dashboard = Fixture::with_worker(Some(Arc::new(worker))).await;
+        let owner = dashboard.owner(OWNER);
+        dashboard
+            .conn(|c| c.execute("UPDATE accounts SET workos_subject = 'user_owner' WHERE id = ?1", [OWNER]).unwrap());
+        dashboard.reserve_with_id(OWNER, "solo", 1, &id, "hello");
+        dashboard.conn(|c| c.execute("UPDATE workspaces SET display_name = 'Hello'", []).unwrap());
+        assert_eq!(dashboard.checkout(&owner, &id, "1", "14").await, StatusCode::SEE_OTHER);
+        dashboard.activate(0, "sub_first", "cus_alice", dashboard.since);
+        dashboard.fake.lock().unwrap().payments.get_mut("pay_initial_0").unwrap()["invoice_id"] = json!("inv_initial");
+        assert_eq!(
+            dashboard
+                .event("msg_active", "subscription.active", dashboard.since, json!({"subscription_id": "sub_first"}))
+                .await,
+            StatusCode::NO_CONTENT
+        );
+        let workspace = Self { _dir: dir, _s3: storage, core, objects, cloud, escrow, dashboard, owner, id };
+        workspace.drain(workspace.dashboard.last_delivery()).await;
+        assert_eq!(workspace.dashboard.count("SELECT count(*) FROM resources WHERE provision_step = 'complete'"), 1);
+        workspace
+    }
+
+    async fn tick(&self, at: i64) -> bool {
+        let state = &self.dashboard.state;
+        queue::tick(
+            &state.db,
+            state.billing.as_deref().unwrap(),
+            state.provisioning.as_deref(),
+            &state.gateway,
+            move || at,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn drain(&self, at: i64) {
+        for _ in 0..40 {
+            if !self.tick(at).await {
+                return;
+            }
+        }
+        panic!("lifecycle jobs did not drain");
+    }
+
+    async fn request(
+        &self,
+        owner: &(String, String),
+        method: Method,
+        action: &str,
+        body: Value,
+        host: &str,
+    ) -> Response {
+        self.dashboard
+            .app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(format!("/workspaces/{}/{action}", self.id))
+                    .header(header::HOST, host)
+                    .header(header::COOKIE, &owner.0)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header("x-csrf-token", &owner.1)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+}
+
+async fn json_body(response: Response) -> Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn owner_downloads_and_imports_an_encrypted_export_then_it_expires() {
+    let f = Workspace::new().await;
+    let other = f.dashboard.owner("owner_other");
+    for (owner, host, expected) in [
+        (&f.owner, "hello.krnlcloud.test", StatusCode::NOT_FOUND),
+        (&other, HOST, StatusCode::NOT_FOUND),
+        (&(f.owner.0.clone(), "bad-csrf".into()), HOST, StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(f.request(owner, Method::POST, "export", Value::Null, host).await.status(), expected);
+    }
+    let response = f.request(&f.owner, Method::POST, "export", Value::Null, HOST).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let export = json_body(response).await["export_id"].as_str().unwrap().to_owned();
+    let path = format!("exports/{export}");
+    let download = format!("{path}/download");
+    assert_eq!(json_body(f.request(&f.owner, Method::GET, &path, Value::Null, HOST).await).await["status"], "pending");
+    let state = &f.dashboard.state;
+    let at = now();
+    assert!(queue::export_tick(&state.db, "test", state.provisioning.as_deref().unwrap(), move || at).await.unwrap());
+    let response = f.request(&f.owner, Method::GET, &path, Value::Null, HOST).await;
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let ready = json_body(response).await;
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["download_url"], format!("/workspaces/{}/{download}", f.id));
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM email_outbox WHERE kind = 'export_ready'"), 1);
+    assert_eq!(f.dashboard.count("SELECT length(encrypted_unlock_key) FROM workspace_exports"), 60);
+    for action in [&path, &download] {
+        assert_eq!(f.request(&other, Method::GET, action, Value::Null, HOST).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            f.request(&f.owner, Method::GET, action, Value::Null, "hello.krnlcloud.test").await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let response = f.request(&f.owner, Method::GET, &download, Value::Null, HOST).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let archive = to_bytes(response.into_body(), 16 * 1024 * 1024).await.unwrap();
+    assert_eq!(ready["bytes"], archive.len());
+    assert_eq!(ready["sha256"], hex::encode(Sha256::digest(&archive)));
+    assert!(!archive.windows(8).any(|bytes| bytes == b"KRNLSNAP"));
+    let path_on_disk = f._dir.path().join("export.krnl");
+    let restored = f._dir.path().join("restored.db");
+    std::fs::write(&path_on_disk, archive).unwrap();
+    let key: [u8; 32] = hex::decode(ready["unlock_key_hex"].as_str().unwrap()).unwrap().try_into().unwrap();
+    assert!(krnl_api::snapshot::import(&path_on_disk, &restored, &[1; 32], Default::default()).is_err());
+    krnl_api::snapshot::import(
+        &path_on_disk,
+        &restored,
+        &[1; 32],
+        krnl_api::snapshot::ImportOptions { snapshot_key: Some(&key), ..Default::default() },
+    )
+    .unwrap();
+    let store = Store::open(&restored, &[1; 32]).unwrap();
+    store
+        .read(|r| {
+            let c = r.conn();
+            assert_eq!(
+                c.query_row("SELECT doc ->> '$.title' FROM docs", [], |r| r.get::<_, String>(0))?,
+                "portable title"
+            );
+            assert_eq!(
+                c.query_row("SELECT bytes FROM fileChunks WHERE id = ?1", [ATTACHMENT_KEY], |r| r
+                    .get::<_, Vec<u8>>(0))?,
+                ATTACHMENT
+            );
+            for table in ["apiKeys", "mcpGrants", "productCredentials", "databaseFormPublications", "deviceSignIns"] {
+                assert_eq!(c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, 0);
+            }
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'browserSession%'", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            provisioning::bind_workspace(&store, None, false)?;
+            Ok(())
+        })
+        .unwrap();
+    // HTTP expiry is enforced before the worker's cleanup runs.
+    f.dashboard.conn(|c| c.execute("UPDATE workspace_exports SET expires_at = ?1", [at]).unwrap());
+    for action in [&path, &download] {
+        assert_eq!(f.request(&f.owner, Method::GET, action, Value::Null, HOST).await.status(), StatusCode::GONE);
+    }
+    let expiry = ready["expires_at"].as_i64().unwrap();
+    assert!(queue::export_tick(&state.db, "test", state.provisioning.as_deref().unwrap(), move || expiry)
+        .await
+        .unwrap());
+    assert!(f.objects.lock().unwrap().objects.is_empty());
+    assert_eq!(
+        f.dashboard
+            .count("SELECT count(*) FROM workspace_exports WHERE state = 'expired' AND encrypted_unlock_key IS NULL"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn confirmed_deletion_revokes_access_and_resumes_from_the_durable_journal() {
+    use http_body_util::BodyExt as _;
+    let f = Workspace::new().await;
+    let deletion = json!({"confirm_slug": "hello"});
+    let response = f.request(&f.owner, Method::POST, "delete", deletion.clone(), HOST).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(response).await["error"], "reauth_required");
+    let csrf_error = (f.owner.0.clone(), "bad-csrf".into());
+    assert_eq!(
+        f.request(&csrf_error, Method::POST, "delete", deletion.clone(), HOST).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let at = now();
+    f.dashboard.conn(|c| c.execute("UPDATE dashboard_sessions SET authenticated_at = ?1", [at - 301]).unwrap());
+    assert_eq!(
+        f.request(&f.owner, Method::POST, "delete", deletion.clone(), HOST).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    f.dashboard.conn(|c| c.execute("UPDATE dashboard_sessions SET authenticated_at = ?1", [at]).unwrap());
+    assert_eq!(
+        f.request(&f.owner, Method::POST, "delete", json!({"confirm_slug": "Hello"}), HOST).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.request(&f.owner, Method::POST, "delete", deletion.clone(), "hello.krnlcloud.test").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM deletion_journal"), 0);
+    f.objects.lock().unwrap().objects.extend([
+        (format!("workspaces/{}/backups/old.krnl", f.id), vec![1]),
+        (format!("workspaces/{}/exports/old.krnl", f.id), vec![2]),
+        ("outside-normal-prefix".into(), vec![3]),
+    ]);
+    f.objects.lock().unwrap().multipart = Some(format!("workspaces/{}/uploading", f.id));
+    f.cloud.lose_volume_delete_response();
+    let stream_core = Server::start(
+        Router::new().route("/probe-upload", axum::routing::post(|req| echo_upload(req, Arc::new(Notify::new())))),
+    )
+    .await;
+    let gateway = Server::start(f.dashboard.app.clone()).await;
+    f.dashboard
+        .conn(|c| c.execute("UPDATE resources SET upstream_addr = ?1", [stream_core.address.to_string()]).unwrap());
+    let (mut stream, _upload) = open_stream(&gateway, "hello.krnlcloud.test").await;
+    let response = f.request(&f.owner, Method::POST, "delete", deletion.clone(), HOST).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let frame = timeout(Duration::from_secs(2), stream.frame()).await.expect("deletion left the stream open");
+    assert!(frame.is_none_or(|frame| frame.is_err()));
+    let started = json_body(response).await;
+    assert_eq!(started["status"], "deleting");
+    assert_eq!(f.dashboard.workspace(&f.id).1, "deleting");
+    assert_eq!(f.dashboard.count("SELECT deletion_started FROM jobs WHERE action = 'delete'"), 1);
+    assert_eq!(f.dashboard.count("SELECT generation FROM workspaces"), 2);
+    assert!(f.dashboard.conn(|c| crate::gateway::test_route(c, "hello").unwrap()).is_none());
+    let requested = started["recovery_deadline"].as_i64().unwrap();
+    f.drain(requested).await;
+    assert_eq!(f.dashboard.fake.lock().unwrap().subscriptions["sub_first"]["status"], "cancelled");
+    assert_eq!(f.cloud.deletions(), [Resource::Machine, Resource::Volume]);
+    let reopened = crate::db::ControlDb::open(&f.dashboard._dir.path().join("billing.db"), &[0x12; 32]).unwrap();
+    reopened
+        .with_connection(|c| {
+            let journal: (Option<i64>, Option<i64>, Option<i64>) = c.query_row(
+                "SELECT billing_cancelled_at, machine_deleted_at, volume_deleted_at FROM deletion_journal",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(journal, (Some(requested), Some(requested), None));
+            Ok(())
+        })
+        .unwrap();
+    f.drain(requested + 15).await;
+    assert_eq!(
+        f.cloud.deletions(),
+        [
+            Resource::Machine,
+            Resource::Volume,
+            Resource::Flycast,
+            Resource::App,
+            Resource::Bucket,
+            Resource::BucketToken
+        ]
+    );
+    assert!(f.objects.lock().unwrap().objects.is_empty());
+    assert!(f.objects.lock().unwrap().multipart.is_none());
+    assert!(KeyEscrow::load(&*f.escrow, WORKSPACE).await.unwrap().is_none());
+    assert!(CredentialEscrow::load(&*f.escrow, WORKSPACE).await.unwrap().is_none());
+    assert_eq!(
+        f.dashboard.count(
+            "SELECT count(*) FROM deletion_journal WHERE reason = 'owner_requested' AND requested_by = 'owner_alice'
+         AND volume_deleted_at IS NOT NULL AND app_deleted_at IS NOT NULL AND r2_objects_deleted_at IS NOT NULL
+         AND r2_bucket_deleted_at IS NOT NULL AND r2_token_deleted_at IS NOT NULL AND escrow_deleted_at IS NOT NULL
+         AND tombstone_recorded_at = completed_at AND physical_expiry_at > completed_at"
+        ),
+        1
+    );
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM billing_payments WHERE invoice_id = 'inv_initial'"), 1);
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM resources"), 0);
+    assert_eq!(f.dashboard.workspace(&f.id).1, "deleted");
+    assert_eq!(f.dashboard.workspace(&f.id).2, "deleted");
+    assert_eq!(f.request(&f.owner, Method::POST, "delete", deletion, HOST).await.status(), StatusCode::OK);
+
+    f.dashboard.fake.lock().unwrap().subscriptions.get_mut("sub_first").unwrap()["status"] = json!("active");
+    f.dashboard.renewal("sub_first", "pay_late", requested + 15, "succeeded");
+    assert_eq!(
+        f.dashboard.event("msg_late", "payment.succeeded", requested + 15, json!({"payment_id":"pay_late"})).await,
+        StatusCode::NO_CONTENT
+    );
+    f.drain(requested + 15).await;
+    let state = &f.dashboard.state;
+    state
+        .db
+        .with_connection(|c| {
+            let tx = c.transaction()?;
+            crate::lifecycle::request_resume(&tx, "test", &f.id, 3, requested + 15)?;
+            tx.commit()?;
+            assert!(c.execute("UPDATE workspaces SET access_state = 'active'", []).is_err());
+            let cookie = f.owner.0.split_once('=').unwrap().1;
+            let digest = crate::keyed_hash(&state.session_key, cookie.as_bytes());
+            let invite = [5u8; 32];
+            c.execute(
+                "INSERT INTO workspace_invites VALUES ('invite', ?1, 'owner_alice@example.test', ?2, ?3, NULL, NULL)",
+                params![invite, requested, requested + 3600],
+            )?;
+            let reserve = crate::db::reserve_workspace(
+                c,
+                digest,
+                crate::db::InviteSource::Provided(invite),
+                crate::db::NewWorkspace {
+                    display_name: "Reused".into(),
+                    slug: "hello".into(),
+                    plan: crate::db::Plan::Solo,
+                    seats: 1,
+                },
+            )?;
+            assert!(matches!(reserve, crate::db::Reservation::Taken));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM jobs WHERE action = 'resume'"), 0);
+    assert_eq!(f.dashboard.workspace(&f.id).1, "deleted");
+}
+
+#[tokio::test]
+async fn retention_expiry_sweeps_at_the_deadline_and_defers_paid_recovery() {
+    let f = Workspace::new().await;
+    let deadline = f.dashboard.since + 120;
+    let db = &f.dashboard.state.db;
+    db.with_connection(|c| {
+        c.execute(
+            "UPDATE workspaces SET access_state = 'suspended', retention_deadline = ?1, billing_access_until = ?2",
+            params![deadline, deadline - 1],
+        )?;
+        assert!(crate::lifecycle::removal::sweep(c, "test", deadline - 1)?.is_none());
+        c.execute("UPDATE workspaces SET billing_access_until = ?1", [deadline + 1])?;
+        assert!(crate::lifecycle::removal::sweep(c, "test", deadline)?.is_none());
+        c.execute("UPDATE workspaces SET billing_access_until = ?1", [deadline])?;
+        // Isolate the payment event from checkout and subscription polling in the fixture.
+        c.execute("UPDATE jobs SET run_after = ?1", [deadline + 1])?;
+        queue::enqueue(c, "test", "webhook", "payment-recovery", None, deadline)?;
+        assert!(crate::lifecycle::removal::sweep(c, "test", deadline)?.is_none());
+        c.execute("DELETE FROM jobs WHERE reference = 'payment-recovery'", [])?;
+        assert_eq!(crate::lifecycle::removal::sweep(c, "test", deadline)?.as_deref(), Some(f.id.as_str()));
+        assert!(crate::lifecycle::removal::sweep(c, "test", deadline)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(f.dashboard.count("SELECT count(*) FROM jobs WHERE action = 'purge' AND deletion_started = 1"), 1);
+    f.drain(deadline).await;
+    assert_eq!(f.dashboard.count(
+        "SELECT count(*) FROM deletion_journal WHERE requested_by IS NULL AND reason = 'retention_expired' AND completed_at IS NOT NULL"
+    ), 1);
+}
+
+#[tokio::test]
+async fn retained_export_uses_the_final_backup_even_if_the_core_is_unreachable() {
+    let f = Workspace::new().await;
+    let core = f.core.clone();
+    let backup = tokio::task::spawn_blocking(move || {
+        let config = krnl_api::backup::BackupConfig::new(Duration::from_secs(3600), 4).unwrap();
+        krnl_api::backup::backup_once(&core, &config)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let at = now();
+    f.dashboard.conn(|c| {
+        c.execute("UPDATE workspaces SET access_state = 'suspended', retention_deadline = ?1", [at + DAY]).unwrap();
+        c.execute(
+            "UPDATE resources SET lifecycle_step = 'suspended', last_verified_backup = ?1, upstream_addr = NULL",
+            [&backup.object],
+        )
+        .unwrap();
+    });
+    let response = f.request(&f.owner, Method::POST, "export", Value::Null, HOST).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let id = json_body(response).await["export_id"].as_str().unwrap().to_owned();
+    let state = &f.dashboard.state;
+    let tick = now();
+    assert!(queue::export_tick(&state.db, "test", state.provisioning.as_deref().unwrap(), move || tick).await.unwrap());
+    let response = f.request(&f.owner, Method::GET, &format!("exports/{id}"), Value::Null, HOST).await;
+    assert_eq!(json_body(response).await["status"], "ready");
+    assert_eq!(f.dashboard.workspace(&f.id).1, "suspended");
+}

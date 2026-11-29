@@ -11,6 +11,9 @@ use crate::policy::SUSPENDED_DATA_RETENTION_DAYS;
 use crate::providers::Error;
 use crate::provisioning::{core::VerifiedBackup, journal::Lease, Worker};
 
+pub(crate) mod export;
+pub(crate) mod removal;
+
 const RETENTION: i64 = SUSPENDED_DATA_RETENTION_DAYS as i64 * 86_400;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,13 +38,13 @@ pub(crate) fn managed(conn: &Connection, id: &str) -> Result<bool> {
 }
 
 pub(crate) fn request_resume(tx: &Transaction<'_>, env: &str, id: &str, generation: i64, now: i64) -> Result<()> {
-    let (within_retention, needs_review): (bool, bool) = tx.query_row(
-        "SELECT w.retention_deadline IS NULL OR w.retention_deadline > ?2, r.lifecycle_review IS NOT NULL
-            FROM workspaces w JOIN resources r ON w.id = r.workspace_id WHERE w.id = ?1",
+    let (suspended, within_retention, needs_review): (bool, bool, bool) = tx.query_row(
+        "SELECT w.access_state = 'suspended', w.retention_deadline IS NULL OR w.retention_deadline > ?2, r.lifecycle_review IS NOT NULL
+            FROM workspaces w LEFT JOIN resources r ON w.id = r.workspace_id WHERE w.id = ?1",
         params![id, now],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if within_retention && cancel_pending_removal(tx, id)? && !needs_review {
+    if suspended && within_retention && cancel_pending_removal(tx, id)? && !needs_review {
         queue::enqueue(tx, env, "resume", id, Some((id, generation)), now)?;
     }
     Ok(())

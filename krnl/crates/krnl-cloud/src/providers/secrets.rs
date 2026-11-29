@@ -77,4 +77,6 @@ pub trait KeyEscrow: Send + Sync {
     /// Retrieve keys after the worker has checkpointed escrow. A missing pair
     /// requires operator review so the worker cannot replace a database key.
     async fn load(&self, workspace: Uuid) -> Result<Option<WorkspaceSecrets>>;
+    /// Remove the workspace and storage secrets. True means an escrow record is locked.
+    async fn remove(&self, workspace: Uuid) -> Result<bool>;
 }

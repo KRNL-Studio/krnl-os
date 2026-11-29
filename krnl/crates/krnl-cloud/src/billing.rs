@@ -25,9 +25,10 @@ use self::dodo::{Customer, Dodo, HttpDodo, Metadata};
 use crate::{db_result, now, required, Dashboard, HttpResult};
 
 const DAY: i64 = 86_400;
+pub(crate) const CHECKOUT_TTL: i64 = checkout::SESSION_TTL;
 
 pub(crate) struct Billing {
-    environment: &'static str,
+    pub(crate) environment: &'static str,
     provider: Arc<dyn Dodo>,
     verifier: Webhook,
     return_url: Url,
@@ -118,6 +119,74 @@ impl Billing {
             targets.push_str(&origin.ascii_serialization());
         }
         targets
+    }
+
+    pub(crate) async fn cancel_workspace(&self, db: &crate::db::ControlDb, workspace: &str, now: i64) -> Result<()> {
+        use krnl_store::rusqlite::params;
+        let env = self.environment;
+        let workspace = workspace.to_owned();
+        let id = workspace.clone();
+        let (mut ids, attempt) = db
+            .run(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT subscription_id FROM subscriptions WHERE workspace_id = ?1 AND environment = ?2",
+                )?;
+                let rows = statement.query_map(params![id, env], |row| row.get::<_, String>(0))?;
+                Ok((rows.collect::<krnl_store::rusqlite::Result<Vec<_>>>()?, checkout::open_attempt(conn, env, &id)?))
+            })
+            .await?;
+        if let Some(attempt) = &attempt {
+            let matches = self
+                .provider
+                .find_subscriptions(attempt.created_at - 60, &attempt.product, &attempt.metadata())
+                .await?;
+            ids.extend(
+                matches
+                    .into_iter()
+                    .filter(|sub| sub.metadata.matches(&workspace, &attempt.id))
+                    .map(|sub| sub.subscription_id),
+            );
+        }
+        ids.sort();
+        ids.dedup();
+        let mut confirmed = Vec::new();
+        for id in ids {
+            ensure!(valid_id(&id), "invalid Dodo subscription binding");
+            let mut sub = self.provider.subscription(&id).await?;
+            ensure!(
+                sub.reference.subscription_id == id
+                    && sub.reference.metadata.workspace_id.as_deref() == Some(&workspace),
+                "Dodo subscription has a different workspace binding"
+            );
+            if !sub.status.is_terminal() {
+                let cancellation = self.provider.cancel_subscription(&id).await;
+                sub = self.provider.subscription(&id).await?;
+                if !sub.status.is_terminal() {
+                    cancellation?;
+                    anyhow::bail!("Dodo cancellation has not settled");
+                }
+            }
+            confirmed.push((id, sub.status.name()));
+        }
+        // An issued checkout can still create a subscription until the provider session expires.
+        if let Some(attempt) = &attempt {
+            ensure!(attempt.created_at + CHECKOUT_TTL <= now, "workspace checkout is still recoverable");
+        }
+        db.run(move |conn| {
+            let tx = conn.transaction()?;
+            for (id, status) in confirmed {
+                tx.execute(
+                    "UPDATE subscriptions SET state = ?3 WHERE environment = ?1 AND subscription_id = ?2",
+                    params![env, id, status],
+                )?;
+            }
+            tx.execute(
+                "UPDATE checkout_attempts SET state = 'closed', checkout_url = NULL WHERE workspace_id = ?1 AND state = 'open'",
+                [workspace],
+            )?;
+            tx.commit()?;
+            Ok(())
+        }).await
     }
 
     pub(crate) async fn run(

@@ -62,7 +62,12 @@ async fn the_provisioning_routes_require_the_private_host_and_workspace_admin_to
     let dir = test_dir("krnl-provision-auth-");
     let s3 = mock_s3();
     let app = workspace(&dir.path().join("krnl.db"), &s3, true);
-    for (method, path) in [(Method::GET, IDENTITY_PATH), (Method::POST, BACKUP_PATH), (Method::POST, BOOTSTRAP_PATH)] {
+    for (method, path) in [
+        (Method::GET, IDENTITY_PATH),
+        (Method::POST, BACKUP_PATH),
+        (Method::POST, BOOTSTRAP_PATH),
+        (Method::POST, EXPORT_PATH),
+    ] {
         for token in [None, Some("wrong"), Some(USER), Some(app.token.as_str())] {
             assert_eq!(ask(app.clone(), method.clone(), HOST, path, token).await.0, StatusCode::UNAUTHORIZED);
         }
@@ -85,7 +90,12 @@ async fn no_provisioning_routes_are_registered_for_a_legacy_core() {
     let s3 = mock_s3();
     let config = s3.config(&format!("workspaces/{ID}"));
     let app = configured_workspace(&dir.path().join("krnl.db"), KEY, config, None, true);
-    for (method, path) in [(Method::GET, IDENTITY_PATH), (Method::POST, BACKUP_PATH), (Method::POST, BOOTSTRAP_PATH)] {
+    for (method, path) in [
+        (Method::GET, IDENTITY_PATH),
+        (Method::POST, BACKUP_PATH),
+        (Method::POST, BOOTSTRAP_PATH),
+        (Method::POST, EXPORT_PATH),
+    ] {
         assert_eq!(ask(app.clone(), method, HOST, path, Some(ADMIN)).await.0, StatusCode::FORBIDDEN);
     }
     assert!(s3.log().is_empty());
@@ -346,4 +356,50 @@ async fn a_final_backup_is_fresh_and_requires_the_durable_private_fence() {
     assert_eq!(row, "new");
     assert_eq!(set_fence(app.clone(), ADMIN, false).await, StatusCode::OK);
     assert!(!app.read_only());
+}
+
+#[tokio::test]
+async fn portable_snapshot_can_rebind_its_owner_when_device_bindings_are_stripped() {
+    let dir = test_dir("krnl-portable-owner-");
+    let s3 = mock_s3();
+    let app = workspace(&dir.path().join("source.db"), &s3, true);
+    let owner = app
+        .store
+        .write(|w| {
+            let fields = crate::functions::fields;
+            let owner =
+                w.insert(Table::Users, fields(json!({"name": "Owner", "tokenIdentifier": "workos|user_owner"})))?;
+            let workspace = w.insert(Table::Workspaces, fields(json!({"name": "Fixture", "createdBy": owner})))?;
+            w.insert(
+                Table::Members,
+                fields(json!({"userId": owner, "workspaceId": workspace, "role": "owner", "kind": "human"})),
+            )?;
+            krnl_store::sign_in::bind(w, "workos|user_owner", &owner, krnl_store::sign_in::Via::Ensure)?;
+            Ok(owner)
+        })
+        .unwrap();
+    let export = Uuid::from_u128(100);
+    let attempt = Uuid::from_u128(101);
+    let unlock = [22; 32];
+    let core = app.clone();
+    tokio::task::spawn_blocking(move || backup::live_portable_export(&core, export, attempt, &unlock))
+        .await
+        .unwrap()
+        .unwrap();
+    let blobs = S3Client::new(s3.config(&format!("workspaces/{ID}")));
+    let archive = dir.path().join("export.krnl");
+    let object = backup::portable_object(&blobs, export, attempt);
+    std::fs::write(&archive, s3.object(&object).unwrap()).unwrap();
+    let restored = dir.path().join("destination.db");
+    let options = snapshot::ImportOptions {
+        snapshot_key: Some(&unlock),
+        rebind: Some("auto:local".parse().unwrap()),
+        ..Default::default()
+    };
+    let outcome = snapshot::import(&archive, &restored, &KEY, options).unwrap();
+    assert_eq!(outcome.rebound.unwrap().user_id, owner);
+    let sign_ins = snapshot::sign_ins(&restored, &KEY).unwrap();
+    assert_eq!(sign_ins.as_array().unwrap().len(), 1);
+    assert!(sign_ins[0]["tokenIdentifier"].as_str().unwrap().starts_with("local|"));
+    assert_eq!(sign_ins[0]["userId"], owner);
 }

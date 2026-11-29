@@ -109,7 +109,7 @@ impl Notice {
             ),
             Self::ExportReady { expires_at } => (
                 "Your KRNL Cloud export is ready",
-                format!("Sign in to the dashboard to download your export for {name}. The download expires on {}, 24 hours after it was created.", date(expires_at)?),
+                format!("Sign in to the dashboard to download your export for {name}. The download expires on {}, 24 hours after it was requested.", date(expires_at)?),
                 "Open the dashboard",
             ),
         };
@@ -221,12 +221,12 @@ pub(crate) fn withdraw_trial(tx: &Transaction<'_>, workspace: &str, attempt_id: 
 
 // Call in the transaction that publishes the finished export. The export ID is an
 // internal deduplication key. Only the dashboard URL appears in the email.
-#[allow(dead_code)]
 pub(crate) fn enqueue_export_ready(
     tx: &Transaction<'_>,
     workspace: &str,
     export_id: &str,
     ready_at: i64,
+    expires_at: i64,
 ) -> Result<()> {
-    enqueue(tx, workspace, export_id, Notice::ExportReady { expires_at: ready_at + 24 * 60 * 60 }, ready_at)
+    enqueue(tx, workspace, export_id, Notice::ExportReady { expires_at }, ready_at)
 }

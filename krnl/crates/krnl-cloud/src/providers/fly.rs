@@ -681,7 +681,9 @@ impl Fly for Client {
             return Ok(());
         }
         let (machine, _) = self.machine(&app, workspace).await?;
-        self.http.command(Method::DELETE, &["apps", &app.name, "machines", &machine.id], &[], None).await
+        self.http
+            .command(Method::DELETE, &["apps", &app.name, "machines", &machine.id], &[("force", "true")], None)
+            .await
     }
 
     async fn delete_volume(&self, workspace: Uuid) -> Result<()> {

@@ -8,9 +8,12 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
-use krnl_api::hosted::provisioning::WorkspaceBootstrap;
+use krnl_api::backup::{self, PortableReceipt};
+use krnl_api::hosted::provisioning::{PortableRequest, WorkspaceBootstrap};
+use krnl_api::storage_s3::S3Client;
 use krnl_store::rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::billing::queue::{self, Job};
 use crate::db::{normalise_slug, ControlDb, Plan};
@@ -241,6 +244,102 @@ impl Worker {
             workos_allowed_origin: &self.binding.origin,
             initialise: false,
         })
+    }
+
+    pub(crate) async fn remove_workspace_resource(
+        &self,
+        lease: &Lease,
+        step: crate::lifecycle::removal::Step,
+    ) -> Result<bool> {
+        use crate::lifecycle::removal::Step;
+        let id = lease.workspace;
+        let (fly, r2) = (self.connect)(Arc::new(lease.clone()));
+        match step {
+            Step::Machine => {
+                fly.delete_machine(id).await?;
+                if !fly.list_machines(id).await?.is_empty() {
+                    return Err(Error::Uncertain);
+                }
+            }
+            Step::Volume => {
+                fly.delete_volume(id).await?;
+                if !fly.list_volumes(id).await?.is_empty() {
+                    return Err(Error::Uncertain);
+                }
+            }
+            Step::App => {
+                fly.delete_flycast(id).await?;
+                fly.delete_app(id).await?;
+                if !fly.list_apps(id).await?.is_empty() {
+                    return Err(Error::Uncertain);
+                }
+            }
+            Step::Objects => r2.clear_workspace(id, &*self.storage_keys).await?,
+            Step::Bucket => {
+                // Recheck the bucket in case a provider completed a late multipart write.
+                r2.clear_workspace(id, &*self.storage_keys).await?;
+                r2.delete_workspace_bucket(id).await?;
+            }
+            Step::Token => r2.delete_token(id).await?,
+            Step::Escrow => return self.keys.remove(id).await,
+            _ => unreachable!("control plane removal step"),
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn storage(&self, id: Uuid) -> Result<S3Client> {
+        let credentials = self.storage_keys.load(id).await?.ok_or(Error::Escrow)?;
+        // Constructing an S3 client uses the deterministic bucket name and the
+        // bucket-scoped escrow credentials. It never creates a provider resource.
+        let (_, r2) = (self.connect)(Arc::new(crate::providers::NoCreationJournal));
+        r2.storage(id, &credentials)
+    }
+
+    pub(crate) async fn make_export(
+        &self,
+        lease: &Lease,
+        export: Uuid,
+        attempt: Uuid,
+        key: Zeroizing<[u8; 32]>,
+    ) -> Result<(String, PortableReceipt)> {
+        let id = lease.workspace;
+        let (access, slug, upstream, backup): (String, String, Option<String>, Option<String>) = lease
+            .journal(id, |conn, id| {
+                Ok(conn.query_row(
+                    "SELECT w.access_state, w.slug, r.upstream_addr, CASE WHEN r.lifecycle_step = 'suspended'
+                  THEN r.last_verified_backup ELSE NULL END FROM workspaces w JOIN resources r ON r.workspace_id = w.id
+                 WHERE w.id = ?1 AND r.provision_step = 'complete'",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?)
+            })
+            .await?;
+        let storage = self.storage(id).await?;
+        let object = backup::portable_object(&storage, export, attempt);
+        let keys = self.load_keys(lease).await?;
+        let receipt = if access == "active" {
+            let address = upstream.as_deref().and_then(|addr| addr.parse().ok()).ok_or(Error::Uncertain)?;
+            let host = format!("{slug}.{}", self.binding.base_domain);
+            let target = Target { address, host: &host };
+            self.verify_identity(id, &target, keys.admin_token()).await?;
+            self.core
+                .export(
+                    &target,
+                    keys.admin_token(),
+                    PortableRequest { export_id: export, attempt, unlock_key_hex: hex::encode(key.as_ref()) },
+                )
+                .await?
+        } else {
+            let backup = backup.ok_or(Error::Uncertain)?;
+            let upload = object.clone();
+            tokio::task::spawn_blocking(move || {
+                backup::retained_portable_export(&storage, &backup, keys.db_key(), &upload, &key)
+            })
+            .await
+            .map_err(|_| Error::Uncertain)?
+            .map_err(|_| Error::Uncertain)?
+        };
+        Ok((object, receipt))
     }
 
     pub(crate) async fn advance_lifecycle(

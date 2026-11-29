@@ -126,7 +126,7 @@ const V2_SUFFIX: &str = ".krnl-db.zenc";
 const RECOVERY_CHECKS: u32 = 1;
 const TRANSFER_BYTES: u64 = 8 * 1024 * 1024;
 
-struct PrivateFile(PathBuf);
+pub(crate) struct PrivateFile(pub(crate) PathBuf);
 
 impl PrivateFile {
     fn new(near: &Path, tag: &str) -> Result<Self> {
@@ -339,6 +339,108 @@ fn upload_file(client: &S3Client, object: &str, path: &Path, size: u64, sha256: 
             Ok(part)
         },
     )
+}
+
+// A transfer archive uses the backup frame codec with a fixed binding so it can
+// be opened offline. Its key is unique to this export and also opens the inner bundle.
+const PORTABLE_BINDING: &str = "krnl-cloud-portable-export-v1";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct PortableReceipt {
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+pub fn portable_object(client: &S3Client, export: uuid::Uuid, attempt: uuid::Uuid) -> String {
+    format!("{}/exports/{export}/{attempt}.krnl", client.config.prefix)
+}
+
+fn publish_portable(
+    db: &Path,
+    db_key: &[u8; 32],
+    client: &S3Client,
+    object: &str,
+    unlock_key: &[u8; 32],
+) -> Result<PortableReceipt> {
+    let bundle = PrivateFile::new(db, "portable-bundle")?;
+    // Keep the private placeholder and atomically replace it with the checked bundle.
+    snapshot::portable_bundle(
+        db,
+        db_key,
+        &bundle.0,
+        snapshot::ExportOptions { snapshot_key: Some(unlock_key), blobs: Some(client), force: true },
+    )?;
+    let archive = PrivateFile::new(db, "portable-archive")?;
+    let mut output = std::fs::OpenOptions::new().write(true).open(&archive.0)?;
+    let mut input = File::open(&bundle.0)?;
+    let mut remaining = input.metadata()?.len();
+    let mut writer = format::Writer::new(&mut output, unlock_key, PORTABLE_BINDING, "", remaining)?;
+    let mut buf = vec![0; format::CHUNK];
+    while remaining > 0 {
+        let len = remaining.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..len])?;
+        writer.chunk(&buf[..len])?;
+        remaining -= len as u64;
+    }
+    let (bytes, sha256) = writer.finish()?;
+    drop(output);
+    // Release scratch space before multipart transfer.
+    drop(bundle);
+    upload_file(client, object, &archive.0, bytes, &sha256)?;
+    ensure!(client.head(object)? == Some(bytes), "uploaded export size differs");
+    Ok(PortableReceipt { sha256, bytes })
+}
+
+pub(crate) fn live_portable_export(
+    app: &App,
+    export: uuid::Uuid,
+    attempt: uuid::Uuid,
+    unlock_key: &[u8; 32],
+) -> Result<PortableReceipt> {
+    let client = app.blobs.get().context("exports need an object store")?;
+    let key = app.maintenance_key().context("exports need the database key")?;
+    let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
+    app.backup_gc.began(jiff::Timestamp::now().as_millisecond());
+    let _running = RunningBackup(&app.backup_gc);
+    publish_portable(app.store.path(), &key, client, &portable_object(client, export, attempt), unlock_key)
+}
+
+pub fn retained_portable_export(
+    client: &S3Client,
+    backup: &str,
+    db_key: &[u8; 32],
+    object: &str,
+    unlock_key: &[u8; 32],
+) -> Result<PortableReceipt> {
+    let near = std::env::temp_dir().join("krnl-retained-export");
+    let (_, staged) = fetch_database(client, backup, &near, db_key, snapshot::DEFAULT_MAX_IMPORT_BYTES, 0)?;
+    let result = publish_portable(&staged.0, db_key, client, object, unlock_key);
+    for suffix in [".krnl-copy-lock", ".krnl-backfill-lock"] {
+        snapshot::remove_if_there(&snapshot::sibling(&staged.0, suffix)).ok();
+    }
+    result
+}
+
+pub(crate) fn open_portable_export(
+    input: &Path,
+    near: &Path,
+    key: &[u8; 32],
+    max_bytes: u64,
+) -> Result<Option<PrivateFile>> {
+    let mut input = File::open(input)?;
+    let mut header = [0; format::HEADER];
+    if input.read_exact(&mut header).is_err() || &header[..8] != format::MAGIC {
+        return Ok(None);
+    }
+    let size = u64::from_be_bytes(header[40..].try_into()?);
+    ensure!(size <= max_bytes, "the decoded export exceeds the snapshot import limit");
+    let file = PrivateFile::new(near, "portable-read")?;
+    let mut out = std::fs::OpenOptions::new().write(true).open(&file.0)?;
+    format::read(&mut input, key, PORTABLE_BINDING, "", size, |chunk| {
+        out.write_all(chunk)?;
+        Ok(())
+    })?;
+    Ok(Some(file))
 }
 
 /// One backup of `app`'s database to its object store, then the pruning. Blocks.

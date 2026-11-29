@@ -22,7 +22,7 @@ impl Lease {
     pub(crate) fn new(db: ControlDb, job: &Job, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Option<Self> {
         let id = job.workspace.as_deref()?;
         let workspace = Uuid::parse_str(id).ok()?;
-        if id != workspace.to_string() || job.reference != id {
+        if id != workspace.to_string() || (job.action != "export" && job.reference != id) {
             return None;
         }
         Some(Self {
@@ -75,7 +75,7 @@ impl Lease {
             .journal(self.workspace, move |conn, id| {
                 Ok(conn.execute(
                     "UPDATE workspaces SET workos_org_id = ?2
-                 WHERE id = ?1 AND plan = 'team' AND access_state <> 'deleted'
+                 WHERE id = ?1 AND plan = 'team' AND access_state NOT IN ('deleting', 'deleted')
                    AND (workos_org_id IS NULL OR workos_org_id = ?2)
                    AND NOT EXISTS (SELECT 1 FROM workspaces WHERE workos_org_id = ?2 AND id <> ?1)",
                     params![id, org],

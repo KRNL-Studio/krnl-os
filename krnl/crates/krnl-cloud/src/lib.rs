@@ -214,6 +214,7 @@ type RefreshLocks = Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>;
 struct Dashboard {
     db: ControlDb,
     billing: Option<Arc<billing::Billing>>,
+    provisioning: Option<Arc<provisioning::Worker>>,
     gateway: Arc<gateway::Gateway>,
     auth: DashboardAuth,
     callback: Url,
@@ -237,6 +238,7 @@ impl Dashboard {
         Ok(Self {
             db,
             billing: config.billing,
+            provisioning: config.provisioning,
             gateway: Arc::new(gateway::Gateway::new(config.gateway)),
             origin: config.callback.origin().ascii_serialization(),
             callback: config.callback,
@@ -248,6 +250,14 @@ impl Dashboard {
             refresh_cipher: Aes256Gcm::new((&*refresh_key).into()),
             refresh_locks: Mutex::default(),
         })
+    }
+
+    fn lifecycle_environment(&self) -> HttpResult<&'static str> {
+        self.provisioning
+            .as_ref()
+            .and(self.billing.as_ref())
+            .map(|billing| billing.environment)
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
     }
 
     async fn account(&self, digest: [u8; 32]) -> HttpResult<String> {
@@ -388,11 +398,16 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
         .route("/invite.js", get(invite_script))
         .route("/signup", get(signup).post(invited_signup))
         .route("/login", get(login))
+        .route("/reauth", get(reauth))
         .route(CALLBACK, get(callback))
         .route("/logout", post(logout))
         .route("/workspaces", post(create_workspace))
         .route("/workspaces/{id}/status", get(workspace_status))
         .route("/workspaces/{id}/open", get(gateway::open_workspace).post(gateway::issue_handoff))
+        .route("/workspaces/{id}/delete", post(lifecycle::removal::request))
+        .route("/workspaces/{id}/export", post(lifecycle::export::request))
+        .route("/workspaces/{id}/exports/{export_id}", get(lifecycle::export::status))
+        .route("/workspaces/{id}/exports/{export_id}/download", get(lifecycle::export::download))
         .route("/workspace-open.js", get(gateway::open_script))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .merge(billing::routes())
@@ -412,8 +427,11 @@ async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, n
         && host.is_none_or(|host| host.to_str().is_ok_and(matches))
         && authority.is_none_or(|authority| matches(authority.as_str()));
     // A form submitted from a no-referrer page carries a null Origin in Chromium.
-    let referrer =
-        if matches!(req.uri().path(), "/signup" | "/login" | CALLBACK) { "no-referrer" } else { "same-origin" };
+    let referrer = if matches!(req.uri().path(), "/signup" | "/login" | "/reauth" | CALLBACK) {
+        "no-referrer"
+    } else {
+        "same-origin"
+    };
     // Chromium checks form-action again on the redirect from the sign-out form.
     let path = req.uri().path();
     let csp = match path {
@@ -473,6 +491,12 @@ async fn login(State(state): State<Arc<Dashboard>>, method: Method) -> HttpResul
     redirect_to_sign_in(&state, method, false).await
 }
 
+async fn reauth(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> HttpResult<Response> {
+    state.account(session_digest(&state, &headers)?).await?;
+    let (url, cookie) = start_sign_in(&state, false, None, true).await?;
+    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response())
+}
+
 async fn invite_landing() -> Html<String> {
     page(&format!(
         r#"<h1>KRNL Cloud invitation</h1><p id="invite-status" role="status">Opening your invitation…</p>
@@ -499,7 +523,7 @@ async fn invited_signup(
         return Err(StatusCode::FORBIDDEN);
     }
     let invite = invites::digest(&form.invite).ok_or(StatusCode::BAD_REQUEST)?;
-    let (url, cookie) = start_sign_in(&state, true, Some(invite)).await?;
+    let (url, cookie) = start_sign_in(&state, true, Some(invite), false).await?;
     Ok(([(header::SET_COOKIE, cookie)], Json(url.as_str())).into_response())
 }
 
@@ -507,7 +531,7 @@ async fn redirect_to_sign_in(state: &Dashboard, method: Method, signup: bool) ->
     if method != Method::GET {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    let (url, cookie) = start_sign_in(state, signup, None).await?;
+    let (url, cookie) = start_sign_in(state, signup, None, false).await?;
     let mut response = Redirect::to(url.as_str()).into_response();
     response.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(response)
@@ -517,11 +541,15 @@ async fn start_sign_in(
     state: &Dashboard,
     signup: bool,
     invite_digest: Option<[u8; 32]>,
+    reauth: bool,
 ) -> HttpResult<(Url, HeaderValue)> {
     let token = random_token();
     let digest = keyed_hash(&state.flow_key, token.as_bytes());
     let (oauth_state, verifier) = (random_token(), random_token());
-    let url = state.auth.authorization_url(&state.callback, &oauth_state, &verifier, signup);
+    let mut url = state.auth.authorization_url(&state.callback, &oauth_state, &verifier, signup);
+    if reauth {
+        url.query_pairs_mut().append_pair("max_age", "0");
+    }
     let flow = AuthFlow { verifier, invite_digest };
     db_result(state.db.run(move |conn| db::start_flow(conn, digest, oauth_state, flow, now())).await)?;
     Ok((url, http_only_cookie(FLOW_COOKIE, &token, COOKIE_ATTRS, FLOW_SECS)))

@@ -38,6 +38,12 @@ struct Handoff {
 pub(super) struct Pending(Mutex<HashMap<String, Handoff>>);
 
 impl Pending {
+    pub(super) fn clear(&self, workspace: &str, max_generation: Option<i64>) {
+        self.0.lock().unwrap().retain(|_, handoff| {
+            handoff.target.id != workspace || max_generation.is_some_and(|max| handoff.target.generation > max)
+        });
+    }
+
     fn insert(&self, handoff: Handoff) -> HttpResult<String> {
         let mut pending = self.0.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let now = Instant::now();
@@ -142,30 +148,35 @@ pub(crate) async fn issue_handoff(
     let (session, target) = db_result(lookup)?.ok_or(StatusCode::UNAUTHORIZED)?;
     let target = target.ok_or(StatusCode::NOT_FOUND)?;
     let refresh = state.refresh_session(digest, session, target.workos_org.as_deref()).await?;
-    let current = state
-        .db
-        .run(move |conn| {
-            let owner = db::keep_refresh(conn, digest, refresh.session)?;
-            let Some(owner) = owner else { return Ok(None) };
-            Ok(Some(owned_target(conn, &owner, &id)?))
-        })
-        .await;
-    let current = db_result(current)?.ok_or(StatusCode::UNAUTHORIZED)?;
-    if current.as_ref() != Some(&target) {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    // Keep any rotated refresh token, even when this access token cannot open the workspace.
-    if target.workos_org.is_some() && target.workos_org != refresh.org_id {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let origin = format!("https://{}", state.gateway.host(&target.slug));
-    let handoff = state.gateway.handoffs.insert(Handoff {
-        target,
-        session: digest,
-        token: refresh.access_token,
-        expires: Instant::now() + HANDOFF_TTL,
-    })?;
-    Ok(Json(Issued { origin, handoff }))
+    let gateway = state.gateway.clone();
+    db_result(
+        state
+            .db
+            .run(move |conn| {
+                let Some(owner) = db::keep_refresh(conn, digest, refresh.session)? else {
+                    return Ok(Err(StatusCode::UNAUTHORIZED));
+                };
+                if owned_target(conn, &owner, &id)?.as_ref() != Some(&target) {
+                    return Ok(Err(StatusCode::NOT_FOUND));
+                }
+                // Keep any rotated refresh token even when it cannot open the workspace.
+                if target.workos_org.is_some() && target.workos_org != refresh.org_id {
+                    return Ok(Err(StatusCode::FORBIDDEN));
+                }
+                let origin = format!("https://{}", gateway.host(&target.slug));
+                let issued = gateway
+                    .handoffs
+                    .insert(Handoff {
+                        target,
+                        session: digest,
+                        token: refresh.access_token,
+                        expires: Instant::now() + HANDOFF_TTL,
+                    })
+                    .map(|handoff| Json(Issued { origin, handoff }));
+                Ok(issued)
+            })
+            .await,
+    )?
 }
 
 #[derive(Deserialize)]

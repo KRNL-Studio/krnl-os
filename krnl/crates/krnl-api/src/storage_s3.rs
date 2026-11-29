@@ -290,6 +290,12 @@ pub(crate) fn without_xml_comments(xml: &str) -> Result<String> {
     Ok(out)
 }
 
+fn listing_xml(xml: &str) -> Result<String> {
+    let xml = xml.trim_start();
+    let body = xml.strip_prefix("<?xml").and_then(|t| t.split_once("?>")).map_or(xml, |(_, after)| after);
+    without_xml_comments(body)
+}
+
 /// A CompleteMultipartUpload answer that says it completed: S3 can answer 200 and then put an error
 /// document in the body, so the body must be exactly one `<CompleteMultipartUploadResult>` element (after
 /// an optional XML declaration, comments set aside), holding no error and a non-empty `<ETag>` outside
@@ -469,7 +475,9 @@ impl S3Client {
         payload_sha256: &str,
     ) -> Result<(Url, Vec<(String, String)>)> {
         // Only a listing addresses the bucket itself, and it names a prefix inside this one's.
-        let listing = key.is_empty() && query.iter().any(|(k, v)| *k == "list-type" && *v == "2");
+        let listing = method == "GET"
+            && key.is_empty()
+            && query.iter().any(|&(k, v)| matches!((k, v), ("list-type", "2") | ("uploads", "")));
         if !listing {
             self.check_key(key)?;
         }
@@ -681,7 +689,9 @@ impl S3Client {
     /// through ListObjectsV2 to the end.
     pub fn list(&self, under: &str) -> Result<Vec<Listed>> {
         // `under` ends in a slash; the key check takes it without.
-        self.check_key(under.trim_end_matches('/'))?;
+        if !under.is_empty() || !self.config.prefix.is_empty() {
+            self.check_key(under.trim_end_matches('/'))?;
+        }
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         for _ in 0..10_000 {
@@ -694,10 +704,7 @@ impl S3Client {
                 return Err(answer.error("listing"));
             }
             let text = String::from_utf8_lossy(&answer.body).into_owned();
-            let text = match text.trim_start().strip_prefix("<?xml").and_then(|t| t.split_once("?>")) {
-                Some((_, after)) => without_xml_comments(after)?,
-                None => without_xml_comments(&text)?,
-            };
+            let text = listing_xml(&text)?;
             ensure!(text.contains("<ListBucketResult"), "the object store's listing is not a ListBucketResult");
             for block in xml_blocks(&text, "Contents") {
                 let key = xml_value(block, "Key").context("a listed object had no key")?;
@@ -713,12 +720,54 @@ impl S3Client {
         bail!("the object store's listing did not end")
     }
 
+    /// Empty a dedicated bucket, or clear a single prefix and its pending multipart uploads.
+    pub fn clear(&self, under: &str) -> Result<()> {
+        if !under.is_empty() || !self.config.prefix.is_empty() {
+            self.check_key(under.trim_end_matches('/'))?;
+        }
+        // Re-list after each page. Aborting uploads first prevents an in-progress
+        // upload from recreating an object after the object inventory is taken.
+        loop {
+            let answer = self.send("GET", "", &[("uploads", ""), ("prefix", under)], &[], Bytes::new())?;
+            ensure!(answer.status == 200, "multipart listing failed: HTTP {}", answer.status);
+            let xml = std::str::from_utf8(&answer.body)?;
+            let xml = listing_xml(xml)?;
+            ensure!(xml.contains("<ListMultipartUploadsResult"), "invalid multipart listing");
+            let mut found = false;
+            for upload in xml_blocks(&xml, "Upload") {
+                let key = xml_value(upload, "Key").context("multipart listing did not name a key")?;
+                let id = xml_value(upload, "UploadId").context("multipart listing did not name an upload")?;
+                ensure!(key.starts_with(under), "multipart listing returned a key outside its prefix");
+                self.check_key(&key)?;
+                self.abort_multipart(&key, &id)?;
+                found = true;
+            }
+            if !found {
+                ensure!(xml_value(&xml, "IsTruncated").as_deref() != Some("true"), "empty truncated listing");
+                break;
+            }
+        }
+        for object in self.list(under)? {
+            self.check_key(&object.key)?;
+            self.delete(&object.key)?;
+        }
+        ensure!(self.list(under)?.is_empty(), "objects remain after deletion");
+        Ok(())
+    }
+
     /// The bytes `start..=end` of `key`, an object this core recorded as `size` bytes, as a body that
     /// streams them as they arrive, for a download. An answer for an object of another size is refused;
     /// a body that stalls for `IDLE`, takes longer than `TIMEOUT` in all, or ends short ends the download
     /// with an error. Runs on the caller's runtime.
     pub async fn stream_range(&self, key: &str, start: u64, end: u64, size: u64) -> Result<axum::body::Body> {
         let (body, _) = self.stream_range_response(key, start, end, size, false).await?;
+        Ok(body)
+    }
+
+    /// Stream a complete export with a size-scaled transfer deadline.
+    pub async fn stream_object(&self, key: &str, size: u64) -> Result<axum::body::Body> {
+        ensure!(size > 0, "empty export object");
+        let (body, _) = self.stream_range_response(key, 0, size - 1, size, true).await?;
         Ok(body)
     }
 
@@ -752,7 +801,13 @@ impl S3Client {
                 let range = response.headers().get("content-range").and_then(|v| v.to_str().ok());
                 check_content_range(range, start, end, None, Some(size))?;
                 let expected = end - start + 1;
-                let remaining = if accept_full { TIMEOUT.saturating_sub(started.elapsed()) } else { TIMEOUT };
+                let remaining = if accept_full && expected == size {
+                    backup_range_timeout(start, size).saturating_sub(started.elapsed())
+                } else if accept_full {
+                    TIMEOUT.saturating_sub(started.elapsed())
+                } else {
+                    TIMEOUT
+                };
                 Ok((timed_body(response.into_body(), expected, IDLE, remaining), expected))
             }
             200 if accept_full && start == 0 => {

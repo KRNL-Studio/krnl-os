@@ -177,6 +177,12 @@ fn hex_field(field: &[u8]) -> Result<&str> {
 
 #[async_trait]
 impl KeyEscrow for BucketEscrow {
+    async fn remove(&self, workspace: Uuid) -> Result<bool> {
+        let keys_locked = self.bucket.remove(&Kind::Keys.object(workspace)).await?;
+        let storage_locked = self.bucket.remove(&Kind::R2.object(workspace)).await?;
+        Ok(keys_locked || storage_locked)
+    }
+
     async fn load_or_store(&self, workspace: Uuid, proposed: WorkspaceSecrets) -> Result<WorkspaceSecrets> {
         let payload = encode_workspace(&proposed)?;
         let persisted = self.load_or_create(workspace, Kind::Keys, &payload).await?;

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use krnl_api::storage_s3::{S3Client, S3Config, MULTIPART_THRESHOLD, PART_BYTES};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -119,12 +120,17 @@ pub trait R2: Send + Sync {
     async fn list_tokens(&self, workspace: Uuid) -> Result<Vec<Token>>;
     async fn delete_token(&self, workspace: Uuid) -> Result<()>;
     async fn delete_bucket(&self, workspace: Uuid) -> Result<()>;
+    async fn delete_workspace_bucket(&self, workspace: Uuid) -> Result<()>;
+    async fn clear_workspace(&self, workspace: Uuid, escrow: &dyn CredentialEscrow) -> Result<()>;
+    fn storage(&self, workspace: Uuid, credentials: &Credentials) -> Result<S3Client>;
 }
 
 pub struct Client {
     http: Http,
     journal: Arc<dyn CreationJournal>,
     account: String,
+    #[cfg(test)]
+    pub(super) storage_endpoint: Option<url::Url>,
 }
 
 #[derive(Deserialize)]
@@ -158,7 +164,7 @@ impl Client {
         journal: Arc<dyn CreationJournal>,
         transport: Arc<dyn super::http::Transport>,
     ) -> Self {
-        Self { http: Http::with_transport(BASE, transport), journal, account: "a".repeat(32) }
+        Self { http: Http::with_transport(BASE, transport), journal, account: "a".repeat(32), storage_endpoint: None }
     }
 
     pub fn from_env(journal: Arc<dyn CreationJournal>) -> Result<Self> {
@@ -174,7 +180,13 @@ impl Client {
         }
         let token = Zeroizing::new(required(&get, TOKEN_ENV)?);
         let http = Http::new(BASE, token, TOKEN_ENV)?;
-        Ok(move |journal| Self { http: http.clone(), journal, account: account.clone() })
+        Ok(move |journal| Self {
+            http: http.clone(),
+            journal,
+            account: account.clone(),
+            #[cfg(test)]
+            storage_endpoint: None,
+        })
     }
 
     fn bucket_resource(&self, workspace: Uuid) -> String {
@@ -472,6 +484,53 @@ impl R2 for Client {
         }
         if matches!(recorded, Some(Creation::Pending)) || !self.list_tokens(workspace).await?.is_empty() {
             return Err(Error::OperatorReview("R2 token creation is unresolved or has an unexpected ID"));
+        }
+        Ok(())
+    }
+
+    fn storage(&self, workspace: Uuid, credentials: &Credentials) -> Result<S3Client> {
+        let endpoint = format!("https://{}.r2.cloudflarestorage.com", self.account)
+            .parse()
+            .map_err(|_| Error::Config(ACCOUNT_ENV))?;
+        #[cfg(test)]
+        let endpoint = self.storage_endpoint.clone().unwrap_or(endpoint);
+        Ok(S3Client::new(S3Config {
+            endpoint,
+            bucket: resource_name(workspace),
+            prefix: format!("workspaces/{workspace}"),
+            access_key_id: credentials.access_key_id().to_owned(),
+            secret_access_key: credentials.secret_access_key().to_owned(),
+            region: "auto".into(),
+            multipart_threshold: MULTIPART_THRESHOLD,
+            part_bytes: PART_BYTES,
+            legacy_bucket: None,
+        }))
+    }
+
+    async fn clear_workspace(&self, workspace: Uuid, escrow: &dyn CredentialEscrow) -> Result<()> {
+        let Some(bucket) = self.find_bucket(workspace).await? else { return Ok(()) };
+        let recorded = self.journal.read(workspace, Resource::Bucket).await?;
+        if recorded_id(recorded.as_ref()) != Some(&bucket.id) {
+            return Err(Error::OperatorReview("unexpected R2 bucket ID"));
+        }
+        let credentials = escrow.load(workspace).await?.ok_or(Error::Escrow)?;
+        let mut client = self.storage(workspace, &credentials)?;
+        client.config.prefix.clear();
+        tokio::task::spawn_blocking(move || client.clear(""))
+            .await
+            .map_err(|_| Error::Uncertain)?
+            .map_err(|_| Error::Uncertain)
+    }
+
+    async fn delete_workspace_bucket(&self, workspace: Uuid) -> Result<()> {
+        let Some(bucket) = self.find_bucket(workspace).await? else { return Ok(()) };
+        let recorded = self.journal.read(workspace, Resource::Bucket).await?;
+        if recorded_id(recorded.as_ref()) != Some(&bucket.id) {
+            return Err(Error::OperatorReview("unexpected R2 bucket ID"));
+        }
+        self.delete(&["accounts", &self.account, "r2", "buckets", &bucket.name]).await?;
+        if self.find_bucket(workspace).await?.is_some() {
+            return Err(Error::Uncertain);
         }
         Ok(())
     }

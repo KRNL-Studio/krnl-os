@@ -68,7 +68,7 @@ pub(super) fn attempt(conn: &Connection, env: &str, id: &str) -> Result<Option<A
     Ok(conn.query_row(&format!("{ATTEMPT_COLUMNS} AND id = ?2"), params![env, id], attempt_row).optional()?)
 }
 
-fn open_attempt(conn: &Connection, env: &str, workspace: &str) -> Result<Option<Attempt>> {
+pub(super) fn open_attempt(conn: &Connection, env: &str, workspace: &str) -> Result<Option<Attempt>> {
     Ok(conn
         .query_row(
             &format!("{ATTEMPT_COLUMNS} AND workspace_id = ?2 AND state = 'open'"),
@@ -102,7 +102,7 @@ fn offer(conn: &Connection, billing: &Billing, owner: &str, workspace: &str, clo
         .query_row(
             "SELECT plan, seats, generation, access_state,
                     EXISTS (SELECT 1 FROM slug_reservations WHERE workspace_id = w.id AND expires_at > ?3)
-               FROM workspaces w WHERE id = ?1 AND owner_id = ?2 AND access_state <> 'deleted'",
+               FROM workspaces w WHERE id = ?1 AND owner_id = ?2 AND access_state NOT IN ('deleting', 'deleted')",
             params![workspace, owner, clock],
             |row| {
                 Ok((
@@ -442,7 +442,7 @@ async fn portal_customer(state: &Dashboard, env: &'static str, workspace: String
                JOIN billing_customers c ON c.environment = s.environment AND c.owner_id = w.owner_id
                   AND c.customer_id = s.customer_id
               WHERE s.environment = ?1 AND s.workspace_id = ?2 AND s.current = 1 AND w.owner_id = ?3
-                    AND w.access_state <> 'deleted'",
+                    AND w.access_state NOT IN ('deleting', 'deleted')",
                         params![env, workspace, owner],
                         |row| row.get(0),
                     )

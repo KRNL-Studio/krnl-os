@@ -83,6 +83,15 @@ impl Escrow {
 
 #[async_trait]
 impl KeyEscrow for Escrow {
+    async fn remove(&self, workspace: Uuid) -> Result<bool> {
+        if self.fail {
+            return Err(Error::Escrow);
+        }
+        self.workspace.lock().unwrap().remove(&workspace);
+        self.r2.lock().unwrap().remove(&workspace);
+        Ok(false)
+    }
+
     async fn load_or_store(&self, workspace: Uuid, proposed: WorkspaceSecrets) -> Result<WorkspaceSecrets> {
         if self.fail {
             return Err(Error::Escrow);
@@ -160,6 +169,9 @@ struct Cloud {
     lose_app_listing: bool,
     machine_updates: usize,
     configured_image_digest: Option<String>,
+    storage_endpoint: Option<Url>,
+    lose_volume_delete: bool,
+    deletes: Vec<Resource>,
 }
 
 fn add_mount_details(config: &mut Value, volume: &Value) {
@@ -300,23 +312,32 @@ impl Cloud {
                 json!({"version": self.staged.len()})
             }
             (Method::DELETE, ["apps", app, "machines", "machine-id"]) if *app == name => {
-                if self.rows(Resource::Machine)[0]["state"] != "stopped" {
+                if self.rows(Resource::Machine)[0]["state"] != "stopped"
+                    && !url.query_pairs().any(|(key, value)| key == "force" && value == "true")
+                {
                     return Err(Error::Http(409));
                 }
                 self.resources.remove(&Resource::Machine);
+                self.deletes.push(Resource::Machine);
                 self.resources.get_mut(&Resource::Volume).unwrap()[0]["attached_machine_id"] = Value::Null;
                 Value::Null
             }
             (Method::DELETE, ["apps", app, "volumes", "vol_123"]) if *app == name => {
                 self.resources.remove(&Resource::Volume);
+                self.deletes.push(Resource::Volume);
+                if std::mem::take(&mut self.lose_volume_delete) {
+                    return Err(Error::Uncertain);
+                }
                 Value::Null
             }
             (Method::DELETE, ["apps", app, "ip_assignments", ADDRESS]) if *app == name => {
                 self.resources.remove(&Resource::Flycast);
+                self.deletes.push(Resource::Flycast);
                 Value::Null
             }
             (Method::DELETE, ["apps", app]) if *app == name => {
                 self.resources.remove(&Resource::App);
+                self.deletes.push(Resource::App);
                 Value::Null
             }
             _ => panic!("unexpected Fly API route"),
@@ -379,11 +400,13 @@ impl Cloud {
             (Method::DELETE, ["tokens", TOKEN_ID]) => {
                 if !self.retain_deleted_token {
                     self.resources.remove(&Resource::BucketToken);
+                    self.deletes.push(Resource::BucketToken);
                 }
                 json!({"id": TOKEN_ID})
             }
             (Method::DELETE, ["r2", "buckets", bucket]) if *bucket == name => {
                 self.resources.remove(&Resource::Bucket);
+                self.deletes.push(Resource::Bucket);
                 Value::Null
             }
             _ => panic!("unexpected R2 API route"),
@@ -449,7 +472,21 @@ impl ProvisioningCloud {
         if let Some(digest) = &self.0 .0.lock().unwrap().configured_image_digest {
             fly.use_image_digest(digest).unwrap();
         }
-        (Box::new(fly), Box::new(r2::Client::with_test_transport(journal, self.0.clone())))
+        let mut r2 = r2::Client::with_test_transport(journal, self.0.clone());
+        r2.storage_endpoint = self.0 .0.lock().unwrap().storage_endpoint.clone();
+        (Box::new(fly), Box::new(r2))
+    }
+
+    pub(crate) fn use_storage(&self, endpoint: Url) {
+        self.0 .0.lock().unwrap().storage_endpoint = Some(endpoint);
+    }
+
+    pub(crate) fn lose_volume_delete_response(&self) {
+        self.0 .0.lock().unwrap().lose_volume_delete = true;
+    }
+
+    pub(crate) fn deletions(&self) -> Vec<Resource> {
+        self.0 .0.lock().unwrap().deletes.clone()
     }
 
     pub(crate) fn configure_image_digest(&self, digest: String) {

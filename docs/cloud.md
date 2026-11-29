@@ -57,8 +57,7 @@ Sign-in attempts expire after ten minutes and are consumed before the WorkOS exc
 Dashboard sessions last at most 24 hours. When the WorkOS access token expires, access requires a
 successful refresh for the same WorkOS user and session. The upgrade expires dashboard sessions
 created before those WorkOS session details were stored. Sign out ends the local session and sends
-the browser to WorkOS logout. The fresh sign-in check for future sensitive actions uses WorkOS's
-signed `auth_time`. Keep the database and cookie keys when restarting the service so active
+the browser to WorkOS logout. The fresh sign-in check for workspace deletion uses WorkOS's signed `auth_time`. Keep the database and cookie keys when restarting the service so active
 sessions remain usable.
 
 ## Workspace records
@@ -172,14 +171,53 @@ have autostart disabled. Once Fly confirms the stop, the worker records a 30-day
 deadline and queues the owner's suspension email. If the final backup fails, ingress stays
 closed and the machine and volume are held for operator review.
 
-If billing recovers during retention, the billing transaction cancels unclaimed removal jobs.
-If a removal has already been claimed or started, the workspace stays closed for operator review.
-The resume worker checks for removal again, starts the original machine and verifies readiness
-and the mounted workspace identity. It lifts the write fence before reopening ingress and
-clearing the retention deadline.
-Removal and purge execution are outside this worker. Before deploying the updated control
-plane, upgrade existing machines to a core build with the private fence and final backup
+If billing recovers during retention, the resume worker starts the original machine, verifies
+its readiness and workspace identity, and lifts the write fence before reopening ingress.
+Once removal starts, the workspace stays closed. Before deploying the updated control plane,
+upgrade existing machines to a core build with the private fence, final backup and export
 endpoints and record the installed image digest.
+
+### Owner exports
+
+These routes are available on the dashboard host. They require the owner's dashboard session.
+Include the dashboard CSRF value in `X-CSRF-Token` on POST requests.
+
+| Method and path | Result |
+| --- | --- |
+| `POST /workspaces/{id}/export` | Queues an export and returns HTTP 202 with `export_id` and `status`. The workspace must be provisioned and active or suspended within retention. |
+| `GET /workspaces/{id}/exports/{export_id}` | Returns status. A ready export includes `unlock_key_hex`, `sha256`, `bytes`, `expires_at` and `download_url`. |
+| `GET /workspaces/{id}/exports/{export_id}/download` | Streams the encrypted archive to the authenticated owner. |
+
+Active workspaces export a consistent live snapshot. Suspended workspaces export from the
+verified final backup while the machine stays stopped. The archive includes attachment bytes.
+It excludes browser sessions, device grants, hosted credentials and the cloud workspace binding.
+The worker uses a new AES-256-GCM export key and seals it in the control database. The owner
+receives an email when the archive is ready. Status and download return HTTP 410 from 24 hours
+after the request or when workspace deletion starts. The worker then removes the export from R2.
+
+Verify the downloaded file against the reported SHA-256. Supply the unlock key via
+`KRNL_SNAPSHOT_KEY_HEX` when running `krnl-serve snapshot import --in workspace.krnl`.
+Set the destination's database key separately and use `--rebind-owner auto:local` for a local
+profile where the original owner was the sole workspace owner.
+
+### Confirmed deletion and retention expiry
+
+`POST /workspaces/{id}/delete` requires the owner's session, the dashboard CSRF header and a
+JSON body whose `confirm_slug` exactly matches the assigned slug. The WorkOS authentication
+must be within five minutes. HTTP 403 with `reauth_required` links to `/reauth`, which requests
+fresh WorkOS authentication. A confirmed request returns HTTP 202 and closes access immediately.
+`recovery_deadline` is the time removal started. A repeat request after completion returns
+HTTP 200 with `physical_expiry_at`. At the end of 30-day retention, the worker starts the same
+deletion process for suspended workspaces with no active billing recovery.
+
+The control database records each completed deletion step and retries from the journal. The
+worker verifies future billing is cancelled, closes routing, clears pending handoffs, and
+removes Fly machines, volumes and apps. It then removes R2 objects and multipart uploads,
+deletes the bucket and revokes its token. If escrow is locked, the journal records an operator
+tombstone for the escrow records that remain. The physical expiry date accounts for Fly's
+residual encrypted copies. The workspace UUID and slug remain permanently reserved, with
+billing and invoice references intact. Late payment and resume requests cannot reopen it.
+[Fly data retention](https://fly.io/legal/security-questionnaire/)
 
 ## Workspace key escrow
 

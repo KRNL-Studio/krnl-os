@@ -11,6 +11,7 @@ use crate::gateway::Gateway;
 use crate::{lifecycle, provisioning};
 
 const LEASE: i64 = 90;
+const EXPORT_LEASE: i64 = 3600;
 pub(crate) const WORK_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct Job {
@@ -40,30 +41,48 @@ pub(crate) fn enqueue(
 }
 
 pub(crate) fn claim(conn: &mut Connection, env: &str, clock: i64, provision: bool) -> Result<Option<Job>> {
+    claim_lane(conn, env, clock, provision, false)
+}
+
+fn claim_lane(conn: &mut Connection, env: &str, clock: i64, provision: bool, exports: bool) -> Result<Option<Job>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A webhook's workspace may be unknown before the provider lookup. One billing lease
     // also serialises those deliveries with checkout recovery and scheduled reconciliation.
     let token = Uuid::new_v4().to_string();
     let job = tx
         .query_row(
-            "UPDATE jobs SET lease_token = ?3, lease_until = ?4 WHERE id = (
-           SELECT j.id FROM jobs j WHERE j.environment = ?1 AND j.run_after <= ?2
+            "UPDATE jobs SET lease_token = ?3,
+           generation = CASE WHEN action = 'export' THEN (SELECT w.generation FROM workspaces w WHERE w.id = jobs.workspace_id) ELSE generation END,
+           lease_until = CASE WHEN action = 'export' THEN ?6 ELSE ?4 END WHERE id = (
+           SELECT j.id FROM jobs j WHERE j.environment = ?1 AND j.run_after <= ?2 AND (j.action = 'export') = ?7
               AND (j.lease_until IS NULL OR j.lease_until <= ?2)
               AND (
                 (j.action IN ('webhook', 'checkout', 'subscription') AND NOT EXISTS
                   (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2
-                     AND action IN ('webhook', 'checkout', 'subscription')))
-                OR (j.action IN ('provision', 'suspend', 'resume') AND ?5 AND NOT EXISTS
+                     AND action IN ('webhook', 'checkout', 'subscription'))
+                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2
+                                  AND action IN ('delete', 'purge')))
+                OR (j.action IN ('provision', 'suspend', 'resume', 'export', 'purge', 'delete') AND ?5
+                  AND (j.action NOT IN ('purge', 'delete') OR (
+                     j.deletion_started = 1 AND EXISTS (SELECT 1 FROM deletion_journal WHERE workspace_id = j.workspace_id)
+                     AND NOT EXISTS (SELECT 1 FROM jobs WHERE environment = ?1 AND lease_until > ?2
+                                     AND action IN ('webhook', 'checkout', 'subscription'))
+                  ))
+                  AND (j.action IN ('purge', 'delete') OR NOT EXISTS (
+                     SELECT 1 FROM deletion_journal WHERE workspace_id = j.workspace_id
+                  )) AND NOT EXISTS
                   (SELECT 1 FROM jobs WHERE workspace_id = j.workspace_id AND (
-                     (lease_until > ?2 AND action IN ('provision', 'suspend', 'resume', 'purge', 'delete'))
+                     (lease_until > ?2 AND action IN ('provision', 'suspend', 'resume', 'purge', 'delete', 'export'))
                      OR (j.action = 'resume' AND action = 'suspend')
+                     OR (j.action = 'export' AND action = 'suspend'
+                         AND NOT EXISTS (SELECT 1 FROM workspace_exports WHERE id = j.reference AND expires_at <= ?2))
                   )))
               )
             ORDER BY CASE WHEN j.action = 'suspend' AND EXISTS (
                 SELECT 1 FROM resources WHERE workspace_id = j.workspace_id AND lifecycle_step IS NULL
             ) THEN 0 ELSE 1 END, j.run_after, j.id LIMIT 1
          ) RETURNING id, action, reference, workspace_id, generation, attempts, lease_token",
-            params![env, clock, token, clock + LEASE, provision],
+            params![env, clock, token, clock + LEASE, provision, clock + EXPORT_LEASE, exports],
             |row| {
                 Ok(Job {
                     id: row.get(0)?,
@@ -87,6 +106,9 @@ pub(super) async fn run(
     provisioning: Option<Arc<provisioning::Worker>>,
     gateway: Arc<Gateway>,
 ) {
+    if let Some(worker) = provisioning.clone() {
+        tokio::spawn(run_exports(db.clone(), billing.environment, worker));
+    }
     loop {
         match tick(&db, &billing, provisioning.as_deref(), &gateway, crate::now).await {
             Ok(true) => continue,
@@ -95,6 +117,28 @@ pub(super) async fn run(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+async fn run_exports(db: ControlDb, env: &'static str, worker: Arc<provisioning::Worker>) {
+    loop {
+        match export_tick(&db, env, &worker, crate::now).await {
+            Ok(true) => continue,
+            Ok(false) => (),
+            Err(_) => tracing::error!("cloud export worker database operation failed"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+pub(crate) async fn export_tick(
+    db: &ControlDb,
+    env: &'static str,
+    worker: &provisioning::Worker,
+    clock: impl Fn() -> i64 + Copy + Send + Sync + 'static,
+) -> Result<bool> {
+    let Some(job) = db.run(move |conn| claim_lane(conn, env, clock(), true, true)).await? else { return Ok(false) };
+    lifecycle::export::run(db, worker, job, clock).await?;
+    Ok(true)
 }
 
 pub(crate) async fn tick(
@@ -106,7 +150,31 @@ pub(crate) async fn tick(
 ) -> Result<bool> {
     let env = billing.environment;
     let provision = provisioning.is_some();
-    let Some(job) = db.run(move |conn| claim(conn, env, clock(), provision)).await? else { return Ok(false) };
+    let (job, purged) = db
+        .run(move |conn| {
+            let now = clock();
+            let job = claim(conn, env, now, provision)?;
+            // Process due reconciliation before expiring retained data.
+            let purged = if provision
+                && job
+                    .as_ref()
+                    .is_none_or(|job| !matches!(job.action.as_str(), "webhook" | "checkout" | "subscription"))
+            {
+                lifecycle::removal::sweep(conn, env, now)?
+            } else {
+                None
+            };
+            Ok((job, purged))
+        })
+        .await?;
+    if let Some(id) = &purged {
+        gateway.disconnect_workspace(id, None);
+    }
+    let Some(job) = job else { return Ok(purged.is_some()) };
+    if matches!(job.action.as_str(), "purge" | "delete") {
+        lifecycle::removal::run_step(db, provisioning.expect("removal worker"), billing, gateway, job, clock).await?;
+        return Ok(true);
+    }
     if job.action == "provision" {
         provisioning.expect("provisioning was enabled when claiming the job").run_step(db, job, clock).await?;
         return Ok(true);
@@ -133,7 +201,7 @@ pub(crate) async fn tick(
         if job.action == "subscription" {
             let current: Option<i64> = tx
                 .query_row(
-                    "SELECT generation FROM workspaces WHERE id = ?1 AND generation IS NOT ?2 AND access_state <> 'deleted'",
+                    "SELECT generation FROM workspaces WHERE id = ?1 AND generation IS NOT ?2 AND access_state NOT IN ('deleting', 'deleted')",
                     params![job.workspace, job.generation],
                     |row| row.get(0),
                 )

@@ -39,6 +39,7 @@ impl WorkosDouble {
             escrow: f.escrow.clone(),
             workspace: WORKSPACE,
             workos_org: Some(ORG),
+            export_router: None,
         });
         let state = Arc::new(Mutex::new(WorkosState::default()));
         let router = Router::new().fallback(workos_request).with_state(state.clone());
