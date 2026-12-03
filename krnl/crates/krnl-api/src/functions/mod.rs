@@ -25,6 +25,7 @@ mod agent_hooks;
 mod agent_hooks_tests;
 mod agent_limits;
 mod agent_live;
+mod agent_wakes;
 mod agents;
 mod archive;
 mod board_comments;
@@ -296,6 +297,7 @@ const MODULES: &[Functions] = &[
 
 const MODULE_JOBS: &[Jobs] = &[
     account_deletion::JOBS,
+    agent_wakes::JOBS,
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,

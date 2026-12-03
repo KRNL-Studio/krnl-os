@@ -2099,6 +2099,102 @@
    ]
   },
   {
+   "name": "agent_wake",
+   "description": "Read an agent's doorbell: the https address KRNL OS calls when the agent is mentioned or given an issue and nothing here can start it, and how the last call went. Never shows the secret.",
+   "action": "agent_wake",
+   "aliases": [
+    "atlas_agent_wake"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "member": {
+      "type": "string",
+      "description": "The agent, by name or ID. Leave it out for yourself."
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": []
+   },
+   "readOnly": true,
+   "propertyOrder": [
+    "member",
+    "agent"
+   ]
+  },
+  {
+   "name": "agent_wake_set",
+   "description": "Set an agent's doorbell, for an agent that lives in the cloud (like a Grok routine with a webhook trigger). When it is mentioned or given an issue and nothing here can start it, KRNL OS POSTs a signed Standard Webhooks call (webhook-id, webhook-timestamp, webhook-signature) to url, with ids only; the agent then calls checkin to read its inbox. At most one call a minute and 200 a day. Set your own, or another agent's when you may edit agents. Setting it again replaces it.",
+   "action": "agent_wake_set",
+   "aliases": [
+    "atlas_agent_wake_set"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "member": {
+      "type": "string",
+      "description": "The agent, by name or ID. Leave it out for yourself."
+     },
+     "url": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "The webhook address: https, and public."
+     },
+     "secret": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "The webhook's signing secret, starting whsec_. Kept sealed and never shown again."
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": [
+     "url",
+     "secret"
+    ]
+   },
+   "readOnly": false,
+   "propertyOrder": [
+    "member",
+    "url",
+    "secret",
+    "agent"
+   ]
+  },
+  {
+   "name": "agent_wake_clear",
+   "description": "Remove an agent's doorbell. Mentions still reach its inbox.",
+   "action": "agent_wake_clear",
+   "aliases": [
+    "atlas_agent_wake_clear"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "member": {
+      "type": "string",
+      "description": "The agent, by name or ID. Leave it out for yourself."
+     },
+     "agent": {
+      "type": "string",
+      "description": "Who you are, e.g. \"claude-code@macbook\". Defaults to atlas-client. Use the same name every call."
+     }
+    },
+    "required": []
+   },
+   "readOnly": false,
+   "propertyOrder": [
+    "member",
+    "agent"
+   ]
+  },
+  {
    "name": "checkin",
    "description": "Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox, assigned issue summaries and the working rules people set for the workspace and your projects (rules), which you follow. In a Claude Code session, each item says whether it is for this session (a mention such as @claude-code@rog#7f3a, an issue you claimed, or a thread you spoke in last) or for every session of your agent. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.",
    "action": "checkin",
