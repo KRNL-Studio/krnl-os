@@ -28,13 +28,14 @@ import { useFeedScroll } from './use-feed-scroll';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { rowAction } from '@/lib/labels';
 import { AttachedFiles } from '@/attachments/AttachUI';
-import { removeFromMessage, withFiles, type AttachedFile } from '@/attachments/files';
+import { filesLine, removeFromMessage, sendingFiles, withFiles, type AttachedFile, type FileArg } from '@/attachments/files';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
 
-/** A message's arguments with the files it carries. Only sent when there are files: today's backend takes none. */
 /** The files a message carries (the core's own field; today's backend keeps none). */
 const filesOf = (m: Item['message']): AttachedFile[] => (m as { files?: AttachedFile[] }).files ?? [];
+/** The files a send names (`withFiles`), which today's backend's generated types do not know. */
+const filesIn = (a: object): FileArg[] => (a as { files?: FileArg[] }).files ?? [];
 
 /** Sending shows the message at once; the server's copy replaces it a moment later. */
 function useSend() {
@@ -54,6 +55,8 @@ function useSend() {
         kind: 'note',
         mentions: [],
         needsReply: a.needsReply || undefined,
+        // The files it carries show at once, by name, until the server's copy has their links.
+        ...(filesIn(a).length ? { files: sendingFiles(filesIn(a)) } : {}),
       },
       author: { _id: w.me._id, name: w.me.name, kind: w.me.kind, avatarUrl: user?.profilePictureUrl ?? undefined },
       names: {},
@@ -433,7 +436,9 @@ function Message({
   // The message the delete dialog is about, fixed when Delete is chosen: the dialog names it and
   // deletes it by id, whatever the list does while the dialog is open.
   const [deleting, setDeleting] = useState<{ id: Id<'messages'>; line: string; open: boolean } | null>(null);
-  const askDelete = () => setDeleting({ id: m._id, line: firstLine(decodeMentions(m.body, names).text), open: true });
+  // How it starts, or for one that is only files, what it carries.
+  const line = firstLine(decodeMentions(m.body, names).text) || filesLine(filesOf(m));
+  const askDelete = () => setDeleting({ id: m._id, line, open: true });
   const mine = m.authorId === w.me._id;
   // A deleted root stays for its replies, but there is nothing left in it to change.
   const gone = m.deletedAt !== undefined;
@@ -441,7 +446,6 @@ function Message({
   const canDelete = canWrite && (mine || isAdmin(w)) && !gone;
   const time = format(at(m), 'HH:mm');
   // Which message a button is for: who wrote it and how it starts. Messages in a run share an author and a minute.
-  const line = firstLine(decodeMentions(m.body, names).text);
   const subject = line ? `${author.name}: ${line}` : `${author.name} at ${time}`;
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
   const editor = useRef<HTMLDivElement>(null);

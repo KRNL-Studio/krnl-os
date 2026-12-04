@@ -5,10 +5,22 @@ import { errorText } from '@/lib/errors';
 import { uploadAttachment, type UploadTarget } from '@/knowledge/attachments';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import type { ConvexReactClient } from '../backend/client';
-import { admit, dragsFiles, filesIn, isImage, named, turns, type FileArg, type IssueFile, type Limits } from './files';
+import {
+  admit,
+  dragsFiles,
+  filesIn,
+  isImage,
+  missingFunction,
+  named,
+  rememberUpload,
+  turns,
+  type FileArg,
+  type IssueFile,
+  type Limits,
+} from './files';
 
-/* Whether this backend takes attachments in chat and on issues: asked once per home. Only a definite answer is
-   kept, so a failed request asks again next time. */
+/* Whether this backend takes attachments in chat and on issues: asked once per home. A definite answer is
+   kept, "no such function" included, so a failed request (the network) asks again next time. */
 const asked = new WeakMap<ConvexReactClient, Promise<Limits | null>>();
 
 /** The core's attachment limits: undefined while asking, null where attaching is not offered (today's backend). */
@@ -21,10 +33,10 @@ export function useAttachLimits(): Limits | null | undefined {
     if (!answer) {
       answer = client.query('attachments:limits', {}).then(
         (value: Limits) => value,
-        () => {
-          // Today's backend has no such function, so nothing is offered. Asked again on the next mount, in
-          // case this was a failed request instead.
-          asked.delete(client);
+        (error: unknown) => {
+          // Today's backend has no such function, so nothing is offered, and it is not asked again. Any other
+          // failure is asked again on the next mount.
+          if (!missingFunction(error)) asked.delete(client);
           return null;
         },
       );
@@ -129,6 +141,7 @@ export function useUploads(target: UploadTarget | null, limits: Limits | null | 
         )
           .then((done) => {
             if (controller.signal.aborted) return;
+            rememberUpload(done.storageId, file.size, type);
             patch(key, { status: 'ready', progress: 100, storageId: done.storageId, name: done.name || file.name });
           })
           .catch((error: unknown) => {
@@ -148,6 +161,10 @@ export function useUploads(target: UploadTarget | null, limits: Limits | null | 
   const failed = uploads.some((u) => u.status === 'failed');
   const clear = useCallback(() => drop(current.current.map((u) => u.key)), [drop]);
   const cancel = useCallback((key: string) => drop([key]), [drop]);
+  // An upload that could not be attached stays in the box, saying why, until it is taken out.
+  const fail = useCallback((key: string, error: string) => {
+    setUploads((list) => list.map((u) => (u.key === key ? { ...u, status: 'failed', error } : u)));
+  }, []);
 
   return {
     enabled: !!target && !!limits,
@@ -157,6 +174,7 @@ export function useUploads(target: UploadTarget | null, limits: Limits | null | 
     dismissRefused: () => setRefused([]),
     add,
     cancel,
+    fail,
     clear,
     ready,
     busy,

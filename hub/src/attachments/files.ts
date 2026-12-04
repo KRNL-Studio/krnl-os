@@ -5,7 +5,14 @@ import { makeFunctionReference } from 'convex/server';
 import type { Id } from '../../convex/_generated/dataModel';
 
 /** A file a message or comment carries, as the message keeps it and an issue's list shows it. */
-export type AttachedFile = { storageId: Id<'_storage'>; name: string; size: number; contentType: string };
+export type AttachedFile = {
+  storageId: Id<'_storage'>;
+  name: string;
+  size: number;
+  contentType: string;
+  /** On a message still on its way: shown by name, with nothing to fetch yet. */
+  sending?: boolean;
+};
 
 /** An issue's attached file, with its link, who attached it, and the comment it came with. */
 export type IssueFile = AttachedFile & { url: string; createdBy?: Id<'members'>; activityId?: Id<'issueActivity'> };
@@ -37,6 +44,38 @@ export const removeFromMessage = makeFunctionReference<
  *  today's backend, whose generated types do not know the field, takes it unchanged. */
 export function withFiles<T extends object>(args: T, files: FileArg[]): T {
   return files.length ? { ...args, files } : args;
+}
+
+/* What this tab knows of its own finished uploads, so a message on its way shows its files at once. */
+const uploaded = new Map<string, { size: number; contentType: string }>();
+
+/** Note an upload of this tab's that has finished. */
+export function rememberUpload(storageId: string, size: number, contentType: string) {
+  uploaded.set(storageId, { size, contentType });
+}
+
+/** The files a message on its way carries, as the chat shows them until the server's copy arrives. */
+export function sendingFiles(files: FileArg[] | undefined): AttachedFile[] {
+  return (files ?? []).map((f) => ({
+    ...f,
+    size: uploaded.get(f.storageId)?.size ?? 0,
+    contentType: uploaded.get(f.storageId)?.contentType ?? 'application/octet-stream',
+    sending: true,
+  }));
+}
+
+/** A line that names a message or comment by its files, for one with no words. */
+export function filesLine(files: { name: string }[]): string {
+  if (!files.length) return '';
+  if (files.length === 1) return `a file: ${files[0].name}`;
+  return `${files.length} files: ${files.map((f) => f.name).join(', ')}`;
+}
+
+/** Whether a call failed because the backend has no such function (today's backend), not for a passing
+ *  reason such as the network. Both backends answer "Could not find public function for '…'". */
+export function missingFunction(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Could not find (public )?function/.test(message);
 }
 
 /** A size as a person reads it: bytes, KB or MB. */

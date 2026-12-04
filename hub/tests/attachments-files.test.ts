@@ -1,6 +1,19 @@
 // What the attach box takes and refuses before anything uploads (src/attachments/files.ts).
 import { describe, expect, test } from 'vitest';
-import { admit, dragsFiles, filesIn, formatSize, isImage, named, turns } from '../src/attachments/files';
+import type { Id } from '../convex/_generated/dataModel';
+import {
+  admit,
+  dragsFiles,
+  filesIn,
+  filesLine,
+  formatSize,
+  isImage,
+  missingFunction,
+  named,
+  rememberUpload,
+  sendingFiles,
+  turns,
+} from '../src/attachments/files';
 
 const file = (name: string, size: number, type = 'application/pdf') => new File([new Uint8Array(size)], name, { type });
 const limits = { maxBytes: 1000, filesAtOnce: 3 };
@@ -77,5 +90,31 @@ describe('attaching files', () => {
     expect(filesIn(null)).toEqual([]);
     expect(dragsFiles(text as unknown as DataTransfer)).toBe(false);
     expect(dragsFiles(files as unknown as DataTransfer)).toBe(true);
+  });
+
+  test('a message on its way shows its files by name and size, with nothing to fetch yet', () => {
+    const id = 'kg2abc' as Id<'_storage'>;
+    rememberUpload(id, 2048, 'image/png');
+    expect(sendingFiles([{ storageId: id, name: 'shot.png' }])).toEqual([
+      { storageId: id, name: 'shot.png', size: 2048, contentType: 'image/png', sending: true },
+    ]);
+    const unknown = 'kg2def' as Id<'_storage'>;
+    expect(sendingFiles([{ storageId: unknown, name: 'x.bin' }])[0]).toMatchObject({
+      size: 0,
+      contentType: 'application/octet-stream',
+    });
+    expect(sendingFiles(undefined)).toEqual([]);
+  });
+
+  test('a message of files alone is named by its files', () => {
+    expect(filesLine([])).toBe('');
+    expect(filesLine([{ name: 'plan.pdf' }])).toBe('a file: plan.pdf');
+    expect(filesLine([{ name: 'a.png' }, { name: 'b.png' }])).toBe('2 files: a.png, b.png');
+  });
+
+  test('only a backend without the function is taken as not offering attachments for good', () => {
+    expect(missingFunction(new Error("Could not find public function for 'attachments:limits'"))).toBe(true);
+    expect(missingFunction(new Error('Failed to fetch'))).toBe(false);
+    expect(missingFunction('Connection lost')).toBe(false);
   });
 });

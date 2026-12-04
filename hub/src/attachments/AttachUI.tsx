@@ -158,11 +158,13 @@ function useOpen() {
 
 /** A picture, drawn from its link when the reader may see it. */
 function Picture({ file, onOpen }: { file: AttachedFile; onOpen: () => void }) {
-  const shown = useQuery(api.filesAccess.read, { storageId: file.storageId });
+  // A file on a message still on its way has no link yet.
+  const shown = useQuery(api.filesAccess.read, file.sending ? 'skip' : { storageId: file.storageId });
   return (
     <button
       type="button"
       onClick={onOpen}
+      disabled={file.sending}
       className="block overflow-hidden rounded-md border bg-muted focus-visible:outline-2 focus-visible:outline-ring"
       aria-label={`Open ${file.name}`}
       title={`${file.name} · ${formatSize(file.size)}`}
@@ -176,7 +178,7 @@ function Picture({ file, onOpen }: { file: AttachedFile; onOpen: () => void }) {
         />
       ) : (
         <span className="flex h-24 w-36 items-center justify-center px-2 text-xs text-muted-foreground">
-          {shown === null ? 'Unavailable' : 'Loading…'}
+          {file.sending ? file.name : shown === null ? 'Unavailable' : 'Loading…'}
         </span>
       )}
     </button>
@@ -204,6 +206,7 @@ export function AttachedFiles<F extends AttachedFile>({
   const others = files.filter((f) => !isImage(f.contentType));
   const remove = (file: F, className?: string) =>
     onRemove &&
+    !file.sending &&
     (canRemove?.(file) ?? true) && (
       <Button
         type="button"
@@ -244,7 +247,7 @@ export function AttachedFiles<F extends AttachedFile>({
                 <span className="block truncate text-sm" title={f.name}>
                   {f.name}
                 </span>
-                <span className="block text-xs text-muted-foreground">{formatSize(f.size)}</span>
+                <span className="block text-xs text-muted-foreground">{f.sending ? 'Sending…' : formatSize(f.size)}</span>
               </span>
               <Button
                 type="button"
@@ -253,6 +256,7 @@ export function AttachedFiles<F extends AttachedFile>({
                 aria-label={`Download ${f.name}`}
                 title="Download"
                 onClick={() => void open(f)}
+                disabled={f.sending}
               >
                 <Download />
               </Button>

@@ -1,6 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useMutation } from 'convex/react';
-import { toast } from 'sonner';
 import type { Id } from '../../convex/_generated/dataModel';
 import { errorText } from '@/lib/errors';
 import { AttachButton, AttachedFiles, UploadTray } from '@/attachments/AttachUI';
@@ -35,10 +34,7 @@ export function IssueAttachments({
       claiming.current.add(u.key);
       attach({ issueId, files: [{ storageId: u.storageId, name: u.name }] })
         .then(() => uploads.cancel(u.key))
-        .catch((error: unknown) => {
-          toast.error(errorText(error));
-          uploads.cancel(u.key);
-        })
+        .catch((error: unknown) => uploads.fail(u.key, errorText(error)))
         .finally(() => claiming.current.delete(u.key));
     }
   }, [uploads, attach, issueId]);

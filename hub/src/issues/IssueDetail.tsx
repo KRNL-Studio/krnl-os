@@ -424,7 +424,8 @@ function IssueDetailView() {
                           {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
                         </time>
                       </div>
-                      <Markdown body={entry.body} names={names} className="text-base" />
+                      {/* A comment of files alone has no words to show. */}
+                      {entry.body && <Markdown body={entry.body} names={names} className="text-base" />}
                       <AttachedFiles
                         files={(files ?? []).filter((f) => f.activityId === entry._id)}
                         onRemove={(f) => removeFile({ issueId: issue._id, storageId: f.storageId })}
