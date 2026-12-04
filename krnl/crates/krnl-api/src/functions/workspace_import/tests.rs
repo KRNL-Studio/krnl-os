@@ -45,11 +45,15 @@ fn seed() -> Source {
 
     let doc = w.ok(&w.owner, "docs:create", json!({ "workspaceId": ws, "title": "Plan" }));
     let doc = doc.as_str().unwrap().to_owned();
+    // The page is made as the app makes it, with its first revision, so it comes with content history.
+    run_jobs(&w);
+    assert_eq!(w.app.store.read(|r| r.get(Table::Docs, &doc)).unwrap().unwrap()["revision"], 1);
     let file = w.app.store.write(|t| storage::store_imported(t, &w.app, &ws, &w.me, "text/plain", FILE_BYTES)).unwrap();
     w.patch(
         Table::Docs,
         &doc,
-        json!({ "markdown": format!("# Plan\n\nShip it on Friday. [notes](atlas://file/{file})\n\nAsk <@{dave_m}>.") }),
+        json!({ "markdown": format!("# Plan\n\nShip it on Friday. [notes](atlas://file/{file})\n\nAsk <@{dave_m}>."),
+                "blocks": null }),
     );
     w.put(
         Table::DocMedia,
@@ -294,7 +298,11 @@ fn an_export_imported_into_a_fresh_database_comes_back_whole_with_new_ids() {
         id_map.insert(old(name).as_str().unwrap().into(), str_of(new, "_id").into());
     }
     let general = |w: &World, ws: &str| {
-        rows_of(w, ws, Table::Channels).into_iter().find(|c| str_of(c, "name") == "general" && c.get("projectId").is_none()).unwrap()["_id"].clone()
+        rows_of(w, ws, Table::Channels)
+            .into_iter()
+            .find(|c| str_of(c, "name") == "general" && c.get("projectId").is_none())
+            .unwrap()["_id"]
+            .clone()
     };
     id_map.insert(general(&s.w, &s.w.ws).as_str().unwrap().into(), general(&to, &ws).as_str().unwrap().into());
     // Each other table's rows pair up in creation order, which the import keeps.
@@ -305,6 +313,7 @@ fn an_export_imported_into_a_fresh_database_comes_back_whole_with_new_ids() {
         "issues",
         "issueActivity",
         "docs",
+        "docRevisions",
         "databases",
         "databaseRows",
         "databaseViews",
@@ -316,9 +325,8 @@ fn an_export_imported_into_a_fresh_database_comes_back_whole_with_new_ids() {
         "docMedia",
     ] {
         let t = table_named(table).unwrap();
-        let mut old: Vec<&Value> = exported[table].iter()
-            .filter(|r| !id_map.contains_key(r["_id"].as_str().unwrap()))
-            .collect();
+        let mut old: Vec<&Value> =
+            exported[table].iter().filter(|r| !id_map.contains_key(r["_id"].as_str().unwrap())).collect();
         old.sort_by(|a, b| created_of(a.as_object().unwrap()).total_cmp(&created_of(b.as_object().unwrap())));
         let new: Vec<Doc> =
             rows_of(&to, &ws, t).into_iter().filter(|r| !id_map.values().any(|v| v == str_of(r, "_id"))).collect();

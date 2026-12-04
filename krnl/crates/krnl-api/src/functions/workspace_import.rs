@@ -14,8 +14,9 @@
 //!   Every other person and agent comes in as a former member, by name and kind only: their account,
 //!   keys and permissions stay behind, and they are invited again to come back.
 //! - The workspace's #general is the new workspace's own; the rows of the export's go into it.
-//! - Pages come in with their Markdown, and the editor's copy of each is made from it, as for a new
-//!   page (`docsNode:seed`). Attached files are stored again, counted against the workspace's storage.
+//! - Pages come in with their Markdown and revision history, and the editor's copy of each is made
+//!   from its blocks or Markdown. Attached files are stored again, counted against the workspace's
+//!   storage.
 //! - Rows keep their creation times.
 //!
 //! What stays out, and is reported: secrets and anything that lets someone or something in (device and
@@ -262,6 +263,23 @@ impl Report {
     }
 }
 
+/// The editor's copy of an imported page, made from its blocks when they read as a page and from its
+/// Markdown otherwise, as the page's first version. Its revision history came in with it
+/// (`docRevisions`), so no revision is recorded: the page reads as it was exported.
+fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &str) -> AppResult<()> {
+    let from_blocks = blocks
+        .filter(|b| b.as_array().is_some_and(|b| !b.is_empty()))
+        .and_then(|blocks| super::docs_node::prepare_document(json!({ "blocks": blocks })).ok());
+    let prepared = match from_blocks {
+        Some(prepared) => prepared,
+        None => super::docs_node::prepare_document(json!({ "markdown": markdown }))?,
+    };
+    let content = prepared["content"].as_str().unwrap_or_default();
+    let node = krnl_docs::document::parse_document(content)?;
+    super::doc_content::write_content(w, id, ws, None, &node, 1)?;
+    Ok(())
+}
+
 /// Imports the export in `bytes` as a new workspace of the caller. Returns its id, its name and what
 /// came in and what stayed out.
 pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>) -> AppResult<Value> {
@@ -446,14 +464,10 @@ pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>) -> AppResult<Value> {
             doc
         };
         let id = &map[&old];
-        let markdown = doc.get("markdown").cloned();
+        let page = (table == "docs").then(|| (doc.get("blocks").cloned(), str_of(&doc, "markdown").to_owned()));
         w.insert_fresh(t, id, created, doc)?;
-        if table == "docs" {
-            let mut seed = json!({ "docId": id });
-            if let Some(markdown) = markdown.filter(Value::is_string) {
-                seed["markdown"] = markdown;
-            }
-            crate::scheduler::run_after(w, 0.0, "docsNode:seed", seed)?;
+        if let Some((blocks, markdown)) = page {
+            write_page(w, id, &ws, blocks, &markdown)?;
         }
         *report.imported.entry(table.to_owned()).or_default() += 1;
     }
