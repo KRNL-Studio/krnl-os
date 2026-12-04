@@ -562,7 +562,8 @@ fn links_with_proposals_and_imports_only_once_from_the_keychain_connection() {
     assert_eq!(f.link(77, 501).unwrap(), id);
     assert_eq!(f.available(&f.project).unwrap()[0]["linked"], true);
     let repo_row = f.read_row(Table::GithubRepos, &[("repoId", json!(501))]).unwrap();
-    assert_eq!(repo_row["automation"], false);
+    // Moving issues starts on, as on the hosted app: the poller hears about merges now.
+    assert_eq!(repo_row["automation"], true);
     assert_eq!(f.read_row(Table::GithubProposals, &[("projectId", json!(f.project))]).unwrap()["number"], 7);
     let import = || f.action("github:importIssues", json!({ "id": id })).unwrap();
     assert_eq!(import(), json!({ "created": 1, "skipped": 0, "more": false }));
@@ -856,7 +857,7 @@ fn a_token_lists_connects_and_imports_its_own_repositories() {
     let id = f.link_owned(-47, 601).unwrap();
     let installation = f.read_row(Table::GithubInstallations, &[("installationId", json!(-47))]).unwrap();
     assert_eq!((installation["account"].as_str(), installation["accountType"].as_str()), (Some("solo"), Some("User")));
-    assert_eq!(f.read_row(Table::GithubRepos, &[("repoId", json!(601))]).unwrap()["automation"], false);
+    assert_eq!(f.read_row(Table::GithubRepos, &[("repoId", json!(601))]).unwrap()["automation"], true);
     assert_eq!(
         f.action("github:importIssues", json!({ "id": id })).unwrap(),
         json!({ "created": 1, "skipped": 0, "more": false })
