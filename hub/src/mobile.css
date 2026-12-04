@@ -188,6 +188,63 @@
   [data-slot='checkbox'].select-check { width: 24px; height: 24px; }
   /* A row that cannot be ticked keeps the box's room, so its avatar lines up with the rest (SelectCheckSpace). */
   .select-check-space { width: 24px; }
+
+  /* ListRow heights on a phone (spec 2.7): compact 44, default 52, two-line 60; a group header 44. */
+  [data-slot='list-row'][data-density='compact'] { height: 44px; }
+  [data-slot='list-row'][data-density='default'] { height: 52px; }
+  [data-slot='list-row'][data-density='two-line'] { height: 60px; }
+  [data-slot='list-group'] { height: 44px; }
+  /* The 44 px "⋯" sits at the row's end, its own face giving the room the padding gave. */
+  [data-slot='list-row']:has(> div > [data-slot='row-menu']) { padding-right: 0; }
+  [data-slot='list-row'][data-layout='full']:has(> div > [data-slot='row-menu']) { padding-right: 4px; }
+  /* Trailing keeps its first column only. */
+  [data-slot='row-trailing-cell']:not(:first-child) { display: none; }
+  /* The "⋯" is always there, a 44 px target; long press opens the same menu. */
+  [data-slot='list-row'] [data-slot='row-menu'] { opacity: 1; margin-right: 0; }
+  [data-slot='row-menu'] [data-slot='button'] { width: 44px; height: 44px; }
+  /* Hover-only affordances are always visible on touch; the tick box keeps its 16 px face and a 44 px hit. */
+  [data-slot='list-row'] [data-slot='row-check'], [data-slot='list-group'] [data-slot='group-add'] { opacity: 1; }
+  /* Buttons in a row keep their small face inside a 44 px hit, so the row does not turn into a slab of buttons. */
+  :is([data-slot='row-attention'], [data-slot='row-persistent']) [data-slot='button'] {
+    position: relative;
+    min-height: 0;
+  }
+  :is([data-slot='row-attention'], [data-slot='row-persistent']) [data-slot='button']::after {
+    content: '';
+    position: absolute;
+    inset: auto 0;
+    top: 50%;
+    height: 44px;
+    translate: 0 -50%;
+  }
+  /* The tree toggle keeps its 16 px face, so indentation holds; a 44 px square centred on it takes the touch. */
+  [data-slot='tree-toggle']::after { content: ''; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; translate: -50% -50%; }
+
+  /* A long menu opens as a bottom sheet, not the full-height side sheet (2a's sheet rule above). */
+  [data-slot='sheet-content'].menu-sheet {
+    top: auto !important;
+    bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important;
+    height: auto !important;
+    max-height: calc(var(--visual-h, 100dvh) - 56px);
+    width: 100% !important;
+    overflow-y: auto;
+    padding: 8px max(8px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  }
+
+  /* The bulk bar: full width minus 16, above the safe area; past three actions the rest go in a "⋯". */
+  .selection-bar {
+    left: 8px;
+    right: 8px;
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    width: auto;
+    max-width: none;
+    height: 52px;
+    transform: none;
+    padding: 0 4px 0 12px;
+  }
+  .selection-actions { flex: 1; }
+  .selection-dock { height: auto; padding: 8px 0 calc(8px + env(safe-area-inset-bottom)); }
+  .selection-dock > .selection-bar { position: relative; left: auto; right: auto; bottom: auto; }
 }
 
 /* == owner: 2c states (skeleton, QueryState, Empty) == */
