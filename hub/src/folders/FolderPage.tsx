@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { CircleDot, Database, FileText, Folder as FolderIcon, FolderPlus, Hash, Plus, Waypoints } from 'lucide-react';
+import { CircleDot, Database, FileText, Folder as FolderIcon, FolderPlus, Hash, AppWindow, Plus, Waypoints } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -23,6 +23,8 @@ import { dragProps, useCanOrganise, useFileItem, useFolders, type ItemKind } fro
 import { plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
+import { appPageUrl } from '@/appPages/core';
+import { useAppPages } from '@/appPages/useAppPages';
 
 const KINDS: { kind: ItemKind; label: string; icon: typeof Hash; route: string }[] = [
   { kind: 'channel', label: 'Channels', icon: Hash, route: 'chat' },
@@ -39,6 +41,7 @@ export function FolderPage() {
   const tree = useFolders(projectId);
   const folder = tree.byId.get(folderId as Id<'folders'>);
   const contents = useQuery(api.folders.contents, { projectId: projectId as Id<'projects'> });
+  const appPages = useAppPages(w.workspace._id, projectId, { folderId: folderId ?? null });
   const navigate = useNavigate();
   const fileItem = useFileItem();
   const createDoc = useMutation(api.docs.create);
@@ -209,6 +212,35 @@ export function FolderPage() {
             </Card>
           </section>
         )}
+        {appPages.length > 0 && (
+          <section aria-label="App pages">
+            <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">
+              App pages <span className="font-normal">{appPages.length}</span>
+            </h2>
+            <Card variant="list" render={<ul />}>
+              {appPages.map((p) => (
+                <li key={p._id} className="flex min-h-11 items-center gap-2 pr-2" data-app-page-row={p._id}>
+                  <Link to={appPageUrl(p)} className="folder-page-row flex min-w-0 flex-1 items-center gap-3 self-stretch px-4 py-2.5 text-base hover:bg-muted/50">
+                    {p.icon ? (
+                      <span className="w-4 shrink-0 text-center leading-none" aria-hidden>{p.icon}</span>
+                    ) : (
+                      <AppWindow className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium">{p.title}</span>
+                      <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                        <Badge tone="neutral" variant="outline">
+                          App page
+                        </Badge>
+                        {p.pinned && <span>Pinned</span>}
+                      </span>
+                    </span>
+                  </Link>
+                </li>
+              ))}
+            </Card>
+          </section>
+        )}
         {KINDS.map(({ kind, label, icon: Icon, route }) => {
           const rows = items.filter((i) => i.kind === kind);
           if (!rows.length) return null;
@@ -246,7 +278,7 @@ export function FolderPage() {
             onClear={clear}
           />
         )}
-        {contents !== undefined && !subfolders.length && !items.length && (
+        {contents !== undefined && !subfolders.length && !items.length && !appPages.length && (
           // The header already names the folder, and a long name made a two-line heading here.
           <Empty title="Nothing in this folder yet">
             Add something with New, drag things onto the folder in the sidebar, or use Move to on any channel, issue, doc or board.

@@ -69,6 +69,7 @@ import { ClosingBanner } from './ClosingBanner';
 import { Avatar } from './Avatar';
 import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
 import { SidebarFolders } from '@/folders/SidebarFolders';
+import { SidebarAppPages } from '@/appPages/SidebarAppPages';
 import { PageHeader } from './PageHeader';
 import { PanelBoundary } from './PanelBoundary';
 import { SkipLink } from './SkipLink';
@@ -362,6 +363,7 @@ function ProjectItem({
                 </SidebarMenuSubButton>
               </SidebarMenuSubItem>
             ))}
+          {open && perms.docs !== 'none' && <SidebarAppPages workspaceId={project.workspaceId} projectId={project._id} />}
           {open && <SidebarFolders projectId={project._id} root={root} />}
         </SidebarMenuSub>
       </CollapsibleContent>

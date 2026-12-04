@@ -3,7 +3,7 @@ import { useAction, useMutation, useQuery } from 'convex/react';
 import { prefetchDocs } from '@/lib/prefetch';
 import { Link, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { ChevronDown, Database, FileText, Folder as FolderIcon, Plus, Search, SlidersHorizontal } from 'lucide-react';
+import { ChevronDown, Database, FileText, Folder as FolderIcon, AppWindow, Pin, Plus, Search, SlidersHorizontal } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
@@ -39,6 +39,8 @@ import { KnowledgeCollections } from './KnowledgeCollections';
 import { plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar } from '@/components/ItemsBar';
+import { appPageUrl, knowledgePages, type AppPageSummary } from '@/appPages/core';
+import { useAppPages } from '@/appPages/useAppPages';
 
 export type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
 type Status = NonNullable<Doc<'docs'>['status']>;
@@ -511,12 +513,15 @@ function TreeLibrary({
   const filtering = !!(docType || status || archived);
   const root = !!projectId && !filtering;
   const contents = useQuery(api.folders.contents, root && projectId ? { projectId } : 'skip');
+  // App Pages sit beside pages and databases. Filters are about documents, so a filtered list leaves them out.
+  const everyAppPage = useAppPages(workspaceId, projectId);
+  const appPages = filtering ? [] : root ? knowledgePages(everyAppPage, { folderId: null }) : everyAppPage;
   const folders = root ? tree.children() : [];
   const countIn = (id: Id<'folders'>) => {
     const inside = tree.within(id);
-    const pages = (contents ?? []).filter(
-      (item) => (item.kind === 'doc' || item.kind === 'database') && inside.has(item.folderId),
-    ).length;
+    const pages =
+      (contents ?? []).filter((item) => (item.kind === 'doc' || item.kind === 'database') && inside.has(item.folderId))
+        .length + everyAppPage.filter((p) => p.folderId && inside.has(p.folderId)).length;
     const below = inside.size - 1;
     return [
       pages ? `${pages} ${pages === 1 ? 'item' : 'items'}` : 'Empty',
@@ -570,6 +575,7 @@ function TreeLibrary({
           canEdit={canEdit}
           creating={creating}
           databases={shownDatabases}
+          appPages={appPages}
           filtering={filtering}
           onNewDoc={onNewDoc}
         />
@@ -592,6 +598,7 @@ function DocList({
   canEdit,
   creating,
   databases,
+  appPages,
   filtering,
   onNewDoc,
 }: {
@@ -608,6 +615,7 @@ function DocList({
   canEdit: boolean;
   creating: boolean;
   databases: DatabaseDoc[];
+  appPages: AppPageSummary[];
   filtering: boolean;
   onNewDoc: () => Promise<void>;
 }) {
@@ -628,6 +636,7 @@ function DocList({
   const ids = new Set(docs.map((doc) => doc._id));
   // Ticking several pages and databases to move, archive, restore or delete them together (KOB-146).
   const showDatabases = databases.length > 0 && !previous.length;
+  const showAppPages = appPages.length > 0 && !previous.length;
   const tickable = [
     ...(showDatabases
       ? databases.map((d) => ({ kind: 'database' as const, id: d._id, name: d.name, archived: false }))
@@ -720,7 +729,7 @@ function DocList({
   };
   const roots = children.get('') ?? [];
   // Nothing unfiled is fine when folders above it say where things are.
-  const nothingHere = !docs.length && !showDatabases && !(root && hasFolders && page?.isDone && !previous.length);
+  const nothingHere = !docs.length && !showDatabases && !showAppPages && !(root && hasFolders && page?.isDone && !previous.length);
   return (
     <>
       <div aria-live="polite" aria-busy={!page}>
@@ -745,8 +754,12 @@ function DocList({
                 ? 'Create a page or database here, or drag one onto a folder.'
                 : 'Create a document or import a Markdown or JSON file.'}
           </Empty>
-        ) : docs.length || showDatabases ? (
+        ) : docs.length || showDatabases || showAppPages ? (
           <Card variant="list" render={<ul />} data-selecting={checked.size ? '' : undefined}>
+            {showAppPages &&
+              appPages.map((p) => (
+                <AppPageRow key={p._id} page={p} indent={canEdit} root={root} folders={everyFolder} projectNameOf={projectNameOf} />
+              ))}
             {showDatabases &&
               databases.map((d) => (
                 <li key={d._id} className="relative" data-select-row>
@@ -828,5 +841,57 @@ function DocList({
         }}
       />
     </>
+  );
+}
+
+/** An App Page in the Knowledge list: its own icon and tag, opening on its own route. */
+function AppPageRow({
+  page,
+  indent,
+  root,
+  folders,
+  projectNameOf,
+}: {
+  page: AppPageSummary;
+  indent: boolean;
+  root: boolean;
+  folders: FolderTree;
+  projectNameOf: (id?: string) => string | undefined;
+}) {
+  return (
+    <li className="relative" data-app-page-row={page._id}>
+      <Link
+        to={appPageUrl(page)}
+        onFocus={() => void import('@/appPages/AppPageRoute')}
+        className={cn(
+          'doc-library-row flex items-start gap-3 py-3 pr-2 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring',
+          indent ? 'pl-9' : 'pl-2',
+        )}
+      >
+        <span className="mt-0.5 flex w-6 shrink-0 justify-center text-lg leading-none" aria-hidden>
+          {page.icon ?? <AppWindow className="size-5 text-muted-foreground" />}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="doc-library-title block truncate text-base font-medium">{page.title}</span>
+          <span className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+            <Badge tone="neutral" variant="outline">
+              App page
+            </Badge>
+            {page.pinned && (
+              <span className="inline-flex items-center gap-1">
+                <Pin className="size-3" aria-hidden />
+                Pinned
+              </span>
+            )}
+          </span>
+          {!root && <PlaceLine projectName={projectNameOf(page.projectId)} folders={folders} folderId={page.folderId} />}
+        </span>
+        {page.updatedAt !== undefined && (
+          <span className="hidden shrink-0 pt-0.5 text-xs text-muted-foreground sm:inline">
+            {formatDistanceToNowStrict(page.updatedAt, { addSuffix: true })}
+          </span>
+        )}
+      </Link>
+    </li>
   );
 }
