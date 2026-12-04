@@ -26,6 +26,7 @@ import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type D
 import { documentToolbarItems } from './documentToolbar';
 import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
 import './editor.css';
+import { Hint } from '@/components/Hint';
 
 type Editor = DocumentEditor;
 
@@ -339,24 +340,28 @@ export function BlockNoteRender({
                   ))}
                 </DropdownMenuContent>
               </DropdownMenu>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="touch-face"
-                aria-label="Undo"
-                onClick={() => instance.undo()}
-              >
-                <Undo2 />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="touch-face"
-                aria-label="Redo"
-                onClick={() => instance.redo()}
-              >
-                <Redo2 />
-              </Button>
+              <Hint label="Undo">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="touch-face"
+                  aria-label="Undo"
+                  onClick={() => instance.undo()}
+                >
+                  <Undo2 />
+                </Button>
+              </Hint>
+              <Hint label="Redo">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="touch-face"
+                  aria-label="Redo"
+                  onClick={() => instance.redo()}
+                >
+                  <Redo2 />
+                </Button>
+              </Hint>
             </>
           )}
           <Button

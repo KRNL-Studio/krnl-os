@@ -22,6 +22,7 @@ import { documentUrl, isConflict, localDate } from './document';
 import { PagePicker } from './PagePicker';
 import { DocumentAttachments } from './DocumentAttachments';
 import { Markdown } from '@/chat/Markdown';
+import { Hint } from '@/components/Hint';
 
 const RevisionPreview = lazy(() => import('./RevisionPreview').then((m) => ({ default: m.RevisionPreview })));
 
@@ -451,27 +452,31 @@ export function DatePicker({
       </PopoverTrigger>
       <PopoverContent align="start" className="w-72 gap-3 p-3">
         <div className="flex items-center justify-between gap-2">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Previous month"
-            onClick={() => setMonth(new Date(year, monthIndex - 1, 1))}
-            className="max-sm:size-11"
-          >
-            <ChevronLeft />
-          </Button>
+          <Hint label="Previous month">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Previous month"
+              onClick={() => setMonth(new Date(year, monthIndex - 1, 1))}
+              className="max-sm:size-11"
+            >
+              <ChevronLeft />
+            </Button>
+          </Hint>
           <p className="text-sm font-medium" aria-live="polite">
             {month.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}
           </p>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Next month"
-            onClick={() => setMonth(new Date(year, monthIndex + 1, 1))}
-            className="max-sm:size-11"
-          >
-            <ChevronRight />
-          </Button>
+          <Hint label="Next month">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Next month"
+              onClick={() => setMonth(new Date(year, monthIndex + 1, 1))}
+              className="max-sm:size-11"
+            >
+              <ChevronRight />
+            </Button>
+          </Hint>
         </div>
         <div className="grid grid-cols-7 gap-y-1 text-center">
           {['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map((name) => (

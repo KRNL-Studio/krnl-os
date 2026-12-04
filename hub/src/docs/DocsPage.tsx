@@ -1,48 +1,59 @@
-import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
-import { prefetchDocs } from '@/lib/prefetch';
-import { Link, useNavigate, useParams } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
-import { ChevronDown, Database, FileText, Folder as FolderIcon, Plus, Search, SlidersHorizontal } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router';
+import {
+  Archive,
+  BookOpen,
+  ChevronDown,
+  CircleDashed,
+  Database,
+  FileText,
+  Folder as FolderIcon,
+  FolderInput,
+  FolderPlus,
+  Link2,
+  Plus,
+  RotateCcw,
+  Shapes,
+  Sheet as SheetIcon,
+  Upload,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
-import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/switch';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { OptionSelect } from '@/components/OptionSelect';
-import { statuses, templates, type DocType } from '@/knowledge/templates';
-import { DocStatusBadge, DocTypeTag } from '@/knowledge/DocBadges';
+import { Hint } from '@/components/Hint';
+import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { MenuPopup, type MenuItemSpec } from '@/components/ui/context-menu';
+import { List, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton } from '@/components/ui/skeleton';
+import { Empty } from '@/components/ui/empty';
+import { FilterChips, Toolbar, type ActiveFilter, type FilterField } from '@/components/ui/toolbar';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
+import { useSkeletonDelay } from '@/shell/QueryState';
+import { homeCrumb } from '@/shell/crumbs';
+import { useCan, useWorkspace, type WorkspaceData } from '@/shell/workspace';
+import { CrumbMark } from '@/components/ui/breadcrumb';
+import { prefetchDocs } from '@/lib/prefetch';
+import { errorText } from '@/lib/errors';
+import { plainKey } from '@/lib/keys';
+import { useChecked, useEscapeClears } from '@/lib/selection';
+import { ItemsBar, type Picked } from '@/components/ItemsBar';
+import { templates, type DocType } from '@/knowledge/templates';
+import { DocStatusTag } from '@/knowledge/DocBadges';
 import { useKnowledgeView, type KnowledgeView } from '@/knowledge/view';
 import { documentUrl, type KnowledgeHit, type KnowledgePage } from '@/knowledge/document';
-import { ImportDocument } from '@/knowledge/ImportDocument';
-import { Empty, PageHeader } from '@/shell/PageHeader';
-import { Card } from '@/components/ui/card';
-import { Badge } from '@/components/ui/badge';
-import { homeCrumb } from '@/shell/crumbs';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
-import { useCan, useWorkspace, type WorkspaceData } from '@/shell/workspace';
-import { errorText } from '@/lib/errors';
-import { cn } from '@/lib/utils';
-import { FolderChip, FolderLock, FolderPicker } from '@/folders/FolderUI';
-import { dragProps, folderTree, useFileItem, useFolders, type FolderTree } from '@/folders/model';
+import { useImportDocument } from '@/knowledge/ImportDocument';
+import { FIELD, NO_FOLDER, STATUS_OPTIONS, TYPE_OPTIONS, keepRow, knowledgeArgs, narrows, type KnowledgeArgs } from '@/knowledge/filters';
+import { ItemIcon, LEAD, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
+import { FolderLock, FolderNameDialog, folderMoveItems, useFolderActions } from '@/folders/FolderUI';
+import { dragRef, folderTree, parseRef, useCanOrganise, useDropItem, useFileItem, useFolders, type Folder, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
-import { plural, useChecked, useEscapeClears } from '@/lib/selection';
-import { SelectCheck } from '@/components/SelectionBar';
-import { ItemsBar } from '@/components/ItemsBar';
 
 export type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
-type Status = NonNullable<Doc<'docs'>['status']>;
 type DatabaseDoc = Doc<'databases'>;
+type Filed = { kind: string; id: string; folderId: Id<'folders'>; title: string; icon?: string; status?: string; docType?: string; updatedAt?: number; rowCount?: number };
+
 
 export function DocsPage() {
   const { projectId } = useParams();
@@ -50,32 +61,35 @@ export function DocsPage() {
   return <DocsLibrary key={`${w.workspace._id}:${projectId ?? ''}`} projectId={projectId} />;
 }
 
-/** Knowledge for one project, or for the whole workspace when there is no project. */
+/**
+ * Knowledge, for one project or the whole workspace (docs/design/kernel-ui-spec.md 7, Knowledge list). The header holds
+ * Filter (type, status, project, folder, and text to search), the All and Collections switch, "New" with its menu and
+ * Import in the "⋯". The body is one list on the panel: in a project, its folders as rows that open in place, then the
+ * pages and databases in no folder. Filtered, or across the workspace, it is one flat list with each row's place.
+ */
 function DocsLibrary({ projectId }: { projectId?: string }) {
   const w = useWorkspace();
   const pid = projectId as Id<'projects'> | undefined;
   const canEdit = useCan('docs', 'edit', projectId);
+  const canOrganise = useCanOrganise(projectId ?? '');
   const [view, setView] = useKnowledgeView();
-  const [search, setSearch] = useState('');
-  const q = useDeferredValue(search.trim());
-  // Search covers the current project unless the viewer asks for every project.
-  const [scope, setScope] = useState<'project' | 'all'>(projectId ? 'project' : 'all');
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [typeFilter, setTypeFilter] = useState<DocType | ''>('');
-  const [statusFilter, setStatusFilter] = useState<Status | ''>('');
-  const [archived, setArchived] = useState(false);
+  const [filters, setFilters] = useState<ActiveFilter[]>([]);
   const [creating, setCreating] = useState(false);
-  const databases: DatabaseDoc[] = useQuery(api.databases.list, { workspaceId: w.workspace._id, projectId: pid }) ?? [];
+  const [newFolder, setNewFolder] = useState(false);
+  const databases: DatabaseDoc[] | undefined = useQuery(api.databases.list, { workspaceId: w.workspace._id, projectId: pid });
   const createDatabase = useMutation(api.databases.create);
   const importDocument = useAction(api.knowledge.importDocument);
   const navigate = useNavigate();
   const tree = useFolders(projectId);
-  // Search hits can sit in any project, so their folder paths come from every folder the viewer sees.
+  // Rows across the workspace can sit in any project, so their folder paths come from every folder the viewer sees.
   const everyFolder = useMemo(() => folderTree(w.folders), [w.folders]);
   const base = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}`;
+  const importer = useImportDocument({ workspaceId: w.workspace._id, projectId: pid });
   useEffect(prefetchDocs, []);
-  const filtering = !!(typeFilter || statusFilter || archived);
-  const scopedProject = scope === 'project' ? pid : undefined;
+
+  const args = knowledgeArgs(filters, pid, projectId ? tree : everyFolder);
+  const keep = keepRow(filters, projectId ? tree : everyFolder);
+  const projectNameOf = (id?: string) => w.projects.find((p) => p.project._id === id)?.project.name;
 
   const newDoc = async (template: DocType = 'note') => {
     setCreating(true);
@@ -109,695 +123,501 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
     }
   };
 
-  const trail = [homeCrumb(w, projectId), { label: projectId ? 'Knowledge' : 'All knowledge' }];
-  const placeholder = projectId
-    ? `Search ${w.projects.find((p) => p.project._id === projectId)?.project.name ?? 'this project'}`
-    : 'Search all knowledge';
+  // N makes a page, as the command menu says (lib/shortcuts.ts, doc.new).
+  useEffect(() => {
+    if (!canEdit) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.key !== 'n' && e.key !== 'N') || e.shiftKey || !plainKey(e) || creating) return;
+      e.preventDefault();
+      void newDoc();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  const fields: FilterField[] = [
+    { id: FIELD.type, label: 'Type', icon: Shapes, single: true, values: () => TYPE_OPTIONS.map((t) => ({ ...t, icon: FileText })) },
+    { id: FIELD.status, label: 'Status', icon: CircleDashed, single: true, values: () => STATUS_OPTIONS.map((s) => ({ ...s, icon: s.id === 'archived' ? Archive : undefined })) },
+    ...(projectId
+      ? []
+      : [
+          {
+            id: FIELD.project,
+            label: 'Project',
+            icon: BookOpen,
+            single: true,
+            values: () => w.projects.map((p) => ({ id: p.project._id, label: p.project.name, glyph: <CrumbMark colour={p.project.color} /> })),
+          },
+        ]),
+    ...(projectId && tree.folders.length
+      ? [
+          {
+            id: FIELD.folder,
+            label: 'Folder',
+            icon: FolderIcon,
+            single: true,
+            values: () => [{ id: NO_FOLDER, label: 'Not in a folder' }, ...tree.flat.map(({ folder }) => ({ id: folder._id, label: tree.path(folder._id), icon: FolderIcon }))],
+          },
+        ]
+      : []),
+  ];
+  const text = { id: FIELD.text, label: 'Text' };
+
+  const newItems: MenuItemSpec[] = [
+    { id: 'page', label: 'Page', icon: FileText, shortcut: 'doc.new', onSelect: () => void newDoc() },
+    {
+      id: 'template',
+      label: 'Page from a template',
+      icon: Shapes,
+      items: (Object.keys(templates) as DocType[]).filter((t) => t !== 'note').map((t) => ({ id: t, label: templates[t].label, icon: FileText, onSelect: () => void newDoc(t) })),
+    },
+    { separator: true },
+    { id: 'database', label: 'Database', icon: Database, onSelect: () => void newDatabase() },
+    { id: 'sheet', label: 'Database from a Google Sheet', icon: SheetIcon, onSelect: () => void newDatabase(true) },
+    ...(projectId && canOrganise ? [{ separator: true } as const, { id: 'folder', label: 'Folder', icon: FolderPlus, onSelect: () => setNewFolder(true) }] : []),
+  ];
+
+  const trail = projectId ? [homeCrumb(w, projectId), { label: 'Knowledge' }] : [{ label: 'Knowledge' }];
+  const filtered = narrows(filters);
 
   return (
     <>
-      <PageHeader trail={trail}>
-        {canEdit && (
-          <>
-            <ImportDocument workspaceId={w.workspace._id} projectId={pid} disabled={creating} compact />
-            <DropdownMenu>
-              <DropdownMenuTrigger render={<Button size="sm" disabled={creating} aria-label="New" />}>
-                <Plus />
-                <span>{creating ? 'Creating…' : 'New'}</span>
-                <ChevronDown />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-56">
-                <DropdownMenuGroup>
-                  <DropdownMenuLabel>Document</DropdownMenuLabel>
-                  {Object.entries(templates).map(([value, item]) => (
-                    <DropdownMenuItem key={value} onClick={() => void newDoc(value as DocType)}>
-                      <FileText />
-                      {item.label}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuGroup>
-                <DropdownMenuSeparator />
-                <DropdownMenuGroup>
-                  <DropdownMenuLabel>Database</DropdownMenuLabel>
-                  <DropdownMenuItem onClick={() => void newDatabase()}>
-                    <Database />
-                    Empty database
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => void newDatabase(true)}>
-                    <Database />
-                    From a Google Sheet
-                  </DropdownMenuItem>
-                </DropdownMenuGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </>
-        )}
-      </PageHeader>
-      <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-6 sm:px-6">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-0 flex-1 basis-56">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
-              aria-hidden
-            />
-            <Input
-              aria-label={placeholder}
-              placeholder={placeholder}
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              className="pl-8"
-            />
-          </div>
-          {!q && view === 'tree' && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setFiltersOpen((value) => !value)}
-              aria-expanded={filtersOpen}
-              aria-controls="document-filters"
-            >
-              <SlidersHorizontal />
-              Filters
-              {filtering && ` (${Number(!!typeFilter) + Number(!!statusFilter) + Number(archived)})`}
-            </Button>
-          )}
-          <Tabs value={view} onValueChange={(next) => setView(next as KnowledgeView)}>
-            <TabsList aria-label="Knowledge view" className="h-8">
-              <TabsTrigger value="tree" className="px-3 text-sm">
-                Tree
-              </TabsTrigger>
-              <TabsTrigger value="collections" className="px-3 text-sm">
-                Collections
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
-        </div>
-        {q && projectId && (
-          <ScopeChips
-            scope={scope}
-            onChange={setScope}
-            projectName={w.projects.find((p) => p.project._id === projectId)?.project.name ?? 'This project'}
+      <PageHeader
+        trail={trail}
+        actions={
+          <Toolbar<KnowledgeView>
+            filter={{ fields, value: filters, onChange: setFilters, text }}
+            view={{
+              'value': view,
+              'onValueChange': setView,
+              'aria-label': 'Knowledge view',
+              'items': [
+                { value: 'tree', label: 'All' },
+                { value: 'collections', label: 'Collections' },
+              ],
+            }}
+            action={canEdit ? <NewMenu items={newItems} busy={creating || importer.busy} /> : undefined}
+            more={canEdit ? [{ id: 'import', label: 'Import Markdown or JSON', icon: Upload, onSelect: importer.open }] : undefined}
           />
-        )}
-        {q ? (
-          <SearchResults
-            key={`${w.workspace._id}:${projectId ?? ''}:${scope}:${q}`}
-            workspaceId={w.workspace._id}
-            projectId={scopedProject}
-            q={q}
-            projects={w.projects}
-            folders={everyFolder}
-          />
+        }
+        chips={filters.length ? <FilterChips fields={fields} value={filters} onChange={setFilters} text={text} /> : undefined}
+      />
+      <PageBody width="list">
+        {args.q ? (
+          <SearchResults key={`${args.projectId ?? ''}:${args.q}`} workspaceId={w.workspace._id} projectId={args.projectId} q={args.q} projects={w.projects} folders={everyFolder} />
         ) : view === 'collections' ? (
           <KnowledgeCollections
             key={`${w.workspace._id}:${projectId ?? ''}:collections`}
             workspaceId={w.workspace._id}
-            projectId={pid}
+            projectId={args.projectId}
             base={base}
-            tree={tree}
-            databases={databases}
+            tree={projectId ? tree : everyFolder}
+            databases={(databases ?? []).filter((d) => keep({ kind: 'database', projectId: d.projectId, folderId: d.folderId }) && (!args.projectId || d.projectId === args.projectId))}
             canEdit={canEdit}
-            projectNameOf={(id) => w.projects.find((p) => p.project._id === id)?.project.name}
+            projectNameOf={projectId ? () => undefined : projectNameOf}
+            keep={keep}
+            folderIds={args.folderIds}
             onOpenType={(type) => {
-              setTypeFilter(type);
+              setFilters((f) => [...f.filter((x) => x.field !== FIELD.type), { field: FIELD.type, op: 'is', values: [type] }]);
               setView('tree');
             }}
           />
         ) : (
-          <>
-            {filtersOpen && (
-              <FilterPanel
-                typeFilter={typeFilter}
-                onType={setTypeFilter}
-                statusFilter={statusFilter}
-                onStatus={setStatusFilter}
-                archived={archived}
-                onArchived={setArchived}
-              />
-            )}
-            <TreeLibrary
-              key={`${w.workspace._id}:${projectId ?? ''}:${typeFilter}:${statusFilter}:${archived}`}
-              workspaceId={w.workspace._id}
-              projectId={pid}
-              base={base}
-              tree={tree}
-              everyFolder={everyFolder}
-              projects={w.projects}
-              databases={databases}
-              docType={typeFilter || undefined}
-              status={statusFilter || undefined}
-              archived={archived}
-              canEdit={canEdit}
-              creating={creating}
-              onNewDoc={() => newDoc()}
-            />
-          </>
+          <Library
+            key={`${w.workspace._id}:${projectId ?? ''}:${JSON.stringify(args)}`}
+            workspaceId={w.workspace._id}
+            projectId={pid}
+            base={base}
+            tree={tree}
+            everyFolder={everyFolder}
+            databases={databases}
+            args={args}
+            keep={keep}
+            filtered={filtered}
+            canEdit={canEdit}
+            projectNameOf={projectId ? () => undefined : projectNameOf}
+            onNewDoc={() => void newDoc()}
+          />
         )}
-      </div>
+      </PageBody>
+      {importer.element}
+      {newFolder && projectId && (
+        <FolderNameDialog
+          projectId={projectId}
+          onClose={(id) => {
+            setNewFolder(false);
+            if (id) navigate(`${base}/f/${id}`);
+          }}
+        />
+      )}
     </>
   );
 }
 
-/** Search scope: the current project, or every project in the workspace. */
-function ScopeChips({
-  scope,
-  onChange,
-  projectName,
-}: {
-  scope: 'project' | 'all';
-  onChange: (scope: 'project' | 'all') => void;
-  projectName: string;
-}) {
-  const chip = (value: 'project' | 'all', label: string) => (
-    <button
-      type="button"
-      aria-pressed={scope === value}
-      onClick={() => onChange(value)}
-      className="inline-flex h-7 items-center rounded-full border px-3 text-sm transition-colors aria-pressed:border-foreground/40 aria-pressed:bg-accent aria-pressed:font-medium aria-pressed:text-foreground not-aria-pressed:border-border not-aria-pressed:text-muted-foreground not-aria-pressed:hover:text-foreground"
-    >
-      {label}
-    </button>
-  );
+/** "New" as a ghost button with its menu (spec 2.4): Page, a page from a template, Database, Folder. */
+function NewMenu({ items, busy }: { items: MenuItemSpec[]; busy: boolean }) {
   return (
-    <div
-      className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground"
-      role="group"
-      aria-label="Search scope"
-    >
-      <span>Searching</span>
-      {chip('project', projectName)}
-      {chip('all', 'All projects')}
-    </div>
+    <DropdownMenu>
+      <Hint label="New page" shortcut="doc.new">
+        <DropdownMenuTrigger render={<Button variant="ghost" size="sm" aria-label="New" disabled={busy} data-slot="toolbar-action" />}>
+          <Plus aria-hidden />
+          <span className="max-md:hidden">New</span>
+          <ChevronDown aria-hidden className="text-faint-foreground max-md:hidden" />
+        </DropdownMenuTrigger>
+      </Hint>
+      <MenuPopup items={items} />
+    </DropdownMenu>
   );
 }
 
-function FilterPanel({
-  typeFilter,
-  onType,
-  statusFilter,
-  onStatus,
-  archived,
-  onArchived,
-}: {
-  typeFilter: DocType | '';
-  onType: (value: DocType | '') => void;
-  statusFilter: Status | '';
-  onStatus: (value: Status | '') => void;
-  archived: boolean;
-  onArchived: (value: boolean) => void;
-}) {
+/** A folder's path, when the viewer can see that folder. */
+function pathIn(folders: FolderTree, folderId?: Id<'folders'>) {
+  return folderId && folders.byId.has(folderId) ? folders.path(folderId) : undefined;
+}
+
+function Meta({ place, status }: { place?: string; status?: ReactNode }) {
+  if (!place && !status) return null;
   return (
-    <Card id="document-filters" className="flex flex-wrap items-center gap-3 p-3">
-      <OptionSelect
-        size="sm"
-        className="min-w-36"
-        aria-label="Type"
-        value={typeFilter}
-        onChange={(next) => onType(next as DocType | '')}
-        options={[
-          { value: '', label: 'All types' },
-          ...Object.entries(templates).map(([value, item]) => ({ value: value as DocType, label: item.label })),
-        ]}
-      />
-      <OptionSelect
-        size="sm"
-        className="min-w-36"
-        aria-label="Status"
-        value={statusFilter}
-        onChange={(next) => onStatus(next as Status | '')}
-        options={[
-          { value: '', label: 'All statuses' },
-          ...statuses.map((value) => ({
-            value,
-            label: value.replace(/_/g, ' ').replace(/^./, (letter) => letter.toUpperCase()),
-          })),
-        ]}
-      />
-      <label className="flex items-center gap-2 text-base text-muted-foreground">
-        <Switch checked={archived} onCheckedChange={onArchived} aria-label="Show archived" />
-        Show archived
-      </label>
-    </Card>
+    <span className="flex min-w-0 items-center gap-2">
+      {place && <span className="truncate">{place}</span>}
+      {status}
+    </span>
   );
 }
 
-function Pagination({
-  page,
-  previous,
-  onPrevious,
-  onNext,
-  label = 'Library pagination',
-}: {
-  page?: KnowledgePage<unknown>;
-  previous: (string | null)[];
-  onPrevious: () => void;
-  onNext: () => void;
-  label?: string;
-}) {
-  if (!previous.length && page?.isDone) return null;
+/** Previous and next page of a long listing, quiet, under the list. */
+function Pager({ page, previous, onPrevious, onNext, label }: { page?: { isDone: boolean }; previous: unknown[]; onPrevious: () => void; onNext: () => void; label: string }) {
+  if (!previous.length && (!page || page.isDone)) return null;
   return (
     <nav className="mt-4 flex items-center justify-between gap-2" aria-label={label}>
-      <Button variant="outline" disabled={!page || !previous.length} onClick={onPrevious}>
+      <Button variant="ghost" size="sm" disabled={!page || !previous.length} onClick={onPrevious}>
         Previous
       </Button>
-      <span className="text-xs text-muted-foreground">Page {previous.length + 1}</span>
-      <Button variant="outline" disabled={!page || page.isDone} onClick={onNext}>
+      <span className="text-xs text-subtle-foreground tabular-nums">Page {previous.length + 1}</span>
+      <Button variant="ghost" size="sm" disabled={!page || page.isDone} onClick={onNext}>
         Next
       </Button>
     </nav>
   );
 }
 
-/** Where a row lives, for rows in a flat list: its project (across the workspace) and its folder path. */
-function PlaceLine({
-  projectName,
-  folders,
-  folderId,
-}: {
-  projectName?: string;
-  folders: FolderTree;
-  folderId?: Id<'folders'>;
-}) {
-  if (!projectName && !folderId) return null;
-  return (
-    <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-      {projectName && <span className="truncate font-medium text-ink-700">{projectName}</span>}
-      {folderId && <FolderChip tree={folders} folderId={folderId} className="max-w-full" />}
-    </span>
-  );
-}
-
-function SearchResults({
-  workspaceId,
-  projectId,
-  q,
-  projects,
-  folders,
-}: {
-  workspaceId: Id<'workspaces'>;
-  projectId?: Id<'projects'>;
-  q: string;
-  projects: WorkspaceData['projects'];
-  folders: FolderTree;
-}) {
+function usePager() {
   const [cursor, setCursor] = useState<string | null>(null);
   const [previous, setPrevious] = useState<(string | null)[]>([]);
+  return {
+    cursor,
+    previous,
+    back: () => {
+      setCursor(previous[previous.length - 1]);
+      setPrevious((items) => items.slice(0, -1));
+    },
+    next: (continueCursor: string) => {
+      setPrevious((items) => [...items, cursor]);
+      setCursor(continueCursor);
+    },
+  };
+}
+
+const HIT_LABEL: Record<string, string> = { doc: 'Page', row: 'Database row', issue: 'Issue', message: 'Message', board: 'Board' };
+
+/** Typing text in Filter searches: titles and text, as two-line rows with the match under the title. */
+function SearchResults({ workspaceId, projectId, q, projects, folders }: { workspaceId: Id<'workspaces'>; projectId?: Id<'projects'>; q: string; projects: WorkspaceData['projects']; folders: FolderTree }) {
+  const pager = usePager();
   const page = useQuery(api.knowledge.search, {
     workspaceId,
     q,
     ...(projectId ? { projectId } : { workspace: true }),
-    paginationOpts: { numItems: 40, cursor },
+    paginationOpts: { numItems: 40, cursor: pager.cursor },
   }) as KnowledgePage<KnowledgeHit> | undefined;
+  const late = useSkeletonDelay(page === undefined);
+  if (!page) return late ? <ListSkeleton density="two-line" rows={6} columns={LEAD} /> : null;
+  if (!page.page.length)
+    return <Empty texture={false} line={page.isDone && !pager.previous.length ? 'No results' : 'No results on this page'} />;
   return (
     <>
-      <div aria-live="polite" aria-busy={!page}>
-        {!page ? (
-          <p className="text-base text-muted-foreground">Searching…</p>
-        ) : !page.page.length ? (
-          <Empty title={page.isDone && !previous.length ? 'No results' : 'No results on this page'}>
-            {page.isDone
-              ? projectId
-                ? 'Try another phrase, or search all projects.'
-                : 'Try another phrase.'
-              : 'Continue to the next page to search more.'}
-          </Empty>
-        ) : (
-          <Card variant="list" render={<ul />}>
-            {page.page.map((hit) => {
-              const project = projects.find((p) => p.project._id === hit.projectId)?.project;
-              return (
-                <li key={`${hit.type}:${hit.id}`}>
-                  <Link
-                    to={hit.url}
-                    className="block px-4 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <span className="text-xs text-muted-foreground">{HIT_LABEL[hit.type] ?? hit.type}</span>
-                    <span className="block break-words text-base font-medium">{hit.title}</span>
-                    <span className="line-clamp-2 break-words text-base text-muted-foreground">{hit.snippet}</span>
-                    <PlaceLine projectName={project?.name} folders={folders} folderId={hit.folderId} />
-                  </Link>
-                </li>
-              );
-            })}
-          </Card>
-        )}
-      </div>
-      {page?.truncated && (
-        <p className="mt-3 text-sm text-muted-foreground">
-          Search stopped after 500 matches, so some may be missing. Add a word or two to narrow it.
-        </p>
-      )}
-      <Pagination
-        page={page}
-        previous={previous}
-        label="Search pagination"
-        onPrevious={() => {
-          setCursor(previous[previous.length - 1]);
-          setPrevious((items) => items.slice(0, -1));
-        }}
-        onNext={() => {
-          if (page) {
-            setPrevious((items) => [...items, cursor]);
-            setCursor(page.continueCursor);
-          }
-        }}
-      />
+      <List aria-label="Search results" density="two-line" columns={LEAD}>
+        {page.page.map((hit) => {
+          const project = projects.find((p) => p.project._id === hit.projectId)?.project;
+          const place = placeOf(projectId ? undefined : project?.name, pathIn(folders, hit.folderId));
+          return (
+            <ListRow
+              key={`${hit.type}:${hit.id}`}
+              href={hit.url}
+              lead={[<ItemIcon key="i" kind={hit.type === 'row' ? 'database' : 'doc'} />]}
+              title={hit.title || 'Untitled'}
+              meta={[HIT_LABEL[hit.type] ?? hit.type, place].filter(Boolean).join(' · ')}
+              secondary={hit.snippet}
+            />
+          );
+        })}
+      </List>
+      {page.truncated && <p className="mt-3 text-xs text-subtle-foreground">Search stopped after 500 matches. Add a word to narrow it.</p>}
+      <Pager page={page} previous={pager.previous} label="Search pagination" onPrevious={pager.back} onNext={() => pager.next(page.continueCursor)} />
     </>
   );
 }
 
-const HIT_LABEL: Record<string, string> = {
-  doc: 'Page',
-  row: 'Database row',
-  issue: 'Issue',
-  message: 'Message',
-  board: 'Board',
-};
+/** Folders a viewer has opened in the tree, per project, remembered in this browser. Blocked storage just forgets. */
+function useOpenFolders(projectId?: string) {
+  const key = `atlas.knowledge.open.${projectId ?? ''}`;
+  const [open, setOpen] = useState<ReadonlySet<string>>(() => {
+    try {
+      return new Set(JSON.parse(window.localStorage.getItem(key) ?? '[]') as string[]);
+    } catch {
+      return new Set();
+    }
+  });
+  const toggle = (id: string, value: boolean) =>
+    setOpen((now) => {
+      const next = new Set(now);
+      if (value) next.add(id);
+      else next.delete(id);
+      try {
+        window.localStorage.setItem(key, JSON.stringify([...next]));
+      } catch {
+        /* Private window or blocked storage: the tree opens closed next time. */
+      }
+      return next;
+    });
+  return [open, toggle] as const;
+}
 
-/**
- * The Tree view. At a project's root (no filter) it lists the project's folders, then the pages
- * and databases that are in no folder. Filtered, or in the workspace, it is one flat list with
- * each row's project and folder.
- */
-function TreeLibrary({
-  workspaceId,
-  projectId,
-  base,
-  tree,
-  everyFolder,
-  projects,
-  databases,
-  docType,
-  status,
-  archived,
-  canEdit,
-  creating,
-  onNewDoc,
-}: {
+type LibraryProps = {
   workspaceId: Id<'workspaces'>;
   projectId?: Id<'projects'>;
   base: string;
   tree: FolderTree;
   everyFolder: FolderTree;
-  projects: WorkspaceData['projects'];
-  databases: DatabaseDoc[];
-  docType?: DocType;
-  status?: Status;
-  archived: boolean;
+  databases?: DatabaseDoc[];
+  args: KnowledgeArgs;
+  keep: ReturnType<typeof keepRow>;
+  filtered: boolean;
   canEdit: boolean;
-  creating: boolean;
-  onNewDoc: () => Promise<void>;
-}) {
-  const filtering = !!(docType || status || archived);
-  const root = !!projectId && !filtering;
-  const contents = useQuery(api.folders.contents, root && projectId ? { projectId } : 'skip');
-  const folders = root ? tree.children() : [];
-  const countIn = (id: Id<'folders'>) => {
-    const inside = tree.within(id);
-    const pages = (contents ?? []).filter(
-      (item) => (item.kind === 'doc' || item.kind === 'database') && inside.has(item.folderId),
-    ).length;
-    const below = inside.size - 1;
-    return [
-      pages ? `${pages} ${pages === 1 ? 'item' : 'items'}` : 'Empty',
-      below ? `${below} ${below === 1 ? 'folder' : 'folders'}` : '',
-    ]
-      .filter(Boolean)
-      .join(' · ');
-  };
-  const shownDatabases = filtering ? [] : databases.filter((d) => (root ? !d.folderId : true));
-  const projectNameOf = (id?: string) => projects.find((p) => p.project._id === id)?.project.name;
-
-  return (
-    <div className="space-y-6">
-      {folders.length > 0 && (
-        <section aria-label="Folders">
-          <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">Folders</h2>
-          <Card variant="list" render={<ul />}>
-            {folders.map((folder) => (
-              <li key={folder._id}>
-                <Link
-                  to={`${base}/f/${folder._id}`}
-                  className="flex min-h-12 items-center gap-3 px-4 py-2.5 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <FolderIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                  <span className="flex min-w-0 flex-1 items-center gap-2">
-                    <span className="truncate text-base font-medium">{folder.name}</span>
-                    {folder.restrictedTo && <FolderLock own />}
-                  </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">{countIn(folder._id)}</span>
-                </Link>
-              </li>
-            ))}
-          </Card>
-        </section>
-      )}
-      <section aria-label={root && folders.length ? 'Not in a folder' : 'Pages and databases'}>
-        {root && folders.length > 0 && (
-          <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">Not in a folder</h2>
-        )}
-        <DocList
-          workspaceId={workspaceId}
-          projectId={projectId}
-          base={base}
-          everyFolder={everyFolder}
-          projectNameOf={projectNameOf}
-          root={root}
-          hasFolders={folders.length > 0}
-          docType={docType}
-          status={status}
-          archived={archived}
-          canEdit={canEdit}
-          creating={creating}
-          databases={shownDatabases}
-          filtering={filtering}
-          onNewDoc={onNewDoc}
-        />
-      </section>
-    </div>
-  );
-}
-
-function DocList({
-  workspaceId,
-  projectId,
-  base,
-  everyFolder,
-  projectNameOf,
-  root,
-  hasFolders,
-  docType,
-  status,
-  archived,
-  canEdit,
-  creating,
-  databases,
-  filtering,
-  onNewDoc,
-}: {
-  workspaceId: Id<'workspaces'>;
-  projectId?: Id<'projects'>;
-  base: string;
-  everyFolder: FolderTree;
   projectNameOf: (id?: string) => string | undefined;
-  root: boolean;
-  hasFolders: boolean;
-  docType?: DocType;
-  status?: Status;
-  archived: boolean;
-  canEdit: boolean;
-  creating: boolean;
-  databases: DatabaseDoc[];
-  filtering: boolean;
-  onNewDoc: () => Promise<void>;
-}) {
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [previous, setPrevious] = useState<(string | null)[]>([]);
+  onNewDoc: () => void;
+};
+
+/**
+ * The All view. In a project with no filter it is a tree: the project's folders, each opening in place onto its
+ * folders, pages and databases, then the pages and databases in no folder, with child pages under their parent.
+ * Filtered, or across the workspace, it is one flat list, each row with its project and folder in text-3.
+ */
+function Library({ workspaceId, projectId, base, tree, everyFolder, databases, args, keep, filtered, canEdit, projectNameOf, onNewDoc }: LibraryProps) {
+  const root = !!projectId && !filtered;
+  const pager = usePager();
   const fileItem = useFileItem();
-  const [now] = useState(Date.now);
+  const update = useMutation(api.docs.update);
+  const dropItem = useDropItem();
+  const contents = useQuery(api.folders.contents, root && projectId && tree.folders.length ? { projectId } : 'skip') as Filed[] | null | undefined;
   const page = useQuery(api.knowledge.page, {
     workspaceId,
-    projectId,
-    docType,
-    status,
-    archived,
-    ...(root ? { folderId: null } : {}),
-    paginationOpts: { numItems: 40, cursor },
+    projectId: args.projectId,
+    docType: args.docType,
+    status: args.status,
+    archived: args.archived,
+    ...(root || args.folderIds === null ? { folderId: null } : args.folderIds ? { folderIds: args.folderIds } : {}),
+    paginationOpts: { numItems: 40, cursor: pager.cursor },
   }) as KnowledgePage<LibraryDocument> | undefined;
-  const docs = page?.page ?? [];
-  const ids = new Set(docs.map((doc) => doc._id));
-  // Ticking several pages and databases to move, archive, restore or delete them together (KOB-146).
-  const showDatabases = databases.length > 0 && !previous.length;
-  const tickable = [
-    ...(showDatabases
-      ? databases.map((d) => ({ kind: 'database' as const, id: d._id, name: d.name, archived: false }))
-      : []),
-    ...docs.map((d) => ({ kind: 'doc' as const, id: d._id, name: d.title || 'Untitled', archived: !!d.archived })),
-  ];
-  const order: string[] = tickable.map((t) => t.id);
+  const [openFolders, toggleFolder] = useOpenFolders(projectId);
+  const [closedPages, setClosedPages] = useState<ReadonlySet<string>>(new Set());
   const { checked, toggle, clear, all } = useChecked();
   useEscapeClears(checked.size > 0, clear);
-  const chosen = tickable.filter((t) => checked.has(t.id));
-  const tick = (id: string, name: string) =>
-    canEdit && (
-      <SelectCheck
-        name={name}
-        checked={checked.has(id)}
-        onCheck={(range) => toggle(order, order.indexOf(id), range)}
-        className="doc-select absolute top-4 left-3"
-      />
-    );
+
+  const loading = page === undefined || databases === undefined || (root && tree.folders.length > 0 && contents === undefined);
+  const late = useSkeletonDelay(loading);
+  if (loading) return late ? <ListSkeleton rows={8} columns={LEAD} trailingColumns={TRAIL} /> : null;
+
+  const docs = page.page.filter(keep);
+  const ids = new Set(docs.map((d) => d._id));
+  // Databases have no type or status: a filter on those leaves them out. In the tree, filed ones sit in their folder.
+  const typed = !!(args.docType || args.status || args.archived);
+  const inScope = (d: DatabaseDoc) =>
+    (!args.projectId || d.projectId === args.projectId) &&
+    (args.folderIds === null ? !d.folderId : args.folderIds ? !!d.folderId && args.folderIds.includes(d.folderId) : true) &&
+    keep({ kind: 'database', projectId: d.projectId, folderId: d.folderId });
+  const shownDatabases = pager.previous.length || typed ? [] : (databases ?? []).filter((d) => (root ? !d.folderId : inScope(d)));
+  const folders = root ? tree.children() : [];
+  const filed = contents ?? [];
+
+  // Rows in the order they show, so ticking with Shift picks a range and the bar can select all.
+  const picks: Picked[] = [];
+  const pickOf = (item: Picked) => {
+    if (!canEdit) return {};
+    picks.push(item);
+    return {
+      selected: checked.has(item.id),
+      onSelectedChange: (_: boolean, range: boolean) => toggle(order, picks.findIndex((p) => p.id === item.id), range),
+    };
+  };
+  let order: string[] = [];
+
+  const moveItems = (kind: 'doc' | 'database', id: string, folderId?: Id<'folders'>): MenuItemSpec[] =>
+    canEdit && projectId && tree.folders.length ? [{ id: 'move', label: 'Move to', icon: FolderInput, items: folderMoveItems(tree, folderId, (to) => void fileItem(kind, id, to)) }] : [];
+
+  const archive = async (doc: { _id: Id<'docs'>; title: string }, archived: boolean) => {
+    try {
+      await update({ docId: doc._id, archived });
+      toast(archived ? 'Page archived' : 'Page restored', {
+        duration: 8000,
+        action: { label: 'Undo', onClick: () => void update({ docId: doc._id, archived: !archived }).catch((e: unknown) => toast.error(errorText(e))) },
+      });
+    } catch (e) {
+      toast.error(errorText(e));
+    }
+  };
+
+  const docMenu = (doc: { _id: Id<'docs'>; title: string; archived?: boolean; parentId?: Id<'docs'> }, folderId: Id<'folders'> | undefined, url: string): MenuItemSpec[] => [
+    ...(doc.parentId ? [] : moveItems('doc', doc._id, folderId)),
+    { id: 'link', label: 'Copy link', icon: Link2, onSelect: () => copyLink(url) },
+    ...(canEdit
+      ? [
+          { separator: true } as const,
+          doc.archived
+            ? { id: 'restore', label: 'Restore', icon: RotateCcw, onSelect: () => void archive(doc, false) }
+            : { id: 'archive', label: 'Archive', icon: Archive, onSelect: () => void archive(doc, true) },
+        ]
+      : []),
+  ];
+
   const children = new Map<string, LibraryDocument[]>();
   for (const doc of docs) {
-    const parent = doc.parentId && ids.has(doc.parentId) && doc.parentId !== doc._id ? doc.parentId : '';
+    const parent = root && doc.parentId && ids.has(doc.parentId) && doc.parentId !== doc._id ? doc.parentId : '';
     children.set(parent, [...(children.get(parent) ?? []), doc]);
   }
-  const renderDoc = (doc: LibraryDocument, ancestors = new Set<string>()): React.ReactNode => {
-    if (ancestors.has(doc._id)) return null;
-    const descendants = children.get(doc._id) ?? [];
-    const next = new Set(ancestors).add(doc._id);
+
+  const docRow = (doc: LibraryDocument, depth: number, seen = new Set<string>()): ReactNode[] => {
+    if (seen.has(doc._id)) return [];
+    const kids = root ? (children.get(doc._id) ?? []) : [];
+    const open = !closedPages.has(doc._id);
     const folderId = doc.effectiveFolderId ?? doc.folderId;
-    const canFile = canEdit && !!projectId && !doc.parentId;
-    const reviewDue = doc.reviewDueAt !== undefined && doc.reviewDueAt < now && doc.status !== 'approved';
+    const url = documentUrl(doc);
+    const next = new Set(seen).add(doc._id);
+    return [
+      <ListRow
+        key={doc._id}
+        href={url}
+        depth={root ? depth : undefined}
+        expanded={kids.length ? open : undefined}
+        onExpandedChange={(v) =>
+          setClosedPages((now) => {
+            const s = new Set(now);
+            if (v) s.delete(doc._id);
+            else s.add(doc._id);
+            return s;
+          })
+        }
+        lead={[<ItemIcon key="i" icon={doc.icon} kind="doc" />]}
+        title={doc.title || 'Untitled'}
+        meta={<Meta place={root || doc.parentId ? undefined : placeOf(projectNameOf(doc.projectId), pathIn(everyFolder, folderId))} status={<DocStatusTag status={doc.status} archived={doc.archived} reviewDueAt={doc.reviewDueAt} />} />}
+        trailing={[<Updated key="t" at={doc.updatedAt} />]}
+        menu={docMenu(doc, doc.folderId, url)}
+        dragData={canEdit && doc.projectId && !doc.parentId ? dragRef({ kind: 'doc', id: doc._id, projectId: doc.projectId }) : undefined}
+        {...pickOf({ kind: 'doc', id: doc._id, name: doc.title || 'Untitled' })}
+      />,
+      ...(open ? kids.flatMap((kid) => docRow(kid, depth + 1, next)) : []),
+    ];
+  };
+
+  const databaseRow = (d: { id: string; title: string; icon?: string; folderId?: Id<'folders'>; projectId?: string; rowCount?: number }, depth: number, flat: boolean) => {
+    const url = databaseUrl(workspaceId, d.id, d.projectId);
     return (
-      <li key={doc._id} className="relative" data-select-row>
-        {tick(doc._id, doc.title || 'Untitled')}
-        <Link
-          to={documentUrl(doc)}
-          {...dragProps({ kind: 'doc', id: doc._id, projectId: projectId ?? '' }, canFile)}
-          className={cn(
-            'doc-library-row flex items-start gap-3 py-3 pr-2 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring',
-            canEdit ? 'pl-9' : 'pl-2',
-          )}
-        >
-          <span className="mt-0.5 flex w-6 shrink-0 justify-center text-lg leading-none" aria-hidden>
-            {doc.icon ?? <FileText className="size-5 text-muted-foreground" />}
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="doc-library-title block truncate text-base font-medium">{doc.title}</span>
-            {(doc.excerpt || doc.markdown) && (
-              <span className="doc-library-excerpt mt-0.5 line-clamp-1 text-base text-muted-foreground">
-                {doc.excerpt ?? doc.markdown.replace(/[#>*_`]/g, '').slice(0, 160)}
-              </span>
-            )}
-            <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <DocTypeTag docType={doc.docType} />
-              <DocStatusBadge status={doc.status} archived={doc.archived} reviewDueAt={doc.reviewDueAt} />
-              {reviewDue && <span className="text-xs text-warning-fg">Review due</span>}
-              {doc.parentId && !ids.has(doc.parentId) && (
-                <span className="text-xs text-muted-foreground">Child page</span>
-              )}
-            </span>
-            {!root && !doc.parentId && (
-              <PlaceLine projectName={projectNameOf(doc.projectId)} folders={everyFolder} folderId={folderId} />
-            )}
-            <span className="mt-1 block truncate text-xs text-muted-foreground sm:hidden">
-              {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
-            </span>
-          </span>
-          <span className="hidden shrink-0 pt-0.5 text-xs text-muted-foreground sm:inline">
-            {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
-          </span>
-          {canFile && <span className="w-7 shrink-0" aria-hidden />}
-        </Link>
-        {canFile && (
-          <FolderPicker
-            compact
-            row={doc.title}
-            projectId={projectId ?? ''}
-            value={doc.folderId}
-            onChange={(to) => void fileItem('doc', doc._id, to)}
-            className="doc-folder-picker absolute top-2.5 right-2"
-          />
-        )}
-        {descendants.length > 0 && (
-          <ul className={next.size < 4 ? 'ml-4 border-l border-border sm:ml-6' : 'border-l border-border'}>
-            {descendants.map((child) => renderDoc(child, next))}
-          </ul>
-        )}
-      </li>
+      <ListRow
+        key={d.id}
+        href={url}
+        depth={root ? depth : undefined}
+        lead={[<ItemIcon key="i" icon={d.icon} kind="database" />]}
+        title={d.title || 'Untitled database'}
+        meta={<Meta place={[flat ? placeOf(projectNameOf(d.projectId), pathIn(everyFolder, d.folderId)) : '', d.rowCount !== undefined ? `${d.rowCount} ${d.rowCount === 1 ? 'row' : 'rows'}` : ''].filter(Boolean).join(' · ')} />}
+        menu={[...moveItems('database', d.id, d.folderId), { id: 'link', label: 'Copy link', icon: Link2, onSelect: () => copyLink(url) }]}
+        dragData={canEdit && d.projectId ? dragRef({ kind: 'database', id: d.id, projectId: d.projectId }) : undefined}
+        {...pickOf({ kind: 'database', id: d.id, name: d.title || 'Untitled database' })}
+      />
     );
   };
-  const roots = children.get('') ?? [];
-  // Nothing unfiled is fine when folders above it say where things are.
-  const nothingHere = !docs.length && !showDatabases && !(root && hasFolders && page?.isDone && !previous.length);
+
+  const folderRows = (folder: Folder, depth: number): ReactNode[] => {
+    const open = openFolders.has(folder._id);
+    const inside = filed.filter((i) => i.folderId === folder._id && (i.kind === 'doc' || i.kind === 'database'));
+    const subfolders = tree.children(folder._id);
+    return [
+      <FolderRow
+        key={folder._id}
+        folder={folder}
+        depth={depth}
+        href={`${base}/f/${folder._id}`}
+        open={open}
+        count={inside.length + subfolders.length}
+        onOpenChange={(v) => toggleFolder(folder._id, v)}
+        onDrop={(raw) => {
+          const item = parseRef(raw);
+          if (item && dropItem(item, folder.projectId, folder._id)) toggleFolder(folder._id, true);
+        }}
+        draggable={canEdit}
+        selectable={canEdit}
+      />,
+      ...(open
+        ? [
+            ...subfolders.flatMap((f) => folderRows(f, depth + 1)),
+            ...inside
+              .filter((i) => i.kind === 'doc')
+              .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+              .map((i) => {
+                const url = `${base}/docs/${i.id}`;
+                const doc = { _id: i.id as Id<'docs'>, title: i.title };
+                return (
+                  <ListRow
+                    key={i.id}
+                    href={url}
+                    depth={depth + 1}
+                    lead={[<ItemIcon key="i" icon={i.icon} kind="doc" />]}
+                    title={i.title || 'Untitled'}
+                    meta={<Meta status={<DocStatusTag status={i.status} />} />}
+                    trailing={[<Updated key="t" at={i.updatedAt} />]}
+                    menu={docMenu(doc, folder._id, url)}
+                    dragData={canEdit ? dragRef({ kind: 'doc', id: i.id, projectId: folder.projectId }) : undefined}
+                    {...pickOf({ kind: 'doc', id: i.id, name: i.title || 'Untitled' })}
+                  />
+                );
+              }),
+            ...inside
+              .filter((i) => i.kind === 'database')
+              .sort((a, b) => a.title.localeCompare(b.title))
+              .map((i) => databaseRow({ ...i, folderId: folder._id, projectId: folder.projectId }, depth + 1, false)),
+          ]
+        : []),
+    ];
+  };
+
+  const roots = root ? (children.get('') ?? []) : docs;
+  const rows: ReactNode[] = [
+    ...folders.flatMap((f) => folderRows(f, 0)),
+    ...shownDatabases.map((d) => databaseRow({ id: d._id, title: d.name, icon: d.icon, folderId: d.folderId, projectId: d.projectId, rowCount: d.rowCount }, 0, !root)),
+    ...roots.flatMap((doc) => docRow(doc, 0)),
+  ];
+  order = picks.map((p) => p.id);
+  const chosen = picks.filter((p) => checked.has(p.id));
+
+  if (!rows.length) {
+    const first = page.isDone && !pager.previous.length;
+    return (
+      <>
+        <Empty
+          texture={first && !filtered}
+          line={!first ? 'No matches on this page' : args.archived ? 'Nothing archived' : filtered ? 'No pages match these filters' : 'No pages yet'}
+          hint={first && !filtered && canEdit ? 'Press N to add one' : undefined}
+          action={first && !filtered && canEdit ? { label: 'New page', icon: Plus, onClick: onNewDoc } : undefined}
+        />
+        <Pager page={page} previous={pager.previous} label="Library pagination" onPrevious={pager.back} onNext={() => pager.next(page.continueCursor)} />
+      </>
+    );
+  }
+
   return (
     <>
-      <div aria-live="polite" aria-busy={!page}>
-        {!page ? (
-          <p className="text-base text-muted-foreground">Loading…</p>
-        ) : nothingHere ? (
-          <Empty
-            title={
-              !page.isDone || previous.length
-                ? 'No matches on this page yet'
-                : filtering
-                  ? 'No documents match these filters'
-                  : archived
-                    ? 'No archived documents'
-                    : 'No documents yet'
-            }
-            action={canEdit && !archived && !filtering && page.isDone && !previous.length && { label: <><Plus /> New document</>, disabled: creating, onClick: () => void onNewDoc() }}
-          >
-            {!page.isDone
-              ? 'Continue to the next page to check more.'
-              : root
-                ? 'Create a page or database here, or drag one onto a folder.'
-                : 'Create a document or import a Markdown or JSON file.'}
-          </Empty>
-        ) : docs.length || showDatabases ? (
-          <Card variant="list" render={<ul />} data-selecting={checked.size ? '' : undefined}>
-            {showDatabases &&
-              databases.map((d) => (
-                <li key={d._id} className="relative" data-select-row>
-                  {tick(d._id, d.name)}
-                  <Link
-                    to={`${base}/databases/${d._id}`}
-                    {...dragProps({ kind: 'database', id: d._id, projectId: projectId ?? '' }, canEdit && !!projectId)}
-                    onFocus={() => void import('@/databases/DatabasePage')}
-                    className={cn(
-                      'doc-library-row flex items-start gap-3 py-3 pr-2 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring',
-                      canEdit ? 'pl-9' : 'pl-2',
-                    )}
-                  >
-                    <span className="mt-0.5 flex w-6 shrink-0 justify-center text-lg leading-none" aria-hidden>
-                      {d.icon ?? <Database className="size-5 text-muted-foreground" />}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="doc-library-title block truncate text-base font-medium">{d.name}</span>
-                      <span className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                        <Badge tone="neutral" variant="outline">
-                          Database
-                        </Badge>
-                        <span>{plural(d.rowCount, 'row')}</span>
-                      </span>
-                      {!root && (
-                        <PlaceLine
-                          projectName={projectNameOf(d.projectId)}
-                          folders={everyFolder}
-                          folderId={d.folderId}
-                        />
-                      )}
-                    </span>
-                    {canEdit && projectId && <span className="w-7 shrink-0" aria-hidden />}
-                  </Link>
-                  {/* Filed from its row like a page is, rather than only by ticking it first. */}
-                  {canEdit && projectId && (
-                    <FolderPicker
-                      compact
-                      row={d.name}
-                      projectId={projectId}
-                      value={d.folderId}
-                      onChange={(to) => void fileItem('database', d._id, to)}
-                      className="doc-folder-picker absolute top-2.5 right-2"
-                    />
-                  )}
-                </li>
-              ))}
-            {(roots.length ? roots : docs).map((doc) => renderDoc(doc))}
-          </Card>
-        ) : null}
-      </div>
+      <List aria-label={projectId ? 'Folders, pages and databases' : 'Pages and databases'} mode={root ? 'tree' : 'grid'} columns={LEAD} trailingColumns={TRAIL}>
+        {rows}
+      </List>
+      <Pager page={page} previous={pager.previous} label="Library pagination" onPrevious={pager.back} onNext={() => pager.next(page.continueCursor)} />
       {chosen.length > 0 && (
         <ItemsBar
           workspaceId={workspaceId}
@@ -807,26 +627,39 @@ function DocList({
           onSelectAll={() => all(order)}
           projectId={projectId}
           move={!!projectId}
-          archive={chosen.some((t) => t.kind === 'doc' && !t.archived)}
-          restore={chosen.some((t) => t.archived)}
+          archive={chosen.some((t) => t.kind === 'doc' && !docs.find((d) => d._id === t.id)?.archived)}
+          restore={chosen.some((t) => !!docs.find((d) => d._id === t.id)?.archived)}
           remove
           onClear={clear}
         />
       )}
-      <Pagination
-        page={page}
-        previous={previous}
-        onPrevious={() => {
-          setCursor(previous[previous.length - 1]);
-          setPrevious((items) => items.slice(0, -1));
-        }}
-        onNext={() => {
-          if (page) {
-            setPrevious((items) => [...items, cursor]);
-            setCursor(page.continueCursor);
-          }
-        }}
+    </>
+  );
+}
+
+/** A folder in the tree: opens in place, links to its page, takes dropped pages, and carries the folder's menu. */
+function FolderRow({ folder, depth, href, open, count, onOpenChange, onDrop, draggable, selectable }: { folder: Folder; depth: number; href: string; open: boolean; count: number; onOpenChange: (v: boolean) => void; onDrop: (raw: string) => void; draggable: boolean; selectable: boolean }) {
+  const { items, dialogs } = useFolderActions(folder);
+  return (
+    <>
+      <ListRow
+        href={href}
+        depth={depth}
+        expanded={count ? open : undefined}
+        onExpandedChange={onOpenChange}
+        lead={[<ItemIcon key="i" kind="folder" open={open && count > 0} />]}
+        title={folder.name}
+        meta={folder.restrictedTo ? <FolderLock own /> : undefined}
+        trailing={[count ? <span key="n">{count}</span> : null]}
+        menu={items}
+        menuLabel={`${folder.name}: folder actions`}
+        // A folder is not ticked with pages (the bar files and archives pages), but it keeps the checkbox's room, so
+        // its icon lines up with the pages' icons at the same depth.
+        {...(selectable ? { onSelectedChange: () => {}, className: '[&_[data-slot=row-check]]:invisible' } : {})}
+        onDropRef={onDrop}
+        dragData={draggable ? dragRef({ kind: 'folder', id: folder._id, projectId: folder.projectId }) : undefined}
       />
+      {dialogs}
     </>
   );
 }

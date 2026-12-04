@@ -1,0 +1,56 @@
+import { useState } from 'react';
+import { Database, FileText, Folder as FolderIcon, FolderOpen } from 'lucide-react';
+import { toast } from 'sonner';
+import { Hint } from '@/components/Hint';
+import { errorText } from '@/lib/errors';
+import { fullTime, shortAgo } from './time';
+
+/*
+ * The cells Knowledge's rows share (docs/design/kernel-ui-spec.md 3.1, 7): the Knowledge list, its Collections and a
+ * folder's page draw a page, a database or a folder the same way.
+ */
+
+/** The list geometry: a 16 px icon lead, and the updated time (or a count) in a 64 px column. */
+export const LEAD = ['16px'];
+export const TRAIL = ['64px'];
+
+/** A page's or database's own icon: its emoji if it has one, else a 16 px glyph at text-4. */
+export function ItemIcon({ icon, kind, open }: { icon?: string; kind: 'doc' | 'database' | 'folder'; open?: boolean }) {
+  if (icon)
+    return (
+      <span className="flex size-4 items-center justify-center text-sm leading-none" aria-hidden>
+        {icon}
+      </span>
+    );
+  const Glyph = kind === 'database' ? Database : kind === 'folder' ? (open ? FolderOpen : FolderIcon) : FileText;
+  return <Glyph className="size-4 text-faint-foreground" aria-hidden />;
+}
+
+/** The time column: short ("3h"), with the full time in a Hint. */
+export function Updated({ at }: { at?: number }) {
+  const [now] = useState(Date.now);
+  if (at === undefined) return null;
+  return (
+    <Hint label={fullTime(at)}>
+      <span>{shortAgo(at, now)}</span>
+    </Hint>
+  );
+}
+
+/** A row's place in a flat list: project, then folder path, in text-3. */
+export function placeOf(projectName: string | undefined, path: string | undefined) {
+  return [projectName, path].filter(Boolean).join(' · ');
+}
+
+/** Copies a page's or database's link, from a row's menu. */
+export function copyLink(path: string) {
+  void navigator.clipboard
+    .writeText(new URL(path, window.location.origin).toString())
+    .then(() => toast.success('Link copied'))
+    .catch((e: unknown) => toast.error(errorText(e)));
+}
+
+/** The address of a database: under its project when it has one. */
+export function databaseUrl(workspaceId: string, id: string, projectId?: string) {
+  return `/w/${workspaceId}${projectId ? `/p/${projectId}` : ''}/databases/${id}`;
+}

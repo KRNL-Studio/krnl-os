@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { DocumentLinks, RevisionHistory, type DocDetails } from '@/knowledge/DocumentDetails';
 import type { OutlineItem } from './DocEditor';
+import { Hint } from '@/components/Hint';
 
 export type RailTab = 'outline' | 'backlinks' | 'activity' | 'revisions';
 
@@ -97,15 +98,17 @@ export function DocContextRail({
           ))}
         </TabsList>
         {onClose && (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Close panel"
-            onClick={onClose}
-            className="shrink-0 max-sm:size-11"
-          >
-            <X />
-          </Button>
+          <Hint label="Close panel">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Close panel"
+              onClick={onClose}
+              className="shrink-0 max-sm:size-11"
+            >
+              <X />
+            </Button>
+          </Hint>
         )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">

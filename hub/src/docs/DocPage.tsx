@@ -67,6 +67,7 @@ import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
 import { composing } from '@/lib/keys';
 import { PanelBoundary } from '@/shell/PanelBoundary';
+import { Hint } from '@/components/Hint';
 
 const Editor = lazy(() => import('./DocEditor').then((m) => ({ default: m.DocEditor })));
 
@@ -417,21 +418,25 @@ function DocumentPage() {
           <PanelRight />
           <span className="max-sm:sr-only">Panel</span>
         </Button>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label="Page settings"
-          onClick={() => setSettingsOpen(true)}
-          className="max-sm:size-11"
-        >
-          <Settings2 />
-        </Button>
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={<Button variant="ghost" size="icon-sm" aria-label="Doc actions" className="max-sm:size-11" />}
+        <Hint label="Page settings">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Page settings"
+            onClick={() => setSettingsOpen(true)}
+            className="max-sm:size-11"
           >
-            <MoreHorizontal />
-          </DropdownMenuTrigger>
+            <Settings2 />
+          </Button>
+        </Hint>
+        <DropdownMenu>
+          <Hint label="Doc actions">
+            <DropdownMenuTrigger
+              render={<Button variant="ghost" size="icon-sm" aria-label="Doc actions" className="max-sm:size-11" />}
+            >
+              <MoreHorizontal />
+            </DropdownMenuTrigger>
+          </Hint>
           <DropdownMenuContent align="end" className="min-w-52">
             <DropdownMenuGroup>
               <DropdownMenuLabel>Font</DropdownMenuLabel>
