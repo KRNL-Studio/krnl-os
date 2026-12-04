@@ -280,7 +280,7 @@ function SidebarTrigger({
       {...props}
     >
       <PanelLeftIcon data-mobile-hide />
-      <MenuIcon data-mobile-only className="hidden" />
+      <MenuIcon data-mobile-only className="hidden size-5" />
       <span className="sr-only">Toggle Sidebar</span>
     </Button>
   )

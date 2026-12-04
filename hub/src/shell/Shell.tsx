@@ -17,13 +17,10 @@ import {
   KeyRound,
   Link2,
   LogOut,
-  Monitor,
-  Moon,
   Plus,
   Search,
   Settings as SettingsIcon,
   SquarePen,
-  Sun,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -91,6 +88,7 @@ import { useLocality } from './locality';
 import { useTitleBar, useWindowGround } from './desktopWindow';
 import { LostPage, notFoundLine } from './NotFound';
 import { OfflineBar } from './OfflineBar';
+import { routeTrail } from './routeTrail';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
 
@@ -137,6 +135,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   const navigate = useNavigate();
   const workspaceId = data.workspace._id;
   const local = useLocality() === 'local';
+  const { pathname } = useLocation();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newProject, setNewProject] = useState(false);
   const [invite, setInvite] = useState(false);
@@ -193,6 +192,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
             <PanelBoundary
               label="page"
               header={<RouteHeader />}
+              notFoundParent={routeTrail(pathname, data)}
               notFoundBack={{ label: 'Go to Inbox', href: `/w/${workspaceId}/inbox` }}
             >
               <Suspense fallback={<PageLoading />}>
@@ -396,7 +396,7 @@ function ProjectItem({
           className={cn('pr-8', drop.over && 'bg-fill-selected ring-1 ring-border-strong')}
           render={<NavLink to={root} end onPointerEnter={() => prefetchRoute(root)} onFocus={() => prefetchRoute(root)} />}
         >
-          <span className="grid size-4 shrink-0 place-items-center" aria-hidden>
+          <span className="grid size-4 shrink-0 place-items-center max-md:size-5" aria-hidden>
             <CrumbMark colour={project.color} />
           </span>
           <span className="truncate">{project.name}</span>
@@ -405,11 +405,11 @@ function ProjectItem({
           <CollapsibleTrigger
             aria-label={`${open ? 'Hide' : 'Show'} ${project.name} pages`}
             className={cn(
-              'absolute top-1/2 right-0.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-faint-foreground transition-opacity hover:bg-fill-hover hover:text-foreground hover:duration-0 max-md:size-11',
+              'group/chevron absolute top-1/2 right-0.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-faint-foreground transition-opacity hover:bg-fill-hover hover:text-foreground hover:duration-0 max-md:size-11',
               'opacity-0 group-hover/project:opacity-100 focus-visible:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100',
             )}
           >
-            <ChevronRight className="size-3.5 transition-transform duration-(--dur-base) group-data-[panel-open]/collapsible:rotate-90" aria-hidden />
+            <ChevronRight className="size-3.5 transition-transform duration-(--dur-base) group-data-[panel-open]/chevron:rotate-90" aria-hidden />
           </CollapsibleTrigger>
         )}
       </div>
@@ -565,13 +565,13 @@ function UserRow({ data }: { data: WorkspaceData }) {
             <DropdownMenuLabel>Theme</DropdownMenuLabel>
             <DropdownMenuRadioGroup value={theme ?? 'system'} onValueChange={(v) => setTheme(String(v))}>
               <DropdownMenuRadioItem value="system">
-                <Monitor aria-hidden /> System
+                System
               </DropdownMenuRadioItem>
               <DropdownMenuRadioItem value="light">
-                <Sun aria-hidden /> Light
+                Light
               </DropdownMenuRadioItem>
               <DropdownMenuRadioItem value="dark">
-                <Moon aria-hidden /> Dark
+                Dark
               </DropdownMenuRadioItem>
             </DropdownMenuRadioGroup>
           </DropdownMenuGroup>

@@ -101,6 +101,15 @@ describe('the sidebar', () => {
     expect([...host.querySelectorAll('[data-slot="sidebar-menu-button"]')].map((a) => a.textContent)).toContain('Chat');
   });
 
+  test("the open project's chevron turns with its own open state", async () => {
+    await sidebar('hosted');
+    const trigger = host.querySelector<HTMLElement>('[data-slot="sidebar-project"] [aria-label$="pages"]')!;
+    // The page is in the project, so its links are open, and the trigger says so to its own icon.
+    expect(trigger.hasAttribute('data-panel-open')).toBe(true);
+    expect(trigger.className).toContain('group/chevron');
+    expect(trigger.querySelector('svg')?.getAttribute('class')).toContain('group-data-[panel-open]/chevron:rotate-90');
+  });
+
   test('the project mark is never orange: a stored amber shows mapped', async () => {
     await sidebar('hosted');
     const mark = host.querySelector<HTMLElement>('[data-slot="sidebar-project"] [data-slot="project-mark"]')!;
@@ -241,7 +250,7 @@ describe('not found and the error panel', () => {
         ),
       );
     await at(new Error('ArgumentValidationError: Value does not match validator. Path: .issueId'));
-    expect(host.textContent).toContain('This page does not exist');
+    expect(host.textContent).toContain('This page does not exist or was deleted');
     expect(host.textContent).not.toContain('ArgumentValidationError');
 
     await act(() => root.unmount());

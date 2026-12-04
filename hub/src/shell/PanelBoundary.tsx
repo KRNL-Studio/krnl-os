@@ -98,7 +98,8 @@ class Boundary extends Component<Props, State> {
     if (error === null) return this.props.children;
     if (isMissingRecord(error)) {
       if (this.props.notFoundBack)
-        return <NotFound kind="route" parent={this.props.notFoundParent} back={this.props.notFoundBack} />;
+        // A record that is not there, or an id with no record's shape: the record line, under the page's own trail.
+        return <NotFound kind="record" parent={this.props.notFoundParent} back={this.props.notFoundBack} />;
       if (this.props.home) return <LostPage line={notFoundLine('route')} />;
     }
     const chunk = isChunkError(error);

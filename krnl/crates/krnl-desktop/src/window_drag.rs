@@ -22,6 +22,8 @@ pub const PERMISSIONS: [&str; 4] = [
 
 /// Where the traffic lights sit, from the window's top left in points: their centre lands on y = 30, the middle of
 /// the 44 px page header under the panel's 8 px inset, and of the sidebar's 52 px title row.
+// Only a Mac window has traffic lights; elsewhere the constant is read by the tests alone.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const TRAFFIC_LIGHTS: (f64, f64) = (18.0, 23.0);
 
 /// The system the window runs on, as the page reads it from `__KRNL_LOCAL__.platform`.
