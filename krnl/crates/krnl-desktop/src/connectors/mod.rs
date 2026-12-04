@@ -301,7 +301,7 @@ impl Host {
             }
         }
         let find = self.find_node.clone();
-        // A few `--version` runs: off the async threads.
+        // A few runs of Node to ask its version: off the async threads.
         let found = tokio::task::spawn_blocking(move || find()).await.unwrap_or(node::Found::Missing);
         *self.node.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), found.clone()));
         found
@@ -564,11 +564,18 @@ impl Host {
                 next.connectors.remove(&connector);
                 // With nothing left, the sidecar's workspace key goes too. The master key stays, so
                 // the vault on disk can still be opened if a connector is set up again.
-                let release = if next.connectors.is_empty() { next.workspace.take().map(|w| w.key_id) } else { None };
+                let gone = if next.connectors.is_empty() { next.workspace.take() } else { None };
                 self.save(&next).await?;
                 *record = next.clone();
                 self.apply(&next).await;
-                Ok(HostReply { value: self.status(&next, false).await, release })
+                // A sidecar still running copies the keys it was given into its vault, and drops the
+                // removed connector's at its restart (packages/connectors host.ts). With nothing left it
+                // does not start again, so its vault, holding the old keys, is deleted here once it stops.
+                if let Some(w) = &gone {
+                    self.supervisor.stop(Duration::from_secs(8)).await;
+                    self.forget_vault(&w.id);
+                }
+                Ok(HostReply { value: self.status(&next, false).await, release: gone.map(|w| w.key_id) })
             }
             HostRequest::Sync { connector } => {
                 let State::Running { admin, .. } = self.supervisor.state() else {
@@ -594,6 +601,22 @@ impl Host {
                 let mut slot = self.record.lock().await;
                 let record = self.loaded(&mut slot).await?.clone();
                 Ok(self.status(&record, false).await.into())
+            }
+        }
+    }
+
+    /// Deletes the sidecar's vault for `workspace_id` (`<data>/connectors/<id>/vault.json`).
+    fn forget_vault(&self, workspace_id: &str) {
+        // An id from the core is plain letters and digits; anything else is not a folder of ours.
+        if workspace_id.is_empty() || !workspace_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return;
+        }
+        let vault = self.data_dir.join("connectors").join(workspace_id).join("vault.json");
+        match std::fs::remove_file(&vault) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(target: "krnl::connectors", "the connectors' vault was not deleted ({})", e.kind())
             }
         }
     }

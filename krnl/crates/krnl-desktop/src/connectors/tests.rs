@@ -175,6 +175,34 @@ async fn without_node_nothing_runs_and_the_page_is_told() {
     assert_eq!(refused.code, "connectors_not_running");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_last_connector_deletes_its_keys_everywhere() {
+    let dir = Scratch::new("connectors-remove");
+    let keychain = Arc::new(Memory::default());
+    let h = host(keychain.clone(), dir.path(), node::Found::Missing, None);
+    save(&h, setup("github", github(), &[("pat", PAT)], true)).await.unwrap();
+    save(&h, setup("stripe", json!({}), &[("api_key", STRIPE)], false)).await.unwrap();
+    // The sidecar's encrypted copy, as a run of it leaves it.
+    let vault = dir.path().join("krnl.db.connectors/connectors/ws_1/vault.json");
+    std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+    std::fs::write(&vault, "{}").unwrap();
+
+    // One left: its keys stay, and the sidecar drops the other's at its next start (host.ts).
+    let reply = h.handle(HostRequest::Remove { connector: "stripe".into() }).await.unwrap();
+    assert_eq!(reply.release, None);
+    assert!(keychain.record()["connectors"].get("stripe").is_none());
+    assert!(vault.is_file());
+
+    // None left: the workspace key is given back to be revoked, and the vault goes.
+    let reply = h.handle(HostRequest::Remove { connector: "github".into() }).await.unwrap();
+    assert_eq!(reply.release.as_deref(), Some("key_1"));
+    let record = keychain.record();
+    assert_eq!(record["connectors"], json!({}));
+    assert!(record["workspace"].is_null());
+    assert!(!record.to_string().contains(PAT) && !record.to_string().contains(STRIPE));
+    assert!(!vault.exists());
+}
+
 /// A stand-in for the sidecar's admin API on loopback: status, and Sync now with its token.
 #[cfg(unix)]
 async fn stub_admin(token: String, synced: Arc<AtomicBool>) -> u16 {
