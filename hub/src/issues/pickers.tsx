@@ -20,21 +20,24 @@ import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, typ
 import { rowAction } from '@/lib/labels';
 import { Button } from '@/components/ui/button';
 
-const trigger = 'inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted';
+/** A ghost trigger (spec 3.8): 28 px, text-1 value, the hover and open fills. Compact is a 24 px square for a row. */
+const trigger =
+  'inline-flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-sm text-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 disabled:pointer-events-none aria-expanded:bg-fill-selected';
+const compactTrigger = 'size-6 justify-center gap-0 px-0';
 
 /** `row` names the issue when the picker repeats down a list: "Status: Todo. Change status: LAU-1 Write the checklist". */
 export function StatusPicker({ value, onChange, disabled, compact, row }: { value: Status; onChange: (s: Status) => void; disabled?: boolean; compact?: boolean; row?: string }) {
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger disabled={disabled} className={trigger} aria-label={rowAction(`Status: ${STATUS[value].label}. Change status`, row)}>
+      <DropdownMenuTrigger disabled={disabled} className={cn(trigger, compact && compactTrigger)} aria-label={rowAction(`Status: ${STATUS[value].label}. Change status`, row)}>
         <StatusIcon status={value} />
         {!compact && <span>{STATUS[value].label}</span>}
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-44">
+      <DropdownMenuContent align="start" width="sm">
         {STATUSES.map((s) => (
           <DropdownMenuItem key={s} onClick={() => onChange(s)}>
             <StatusIcon status={s} /> {STATUS[s].label}
-            {s === value && <Check className="ml-auto" />}
+            {s === value && <Check className="ml-auto size-3.5" />}
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>
@@ -46,15 +49,15 @@ export function PriorityPicker({ value, onChange, disabled, compact, row }: { va
   const level = priorityOf(value);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger disabled={disabled} className={trigger} aria-label={rowAction(`Priority: ${PRIORITIES[level].label}. Change priority`, row)}>
+      <DropdownMenuTrigger disabled={disabled} className={cn(trigger, compact && compactTrigger)} aria-label={rowAction(`Priority: ${PRIORITIES[level].label}. Change priority`, row)}>
         <PriorityIcon priority={level} />
         {!compact && <span>{PRIORITIES[level].label}</span>}
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-44">
+      <DropdownMenuContent align="start" width="sm">
         {PRIORITIES.map((p) => (
           <DropdownMenuItem key={p.value} onClick={() => onChange(p.value)}>
             <PriorityIcon priority={p.value} /> {p.label}
-            {p.value === level && <Check className="ml-auto" />}
+            {p.value === level && <Check className="ml-auto size-3.5" />}
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>
@@ -114,23 +117,23 @@ export function AssigneePicker({
             {label}
           </DropdownMenuTrigger>
         ) : (
-          <DropdownMenuTrigger disabled={disabled} className={cn(trigger, 'max-w-48')} aria-label={rowAction(value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone', row)}>
-            {value ? <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size={20} /> : <UserRound className="size-4 text-muted-foreground" />}
+          <DropdownMenuTrigger disabled={disabled} className={cn(trigger, 'max-w-48', compact && compactTrigger)} aria-label={rowAction(value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone', row)}>
+            {value ? <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size="sm" /> : <UserRound className="size-4 text-faint-foreground" />}
             {!compact && <span className={cn('truncate', !value && 'text-muted-foreground')}>{value?.name ?? 'Unassigned'}</span>}
           </DropdownMenuTrigger>
         )}
-        <DropdownMenuContent align="start" className="max-h-80 w-56 overflow-y-auto">
+        <DropdownMenuContent align="start" width="md" className="max-h-80">
           <DropdownMenuItem onClick={() => onChange(null)}>
-            <UserRound className="text-muted-foreground" /> Unassigned
-            {!value && !label && <Check className="ml-auto" />}
+            <UserRound /> Unassigned
+            {!value && !label && <Check className="ml-auto size-3.5" />}
           </DropdownMenuItem>
-          {projectId && open && allowed === undefined && <p className="px-2 py-1.5 text-xs text-muted-foreground">Checking who can see it…</p>}
+          {projectId && open && allowed === undefined && <p className="flex h-7 items-center px-2 text-xs text-subtle-foreground">Checking who can see it…</p>}
           {people.map((p) => (
             <DropdownMenuItem key={p.id} onClick={() => pick(p)}>
-              <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={20} />
+              <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size="sm" />
               <span className="truncate">{p.name}</span>
-              {p.kind === 'agent' && <span className="text-xs text-muted-foreground">agent</span>}
-              {value?._id === p.id && <Check className="ml-auto" />}
+              {p.kind === 'agent' && <span className="text-xs text-subtle-foreground">agent</span>}
+              {value?._id === p.id && <Check className="ml-auto size-3.5" />}
             </DropdownMenuItem>
           ))}
         </DropdownMenuContent>

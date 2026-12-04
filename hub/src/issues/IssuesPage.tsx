@@ -1,53 +1,78 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
-import { ChevronRight, Columns3, List, Plus, Search } from 'lucide-react';
+import { Columns3, List as ListIcon, ListChecks, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
-import { Kbd } from '@/components/ui/kbd';
-import { OptionSelect } from '@/components/OptionSelect';
+import { Hint } from '@/components/Hint';
+import { List, ListGroup, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton, Skeleton } from '@/components/ui/skeleton';
+import { Empty } from '@/components/ui/empty';
+import { Toolbar } from '@/components/ui/toolbar';
 import { SelectCheck } from '@/components/SelectionBar';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { AgentGlyph } from '@/components/texture/AgentGlyph';
+import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
+import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { errorText } from '@/lib/errors';
+import { copyText } from '@/lib/clipboard';
+import { mayDeleteForever } from '@/lib/deleteForever';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { DueLabel, PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
+import { useListKeys } from '@/lib/useKeys';
+import { modalOpen, pageKey } from '@/lib/keys';
+import { DueLabel, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { NewIssueDialog } from './NewIssue';
 import { FolderChip } from '@/folders/FolderUI';
-import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
-import { modalOpen, onControl, pageKey } from '@/lib/keys';
+import { DRAG_TYPE, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
 import { WorkQueue } from './WorkQueue';
 import { IssueBulkBar } from './IssueBulkBar';
 import { BulkJobBar, useBulkJob } from './useBulkJob';
 import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { useChecked } from '@/lib/selection';
-import { FilterBar, FilterSheet } from './IssueFilters';
+import { IssueChips, IssueDisplay, useIssueFields } from './IssueFilters';
+import { activeFilters, viewOf } from './filterModel';
 import { useIssueView } from './useIssueView';
-import { ReviewChip } from './IssueReviews';
-import { ProgressChip } from './IssueFamily';
+import { reviewSummary } from './IssueReviews';
+import { checklistProgress } from './IssueFamily';
+import { issueMenu, shortAge } from './rowMenu';
+import { branchName } from '../../shared/branchName';
 import { PIN_LABEL } from '../../convex/lib/devmode';
 import { filterCount, matchesFilter, sortRows, staleSince, type IssueView } from '../../shared/issueView';
 
-type Row = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
-type Columns = NonNullable<FunctionReturnType<typeof api.issues.list>>['columns'];
+type Data = NonNullable<FunctionReturnType<typeof api.issues.list>>;
+type Row = Data['rows'][number];
+type Columns = Data['columns'];
 /** Closed issues fetched per column at first, and added each time the reader asks for more. */
 const CLOSED_PAGE = 200;
 type View = 'list' | 'board' | 'queue';
 
 const VIEW_KEY = 'atlas.issues.view';
 function savedView(): View {
-  try { return (localStorage.getItem(VIEW_KEY) as View) || 'list'; } catch { return 'list'; }
+  try {
+    const v = localStorage.getItem(VIEW_KEY);
+    return v === 'board' || v === 'queue' ? v : 'list';
+  } catch {
+    return 'list';
+  }
+}
+const SHOW_CLOSED_KEY = 'atlas.issues.showClosed';
+function savedShowClosed(): boolean {
+  try {
+    return localStorage.getItem(SHOW_CLOSED_KEY) === '1';
+  } catch {
+    return false;
+  }
 }
 
 /** The last answer while the next one loads, so changing a filter does not blank the list. */
@@ -59,15 +84,34 @@ function useKept<T>(value: T | undefined, key: string): T | undefined {
 
 const CLOSED_STATUSES: readonly Status[] = ['done', 'canceled'];
 
-/** A project's issues, as a list or a board. Keyboard: c new, / search, j k move, Enter open. */
+/** Lead cells of a desktop row: priority, key, status, and the agent glyph's room (spec 7, Project issues). */
+const LEAD = ['24px', '56px', '24px'];
+const LEAD_LIVE = [...LEAD, '14px'];
+const TRAIL = ['20px', '64px'];
+
+/** An agent is at work on it now: a queued attempt running, or a run that claimed it while it is in progress. */
+export function isLive(row: Pick<Row, 'issue' | 'assignee'>): boolean {
+  const { issue } = row;
+  if (issue.workQueue?.state === 'working') return true;
+  return !!issue.claim?.runId && issue.status === 'in_progress' && row.assignee?.kind === 'agent';
+}
+
+const VIEWS = [
+  { value: 'list' as const, label: 'List', icon: ListIcon },
+  { value: 'board' as const, label: 'Board', icon: Columns3 },
+  { value: 'queue' as const, label: 'Work queue', icon: ListChecks },
+];
+
+/** A project's issues, as a list, a board or the work queue. Keys: C new, / filter, J K move, Enter open, X select. */
 export function IssuesPage() {
   const { projectId } = useParams();
   const mobile = useIsMobile();
   const w = useWorkspace();
   const projectName = w.projects.find((p) => p.project._id === projectId)?.project.name;
   const [closedLimit, setClosedLimit] = useState(CLOSED_PAGE);
-  const { filters, text, setText, set, replace, clearFilters } = useIssueView();
+  const { filters, set, replace, clearFilters } = useIssueView();
   const [view, setView] = useState<View>(savedView);
+  const [showClosed, setShowClosed] = useState(savedShowClosed);
   // Label, priority and status narrow what the server reads, so Done and Canceled, which load only
   // their latest issues, are searched in full. The other filters apply to the issues loaded.
   const narrowed = filters.labels.length > 0 || filters.priorities.length > 0 || filters.statuses.length > 0;
@@ -76,22 +120,34 @@ export function IssuesPage() {
   const data = useKept(fresh, projectId ?? '');
   const tree = useFolders(projectId);
   const [creating, setCreating] = useState<Status | null>(null);
-  const [cursor, setCursor] = useState(0);
-  // Done and Canceled start folded, unless the status filter asks for them. A group the reader folds or opens stays so.
+  // The keyboard's row. None until J, K or a row takes focus, so nothing looks chosen on arrival.
+  const [cursor, setCursor] = useState<number | null>(null);
+  // A group the reader folds or opens stays so; otherwise Done and Canceled start folded unless asked for.
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
-  const search = useRef<HTMLInputElement>(null);
+  const [deleting, setDeleting] = useState<Id<'issues'> | null>(null);
   const navigate = useNavigate();
   const { checked, toggle, all: checkAll, clear: clearChecked } = useChecked();
   const bulk = useBulkJob();
-  // A phone row opens its issue when tapped, so ticking rows there is a mode of its own.
-  const [selecting, setSelecting] = useState(false);
   const base = `/w/${w.workspace._id}/p/${projectId}/issues`;
+  const fields = useIssueFields({ tree, labels: data?.labels ?? [], selectedLabels: filters.labels });
+  const active = useMemo(() => activeFilters(filters), [filters]);
+
   const change = (patch: Partial<IssueView>) => {
-    setCursor(0);
+    setCursor(null);
     set(patch);
   };
+  const replaceView = (next: IssueView) => {
+    setCursor(null);
+    replace(next);
+  };
 
-  // The Stale filter asks how long each issue has waited, so the list keeps a clock.
+  // A folder filter that names a folder no longer there falls back to every folder.
+  useEffect(() => {
+    if (!tree.folders.length || filters.folder === 'all' || filters.folder === 'none') return;
+    if (!tree.byId.has(filters.folder as Id<'folders'>)) set({ folder: 'all' });
+  }, [tree, filters.folder, set]);
+
+  // The Stale filter and the updated column ask how long each issue has waited, so the list keeps a clock.
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 60_000);
@@ -115,138 +171,175 @@ export function IssuesPage() {
   // The list is ordered by the sort inside each status. The board keeps its own order, which dragging sets.
   const listRows = useMemo(() => sortRows(rows, filters.sort), [rows, filters.sort]);
   const folded = useMemo(
-    () => Object.fromEntries(STATUSES.map((s) => [s, toggled[s] ?? (CLOSED_STATUSES.includes(s) && !filters.statuses.includes(s))])) as Record<Status, boolean>,
-    [toggled, filters.statuses],
+    () =>
+      Object.fromEntries(
+        STATUSES.map((s) => [s, toggled[s] ?? (CLOSED_STATUSES.includes(s) && !showClosed && !filters.statuses.includes(s))]),
+      ) as Record<Status, boolean>,
+    [toggled, filters.statuses, showClosed],
   );
   // The rows on screen, in the order they are drawn: by status, then as sorted. J and K walk this.
   const shown = useMemo(() => STATUSES.flatMap((s) => (folded[s] ? [] : listRows.filter((r) => r.issue.status === s))), [listRows, folded]);
-  const at = Math.max(0, Math.min(cursor, shown.length - 1));
+  const at = cursor === null || !shown.length ? null : Math.max(0, Math.min(cursor, shown.length - 1));
   // Ticked issues still in the list: one filtered out, or gone, is not acted on (KOB-52).
   const checkedRows = rows.filter((r) => checked.has(r.issue._id));
   const shownIds = useMemo(() => shown.map((r) => r.issue._id), [shown]);
   const boardIds = STATUSES.flatMap((s) => rows.filter((r) => r.issue.status === s)).map((r) => r.issue._id);
-  const stopSelecting = useCallback(() => {
-    clearChecked();
-    setSelecting(false);
-  }, [clearChecked]);
 
   useEffect(() => {
-    try { localStorage.setItem(VIEW_KEY, view); } catch { /* ignore */ }
+    try {
+      localStorage.setItem(VIEW_KEY, view);
+    } catch {
+      /* ignore */
+    }
   }, [view]);
+  const onShowClosed = (v: boolean) => {
+    setShowClosed(v);
+    setToggled((t) => ({ ...t, done: !v, canceled: !v }));
+    try {
+      localStorage.setItem(SHOW_CLOSED_KEY, v ? '1' : '0');
+    } catch {
+      /* ignore */
+    }
+  };
 
+  const canEdit = !!data?.canEdit;
+  const listKeys = view === 'list' && shown.length > 0;
+  useListKeys(
+    {
+      down: () => setCursor(at === null ? 0 : Math.min(shown.length - 1, at + 1)),
+      up: () => setCursor(at === null ? 0 : Math.max(0, at - 1)),
+      open: () => {
+        if (at !== null && shown[at]) void navigate(`${base}/${shown[at].issue._id}`);
+      },
+      select: () => canEdit && at !== null && toggle(shownIds, at, false),
+    },
+    listKeys,
+  );
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!pageKey(e) || modalOpen()) return;
-      // A focused button, link or tab keeps Enter and the arrow keys for itself.
-      const control = onControl(e.target);
-      const key = e.key.length === 1 && !e.shiftKey ? e.key.toLowerCase() : e.key;
-      if (key === 'c' && data?.canEdit) { e.preventDefault(); setCreating('todo'); }
-      else if (e.key === '/' && view !== 'queue') { e.preventDefault(); search.current?.focus(); }
-      else if (view === 'list' && (key === 'j' || (e.key === 'ArrowDown' && !control))) { e.preventDefault(); setCursor(Math.min(shown.length - 1, at + 1)); }
-      else if (view === 'list' && (key === 'k' || (e.key === 'ArrowUp' && !control))) { e.preventDefault(); setCursor(Math.max(0, at - 1)); }
-      else if (view === 'list' && e.key === 'Enter' && !control && shown[at]) { e.preventDefault(); navigate(`${base}/${shown[at].issue._id}`); }
-      else if (view === 'list' && key === 'x' && data?.canEdit && shown[at]) { e.preventDefault(); toggle(shownIds, at, false); }
-      else if (e.key === 'Escape' && checked.size) { e.preventDefault(); stopSelecting(); }
+      if (!pageKey(e) || modalOpen() || e.shiftKey || e.key.toLowerCase() !== 'c' || !canEdit) return;
+      e.preventDefault();
+      setCreating('todo');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [data?.canEdit, view, shown, at, navigate, base, checked.size, toggle, shownIds, stopSelecting]);
+  }, [canEdit]);
 
-  const open = rows.filter((r) => r.issue.status !== 'done' && r.issue.status !== 'canceled').length;
   const more = () => setClosedLimit((n) => n + CLOSED_PAGE);
   const filtering = filterCount(filters) > 0;
-  const bar = { projectId: projectId as Id<'projects'>, filters, set: change, replace: (next: IssueView) => { setCursor(0); replace(next); }, clearFilters: () => { setCursor(0); clearFilters(); }, labels: data?.labels ?? [], tree, sortable: view === 'list' };
+  const loading = useSkeletonDelay(data === undefined);
+
+  const update = useUpdateIssue();
+  const act = useCallback(
+    (issueId: Id<'issues'>, patch: Omit<Parameters<typeof update>[0], 'issueId'>) =>
+      void update({ issueId, ...patch }).catch((e) => toast.error(errorText(e))),
+    [update],
+  );
+  const menuFor = (r: Row) =>
+    issueMenu(r.issue, {
+      setStatus: canEdit ? (status) => act(r.issue._id, { status }) : undefined,
+      setPriority: canEdit ? (priority) => act(r.issue._id, { priority }) : undefined,
+      assignMe: canEdit && w.me.kind === 'human' && r.issue.assigneeId !== w.me._id ? () => act(r.issue._id, { assigneeId: w.me._id }) : undefined,
+      unassign: canEdit && r.issue.assigneeId ? () => act(r.issue._id, { assigneeId: null }) : undefined,
+      copyLink: () => void copyText(`${window.location.origin}${base}/${r.issue._id}`).then((ok) => ok && toast.success('Link copied')),
+      copyBranch: () => void copyText(branchName(r.key, r.issue.title)).then((ok) => ok && toast.success('Branch name copied')),
+      remove: mayDeleteForever(w, r.issue.creatorId) ? () => setDeleting(r.issue._id) : undefined,
+    });
 
   const notices = projectName && (
     <PanelBoundary label="GitHub banner">
       <MergeBanner projectId={projectId as Id<'projects'>} projectName={projectName} />
     </PanelBoundary>
   );
-  // On a phone the notices scroll away at the top of the list or the queue, so they never hold half the screen. A
-  // board's columns scroll each on their own, so there they stay above it.
-  const listing = !!data && view === 'list' && data.rows.length > 0 && !(!rows.length && filtering);
-  const noticesInside = mobile && (listing || (!!data && view === 'queue'));
+
+  const board = view === 'board';
+  const selecting = canEdit && view !== 'queue' && checkedRows.length > 0;
+  const working = !!(bulk.job || bulk.starting);
 
   return (
-    <div className="flex h-(--shell-h) flex-col">
-      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Issues' }]}>
-        {data?.canEdit && (
-          <Button size="sm" aria-haspopup="dialog" onClick={() => setCreating('todo')}>
-            <Plus /> <span className="max-md:sr-only">New issue</span> <Kbd className="ml-1 hidden sm:inline-flex">C</Kbd>
-          </Button>
-        )}
-      </PageHeader>
-      {!noticesInside && notices}
-      <div className="issue-filters flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
-        {view !== 'queue' && <>
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-          <Input ref={search} value={text} onChange={(e) => { setCursor(0); setText(e.target.value); }} placeholder={mobile ? 'Filter…' : 'Filter issues…'} aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setText(''), e.currentTarget.blur())} />
-        </div>
-        {mobile ? <FilterSheet {...bar} shown={rows.length} /> : <FilterBar {...bar} />}
-        <span className="text-base text-muted-foreground">{open} open</span>
-        {/* Issues agents file wait in Triage, left out until asked for (KOB-126). */}
-        {!!data?.triage && !filters.statuses.includes('triage') && (
-          <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => change({ statuses: ['triage'] })}>
-            <StatusIcon status="triage" /> {data.triage} waiting for triage
-          </Button>
-        )}
-        {data?.truncated && <span className="text-xs text-muted-foreground">Open columns show their first 1,000 issues.</span>}
-        </>}
-        {mobile && view === 'list' && data?.canEdit && (
-          <Button variant="outline" size="sm" aria-pressed={selecting} onClick={() => (selecting ? stopSelecting() : setSelecting(true))}>
-            {selecting ? 'Done' : 'Select'}
-          </Button>
-        )}
-        {mobile && <OptionSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }, { value: 'queue', label: 'Work queue' }]} />}
-        <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
-          <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
-            <List /> List
-          </Button>
-          <Button variant="ghost" size="xs" className={cn(view === 'board' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'board'} onClick={() => setView('board')}>
-            <Columns3 /> Board
-          </Button>
-          <Button variant="ghost" size="xs" className={cn(view === 'queue' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'queue'} onClick={() => setView('queue')}>Work queue</Button>
-        </div>
-      </div>
+    <div className={cn('flex flex-col', board ? 'h-(--shell-h)' : 'min-h-(--shell-h)')}>
+      <PageHeader
+        trail={[homeCrumb(w, projectId), { label: 'Issues' }]}
+        actions={
+          <Toolbar
+            filter={view !== 'queue' ? { fields, value: active, onChange: (next) => replaceView(viewOf(next, filters)) } : undefined}
+            display={
+              view !== 'queue' ? (
+                <IssueDisplay
+                  projectId={projectId as Id<'projects'>}
+                  view={filters}
+                  set={change}
+                  replace={replaceView}
+                  sortable={view === 'list'}
+                  showClosed={showClosed}
+                  onShowClosed={onShowClosed}
+                />
+              ) : undefined
+            }
+            view={{ 'value': view, 'onValueChange': setView, 'items': VIEWS, 'iconOnly': true, 'aria-label': 'View' }}
+            action={canEdit ? { label: 'New issue', icon: Plus, shortcut: 'issue.new', onClick: () => setCreating('todo') } : undefined}
+          />
+        }
+        chips={view !== 'queue' && active.length ? <IssueChips fields={fields} value={active} onChange={(next) => replaceView(viewOf(next, filters))} /> : undefined}
+      />
+      {notices}
 
-      <div className="relative flex min-h-0 flex-1 flex-col">
-      {data === undefined ? (
-        <p className="p-6 text-base text-muted-foreground">Loading…</p>
-      ) : data === null ? (
-        <Empty title="You cannot see issues here" />
-      ) : view === 'queue' ? (
-        <WorkQueue projectId={projectId as Id<'projects'>} issues={data.rows} canEdit={data.canEdit} base={base} top={noticesInside && notices} />
-      ) : !rows.length && filtering ? (
-        <Empty title="No issues match" action={{ label: 'Clear filters', onClick: bar.clearFilters }}>
-          Nothing in this project fits the filters you have chosen.
-        </Empty>
-      ) : !data.rows.length ? (
-        <Empty
-          title="No issues yet"
-          action={data.canEdit && { label: <><Plus /> Create the first one</>, 'aria-haspopup': 'dialog', onClick: () => setCreating('todo') }}
-        >
-          Issues are the work: give each one an owner, a person or an agent.
-        </Empty>
-      ) : view === 'list' ? (
-        <ListView top={noticesInside && notices} rows={listRows} canEdit={data.canEdit} reviewRounds={data.reviewRounds} base={base} cursor={at} setCursor={setCursor} folded={folded} onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} sorted={!!filters.sort} busy={fresh === undefined} checked={checked} onCheck={(i, range) => toggle(shownIds, i, range)} selecting={selecting} />
-      ) : (
-        <BoardView rows={rows} canEdit={data.canEdit} reviewRounds={data.reviewRounds} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} busy={fresh === undefined} checked={checked} onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)} />
-      )}
-      {(bulk.job || bulk.starting) ? (
-        <BulkJobBar job={bulk.job} />
-      ) : data?.canEdit && view !== 'queue' && checkedRows.length > 0 && (
-        <IssueBulkBar
-          projectId={projectId as Id<'projects'>}
-          checked={checkedRows.map((r) => ({ id: r.issue._id, key: r.key, folderId: r.issue.folderId, assigneeId: r.issue.assigneeId }))}
-          labels={data.labels.map((l) => l.label)}
-          matching={view === 'list' ? shownIds.length : boardIds.length}
-          onSelectAll={() => checkAll(view === 'list' ? shownIds : boardIds)}
-          onJob={bulk.follow}
-          onClear={stopSelecting}
-        />
-      )}
+      <div className={cn('relative flex flex-1 flex-col', board && 'min-h-0')}>
+        {data === undefined ? (
+          loading && (board ? <BoardSkeleton /> : <ListSkeleton layout="full" group columns={mobile ? ['56px'] : LEAD} trailingColumns={mobile ? ['20px'] : TRAIL} rows={12} className="pt-2" />)
+        ) : data === null ? (
+          <Empty line="You cannot see issues here" />
+        ) : view === 'queue' ? (
+          <WorkQueue projectId={projectId as Id<'projects'>} issues={data.rows} canEdit={data.canEdit} base={base} />
+        ) : !rows.length && filtering ? (
+          <Empty line="No issues match" action={{ label: 'Clear filters', onClick: () => { setCursor(null); clearFilters(); } }} />
+        ) : !data.rows.length ? (
+          <Empty line="No issues yet" hint={data.canEdit && !mobile ? 'Press C to add one' : undefined} action={data.canEdit ? { label: 'New issue', icon: Plus, onClick: () => setCreating('todo') } : undefined} />
+        ) : view === 'list' ? (
+          <ListView
+            rows={listRows}
+            data={data}
+            tree={tree}
+            base={base}
+            now={now}
+            cursor={at}
+            setCursor={setCursor}
+            folded={folded}
+            onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))}
+            onAdd={setCreating}
+            onMore={more}
+            sorted={!!filters.sort}
+            busy={fresh === undefined}
+            checked={checked}
+            onCheck={(i, range) => toggle(shownIds, i, range)}
+            act={act}
+            menuFor={menuFor}
+            onTriage={() => change({ statuses: ['triage'] })}
+            showTriage={!!data.triage && !filters.statuses.includes('triage')}
+          />
+        ) : (
+          <BoardView rows={rows} data={data} tree={tree} base={base} onAdd={setCreating} onMore={more} busy={fresh === undefined} checked={checked} onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)} />
+        )}
       </div>
+      {(working || selecting) && (
+        <div className="selection-dock">
+          {working ? (
+            <BulkJobBar job={bulk.job} />
+          ) : (
+            data && (
+              <IssueBulkBar
+                projectId={projectId as Id<'projects'>}
+                checked={checkedRows.map((r) => ({ id: r.issue._id, key: r.key, folderId: r.issue.folderId, assigneeId: r.issue.assigneeId }))}
+                labels={data.labels.map((l) => l.label)}
+                matching={view === 'list' ? shownIds.length : boardIds.length}
+                onSelectAll={() => checkAll(view === 'list' ? shownIds : boardIds)}
+                onJob={bulk.follow}
+                onClear={clearChecked}
+              />
+            )
+          )}
+        </div>
+      )}
 
       <NewIssueDialog
         projectId={projectId as Id<'projects'>}
@@ -254,52 +347,72 @@ export function IssuesPage() {
         onOpenChange={(o) => !o && setCreating(null)}
         defaults={{ status: creating ?? 'todo', folderId: filters.folder !== 'all' && filters.folder !== 'none' ? (filters.folder as Id<'folders'>) : undefined }}
       />
+      {deleting && (
+        <DeleteForeverDialog
+          target={{ kind: 'issue', id: deleting }}
+          open={!!deleting}
+          onOpenChange={(o) => !o && setDeleting(null)}
+          onDeleted={() => setDeleting(null)}
+        />
+      )}
     </div>
   );
 }
 
-function useIssueActions() {
-  const update = useUpdateIssue();
-  return (issueId: Id<'issues'>, patch: Parameters<typeof update>[0] extends infer A ? Omit<A & object, 'issueId'> : never) =>
-    update({ issueId, ...patch }).catch((e) => toast.error(errorText(e)));
+type Act = (issueId: Id<'issues'>, patch: Omit<Parameters<ReturnType<typeof useUpdateIssue>>[0], 'issueId'>) => void;
+
+/** Labels a row shows: at most two outline badges, never the dev mode pin. */
+function rowLabels(labels: string[]) {
+  return labels.filter((l) => l !== PIN_LABEL).slice(0, 2);
+}
+
+/** What else a row says, inline after its title in text-3: the review round, sub-issues, the checklist, the folder. */
+function RowMeta({ row, rounds, tree }: { row: Row; rounds: number; tree: FolderTree }) {
+  const { issue } = row;
+  const list = checklistProgress(issue);
+  const kids = issue.children;
+  const parts: string[] = [];
+  if (issue.review) parts.push(reviewSummary(issue.review, rounds + (issue.extraRounds ?? 0)));
+  if (kids && kids.total > 0) parts.push(`${kids.done}/${kids.total} sub-issues`);
+  if (list) parts.push(`${list.done}/${list.total} done`);
+  const folder = issue.folderId && tree.byId.has(issue.folderId) ? tree.path(issue.folderId) : null;
+  if (folder) parts.push(folder);
+  return parts.length ? <span className={cn(issue.review?.blocking && 'text-danger-fg')}>{parts.join(' · ')}</span> : null;
 }
 
 function ListView({
-  top,
   rows,
-  canEdit,
-  reviewRounds,
+  data,
+  tree,
   base,
+  now,
   cursor,
   setCursor,
   folded,
   onToggle,
   onAdd,
-  tree,
-  columns,
   onMore,
   sorted,
   busy,
   checked,
   onCheck,
-  selecting,
+  act,
+  menuFor,
+  onTriage,
+  showTriage,
 }: {
-  /** Shown first in the list's own scroll, so it scrolls away with the rows. */
-  top?: ReactNode;
   rows: readonly Row[];
-  columns: Columns;
-  onMore: () => void;
-  canEdit: boolean;
-  /** How many review rounds the project allows. */
-  reviewRounds: number;
+  data: Data;
+  tree: FolderTree;
   base: string;
-  cursor: number;
+  now: number;
+  cursor: number | null;
   setCursor: (i: number) => void;
   /** Whether each status's group is folded away. */
   folded: Record<Status, boolean>;
   onToggle: (s: Status) => void;
   onAdd: (s: Status) => void;
-  tree: FolderTree;
+  onMore: () => void;
   /** The rows are in a chosen order, not the board's. */
   sorted: boolean;
   /** A newer answer is on its way. */
@@ -307,124 +420,145 @@ function ListView({
   /** The ticked issues, and ticking the row drawn at an index; with `range` (Shift), from the last one ticked. */
   checked: ReadonlySet<string>;
   onCheck: (index: number, range: boolean) => void;
-  /** Phone rows tick instead of opening. */
-  selecting: boolean;
+  act: Act;
+  menuFor: (r: Row) => ReturnType<typeof issueMenu>;
+  onTriage: () => void;
+  showTriage: boolean;
 }) {
-  const act = useIssueActions();
-  const navigate = useNavigate();
   const mobile = useIsMobile();
+  const { canEdit, columns } = data;
+  const list = useRef<HTMLDivElement>(null);
+  const live = rows.some(isLive);
+  const lead = mobile ? ['56px'] : live ? LEAD_LIVE : LEAD;
+  // A row that takes focus (a click, Tab, the list's own arrows) becomes the keyboard's row.
+  const onFocus = (e: FocusEvent<HTMLDivElement>) => {
+    const row = (e.target as Element).closest('[data-slot=list-row]');
+    if (!row || !list.current) return;
+    const at = [...list.current.querySelectorAll('[data-slot=list-row]')].indexOf(row);
+    if (at >= 0 && at !== cursor) setCursor(at);
+  };
   let index = -1;
   return (
-    <div className={cn('min-h-0 flex-1 overflow-y-auto transition-opacity', busy && 'opacity-60')} role="region" aria-label="Issues" aria-busy={busy} data-selecting={checked.size > 0 || undefined}>
-      {top}
-      {STATUSES.map((s) => {
-        const group = rows.filter((r) => r.issue.status === s);
-        if (!group.length) return null;
-        const isCollapsed = folded[s];
-        return (
-          <section key={s} aria-label={STATUS[s].label}>
-            {mobile ? (
-              <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted px-3">
-                <StatusIcon status={s} />
-                <h2 className="text-xs font-medium">{STATUS[s].label} <span className="ml-1 font-normal text-muted-foreground">{countOf(s, group.length, columns)}</span></h2>
-                {(s === 'done' || s === 'canceled') && <Button variant="ghost" size="sm" className="ml-auto" aria-expanded={!isCollapsed} onClick={() => onToggle(s)}>{isCollapsed ? 'Show' : 'Hide'}</Button>}
-              </div>
-            ) : (
-              <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted px-4">
-                <button
-                  type="button"
-                  className="flex items-center gap-2 text-sm font-medium"
-                  aria-expanded={!isCollapsed}
-                  onClick={() => onToggle(s)}
-                >
-                  <ChevronRight className={cn('size-4 transition-transform', !isCollapsed && 'rotate-90')} aria-hidden />
-                  <StatusIcon status={s} /> {STATUS[s].label}
-                  <span className="font-normal text-muted-foreground">{countOf(s, group.length, columns)}</span>
-                </button>
-                {canEdit && (
-                  <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
-                    <Plus />
-                  </Button>
-                )}
-              </div>
-            )}
-            {!isCollapsed &&
-              group.map((r) => {
-                index++;
-                const i = index;
-                const selected = i === cursor;
-                const meta = (
-                  <span className="phone-issue-meta">
-                    <PriorityIcon priority={r.issue.priority} />
-                    <span className="font-mono text-xs tabular-nums">{r.key}</span>
-                    <StatusIcon status={r.issue.status} />
-                    <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-36" />
-                    <ReviewChip issue={r.issue} maxRounds={reviewRounds} />
-                    <ProgressChip issue={r.issue} />
-                    {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
-                  </span>
-                );
-                if (mobile && selecting) return (
-                  <label key={r.issue._id} className={cn('phone-issue-row phone-issue-pick', checked.has(r.issue._id) && 'bg-accent')}>
-                    <span className="flex min-w-0 items-center gap-2.5">
-                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={() => onCheck(i, false)} />
-                      <span className="phone-list-title">{r.issue.title}</span>
-                    </span>
-                    {meta}
-                  </label>
-                );
-                if (mobile) return (
-                  <Link key={r.issue._id} to={`${base}/${r.issue._id}`} className="phone-issue-row">
-                    <span className="phone-list-title">{r.issue.title}</span>
-                    {meta}
-                  </Link>
-                );
-                return (
-                  <div
-                    key={r.issue._id}
-                    role="group"
-                    aria-label={`${r.key}: ${r.issue.title}`}
-                    {...dragProps({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }, canEdit)}
-                    data-select-row
-                    className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-sm transition-colors hover:bg-muted/45', (selected || checked.has(r.issue._id)) && 'bg-accent')}
-                    onMouseEnter={() => setCursor(i)}
-                  >
-                    {canEdit && (
-                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={(range) => onCheck(i, range)} />
-                    )}
-                    <PriorityPicker compact row={`${r.key} ${r.issue.title}`} value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
-                    <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-xs text-muted-foreground tabular-nums">{r.key}</span>
-                    <StatusPicker compact row={`${r.key} ${r.issue.title}`} value={r.issue.status} disabled={!canEdit} onChange={(status) => void act(r.issue._id, { status })} />
-                    <button type="button" className="issue-title min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
-                      <span className="block min-w-0 truncate">{r.issue.title}</span>
-                    </button>
-                    <ReviewChip issue={r.issue} maxRounds={reviewRounds} className="hidden sm:inline-flex" />
-                    <ProgressChip issue={r.issue} className="hidden sm:inline-flex" />
-                    <FolderChip tree={tree} folderId={r.issue.folderId} className="hidden max-w-44 lg:inline-flex" />
-                    <span className="hidden gap-1 md:flex">
-                      {r.issue.labels.slice(0, 3).map((l) => (
-                        <Badge key={l} variant="outline" className="h-5 gap-1.5 rounded-full font-normal text-muted-foreground"><span className="size-1.5 rounded-full bg-primary/70" aria-hidden />{l}</Badge>
-                      ))}
-                    </span>
-                    {r.issue.dueDate && <span className="hidden sm:contents"><DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} /></span>}
-                    <AssigneePicker compact row={`${r.key} ${r.issue.title}`} projectId={r.issue.projectId} folderId={r.issue.folderId} value={r.assignee} disabled={!canEdit} onChange={(assigneeId) => void act(r.issue._id, { assigneeId })} />
-                  </div>
-                );
-              })}
-            {!isCollapsed && <ClosedMore status={s} columns={columns} onMore={onMore} sorted={sorted} className="px-4 py-2" />}
-          </section>
-        );
-      })}
-      <p className="hidden px-3 py-3 text-xs text-muted-foreground md:block">
-        <Kbd>J</Kbd> <Kbd>K</Kbd> move · <Kbd>Enter</Kbd> open · <Kbd>X</Kbd> select · <Kbd>C</Kbd> new · <Kbd>/</Kbd> filter
-      </p>
+    <div className={cn('pb-16 transition-opacity duration-(--dur-base)', busy && 'opacity-60')} aria-busy={busy} onFocus={onFocus}>
+      {showTriage && (
+        <List aria-label="Triage" layout="full" density="default" columns={mobile ? undefined : ['24px']}>
+          <ListRow
+            title={`${data.triage} waiting for triage`}
+            lead={mobile ? undefined : [<span key="t" className="flex size-6 items-center justify-center"><StatusIcon status="triage" /></span>]}
+            onOpen={onTriage}
+            className="text-muted-foreground"
+          />
+        </List>
+      )}
+      <List ref={list} aria-label="Issues" layout="full" density="default" columns={lead} trailingColumns={mobile ? ['20px'] : TRAIL}>
+        {STATUSES.map((s) => {
+          const group = rows.filter((r) => r.issue.status === s);
+          if (!group.length) return null;
+          const isFolded = folded[s];
+          return [
+            <ListGroup
+              key={`g-${s}`}
+              label={STATUS[s].label}
+              count={group.length}
+              icon={<StatusIcon status={s} />}
+              collapsible
+              collapsed={isFolded}
+              onCollapsedChange={() => onToggle(s)}
+              onAdd={canEdit ? () => onAdd(s) : undefined}
+              addLabel={`New ${STATUS[s].label} issue`}
+            />,
+            ...(isFolded
+              ? []
+              : group.map((r) => {
+                  index++;
+                  const i = index;
+                  const name = `${r.key} ${r.issue.title}`;
+                  const labels = rowLabels(r.issue.labels);
+                  const updated = r.issue.updatedAt ?? r.issue.createdAt ?? r.issue._creationTime;
+                  const avatar = r.assignee ? (
+                    <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size="sm" />
+                  ) : null;
+                  return (
+                    <ListRow
+                      key={r.issue._id}
+                      href={`${base}/${r.issue._id}`}
+                      title={r.issue.title}
+                      current={i === cursor}
+                      selected={checked.has(r.issue._id)}
+                      onSelectedChange={canEdit ? (_, range) => onCheck(i, range) : undefined}
+                      dragData={canEdit ? JSON.stringify({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }) : undefined}
+                      menu={menuFor(r)}
+                      menuLabel={`More actions for ${r.key}`}
+                      lead={
+                        mobile
+                          ? [<span key="k" className="font-mono text-xs text-subtle-foreground tabular-nums">{r.key}</span>]
+                          : [
+                              <span key="p" className="relative z-1">
+                                <PriorityPicker compact row={name} value={r.issue.priority} disabled={!canEdit} onChange={(priority) => act(r.issue._id, { priority })} />
+                              </span>,
+                              <span key="k" className="truncate font-mono text-xs text-subtle-foreground tabular-nums">{r.key}</span>,
+                              <span key="s" className="relative z-1">
+                                <StatusPicker compact row={name} value={r.issue.status} disabled={!canEdit} onChange={(status) => act(r.issue._id, { status })} />
+                              </span>,
+                              ...(live ? [isLive(r) ? <AgentGlyph key="a" state="running" label={`${r.assignee?.name ?? 'An agent'} is working on it`} /> : <span key="a" />] : []),
+                            ]
+                      }
+                      meta={
+                        mobile ? undefined : (
+                          <span className="flex min-w-0 items-center gap-2">
+                            {labels.map((l) => (
+                              <Badge key={l} variant="outline" className="shrink-0 font-normal">{l}</Badge>
+                            ))}
+                            <RowMeta row={r} rounds={data.reviewRounds} tree={tree} />
+                            {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
+                          </span>
+                        )
+                      }
+                      trailing={
+                        mobile
+                          ? [avatar]
+                          : [
+                              <span key="a" className="relative z-1 flex">
+                                <AssigneePicker compact row={name} projectId={r.issue.projectId} folderId={r.issue.folderId} value={r.assignee} disabled={!canEdit} onChange={(assigneeId) => act(r.issue._id, { assigneeId })} />
+                              </span>,
+                              <Hint key="t" label={`Updated ${new Date(updated).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}`}>
+                                <span>{shortAge(updated, now)}</span>
+                              </Hint>,
+                            ]
+                      }
+                    />
+                  );
+                })),
+            !isFolded && <ClosedMore key={`m-${s}`} status={s} columns={columns} onMore={onMore} sorted={sorted} className="h-8 pl-6" />,
+          ];
+        })}
+      </List>
+      {data.truncated && <p className="px-6 pt-3 text-xs text-subtle-foreground">Open columns show their first 1,000 issues</p>}
     </div>
   );
 }
 
-function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, onMore, busy, checked, onCheck }: { rows: Row[]; canEdit: boolean; reviewRounds: number; base: string; onAdd: (s: Status) => void; tree: FolderTree; columns: Columns; onMore: () => void; busy: boolean; checked: ReadonlySet<string>; onCheck: (id: Id<'issues'>, range: boolean) => void }) {
+function BoardSkeleton() {
+  return (
+    <div role="status" aria-label="Loading the board" className="flex gap-2 overflow-hidden px-6 pt-4">
+      {[0, 1, 2, 3].map((c) => (
+        <div key={c} className="flex w-70 shrink-0 flex-col gap-2">
+          <div className="flex h-8 items-center gap-2 px-2">
+            <Skeleton className="size-3.5 rounded-full" />
+            <Skeleton className="h-2.5 w-16" />
+          </div>
+          {Array.from({ length: 4 - c / 2 }, (_, i) => (
+            <Skeleton key={i} className="h-19 rounded-lg" />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function BoardView({ rows, data, tree, base, onAdd, onMore, busy, checked, onCheck }: { rows: Row[]; data: Data; tree: FolderTree; base: string; onAdd: (s: Status) => void; onMore: () => void; busy: boolean; checked: ReadonlySet<string>; onCheck: (id: Id<'issues'>, range: boolean) => void }) {
   const move = useMoveIssue();
-  const navigate = useNavigate();
+  const { canEdit, columns } = data;
   const [dragging, setDragging] = useState<Id<'issues'> | null>(null);
   const [over, setOver] = useState<{ status: Status; index: number } | null>(null);
 
@@ -441,7 +575,7 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
   };
 
   return (
-    <div className={cn('issue-board flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3 transition-opacity', busy && 'opacity-60')} aria-busy={busy} data-selecting={checked.size > 0 || undefined}>
+    <div className={cn('issue-board flex min-h-0 min-w-0 flex-1 gap-2 overflow-x-auto px-6 pt-2 pb-4 transition-opacity duration-(--dur-base) max-md:px-4', busy && 'opacity-60')} aria-busy={busy} data-selecting={checked.size > 0 || undefined}>
       {STATUSES.map((s) => {
         const column = rows.filter((r) => r.issue.status === s);
         // Triage has a column only while the filter shows it.
@@ -450,7 +584,7 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
           <section
             key={s}
             aria-label={`${STATUS[s].label}, ${countOf(s, column.length, columns)} issues`}
-            className={cn('flex w-72 shrink-0 flex-col rounded-xl bg-muted/50', over?.status === s && 'ring-2 ring-primary/40')}
+            className={cn('group/column flex w-70 shrink-0 flex-col rounded-lg transition-colors duration-(--dur-fast)', over?.status === s && 'bg-fill-hover')}
             onDragOver={(e) => {
               if (!canEdit || !dragging) return;
               e.preventDefault();
@@ -461,16 +595,18 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
               drop(s, over?.status === s ? over.index : column.length);
             }}
           >
-            <header className="flex items-center gap-2 px-3 py-2 text-base font-medium">
+            <header className="flex h-8 shrink-0 items-center gap-2 px-2 text-sm font-medium">
               <StatusIcon status={s} /> {STATUS[s].label}
-              <span className="font-normal text-muted-foreground">{countOf(s, column.length, columns)}</span>
+              <span className="font-normal text-subtle-foreground tabular-nums">{countOf(s, column.length, columns)}</span>
               {canEdit && (
-                <Button variant="ghost" size="icon-xs" className="ml-auto phone-add-issue" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
-                  <Plus /><span data-mobile-only className="hidden">Add</span>
-                </Button>
+                <Hint label={`New ${STATUS[s].label} issue`}>
+                  <Button variant="ghost" size="icon-xs" className="phone-add-issue ml-auto text-faint-foreground opacity-0 group-hover/column:opacity-100 focus-visible:opacity-100 max-md:opacity-100" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
+                    <Plus />
+                  </Button>
+                </Hint>
               )}
             </header>
-            <ol className="flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
+            <ol className="flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto px-0.5 pt-0.5 pb-2">
               {column.map((r, i) => (
                 <li
                   key={r.issue._id}
@@ -491,9 +627,9 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
                     e.stopPropagation();
                     const rect = e.currentTarget.getBoundingClientRect();
                     const idx = e.clientY < rect.top + rect.height / 2 ? i : i + 1;
+                    const from = column.findIndex((x) => x.issue._id === dragging);
                     const without = column.filter((x) => x.issue._id !== dragging);
-                    const at = Math.min(without.length, idx - (column.findIndex((x) => x.issue._id === dragging) > -1 && column.findIndex((x) => x.issue._id === dragging) < idx ? 1 : 0));
-                    setOver({ status: s, index: at });
+                    setOver({ status: s, index: Math.min(without.length, idx - (from > -1 && from < idx ? 1 : 0)) });
                   }}
                   onDrop={(e) => {
                     e.preventDefault();
@@ -501,39 +637,17 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
                     drop(s, over?.status === s ? over.index : i);
                   }}
                   data-select-row
-                  className={cn('rounded-lg bg-card p-3 shadow-raised transition-shadow', dragging === r.issue._id && 'opacity-40', canEdit && 'cursor-grab active:cursor-grabbing', checked.has(r.issue._id) && 'outline-2 outline-primary/60')}
+                  className={cn(
+                    'issue-card group/card relative rounded-lg border border-border bg-card px-3 py-2.5 transition-colors duration-(--dur-fast) hover:border-border-strong hover:duration-0',
+                    dragging === r.issue._id && 'opacity-40',
+                    checked.has(r.issue._id) && 'border-border-strong bg-fill-selected',
+                  )}
                 >
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    {canEdit && (
-                      <SelectCheck name={r.key} checked={checked.has(r.issue._id)} onCheck={(range) => onCheck(r.issue._id, range)} />
-                    )}
-                    <span className="font-mono text-2xs tabular-nums">{r.key}</span>
-                    <span className="ml-auto">
-                      {r.assignee && <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} />}
-                    </span>
-                  </div>
-                  <button type="button" onClick={() => navigate(`${base}/${r.issue._id}`)} className="mt-1.5 block w-full text-left text-sm leading-snug font-medium">
-                    {r.issue.title}
-                  </button>
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {priorityOf(r.issue.priority) > 0 && (
-                      <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                        {(() => { const P = PRIORITIES[priorityOf(r.issue.priority)]; return <P.icon className={cn('size-3.5', P.className)} aria-hidden />; })()}
-                        {PRIORITIES[priorityOf(r.issue.priority)].label}
-                      </span>
-                    )}
-                    {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
-                    <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-full" />
-                    <ReviewChip issue={r.issue} maxRounds={reviewRounds} />
-                    <ProgressChip issue={r.issue} />
-                    {r.issue.labels.slice(0, 2).map((l) => (
-                      <Badge key={l} variant="outline" className="h-5 gap-1.5 rounded-full font-normal text-muted-foreground"><span className="size-1.5 rounded-full bg-primary/70" aria-hidden />{l}</Badge>
-                    ))}
-                  </div>
+                  <BoardCard row={r} tree={tree} base={base} canEdit={canEdit} checked={checked.has(r.issue._id)} onCheck={(range) => onCheck(r.issue._id, range)} />
                 </li>
               ))}
             </ol>
-            <ClosedMore status={s} columns={columns} onMore={onMore} className="px-3 pb-2" />
+            <ClosedMore status={s} columns={columns} onMore={onMore} className="px-2 pb-2" />
           </section>
         );
       })}
@@ -541,10 +655,49 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
   );
 }
 
+/** A board card (spec 7): the key and the avatar, the title in 13, and one line of what matters. */
+function BoardCard({ row: r, tree, base, canEdit, checked, onCheck }: { row: Row; tree: FolderTree; base: string; canEdit: boolean; checked: boolean; onCheck: (range: boolean) => void }) {
+  const level = priorityOf(r.issue.priority);
+  const kids = r.issue.children;
+  const list = checklistProgress(r.issue);
+  const folder = r.issue.folderId && tree.byId.has(r.issue.folderId);
+  const labels = rowLabels(r.issue.labels);
+  const meta = level === 1 || level === 2 || r.issue.dueDate || (kids && kids.total > 0) || list || folder || labels.length > 0 || r.issue.review;
+  return (
+    <>
+      <div className="flex h-5 items-center gap-2 text-xs text-subtle-foreground">
+        {canEdit && (
+          <span className="relative z-1 -ml-0.5 flex w-0 overflow-hidden transition-[width] duration-(--dur-fast) group-hover/card:w-4 group-focus-within/card:w-4 max-md:w-4 [&:has([data-checked])]:w-4 [[data-selecting]_&]:w-4">
+            <SelectCheck name={r.key} checked={checked} onCheck={onCheck} />
+          </span>
+        )}
+        <span className="font-mono tabular-nums">{r.key}</span>
+        {isLive(r) && <AgentGlyph state="running" label={`${r.assignee?.name ?? 'An agent'} is working on it`} />}
+        <span className="ml-auto">{r.assignee && <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size="xs" />}</span>
+      </div>
+      <Link to={`${base}/${r.issue._id}`} draggable={false} className="mt-1 block text-sm leading-snug text-foreground outline-none after:absolute after:inset-0 after:rounded-lg after:content-[''] focus-visible:after:outline-2 focus-visible:after:outline-ring">
+        {r.issue.title}
+      </Link>
+      {meta && (
+        <div className="mt-2 flex h-5 min-w-0 items-center gap-2 overflow-hidden text-xs text-subtle-foreground">
+          {(level === 1 || level === 2) && <PriorityIcon priority={level} />}
+          {labels.map((l) => (
+            <Badge key={l} variant="outline" className="shrink-0 font-normal">{l}</Badge>
+          ))}
+          {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
+          {kids && kids.total > 0 && <span className="shrink-0 tabular-nums">{kids.done}/{kids.total}</span>}
+          {list && <span className="shrink-0 tabular-nums">{list.done}/{list.total} done</span>}
+          {r.issue.review?.blocking ? <span className="shrink-0 text-danger-fg">{r.issue.review.blocking} blocking</span> : null}
+          <FolderChip tree={tree} folderId={r.issue.folderId} className="min-w-0 text-subtle-foreground" />
+        </div>
+      )}
+    </>
+  );
+}
+
 /**
- * Done and Canceled show their most recently closed issues first. When there are more, it says how
- * many are shown of how many, and loads the next ones on request. Label, priority and status
- * filters narrow what is counted; the other filters apply to the ones shown.
+ * Done and Canceled show their most recently closed issues first. When there are more, it says how many are shown
+ * of how many, and loads the next ones on request.
  */
 function ClosedMore({ status, columns, onMore, sorted, className }: { status: Status; columns: Columns; onMore: () => void; sorted?: boolean; className?: string }) {
   if (status !== 'done' && status !== 'canceled') return null;
@@ -552,19 +705,19 @@ function ClosedMore({ status, columns, onMore, sorted, className }: { status: St
   const more = c.shown < c.total;
   if (!more && !c.capped) return null;
   return (
-    <p className={cn('flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground', className)}>
+    <p className={cn('flex flex-wrap items-center gap-x-2 text-xs text-subtle-foreground', className)}>
       {more ? (
         <>
-          Showing the latest {c.shown.toLocaleString()} of {c.total.toLocaleString()}
+          Latest {c.shown.toLocaleString()} of {c.total.toLocaleString()}
           {c.capped ? '+' : ''}
-          <Button variant="link" size="xs" className="h-auto p-0" onClick={onMore}>
+          {sorted && ', sorted among these'}
+          <Button variant="ghost" size="xs" className="-ml-1" onClick={onMore}>
             Show {Math.min(CLOSED_PAGE, c.total - c.shown || CLOSED_PAGE).toLocaleString()} more
           </Button>
         </>
       ) : (
-        <>Showing the latest {c.shown.toLocaleString()}. Older ones are not searched.</>
+        <>Latest {c.shown.toLocaleString()} only</>
       )}
-      {sorted && <>The sort applies to the ones shown.</>}
     </p>
   );
 }
