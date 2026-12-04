@@ -39,6 +39,7 @@ vi.mock('convex/react', () => ({
 
 const { AppPageBlockView, widgetSpec } = await import('@/docs/appPageBlock');
 const { DatabaseBlockContext } = await import('@/docs/blockContext');
+const { DocumentToolRow } = await import('@/docs/DocumentToolRow');
 
 const WS = 'workspace1';
 const DB = 'database1';
@@ -231,5 +232,26 @@ describe('an App Page in a doc', () => {
     expect(q('[data-app-page-picker]')).not.toBeNull();
     const add = [...host.querySelectorAll('[data-app-page-picker] button')].find((b) => b.textContent === 'Add');
     expect((add as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  test('focusing the doc never moves a block under the pointer: its tool row keeps its place while hidden', async () => {
+    const row = (shown: boolean) => (
+      <DocumentToolRow shown={shown}>
+        <button type="button">Page link</button>
+      </DocumentToolRow>
+    );
+    await act(async () => root.render(row(false)));
+    const hidden = q('[role="toolbar"]') as HTMLElement;
+    expect(hidden).not.toBeNull();
+    expect(hidden.className).toContain('invisible');
+    expect(hidden.inert).toBe(true);
+    expect(hidden.getAttribute('aria-hidden')).toBe('true');
+
+    await act(async () => root.render(row(true)));
+    const shown = q('[role="toolbar"]') as HTMLElement;
+    expect(shown).toBe(hidden);
+    expect(shown.className).not.toContain('invisible');
+    expect(shown.inert).toBe(false);
+    expect(shown.hasAttribute('aria-hidden')).toBe(false);
   });
 });

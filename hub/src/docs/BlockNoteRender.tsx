@@ -25,6 +25,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type DocumentEditor } from './databaseBlock';
 import { insertAppPageBlock } from './appPageBlock';
 import { documentToolbarItems } from './documentToolbar';
+import { DocumentToolRow } from './DocumentToolRow';
 import { useAppPagesAvailable } from '@/appPages/useAppPages';
 import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
 import './editor.css';
@@ -299,8 +300,8 @@ export function BlockNoteRender({
         if (!(next instanceof Node) || !event.currentTarget.contains(next)) setFocused(false);
       }}
     >
-      {showTools && (
-        <div className="mb-2 flex items-center gap-1 px-3 sm:px-[54px]" role="toolbar" aria-label="Document tools">
+      {editable && (
+        <DocumentToolRow shown={showTools}>
           {mobile && (
             <>
               <DropdownMenu
@@ -388,7 +389,7 @@ export function BlockNoteRender({
             <Link2 />
             {linkPickerOpen ? 'Close' : 'Page link'}
           </Button>
-        </div>
+        </DocumentToolRow>
       )}
       <BlockNoteView
         editor={instance}
