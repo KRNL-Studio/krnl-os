@@ -358,5 +358,39 @@ class WorkflowScopeTests(unittest.TestCase):
                 self.assertIsNone(example.search(source.read_text()), f"Check doctest = false in {manifest}: {source}")
 
 
+class CloudImageWorkflowTests(unittest.TestCase):
+    NAME = "krnl-cloud-image"
+
+    def test_builds_the_control_plane_image_but_never_pushes_or_deploys(self):
+        text = (WORKFLOWS / f"{self.NAME}.yml").read_text()
+        workflow = read_workflow(self.NAME)
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", text)
+        commands = "\n".join(step.get("run", "") for job in workflow["jobs"].values() for step in job["steps"])
+        self.assertIn("--file krnl/Dockerfile.cloud", commands)
+        self.assertIn("--load", commands)
+        deploy = re.compile(r"--push\b|\bdocker\s+(push|login)\b|\b(fly|flyctl)\s+(deploy|secrets|apps|machines?|volumes|certs|auth|ips)\b")
+        self.assertIsNone(deploy.search(commands))
+        for step in (step for job in workflow["jobs"].values() for step in job["steps"]):
+            self.assertNotIn("superfly", step.get("uses", ""))
+
+    def test_pr_paths(self):
+        patterns = read_workflow(self.NAME)["on"]["pull_request"]["paths"]
+        for path, expected in {
+            "krnl/crates/krnl-cloud/src/health.rs": True,
+            "krnl/Dockerfile.cloud": True,
+            "krnl/Dockerfile.cloud.dockerignore": True,
+            "fly.cloud.toml": True,
+            "krnl/tools/cloud-smoke.mjs": True,
+            "krnl/Cargo.lock": True,
+            "fly.toml": False,
+            "krnl/Dockerfile.serve": False,
+            "hub/src/app/App.tsx": False,
+            "docs/cloud-deploy.md": False,
+        }.items():
+            with self.subTest(path=path):
+                self.assertEqual(matches_paths(path, patterns), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

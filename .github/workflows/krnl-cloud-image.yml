@@ -1,0 +1,122 @@
+name: Cloud image
+
+# Build the KRNL Cloud control plane's image (krnl/Dockerfile.cloud) and check that it starts and
+# answers, on a throwaway Linux guest. It never pushes the image, signs in to a registry, uses a
+# secret or deploys anything: docs/cloud-deploy.md is the deploy, by hand.
+on:
+  pull_request:
+    paths:
+      - 'krnl/crates/krnl-cloud/**'
+      - 'krnl/Dockerfile.cloud'
+      - 'krnl/Dockerfile.cloud.dockerignore'
+      - 'krnl/Cargo.lock'
+      - 'krnl/rust-toolchain.toml'
+      - 'krnl/tools/cloud-smoke.mjs'
+      - 'krnl/tools/cloud-smoke.test.mjs'
+      - 'fly.cloud.toml'
+      - '.github/workflows/krnl-cloud-image.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'krnl/crates/krnl-cloud/**'
+      - 'krnl/Dockerfile.cloud'
+      - 'krnl/Dockerfile.cloud.dockerignore'
+      - 'krnl/Cargo.lock'
+      - 'krnl/rust-toolchain.toml'
+      - 'krnl/tools/cloud-smoke.mjs'
+      - 'krnl/tools/cloud-smoke.test.mjs'
+      - 'fly.cloud.toml'
+      - '.github/workflows/krnl-cloud-image.yml'
+  # On demand in Actions → Cloud image → Run workflow, for example before a deploy.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{ github.event_name == 'push' && 'krnl-cloud-image-main' ||
+    format('krnl-cloud-image-{0}', github.event.pull_request.number || github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    name: cloud image (build, start, smoke)
+    # The release build of the control plane needs this guest's larger memory allocation.
+    runs-on: [self-hosted, linux, x64, krnl-2604]
+    timeout-minutes: 90
+    env:
+      IMAGE: krnl-cloud:ci-${{ github.sha }}
+      CONTAINER: krnl-cloud-ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test the smoke script
+        run: node --test krnl/tools/cloud-smoke.test.mjs
+      - name: Check the Fly config is separate from the pilot's
+        run: |
+          python3 -B - <<'PY'
+          import tomllib
+          cloud = tomllib.load(open("fly.cloud.toml", "rb"))
+          pilot = tomllib.load(open("fly.toml", "rb"))
+          assert cloud["app"] != pilot["app"], "fly.cloud.toml names the pilot's app"
+          assert cloud["build"]["dockerfile"] == "krnl/Dockerfile.cloud", cloud["build"]
+          assert cloud["mounts"]["source"] != pilot["mounts"]["source"], "the two apps share a volume name"
+          checks = cloud["http_service"]["checks"]
+          assert [c["path"] for c in checks] == ["/healthz"], checks
+          print("fly.cloud.toml is the control plane's own")
+          PY
+      # The guests have no Docker. This one is thrown away after the job, so install it here.
+      - name: Install Docker in this guest
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends docker.io docker-buildx
+          sudo systemctl start docker
+          sudo docker version
+          sudo docker buildx version
+      - name: Build the image (not pushed)
+        run: |
+          sudo docker buildx build --load \
+            --file krnl/Dockerfile.cloud \
+            --build-arg KRNL_BUILD_COMMIT="$GITHUB_SHA" \
+            --tag "$IMAGE" .
+          sudo docker image inspect "$IMAGE" --format 'size {{.Size}} bytes, user "{{.Config.User}}", stop {{.Config.StopSignal}}'
+      - name: Start it with throwaway settings
+        run: |
+          # Every value here is a placeholder made for this run. None reaches WorkOS, Fly or R2.
+          sudo docker run -d --name "$CONTAINER" -p 127.0.0.1:18080:8080 \
+            -e KRNL_CLOUD_BASE_DOMAIN=krnlcloud.test \
+            -e KRNL_CLOUD_CALLBACK_URL=https://app.krnlcloud.test/auth/callback \
+            -e KRNL_CLOUD_LOGOUT_RETURN_URL=https://app.krnlcloud.test/ \
+            -e KRNL_CLOUD_WORKOS_CLIENT_ID=client_ciplaceholder \
+            -e KRNL_CLOUD_WORKOS_ISSUER=https://api.workos.com/user_management/client_ciplaceholder \
+            -e KRNL_WORKOS_API_KEY=placeholder \
+            -e KRNL_CLOUD_DB_KEY_HEX="$(openssl rand -hex 32)" \
+            -e KRNL_CLOUD_COOKIE_KEY_HEX="$(openssl rand -hex 32)" \
+            -e KRNL_CLOUD_OPERATOR_TOKEN="$(openssl rand -hex 24)" \
+            "$IMAGE"
+          # Wait until it answers, or give up after a minute and show why.
+          if ! curl -fsS --retry 60 --retry-delay 1 --retry-all-errors \
+              -H 'Host: app.krnlcloud.test' http://127.0.0.1:18080/healthz; then
+            sudo docker logs "$CONTAINER"
+            exit 1
+          fi
+      - name: Smoke it as the edge would reach it
+        run: node krnl/tools/cloud-smoke.mjs --domain krnlcloud.test --connect 127.0.0.1:18080 --commit "$GITHUB_SHA"
+      - name: It runs as krnl, keeps its database on the volume and stops cleanly
+        run: |
+          uid=$(sudo docker exec "$CONTAINER" awk '/^Uid:/ { print $2 }' /proc/1/status)
+          test "$uid" = 10001 || { echo "runs as uid $uid"; exit 1; }
+          sudo docker exec "$CONTAINER" test -s /data/control.db
+          sudo docker stop -t 30 "$CONTAINER"
+          code=$(sudo docker inspect -f '{{.State.ExitCode}}' "$CONTAINER")
+          test "$code" = 0 || { sudo docker logs "$CONTAINER"; echo "exit code $code"; exit 1; }
+      - name: Clean up
+        if: always()
+        run: |
+          sudo docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+          sudo docker image rm -f "$IMAGE" >/dev/null 2>&1 || true
