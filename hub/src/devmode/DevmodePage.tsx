@@ -25,7 +25,7 @@ import { useRunAvailability } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
 import { policy, policyText } from './install';
-import { devmodeShortcut, openWithDevmode } from './open';
+import { devmodeShortcut, onThisComputer, openWithDevmode } from './open';
 import { confirmAction } from '@/lib/confirm';
 
 type Site = {
@@ -62,6 +62,13 @@ export function DevmodePage() {
           and it becomes an issue here, with the element, screenshots and what led up to it. Only people who can add
           issues in this project can connect.
         </p>
+        {onThisComputer(window.location.origin) && (
+          <p role="note" className="rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">
+            This KRNL OS runs on this computer, at {window.location.host}. The snippet and the Test panel work only
+            for apps you open in a browser on this computer, such as one running at http://localhost:5173. Nobody
+            else can reach them.
+          </p>
+        )}
         {signing === false && (
           <p role="status" className="rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">
             Signing is not configured on this server. Pins still work, but the Test panel cannot sign anyone in
@@ -217,6 +224,7 @@ function SiteCard({
         <p className="mt-2 text-xs text-muted-foreground">
           It does nothing until someone opens dev mode with #krnl in the address or {shortcut}. If the app sets a
           Content-Security-Policy, it needs the directives listed under the sites.
+          {onThisComputer(window.location.origin) && ' It loads from this computer, so it works only here.'}
         </p>
       </div>
     </Card>
