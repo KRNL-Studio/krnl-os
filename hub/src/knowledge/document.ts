@@ -39,10 +39,21 @@ type ImportedDocument = {
   reviewDueAt?: number | null;
 };
 
+/**
+ * A Markdown file that opens with a heading names its page by that heading, and the heading leaves the body so the
+ * page does not show its title twice. Download Markdown writes the title this way, so a page comes back as it left.
+ */
+function markdownTitle(text: string): { title: string; markdown: string } | undefined {
+  const match = /^(?:[ \t]*\r?\n)*[ \t]{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*(?:\r?\n|$)/.exec(text);
+  const title = match?.[1].trim();
+  if (!match || !title) return undefined;
+  return { title, markdown: text.slice(match[0].length).replace(/^(?:[ \t]*\r?\n)+/, '') };
+}
+
 /** Validate the envelope without converting rich blocks through Markdown. */
 export function parseImportedDocument(text: string, filename: string): ImportedDocument {
   const fallbackTitle = filename.replace(/\.[^.]+$/, '') || 'Imported document';
-  if (!/\.json$/i.test(filename)) return { title: fallbackTitle, markdown: text };
+  if (!/\.json$/i.test(filename)) return markdownTitle(text) ?? { title: fallbackTitle, markdown: text };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
