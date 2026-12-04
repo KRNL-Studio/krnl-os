@@ -45,7 +45,7 @@ import { useKnowledgeView, type KnowledgeView } from '@/knowledge/view';
 import { documentUrl, type KnowledgeHit, type KnowledgePage } from '@/knowledge/document';
 import { useImportDocument } from '@/knowledge/ImportDocument';
 import { FIELD, NO_FOLDER, STATUS_OPTIONS, TYPE_OPTIONS, keepRow, knowledgeArgs, narrows, type KnowledgeArgs } from '@/knowledge/filters';
-import { ItemIcon, LEAD, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
+import { ItemIcon, type ItemKind, LEAD, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
 import { FolderLock, FolderNameDialog, folderMoveItems, useFolderActions } from '@/folders/FolderUI';
 import { dragRef, folderTree, parseRef, useCanOrganise, useDropItem, useFileItem, useFolders, type Folder, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
@@ -212,8 +212,16 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
             projectId={args.projectId}
             base={base}
             tree={projectId ? tree : everyFolder}
-            databases={(databases ?? []).filter((d) => keep({ kind: 'database', projectId: d.projectId, folderId: d.folderId }) && (!args.projectId || d.projectId === args.projectId))}
+            databases={
+              args.docType || args.status || args.archived
+                ? []
+                : (databases ?? []).filter((d) => keep({ kind: 'database', projectId: d.projectId, folderId: d.folderId }) && (!args.projectId || d.projectId === args.projectId))
+            }
+            docType={args.docType}
+            status={args.status}
+            archived={args.archived}
             canEdit={canEdit}
+            onNewDoc={() => void newDoc()}
             projectNameOf={projectId ? () => undefined : projectNameOf}
             keep={keep}
             folderIds={args.folderIds}
@@ -319,6 +327,7 @@ function usePager() {
 }
 
 const HIT_LABEL: Record<string, string> = { doc: 'Page', row: 'Database row', issue: 'Issue', message: 'Message', board: 'Board' };
+const HIT_KIND: Record<string, ItemKind> = { doc: 'doc', row: 'database', issue: 'issue', message: 'message', board: 'board' };
 
 /** Typing text in Filter searches: titles and text, as two-line rows with the match under the title. */
 function SearchResults({ workspaceId, projectId, q, projects, folders }: { workspaceId: Id<'workspaces'>; projectId?: Id<'projects'>; q: string; projects: WorkspaceData['projects']; folders: FolderTree }) {
@@ -343,7 +352,7 @@ function SearchResults({ workspaceId, projectId, q, projects, folders }: { works
             <ListRow
               key={`${hit.type}:${hit.id}`}
               href={hit.url}
-              lead={[<ItemIcon key="i" kind={hit.type === 'row' ? 'database' : 'doc'} />]}
+              lead={[<ItemIcon key="i" kind={HIT_KIND[hit.type] ?? 'doc'} />]}
               title={hit.title || 'Untitled'}
               meta={[HIT_LABEL[hit.type] ?? hit.type, place].filter(Boolean).join(' · ')}
               secondary={hit.snippet}

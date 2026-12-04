@@ -5,6 +5,7 @@ import { ARCHIVED, FIELD, NO_FOLDER, keepRow, knowledgeArgs, narrows } from '../
 import { fullTime, shortAgo } from '../src/knowledge/time';
 import { dragRef, folderTree, parseRef } from '../src/folders/model';
 import { hasProperties } from '../src/docs/DocProperties';
+import { keyCaps } from '../src/docs/keyCaps';
 
 /*
  * The Knowledge list (docs/design/kernel-ui-spec.md 7): its header's chips become the listing's arguments, "is not"
@@ -124,6 +125,14 @@ describe('drag refs', () => {
     expect(parseRef('not json')).toBeNull();
     expect(parseRef(JSON.stringify({ kind: 'doc', id: 'd1' }))).toBeNull();
   });
+});
+
+test("the slash menu's shortcuts read as key caps", () => {
+  expect(keyCaps('⌘-Alt-0', true)).toBe('⌘⌥0');
+  expect(keyCaps('⌘-Shift-7', true)).toBe('⌘⇧7');
+  expect(keyCaps('Ctrl-Alt-1', false)).toBe('Ctrl+Alt+1');
+  expect(keyCaps('Mod-Shift-8', false)).toBe('Ctrl+Shift+8');
+  expect(keyCaps(undefined)).toBeUndefined();
 });
 
 test('properties start open only when one is set beyond the defaults', () => {

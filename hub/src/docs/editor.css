@@ -147,7 +147,8 @@
 }
 .document-editor [data-content-type='table'] td,
 .document-editor [data-content-type='table'] th {
-  border: 1px solid var(--doc-rule);
+  border: 0 solid var(--doc-rule);
+  border-width: 0 1px 1px 0;
   background: var(--background);
   color: var(--doc-text);
   padding: 0.5rem 0.75rem;
@@ -165,6 +166,25 @@
   font-size: var(--text-sm);
   font-weight: 500;
 }
+/* One hairline round the grid, radius 8 at its corners (spec 7, Doc page). */
+.document-editor [data-content-type='table'] tr:first-child > * {
+  border-top-width: 1px;
+}
+.document-editor [data-content-type='table'] tr > :first-child {
+  border-left-width: 1px;
+}
+.document-editor [data-content-type='table'] tr:first-child > :first-child {
+  border-top-left-radius: var(--radius-lg);
+}
+.document-editor [data-content-type='table'] tr:first-child > :last-child {
+  border-top-right-radius: var(--radius-lg);
+}
+.document-editor [data-content-type='table'] tr:last-child > :first-child {
+  border-bottom-left-radius: var(--radius-lg);
+}
+.document-editor [data-content-type='table'] tr:last-child > :last-child {
+  border-bottom-right-radius: var(--radius-lg);
+}
 /* A wide table scrolls sideways in its own box, so the page itself never does. */
 .document-editor [data-content-type='table'] .tableWrapper {
   overflow-x: auto;
@@ -172,7 +192,6 @@
   overscroll-behavior-x: contain;
   scrollbar-width: thin;
   border-radius: var(--radius-lg);
-  border: 1px solid var(--doc-rule);
 }
 .document-editor [data-content-type='table'] table {
   width: max-content;

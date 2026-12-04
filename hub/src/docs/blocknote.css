@@ -54,3 +54,18 @@
 .bn-shadcn .shadow-sm {
   box-shadow: none;
 }
+
+/* The slash menu's shortcuts are key caps (spec 3.12, Kbd): 20 px, radius 4, the selected fill under text-2. */
+.bn-shadcn .bn-suggestion-menu-item [data-position='right'] > * {
+  height: 1.25rem;
+  min-width: 1.25rem;
+  padding: 0 0.25rem;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: var(--fill-selected);
+  color: var(--muted-foreground);
+  font-family: var(--font-sans);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}

@@ -26,6 +26,7 @@ import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type D
 import { documentToolbarItems } from './documentToolbar';
 import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
 import './blocknote.css';
+import { keyCaps } from './keyCaps';
 import './editor.css';
 import { Hint } from '@/components/Hint';
 
@@ -71,6 +72,7 @@ function documentSlashItems(editor: DocumentEditor, createDatabase: () => void) 
         title: meta.title ?? item.title,
         subtext: meta.subtext ?? item.subtext,
         aliases: [...(item.aliases ?? []), ...(meta.aliases ?? [])],
+        badge: keyCaps(item.badge),
       },
     ];
   });

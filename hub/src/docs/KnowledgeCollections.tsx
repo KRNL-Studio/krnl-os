@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Check, Link2 } from 'lucide-react';
+import { Check, Link2, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
@@ -13,7 +13,7 @@ import { useSkeletonDelay } from '@/shell/QueryState';
 import { templates, type DocType } from '@/knowledge/templates';
 import { DocStatusTag } from '@/knowledge/DocBadges';
 import { documentUrl, type KnowledgePage } from '@/knowledge/document';
-import type { keepRow } from '@/knowledge/filters';
+import type { DocStatus, keepRow } from '@/knowledge/filters';
 import { ItemIcon, LEAD, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
 import type { FolderTree } from '@/folders/model';
 import { errorText } from '@/lib/errors';
@@ -42,9 +42,13 @@ export function KnowledgeCollections({
   tree,
   databases,
   canEdit,
+  onNewDoc,
   projectNameOf,
   keep,
   folderIds,
+  docType,
+  status,
+  archived = false,
   onOpenType,
 }: {
   workspaceId: Id<'workspaces'>;
@@ -53,29 +57,37 @@ export function KnowledgeCollections({
   tree: FolderTree;
   databases: DatabaseDoc[];
   canEdit: boolean;
+  onNewDoc: () => void;
   projectNameOf: (id?: string) => string | undefined;
   keep: ReturnType<typeof keepRow>;
   folderIds?: Id<'folders'>[] | null;
+  /** The header's positive Type and Status chips, applied to the sample (the listing takes one of each). */
+  docType?: DocType;
+  status?: DocStatus;
+  archived?: boolean;
   onOpenType: (type: DocType) => void;
 }) {
   const scope = folderIds === null ? { folderId: null } : folderIds ? { folderIds } : {};
-  const review = useQuery(api.knowledge.page, {
-    workspaceId,
-    projectId,
-    status: 'in_review',
-    archived: false,
-    ...scope,
-    paginationOpts: { numItems: 20, cursor: null },
-  }) as KnowledgePage<LibraryDocument> | undefined;
+  // Needs review is asked for only when the chips leave room for a page in review.
+  const reviewable = !archived && (!status || status === 'in_review');
+  const review = useQuery(
+    api.knowledge.page,
+    reviewable
+      ? { workspaceId, projectId, status: 'in_review', archived: false, ...(docType ? { docType } : {}), ...scope, paginationOpts: { numItems: 20, cursor: null } }
+      : 'skip',
+  ) as KnowledgePage<LibraryDocument> | undefined;
   const sample = useQuery(api.knowledge.page, {
     workspaceId,
     projectId,
-    archived: false,
+    archived,
+    ...(docType ? { docType } : {}),
+    ...(status ? { status } : {}),
     ...scope,
     paginationOpts: { numItems: SAMPLE, cursor: null },
   }) as KnowledgePage<LibraryDocument> | undefined;
-  const late = useSkeletonDelay(!review || !sample);
-  if (!review || !sample)
+  const loading = (reviewable && !review) || !sample;
+  const late = useSkeletonDelay(loading);
+  if (loading || !sample)
     return late ? (
       <div role="status" aria-label="Loading collections" className="grid gap-8">
         {[0, 1, 2].map((i) => (
@@ -88,16 +100,26 @@ export function KnowledgeCollections({
     ) : null;
 
   const docs = sample.page.filter(keep);
-  const waiting = review.page.filter(keep);
+  const waiting = (review?.page ?? []).filter(keep);
   const partial = !sample.isDone;
   const countOf = (n: number) => (partial ? undefined : n);
   const place = (doc: LibraryDocument) => (doc.parentId ? undefined : placeOf(projectNameOf(doc.projectId), pathIn(tree, doc.effectiveFolderId ?? doc.folderId)));
 
-  if (!docs.length && !waiting.length && !databases.length) return <Empty line="No pages yet" />;
+  const filtered = !!(docType || status || archived || folderIds !== undefined);
+  if (!docs.length && !waiting.length && !databases.length)
+    return filtered ? (
+      <Empty texture={false} line="No pages match these filters" />
+    ) : (
+      <Empty
+        line="No pages yet"
+        hint={canEdit ? 'Press N to add one' : undefined}
+        action={canEdit ? { label: 'New page', icon: Plus, onClick: onNewDoc } : undefined}
+      />
+    );
 
   return (
     <div>
-      <PageSection title="Needs review" count={review.isDone ? waiting.length : undefined} empty={!waiting.length}>
+      <PageSection title="Needs review" count={review?.isDone ? waiting.length : undefined} empty={!waiting.length}>
         <List aria-label="Needs review" columns={LEAD} trailingColumns={TRAIL}>
           {waiting.map((doc) => (
             <ReviewRow key={doc._id} doc={doc} canEdit={canEdit} place={place(doc)} />
