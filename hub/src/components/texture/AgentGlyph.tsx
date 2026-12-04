@@ -1,11 +1,14 @@
 import { cn } from '@/lib/utils';
+import { ringIndex } from './ridge';
+import './texture.css';
 
 /**
  * The agent glyph (docs/design/kernel-ui-spec.md 5.7 a): a 14 px box of 4 x 4 cells, 3 px each, lit in rings round
- * the same top-right origin as the texture. Never orange.
+ * the same top-right origin as the texture, so an agent at work looks like KRNL and not like a spinner.
  *
- * Contract from wave 2.0: the props and the still frame are final. Wave 2g adds the 4 fps step for 'running' and
- * the reduced-motion rule.
+ * Running steps its lit ring at 4 fps with CSS keyframes (texture.css), no JS timer. Waiting, done and failed are
+ * the still frame. Reduced motion is the still frame too. The cells that are not lit stay faintly visible so the
+ * glyph keeps its square. Never orange.
  */
 export type AgentGlyphState = 'running' | 'waiting' | 'done' | 'failed';
 
@@ -14,11 +17,11 @@ export type AgentGlyphProps = { state: AgentGlyphState; className?: string; labe
 const CELL = 3;
 /** 4 cells of 3 px and 3 gaps of 0.67 px fill the 14 px box. */
 const PITCH = (14 - CELL) / 3;
-/** Each cell with its ring index round (4, -1). */
+
 const CELLS = Array.from({ length: 16 }, (_, n) => {
   const i = n % 4;
   const j = Math.floor(n / 4);
-  return { i, j, q: Math.round(Math.hypot(i - 4, j + 1)) };
+  return { i, j, q: ringIndex(i, j) };
 });
 
 const TONE: Record<AgentGlyphState, string> = {
@@ -36,13 +39,13 @@ export function AgentGlyph({ state, className, label }: AgentGlyphProps) {
       width={14}
       height={14}
       shapeRendering="crispEdges"
-      className={cn('shrink-0', TONE[state], className)}
+      className={cn('agent-glyph shrink-0', TONE[state], className)}
       role={label ? 'img' : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
     >
-      {CELLS.filter(({ q }) => q % 3 === 0).map(({ i, j }) => (
-        <rect key={`${i}-${j}`} x={i * PITCH} y={j * PITCH} width={CELL} height={CELL} fill="currentColor" />
+      {CELLS.map(({ i, j, q }) => (
+        <rect key={`${i}-${j}`} data-ring={q % 3} x={i * PITCH} y={j * PITCH} width={CELL} height={CELL} fill="currentColor" />
       ))}
     </svg>
   );

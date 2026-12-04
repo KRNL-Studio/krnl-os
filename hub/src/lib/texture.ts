@@ -5,21 +5,24 @@ import { useCallback, useSyncExternalStore } from 'react';
  * Dither. public/theme-init.js reads it before paint and sets `data-texture` on <html>; this hook reads, writes
  * and follows it across desktop windows through the `storage` event, as `atlas.theme` does.
  *
- * Contract from wave 2.0. Wave 2g owns this file and the field that draws the texture.
+ * Wave 2g owns this file and the field that draws the texture (components/texture/).
  */
 export type Texture = 'none' | 'dither' | 'grain';
 
 export const TEXTURE_KEY = 'atlas.texture';
 export const TEXTURES: readonly Texture[] = ['none', 'dither', 'grain'];
 
-const isTexture = (v: unknown): v is Texture => TEXTURES.includes(v as Texture);
+export const isTexture = (v: unknown): v is Texture => TEXTURES.includes(v as Texture);
+
+/** The choice made in this page when storage refused it (a private window), so it still lasts for the page. */
+let unsaved: Texture | null = null;
 
 export function readTexture(): Texture {
   try {
     const v = localStorage.getItem(TEXTURE_KEY);
-    return isTexture(v) ? v : 'dither';
+    return isTexture(v) ? v : (unsaved ?? 'dither');
   } catch {
-    return 'dither';
+    return unsaved ?? 'dither';
   }
 }
 
@@ -30,9 +33,12 @@ function apply(t: Texture) {
 }
 
 export function writeTexture(t: Texture) {
+  if (!isTexture(t)) return;
   try {
     localStorage.setItem(TEXTURE_KEY, t);
+    unsaved = null;
   } catch {
+    unsaved = t;
     /* storage refused (a private window): the choice lasts for this page */
   }
   apply(t);
