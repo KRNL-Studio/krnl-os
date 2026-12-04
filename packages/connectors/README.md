@@ -131,6 +131,25 @@ krnl-connectors sync --once --workspace ws_123
 krnl-connectors run --workspace ws_123
 ```
 
+The config is checked strictly. A connector's settings go under `"connectors"`, and its own
+options under `"config"`: `{ "connectors": { "github": { "enabled": true, "config": { "owner":
+"acme", "usdToInrRate": 84 } } } }`. A top-level key the sidecar does not know (such as `"github"`
+written at the top level) is refused with a message saying where it goes, and so is a connector
+whose config would not load: `link` fails, and `sync --once` exits 1 naming each connector that did
+not load. The GitHub connector needs `usdToInrRate` (GitHub bills in US dollars and the ledger is in
+INR), unless `currency` is `"USD"`.
+
+### In the KRNL OS desktop app
+
+The desktop app runs the sidecar for you when Node 22.13 or later is installed and a connector is
+set up in Settings, Connectors. It starts `krnl-connectors host --data-dir <dir>` as a child process
+(`src/host.ts`), restarts it with backoff if it stops, and stops it with the app. Everything comes
+from the app on stdin, as one JSON line: the vault's master key, the workspace key the app mints for
+it (scoped to one project), a per-launch admin token, and each connector's config and secrets. The
+app keeps all of these in the OS keychain. The sidecar copies the secrets into its vault, encrypted
+under that master key, and answers the app on `127.0.0.1` only. When stdin closes (the app quit or
+crashed), the sidecar stops. `POST /admin/sync[?connector=id]` (with the admin token) is "Sync now".
+
 Each workspace keeps its files in `<dataDir>/connectors/<workspaceId>/` (directory `0700`, files
 `0600`):
 
@@ -177,8 +196,9 @@ The admin listener is bound to `127.0.0.1` only. It refuses anything with an `Or
 truncated: a request with more than 64 headers (100 on the webhook listener) gets a `431`. `GET /admin/status` returns
 health, the webhook spool and secret names, never their values. Writes need `Authorization: Bearer
 <token>`, using the token in `admin.token` (0600, generated once). The writes are
-`POST /admin/events/replay` and, if `admin.secretsWrite` is on, `PUT /admin/secrets/:connector/:name`,
-which takes a secret write-only.
+`POST /admin/events/replay`, `POST /admin/sync[?connector=id]` (starts every stream, or one
+connector's, once in the background and answers `202`) and, if `admin.secretsWrite` is on,
+`PUT /admin/secrets/:connector/:name`, which takes a secret write-only.
 
 ## Google OAuth (gmail, calendar)
 
