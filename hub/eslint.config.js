@@ -7,6 +7,22 @@ import tseslint from 'typescript-eslint';
 import convexPlugin from '@convex-dev/eslint-plugin';
 import atlas from './eslint/atlas.js';
 
+/*
+ * Folders under src/ that a wave 3 screen has moved to the new primitives. Each wave 3 change adds its own here, and
+ * from then on the overhaul's rules hold there. Wave 5 turns them on everywhere and empties this list.
+ */
+const MIGRATED = [];
+
+const OVERHAUL_RULES = {
+  'atlas/class-discipline': 'error',
+  'atlas/no-primary-fill': 'error',
+  'atlas/no-interactive-title': 'error',
+  'atlas/no-raw-controls': 'error',
+  'atlas/no-loading-text': 'error',
+  'atlas/attention-variant': 'error',
+  'atlas/no-old-names': 'error',
+};
+
 export default defineConfig([
   {
     ignores: [
@@ -121,4 +137,8 @@ export default defineConfig([
   { files: ['src/lib/motion.ts'], rules: { 'atlas/no-smooth-scroll': 'off' } },
   // Tests may read a fixed window and pick from it: they are not listings anyone sees.
   { files: ['convex/**/*.test.ts'], rules: { 'atlas/filter-after-limit': 'off' } },
+  // The overhaul's rules, on for every folder a wave 3 screen has migrated (docs/design/kernel-ui-spec.md 8).
+  ...(MIGRATED.length ? [{ files: MIGRATED.map((f) => `src/${f}/**/*.{ts,tsx}`), plugins: { atlas }, rules: OVERHAUL_RULES }] : []),
+  // The primitives gallery is written to them from the start, raw controls aside (it shows the primitives' own parts).
+  { files: ['preview/gallery/**/*.{ts,tsx}'], plugins: { atlas }, rules: { ...OVERHAUL_RULES, 'atlas/no-raw-controls': 'off', 'atlas/attention-variant': 'off', 'atlas/no-old-names': 'off' } },
 ]);

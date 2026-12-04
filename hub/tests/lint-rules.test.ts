@@ -251,3 +251,88 @@ tester.run('atlas/system-dialog', atlas.rules['system-dialog'], {
     { code: `panel.setAttribute('role', 'dialog');`, errors: [{ messageId: 'role', data: { role: 'dialog' } }] },
   ],
 });
+
+// The overhaul's rules (docs/design/kernel-ui-spec.md 8): on for migrated folders from wave 2.0, everywhere in wave 5.
+tester.run('atlas/class-discipline', atlas.rules['class-discipline'], {
+  valid: [
+    { code: `<div className="transition-colors duration-(--dur-fast) font-medium rounded-md h-9 w-60" />`, ...jsx },
+    // A calc or percentage is not a px size, and min-h is not h.
+    { code: `<div className="max-h-[calc(100dvh-2rem)] w-[calc(100%-1rem)] min-h-[40px] h-(--h-44)" />`, ...jsx },
+    `const tracking = 'tracking-tight';`,
+  ],
+  invalid: [
+    { code: `<div className="transition-all hover:-translate-y-px" />`, ...jsx, errors: [{ messageId: 'found' }] },
+    { code: `<p className="text-lg font-bold" />`, ...jsx, errors: [{ messageId: 'found' }] },
+    { code: `<span className="size-2.5 rounded-sm" />`, ...jsx, errors: [{ messageId: 'found' }] },
+    // The sidebar's project mark and the header crumbs before the overhaul.
+    { code: `<span className="rounded-[3px] tracking-[-0.02em]" />`, ...jsx, errors: [{ messageId: 'found' }, { messageId: 'found' }] },
+    { code: 'const c = `h-[30px] md:w-[18px] size-[18px]`;', errors: [{ messageId: 'found' }, { messageId: 'found' }, { messageId: 'found' }] },
+  ],
+});
+
+tester.run('atlas/no-primary-fill', atlas.rules['no-primary-fill'], {
+  valid: [{ code: `<Button variant="attention">Answer</Button>`, ...jsx }, `const c = 'bg-primary text-primary-foreground';`],
+  invalid: [
+    { code: `<button className="bg-primary-fill text-white">New issue</button>`, ...jsx, errors: [{ messageId: 'found' }] },
+    { code: `const c = cn('hover:bg-primary-fill/90');`, errors: [{ messageId: 'found' }] },
+  ],
+});
+
+tester.run('atlas/no-interactive-title', atlas.rules['no-interactive-title'], {
+  valid: [
+    { code: `<Hint label="New issue"><Button aria-label="New issue" /></Hint>`, ...jsx },
+    // A title on something that does nothing is a plain label (an abbreviation, a truncated cell).
+    { code: `<span title={full}>{short}</span>`, ...jsx },
+    { code: `<PageHeader title="Inbox" />`, ...jsx },
+  ],
+  invalid: [
+    { code: `<Button title="New project" aria-label="New project" />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'Button' } }] },
+    { code: `<button title="Copy" onClick={copy} />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'button' } }] },
+    { code: `<div role="button" title="Open" />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'div' } }] },
+    { code: `<span onClick={open} title="Open" />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'span' } }] },
+  ],
+});
+
+tester.run('atlas/no-raw-controls', atlas.rules['no-raw-controls'], {
+  valid: [{ code: `<><Button variant="ghost">Go</Button><Input value={v} /></>`, ...jsx }],
+  invalid: [
+    { code: `<button type="button" onClick={go}>Go</button>`, ...jsx, errors: [{ messageId: 'found', data: { name: 'button' } }] },
+    { code: `<input value={v} />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'input' } }] },
+  ],
+});
+
+tester.run('atlas/no-loading-text', atlas.rules['no-loading-text'], {
+  valid: [
+    { code: `<QueryState data={d} skeleton={<ListSkeleton />} empty={<Empty line="No issues" />}>{(d) => <Rows d={d} />}</QueryState>`, ...jsx },
+    // Not shown in the page: a log line, and a label a screen reader speaks.
+    `console.log('Loading…');`,
+    { code: `<Spinner aria-label="Loading…" />`, ...jsx },
+  ],
+  invalid: [
+    { code: `<p className="text-muted-foreground">Loading…</p>`, ...jsx, errors: [{ messageId: 'found' }] },
+    { code: `<div>{ready ? children : 'Opening...'}</div>`, ...jsx, errors: [{ messageId: 'found' }] },
+  ],
+});
+
+tester.run('atlas/attention-variant', atlas.rules['attention-variant'], {
+  valid: [{ code: `<Button variant="ghost">New issue</Button>`, ...jsx }],
+  invalid: [
+    { code: `<Button variant="attention">New issue</Button>`, ...jsx, errors: [{ messageId: 'found' }] },
+    { code: `<Button variant={waiting ? 'attention' : 'ghost'} />`, ...jsx, errors: [{ messageId: 'found' }] },
+  ],
+});
+
+tester.run('atlas/no-old-names', atlas.rules['no-old-names'], {
+  valid: [
+    { code: `<><Button variant="primary" /><Button variant="danger" /><Avatar size="sm" name={n} /></>`, ...jsx },
+    `import { PageHeader, PageBody } from '@/shell/PageHeader';`,
+    `import { Empty } from '@/components/ui/empty';`,
+  ],
+  invalid: [
+    { code: `<Button variant="destructive" />`, ...jsx, errors: [{ messageId: 'button', data: { old: 'destructive', now: 'danger' } }] },
+    { code: `<Button variant={main ? 'default' : 'outline'} />`, ...jsx, errors: [{ messageId: 'button' }, { messageId: 'button' }] },
+    { code: `<Avatar name={n} size={28} />`, ...jsx, errors: [{ messageId: 'avatar' }] },
+    { code: `import { PageHeader, Empty } from '@/shell/PageHeader';`, errors: [{ messageId: 'empty' }] },
+    { code: `import { LegacyEmpty } from './PageHeader';`, errors: [{ messageId: 'empty' }] },
+  ],
+});
