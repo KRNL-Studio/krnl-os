@@ -34,6 +34,7 @@ export function prefetchRoute(path: string) {
   // A page or board link (also inside a project) loads its editor or canvas, the slow part.
   if (/\/databases\/[^/]+/.test(path)) { void import('@/databases/DatabasePage'); return; }
   if (/\/docs\/[^/]+/.test(path)) return prefetchDocs();
+  if (/\/apps\/[^/]+/.test(path)) { void import('@/appPages/AppPageRoute'); return; }
   if (/\/boards\/[^/]+/.test(path)) return prefetchBoards();
   const page = path.slice(workspace[0].length).split('/')[0];
   if (page === '' || page === 'inbox') void import('@/inbox/Inbox');

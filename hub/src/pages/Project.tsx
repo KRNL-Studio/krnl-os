@@ -38,6 +38,7 @@ import { Card } from '@/components/ui/card';
 const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default: m.RowPage })));
 const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
 const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
+const AppPageRoute = lazy(() => import('@/appPages/AppPageRoute').then((m) => ({ default: m.AppPageRoute })));
 const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
 const DevmodePage = lazy(() => import('@/devmode/DevmodePage').then((m) => ({ default: m.DevmodePage })));
 
@@ -62,6 +63,7 @@ export function ProjectPage() {
       <Route path="databases/:databaseId/rows/:rowId" element={<Suspense fallback={<PageHeader title="Opening row…" />}><RowPage /></Suspense>} />
       <Route path="databases/:databaseId" element={<Suspense fallback={<PageHeader title="Opening database…" />}><DatabasePage /></Suspense>} />
       <Route path="docs/:docId" element={<Suspense fallback={<PageHeader title="Opening doc…" />}><DocPage /></Suspense>} />
+      <Route path="apps/:pageId" element={<Suspense fallback={<PageHeader title="Opening app page…" />}><AppPageRoute /></Suspense>} />
       <Route path="boards" element={<BoardsPage />} />
       <Route path="archive" element={<ProjectArchive />} />
       <Route path="rules" element={<ProjectRules />} />
