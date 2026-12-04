@@ -3,6 +3,7 @@ import { Logo } from '@/shell/Logo';
 import { MARK } from '@/shell/mark';
 import { cn } from '@/lib/utils';
 import { cellSize, revealOrder } from './ridge';
+import { REVEAL_MS, revealBegan, revealed } from './reveal';
 import { TextureField } from './TextureField';
 import './texture.css';
 
@@ -12,7 +13,6 @@ import './texture.css';
  * rasterised to 3 px cells and each cell lights as the front passes it, from the top right, over 600 ms; then the
  * vector mark crossfades in over 150 ms. With reduced motion the vector mark shows at once.
  */
-const REVEAL_MS = 600;
 const SIZE = 32;
 
 const PLACE = /translate\(([-\d.]+) ([-\d.]+)\) scale\(([-\d.]+)\)/.exec(MARK.place);
@@ -52,7 +52,7 @@ function prefersReducedMotion() {
 
 export function ColdStart({ label = 'Loading', className }: { label?: string; className?: string }) {
   const cells = useRef<HTMLCanvasElement>(null);
-  const [whole, setWhole] = useState(prefersReducedMotion);
+  const [whole, setWhole] = useState(() => prefersReducedMotion() || revealed());
 
   useEffect(() => {
     const el = cells.current;
@@ -72,7 +72,7 @@ export function ColdStart({ label = 'Loading', className }: { label?: string; cl
     el.style.height = `${(n * cd) / k}px`;
     const order = revealOrder(n);
     const out = ctx.createImageData(n, n);
-    const start = performance.now();
+    const start = revealBegan();
     let frame = 0;
     let last = -1;
     const tick = (now: number) => {

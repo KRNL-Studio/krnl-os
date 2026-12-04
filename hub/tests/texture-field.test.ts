@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { TextureField } from '../src/components/texture/TextureField';
 import { AgentGlyph } from '../src/components/texture/AgentGlyph';
 import { ColdStart } from '../src/components/texture/ColdStart';
+import { resetReveal } from '../src/components/texture/reveal';
 import { readTexture, TEXTURE_KEY, useTexture, writeTexture } from '../src/lib/texture';
 import { STEP_MS } from '../src/components/texture/ridge';
 
@@ -15,6 +16,9 @@ let root: Root;
 let reduced = false;
 let puts = 0;
 let intersect: ((entries: Array<{ isIntersecting: boolean }>) => void) | null = null;
+let resize: (() => void) | null = null;
+/** Listeners on the `(resolution: ...)` query, so a test can move the window to another screen. */
+let onResolution: Array<() => void> = [];
 
 function fakeContext(canvas: HTMLCanvasElement) {
   return {
@@ -41,6 +45,9 @@ beforeEach(() => {
   puts = 0;
   reduced = false;
   intersect = null;
+  resize = null;
+  onResolution = [];
+  resetReveal();
   localStorage.removeItem(TEXTURE_KEY);
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
     return fakeContext(this) as unknown as CanvasRenderingContext2D;
@@ -49,12 +56,19 @@ beforeEach(() => {
   window.matchMedia = ((q: string) => ({
     matches: q.includes('reduce') ? reduced : false,
     media: q,
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (_: string, fn: () => void) => {
+      if (q.includes('resolution')) onResolution.push(fn);
+    },
+    removeEventListener: (_: string, fn: () => void) => {
+      onResolution = onResolution.filter((f) => f !== fn);
+    },
   })) as unknown as typeof window.matchMedia;
   vi.stubGlobal(
     'ResizeObserver',
     class {
+      constructor(cb: () => void) {
+        resize = cb;
+      }
       observe() {}
       disconnect() {}
     },
@@ -163,6 +177,36 @@ describe('the field', () => {
     hidden.mockRestore();
   });
 
+  test('a resize redraws once after it settles, and a report of the same size not at all', () => {
+    reduced = true;
+    render(h(TextureField, { surface: 'band' }));
+    expect(puts).toBe(1);
+    act(() => resize?.());
+    act(() => vi.advanceTimersByTime(150));
+    expect(puts).toBe(1);
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue({ left: 0, top: 0, width: 800, height: 120, right: 800, bottom: 120, x: 0, y: 0, toJSON() {} } as DOMRect);
+    act(() => {
+      resize?.();
+      vi.advanceTimersByTime(50);
+      resize?.();
+    });
+    expect(puts).toBe(1);
+    act(() => vi.advanceTimersByTime(100));
+    expect(puts).toBe(2);
+  });
+
+  test('moving to a screen with another pixel ratio lays the cells out again', () => {
+    reduced = true;
+    render(h(TextureField, { surface: 'band' }));
+    const canvas = host.querySelector('canvas')!;
+    const cols = canvas.width;
+    const ratio = vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(1.25);
+    act(() => onResolution.forEach((fn) => fn()));
+    expect(puts).toBe(2);
+    expect(canvas.width).not.toBe(cols);
+    ratio.mockRestore();
+  });
+
   test('reduced motion is one still frame', () => {
     reduced = true;
     render(h(TextureField, { surface: 'chrome' }));
@@ -210,5 +254,17 @@ describe('the cold start', () => {
     expect(status.querySelector('[data-texture-field="cold"]')).not.toBeNull();
     expect(status.querySelector('[data-krnl-mark]')).not.toBeNull();
     expect(status.textContent).toContain('Opening');
+  });
+
+  test('builds the mark once, so a second loading screen does not start it again', () => {
+    vi.stubGlobal('Path2D', class {});
+    const mark = () => host.querySelector('[data-krnl-mark] svg')!.getAttribute('class') ?? '';
+    render(h(ColdStart, { key: 'a' }));
+    expect(mark()).toContain('opacity-0');
+    act(() => vi.advanceTimersByTime(800));
+    expect(mark()).toContain('opacity-100');
+    // The app swaps one loading screen for the next while it starts.
+    render(h(ColdStart, { key: 'b' }));
+    expect(mark()).toContain('opacity-100');
   });
 });

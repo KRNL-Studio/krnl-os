@@ -82,6 +82,8 @@ export function TextureField({ surface, clearFrom, texture: forced, still, class
     let lastFrame = 0;
     let resizeTimer = 0;
     let visible = true;
+    /** The size and scale of the last layout, so the observer's first report (or a move) does not redraw. */
+    let laidOut = '';
     let focused = typeof document === 'undefined' || document.hasFocus();
     const start = performance.now();
     const reduced = media('(prefers-reduced-motion: reduce)');
@@ -109,6 +111,7 @@ export function TextureField({ surface, clearFrom, texture: forced, still, class
     const layout = () => {
       const rect = host.getBoundingClientRect();
       const k = window.devicePixelRatio || 1;
+      laidOut = `${rect.width}x${rect.height}@${k}`;
       const width = rect.width;
       const height = surface === 'empty' && clearFrom !== undefined ? Math.min(rect.height, Math.max(0, clearFrom - 160)) : rect.height;
       // Shift by the wrapper's fractional device pixel so each cell starts on a pixel boundary.
@@ -184,6 +187,8 @@ export function TextureField({ surface, clearFrom, texture: forced, still, class
     const resized = new ResizeObserver(() => {
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
+        const rect = host.getBoundingClientRect();
+        if (`${rect.width}x${rect.height}@${window.devicePixelRatio || 1}` === laidOut) return;
         if (!hidden()) layout();
       }, 100);
     });
@@ -215,6 +220,16 @@ export function TextureField({ surface, clearFrom, texture: forced, still, class
       if (!hidden()) layout();
       refresh();
     };
+    // Moving the window to a screen with another pixel ratio changes the cell size but not the element's size.
+    let scale: MediaQueryList | null = null;
+    const onScale = () => {
+      scale?.removeEventListener('change', onScale);
+      scale = media(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      scale?.addEventListener('change', onScale);
+      if (laidOut && !hidden()) layout();
+    };
+    scale = media(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    scale?.addEventListener('change', onScale);
     document.addEventListener('visibilitychange', refresh);
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
@@ -233,6 +248,7 @@ export function TextureField({ surface, clearFrom, texture: forced, still, class
       window.removeEventListener('blur', onBlur);
       reduced?.removeEventListener('change', refresh);
       narrow?.removeEventListener('change', onNarrow);
+      scale?.removeEventListener('change', onScale);
     };
   }, [surface, clearFrom, texture, still]);
 
