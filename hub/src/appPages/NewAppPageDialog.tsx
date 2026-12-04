@@ -218,7 +218,7 @@ function FromDatabase({
   const databases = useQuery(api.databases.list, {
     workspaceId: w.workspace._id,
     ...(projectId ? { projectId: projectId as Id<'projects'> } : {}),
-  }) as Doc<'databases'>[] | undefined;
+  });
   const [chosen, setChosen] = useState('');
   const database = databases?.find((d) => d._id === chosen);
   if (!databases) return <p className="text-sm text-muted-foreground">Loading databases…</p>;

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, type ReactNode } from 'react';
+import { act, useEffect, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { getFunctionName } from 'convex/server';
@@ -72,7 +72,10 @@ let root: Root;
 let host: HTMLDivElement;
 let at = '';
 function Where() {
-  at = useLocation().pathname;
+  const { pathname } = useLocation();
+  useEffect(() => {
+    at = pathname;
+  }, [pathname]);
   return null;
 }
 beforeEach(() => {
@@ -109,7 +112,7 @@ const items = () => [...document.querySelectorAll('[cmdk-item]')].map((i) => i.t
 const button = (label: string) =>
   [...document.querySelectorAll('button')].find(
     (b) => b.textContent?.trim() === label || b.getAttribute('aria-label') === label,
-  ) as HTMLButtonElement | undefined;
+  );
 
 describe('making an App Page from the UI', () => {
   test('is offered only where docs can be edited', () => {
