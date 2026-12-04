@@ -1,0 +1,20 @@
+/* The phone form of a long menu (docs/design/kernel-ui-spec.md 3.10). */
+.menu-sheet {
+  border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+}
+.menu-sheet-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: var(--h-52);
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-md);
+  outline: none;
+}
+.menu-sheet-row:active {
+  background: var(--fill-pressed);
+}
+.menu-sheet-row:disabled {
+  opacity: 0.45;
+}
