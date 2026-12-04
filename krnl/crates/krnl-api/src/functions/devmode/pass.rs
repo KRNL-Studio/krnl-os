@@ -83,6 +83,58 @@ fn parse_keys(raw: &str) -> Result<Option<DevmodeKeys>, DevmodeKeysError> {
     }))
 }
 
+/// Where a local core keeps its own key set: the profile's `meta` table, in its encrypted database. It never
+/// syncs, and a portable export leaves it out (`snapshot::strip_host_bindings`).
+pub(crate) const LOCAL_KEYS: &str = "devmode_keys";
+
+/// ATLAS_DEVMODE_KEYS when it holds anything. Once set, it is the key set, usable or not.
+pub(in crate::functions) fn configured(raw: Option<String>) -> Option<String> {
+    raw.filter(|s| !js_trim(s).is_empty())
+}
+
+/// A local core's own key set, read from its database, or made and kept the first time it is needed. A
+/// desktop profile has nobody to set ATLAS_DEVMODE_KEYS, so it signs its passes with this one.
+pub(in crate::functions) fn local_keys(store: &krnl_store::Store) -> anyhow::Result<String> {
+    use krnl_store::rusqlite::{Connection, OptionalExtension};
+    let kept = |conn: &Connection| {
+        conn.query_row("select value from meta where key = ?1", [LOCAL_KEYS], |row| row.get::<_, String>(0)).optional()
+    };
+    if let Some(raw) = store.read(|r| Ok(kept(r.conn())?))? {
+        return Ok(raw);
+    }
+    store.write(|w| {
+        // Two first calls at once both get here: the first one's set stays.
+        w.conn().execute("insert or ignore into meta (key, value) values (?1, ?2)", [LOCAL_KEYS, &new_key_set()])?;
+        kept(w.conn())?.ok_or_else(|| anyhow::anyhow!("the dev mode key set was not kept"))
+    })
+}
+
+/// One new ES256 private key as a JWK set, in the shape ATLAS_DEVMODE_KEYS takes.
+fn new_key_set() -> String {
+    use rand::RngCore;
+    let secret = loop {
+        let mut d = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut d);
+        // Almost any 32 bytes is a valid key; draw again on the rare value that is not.
+        if let Ok(secret) = SecretKey::from_slice(&d) {
+            break secret;
+        }
+    };
+    let point = secret.public_key().to_sec1_point(false);
+    let part = |bytes: Option<&[u8]>| URL_SAFE_NO_PAD.encode(bytes.unwrap_or_default());
+    let mut id = [0u8; 6];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    json!({"keys":[{
+        "kty":"EC","crv":"P-256",
+        "x":part(point.x().map(|x| x.as_slice())),
+        "y":part(point.y().map(|y| y.as_slice())),
+        "d":URL_SAFE_NO_PAD.encode(secret.to_bytes()),
+        "kid":format!("local-{}", hex::encode(id)),
+        "alg":"ES256","use":"sig",
+    }]})
+    .to_string()
+}
+
 /// TS: lib/devmodePass.ts:13. The app's verifier refuses any longer lifetime.
 const PASS_SECONDS: i64 = 300;
 

@@ -136,9 +136,24 @@ pub(crate) fn sites_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option
     Ok(json!({"sites":out,"canManage":decider.as_ref().is_some_and(is_admin)}))
 }
 // TS: hub/convex/devmode.ts:110 (signing)
-fn signing(_: &Ctx, _: &Read, a: Value) -> Reply {
+// A local core without ATLAS_DEVMODE_KEYS signs with its own set, which the first pass or key set request
+// makes when there is none yet (devmode_http::key_set).
+fn signing(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     super::args::no_args(a)?;
-    shown(json!(pass::signs(std::env::var("ATLAS_DEVMODE_KEYS").ok().as_deref())))
+    if let Some(raw) = pass::configured(std::env::var("ATLAS_DEVMODE_KEYS").ok()) {
+        return shown(json!(pass::signs(Some(&raw))));
+    }
+    if ctx.app.mode() != "local" {
+        return shown(json!(false));
+    }
+    let kept: Option<String> = {
+        use krnl_store::rusqlite::OptionalExtension;
+        r.conn()
+            .query_row("select value from meta where key = ?1", [pass::LOCAL_KEYS], |row| row.get(0))
+            .optional()
+            .map_err(anyhow::Error::from)?
+    };
+    shown(json!(kept.is_none_or(|raw| pass::signs(Some(&raw)))))
 }
 // TS: hub/convex/devmode.ts:119 (manager)
 fn manager(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<(Doc, Doc)> {

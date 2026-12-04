@@ -57,6 +57,17 @@ impl Fixture {
         let set = [("ATLAS_DEVMODE_KEYS", keys), ("ATLAS_PUBLIC_URL", url.map(str::to_owned))];
         *self.env.lock().unwrap() = set.into_iter().filter_map(|(name, value)| Some((name, value?))).collect();
     }
+    /// The same core as a hosted one, whose callers remote_auth verifies: it makes no keys of its own.
+    fn hosted(mut self) -> Self {
+        let auth = crate::remote_auth::RemoteAuth::tokens(
+            &json!([{"sha256":"00".repeat(32),"email":"host@example.com"}]).to_string(),
+            None,
+        )
+        .unwrap();
+        Arc::get_mut(&mut self.w.app).expect("nothing else holds the app").install_remote_auth(auth);
+        assert_eq!(self.w.app.mode(), "hosted");
+        self
+    }
     fn at(&self, now: f64) {
         *self.clock.lock().unwrap() = now;
     }
@@ -635,7 +646,7 @@ async fn passes_have_exact_claims_unique_v4_jtis_and_rotation_uses_the_first_key
 // committed lastUsedAt, then keys and issuer.
 #[tokio::test]
 async fn pass_refusals_precede_key_checks_and_committed_access_is_not_rolled_back_by_signing_failure() {
-    let f = Fixture::new("dev-http-pass-order");
+    let f = Fixture::new("dev-http-pass-order").hosted();
     let mut notices = f.w.app.hub.subscribe();
     assert_eq!(f.get("/.well-known/devmode-jwks.json").await.2, "{\"keys\":[]}");
     refusal(&f.call("pass", json!({})).await, 503, "not_configured", "This KRNL OS does not issue dev mode passes yet");
@@ -674,6 +685,85 @@ async fn pass_refusals_precede_key_checks_and_committed_access_is_not_rolled_bac
     let limited = f.call("pass", json!({})).await;
     refusal(&limited, 429, "rate_limited", "Too many passes in a minute. Wait a moment.");
     assert!(limited.1["retry-after"].to_str().unwrap().parse::<u64>().unwrap() > 0);
+}
+
+// A local core has nobody to set ATLAS_DEVMODE_KEYS: it makes its own set the first time it is needed, keeps it in
+// its database, publishes only the public half, and signs every pass with it. The variable still wins when set.
+#[tokio::test]
+async fn a_local_core_makes_and_keeps_its_own_keys_when_none_are_configured() {
+    let f = Fixture::new("dev-http-local-keys");
+    let stored = || -> Option<String> {
+        use krnl_store::rusqlite::OptionalExtension;
+        f.w.app
+            .store
+            .read(|r| {
+                Ok(r.conn()
+                    .query_row("select value from meta where key = ?1", [pass::LOCAL_KEYS], |row| row.get(0))
+                    .optional()?)
+            })
+            .unwrap()
+    };
+    assert_eq!(stored(), None);
+    let process = pass::configured(std::env::var("ATLAS_DEVMODE_KEYS").ok());
+    if process.is_none() {
+        // Signing already says yes: the first pass makes the keys.
+        assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), json!(true));
+    }
+    let served = f.get("/.well-known/devmode-jwks.json").await;
+    assert_eq!(served.0, 200);
+    assert_eq!(served.1["access-control-allow-origin"], "*");
+    let jwks: Value = serde_json::from_str(&served.2).unwrap();
+    let published = jwks["keys"].as_array().unwrap();
+    assert_eq!(published.len(), 1);
+    assert!(published[0].get("d").is_none());
+    let kid = published[0]["kid"].as_str().unwrap().to_owned();
+    assert!(kid.starts_with("local-"), "{kid}");
+    let kept = stored().expect("the key set is kept in the database");
+    let private: Value = serde_json::from_str(&kept).unwrap();
+    assert!(!served.2.contains(private["keys"][0]["d"].as_str().unwrap()));
+    assert!(pass::signs(Some(&kept)));
+    if process.is_none() {
+        assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), json!(true));
+    }
+
+    // Every pass is signed with that one key, for this core's own address, and the set never changes.
+    for _ in 0..2 {
+        let response = f.call("pass", json!({})).await;
+        assert_eq!(response.0, 200, "{}", response.2);
+        let (header, claims) = verify(response.2["result"]["token"].as_str().unwrap(), &jwks).unwrap();
+        assert_eq!(header["kid"], json!(kid));
+        assert_eq!(claims["iss"], "http://127.0.0.1:46831");
+        assert_eq!(claims["aud"], APP);
+    }
+    assert_eq!(stored().as_deref(), Some(kept.as_str()));
+    assert_eq!(pass::local_keys(&f.w.app.store).unwrap(), kept);
+    assert_eq!(f.get("/.well-known/devmode-jwks.json").await.2, served.2);
+
+    // ATLAS_DEVMODE_KEYS, once set, is the key set, here as on a server.
+    f.configure(Some(key("configured", 3).to_string()), None);
+    let configured: Value = serde_json::from_str(&f.get("/.well-known/devmode-jwks.json").await.2).unwrap();
+    assert_eq!(configured["keys"][0]["kid"], "configured");
+    let response = f.call("pass", json!({})).await;
+    assert_eq!(verify(response.2["result"]["token"].as_str().unwrap(), &configured).unwrap().0["kid"], "configured");
+}
+
+// A hosted core never makes keys of its own: without ATLAS_DEVMODE_KEYS it issues no passes and says so.
+#[tokio::test]
+async fn a_hosted_core_without_configured_keys_makes_none() {
+    let f = Fixture::new("dev-http-hosted-keys").hosted();
+    assert_eq!(f.get("/.well-known/devmode-jwks.json").await.2, "{\"keys\":[]}");
+    refusal(&f.call("pass", json!({})).await, 503, "not_configured", "This KRNL OS does not issue dev mode passes yet");
+    if pass::configured(std::env::var("ATLAS_DEVMODE_KEYS").ok()).is_none() {
+        assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), json!(false));
+    }
+    let made: i64 =
+        f.w.app
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row("select count(*) from meta where key = 'devmode_keys'", [], |row| row.get(0))?)
+            })
+            .unwrap();
+    assert_eq!(made, 0);
 }
 
 // TS: hub/tests/devmode-pass.test.ts:129. The pass path rechecks folder/origin/site/member state on every request.
@@ -730,9 +820,10 @@ async fn unusable_key_sets_never_publish_private_fields_and_signing_shares_the_s
     assert!(!pass::signs(None));
     assert!(!pass::signs(Some("")));
     assert!(pass::signs(Some(&b.to_string())));
-    // The query reads the process's ATLAS_DEVMODE_KEYS, as the routes do.
-    let process = std::env::var("ATLAS_DEVMODE_KEYS").ok();
-    assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), pass::signs(process.as_deref()));
+    // The query reads the process's ATLAS_DEVMODE_KEYS, as the routes do. Without it this local core signs
+    // with its own keys.
+    let process = pass::configured(std::env::var("ATLAS_DEVMODE_KEYS").ok());
+    assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), process.is_none_or(|raw| pass::signs(Some(&raw))));
     f.configure(Some(b.to_string()), None);
     let r = f.get("/.well-known/devmode-jwks.json").await;
     let public: Value = serde_json::from_str(&r.2).unwrap();

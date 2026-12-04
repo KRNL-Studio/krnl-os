@@ -862,7 +862,9 @@ fn strip_host_bindings(conn: &Connection) -> Result<()> {
          delete from fileUploads;
          delete from fileUploadNonces;
          delete from receipts;
-         delete from meta where key like 'cloud_workspace_%' or key like 'hosted_%';",
+         delete from meta where key like 'cloud_workspace_%' or key like 'hosted_%';
+         -- This profile's own dev mode signing keys (functions::devmode::pass::LOCAL_KEYS).
+         delete from meta where key = 'devmode_keys';",
     )?;
     crate::backup::clear_first_backup_receipts(conn)?;
     Ok(())
