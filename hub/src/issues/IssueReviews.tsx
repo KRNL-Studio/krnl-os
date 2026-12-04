@@ -8,9 +8,7 @@ import { Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
@@ -25,9 +23,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
-import { cn } from '@/lib/utils';
-
-const count = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
+import { Hint } from '@/components/Hint';
 
 /** "Review round 2 of 2 · 1 blocking", as the issue page and the issues list say it. */
 export function reviewSummary(review: NonNullable<Doc<'issues'>['review']>, allowed: number) {
@@ -36,31 +32,34 @@ export function reviewSummary(review: NonNullable<Doc<'issues'>['review']>, allo
   return `${where} · ${review.verdict === 'approve' ? 'approved' : 'changes asked for'}`;
 }
 
-/** The issue's latest round on a list row or card. Nothing for an issue never reviewed. */
-export function ReviewChip({
-  issue,
-  maxRounds,
-  className,
-}: {
-  issue: Doc<'issues'>;
-  maxRounds: number;
-  className?: string;
-}) {
-  if (!issue.review) return null;
-  return (
-    <Badge tone={issue.review.blocking ? 'blocked' : 'neutral'} className={cn('font-normal', className)}>
-      {reviewSummary(issue.review, maxRounds + (issue.extraRounds ?? 0))}
-    </Badge>
-  );
+/** What the header's "⋯" needs to offer "Record a review round": the same query the section reads. */
+export function useReviewState(issueId: Id<'issues'>) {
+  const data = useQuery(api.reviews.list, { issueId });
+  if (!data) return undefined;
+  const allowed = data.maxRounds + data.extraRounds;
+  return { canRecord: data.canRecord && data.rounds.length < allowed, round: data.rounds.length + 1, allowed };
 }
 
-export function IssueReviews({ issueId, issuesPath }: { issueId: Id<'issues'>; issuesPath: string }) {
+/**
+ * The review rounds of an issue (KOB-125), rendered only once there is one (spec 7). Recording a round starts from
+ * the header's "⋯", which opens the dialog held here through `recording`.
+ */
+export function IssueReviews({
+  issueId,
+  issuesPath,
+  recording,
+  onRecording,
+}: {
+  issueId: Id<'issues'>;
+  issuesPath: string;
+  recording: boolean;
+  onRecording: (open: boolean) => void;
+}) {
   const data = useQuery(api.reviews.list, { issueId });
   const allowRound = useMutation(api.reviews.allowRound);
   const promote = useMutation(api.reviews.promote);
-  const [recording, setRecording] = useState(false);
   const [busy, setBusy] = useState(false);
-  if (!data || (!data.rounds.length && !data.canRecord)) return null;
+  if (!data) return null;
   const { rounds, canRecord, canDecide } = data;
   const allowed = data.maxRounds + data.extraRounds;
   const latest = rounds[rounds.length - 1];
@@ -79,112 +78,90 @@ export function IssueReviews({ issueId, issuesPath }: { issueId: Id<'issues'>; i
   };
 
   return (
-    <section className="mt-8" aria-label="Reviews">
-      <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1">
-        <h2 className="text-base font-semibold">Reviews</h2>
-        <p className="text-sm text-muted-foreground">
-          {latest
-            ? reviewSummary(
-                {
-                  round: latest.round,
-                  verdict: latest.verdict,
-                  blocking: latest.findings.filter((f) => f.blocking).length,
-                },
-                allowed,
-              )
-            : `None yet. This project allows ${count(data.maxRounds, 'round')}.`}
-        </p>
-        <div className="ml-auto flex gap-1">
-          {canDecide && atLimit && (
-            <Button
-              variant="ghost"
-              size="xs"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  const extra = await allowRound({ issueId });
-                  toast.success(`Round ${data.maxRounds + extra} allowed`);
-                })
-              }
-            >
-              <Plus /> Allow one more round
-            </Button>
-          )}
-          {canRecord && !atLimit && (
-            <Button variant="ghost" size="xs" aria-haspopup="dialog" onClick={() => setRecording(true)}>
-              <Plus /> Record a round
-            </Button>
-          )}
-        </div>
-      </div>
-      {rounds.length > 0 && (
-        <ol className="space-y-4">
-          {rounds.map((r) => (
-            <li key={r._id} className="space-y-2">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-base">
-                <span className="font-medium">Round {r.round}</span>
-                <Badge tone={r.verdict === 'approve' ? 'done' : 'orange'}>
-                  {r.verdict === 'approve' ? 'Approved' : 'Changes asked for'}
-                </Badge>
-                <span className="min-w-0 text-sm text-muted-foreground">
-                  {r.reviewer}
-                  {r.model && ` (${r.model})`}
-                  {r.pr && ` · ${r.pr}`}
-                  {r.commit && (
-                    <>
-                      {' '}
-                      · <code className="text-xs">{r.commit.slice(0, 7)}</code>
-                    </>
-                  )}
-                  {' · '}
-                  {formatDistanceToNowStrict(r.at, { addSuffix: true })}
-                </span>
-              </div>
-              {r.findings.length > 0 && (
-                <Card render={<ul />} variant="list" aria-label={`Findings of round ${r.round}`}>
-                  {r.findings.map((f, i) => (
-                    <li key={i} className="flex flex-wrap items-start gap-x-3 gap-y-1 px-3 py-2 text-base">
-                      <p className="min-w-0 flex-1 break-words whitespace-pre-wrap">{f.text}</p>
-                      <span className="flex shrink-0 items-center gap-2">
-                        {f.blocking && <Badge tone="blocked">Blocking</Badge>}
-                        {f.issueId ? (
-                          <Link
-                            to={`${issuesPath}/${f.issueId}`}
-                            className="font-mono text-xs text-muted-foreground hover:text-foreground"
-                          >
-                            {f.issueKey ?? 'Issue'}
-                          </Link>
-                        ) : (
-                          canDecide && (
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              disabled={busy}
-                              aria-label={`Make an issue: ${f.text.length > 60 ? `${f.text.slice(0, 59)}…` : f.text}`}
-                              onClick={() =>
-                                void run(async () => {
-                                  const made = await promote({ reviewId: r._id, index: i });
-                                  toast.success(`${made.key} created`);
-                                })
-                              }
-                            >
-                              Make an issue
-                            </Button>
-                          )
-                        )}
-                      </span>
-                    </li>
-                  ))}
-                </Card>
-              )}
-            </li>
-          ))}
-        </ol>
-      )}
-      {data.blocking.length > 0 && (
-        <p className="mt-3 text-xs text-muted-foreground">
-          Only these findings block in this project: {data.blocking.join('; ')}.
-        </p>
+    <>
+      {latest && (
+        <section className="mt-8" aria-label="Reviews">
+          <div className="mb-2 flex h-7 items-center gap-2">
+            <h2 className="type-section">Reviews</h2>
+            <span className="min-w-0 truncate text-sm text-subtle-foreground">
+              {reviewSummary({ round: latest.round, verdict: latest.verdict, blocking: latest.findings.filter((f) => f.blocking).length }, allowed)}
+            </span>
+            {canDecide && atLimit && (
+              <Button
+                variant="ghost"
+                size="xs"
+                className="ml-auto"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    const extra = await allowRound({ issueId });
+                    toast.success(`Round ${data.maxRounds + extra} allowed`);
+                  })
+                }
+              >
+                Allow one more round
+              </Button>
+            )}
+          </div>
+          <ol className="flex flex-col gap-4">
+            {rounds.map((r) => (
+              <li key={r._id} className="flex flex-col gap-1">
+                <div className="flex min-h-7 flex-wrap items-center gap-x-2 text-sm">
+                  <span className="font-medium">Round {r.round}</span>
+                  <span className="text-muted-foreground">{r.verdict === 'approve' ? 'Approved' : 'Changes asked for'}</span>
+                  <span className="min-w-0 text-xs text-subtle-foreground">
+                    {r.reviewer}
+                    {r.model && ` (${r.model})`}
+                    {r.pr && ` · ${r.pr}`}
+                    {r.commit && (
+                      <>
+                        {' · '}
+                        <code className="font-mono">{r.commit.slice(0, 7)}</code>
+                      </>
+                    )}
+                    {' · '}
+                    {formatDistanceToNowStrict(r.at, { addSuffix: true })}
+                  </span>
+                </div>
+                {r.findings.length > 0 && (
+                  <ul aria-label={`Findings of round ${r.round}`} className="flex flex-col">
+                    {r.findings.map((f, i) => (
+                      <li key={i} className="flex min-h-8 flex-wrap items-start gap-x-3 gap-y-1 py-1.5 text-sm">
+                        <span aria-hidden className="mt-2 size-1 shrink-0 rounded-full bg-faint-foreground" />
+                        <p className="min-w-0 flex-1 break-words whitespace-pre-wrap">{f.text}</p>
+                        <span className="flex shrink-0 items-center gap-2">
+                          {f.blocking && <span className="text-xs text-danger-fg">Blocking</span>}
+                          {f.issueId ? (
+                            <Link to={`${issuesPath}/${f.issueId}`} className="font-mono text-xs text-subtle-foreground hover:text-foreground">
+                              {f.issueKey ?? 'Issue'}
+                            </Link>
+                          ) : (
+                            canDecide && (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={busy}
+                                aria-label={`Make an issue: ${f.text.length > 60 ? `${f.text.slice(0, 59)}…` : f.text}`}
+                                onClick={() =>
+                                  void run(async () => {
+                                    const made = await promote({ reviewId: r._id, index: i });
+                                    toast.success(`${made.key} created`);
+                                  })
+                                }
+                              >
+                                Make an issue
+                              </Button>
+                            )
+                          )}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            ))}
+          </ol>
+        </section>
       )}
       {canRecord && (
         <RecordRound
@@ -194,10 +171,10 @@ export function IssueReviews({ issueId, issuesPath }: { issueId: Id<'issues'>; i
           allowed={allowed}
           blockingKinds={data.blocking}
           open={recording}
-          onOpenChange={setRecording}
+          onOpenChange={onRecording}
         />
       )}
-    </section>
+    </>
   );
 }
 
@@ -255,7 +232,7 @@ function RecordRound({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent size="md">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -266,7 +243,7 @@ function RecordRound({
             <DialogTitle>
               Record review round {round} of {allowed}
             </DialogTitle>
-            <DialogDescription>Who reviewed what, the verdict, and what they found.</DialogDescription>
+            <DialogDescription className="sr-only">Who reviewed what, the verdict, and what they found.</DialogDescription>
           </DialogHeader>
           <div className="my-4 max-h-[60vh] space-y-3 overflow-y-auto pr-1">
             <div className="grid gap-3 sm:grid-cols-2">
@@ -342,19 +319,21 @@ function RecordRound({
                     <span className="sr-only">Finding {i + 1}: </span>
                     Blocking
                   </label>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={`Remove finding ${i + 1}`}
-                    onClick={() =>
-                      setFindings((all) =>
-                        all.length === 1 ? [{ text: '', blocking: false }] : all.filter((_, j) => j !== i),
-                      )
-                    }
-                  >
-                    <X />
-                  </Button>
+                  <Hint label={`Remove finding ${i + 1}`}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Remove finding ${i + 1}`}
+                      onClick={() =>
+                        setFindings((all) =>
+                          all.length === 1 ? [{ text: '', blocking: false }] : all.filter((_, j) => j !== i),
+                        )
+                      }
+                    >
+                      <X />
+                    </Button>
+                  </Hint>
                 </div>
               ))}
               <Button
@@ -366,13 +345,11 @@ function RecordRound({
                 <Plus /> Add a finding
               </Button>
               {blockingKinds.length > 0 && (
-                <p className="text-xs text-muted-foreground">
-                  Mark a finding blocking only for: {blockingKinds.join('; ')}.
-                </p>
+                <p className="text-xs text-subtle-foreground">Blocking only for: {blockingKinds.join('; ')}</p>
               )}
             </fieldset>
             {approvesWithBlocking && (
-              <p role="alert" className="text-sm text-destructive">
+              <p role="alert" className="text-xs text-danger-fg">
                 A round that approves has no blocking findings. Choose Changes asked for, or untick Blocking.
               </p>
             )}
@@ -382,7 +359,7 @@ function RecordRound({
               Cancel
             </Button>
             <Button type="submit" disabled={busy || approvesWithBlocking}>
-              {busy ? 'Recording…' : 'Record round'}
+              Record round
             </Button>
           </DialogFooter>
         </form>
