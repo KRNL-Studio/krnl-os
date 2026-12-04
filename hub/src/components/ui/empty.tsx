@@ -1,40 +1,121 @@
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { Link } from 'react-router';
+import type { LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { TextureField } from '@/components/texture/TextureField';
+import { cn } from '@/lib/utils';
+import './states.css';
 
 /**
- * An empty state is one line (docs/design/kernel-ui-spec.md 3.14): 13/400 text-2, 96 px below the top of the space
- * the content would fill, with at most one action and an optional key hint. No title and paragraph. The page's
- * header and filters stay. A full-panel empty carries the texture; one inside a section does not.
+ * An empty state is one line (docs/design/kernel-ui-spec.md 3.14): 13/400 text-2, centred in the space the content
+ * would fill, with at most one action and an optional key hint. No title and no paragraph. The page's header,
+ * filters and view switch stay.
  *
- * Contract from wave 2.0; wave 2c owns it. The old title-and-paragraph Empty is `LegacyEmpty` in
- * shell/PageHeader.tsx until wave 5.
+ * A full-panel empty (the default) carries the texture (5.2): the field covers the panel body from its top edge to
+ * 160 px above the line, the full width of the panel, so it composes with its origin beyond the panel's top right
+ * as every other field does. An empty inside a section passes `texture={false}`: it sits 96 px down, with no field.
+ *
+ * The old title-and-paragraph Empty is `LegacyEmpty` in shell/PageHeader.tsx until wave 5.
  */
-export type EmptyAction = { label: string; onClick?: () => void; href?: string; variant?: 'ghost' | 'attention' };
+export type EmptyAction = {
+  label: string;
+  onClick?: () => void;
+  href?: string;
+  variant?: 'ghost' | 'attention';
+  /** A 14 px leading icon, so a ghost action reads as a button and not as a second line of text. */
+  icon?: LucideIcon;
+};
 
 export type EmptyProps = {
   line: string;
+  /** A second line with a key hint, such as "Press C to add one". */
   hint?: ReactNode;
   action?: EmptyAction;
-  /** Default true: a full-panel empty. Pass false inside a section. */
+  /** Default true: a full-panel empty, with the texture. Pass false inside a section. */
   texture?: boolean;
+  className?: string;
 };
 
-export function Empty({ line, hint, action, texture = true }: EmptyProps) {
+/** Where the field goes: the panel (the shell's inset, or a `data-texture-host` in the gallery). */
+const PANEL = '[data-slot=sidebar-inset], [data-texture-host]';
+/** Where the panel body starts: the page body, below the header and its chips row. */
+const BODY = '[data-slot=page-body]';
+
+type Box = { left: number; top: number; width: number; height: number };
+
+/**
+ * The field's box relative to the Empty: from the top of the page body (or the panel) to the line, across the whole
+ * panel. Pure, so the geometry is tested without a layout engine.
+ */
+export function fieldBox(empty: DOMRect, line: DOMRect, panel: DOMRect, body: DOMRect | null): Box {
+  const top = Math.max(panel.top, body?.top ?? panel.top);
+  return {
+    left: panel.left - empty.left,
+    top: top - empty.top,
+    width: panel.width,
+    height: Math.max(0, line.top - top),
+  };
+}
+
+const sameBox = (a: Box | null, b: Box) =>
+  !!a && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+
+/** Measures the field's box and keeps it current as the panel or the Empty changes size. */
+function useFieldBox(on: boolean, root: RefObject<HTMLDivElement | null>, line: RefObject<HTMLParagraphElement | null>) {
+  const [box, setBox] = useState<Box | null>(null);
+  useLayoutEffect(() => {
+    const el = root.current;
+    const text = line.current;
+    if (!on || !el || !text) return;
+    const panel = el.closest<HTMLElement>(PANEL) ?? el.parentElement ?? el;
+    const body = el.closest<HTMLElement>(BODY);
+    const measure = () => {
+      const next = fieldBox(
+        el.getBoundingClientRect(),
+        text.getBoundingClientRect(),
+        panel.getBoundingClientRect(),
+        body && panel.contains(body) ? body.getBoundingClientRect() : null,
+      );
+      setBox((prev) => (sameBox(prev, next) ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const watch = new ResizeObserver(measure);
+    watch.observe(panel);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [on, root, line]);
+  return box;
+}
+
+export function Empty({ line, hint, action, texture = true, className }: EmptyProps) {
+  const root = useRef<HTMLDivElement>(null);
+  const lineRef = useRef<HTMLParagraphElement>(null);
+  const box = useFieldBox(texture, root, lineRef);
+  const style: CSSProperties = box
+    ? { position: 'absolute', left: box.left, top: box.top, width: box.width, height: box.height }
+    : { position: 'absolute', inset: 0 };
   return (
-    <div data-slot="empty" className="relative flex flex-col items-center px-4 pt-24 pb-16 text-center">
-      {texture && <TextureField surface="empty" className="absolute inset-x-0 top-0 h-full" />}
-      <p className="relative text-sm text-muted-foreground">{line}</p>
-      {hint && <p className="relative mt-1 text-xs text-subtle-foreground">{hint}</p>}
+    <div
+      ref={root}
+      data-slot="empty"
+      data-texture={texture ? '' : undefined}
+      className={cn('relative flex flex-col items-center px-4 pb-16 text-center', texture ? 'empty-panel' : 'pt-24', className)}
+    >
+      {texture && <TextureField surface="empty" clearFrom={box?.height} style={style} />}
+      <p ref={lineRef} className="relative z-1 text-sm text-muted-foreground">
+        {line}
+      </p>
+      {hint && <p className="relative z-1 mt-1 text-xs text-subtle-foreground">{hint}</p>}
       {action && (
         <Button
-          className="relative mt-4"
+          className="relative z-1 mt-4"
           size="sm"
           variant={action.variant ?? 'ghost'}
           onClick={action.onClick}
           render={action.href ? <Link to={action.href} /> : undefined}
         >
+          {action.icon && <action.icon aria-hidden />}
           {action.label}
         </Button>
       )}
