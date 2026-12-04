@@ -24,6 +24,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Timeline } from './Timeline';
+import { NoDateProperty } from './NoDateProperty';
 import { Cell } from './Cell';
 import { nestedRows } from '../../shared/databaseHierarchy';
 import { SubitemToggle, RowMenu } from './Subitems';
@@ -78,6 +79,8 @@ export type ViewProps = {
   change: (config: ViewConfig) => void;
   edit: (row: DatabaseRow, values: Values, order?: number) => void;
   open: (row: DatabaseRow) => void;
+  /** Opens the new property dialog, for a calendar or timeline with no date property. Absent when it cannot be. */
+  addProperty?: () => void;
 };
 /** A card's properties: names in one column, values in the next. A name sits on its value's first line. */
 function Fields({ row, props, only }: { row: DatabaseRow; props: ViewProps; only?: Property[] }) {
@@ -703,8 +706,7 @@ function Calendar(props: ViewProps) {
   const mode = props.config.settings?.calendarMode ?? 'month';
   const days = calendarDays(props.anchor, mode);
   const [active, setActive] = useState<DatabaseRow>();
-  if (!property)
-    return <p className="text-base text-muted-foreground p-6">Add a date property to place rows on a calendar.</p>;
+  if (!property) return <NoDateProperty view="calendar" onAdd={props.addProperty} />;
   const move = (amount: number) => {
     const date = new Date(`${props.anchor}T00:00:00Z`);
     if (mode === 'month') {
