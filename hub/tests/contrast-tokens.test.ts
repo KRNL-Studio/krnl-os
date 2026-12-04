@@ -233,12 +233,15 @@ describe('people on a board', () => {
 
 // The calendar's picked day (src/components/DateField.tsx) is an ink fill, and focus lands on it when the field has a
 // value. A ring drawn on the fill measured 1.8:1 in light and 1.5:1 in dark, so it stands 2px off the day on the
-// popover, as a selected colour swatch's does (PropertyEditor), and is measured there.
+// popover, as a selected colour swatch's does (PropertyEditor), and is measured there. Since spec 2.10 that is the one
+// global ring (2px off every control), so the calendar must not draw its own or switch the outline off.
 describe('the calendar focus ring', () => {
   it.each(['light', 'dark'] as const)('stands off the picked day, on the popover, at 3:1 or more (%s)', (theme) => {
     expect(ratio(theme, 'ring', 'popover')).toBeGreaterThanOrEqual(LINE);
     const day = readFileSync(new URL('../src/components/DateField.tsx', import.meta.url), 'utf8');
-    expect(day).toMatch(/focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-popover/);
+    const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
+    expect(css).toMatch(/:focus-visible \{\s*outline: 2px solid var\(--ring\);\s*outline-offset: 2px;/);
+    expect(day).not.toMatch(/focus-visible:ring|outline-none|outline-hidden/);
   });
 });
 
