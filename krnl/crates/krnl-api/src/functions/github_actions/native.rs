@@ -222,7 +222,8 @@ impl GitHub<'_> {
             }
             Source::Owner(owner_id) => self
                 .token_repos(|found| {
-                    Ok((found.repo.id == repo_id && found.owner.id == owner_id).then(|| Proved {
+                    let wanted = found.repo.id == repo_id && found.owner.id == owner_id;
+                    Ok(wanted.then_some(Proved {
                         account: found.owner.login,
                         account_type: found.owner.kind,
                         repo: found.repo,
@@ -269,15 +270,18 @@ fn check_claim(r: &Read, workspace: &str, source: Source) -> AppResult<()> {
     }
 }
 
-/// What this project may still pick from, checked inside one read: the repositories it has, and
-/// each source's claim in its workspace.
+/// The repositories a project has, what GitHub found with each one's claim in the workspace, and
+/// whether the workspace has any installation at all.
+type Choices<T> = (HashSet<u64>, Vec<(Claim, T)>, bool);
+
+/// What this project may still pick from, checked inside one read.
 fn choices<T>(
     ctx: &ActionCtx,
     project: &str,
     owner: &crate::functions::github_device::Owner,
     found: Vec<T>,
     source: impl Fn(&T) -> Source,
-) -> AppResult<(HashSet<u64>, Vec<(Claim, T)>, bool)> {
+) -> AppResult<Choices<T>> {
     ctx.query(|ctx, r| {
         let (project_row, _) = managed(ctx, r, project, None)?;
         owner.check(ctx, r)?;
