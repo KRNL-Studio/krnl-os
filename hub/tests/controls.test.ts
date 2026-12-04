@@ -363,6 +363,16 @@ describe('FilterChip', () => {
     expect(edit.mock.calls.map((c) => c[0])).toEqual(['field', 'op', 'value']);
     expect(host.querySelector('[data-segment=value]')?.textContent).toBe('Bug, Phone +1');
   });
+
+  test('every segment keeps the one focus ring, drawn inside the chip', async () => {
+    await render(h(FilterChip, { field: 'Status', op: 'is', values: ['Todo'], onEdit: () => {}, onRemove: () => {} }));
+    const buttons = [...host.querySelectorAll<HTMLElement>('[data-slot=filter-chip] > button')];
+    expect(buttons).toHaveLength(4);
+    for (const b of buttons) {
+      expect(b.className).not.toMatch(/(^|\s)outline-(none|hidden)(\s|$)/);
+      expect(b.className).toContain('focus-visible:-outline-offset-2');
+    }
+  });
 });
 
 describe('SegmentedControl', () => {

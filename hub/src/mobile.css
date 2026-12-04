@@ -263,8 +263,8 @@
   [data-slot='segmented'][data-block] > [data-slot='segment'] { padding-inline: 4px; }
   /* FilterChip (spec 3.6): a 32 px face; each segment reaches 44 px to the touch, above and below the face. */
   [data-slot='filter-chip'] { height: 32px; }
-  [data-slot='filter-chip'] > button { min-height: 0; min-width: 0; padding-inline: 10px; }
-  [data-slot='filter-chip'] > button:last-child { width: 32px; padding-inline: 0; }
+  [data-slot='filter-chip'] > button { min-height: 0; min-width: 44px; justify-content: center; padding-inline: 10px; }
+  [data-slot='filter-chip'] > button:last-child { width: 44px; padding-inline: 0; }
   [data-slot='filter-chip'] > button::after { content: ''; position: absolute; inset: -6px 0; }
   [data-slot='filter-chips'] { min-height: var(--h-44); gap: 8px; }
   /* The Display popover's rows are touch rows. */

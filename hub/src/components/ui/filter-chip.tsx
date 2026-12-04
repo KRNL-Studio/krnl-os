@@ -38,7 +38,7 @@ export type FilterChipProps = {
 };
 
 const segment =
-  'filter-chip-segment relative inline-flex h-full min-w-0 items-center px-2 outline-none transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 aria-expanded:bg-fill-selected';
+  'filter-chip-segment relative inline-flex h-full min-w-0 items-center px-2 transition-colors focus-visible:z-10 focus-visible:-outline-offset-2 duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 aria-expanded:bg-fill-selected';
 
 export function FilterChip({ field, op, values, pickers, onEdit, onRemove, className }: FilterChipProps) {
   // Field and value open the same picker; the segment clicked is its anchor.
