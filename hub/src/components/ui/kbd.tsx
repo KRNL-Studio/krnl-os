@@ -1,3 +1,4 @@
+import { keyLabel } from "@/lib/shortcuts"
 import { cn } from "@/lib/utils"
 
 /*
@@ -32,4 +33,24 @@ function KbdGroup({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-export { Kbd, KbdGroup }
+/**
+ * A shortcut as caps (spec 3.12). Each inner array is one chord pressed together; a second chord is a sequence,
+ * shown as "G then I". Keys are named as `lib/shortcuts.ts` names them (`Mod`, `Shift`, `Enter`, `K`) and drawn
+ * for this system: ⌘ ⇧ ↵ on a Mac, Ctrl, Shift, Enter elsewhere.
+ */
+function KbdKeys({ keys, mac, className }: { keys: string[][]; mac?: boolean; className?: string }) {
+  return (
+    <KbdGroup className={className}>
+      {keys.map((chord, i) => (
+        <span key={i} className="inline-flex items-center gap-1">
+          {i > 0 && <span className="px-0.5 text-2xs text-subtle-foreground">then</span>}
+          {chord.map((k) => (
+            <Kbd key={k}>{keyLabel(k, mac)}</Kbd>
+          ))}
+        </span>
+      ))}
+    </KbdGroup>
+  )
+}
+
+export { Kbd, KbdGroup, KbdKeys }

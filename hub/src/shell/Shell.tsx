@@ -59,7 +59,6 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
-import { TooltipProvider } from '@/components/ui/tooltip';
 import { Kbd } from '@/components/ui/kbd';
 import { Loading, PageLoading } from './Loading';
 import { WorkspaceContext, isAdmin, type WorkspaceData, ShellActions, useShellActions } from './workspace';
@@ -165,22 +164,20 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
     <ShellActions.Provider value={actions}>
       <PresenceProvider>
         <SkipLink />
-        <TooltipProvider>
-          <SidebarProvider>
-            <PanelBoundary label="sidebar">
-              <AppSidebar data={data} />
+        <SidebarProvider>
+          <PanelBoundary label="sidebar">
+            <AppSidebar data={data} />
+          </PanelBoundary>
+          {/* The skip link's target. It takes focus from the link only, so it draws no ring of its own. */}
+          <SidebarInset id={MAIN_ID} tabIndex={-1} className="min-w-0 outline-none">
+            <ClosingBanner />
+            <PanelBoundary label="page" header={<PageHeader title="Page unavailable" />}>
+              <Suspense fallback={<PageLoading />}>
+                <Outlet />
+              </Suspense>
             </PanelBoundary>
-            {/* The skip link's target. It takes focus from the link only, so it draws no ring of its own. */}
-            <SidebarInset id={MAIN_ID} tabIndex={-1} className="min-w-0 outline-none">
-              <ClosingBanner />
-              <PanelBoundary label="page" header={<PageHeader title="Page unavailable" />}>
-                <Suspense fallback={<PageLoading />}>
-                  <Outlet />
-                </Suspense>
-              </PanelBoundary>
-            </SidebarInset>
-          </SidebarProvider>
-        </TooltipProvider>
+          </SidebarInset>
+        </SidebarProvider>
         <CommandMenu
           open={paletteOpen}
           onOpenChange={setPaletteOpen}
