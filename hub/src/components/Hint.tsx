@@ -1,6 +1,7 @@
-import { useSyncExternalStore, type ReactElement } from 'react';
+import type { ReactElement } from 'react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { KbdKeys } from '@/components/ui/kbd';
+import { useCanHover } from '@/lib/hover';
 import { shortcut as findShortcut, type ShortcutId } from '@/lib/shortcuts';
 
 /**
@@ -19,6 +20,8 @@ export type HintProps = {
   shortcut?: ShortcutId;
   side?: 'top' | 'bottom' | 'left' | 'right';
   align?: 'start' | 'center' | 'end';
+  /** Holds the hint open. Only the gallery and tests use it; a screen leaves it to hover and focus. */
+  open?: boolean;
   /** The control the hint describes: one element that takes a ref and passes its props to the DOM. */
   children: ReactElement;
 };
@@ -28,29 +31,10 @@ export function ShortcutKeys({ id }: { id: ShortcutId }) {
   return <KbdKeys keys={findShortcut(id).keys} />;
 }
 
-const HOVER = '(hover: hover)';
-
-function subscribe(onChange: () => void) {
-  if (typeof window === 'undefined' || !window.matchMedia) return () => {};
-  const media = window.matchMedia(HOVER);
-  media.addEventListener('change', onChange);
-  return () => media.removeEventListener('change', onChange);
-}
-
-/** True where the main pointer can hover. Without matchMedia (tests, old engines) hints stay on. */
-export function canHover() {
-  if (typeof window === 'undefined' || !window.matchMedia) return true;
-  return window.matchMedia(HOVER).matches;
-}
-
-function useCanHover() {
-  return useSyncExternalStore(subscribe, canHover, () => true);
-}
-
-export function Hint({ label, shortcut, side = 'bottom', align = 'center', children }: HintProps) {
+export function Hint({ label, shortcut, side = 'bottom', align = 'center', open, children }: HintProps) {
   const hover = useCanHover();
   return (
-    <Tooltip disabled={!label || !hover}>
+    <Tooltip disabled={!label || !hover} open={open}>
       <TooltipTrigger render={children} />
       <TooltipContent
         side={side}
