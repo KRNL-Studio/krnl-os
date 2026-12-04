@@ -43,7 +43,7 @@ impl Scope {
             | Table::IssueMoves
             | Table::IssueViews
             | Table::RunIssues => Some(Scope::Issues),
-            Table::Channels | Table::Messages => Some(Scope::Chat),
+            Table::Channels | Table::Messages | Table::MessageMedia => Some(Scope::Chat),
             // Pages, their history and content, and databases, which live in pages.
             Table::DatabaseChanges
             | Table::DatabaseComments
@@ -194,6 +194,7 @@ pub fn v2_table(table: Table) -> Option<V2Table> {
         | Table::WorkingRules => (Workspace, Direct),
         Table::Channels => (Chat, Direct),
         Table::Messages => (Chat, Inherit("channelId", Table::Channels)),
+        Table::MessageMedia => (Chat, Inherit("messageId", Table::Messages)),
         Table::Issues | Table::Sites | Table::ChangelogEntries => (Issues, Direct),
         Table::IssueActivity
         | Table::IssueDescriptions
@@ -539,7 +540,7 @@ mod v2_tests {
                 ],
                 Feature::Workspace,
             ),
-            (&[Channels, Messages], Feature::Chat),
+            (&[Channels, Messages, MessageMedia], Feature::Chat),
             (
                 &[
                     Issues,

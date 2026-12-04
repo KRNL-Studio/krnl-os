@@ -378,6 +378,7 @@ pub fn post(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> Ap
         issue_id: issue.as_ref().map(|i| id(i).to_owned()),
         run_id: verified.run.clone(),
         session_id: verified.session.clone(),
+        files: Vec::new(),
     };
     // A key the caller has posted under in this channel already: that message, and nothing is posted again.
     // Only once the caller may post here now, refused as a post would be, so a replay says no more than one.
