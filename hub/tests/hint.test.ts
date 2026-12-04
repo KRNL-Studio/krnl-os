@@ -5,6 +5,7 @@ import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { Hint, ShortcutKeys } from '../src/components/Hint';
+import { Button } from '../src/components/ui/button';
 import { canHover } from '../src/lib/hover';
 import { KbdKeys } from '../src/components/ui/kbd';
 import { TooltipProvider } from '../src/components/ui/tooltip';
@@ -76,7 +77,11 @@ describe('Hint', () => {
   async function hover(label: string | undefined, shortcut?: 'issue.new') {
     vi.useFakeTimers();
     render(
-      h(TooltipProvider, null, h(Hint, { label, shortcut, children: h('button', { 'aria-label': 'New issue', type: 'button' }, '+') })),
+      h(
+        TooltipProvider,
+        null,
+        h(Hint, { label, shortcut, children: h('button', { 'aria-label': 'New issue', 'type': 'button' }, '+') }),
+      ),
     );
     const button = host.querySelector('button')!;
     await act(async () => {
@@ -111,5 +116,37 @@ describe('Hint', () => {
     hoverable(false);
     const { popup } = await hover('New issue');
     expect(popup).toBeNull();
+  });
+
+  test('a disabled Button with a hint stays focusable, so the hint can say why', () => {
+    const onClick = vi.fn();
+    render(h(Hint, { label: 'Save first', children: h(Button, { disabled: true, onClick }, 'Approve') }));
+    const button = host.querySelector('button')!;
+    act(() => button.click());
+    expect(onClick).not.toHaveBeenCalled();
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.hasAttribute('data-disabled')).toBe(true);
+  });
+
+  test('a disabled Button with no hint stays natively disabled', () => {
+    render(h(Hint, { label: undefined, children: h(Button, { disabled: true }, 'Approve') }));
+    expect(host.querySelector('button')!.disabled).toBe(true);
+  });
+
+  test('a label that is more than the name is the description; one that repeats it is not', () => {
+    render(
+      h(
+        'div',
+        null,
+        h(Hint, { label: 'Only issues pinned in dev mode', children: h(Button, null, 'Pinned') }),
+        h(Hint, { label: 'Copy', children: h(Button, { 'aria-label': 'Copy' }, 'c') }),
+        h(Hint, { label: 'Publish', children: h(Button, null, 'Publish') }),
+      ),
+    );
+    const [pinned, copy, publish] = host.querySelectorAll('button');
+    expect(pinned.getAttribute('aria-description')).toBe('Only issues pinned in dev mode');
+    expect(copy.hasAttribute('aria-description')).toBe(false);
+    expect(publish.hasAttribute('aria-description')).toBe(false);
   });
 });

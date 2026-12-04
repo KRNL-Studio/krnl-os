@@ -43,6 +43,8 @@
  * - a component outside the safe list (it may not pass a ref or its props on, so the hint would never open),
  * - a title inside another prop that is not a trigger's `render`, or on an element already inside a tooltip,
  * - an empty or valueless title, a file where `Hint` already means something else.
+ * It changes but flags a disabled control other than Button: a disabled native element gets no pointer events, so
+ * a title that said why it is disabled needs a look (Hint keeps a disabled Button hoverable by itself).
  * A title on something that does nothing (a truncated cell, an abbreviation) is not interactive and stays.
  *
  * It reads `.tsx` and `.jsx` files and skips `components/Hint.tsx` and `components/ui/tooltip.tsx`.
@@ -79,7 +81,11 @@ function literal(a) {
   const init = a?.initializer;
   if (!init) return undefined;
   if (ts.isStringLiteral(init)) return init.text;
-  if (ts.isJsxExpression(init) && init.expression && (ts.isStringLiteral(init.expression) || ts.isNoSubstitutionTemplateLiteral(init.expression)))
+  if (
+    ts.isJsxExpression(init) &&
+    init.expression &&
+    (ts.isStringLiteral(init.expression) || ts.isNoSubstitutionTemplateLiteral(init.expression))
+  )
     return init.expression.text;
   return undefined;
 }
@@ -87,7 +93,9 @@ function literal(a) {
 function interactive(opening) {
   const name = tagName(opening.tagName);
   if (!name) return false;
-  return INTERACTIVE.has(name) || !!attr(opening, 'onClick') || INTERACTIVE_ROLES.test(literal(attr(opening, 'role')) ?? '');
+  return (
+    INTERACTIVE.has(name) || !!attr(opening, 'onClick') || INTERACTIVE_ROLES.test(literal(attr(opening, 'role')) ?? '')
+  );
 }
 
 const openingOf = (el) => (ts.isJsxElement(el) ? el.openingElement : el);
@@ -160,10 +168,15 @@ function hintTaken(sf) {
       if (clause?.name) names.push(clause.name.text);
       if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings))
         for (const el of clause.namedBindings.elements) names.push(el.name.text);
-      if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) names.push(clause.namedBindings.name.text);
-      if (names.includes('Hint')) (from === HINT_MODULE ? (ours = true) : (other = true));
+      if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings))
+        names.push(clause.namedBindings.name.text);
+      if (names.includes('Hint')) from === HINT_MODULE ? (ours = true) : (other = true);
     } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name?.text === 'Hint') other = true;
-    else if (ts.isVariableStatement(st) && st.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === 'Hint')) other = true;
+    else if (
+      ts.isVariableStatement(st) &&
+      st.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === 'Hint')
+    )
+      other = true;
   }
   return { ours, other };
 }
@@ -174,7 +187,13 @@ function importEdit(sf, text) {
   const quote = imports[0] && text[imports[0].moduleSpecifier.getStart(sf)] === '"' ? '"' : "'";
   const semi = imports[0] ? (imports[0].getText(sf).trimEnd().endsWith(';') ? ';' : '') : ';';
   const line = `import { Hint } from ${quote}${HINT_MODULE}${quote}${semi}`;
-  const mine = imports.find((i) => i.moduleSpecifier.text === HINT_MODULE && i.importClause?.namedBindings && ts.isNamedImports(i.importClause.namedBindings) && !i.importClause.isTypeOnly);
+  const mine = imports.find(
+    (i) =>
+      i.moduleSpecifier.text === HINT_MODULE &&
+      i.importClause?.namedBindings &&
+      ts.isNamedImports(i.importClause.namedBindings) &&
+      !i.importClause.isTypeOnly,
+  );
   if (mine) {
     const named = mine.importClause.namedBindings;
     const first = named.elements[0];
@@ -200,7 +219,13 @@ function importEdit(sf, text) {
 export function transform(text, file = 'file.tsx', options = {}) {
   const safe = new Set([...SAFE, ...(options.safe ?? [])]);
   const iconButtons = !!options.iconButtons;
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('.jsx') ? ts.ScriptKind.JSX : ts.ScriptKind.TSX);
+  const sf = ts.createSourceFile(
+    file,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    file.endsWith('.jsx') ? ts.ScriptKind.JSX : ts.ScriptKind.TSX,
+  );
   const lineOf = (pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
   const changes = [];
   const skipped = [];
@@ -209,7 +234,12 @@ export function transform(text, file = 'file.tsx', options = {}) {
   const frozen = [];
   const wrapped = [];
 
-  const skip = (node, why) => skipped.push({ line: lineOf(node.getStart(sf)), element: openingOf(node).getText(sf).split('\n')[0].slice(0, 100), why });
+  const skip = (node, why) =>
+    skipped.push({
+      line: lineOf(node.getStart(sf)),
+      element: openingOf(node).getText(sf).split('\n')[0].slice(0, 100),
+      why,
+    });
 
   /** Wraps `target` (the element that goes inside the Hint) and fixes the attributes of `control`. */
   function wrap(target, control, label, { titleAttr, keyFrom }) {
@@ -218,8 +248,14 @@ export function transform(text, file = 'file.tsx', options = {}) {
     // Attribute edits on the control.
     if (titleAttr) {
       // The title's place: aria-label where it named the control, else nothing (with the space before it).
-      const [s, e] = needsName(control, opening, name) ? [titleAttr.getStart(sf), titleAttr.getEnd()] : attrRange(titleAttr, sf, text);
-      edits.push({ start: s, end: e, text: s === titleAttr.getStart(sf) ? `aria-label=${valueText(titleAttr, sf)}` : '' });
+      const [s, e] = needsName(control, opening, name)
+        ? [titleAttr.getStart(sf), titleAttr.getEnd()]
+        : attrRange(titleAttr, sf, text);
+      edits.push({
+        start: s,
+        end: e,
+        text: s === titleAttr.getStart(sf) ? `aria-label=${valueText(titleAttr, sf)}` : '',
+      });
       frozen.push([s, e]);
     }
     let keyText = '';
@@ -243,7 +279,16 @@ export function transform(text, file = 'file.tsx', options = {}) {
       edits.push({ start, end: start, text: open });
       edits.push({ start: end, end, text: '</Hint>' });
     }
-    changes.push({ line: lineOf(start), element: opening.getText(sf).split('\n')[0].slice(0, 100), label: label.replace(/\s+/g, ' ').slice(0, 80) });
+    // A disabled native control gets no pointer events, so its hint shows only while it is enabled. Hint keeps a
+    // disabled Button hoverable; anything else needs a look by hand when the title was the reason it is disabled.
+    const note =
+      attr(opening, 'disabled') && name !== 'Button' ? 'disabled: the hint shows only while it is enabled' : undefined;
+    changes.push({
+      line: lineOf(start),
+      element: opening.getText(sf).split('\n')[0].slice(0, 100),
+      label: label.replace(/\s+/g, ' ').slice(0, 80),
+      note,
+    });
   }
 
   walk(sf, (node) => {
@@ -276,13 +321,17 @@ export function transform(text, file = 'file.tsx', options = {}) {
     if (!interactive(opening)) return;
     if (!title.initializer) return skip(node, 'title has no value');
     if (literal(title) === '') return skip(node, 'empty title');
-    if (TOOLTIP_PARENTS.has(jsxParent(node) ?? '')) return skip(node, 'already inside a tooltip: drop the title by hand');
+    if (TOOLTIP_PARENTS.has(jsxParent(node) ?? ''))
+      return skip(node, 'already inside a tooltip: drop the title by hand');
     const host = renderHost(node);
     if (host === false) return skip(node, 'inside a prop: give the outer element a Hint by hand');
     if (host && (tagName(openingOf(host).tagName) === 'TooltipTrigger' || TOOLTIP_PARENTS.has(jsxParent(host) ?? '')))
       return skip(node, 'already a tooltip trigger: drop the title by hand');
     if (!host && !isIntrinsic(name) && !safe.has(name))
-      return skip(node, `<${name}> may not pass a ref and its props to the page, so a Hint would not open (add it with --safe=${name} if it does)`);
+      return skip(
+        node,
+        `<${name}> may not pass a ref and its props to the page, so a Hint would not open (add it with --safe=${name} if it does)`,
+      );
     const target = host ?? node;
     wrap(target, node, valueText(title, sf), { titleAttr: title, keyFrom: target });
   });
@@ -308,7 +357,14 @@ export function transform(text, file = 'file.tsx', options = {}) {
     return {
       code: text,
       changes: [],
-      skipped: [...skipped, ...changes.map((c) => ({ line: c.line, element: c.element, why: 'Hint already names something else in this file' }))],
+      skipped: [
+        ...skipped,
+        ...changes.map((c) => ({
+          line: c.line,
+          element: c.element,
+          why: 'Hint already names something else in this file',
+        })),
+      ],
     };
   }
   if (!ours) edits.push(importEdit(sf, text));
@@ -349,7 +405,9 @@ function main(argv) {
   const unknown = [...flags].filter((f) => !known.has(f));
   if (flags.has('--help') || !paths.length || unknown.length) {
     if (unknown.length) console.error(`Unknown option ${unknown.join(', ')}`);
-    console.error('Usage: node scripts/hint-codemod.mjs [--dry-run | --write | --check] [--icon-buttons] [--safe=A,B] [--quiet] <file or folder>...');
+    console.error(
+      'Usage: node scripts/hint-codemod.mjs [--dry-run | --write | --check] [--icon-buttons] [--safe=A,B] [--quiet] <file or folder>...',
+    );
     return flags.has('--help') ? 0 : 2;
   }
   const write = flags.has('--write');
@@ -369,12 +427,19 @@ function main(argv) {
       if (code === text) continue;
       changed++;
       total += changes.length;
-      if (!quiet) for (const c of changes) console.log(`${name}:${c.line}  Hint label=${c.label}\n    ${c.element}`);
+      for (const c of changes)
+        if (!quiet || c.note)
+          console.log(
+            `${name}:${c.line}  Hint label=${c.label}${c.note ? `  (check: ${c.note})` : ''}\n    ${c.element}`,
+          );
       if (write) writeFileSync(file, code);
     }
   const verb = write ? 'Changed' : 'Would change';
-  console.log(`\n${verb} ${total} element${total === 1 ? '' : 's'} in ${changed} file${changed === 1 ? '' : 's'}; left ${left} alone.${write ? '' : ' Nothing was written (pass --write).'}`);
+  console.log(
+    `\n${verb} ${total} element${total === 1 ? '' : 's'} in ${changed} file${changed === 1 ? '' : 's'}; left ${left} alone.${write ? '' : ' Nothing was written (pass --write).'}`,
+  );
   return flags.has('--check') && changed ? 1 : 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) process.exitCode = main(process.argv.slice(2));
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1])
+  process.exitCode = main(process.argv.slice(2));

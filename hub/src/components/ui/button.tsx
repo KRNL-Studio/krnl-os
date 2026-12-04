@@ -14,7 +14,7 @@ const secondary =
 const danger = "bg-danger-bg text-danger-fg hover:bg-danger-bg/80 active:bg-danger-bg"
 
 const buttonVariants = cva(
-  "group/button inline-flex shrink-0 items-center justify-center rounded-md border border-transparent bg-clip-padding text-sm font-medium whitespace-nowrap transition-colors hover:duration-0 active:duration-0 select-none disabled:pointer-events-none disabled:opacity-45 aria-invalid:border-destructive [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "group/button inline-flex shrink-0 items-center justify-center rounded-md border border-transparent bg-clip-padding text-sm font-medium whitespace-nowrap transition-colors hover:duration-0 active:duration-0 select-none disabled:pointer-events-none data-disabled:opacity-45 aria-invalid:border-destructive [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
@@ -22,7 +22,7 @@ const buttonVariants = cva(
         attention: "bg-primary-fill text-primary-foreground hover:bg-primary-fill/90 active:bg-primary-fill",
         secondary,
         ghost:
-          "text-muted-foreground hover:bg-fill-hover hover:text-foreground active:bg-fill-pressed aria-expanded:bg-fill-selected aria-expanded:text-foreground",
+          "text-muted-foreground hover:bg-fill-hover hover:text-foreground active:bg-fill-pressed aria-expanded:bg-fill-selected aria-expanded:text-foreground data-disabled:hover:bg-transparent data-disabled:hover:text-muted-foreground data-disabled:active:bg-transparent",
         danger,
         link: "text-foreground underline-offset-4 hover:underline",
         // Old names, kept until wave 5 moves every caller: default is primary, outline is secondary, destructive is danger.

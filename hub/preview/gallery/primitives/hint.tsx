@@ -67,6 +67,13 @@ export const hint: GalleryEntry = {
           </Button>
         </Hint>
       </Specimen>
+      <Specimen label="disabled, says why" className={ROOM}>
+        <Hint label="Save first, then approve" align="start" open>
+          <Button variant="ghost" size="sm" disabled>
+            Approve
+          </Button>
+        </Hint>
+      </Specimen>
       <Specimen label="hover the row">
         <Hint label="Search or run a command" shortcut="palette.open">
           <Button variant="ghost" size="icon-sm" aria-label="Search">

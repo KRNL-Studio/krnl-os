@@ -13,7 +13,11 @@ import atlas from '../eslint/atlas.js';
 // @ts-expect-error: a plain .mjs script with no types
 import { transform } from '../scripts/hint-codemod.mjs';
 
-type Result = { code: string; changes: { line: number; label: string }[]; skipped: { line: number; why: string }[] };
+type Result = {
+  code: string;
+  changes: { line: number; label: string; note?: string }[];
+  skipped: { line: number; why: string }[];
+};
 const run = transform as (text: string, file?: string, options?: { iconButtons?: boolean; safe?: string[] }) => Result;
 
 const DIR = join(__dirname, 'fixtures', 'hint-codemod');
@@ -35,7 +39,8 @@ const lintConfig = [
     rules: { 'atlas/no-interactive-title': 'error' as const },
   },
 ];
-const titleReports = (code: string) => linter.verify(code, lintConfig, 'fixture.tsx').filter((m) => m.ruleId === 'atlas/no-interactive-title');
+const titleReports = (code: string) =>
+  linter.verify(code, lintConfig, 'fixture.tsx').filter((m) => m.ruleId === 'atlas/no-interactive-title');
 
 function parses(code: string) {
   const sf = ts.createSourceFile('out.tsx', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -73,7 +78,9 @@ describe.each(CASES)('fixture $name', ({ name, options }) => {
 describe('what it does to one element', () => {
   test('a string title on an icon button becomes the label and the name', () => {
     const { code } = run(`const a = <Button size="icon-sm" title="Copy" onClick={copy}><Copy /></Button>;`);
-    expect(code).toContain(`<Hint label="Copy"><Button size="icon-sm" aria-label="Copy" onClick={copy}><Copy /></Button></Hint>`);
+    expect(code).toContain(
+      `<Hint label="Copy"><Button size="icon-sm" aria-label="Copy" onClick={copy}><Copy /></Button></Hint>`,
+    );
     expect(code).toMatch(/^import \{ Hint \} from '@\/components\/Hint';/);
   });
 
@@ -92,6 +99,13 @@ describe('what it does to one element', () => {
     expect(code).toContain(`<Hint key={x.id} label={x.name}><a href={x.href}>{x.name}</a></Hint>`);
   });
 
+  test('a disabled native control is changed and flagged; a disabled Button is not flagged', () => {
+    const raw = run(`const a = <button disabled={busy} title={why} onClick={go}>Go</button>;`);
+    expect(raw.changes[0].note).toMatch(/disabled/);
+    const button = run(`const a = <Button disabled={busy} title={why} onClick={go}>Go</Button>;`);
+    expect(button.changes[0].note).toBeUndefined();
+  });
+
   test('a title on something that does nothing stays', () => {
     const src = `const a = <span title={full}>{short}</span>;`;
     expect(run(src).code).toBe(src);
@@ -102,7 +116,9 @@ describe('what it does to one element', () => {
     const left = run(src);
     expect(left.code).toBe(src);
     expect(left.skipped[0].why).toContain('--safe=Chip');
-    expect(run(src, 'x.tsx', { safe: ['Chip'] }).code).toContain('<Hint label="Remove"><Chip aria-label="Remove" onClick={drop} /></Hint>');
+    expect(run(src, 'x.tsx', { safe: ['Chip'] }).code).toContain(
+      '<Hint label="Remove"><Chip aria-label="Remove" onClick={drop} /></Hint>',
+    );
   });
 
   test('a title inside a prop that is not a trigger render is left alone', () => {
@@ -120,7 +136,9 @@ describe('what it does to one element', () => {
   });
 
   test('an existing import of ours gains Hint once', () => {
-    const { code } = run(`import { ShortcutKeys } from '@/components/Hint';\nconst a = <Button title="Go" onClick={go} />;`);
+    const { code } = run(
+      `import { ShortcutKeys } from '@/components/Hint';\nconst a = <Button title="Go" onClick={go} />;`,
+    );
     expect(code.startsWith(`import { Hint, ShortcutKeys } from '@/components/Hint';`)).toBe(true);
     expect(code.match(/import/g)).toHaveLength(1);
   });
@@ -131,8 +149,12 @@ describe('what it does to one element', () => {
   });
 
   test('a title alone on its line leaves no blank line', () => {
-    const { code } = run(`const a = (\n  <Button\n    size="sm"\n    title="Save"\n    onClick={save}\n  >\n    Save\n  </Button>\n);`);
-    expect(code).toContain(`  <Hint label="Save">\n    <Button\n      size="sm"\n      onClick={save}\n    >\n      Save\n    </Button>\n  </Hint>`);
+    const { code } = run(
+      `const a = (\n  <Button\n    size="sm"\n    title="Save"\n    onClick={save}\n  >\n    Save\n  </Button>\n);`,
+    );
+    expect(code).toContain(
+      `  <Hint label="Save">\n    <Button\n      size="sm"\n      onClick={save}\n    >\n      Save\n    </Button>\n  </Hint>`,
+    );
   });
 });
 
