@@ -127,7 +127,7 @@ function Making({
         </div>
       )}
       <Tabs defaultValue="template">
-        <TabsList variant="line" className="max-w-full overflow-x-auto">
+        <TabsList variant="line" className="max-w-full overflow-x-auto max-sm:[&_svg]:hidden">
           <TabsTrigger value="template">
             <LayoutTemplate /> From a template
           </TabsTrigger>
