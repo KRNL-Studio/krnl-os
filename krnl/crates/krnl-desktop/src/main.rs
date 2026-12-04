@@ -45,6 +45,8 @@ mod window_theme;
 // is for the side-by-side check only (krnl-api's `test-identities` feature).
 const _: () =
     assert!(!krnl_api::SERVES_TEST_PEOPLE, "krnl-desktop must not be built with krnl-api's test-identities feature");
+// GitHub's requests go to github.com, never to a local stand-in.
+const _: () = assert!(!krnl_api::GITHUB_STUB, "krnl-desktop must not be built with krnl-api's github-stub feature");
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -285,7 +287,7 @@ async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
 }
 
 /// Open a fixed GitHub destination in the system browser.
-fn open_github_browser(url: &'static str) -> bool {
+fn open_github_browser(url: &str) -> bool {
     #[cfg(target_os = "macos")]
     let command = std::process::Command::new("/usr/bin/open").arg(url).status();
     #[cfg(target_os = "linux")]
@@ -342,8 +344,15 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     // make is bound to this address (D7).
     app.set_mcp_origin(&origin);
     native_auth::install(&mut app);
+    // A release build always has the Client ID (the release workflow refuses a tag without it). A
+    // build made here may not: then the dialog offers only a personal access token, and says why.
+    let client_id = option_env!("KRNL_GITHUB_APP_CLIENT_ID").filter(|id| !id.trim().is_empty());
+    if client_id.is_none() {
+        tracing::warn!("built without KRNL_GITHUB_APP_CLIENT_ID: GitHub sign-in offers a personal access token only");
+    }
     app.install_github_device(
-        option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
+        client_id,
+        option_env!("KRNL_GITHUB_APP_SLUG"),
         krnl_keys::GitHubEntry::new(&profile, &db),
         open_github_browser,
     );
