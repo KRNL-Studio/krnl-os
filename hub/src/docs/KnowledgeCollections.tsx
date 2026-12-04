@@ -14,7 +14,7 @@ import { templates, type DocType } from '@/knowledge/templates';
 import { DocStatusTag } from '@/knowledge/DocBadges';
 import { documentUrl, type KnowledgePage } from '@/knowledge/document';
 import type { DocStatus, keepRow } from '@/knowledge/filters';
-import { ItemIcon, LEAD, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
+import { ItemIcon, KEEP_STATUS, LEAD, Meta, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
 import type { FolderTree } from '@/folders/model';
 import { errorText } from '@/lib/errors';
 import type { LibraryDocument } from './DocsPage';
@@ -142,7 +142,7 @@ export function KnowledgeCollections({
               ) : undefined
             }
           >
-            <List aria-label={PLURAL[type]} columns={LEAD} trailingColumns={TRAIL}>
+            <List aria-label={PLURAL[type]} columns={LEAD} trailingColumns={TRAIL} className={KEEP_STATUS}>
               {items.slice(0, PER).map((doc) => (
                 <ListRow
                   key={doc._id}
@@ -182,16 +182,6 @@ export function KnowledgeCollections({
 
 function pathIn(folders: FolderTree, folderId?: Id<'folders'>) {
   return folderId && folders.byId.has(folderId) ? folders.path(folderId) : undefined;
-}
-
-function Meta({ place, status }: { place?: string; status?: React.ReactNode }) {
-  if (!place && !status) return null;
-  return (
-    <span className="flex min-w-0 items-center gap-2">
-      {place && <span className="truncate">{place}</span>}
-      {status}
-    </span>
-  );
 }
 
 /**

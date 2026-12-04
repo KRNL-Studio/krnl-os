@@ -408,10 +408,10 @@ function DocumentPage() {
   return (
     <div className="flex min-h-full flex-col">
       <PageHeader headless trail={trail}>
-        <Hint label={fullTime(doc.updatedAt)}>
-          <span className="hidden min-w-0 truncate text-xs text-subtle-foreground md:inline">
+        {/* Last edited, short, in text-3; who and when exactly are in the Hint (spec 7, Doc page). */}
+        <Hint label={`${editorName ? `Edited by ${editorName}, ` : ''}${fullTime(doc.updatedAt)}`}>
+          <span className="hidden min-w-0 truncate text-xs text-subtle-foreground tabular-nums md:inline">
             Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
-            {editorName ? ` by ${editorName}` : ''}
           </span>
         </Hint>
         {requestable && (

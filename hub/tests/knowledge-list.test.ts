@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { createElement, type ReactElement, type ReactNode } from 'react';
 import { describe, expect, test } from 'vitest';
 import type { Doc, Id } from '../convex/_generated/dataModel';
 import type { ActiveFilter } from '../src/lib/filters';
@@ -6,6 +8,7 @@ import { fullTime, shortAgo } from '../src/knowledge/time';
 import { dragRef, folderTree, parseRef } from '../src/folders/model';
 import { hasProperties } from '../src/docs/DocProperties';
 import { keyCaps } from '../src/docs/keyCaps';
+import { KEEP_STATUS, Meta } from '../src/knowledge/rows';
 
 /*
  * The Knowledge list (docs/design/kernel-ui-spec.md 7): its header's chips become the listing's arguments, "is not"
@@ -142,4 +145,33 @@ test('properties start open only when one is set beyond the defaults', () => {
   expect(hasProperties({ status: 'approved' })).toBe(true);
   expect(hasProperties({ tags: ['ops'] })).toBe(true);
   expect(hasProperties({ reviewDueAt: 1 })).toBe(true);
+});
+
+test('a status alone is the whole meta, so the list keeps it whole and the title truncates', () => {
+  const status = createElement('span', { 'data-status': 'approved' }, 'Approved');
+  expect(Meta({ status })).toBe(status);
+  expect(Meta({ place: '', status })).toBe(status);
+  expect(Meta({})).toBeNull();
+  const both = Meta({ place: 'Launch · Research', status }) as ReactElement<{ children: ReactNode[] }>;
+  expect(both.props.children).toHaveLength(2);
+  expect(KEEP_STATUS).toContain('has(>[data-status])');
+});
+
+describe('the page body type (spec 2.8, 7)', () => {
+  const css = readFileSync(new URL('../src/docs/editor.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map(([, sel, body]) => ({ sel: sel.trim(), body }));
+  // BlockNote's own rule, `.bn-block-outer:not([data-prev-type]) > .bn-block > .bn-block-content[data-content-type="heading"]`,
+  // sets bold with five classes and attributes. Ours has to outweigh it.
+  const weight = (selector: string) => (selector.match(/\.[\w-]+|\[[^\]]+\]/g) ?? []).length;
+
+  test('headings are 600 over BlockNote bold', () => {
+    const rule = rules.find((r) => r.sel.includes('.bn-block-outer') && r.sel.includes("[data-content-type='heading']") && /font-weight:\s*600/.test(r.body));
+    expect(rule).toBeDefined();
+    expect(weight(rule!.sel.split(',')[0])).toBeGreaterThan(5);
+  });
+
+  test('prose lines are 24 px on the block, where BlockNote sets 1.5', () => {
+    const rule = rules.find((r) => r.sel.split(',').some((s) => s.trim().endsWith('.bn-block-outer')) && /line-height:\s*1\.5rem/.test(r.body));
+    expect(rule).toBeDefined();
+  });
 });

@@ -45,7 +45,7 @@ import { useKnowledgeView, type KnowledgeView } from '@/knowledge/view';
 import { documentUrl, type KnowledgeHit, type KnowledgePage } from '@/knowledge/document';
 import { useImportDocument } from '@/knowledge/ImportDocument';
 import { FIELD, NO_FOLDER, STATUS_OPTIONS, TYPE_OPTIONS, keepRow, knowledgeArgs, narrows, type KnowledgeArgs } from '@/knowledge/filters';
-import { ItemIcon, type ItemKind, LEAD, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
+import { ItemIcon, type ItemKind, KEEP_STATUS, LEAD, Meta, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
 import { FolderLock, FolderNameDialog, folderMoveItems, useFolderActions } from '@/folders/FolderUI';
 import { dragRef, folderTree, parseRef, useCanOrganise, useDropItem, useFileItem, useFolders, type Folder, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
@@ -281,16 +281,6 @@ function NewMenu({ items, busy }: { items: MenuItemSpec[]; busy: boolean }) {
 /** A folder's path, when the viewer can see that folder. */
 function pathIn(folders: FolderTree, folderId?: Id<'folders'>) {
   return folderId && folders.byId.has(folderId) ? folders.path(folderId) : undefined;
-}
-
-function Meta({ place, status }: { place?: string; status?: ReactNode }) {
-  if (!place && !status) return null;
-  return (
-    <span className="flex min-w-0 items-center gap-2">
-      {place && <span className="truncate">{place}</span>}
-      {status}
-    </span>
-  );
 }
 
 /** Previous and next page of a long listing, quiet, under the list. */
@@ -623,7 +613,7 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
 
   return (
     <>
-      <List aria-label={projectId ? 'Folders, pages and databases' : 'Pages and databases'} mode={root ? 'tree' : 'grid'} columns={LEAD} trailingColumns={TRAIL}>
+      <List aria-label={projectId ? 'Folders, pages and databases' : 'Pages and databases'} mode={root ? 'tree' : 'grid'} columns={LEAD} trailingColumns={TRAIL} className={KEEP_STATUS}>
         {rows}
       </List>
       <Pager page={page} previous={pager.previous} label="Library pagination" onPrevious={pager.back} onNext={() => pager.next(page.continueCursor)} />

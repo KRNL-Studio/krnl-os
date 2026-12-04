@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { CircleDot, Database, FileText, Folder as FolderIcon, FolderOpen, Hash, Workflow } from 'lucide-react';
 import { toast } from 'sonner';
 import { Hint } from '@/components/Hint';
@@ -39,6 +39,23 @@ export function Updated({ at }: { at?: number }) {
     </Hint>
   );
 }
+
+/**
+ * A row's inline meta: its place in text-3, then its status tag. A status alone stands as the meta itself, so the
+ * list's `KEEP_STATUS` class keeps it whole and the title truncates instead (on a phone, "Approved" was cut mid-word).
+ */
+export function Meta({ place, status }: { place?: string; status?: ReactNode }) {
+  if (!place) return status ?? null;
+  return (
+    <span className="flex min-w-0 items-center gap-2">
+      <span className="truncate">{place}</span>
+      {status}
+    </span>
+  );
+}
+
+/** For a `List` whose rows carry a status tag as their whole meta: the tag keeps its width. */
+export const KEEP_STATUS = '[&_[data-slot=row-meta]:has(>[data-status])]:shrink-0';
 
 /** A row's place in a flat list: project, then folder path, in text-3. */
 export function placeOf(projectName: string | undefined, path: string | undefined) {

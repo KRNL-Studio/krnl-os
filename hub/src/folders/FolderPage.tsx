@@ -22,7 +22,7 @@ import { useCan, useProject, useWorkspace } from '@/shell/workspace';
 import { NewIssueDialog } from '@/issues/NewIssue';
 import { NewChannel } from '@/chat/ChatPage';
 import { DocStatusTag } from '@/knowledge/DocBadges';
-import { ItemIcon, LEAD, TRAIL, Updated, copyLink } from '@/knowledge/rows';
+import { ItemIcon, KEEP_STATUS, LEAD, TRAIL, Updated, copyLink } from '@/knowledge/rows';
 import { errorText } from '@/lib/errors';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
@@ -162,7 +162,7 @@ export function FolderPage() {
         ) : empty ? (
           <Empty line="No pages in this folder" action={can.docs ? { label: 'New page', icon: Plus, onClick: () => void newThing('doc') } : undefined} />
         ) : (
-          <List aria-label={`In ${folder.name}`} columns={LEAD} trailingColumns={TRAIL}>
+          <List aria-label={`In ${folder.name}`} columns={LEAD} trailingColumns={TRAIL} className={KEEP_STATUS}>
             {subfolders.map((f) => (
               <SubfolderRow
                 key={f._id}

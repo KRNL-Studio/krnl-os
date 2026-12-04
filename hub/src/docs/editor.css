@@ -16,13 +16,16 @@
   color: var(--doc-text);
 }
 
-/* Prose: type-doc, 15/24. BlockNote's own paragraph padding stays; the rhythm comes from the blocks. */
-.document-editor .bn-editor {
+/* Prose: type-doc, 15/24. BlockNote's own paragraph padding stays; the rhythm comes from the blocks. BlockNote sets
+   line-height 1.5 on every block's outer box (22.5 px at 15), so the measure is set there too. */
+.document-editor .bn-editor,
+.document-editor .bn-editor .bn-block-outer {
   font-size: var(--text-md);
   line-height: 1.5rem;
   color: var(--doc-text);
 }
-[data-doc-font='serif'] .document-editor .bn-editor {
+[data-doc-font='serif'] .document-editor .bn-editor,
+[data-doc-font='serif'] .document-editor .bn-editor .bn-block-outer {
   font-size: var(--text-lg);
   line-height: 1.625rem;
 }
@@ -44,6 +47,11 @@
   letter-spacing: -0.01em;
   line-height: 1.3;
   color: var(--foreground);
+}
+/* BlockNote sets its headings bold (700) through a five-part selector; this one is longer, so 600 holds (spec 2.8). */
+.document-editor .bn-container .bn-block-outer > .bn-block > .bn-block-content[data-content-type='heading'],
+.document-editor .bn-container .bn-block-outer[data-prev-type] > .bn-block > .bn-block-content {
+  font-weight: 600;
 }
 .document-editor [data-content-type='heading']:not([data-level]),
 .document-editor [data-content-type='heading'][data-level='1'] {
