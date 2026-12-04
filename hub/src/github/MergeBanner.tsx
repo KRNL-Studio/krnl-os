@@ -11,6 +11,7 @@ import { Card } from '@/components/ui/card';
 import { errorText } from '@/lib/errors';
 import { STATUS } from '@/issues/meta';
 import { GitHubDialog } from './GitHubDialog';
+import { nativeGitHubToken } from './nativeGitHub';
 
 /**
  * KOB-128: where merging a pull request moves none of a project's issues, its issues list and issue pages say so. For
@@ -37,6 +38,10 @@ export function MergeBanner({
   const strays = issueId ? [] : data.strays;
   const proposals = (found?.rows ?? []).filter((p) => !issueId || p.issueId === issueId);
   if (!warn && !strays.length && !proposals.length) return null;
+  // The desktop app hears nothing from GitHub between imports, so its repositories never move issues and its
+  // GitHub settings have no switch to offer. Say so instead of sending the person to look for one.
+  const quiet = !!nativeGitHubToken() && data.repos.length > 0;
+  const these = issueId ? 'this issue' : 'these issues';
   return (
     // Not just "GitHub": an issue's side panel has a GitHub section too, and two landmarks need two names.
     <section
@@ -47,11 +52,13 @@ export function MergeBanner({
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
           <p className="min-w-0 flex-[1_1_16rem]">
-            {data.repos.length
-              ? `Merges won't move ${issueId ? 'this issue' : 'these issues'}: moving issues is off for every repository connected to ${projectName}.`
-              : `Merges won't move ${issueId ? 'this issue' : 'these issues'}. ${data.canManage ? 'Connect a repository.' : 'An owner or admin can connect a repository.'}`}
+            {quiet
+              ? `Merges won't move ${these} yet: the desktop app does not get pull request updates from GitHub. Set the status after a merge.`
+              : data.repos.length
+                ? `Merges won't move ${these}: moving issues is off for every repository connected to ${projectName}.`
+                : `Merges won't move ${these}. ${data.canManage ? 'Connect a repository.' : 'An owner or admin can connect a repository.'}`}
           </p>
-          {data.canManage && (
+          {data.canManage && !quiet && (
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" aria-haspopup="dialog" onClick={() => setManaging(true)}>
                 {data.repos.length ? 'GitHub settings' : 'Connect'}
