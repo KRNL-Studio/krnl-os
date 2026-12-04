@@ -61,6 +61,9 @@ use crate::{App, Identity};
 
 /// The header `layer` names a verified caller in. Any a request arrives with is removed first.
 pub(crate) const VERIFIED: &str = "x-krnl-verified-caller";
+/// The header `layer` names the device a device token belongs to in (invites.rs). Any a request arrives
+/// with is removed first.
+pub(crate) const VERIFIED_DEVICE: &str = "x-krnl-verified-device";
 
 /// How the core tells who a request is from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -423,13 +426,28 @@ impl RemoteAuth {
     /// The one workspace the caller signed in as `token_identifier` is limited to, if they are. A device
     /// invited for them is limited as their static token is (invites.rs): an invite names no workspace.
     pub fn workspace_scope(&self, token_identifier: &str) -> Option<&str> {
+        self.static_person(token_identifier).and_then(|v| v.workspace_id.as_deref())
+    }
+
+    /// Who a static token signs in as `token_identifier`, if the tokens file names them.
+    pub(crate) fn static_person(&self, token_identifier: &str) -> Option<&Verified> {
         if self.mode != AuthMode::Token {
             return None;
         }
-        self.tokens
-            .iter()
-            .find(|t| t.verified.identity.token_identifier == token_identifier)
-            .and_then(|t| t.verified.workspace_id.as_deref())
+        self.tokens.iter().map(|t| &t.verified).find(|v| v.identity.token_identifier == token_identifier)
+    }
+
+    /// The rights a device has now (invites.rs). When the tokens file names its person, the rights it
+    /// gives them, as they are today. When it named them at the invite and no longer does, none: the
+    /// device no longer signs in. Otherwise, for a person only ever invited, the rights the invite gave.
+    pub(crate) fn device_rights(&self, verified: Verified, of_token: bool) -> Option<Verified> {
+        match self.static_person(&verified.identity.token_identifier) {
+            Some(person) => {
+                Some(Verified { is_admin: person.is_admin, workspace_id: person.workspace_id.clone(), ..verified })
+            }
+            None if of_token => None,
+            None => Some(verified),
+        }
     }
 
     /// Who `token` signs in, if anyone: a configured token or WorkOS token, or a browser session's access
@@ -444,7 +462,11 @@ impl RemoteAuth {
         // A device token signs in to the API only, never a browser session (`verify_sign_in`): so a revoked
         // device leaves no session behind.
         if token.starts_with(invites::DEVICE_PREFIX) {
-            return (self.mode == AuthMode::Token).then(|| self.invites.verify(token)).flatten();
+            if self.mode != AuthMode::Token {
+                return None;
+            }
+            let (verified, of_token) = self.invites.verify(token)?;
+            return self.device_rights(verified, of_token);
         }
         self.verify_sign_in(token).await
     }
@@ -795,6 +817,7 @@ pub fn has_workos_bearer(headers: &HeaderMap) -> bool {
 /// Before every route, in a hosted mode: see the module's documentation.
 pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
     req.headers_mut().remove(VERIFIED);
+    req.headers_mut().remove(VERIFIED_DEVICE);
     if let Some(token) = crate::functions::bearer_token(req.headers()) {
         if bool::from(token.as_bytes().ct_eq(app.token.as_bytes())) {
             // Never from outside: the launch token is only ever stood in by this layer.
@@ -807,6 +830,9 @@ pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: N
                 req.headers_mut().insert(header::AUTHORIZATION, launch);
             }
             if token.starts_with(invites::DEVICE_PREFIX) {
+                if let Some(id) = app.remote_auth.invites.id_of(&token).and_then(|id| HeaderValue::from_str(&id).ok()) {
+                    req.headers_mut().insert(VERIFIED_DEVICE, id);
+                }
                 invites::note_use(&app, &token);
             }
         }

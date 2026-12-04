@@ -33,7 +33,15 @@ import { SettingsSection } from '@/pages/SettingsSection';
  */
 
 type User = { id: string; name: string; email: string; admin: boolean };
-type Device = { id: string; device: string; user: User; createdAt: number; lastUsedAt: number | null };
+type Device = {
+  id: string;
+  device: string;
+  user: User;
+  /** False when the tokens file no longer names the person the device was invited as. */
+  signsIn?: boolean;
+  createdAt: number;
+  lastUsedAt: number | null;
+};
 type Invite = { id: string; user: User; note: string; createdAt: number; expiresAt: number };
 type Made = { code: string; link: string | null; user: User; expiresAt: number };
 
@@ -132,6 +140,7 @@ export function SettingsServerDevices() {
                     <TableCell>
                       {who(d.user)}
                       {d.user.admin && <span className="text-muted-foreground"> · admin</span>}
+                      {d.signsIn === false && <span className="text-muted-foreground"> · no longer signs in</span>}
                     </TableCell>
                     <TableCell className="text-muted-foreground">
                       {d.lastUsedAt ? ago(d.lastUsedAt) : 'Never'}
@@ -145,7 +154,7 @@ export function SettingsServerDevices() {
                           void remove(
                             `/api/admin/devices/${d.id}`,
                             `Revoke ${d.device}?`,
-                            `${d.device} is signed out of this server at once. To come back it needs a new invite.`,
+                            `${d.device} is signed out of this server at once, and any invite made from it that is not yet used is withdrawn. To come back it needs a new invite.`,
                             'Revoke',
                             `${d.device} is signed out`,
                           )
@@ -337,8 +346,14 @@ function InviteForm({
             </div>
             <div className="flex items-center gap-2">
               <Checkbox id="invite-admin" checked={admin} onCheckedChange={(v) => setAdmin(v === true)} />
-              <Label htmlFor="invite-admin">Can manage this server’s devices and invites</Label>
+              <Label htmlFor="invite-admin">
+                Admin of this server: can invite and revoke devices, and pause the server for a move
+              </Label>
             </div>
+            <p className="text-sm text-muted-foreground">
+              This adds a new person to the server. To give someone who already has a token another device, they choose
+              Another device of mine, or you use krnl-serve invite create --id on the server.
+            </p>
           </>
         )}
         <div className="grid gap-1.5">

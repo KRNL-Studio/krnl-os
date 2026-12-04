@@ -14,12 +14,24 @@
 //!   `krnld1.` and 256 random bits, that signs in as the person the invite named. The desktop's Add home
 //!   dialog calls it and keeps the token in the keychain (krnl-desktop remote_homes.rs `redeem`).
 //! - `GET /api/admin/devices` lists the device tokens, and `DELETE /api/admin/devices/{id}` revokes one:
-//!   its next request is refused. A realtime pass it already holds ends within its ten minutes.
+//!   its next request is refused. A realtime pass it already holds ends within its ten minutes. The
+//!   invites that device made and nobody has used yet are withdrawn with it, so a lost or stolen admin
+//!   device leaves no invite behind.
 //! - `GET /auth/invite` is a plain page for a link opened in a browser: it says to paste the link into
 //!   the desktop app.
 //!
 //! A device token is a bearer token for the API only. It does not sign a browser in at `/auth/sign-in`,
 //! so no session outlives its revocation.
+//!
+//! # A device's rights
+//!
+//! A device signs in as the person its invite named. Its rights are worked out on every request
+//! (`RemoteAuth::device_rights`), not kept from the day of the invite. When the tokens file names that
+//! person, the device has the rights the file gives them now: take `admin` away from a person, or limit
+//! them to a workspace, and every device of theirs follows once the server reads the file again (at its
+//! next start). A person the file named when they were invited, and no longer names, is gone: their
+//! devices no longer sign in. A person only ever invited (no static token) has the rights the invite
+//! gave, `admin` or not, until their devices are revoked.
 //!
 //! # Kept, compared, limited, logged
 //!
@@ -27,8 +39,14 @@
 //! (`remoteInvites`, `deviceTokens`), as the SHA-256 of the code or token, never the secret. A snapshot
 //! export leaves them behind (snapshot.rs), as it does browser sessions: they are this server's. A
 //! presented code or token is hashed and compared with every hash held, in constant time and without
-//! stopping at a match. Redeeming is limited per address and in all, and the admin routes per caller,
-//! within a sliding minute. Nothing here logs a code or a token, nor anything derived from one.
+//! stopping at a match. The admin routes are limited per caller within a sliding minute. Nothing here
+//! logs a code or a token, nor anything derived from one.
+//!
+//! A code carries 256 random bits, so no rate of guessing finds one: the redeem limit is there to tell
+//! a client sending junk to wait, not to stop guessing. It counts only the attempts that fail, per
+//! address. A good code is never refused by it, so nobody sending junk, even through the same proxy
+//! (every client behind Caddy has its address), can keep a real invite from being used. A failed
+//! attempt only reads the database: it never waits on the write lock.
 //! A fenced core (hosted.rs) writes nothing, so no invite is made or used and no device revoked while
 //! the fence is up.
 
@@ -43,7 +61,7 @@ use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
-use krnl_store::rusqlite::{params, Connection};
+use krnl_store::rusqlite::{params, Connection, OptionalExtension as _};
 use krnl_store::Store;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -77,22 +95,24 @@ const SEEN_EVERY: u64 = 60 * 60;
 /// The longest a device's name or an invite's note may be, in characters.
 const MAX_LABEL: usize = 80;
 
-/// Redeem attempts per address, and from everyone together, within `WINDOW`.
-const REDEEM_PER_ADDRESS: usize = 10;
-const REDEEM_IN_ALL: usize = 60;
+/// Failed redeem attempts per address within `WINDOW`; past them a failure is answered with a wait.
+const REDEEM_FAILURES: usize = 10;
 /// Admin changes (make, withdraw, revoke) per caller within `WINDOW`.
 const ADMIN_CHANGES: usize = 30;
 const WINDOW: Duration = Duration::from_secs(60);
 /// The most callers a limit remembers; past it, after dropping those it no longer needs, it refuses.
 const MAX_REMEMBERED: usize = 16_384;
 
+/// `made_by_device`: the device an admin made the invite from, if they used a device token.
+/// `of_token`: whether the tokens file named the person when they were invited (`RemoteAuth::device_rights`).
 const TABLES: &str = "create table if not exists remoteInvites (
          id text primary key, hash text not null unique, caller text not null, note text not null,
-         created integer not null, expires integer not null, made_by text not null
+         created integer not null, expires integer not null, made_by text not null,
+         made_by_device text, of_token integer not null default 0
      ) without rowid;
      create table if not exists deviceTokens (
          id text primary key, hash text not null unique, caller text not null, device text not null,
-         created integer not null, last_used integer, invite text
+         created integer not null, last_used integer, invite text, of_token integer not null default 0
      ) without rowid;";
 
 fn now() -> u64 {
@@ -163,7 +183,10 @@ impl Limiter {
 struct Device {
     id: String,
     hash: [u8; 32],
+    /// Who the invite named, with the rights it gave (`RemoteAuth::device_rights` has the rights now).
     verified: Verified,
+    /// Whether the tokens file named that person when they were invited.
+    of_token: bool,
     device: String,
     created: u64,
     invite: Option<String>,
@@ -183,21 +206,17 @@ pub(crate) struct Invites {
 }
 
 fn device_rows(conn: &Connection) -> anyhow::Result<Vec<Arc<Device>>> {
-    let mut stmt = conn.prepare("select id, hash, caller, device, created, last_used, invite from deviceTokens")?;
+    let mut stmt =
+        conn.prepare("select id, hash, caller, device, created, last_used, invite, of_token from deviceTokens")?;
     let rows = stmt.query_map([], |r| {
         Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, Option<i64>>(5)?,
-            r.get::<_, Option<String>>(6)?,
+            (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?),
+            (r.get::<_, i64>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, bool>(7)?),
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, hash, caller, device, created, last_used, invite) = row?;
+        let ((id, hash, caller, device), (created, last_used, invite, of_token)) = row?;
         let Some(hash) = hash_of(&hash) else { continue };
         let Some(verified) = serde_json::from_str(&caller).ok().as_ref().and_then(caller_from_value) else { continue };
         let used = last_used.unwrap_or(0).max(0) as u64;
@@ -205,6 +224,7 @@ fn device_rows(conn: &Connection) -> anyhow::Result<Vec<Arc<Device>>> {
             id,
             hash,
             verified,
+            of_token,
             device,
             created: created.max(0) as u64,
             invite,
@@ -257,11 +277,18 @@ impl Invites {
         found
     }
 
-    /// Who a device token signs in, if it is one this server holds. Its use is noted in memory.
-    pub(crate) fn verify(&self, token: &str) -> Option<Verified> {
+    /// Who a device token signs in, as the invite named them, and whether the tokens file named them
+    /// then, if it is one this server holds (`RemoteAuth::device_rights` works out its rights now). Its
+    /// use is noted in memory.
+    pub(crate) fn verify(&self, token: &str) -> Option<(Verified, bool)> {
         let device = self.find(token)?;
         device.last_used.fetch_max(now(), Ordering::Relaxed);
-        Some(device.verified.clone())
+        Some((device.verified.clone(), device.of_token))
+    }
+
+    /// The id of the device `token` is, if this server holds it: safe to show and log.
+    pub(crate) fn id_of(&self, token: &str) -> Option<String> {
+        self.find(token).map(|device| device.id.clone())
     }
 
     /// The device `token` is, when its last use is due to be written down (at most every `SEEN_EVERY`).
@@ -345,6 +372,12 @@ fn admin_name(headers: &HeaderMap) -> String {
     super::verified_caller(headers).map_or_else(|| "admin token".to_owned(), |v| v.identity.token_identifier)
 }
 
+/// The device the admin signed in with, when it was a device token (`remote_auth::layer` names it).
+fn caller_device(headers: &HeaderMap) -> Option<String> {
+    let id = headers.get(super::VERIFIED_DEVICE)?.to_str().ok()?;
+    plain_public_id(id, "dev").then(|| id.to_owned())
+}
+
 /// The answer for a caller who may not use these admin routes, or None for one who may.
 fn not_admin(app: &App, headers: &HeaderMap) -> Option<Response> {
     (!crate::hosted::is_admin(app, headers))
@@ -387,8 +420,10 @@ struct Make {
     note: Option<String>,
 }
 
-/// Who an invite signs in, from what the admin asked: their own identity (`forSelf`), or the person named.
-fn invitee(app: &App, headers: &HeaderMap, make: &Make) -> Result<Verified, String> {
+/// Who an invite signs in, from what the admin asked: their own identity (`forSelf`), or the person
+/// named. And whether the tokens file names that person: if it does, the rights it gives them are theirs
+/// on every device, whatever the invite asked (`RemoteAuth::device_rights`).
+fn invitee(app: &App, headers: &HeaderMap, make: &Make) -> Result<(Verified, bool), String> {
     let verified = if make.for_self {
         if make.id.is_some() || make.name.is_some() || make.email.is_some() {
             return Err("An invite for yourself names no one else.".into());
@@ -413,9 +448,9 @@ fn invitee(app: &App, headers: &HeaderMap, make: &Make) -> Result<Verified, Stri
             workspace_id: None,
         }
     };
-    // A person a static token limits to one workspace stays limited there on every device.
-    let scope = app.remote_auth.workspace_scope(&verified.identity.token_identifier).map(str::to_owned);
-    Ok(Verified { workspace_id: scope, ..verified })
+    let of_token = app.remote_auth.static_person(&verified.identity.token_identifier).is_some();
+    let verified = app.remote_auth.device_rights(verified, of_token).ok_or("That person cannot be invited.")?;
+    Ok((verified, of_token))
 }
 
 struct Made {
@@ -424,24 +459,32 @@ struct Made {
     expires: u64,
 }
 
-fn make_invite(store: &Store, verified: &Verified, note: &str, ttl: u64, made_by: &str) -> anyhow::Result<Made> {
+/// Who made an invite: the person (or the admin token), and the device they made it from, if any.
+struct Maker {
+    name: String,
+    device: Option<String>,
+}
+
+fn make_invite(store: &Store, person: &(Verified, bool), note: &str, ttl: u64, by: &Maker) -> anyhow::Result<Made> {
     let at = now();
     let code = format!("{INVITE_PREFIX}{}", random_token());
     let id = public_id("inv");
     let expires = at + ttl;
-    let caller = caller_value(verified).to_string();
+    let caller = caller_value(&person.0).to_string();
     let hash = hex::encode(sha256(&code));
     let pending = store.write(|w| {
         let conn = w.conn();
+        // A core that started fenced only read: the tables may not be there yet.
+        conn.execute_batch(TABLES)?;
         conn.execute("delete from remoteInvites where expires <= ?1", [at as i64])?;
         let pending: i64 = conn.query_row("select count(*) from remoteInvites", [], |r| r.get(0))?;
         if pending as usize >= MAX_PENDING {
             return Ok(false);
         }
         conn.execute(
-            "insert into remoteInvites (id, hash, caller, note, created, expires, made_by)
-             values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, hash, caller, note, at as i64, expires as i64, made_by],
+            "insert into remoteInvites (id, hash, caller, note, created, expires, made_by, made_by_device, of_token)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, hash, caller, note, at as i64, expires as i64, by.name, by.device, person.1],
         )?;
         Ok(true)
     })?;
@@ -474,25 +517,21 @@ async fn list_invites(app: &Arc<App>) -> Response {
                 return Ok(Vec::new());
             }
             let mut stmt = conn.prepare(
-                "select id, caller, note, created, expires, made_by from remoteInvites
+                "select id, caller, note, created, expires, made_by, made_by_device from remoteInvites
                  where expires > ?1 order by created desc",
             )?;
             let rows = stmt.query_map([now() as i64], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, String>(5)?,
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                    (r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?),
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (id, caller, note, created, expires, made_by) = row?;
+                let ((id, caller, note), (created, expires, made_by, made_by_device)) = row?;
                 let Some(v) = serde_json::from_str(&caller).ok().as_ref().and_then(caller_from_value) else { continue };
                 out.push(json!({
-                    "id": id, "user": user_json(&v), "note": note, "madeBy": made_by,
+                    "id": id, "user": user_json(&v), "note": note, "madeBy": made_by, "madeByDevice": made_by_device,
                     "createdAt": ms(created.max(0) as u64), "expiresAt": ms(expires.max(0) as u64),
                 }));
             }
@@ -521,14 +560,18 @@ async fn post_invite(app: &Arc<App>, req: Request) -> Response {
     if !(MIN_TTL..=MAX_TTL).contains(&ttl) {
         return bad("An invite lasts from an hour to seven days.");
     }
-    let verified = match invitee(app, &headers, &make) {
-        Ok(v) => v,
+    let person = match invitee(app, &headers, &make) {
+        Ok(person) => person,
         Err(why) => return bad(&why),
     };
+    let verified = person.0.clone();
     let note = make.note.as_deref().map(label).unwrap_or_default();
-    let made_by = admin_name(&headers);
-    let (kept, who) = (verified.clone(), made_by.clone());
-    let made = blocking(app, move |app| make_invite(&app.store, &kept, &note, ttl, &who)).await;
+    let by = Maker { name: admin_name(&headers), device: caller_device(&headers) };
+    let made_by = match &by.device {
+        Some(device) => format!("{} (device {device})", by.name),
+        None => by.name.clone(),
+    };
+    let made = blocking(app, move |app| make_invite(&app.store, &person, &note, ttl, &by)).await;
     match made {
         Ok(made) => {
             tracing::info!("[auth] {made_by} made invite {} for {}", made.id, verified.identity.token_identifier);
@@ -599,41 +642,53 @@ enum Redeemed {
     Full,
 }
 
+/// The invite `code` is, if one is waiting: only a read, so junk never waits on the write lock. Every
+/// hash is compared, without stopping at a match.
+fn invite_of(app: &App, code: &str) -> anyhow::Result<Option<String>> {
+    let presented = sha256(code);
+    app.store.read(|r| {
+        let conn = r.conn();
+        if !tables_there(conn)? {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare("select id, hash from remoteInvites")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut found = None;
+        for (id, hash) in rows {
+            let Some(hash) = hash_of(&hash) else { continue };
+            if bool::from(hash.ct_eq(&presented)) {
+                found = Some(id);
+            }
+        }
+        Ok(found)
+    })
+}
+
 fn redeem_code(app: &App, code: &str, device: &str) -> anyhow::Result<Redeemed> {
+    let Some(invite) = invite_of(app, code)? else { return Ok(Redeemed::Unknown) };
     let invites = &app.remote_auth.invites;
     let _one = invites.changing.lock().unwrap_or_else(|e| e.into_inner());
-    let presented = sha256(code);
     let at = now();
     let token = format!("{DEVICE_PREFIX}{}", random_token());
     let device_id = public_id("dev");
     let full = invites.count() >= MAX_DEVICES;
     let outcome = app.store.write(|w| {
         let conn = w.conn();
-        if !tables_there(conn)? {
-            return Ok(None);
-        }
-        let mut stmt = conn.prepare("select id, hash, caller, expires from remoteInvites")?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        // Every hash is compared, without stopping at a match.
-        let mut found = None;
-        for (id, hash, caller, expires) in rows {
-            let Some(hash) = hash_of(&hash) else { continue };
-            if bool::from(hash.ct_eq(&presented)) {
-                found = Some((id, caller, expires.max(0) as u64));
-            }
-        }
-        let Some((invite, caller, expires)) = found else { return Ok(Some(Err(Redeemed::Unknown))) };
-        if expires <= at {
+        // Read again under the write lock: it may have been used or withdrawn since.
+        let row = conn
+            .query_row("select caller, expires, of_token from remoteInvites where id = ?1", [&invite], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))
+            })
+            .optional()?;
+        let Some((caller, expires, of_token)) = row else { return Ok(Err(Redeemed::Unknown)) };
+        if expires.max(0) as u64 <= at {
             conn.execute("delete from remoteInvites where id = ?1", [&invite])?;
-            return Ok(Some(Err(Redeemed::Expired)));
+            return Ok(Err(Redeemed::Expired));
         }
         if full {
-            return Ok(Some(Err(Redeemed::Full)));
+            return Ok(Err(Redeemed::Full));
         }
         let verified = serde_json::from_str(&caller)
             .ok()
@@ -646,21 +701,21 @@ fn redeem_code(app: &App, code: &str, device: &str) -> anyhow::Result<Redeemed> 
             "the invite went while it was used"
         );
         conn.execute(
-            "insert into deviceTokens (id, hash, caller, device, created, last_used, invite)
-             values (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-            params![device_id, hex::encode(sha256(&token)), caller, device, at as i64, invite],
+            "insert into deviceTokens (id, hash, caller, device, created, last_used, invite, of_token)
+             values (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
+            params![device_id, hex::encode(sha256(&token)), caller, device, at as i64, invite, of_token],
         )?;
-        Ok(Some(Ok((invite, verified))))
+        Ok(Ok((verified, of_token)))
     })?;
-    let (invite, verified) = match outcome {
-        None => return Ok(Redeemed::Unknown),
-        Some(Err(refused)) => return Ok(refused),
-        Some(Ok(made)) => made,
+    let (verified, of_token) = match outcome {
+        Err(refused) => return Ok(refused),
+        Ok(made) => made,
     };
     let device = Arc::new(Device {
         id: device_id,
         hash: sha256(&token),
         verified,
+        of_token,
         device: device.to_owned(),
         created: at,
         invite: Some(invite),
@@ -681,15 +736,19 @@ pub(crate) async fn redeem(
         return crate::no_route();
     }
     let address = crate::pair::client_address(peer.map(|Extension(ConnectInfo(a))| a)).unwrap_or_default();
-    let invites = &app.remote_auth.invites;
-    if !invites.redeems.take(&format!("ip:{address}"), REDEEM_PER_ADDRESS)
-        || !invites.redeems.take("all", REDEEM_IN_ALL)
-    {
-        return too_many();
-    }
+    // Only a failure is counted: past `REDEEM_FAILURES`, a failure is answered with a wait instead.
+    let failed = |answer: Response| {
+        if app.remote_auth.invites.redeems.take(&format!("ip:{address}"), REDEEM_FAILURES) {
+            answer
+        } else {
+            too_many()
+        }
+    };
     let bad = || answer(StatusCode::BAD_REQUEST, "bad_request", "Send { code, device }.");
-    let Some(body) = body_of(req, 4096).await else { return bad() };
-    let (Some(code), device) = (body["code"].as_str().map(str::trim), body["device"].as_str()) else { return bad() };
+    let Some(body) = body_of(req, 4096).await else { return failed(bad()) };
+    let (Some(code), device) = (body["code"].as_str().map(str::trim), body["device"].as_str()) else {
+        return failed(bad());
+    };
     let device = label(device.unwrap_or_default());
     let device = if device.is_empty() { "A device".to_owned() } else { device };
     let invalid = || {
@@ -700,7 +759,7 @@ pub(crate) async fn redeem(
         )
     };
     if !code.starts_with(INVITE_PREFIX) || !presented_token_ok(code) {
-        return invalid();
+        return failed(invalid());
     }
     let code = code.to_owned();
     match blocking(&app, move |app| redeem_code(app, &code, &device)).await {
@@ -716,9 +775,9 @@ pub(crate) async fn redeem(
                 json!({ "ok": true, "token": token, "deviceId": device.id, "user": user_json(&device.verified) }),
             )
         }
-        Ok(Redeemed::Unknown) => invalid(),
+        Ok(Redeemed::Unknown) => failed(invalid()),
         Ok(Redeemed::Expired) => {
-            answer(StatusCode::GONE, "invite_expired", "This invite has run out. Ask for a new one.")
+            failed(answer(StatusCode::GONE, "invite_expired", "This invite has run out. Ask for a new one."))
         }
         Ok(Redeemed::Full) => answer(
             StatusCode::CONFLICT,
@@ -746,28 +805,36 @@ pub(crate) async fn admin_devices(State(app): State<Arc<App>>, req: Request) -> 
         .iter()
         .map(|d| {
             let used = d.last_used.load(Ordering::Relaxed);
+            // Its rights now; a device whose person the tokens file no longer names signs no one in.
+            let now = app.remote_auth.device_rights(d.verified.clone(), d.of_token);
+            let user = now.clone().unwrap_or_else(|| Verified { is_admin: false, ..d.verified.clone() });
             json!({
-                "id": d.id, "device": d.device, "user": user_json(&d.verified), "invite": d.invite,
-                "createdAt": ms(d.created), "lastUsedAt": (used > 0).then(|| ms(used)),
+                "id": d.id, "device": d.device, "user": user_json(&user), "invite": d.invite,
+                "signsIn": now.is_some(), "createdAt": ms(d.created), "lastUsedAt": (used > 0).then(|| ms(used)),
             })
         })
         .collect();
     json_answer(StatusCode::OK, json!({ "ok": true, "devices": list }))
 }
 
-fn revoke(app: &App, id: &str) -> anyhow::Result<bool> {
+/// Revoke device `id`, and withdraw the invites made from it that nobody has used: whether it was held,
+/// and how many invites went with it.
+fn revoke(app: &App, id: &str) -> anyhow::Result<(bool, usize)> {
     let invites = &app.remote_auth.invites;
     let _one = invites.changing.lock().unwrap_or_else(|e| e.into_inner());
-    let gone = app.store.write(|w| {
-        if !tables_there(w.conn())? {
-            return Ok(0);
+    let (gone, withdrawn) = app.store.write(|w| {
+        let conn = w.conn();
+        if !tables_there(conn)? {
+            return Ok((0, 0));
         }
-        Ok(w.conn().execute("delete from deviceTokens where id = ?1", [id])?)
+        let gone = conn.execute("delete from deviceTokens where id = ?1", [id])?;
+        let withdrawn = conn.execute("delete from remoteInvites where made_by_device = ?1", [id])?;
+        Ok((gone, withdrawn))
     })?;
     let mut devices = invites.devices.write().unwrap_or_else(|e| e.into_inner());
     let held = devices.len();
     devices.retain(|d| d.id != id);
-    Ok(gone > 0 || devices.len() < held)
+    Ok((gone > 0 || devices.len() < held, withdrawn))
 }
 
 /// `DELETE /api/admin/devices/{id}`: the device's token signs no one in from now on.
@@ -790,10 +857,10 @@ pub(crate) async fn admin_device(State(app): State<Arc<App>>, Path(id): Path<Str
         blocking(&app, move |app| revoke(app, &id)).await
     };
     match done {
-        Ok(false) => answer(StatusCode::NOT_FOUND, "not_found", "There is no such device."),
-        Ok(true) => {
-            tracing::info!("[auth] {who} revoked device {id}");
-            json_answer(StatusCode::OK, json!({ "ok": true }))
+        Ok((false, _)) => answer(StatusCode::NOT_FOUND, "not_found", "There is no such device."),
+        Ok((true, withdrawn)) => {
+            tracing::info!("[auth] {who} revoked device {id}, withdrawing {withdrawn} invites made from it");
+            json_answer(StatusCode::OK, json!({ "ok": true, "withdrawn": withdrawn }))
         }
         Err(e) => server_error("could not revoke a device", e),
     }

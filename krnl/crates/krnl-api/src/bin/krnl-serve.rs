@@ -201,8 +201,8 @@ fn main() -> Result<()> {
 /// Where `invite` and `devices` reach the running server, and the host they name (see the module's
 /// documentation).
 fn admin_target(args: &[String]) -> Result<(url::Url, Option<String>)> {
-    let server = match arg(args, "--server", Some("KRNL_SERVER_URL")) {
-        Some(server) => server,
+    let (server, named) = match arg(args, "--server", Some("KRNL_SERVER_URL")) {
+        Some(server) => (server, true),
         None => {
             let listen = arg(args, "--listen", Some("KRNL_LISTEN"))
                 .context("name the running server with --server URL (KRNL_SERVER_URL), or set KRNL_LISTEN")?;
@@ -213,11 +213,23 @@ fn admin_target(args: &[String]) -> Result<(url::Url, Option<String>)> {
                 std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
                 std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
             };
-            format!("http://{}", SocketAddr::new(ip, addr.port()))
+            (format!("http://{}", SocketAddr::new(ip, addr.port())), false)
         }
     };
     let server = url::Url::parse(server.trim()).with_context(|| format!("--server {server:?} is not a URL"))?;
     ensure!(matches!(server.scheme(), "http" | "https"), "--server must be an http:// or https:// address");
+    // The admin token goes with every call: in the clear only to this machine.
+    let loopback = match server.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    ensure!(
+        server.scheme() == "https" || !named || loopback,
+        "--server may be http:// only on this machine (localhost, 127.0.0.1, [::1]): use https:// for another, \
+         so the admin token is not sent in the clear"
+    );
     let host = arg(args, "--host", None)
         .or_else(|| {
             let origin = arg(args, "--public-origin", Some("KRNL_PUBLIC_ORIGIN"))?;
@@ -885,6 +897,17 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!((server.as_str(), host.as_deref()), ("http://127.0.0.1:8080/", Some("krnl.example.com")));
+        // The admin token is sent in the clear only to this machine.
+        for (server, ok) in [
+            ("http://localhost:8080", true),
+            ("http://[::1]:8080", true),
+            ("https://krnl.example.com", true),
+            ("http://krnl.example.com", false),
+            ("http://10.0.0.5:8080", false),
+        ] {
+            let target = admin_target(&args(&["krnl-serve", "invite", "list", "--server", server]));
+            assert_eq!(target.is_ok(), ok, "{server}");
+        }
         let (server, _) =
             admin_target(&args(&["krnl-serve", "invite", "list", "--listen", "0.0.0.0:8080", "--host", "h"])).unwrap();
         // A server listening on every address is reached on this machine. Unless KRNL_SERVER_URL names another.

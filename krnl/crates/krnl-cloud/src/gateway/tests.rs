@@ -357,6 +357,8 @@ async fn proxy_rebuilds_forwarding_headers_and_blocks_operator_routes() {
         "/api/health?deep=1",
         "/healthz?deep=1",
         "/api/test/jobs",
+        "/api/invites/redeem",
+        "/auth/invite",
         "/webhooks/dodo",
         "/workspaces/example/checkout",
         "/workspaces/example/billing-portal",

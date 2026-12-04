@@ -50,9 +50,17 @@ struct Core {
 
 impl Core {
     async fn start(dir: &Path, json: &str, admin: Option<&str>) -> Core {
+        Core::start_with(dir, json, admin, false).await
+    }
+
+    /// `fenced`: the core starts behind the writer fence, as one that restarts fenced does.
+    async fn start_with(dir: &Path, json: &str, admin: Option<&str>, fenced: bool) -> Core {
         let store = Store::open(&dir.join("krnl.db"), &[4u8; 32]).unwrap();
         let owner = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
         let mut app = App::new(store, owner, None);
+        if fenced {
+            app.set_read_only(true).unwrap();
+        }
         app.install_remote_auth(RemoteAuth::tokens(json, admin).unwrap());
         app.set_allowed_hosts(vec![HOST.to_owned()]);
         app.set_public_origin(url::Url::parse(&format!("https://{HOST}")).unwrap());
@@ -275,19 +283,29 @@ async fn invites_run_out_can_be_withdrawn_and_attempts_are_limited() {
     assert_eq!(core.call("DELETE", &withdraw, admin, None).await.0, 404);
     assert_eq!(core.redeem(made["code"].as_str().unwrap()).await.1["error"], "invite_invalid");
 
-    // Ten attempts a minute from one address, the rest refused with a wait, a good code included.
+    // Ten failed attempts a minute from one address, then each failure is told to wait.
     let (_, good) = core.call("POST", ADMIN_INVITES, admin, Some(json!({ "id": "fay" }))).await;
     let wrong = format!("{INVITE_PREFIX}{}", "B".repeat(43));
     let mut refused = 0;
-    for _ in 0..REDEEM_PER_ADDRESS {
+    for _ in 0..REDEEM_FAILURES {
         if core.redeem(&wrong).await.0 == 429 {
             refused += 1;
         }
     }
-    // Three attempts above were counted already.
+    // Three failures above were counted already.
     assert_eq!(refused, 3);
-    let (status, answer) = core.redeem(good["code"].as_str().unwrap()).await;
+    let (status, answer) = core.redeem(&wrong).await;
     assert_eq!((status, answer["error"].clone()), (429, json!("rate_limited")));
+    // A good code is still used, from that same address: every client behind a proxy shares one, so
+    // junk sent through it cannot keep a real invite out.
+    let (status, answer) = core.redeem(good["code"].as_str().unwrap()).await;
+    assert_eq!(status, 200, "{answer}");
+    // And a success is not counted: more good codes go through while junk is still refused.
+    for id in ["gil", "hana"] {
+        let (_, made) = core.call("POST", ADMIN_INVITES, admin, Some(json!({ "id": id }))).await;
+        assert_eq!(core.redeem(made["code"].as_str().unwrap()).await.0, 200, "{id}");
+        assert_eq!(core.redeem(&wrong).await.0, 429);
+    }
     core.stop().await;
 }
 
@@ -304,6 +322,96 @@ async fn a_fenced_core_makes_no_invite_and_redeems_none() {
     assert_eq!(core.call("GET", ADMIN_INVITES, Some(ADMIN), None).await.1["invites"].as_array().unwrap().len(), 1);
     core.app.set_read_only(false).unwrap();
     assert_eq!(core.redeem(invite["code"].as_str().unwrap()).await.0, 200);
+    core.stop().await;
+}
+
+#[tokio::test]
+async fn a_core_that_starts_fenced_makes_invites_once_the_fence_is_down() {
+    let dir = new_dir("start-fenced");
+    // A database that has never held an invite, fenced before the core starts: it makes no table.
+    let core = Core::start_with(&dir.0, &tokens(), Some(ADMIN), true).await;
+    assert_eq!(core.call("GET", ADMIN_INVITES, Some(ADMIN), None).await.1["invites"], json!([]));
+    assert_eq!(core.call("POST", ADMIN_INVITES, Some(ADMIN), Some(json!({ "id": "ivy" }))).await.0, 503);
+    core.app.set_read_only(false).unwrap();
+    let (status, invite) = core.call("POST", ADMIN_INVITES, Some(ADMIN), Some(json!({ "id": "ivy" }))).await;
+    assert_eq!(status, 200, "{invite}");
+    assert_eq!(core.redeem(invite["code"].as_str().unwrap()).await.0, 200);
+    core.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_devices_rights_follow_the_tokens_file_as_it_is_now() {
+    let dir = new_dir("rights");
+    let core = Core::start(&dir.0, &tokens(), Some(ADMIN)).await;
+    // Alice (an admin in the file) invites a device of her own. The admin token invites Bob, whom the
+    // file names and does not make an admin: asking for admin does not make him one.
+    let (_, mine) = core.call("POST", ADMIN_INVITES, Some(ALICE), Some(json!({ "forSelf": true }))).await;
+    let (_, bobs) = core.call("POST", ADMIN_INVITES, Some(ADMIN), Some(json!({ "id": "bob", "admin": true }))).await;
+    assert_eq!(bobs["user"]["admin"], false, "{bobs}");
+    // Dan, whom the file does not name, is invited as an admin.
+    let (_, dans) = core.call("POST", ADMIN_INVITES, Some(ADMIN), Some(json!({ "id": "dan", "admin": true }))).await;
+    let mut device = Vec::new();
+    for invite in [&mine, &bobs, &dans] {
+        let (status, redeemed) = core.redeem(invite["code"].as_str().unwrap()).await;
+        assert_eq!(status, 200, "{redeemed}");
+        device.push(redeemed["token"].as_str().unwrap().to_owned());
+    }
+    let (alice_device, bob_device, dan_device) = (&device[0], &device[1], &device[2]);
+    assert_eq!(core.call("GET", ADMIN_DEVICES, Some(alice_device), None).await.0, 200);
+    assert_eq!(core.call("GET", ADMIN_DEVICES, Some(bob_device), None).await.0, 401);
+    assert_eq!(core.call("GET", ADMIN_DEVICES, Some(dan_device), None).await.0, 200);
+    core.stop().await;
+
+    // The file changes: Alice is no longer an admin, and Bob is gone.
+    let changed = json!([
+        { "token": ALICE, "id": "alice", "name": "Alice", "email": "alice@example.com" },
+    ])
+    .to_string();
+    let core = Core::start(&dir.0, &changed, Some(ADMIN)).await;
+    // Alice's device still signs her in, but is no longer an admin.
+    assert_eq!(core.rpc(alice_device, "query", "users:me").await.0, 200);
+    assert_eq!(core.call("GET", ADMIN_DEVICES, Some(alice_device), None).await.0, 401);
+    // Bob's device signs no one in.
+    assert_eq!(core.rpc(bob_device, "query", "users:me").await.0, 401);
+    // Dan, only ever invited, keeps what the invite gave.
+    let (status, devices) = core.call("GET", ADMIN_DEVICES, Some(dan_device), None).await;
+    assert_eq!(status, 200);
+    let by_person =
+        |id: &str| devices["devices"].as_array().unwrap().iter().find(|d| d["user"]["id"] == id).cloned().unwrap();
+    let alice = by_person("token|alice");
+    assert_eq!((alice["user"]["admin"].clone(), alice["signsIn"].clone()), (json!(false), json!(true)));
+    let bob = by_person("token|bob");
+    assert_eq!((bob["user"]["admin"].clone(), bob["signsIn"].clone()), (json!(false), json!(false)));
+    core.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_a_device_withdraws_the_invites_it_made() {
+    let dir = new_dir("revoke-invites");
+    let core = Core::start(&dir.0, &tokens(), Some(ADMIN)).await;
+    let (_, mine) = core.call("POST", ADMIN_INVITES, Some(ALICE), Some(json!({ "forSelf": true }))).await;
+    let (_, redeemed) = core.redeem(mine["code"].as_str().unwrap()).await;
+    let laptop = redeemed["token"].as_str().unwrap().to_owned();
+    let laptop_id = redeemed["deviceId"].as_str().unwrap().to_owned();
+
+    // The laptop, an admin device, invites two people; Alice's own token invites a third.
+    let (_, one) = core.call("POST", ADMIN_INVITES, Some(&laptop), Some(json!({ "id": "jo" }))).await;
+    let (_, two) = core.call("POST", ADMIN_INVITES, Some(&laptop), Some(json!({ "id": "kit", "admin": true }))).await;
+    let (_, kept) = core.call("POST", ADMIN_INVITES, Some(ALICE), Some(json!({ "id": "lee" }))).await;
+    let (_, listed) = core.call("GET", ADMIN_INVITES, Some(ADMIN), None).await;
+    let made_from = |invite: &Value| {
+        let found = listed["invites"].as_array().unwrap().iter().find(|i| i["id"] == invite["id"]).cloned();
+        found.unwrap()["madeByDevice"].clone()
+    };
+    assert_eq!((made_from(&one), made_from(&kept)), (json!(laptop_id), Value::Null), "{listed}");
+
+    // The laptop is lost: revoking it withdraws what it made, and nothing else.
+    let (status, answer) = core.call("DELETE", &format!("{ADMIN_DEVICES}/{laptop_id}"), Some(ALICE), None).await;
+    assert_eq!((status, answer["withdrawn"].clone()), (200, json!(2)), "{answer}");
+    for gone in [&one, &two] {
+        assert_eq!(core.redeem(gone["code"].as_str().unwrap()).await.1["error"], "invite_invalid");
+    }
+    assert_eq!(core.redeem(kept["code"].as_str().unwrap()).await.0, 200);
     core.stop().await;
 }
 

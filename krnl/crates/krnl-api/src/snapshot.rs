@@ -1453,7 +1453,7 @@ fn prepare(
             conn.execute_batch(
                 "drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
                  drop table if exists browserSessions; drop table if exists browserSessionKey;
-         drop table if exists remoteInvites; drop table if exists deviceTokens;",
+                 drop table if exists remoteInvites; drop table if exists deviceTokens;",
             )?;
         }
         (count, bytes, checks)
