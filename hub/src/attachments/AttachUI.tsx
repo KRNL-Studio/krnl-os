@@ -76,12 +76,17 @@ export function UploadTray({ uploads, className }: { uploads: Uploads; className
               {u.preview ? (
                 <img src={u.preview} alt="" className="size-9 shrink-0 rounded object-cover" />
               ) : (
-                <span className="flex size-9 shrink-0 items-center justify-center rounded bg-muted text-muted-foreground" aria-hidden>
+                <span
+                  className="flex size-9 shrink-0 items-center justify-center rounded bg-muted text-muted-foreground"
+                  aria-hidden
+                >
                   <FileText className="size-4" />
                 </span>
               )}
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-xs font-medium" title={u.name}>{u.name}</span>
+                <span className="block truncate text-xs font-medium" title={u.name}>
+                  {u.name}
+                </span>
                 <span className="block text-2xs text-muted-foreground">
                   {u.status === 'uploading'
                     ? u.waiting
@@ -99,7 +104,11 @@ export function UploadTray({ uploads, className }: { uploads: Uploads; className
                     aria-label={`Uploading ${u.name}`}
                   />
                 )}
-                {u.error && <span role="alert" className="block text-2xs text-destructive">{u.error}</span>}
+                {u.error && (
+                  <span role="alert" className="block text-2xs text-destructive">
+                    {u.error}
+                  </span>
+                )}
               </span>
               <Button
                 type="button"
@@ -159,7 +168,12 @@ function Picture({ file, onOpen }: { file: AttachedFile; onOpen: () => void }) {
       title={`${file.name} · ${formatSize(file.size)}`}
     >
       {shown ? (
-        <img src={shown.url} alt={file.name} loading="lazy" className="block max-h-60 max-w-full object-contain sm:max-w-sm" />
+        <img
+          src={shown.url}
+          alt={file.name}
+          loading="lazy"
+          className="block max-h-60 max-w-full object-contain sm:max-w-sm"
+        />
       ) : (
         <span className="flex h-24 w-36 items-center justify-center px-2 text-xs text-muted-foreground">
           {shown === null ? 'Unavailable' : 'Loading…'}
@@ -210,7 +224,10 @@ export function AttachedFiles<F extends AttachedFile>({
           {pictures.map((f) => (
             <li key={f.storageId} className="group/file relative">
               <Picture file={f} onOpen={() => void open(f)} />
-              {remove(f, 'absolute top-1 right-1 bg-background/90 opacity-0 group-hover/file:opacity-100 focus-visible:opacity-100 max-md:opacity-100')}
+              {remove(
+                f,
+                'absolute top-1 right-1 bg-background/90 opacity-0 group-hover/file:opacity-100 focus-visible:opacity-100 max-md:opacity-100',
+              )}
             </li>
           ))}
         </ul>
@@ -218,13 +235,25 @@ export function AttachedFiles<F extends AttachedFile>({
       {others.length > 0 && (
         <ul aria-label="Files" className="space-y-1">
           {others.map((f) => (
-            <li key={f.storageId} className="flex max-w-md min-w-0 items-center gap-2 rounded-md border bg-background px-2 py-1.5">
+            <li
+              key={f.storageId}
+              className="flex max-w-md min-w-0 items-center gap-2 rounded-md border bg-background px-2 py-1.5"
+            >
               <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm" title={f.name}>{f.name}</span>
+                <span className="block truncate text-sm" title={f.name}>
+                  {f.name}
+                </span>
                 <span className="block text-xs text-muted-foreground">{formatSize(f.size)}</span>
               </span>
-              <Button type="button" variant="ghost" size="icon-xs" aria-label={`Download ${f.name}`} title="Download" onClick={() => void open(f)}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={`Download ${f.name}`}
+                title="Download"
+                onClick={() => void open(f)}
+              >
                 <Download />
               </Button>
               {remove(f)}

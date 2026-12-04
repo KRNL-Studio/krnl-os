@@ -97,7 +97,11 @@ export function useUploads(target: UploadTarget | null, limits: Limits | null | 
     (files: File[]) => {
       const where = targetRef.current;
       if (!where || !limits || !files.length) return;
-      const { take, refused: no } = admit(files.map((f) => named(f)), current.current.length, limits);
+      const { take, refused: no } = admit(
+        files.map((f) => named(f)),
+        current.current.length,
+        limits,
+      );
       setRefused(no);
       for (const file of take) {
         const key = `upload-${++next}`;
@@ -116,7 +120,11 @@ export function useUploads(target: UploadTarget | null, limits: Limits | null | 
         };
         setUploads((list) => [...list, upload]);
         inTurn(
-          () => uploadAttachment(where, file, getAccessToken, { signal: controller.signal, onProgress: (p) => patch(key, { progress: p }) }),
+          () =>
+            uploadAttachment(where, file, getAccessToken, {
+              signal: controller.signal,
+              onProgress: (p) => patch(key, { progress: p }),
+            }),
           () => patch(key, { waiting: false }),
         )
           .then((done) => {

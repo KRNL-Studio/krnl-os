@@ -7,7 +7,11 @@ const limits = { maxBytes: 1000, filesAtOnce: 3 };
 
 describe('attaching files', () => {
   test('a file too big, an empty one and one past the count are refused, each with the reason', () => {
-    const { take, refused } = admit([file('a.pdf', 10), file('big.pdf', 2000), file('empty.txt', 0), file('b.pdf', 5)], 1, limits);
+    const { take, refused } = admit(
+      [file('a.pdf', 10), file('big.pdf', 2000), file('empty.txt', 0), file('b.pdf', 5)],
+      1,
+      limits,
+    );
     expect(take.map((f) => f.name)).toEqual(['a.pdf', 'b.pdf']);
     expect(refused).toEqual(['big.pdf is 2 KB. A file can be 1000 B at most.', 'empty.txt is empty.']);
 
