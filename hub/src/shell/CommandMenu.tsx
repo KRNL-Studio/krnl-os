@@ -55,7 +55,7 @@ import {
   CommandShortcut,
   CommandStep,
 } from '@/components/ui/command';
-import { atLeast, isAdmin, useShellActions, useWorkspace, type WorkspaceData } from './workspace';
+import { atLeast, isAdmin, NEW_ISSUE_EVENT, useShellActions, useWorkspace, type WorkspaceData } from './workspace';
 import { listedProjects, offersAgents, offersKnowledge, projectPages } from './projectPages';
 import { markColour } from './projectColour';
 import { useLocality } from './locality';
@@ -232,6 +232,14 @@ export function CommandMenu({ open, onOpenChange, onNewProject, onInvite }: Menu
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  // The sidebar's New issue button (Shell.tsx) asks for the same thing C does.
+  useEffect(() => {
+    const onAsk = () => {
+      if (single.current.canIssue) single.current.newIssue();
+    };
+    window.addEventListener(NEW_ISSUE_EVENT, onAsk);
+    return () => window.removeEventListener(NEW_ISSUE_EVENT, onAsk);
   }, []);
 
   const menu: Menu = {

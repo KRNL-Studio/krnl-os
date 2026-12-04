@@ -22,6 +22,7 @@ import { ProductDocsPage } from '@/productDocs/ProductDocsPage';
 import { DocsPage } from '@/docs/DocsPage';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
+import { RouteNotFound } from '@/shell/NotFound';
 import { ProjectMark } from '@/shell/ProjectMark';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { ProjectSettingsDialog } from '@/shell/ProjectSettingsDialog';
@@ -67,7 +68,7 @@ export function ProjectPage() {
       <Route path="rules" element={<ProjectRules />} />
       <Route path="f/:folderId" element={<FolderPage />} />
       <Route path="boards/:boardId" element={<Suspense fallback={<PageHeader title="Opening board…" />}><BoardRoute /></Suspense>} />
-      <Route path="*" element={<Coming />} />
+      <Route path="*" element={<ProjectRouteNotFound />} />
     </Routes>
   );
 }
@@ -583,13 +584,10 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
   );
 }
 
-function Coming() {
+/** A path inside a project that names nothing: Not found, with the project in the trail and the way to its overview. */
+function ProjectRouteNotFound() {
   const { projectId } = useParams();
   const w = useWorkspace();
-  return (
-    <>
-      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Coming next' }]} />
-      <Empty title="Being built">This part of the project lands in the next step.</Empty>
-    </>
-  );
+  const home = homeCrumb(w, projectId);
+  return <RouteNotFound parent={[home]} back={{ label: 'Go to overview', href: home.to ?? `/w/${w.workspace._id}/inbox` }} />;
 }

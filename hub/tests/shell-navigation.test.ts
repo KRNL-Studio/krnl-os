@@ -128,7 +128,7 @@ test('the palette offers only the pages the sidebar offers this person', async (
   const items = await paletteFor(w);
   // Empty, the menu lists each project once; typed, it offers the project's pages this person may open.
   expect(items.filter((i) => i?.includes('Launch'))).toEqual(['Launch']);
-  expect((await paletteFor(w, 'launch')).filter((i) => i?.endsWith('· Launch'))).toEqual(['Chat · Launch', 'Issues · Launch']);
+  expect((await paletteFor(w, 'launch')).filter((i) => i?.endsWith('· Launch'))).toEqual(['Issues · Launch', 'Chat · Launch']);
   expect(items).not.toContain('Knowledge');
   expect(items).not.toContain('Agents');
   expect(items).toContain('History');
@@ -141,20 +141,17 @@ test('Agents is offered to a guest who can see agents in one project only, as th
   expect(offersAgents(workspace(NONE, [project('p1', 'Launch', { ...NONE, chat: 'edit' })], 'guest'))).toBe(false);
 });
 
-test('the sidebar says when every project is archived, and tells an owner or admin where to restore one', async () => {
+test('the sidebar says in one line when every project is archived, and links an owner or admin to the archive', async () => {
   const note = async (w: WorkspaceData) => {
     await act(() => root.render(createElement(MemoryRouter, null, createElement(ProjectsEmpty, { w }))));
     return { text: host.textContent, link: host.querySelector('a')?.getAttribute('href') ?? null };
   };
   const archived = [project('p1', 'Old site', FULL, 'archived')];
-  expect(await note(workspace(FULL, archived, 'admin'))).toEqual({
-    text: 'No active projects. Restore one in Settings, Archive.',
-    link: '/w/w1/settings/archive',
-  });
+  expect(await note(workspace(FULL, archived, 'admin'))).toEqual({ text: 'All projects archived', link: '/w/w1/settings/archive' });
   expect(await note(workspace(FULL, archived, 'owner'))).toMatchObject({ link: '/w/w1/settings/archive' });
-  expect(await note(workspace(FULL, archived))).toEqual({ text: 'No active projects.', link: null });
-  expect(await note(workspace(FULL, []))).toEqual({ text: 'No projects yet. Press + to add one.', link: null });
-  expect(await note(workspace(NONE, [], 'guest'))).toEqual({ text: 'No projects shared with you yet.', link: null });
+  expect(await note(workspace(FULL, archived))).toEqual({ text: 'No active projects', link: null });
+  expect(await note(workspace(FULL, []))).toEqual({ text: 'No projects yet', link: null });
+  expect(await note(workspace(NONE, [], 'guest'))).toEqual({ text: 'No projects shared with you', link: null });
   expect(await note(workspace(FULL, [project('p1', 'Launch', FULL), ...archived]))).toEqual({ text: '', link: null });
 });
 
@@ -177,7 +174,8 @@ test('a page that cannot load offers the way back to a workspace, as a link', as
     return host.querySelector<HTMLAnchorElement>('a');
   };
   const link = await at('/w/doesnotexist/inbox');
-  expect(host.textContent).toContain('This page could not load.');
+  expect(host.textContent).toContain('This page could not load');
+  expect(host.textContent).not.toContain('Validator error');
   expect(link?.textContent).toBe('Go to your workspace');
   expect(link?.getAttribute('href')).toBe('/');
   // At the start already, the link would lead back to the same failure.

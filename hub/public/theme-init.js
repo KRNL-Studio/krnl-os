@@ -12,3 +12,13 @@ try {
 } catch (e) {
   document.documentElement.setAttribute('data-texture', 'dither');
 }
+// The desktop window says which system it runs on (krnl-desktop main.rs), so the title row keeps room for a Mac's
+// traffic lights from the first paint (docs/design/kernel-ui-spec.md 4.1). A browser sets neither attribute.
+try {
+  var k = window.__KRNL_LOCAL__;
+  if (k) {
+    document.documentElement.setAttribute('data-desktop', '');
+    var p = k.platform;
+    document.documentElement.setAttribute('data-platform', p === 'macos' || p === 'windows' ? p : 'linux');
+  }
+} catch (e) {}

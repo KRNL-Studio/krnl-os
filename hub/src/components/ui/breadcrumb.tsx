@@ -1,85 +1,120 @@
 import type { ReactNode } from 'react';
-import { ArrowLeft, ChevronRight, type LucideIcon } from 'lucide-react';
+import { ChevronLeft, type LucideIcon } from 'lucide-react';
 import { Link } from 'react-router';
 import { cn } from '@/lib/utils';
+import { markColour as mapped } from '@/shell/projectColour';
 
 export type Crumb = {
   label: ReactNode;
   /** Where the crumb goes. The last crumb is the current page and is not a link. */
   to?: string;
-  /** The spec's name for `to` (docs/design/kernel-ui-spec.md 3.3). Either works until wave 2a settles on one. */
+  /** The spec's name for `to` (docs/design/kernel-ui-spec.md 3.3). Either works. */
   href?: string;
-  /** A project crumb's 8 px mark (through markColour). Drawn from wave 2a. */
+  /** A project crumb's stored colour: it carries the project's 8 px mark, drawn through markColour. */
   markColour?: string;
+  /** A 14 px icon before the label (text-4), for a crumb that is a kind of place rather than a project. */
   icon?: LucideIcon;
   /** A short last crumb read whole, such as an issue key: it is never cut short, and the crumb before it gives way. */
   whole?: boolean;
 };
 
+/** The 8 px project mark: a circle in the project's colour, mixed toward the panel so it never shouts (spec 2.5). */
+export function CrumbMark({ colour, className }: { colour: string; className?: string }) {
+  const shown = mapped(colour);
+  return (
+    <span
+      aria-hidden
+      data-slot="project-mark"
+      data-colour={shown}
+      className={cn('size-2 shrink-0 rounded-full', className)}
+      style={{ background: `color-mix(in oklab, ${shown} 65%, var(--background))` }}
+    />
+  );
+}
+
+function CrumbFace({ crumb }: { crumb: Crumb }) {
+  const Icon = crumb.icon;
+  return (
+    <>
+      {crumb.markColour && <CrumbMark colour={crumb.markColour} />}
+      {Icon && <Icon className="size-3.5 shrink-0 text-faint-foreground" aria-hidden />}
+      <span className={cn(crumb.whole ? 'whitespace-nowrap' : 'truncate')}>{crumb.label}</span>
+    </>
+  );
+}
+
 /**
- * `Project › Section › Item`: the one breadcrumb for every sub-page, at every width.
- * The last crumb is the page's heading (an h1), so a title is never shown twice.
- * On a phone only the parent and the heading remain, with the parent as a back arrow.
- * `headless` for pages whose heading is in the body: no h1 is made. Every crumb is a link, except a last one
- * with no `to`, which is the current page (the issue key) and is plain text.
+ * The trail: `Project / Section / Item`, the one breadcrumb for every page at every width (spec 3.3, 4.4). Parents
+ * are 13/400 text-3 links, separators a text-3 slash, and the last crumb is the page's name in 13/500 text-1 (an
+ * h1, so a title is shown once). On a phone only a back arrow with the parent's name and the title (15/600) remain;
+ * below 430 px the back arrow drops its name.
+ *
+ * `headless` is for pages whose heading is in the body: no h1 is made. Every crumb with `to` is a link, except the
+ * last one, which is the current page.
  */
 export function Breadcrumb({ items, className, headless }: { items: Crumb[]; className?: string; headless?: boolean }) {
   const last = items.length - 1;
   const whole = !!items[last]?.whole;
+  const parent = last > 0 ? items[last - 1] : undefined;
+  const parentTo = parent && (parent.to ?? parent.href);
   return (
-    <nav aria-label="Breadcrumb" className={cn('min-w-0', className)}>
-      <ol className="flex min-w-0 items-center gap-1 text-sm">
-        {items.map((crumb, i) => {
-          const c = crumb.href && !crumb.to ? { ...crumb, to: crumb.href } : crumb;
-          const current = i === last && !headless;
-          const parent = i === last - 1;
+    <nav aria-label="Breadcrumb" data-slot="breadcrumb" className={cn('flex min-w-0 items-center', className)}>
+      {/* The phone's way back: the parent, as one 44 px target. */}
+      {parent && parentTo && (
+        <Link
+          to={parentTo}
+          data-slot="crumb-back"
+          aria-label={typeof parent.label === 'string' ? `Back to ${parent.label}` : 'Back'}
+          className="hidden h-11 min-w-0 shrink items-center gap-1 rounded-md pr-2 pl-1 text-muted-foreground max-md:flex"
+        >
+          <ChevronLeft className="size-5 shrink-0" aria-hidden />
+          <span className="truncate text-sm max-[429px]:hidden">{parent.label}</span>
+        </Link>
+      )}
+      <ol className="flex min-w-0 items-center text-sm">
+        {items.map((raw, i) => {
+          const c = raw.href && !raw.to ? { ...raw, to: raw.href } : raw;
+          const isLast = i === last;
           return (
             <li
               key={i}
               className={cn(
-                'flex min-w-0 items-center gap-1',
-                // The last crumb takes the room and truncates, headless or not, unless it is read whole.
-                i === last ? (whole ? 'shrink-0' : 'flex-1') : !(whole && parent) && 'shrink-0',
-                i < last - 1 && 'max-sm:hidden',
+                'flex min-w-0 items-center',
+                // The last crumb takes the room and truncates unless it is read whole; parents keep their width.
+                isLast ? (whole ? 'shrink-0' : 'min-w-0 shrink') : whole && i === last - 1 ? 'min-w-0 shrink' : 'shrink-0',
+                // A phone keeps the title only: the back arrow above stands for the parents.
+                !isLast && 'max-md:hidden',
               )}
             >
               {i > 0 && (
-                <ChevronRight className={cn('size-3.5 shrink-0 text-ink-400', parent && 'max-sm:hidden')} aria-hidden />
+                <span aria-hidden className="px-0.5 text-subtle-foreground select-none max-md:hidden">
+                  /
+                </span>
               )}
-              {current ? (
+              {isLast && !headless ? (
                 <h1
                   aria-current="page"
-                  className={cn(
-                    'min-w-0 text-sm font-semibold tracking-tight text-foreground max-sm:text-md',
-                    whole ? 'whitespace-nowrap' : 'truncate',
-                  )}
+                  className="flex h-7 min-w-0 items-center gap-2 px-2 text-sm font-medium text-foreground max-md:px-1 max-md:text-md max-md:font-semibold"
                 >
-                  {c.label}
+                  <CrumbFace crumb={c} />
                 </h1>
-              ) : c.to ? (
+              ) : c.to && !isLast ? (
                 <Link
                   to={c.to}
-                  className="flex min-w-0 items-center gap-1 truncate text-muted-foreground transition-colors hover:text-foreground"
+                  className="flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-subtle-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:text-foreground hover:duration-0"
                 >
-                  {parent && <ArrowLeft className="hidden size-4 shrink-0 max-sm:block" aria-hidden />}
-                  <span
-                    className={cn('truncate', parent && 'max-sm:text-base max-sm:font-medium max-sm:text-foreground')}
-                  >
-                    {c.label}
-                  </span>
+                  <CrumbFace crumb={c} />
                 </Link>
-              ) : i === last && headless ? (
+              ) : (
                 <span
-                  aria-current="page"
+                  aria-current={isLast ? 'page' : undefined}
                   className={cn(
-                    'text-sm font-semibold tracking-tight text-foreground max-sm:text-md',
-                    whole ? 'whitespace-nowrap' : 'truncate',
+                    'flex h-7 min-w-0 items-center gap-2 px-2',
+                    isLast ? 'font-medium text-foreground max-md:px-1 max-md:text-md max-md:font-semibold' : 'text-subtle-foreground',
                   )}
                 >
-                  {c.label}
+                  <CrumbFace crumb={c} />
                 </span>
-              ) : (
-                <span className="truncate text-muted-foreground">{c.label}</span>
               )}
             </li>
           );

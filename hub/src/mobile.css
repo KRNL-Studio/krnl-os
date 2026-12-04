@@ -85,23 +85,22 @@
     border-radius: 0;
     box-shadow: none;
   }
+  /* The page header on a phone (spec 2.7, 3.3): 52 px under the safe area, a back arrow with the parent's name and
+     the title at 15/600 (breadcrumb.tsx), and the actions as 44 px targets. */
   .atlas-header {
     min-height: calc(52px + env(safe-area-inset-top));
     height: auto;
     padding: env(safe-area-inset-top) 4px 0;
-    gap: 2px;
+    gap: 0;
   }
-  .atlas-header h1 { font-size: var(--text-md); font-weight: 600; min-width: 0; }
-  .atlas-header [data-slot='separator'] { display: none; }
-  .atlas-header [data-slot='sidebar-trigger'], .atlas-header [data-header-search], [data-mobile-only] { display: inline-flex; }
-  [data-header-actions] { gap: 0; padding-right: 4px; }
+  .atlas-header h1 { min-width: 0; }
+  .atlas-header [data-slot='sidebar-trigger'], [data-mobile-only] { display: inline-flex; }
+  [data-header-actions] { gap: 0; padding-right: 0; }
   /* A 44px target with a 36px face: the transparent border takes the difference, and the fill stops at the padding box.
-     2a: the face radius becomes var(--radius-md) (spec 2.6). */
-  [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent !important; box-shadow: none; padding-inline: 8px; border-radius: 14px; }
-  /* With no shadow there is no ring, so focus draws one round the face, inside the transparent border.
-     2a: the inset becomes the one inset ring, outline-offset -2px inside the face (spec 2.10). */
-  [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -4px; }
-  [data-header-actions]:has(> :nth-child(3)) [data-header-search] { display: none; }
+     The face keeps the control radius (spec 2.6). */
+  [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent !important; box-shadow: none; padding-inline: 8px; border-radius: calc(var(--radius-md) + 4px); }
+  /* The one inset ring (spec 2.10): 2 px inside the visible face, so inside the 4 px transparent border too. */
+  [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -6px; }
   [data-mobile='true'] {
     top: var(--visual-top, 0px) !important;
     height: var(--visual-h, 100dvh) !important;
@@ -110,8 +109,8 @@
     padding-bottom: env(safe-area-inset-bottom);
   }
 
-  /* 2a: the sheet's top corners become var(--radius-2xl) (12) here, on the command sheet and the properties sheet
-     (spec 3.11). */
+  /* A dialog is a bottom sheet with 12 px top corners (spec 3.11, 2.6), as are the command sheet and the properties
+     sheet below. */
   [data-slot='dialog-content'] {
     top: auto !important;
     bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important;
@@ -123,7 +122,7 @@
     max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--toast-room, 0px)) - 8px);
     transform: none !important;
     translate: none !important;
-    border-radius: 20px 20px 0 0 !important;
+    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0 !important;
     padding: 24px 20px calc(20px + env(safe-area-inset-bottom));
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -143,7 +142,7 @@
     overflow: hidden;
   }
   [data-slot='dialog-content']:has(> [data-slot='command']) > [data-slot='dialog-close'] { top: 10px; right: 8px; }
-  [data-slot='command'] { flex: 1; min-height: 0; border-radius: 20px 20px 0 0 !important; }
+  [data-slot='command'] { flex: 1; min-height: 0; border-radius: var(--radius-2xl) var(--radius-2xl) 0 0 !important; }
   [data-slot='command-input-wrapper'] { padding: 10px 56px 8px 12px; }
   [data-slot='command-input-wrapper'] [data-slot='input-group'] { height: 44px !important; }
   [data-slot='command-list'] { flex: 1; max-height: none; }
@@ -173,7 +172,7 @@
     width: 100% !important;
     overflow-y: auto;
     border: 0;
-    border-radius: 20px 20px 0 0;
+    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
     padding: 20px max(20px, env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
   }
   [data-slot='sheet-content'].properties-sheet > [data-slot='sheet-close'] { top: 12px; right: 12px; }

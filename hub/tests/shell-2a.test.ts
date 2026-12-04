@@ -1,0 +1,298 @@
+// @vitest-environment happy-dom
+// Wave 2a, the shell (docs/design/kernel-ui-spec.md 3.3, 3.4, 3.18, 4.1 to 4.4): the sidebar a person sees in a
+// local and a hosted workspace, the trail, the header, the title bar's room for a Mac's lights, not-found and the
+// error panel.
+import { act, createElement as h, type ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { ConvexError } from 'convex/values';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
+import type { Perms } from '../src/shell/access';
+
+vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({}) }));
+const signOut = vi.fn();
+vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut, user: null }) }));
+
+const { AppSidebar } = await import('../src/shell/Shell');
+const { ThemeProvider } = await import('../src/lib/theme');
+const { SidebarProvider } = await import('../src/components/ui/sidebar');
+const { HomesContext } = await import('../src/homes/context');
+const { Breadcrumb } = await import('../src/components/ui/breadcrumb');
+const { PageHeader, PageSection } = await import('../src/shell/PageHeader');
+const { PanelBoundary, isMissingRecord, errorCode, errorDetails } = await import('../src/shell/PanelBoundary');
+const { RouteNotFound } = await import('../src/shell/NotFound');
+const { routeTrail } = await import('../src/shell/routeTrail');
+const { desktopPlatform, titleRow, CHROME, readFullscreen, resetTitleBarForTests } = await import('../src/shell/desktopWindow');
+const { markColour } = await import('../src/shell/projectColour');
+
+const FULL: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
+
+function workspace(role = 'owner'): WorkspaceData {
+  return {
+    workspace: { _id: 'w1', name: 'Northwind', color: '#888888' },
+    me: { role, name: 'Maya Chen' },
+    perms: FULL,
+    projects: [{ project: { _id: 'p1', name: 'Website relaunch', color: '#b45309' }, perms: FULL }],
+    channels: [{ _id: 'c1', name: 'general' }],
+    folders: [],
+  } as unknown as WorkspaceData;
+}
+
+let root: ReturnType<typeof createRoot>;
+let host: HTMLDivElement;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  host.remove();
+  document.body.innerHTML = '';
+  vi.unstubAllGlobals();
+  resetTitleBarForTests();
+  localStorage.clear();
+});
+
+async function render(node: ReactNode, path = '/w/w1/p/p1/issues') {
+  await act(() => root.render(h(MemoryRouter, { initialEntries: [path] }, node)));
+}
+
+/** The sidebar as the person sees it, in the Local home of the desktop window or hosted. */
+async function sidebar(where: 'local' | 'hosted', w = workspace()) {
+  if (where === 'local') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'macos' });
+  const home = { home: { id: 'local', hostType: 'local', name: 'Local' }, registry: null, env: { bridge: null }, client: null };
+  await render(
+    h(
+      ThemeProvider,
+      null,
+      h(
+        HomesContext.Provider,
+        { value: home as never },
+        h(WorkspaceContext, { value: w }, h(SidebarProvider, null, h(AppSidebar, { data: w }))),
+      ),
+    ),
+  );
+}
+
+const open = async (name: RegExp | string) => {
+  const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+    typeof name === 'string' ? b.getAttribute('aria-label') === name : name.test(b.getAttribute('aria-label') ?? ''),
+  )!;
+  await act(async () => {
+    button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
+    button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    button.click();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  return document.body.textContent ?? '';
+};
+
+describe('the sidebar', () => {
+  test('a project shows exactly four sub-links, and no set-up tools', async () => {
+    await sidebar('hosted');
+    const links = [...host.querySelectorAll('[data-slot="sidebar-menu-sub-button"]')].map((a) => a.textContent);
+    expect(links).toEqual(['Issues', 'Chat', 'Knowledge', 'Boards']);
+    for (const tool of ['Product docs', 'Releases', 'Changelog', 'Dev mode', 'Overview']) expect(host.textContent).not.toContain(tool);
+    // The workspace channel is "Chat", not "general".
+    expect([...host.querySelectorAll('[data-slot="sidebar-menu-button"]')].map((a) => a.textContent)).toContain('Chat');
+  });
+
+  test('the project mark is never orange: a stored amber shows mapped', async () => {
+    await sidebar('hosted');
+    const mark = host.querySelector<HTMLElement>('[data-slot="sidebar-project"] [data-slot="project-mark"]')!;
+    // happy-dom drops color-mix from the style, so read the colour the mark says it drew.
+    expect(mark.dataset.colour).toBe(markColour('#b45309'));
+    expect(mark.dataset.colour).not.toBe('#b45309');
+  });
+
+  test('the title row offers Search and New issue, and keeps room for the lights only on a Mac', async () => {
+    await sidebar('local');
+    const row = host.querySelector<HTMLElement>('[data-slot="sidebar-title-row"]')!;
+    expect(row.getAttribute('data-tauri-drag-region')).toBe('deep');
+    expect(row.className).toContain('h-13');
+    expect(row.querySelector('[aria-label="Search"]')).not.toBeNull();
+    expect(row.querySelector('[aria-label="New issue"]')).not.toBeNull();
+    expect(row.querySelector('[data-krnl-mark]')).toBeNull();
+  });
+
+  test('in a browser the title row is 44 px with the mark, and nothing drags', async () => {
+    await sidebar('hosted');
+    const row = host.querySelector<HTMLElement>('[data-slot="sidebar-title-row"]')!;
+    expect(row.hasAttribute('data-tauri-drag-region')).toBe(false);
+    expect(row.className).toContain('h-11');
+    expect(row.querySelector('[data-krnl-mark]')).not.toBeNull();
+  });
+
+  test('a local workspace has no Join, Invite or Sign out', async () => {
+    await sidebar('local');
+    const menu = await open(/^Workspace:/);
+    expect(menu).toContain('Create a workspace');
+    expect(menu).not.toMatch(/Join with a code|Invite|room code/);
+    await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    const account = await open('Your account and settings');
+    expect(account).toContain('Keyboard shortcuts');
+    expect(account).not.toContain('Sign out');
+  });
+
+  test('a hosted workspace keeps Join, Invite and Sign out for an admin', async () => {
+    await sidebar('hosted');
+    const menu = await open(/^Workspace:/);
+    expect(menu).toContain('Join with a code');
+    expect(menu).toContain('Invite people');
+    await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(await open('Your account and settings')).toContain('Sign out');
+  });
+
+  test('a hosted member who is not an admin is not offered Invite', async () => {
+    await sidebar('hosted', workspace('member'));
+    const menu = await open(/^Workspace:/);
+    expect(menu).toContain('Join with a code');
+    expect(menu).not.toContain('Invite people');
+  });
+});
+
+describe('the trail', () => {
+  test('parents are links, separators are slashes, and the last crumb is the h1', async () => {
+    await render(h(Breadcrumb, { items: [{ label: 'Website relaunch', to: '/p', markColour: '#4f46e5' }, { label: 'Issues' }] }));
+    const crumbs = [...host.querySelectorAll('ol > li')];
+    expect(crumbs).toHaveLength(2);
+    expect(crumbs[0].querySelector('a')?.getAttribute('href')).toBe('/p');
+    expect(crumbs[0].querySelector('a')?.className).toContain('text-subtle-foreground');
+    expect(crumbs[1].textContent).toBe('/Issues');
+    expect(host.querySelector('h1')?.textContent).toBe('Issues');
+    expect(host.querySelector('h1')?.className).toContain('font-medium');
+    expect(host.querySelector('[data-slot="project-mark"]')).not.toBeNull();
+  });
+
+  test('a phone gets one way back, to the parent', async () => {
+    await render(h(Breadcrumb, { items: [{ label: 'A', to: '/a' }, { label: 'B', to: '/b' }, { label: 'C' }] }));
+    const back = host.querySelector<HTMLAnchorElement>('[data-slot="crumb-back"]')!;
+    expect(back.getAttribute('href')).toBe('/b');
+    expect(back.getAttribute('aria-label')).toBe('Back to B');
+  });
+
+  test('a route names its section before any data', () => {
+    const w = workspace();
+    expect(routeTrail('/w/w1/p/p1/issues/abc', w).map((c) => c.label)).toEqual(['Website relaunch', 'Issues']);
+    expect(routeTrail('/w/w1/p/p1/issues/abc', w)[0].markColour).toBe('#b45309');
+    expect(routeTrail('/w/w1/docs/xyz', w).map((c) => c.label)).toEqual(['Knowledge']);
+    expect(routeTrail('/w/w1/my-issues', w).map((c) => c.label)).toEqual(['My issues']);
+  });
+});
+
+describe('the header and the body', () => {
+  test('the header is 44 px, carries no search of its own, and drags only in a Mac window', async () => {
+    await render(h(SidebarProvider, null, h(PageHeader, { trail: [{ label: 'Inbox' }] })));
+    const header = host.querySelector<HTMLElement>('header')!;
+    expect(header.className).toContain('h-11');
+    expect(header.hasAttribute('data-tauri-drag-region')).toBe(false);
+    expect(host.querySelector('[aria-label="Search"]')).toBeNull();
+    await act(() => root.unmount());
+    root = createRoot(host);
+    vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'macos' });
+    await render(h(SidebarProvider, null, h(PageHeader, { trail: [{ label: 'Inbox' }] })));
+    expect(host.querySelector('header')?.getAttribute('data-tauri-drag-region')).toBe('deep');
+  });
+
+  test('with the sidebar hidden the header offers it back', async () => {
+    await render(h(SidebarProvider, { defaultOpen: false }, h(PageHeader, { trail: [{ label: 'Inbox' }] })));
+    expect(host.querySelector('[aria-label="Show sidebar"]')).not.toBeNull();
+  });
+
+  test('a section with nothing in it is not rendered', async () => {
+    await render(h('div', null, h(PageSection, { title: 'Reviews', empty: true }, 'x'), h(PageSection, { title: 'Sub-issues', count: 2 }, 'y')));
+    expect(host.textContent).toBe('Sub-issues2y');
+  });
+});
+
+describe('not found and the error panel', () => {
+  test('a path in a workspace that names nothing is Not found, with the way to the Inbox', async () => {
+    await render(
+      h(WorkspaceContext, { value: workspace() }, h(SidebarProvider, null, h(Routes, null, h(Route, { path: '*', element: h(RouteNotFound) })))),
+      '/w/w1/nowhere',
+    );
+    expect(host.querySelector('h1')?.textContent).toBe('Not found');
+    expect(host.textContent).toContain('This page does not exist');
+    expect(host.querySelector('a[href="/w/w1/inbox"]')?.textContent).toBe('Go to Inbox');
+  });
+
+  test('outside a workspace it is a page of its own with the way back', async () => {
+    await render(h(Routes, null, h(Route, { path: '*', element: h(RouteNotFound) })), '/nowhere');
+    expect(host.textContent).toContain('This page does not exist');
+    expect(host.querySelector('a[href="/"]')?.textContent).toBe('Go to your workspace');
+  });
+
+  test('an id refused by the server is Not found; anything else is the error panel, without the raw message', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(null, { status: 204 })));
+    const boom = (error: unknown) => () => {
+      throw error;
+    };
+    const at = async (error: unknown) =>
+      render(
+        h(
+          SidebarProvider,
+          null,
+          h(PanelBoundary, { label: 'page', header: h('header', null, 'Issues'), notFoundBack: { label: 'Go to Inbox', href: '/w/w1/inbox' } }, h(boom(error))),
+        ),
+      );
+    await at(new Error('ArgumentValidationError: Value does not match validator. Path: .issueId'));
+    expect(host.textContent).toContain('This page does not exist');
+    expect(host.textContent).not.toContain('ArgumentValidationError');
+
+    await act(() => root.unmount());
+    root = createRoot(host);
+    await at(new Error('[Request ID: 3f2a] Server Error'));
+    expect(host.textContent).toContain('Issues');
+    expect(host.textContent).toContain('This page could not load');
+    expect(host.textContent).not.toContain('Server Error');
+    const buttons = [...host.querySelectorAll('button')].map((b) => b.textContent);
+    expect(buttons).toEqual(['Try again', 'Copy details']);
+    vi.restoreAllMocks();
+  });
+
+  test('the error panel quotes a short code, and copies the detail', () => {
+    expect(isMissingRecord(new Error('x ArgumentValidationError y'))).toBe(true);
+    expect(isMissingRecord(new Error('Server Error'))).toBe(false);
+    expect(errorCode(new ConvexError({ code: 'rate_limited', message: 'Slow down' }))).toBe('rate_limited');
+    expect(errorCode(new ConvexError('plain words'))).toBeNull();
+    expect(errorCode(Object.assign(new Error('x'), { code: 'a b c with spaces' }))).toBeNull();
+    const details = errorDetails(new TypeError('boom'), 'the page', new Date('2026-12-05T00:00:00Z'));
+    expect(details).toContain('TypeError: boom');
+    expect(details).toContain('2026-12-05T00:00:00.000Z');
+  });
+});
+
+describe('the desktop title bar', () => {
+  test('a Mac window keeps 80 px for the lights in a 52 px row, until full screen', () => {
+    expect(titleRow('macos', false)).toEqual({ height: 52, lights: 80 });
+    expect(titleRow('macos', true)).toEqual({ height: 44, lights: 0 });
+    expect(titleRow('linux', false)).toEqual({ height: 44, lights: 0 });
+    expect(titleRow(null, false)).toEqual({ height: 44, lights: 0 });
+  });
+
+  test('the platform comes from the core, and an older core counts as no Mac', () => {
+    expect(desktopPlatform()).toBeNull();
+    vi.stubGlobal('__KRNL_LOCAL__', { token: 't' });
+    expect(desktopPlatform()).toBe('linux');
+    vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'macos' });
+    expect(desktopPlatform()).toBe('macos');
+  });
+
+  test('full screen is read from the window and marks <html>', async () => {
+    const invoke = vi.fn(async () => true);
+    vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'macos' });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    await readFullscreen();
+    expect(invoke).toHaveBeenCalledWith('plugin:window|is_fullscreen', undefined);
+    expect(document.documentElement.hasAttribute('data-fullscreen')).toBe(true);
+  });
+
+  test('the window ground is the chrome colour of each theme', () => {
+    expect(CHROME).toEqual({ light: '#f3f3f1', dark: '#0b0b0a' });
+  });
+});

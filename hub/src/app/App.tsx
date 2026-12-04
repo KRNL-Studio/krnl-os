@@ -9,6 +9,7 @@ import { AlreadySignedIn, SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
 import { prefetchData, prefetchRoute } from '@/lib/prefetch';
 import { PanelBoundary } from '@/shell/PanelBoundary';
+import { RouteNotFound } from '@/shell/NotFound';
 import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
 import { takePendingMcpRequest } from '@/agents/mcpRequest';
@@ -192,8 +193,10 @@ function SignedIn() {
             <Route path="history/:sessionId?" element={<HistoryPage />} />
             <Route path="p/:projectId/*" element={<ProjectPage />} />
             <Route path="settings/:tab?" element={<Settings />} />
+            {/* A path inside a workspace that names nothing: Not found, never the Inbox (spec 3.18). */}
+            <Route path="*" element={<RouteNotFound />} />
           </Route>
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<RouteNotFound />} />
         </Routes>
       </Suspense>
     </PanelBoundary>
