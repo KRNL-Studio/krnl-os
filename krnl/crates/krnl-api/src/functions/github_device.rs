@@ -125,7 +125,7 @@ pub(crate) fn reconnect() -> AppError {
     AppError::app("github_reconnect", "Reconnect your GitHub account on this device.")
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Owner {
     device: String,
     user: String,
@@ -714,6 +714,52 @@ impl Device {
             return self.act_with_pair(record_without_pair(owner, account, client_id), fresh, action);
         }
         self.act_with_pair(record_without_pair(owner, record.account, client_id), pair, action)
+    }
+
+    /// `with_credential` for long work, such as the poller's many requests: the lock is held only while the
+    /// credential is read (and refreshed), so the GitHub settings never wait on a slow network. When GitHub
+    /// refuses the token, it is forgotten only if the device still holds that same one: a sign-in made while
+    /// the action ran stays.
+    pub(crate) fn with_credential_unlocked<T>(
+        &self,
+        ctx: &ActionCtx,
+        project: &str,
+        action: impl FnOnce(Credential<'_>, &Owner) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let (token, kind, owner) =
+            self.with_credential(ctx, project, |c, owner| Ok((c.token.to_owned(), c.kind, owner.clone())))?;
+        let result = action(Credential { token: &token, kind }, &owner);
+        if matches!(&result, Err(AppError::App { code: "github_reconnect", .. })) {
+            self.forget(&owner, &token)?;
+        }
+        result
+    }
+
+    /// Leaves the record needing a new sign-in, if it still holds `refused`.
+    fn forget(&self, owner: &Owner, refused: &str) -> AppResult<()> {
+        let _serial = self.flow.lock().expect("GitHub state");
+        let Some(mut record) = self.record()?.filter(|r| self.usable(r, owner)) else { return Ok(()) };
+        let spent = match &mut record.via {
+            Via::Token { token, .. } if token.as_deref() == Some(refused) => {
+                *token = None;
+                true
+            }
+            Via::App { pair, .. } if pair.as_ref().is_some_and(|p| p.access == refused) => {
+                *pair = None;
+                true
+            }
+            _ => false,
+        };
+        if spent {
+            self.save(&record)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a credential-backed call or a sign-in step holds the lock right now.
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
+        self.flow.try_lock().is_err()
     }
 
     /// Runs `action` with an App access token. The record passed in has no pair: it is what is saved

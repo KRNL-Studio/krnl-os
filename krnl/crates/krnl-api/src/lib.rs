@@ -450,11 +450,11 @@ impl App {
         Ok(())
     }
 
-    /// The desktop window came to the front (`true`) or went to the background. The GitHub poller stops after a
-    /// while in the background and catches up when the window is back (`functions::github_poll`).
-    pub fn github_window_focus(&self, focused: bool) {
+    /// A desktop window (`label`) gained focus (`true`), or lost it or closed. The GitHub poller stops after a
+    /// while with no window in front and catches up when one is back (`functions::github_poll`).
+    pub fn github_window_focus(&self, label: &str, focused: bool) {
         if let Some(device) = &self.github_device {
-            device.poll.focus(focused, functions::now_ms());
+            device.poll.focus(label, focused, functions::now_ms());
         }
     }
 

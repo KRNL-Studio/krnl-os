@@ -406,11 +406,17 @@ fn main() -> Result<()> {
             save_file::save_core_file,
         ])
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::Destroyed => remote_homes::page_gone(window.app_handle(), window.label()),
-            // The GitHub poller pauses while the app is in the background for long.
+            tauri::WindowEvent::Destroyed => {
+                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
+                    app.github_window_focus(window.label(), false);
+                }
+                remote_homes::page_gone(window.app_handle(), window.label())
+            }
+            // The GitHub poller pauses while no window of the app has been in front for long. Each window says
+            // so for itself, so the order the system sends focus and blur in does not matter.
             tauri::WindowEvent::Focused(focused) => {
                 if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
-                    app.github_window_focus(*focused);
+                    app.github_window_focus(window.label(), *focused);
                 }
             }
             _ => {}

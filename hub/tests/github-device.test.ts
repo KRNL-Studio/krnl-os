@@ -276,6 +276,30 @@ test('a desktop core without the poller explains why merges do not move issues',
   }
 });
 
+test('a passing failure to read the poller is not taken for a core without one', async () => {
+  Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
+  const fetcher = nativeCore({ status: () => ({ state: 'connected', login: 'solo', via: 'token' }) });
+  const base = fetcher.getMockImplementation();
+  fetcher.mockImplementation((url: string, init: RequestInit) => {
+    const operation = (JSON.parse(init.body as string) as { command: { operation: string } }).command.operation;
+    if (operation === 'pollStatus')
+      return Promise.resolve(Response.json({ error: { code: 'internal', message: 'Busy.' } }, { status: 500 }));
+    return base!(url, init);
+  });
+  backend.available.mockResolvedValue([]);
+  Object.assign(backend.project, { repos: [quietRepo] });
+  try {
+    await withDialog(async (host) => {
+      await vi.waitFor(() => expect(operations(fetcher)).toContain('pollStatus'));
+      await act(async () => {});
+      expect(host.textContent).not.toContain('Moving issues on merge needs live updates');
+    });
+  } finally {
+    Object.assign(backend.project, { repos: [] });
+    backend.available.mockReset();
+  }
+});
+
 test('the desktop polls GitHub: a repository says when it was checked and has the moving issues switch', async () => {
   Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
   const checked = { pause: null, repos: [{ id: 'repo-1', checkedAt: Date.now() - 120_000, error: null }] };

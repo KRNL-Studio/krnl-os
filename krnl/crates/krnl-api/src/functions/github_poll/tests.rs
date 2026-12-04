@@ -63,8 +63,13 @@ struct Hub {
     other_pulls: HashMap<String, Vec<Value>>,
     /// Answers given before anything else, in turn.
     queued: Vec<Result<Response, Failure>>,
+    /// Answers given once, to the first request for that route (the path without its query).
+    once: Vec<(String, Result<Response, Failure>)>,
     remaining: u64,
     asked: Vec<(String, Option<String>)>,
+    /// The desktop, to see whether its GitHub lock is held while GitHub is asked; and what was seen.
+    probe: Option<std::sync::Weak<App>>,
+    locked: Vec<bool>,
 }
 
 impl Hub {
@@ -72,11 +77,22 @@ impl Hub {
         let path = request.url.strip_prefix("https://api.github.com").unwrap_or(&request.url).to_owned();
         self.asked.push((path.clone(), request.header_value("if-none-match").map(str::to_owned)));
         assert_eq!(request.header_value("authorization"), Some(format!("Bearer {PAT}").as_str()));
+        if let Some(app) = self.probe.as_ref().and_then(std::sync::Weak::upgrade) {
+            self.locked.push(app.github_device.as_ref().unwrap().busy());
+        }
         if !self.queued.is_empty() {
             return self.queued.remove(0);
         }
         let route = path.split('?').next().unwrap();
-        let body = if route == "/user/repos" {
+        if let Some(i) = self.once.iter().position(|(r, _)| r == route) {
+            return self.once.remove(i).1;
+        }
+        let body = if route == "/repos/solo/empty/commits" {
+            // What GitHub answers for a repository with no commits yet.
+            return Ok(Response::new(409, r#"{"message":"Git Repository is empty."}"#));
+        } else if route == "/repos/solo/empty/releases" {
+            json!([])
+        } else if route == "/user/repos" {
             let mut all = vec![repo_json()];
             all.extend(self.others.clone());
             json!(all)
@@ -379,7 +395,7 @@ impl Fixture {
 
 #[test]
 fn the_action_a_webhook_would_have_sent_follows_from_what_was_seen_before() {
-    let seen = |s: &str, h: &str| PullSeen { s: s.into(), h: h.into(), u: 0.0 };
+    let seen = |s: &str, h: &str| PullSeen { s: s.into(), h: h.into(), ..PullSeen::default() };
     let base = 1000.0;
     // Before the poller was watching: a merge then is a suggestion, not a move.
     assert_eq!(action_for(None, "merged", "a", 10.0, 999.0, base), None);
@@ -618,12 +634,12 @@ fn no_answer_backs_off_and_the_background_pauses() {
 
     // In the background for long, it stops; back in front, everything is due at once.
     let p = &f.device().poll;
-    p.focus(false, at);
+    p.focus("main", false, at);
     f.asked();
     f.sweep(at + 11.0 * MINUTES);
     assert!(f.asked().is_empty());
     assert_eq!(p.status(&f.ctx(), &f.project, at + 11.0 * MINUTES).unwrap()["pause"]["reason"], "background");
-    p.focus(true, at + 12.0 * MINUTES);
+    p.focus("main", true, at + 12.0 * MINUTES);
     f.sweep(at + 12.0 * MINUTES);
     assert!(!f.asked().is_empty());
 }
@@ -685,4 +701,188 @@ fn a_repository_connected_the_other_way_says_so() {
     let status = f.status_of_poll();
     assert!(status["repos"][0]["error"].as_str().unwrap().contains("other kind of GitHub sign-in"));
     assert!(f.asked().iter().all(|(p, _)| p.starts_with("/user/")));
+}
+
+impl Fixture {
+    /// Connects a second repository, solo/empty, made a moment ago: it has no commits.
+    fn connect_empty(&self) -> String {
+        let first = self.rows(Table::GithubRepos)[0].clone();
+        self.put(
+            Table::GithubRepos,
+            json!({ "workspaceId": self.workspace, "projectId": self.project, "installationId": -OWNER, "repoId": 602,
+                    "fullName": "solo/empty", "defaultBranch": "main", "private": true, "automation": true,
+                    "addedBy": first["addedBy"] }),
+        )
+    }
+
+    fn polled(&self, repo: &str) -> Value {
+        let status = self.status_of_poll();
+        status["repos"].as_array().unwrap().iter().find(|r| r["id"] == repo).cloned().unwrap()
+    }
+
+    fn state(&self) -> RepoState {
+        self.ctx().query(|_, r| load_state(r, &key_for(-OWNER as f64, REPO as f64))).unwrap().unwrap()
+    }
+}
+
+fn login(t0: f64) -> Pr<'static> {
+    Pr {
+        number: 5,
+        title: "ATL-1: login",
+        branch: "atl-1-login",
+        head: "aaaaaaa1",
+        created: t0 + 1000.0,
+        updated: t0 + 1000.0,
+        merged: None,
+    }
+}
+
+#[test]
+fn an_empty_repository_or_a_refusal_stays_with_that_repository() {
+    let f = Fixture::desktop("empty");
+    let notes = str_of(&f.rows(Table::GithubRepos)[0], "_id").to_owned();
+    let empty = f.connect_empty();
+    let t0 = now_ms();
+    f.hub().pulls = vec![pull(login(t0))];
+    // GitHub answers 409 to the commits of a repository with none. That is no commits, not GitHub gone.
+    f.sweep(t0 + 2.0 * MINUTES);
+    assert_eq!(f.status_of_poll()["pause"], Value::Null);
+    assert_eq!(f.polled(&empty)["error"], Value::Null);
+    assert_eq!(f.polled(&notes)["error"], Value::Null);
+    assert_eq!(f.status(&f.one), "in_progress", "the other repository is still read");
+
+    // Any other answer the poller does not expect is an error on that repository alone, tried again later.
+    f.device().poll.kick();
+    f.hub().once.push(("/repos/solo/empty/releases".into(), Ok(Response::new(422, r#"{"message":"No"}"#))));
+    f.sweep(t0 + 3.0 * MINUTES);
+    assert_eq!(f.status_of_poll()["pause"], Value::Null);
+    assert!(f.polled(&empty)["error"].as_str().unwrap().contains("HTTP 422"), "{}", f.polled(&empty));
+    assert_eq!(f.polled(&notes)["error"], Value::Null);
+    assert_eq!(f.polled(&notes)["checkedAt"], json!(t0 + 3.0 * MINUTES));
+    f.asked();
+    f.sweep(t0 + 6.0 * MINUTES);
+    assert!(f.asked().iter().all(|(p, _)| !p.starts_with("/repos/solo/empty/")), "asked again before LATER");
+
+    // GitHub itself failing still backs the whole poller off.
+    f.device().poll.kick();
+    f.hub().queued.push(Ok(Response::new(502, "Bad gateway")));
+    f.sweep(t0 + 7.0 * MINUTES);
+    assert_eq!(f.status_of_poll()["pause"]["reason"], "offline");
+}
+
+#[test]
+fn commits_on_a_branch_a_failed_read_missed_are_read_at_the_next_poll() {
+    let f = Fixture::desktop("branch-retry");
+    let t0 = now_ms();
+    {
+        let mut hub = f.hub();
+        hub.pulls = vec![pull(login(t0))];
+        hub.pr_commits.insert(5, vec![commit("aaaaaaa1", "ATL-2 groundwork", t0 + 500.0)]);
+        hub.once.push(("/repos/solo/notes/pulls/5/commits".into(), Err(Failure::Network("offline".into()))));
+    }
+    let commit_links = || {
+        f.rows(Table::GithubLinks).iter().filter(|l| l["kind"] == "commit" && l["issueId"] == f.two.as_str()).count()
+    };
+    f.sweep(t0 + 2.0 * MINUTES);
+    assert_eq!(f.status(&f.one), "in_progress", "the pull request was delivered");
+    assert_eq!(f.status_of_poll()["pause"]["reason"], "offline");
+    assert_eq!(commit_links(), 0, "its commits were not read");
+    // GitHub is back. The pull request list has not changed, yet its branch is read again.
+    f.sweep(t0 + 5.0 * MINUTES);
+    assert_eq!(commit_links(), 1, "the commit naming ATL-2 was lost");
+    assert_eq!(f.state().pulls[&5].b.as_deref(), Some("aaaaaaa1"));
+    // And only once.
+    f.asked();
+    f.device().poll.kick();
+    f.sweep(t0 + 8.0 * MINUTES);
+    assert!(f.asked().iter().all(|(p, _)| !p.contains("/pulls/5/commits")));
+}
+
+#[test]
+fn only_github_saying_checks_are_not_accessible_switches_to_commit_statuses() {
+    let f = Fixture::desktop("checks-switch");
+    let t0 = now_ms();
+    let suites = "/repos/solo/notes/commits/aaaaaaa1/check-suites";
+    {
+        let mut hub = f.hub();
+        hub.pulls = vec![pull(login(t0))];
+        hub.once.push((suites.into(), Ok(Response::new(404, r#"{"message":"Not Found"}"#))));
+    }
+    f.sweep(t0 + 2.0 * MINUTES);
+    assert!(!f.state().statuses_only, "a 404 is not a missing permission");
+    // A secondary limit sent as a bare 403 is a rate limit, not a missing permission either.
+    f.device().poll.kick();
+    f.hub().once.push((
+        suites.into(),
+        Ok(Response::new(403, r#"{"message":"You have exceeded a secondary rate limit."}"#)
+            .with_header("x-ratelimit-remaining", "4000")
+            .with_header("x-ratelimit-reset", &((t0 + 25.0 * MINUTES) / 1000.0).floor().to_string())),
+    ));
+    f.sweep(t0 + 20.0 * MINUTES);
+    assert!(!f.state().statuses_only);
+    assert_eq!(f.status_of_poll()["pause"]["reason"], "rate_limited");
+    // The stand-in's own answer: "Resource not accessible by personal access token".
+    f.sweep(t0 + 40.0 * MINUTES);
+    assert!(f.state().statuses_only);
+}
+
+#[test]
+fn the_poller_asks_github_without_holding_the_sign_in() {
+    let f = Fixture::desktop("unlocked");
+    f.hub().probe = Some(Arc::downgrade(&f.app));
+    let t0 = now_ms();
+    f.hub().pulls = vec![pull(login(t0))];
+    f.sweep(t0 + 2.0 * MINUTES);
+    let locked = std::mem::take(&mut f.hub().locked);
+    assert!(locked.len() > 3, "{locked:?}");
+    assert!(locked.iter().all(|held| !held), "the GitHub settings would wait on every request: {locked:?}");
+}
+
+#[test]
+fn a_refused_token_is_kept_when_a_new_one_was_saved_meanwhile() {
+    let f = Fixture::desktop("refused-replaced");
+    let ctx = f.ctx();
+    let newer = "github_pat_22BBBBBBB0anotherTokenValue_0123456789abcdefghij";
+    let result: AppResult<()> = f.device().with_credential_unlocked(&ctx, &f.project, |_, _| {
+        // A new token is saved while GitHub is asked with the old one, which it then refuses.
+        let record = f.keychain.load().unwrap().unwrap().replace(PAT, newer);
+        f.keychain.save(&record).unwrap();
+        Err(crate::functions::github_device::reconnect())
+    });
+    assert!(result.is_err());
+    assert!(f.keychain.load().unwrap().unwrap().contains(newer));
+}
+
+#[test]
+fn the_app_is_in_the_background_only_when_no_window_has_focus() {
+    let f = Fixture::desktop("windows");
+    let p = &f.device().poll;
+    let t0 = now_ms();
+    p.focus("main", true, t0);
+    // Another window takes focus, and the system says so before the first one says it lost it.
+    p.focus("settings", true, t0 + SECOND);
+    p.focus("main", false, t0 + 2.0 * SECOND);
+    f.asked();
+    f.sweep(t0 + 20.0 * MINUTES);
+    assert!(!f.asked().is_empty(), "polling stopped with a window in front");
+    // The last window goes to the background: then it stops.
+    p.focus("settings", false, t0 + 21.0 * MINUTES);
+    f.sweep(t0 + 40.0 * MINUTES);
+    assert!(f.asked().is_empty());
+}
+
+#[test]
+fn two_pull_requests_updated_in_the_same_second_are_both_read() {
+    let f = Fixture::desktop("same-second");
+    let t0 = (now_ms() / SECOND).floor() * SECOND;
+    let one = login(t0);
+    f.hub().pulls = vec![pull(one)];
+    f.sweep(t0 + 2.0 * MINUTES);
+    // GitHub lists the second only after the first poll, with the same updated_at.
+    let two = Pr { number: 6, title: "ATL-2: groundwork", branch: "atl-2", head: "bbbbbbb2", ..one };
+    f.hub().pulls = vec![pull(two), pull(one)];
+    f.device().poll.kick();
+    f.sweep(t0 + 3.0 * MINUTES);
+    assert_eq!(f.status(&f.two), "in_progress");
+    assert_eq!(f.lines(&f.one).len(), 2, "the first was not delivered twice");
 }

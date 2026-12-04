@@ -51,6 +51,34 @@ pub(super) fn unavailable() -> AppError {
     AppError::app("github_unavailable", "GitHub could not answer. KRNL OS tries again soon.")
 }
 
+/// GitHub turned down one request for a reason that is about this repository, not GitHub as a whole: shown on
+/// the repository, which is asked again later, while the others carry on.
+pub(super) fn refused(status: u16) -> AppError {
+    AppError::app(
+        "github_refused",
+        format!("GitHub turned down a request about this repository (HTTP {status}). KRNL OS tries again later."),
+    )
+}
+
+/// GitHub answered with something that is not what the poller asked for. About this repository only.
+pub(super) fn unexpected() -> AppError {
+    AppError::app("github_unexpected", "GitHub sent an answer KRNL OS could not read. It tries again later.")
+}
+
+/// 409 to a list of commits: the repository has none yet (GitHub says "Git Repository is empty").
+pub(super) fn empty() -> AppError {
+    AppError::app("github_empty", "This repository has no commits yet.")
+}
+
+/// 403 saying the resource is not accessible to this sign-in: the token was not given that permission. Only
+/// this switches checks over to commit statuses.
+pub(super) fn not_accessible() -> AppError {
+    AppError::app(
+        "github_not_accessible",
+        "Your GitHub sign-in was not given access to part of this repository. Check its permissions on GitHub.",
+    )
+}
+
 pub(super) fn access() -> AppError {
     AppError::app(
         "github_access",
@@ -84,20 +112,28 @@ impl Fetcher<'_> {
         if retry_after.is_some() {
             limits.retry_after = retry_after;
         }
+        let message =
+            || response.json().and_then(|b| b["message"].as_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+        // GitHub's secondary limit can come as a 403 with neither Retry-After nor an empty count. It says so.
         let refused_for_rate = response.status == 429
-            || (response.status == 403 && (retry_after.is_some() || limits.remaining == Some(0)));
+            || (response.status == 403
+                && (retry_after.is_some() || limits.remaining == Some(0) || message().contains("rate limit")));
         limits.limited |= refused_for_rate;
         self.limits.set(limits);
         match response.status {
             304 => Ok(Got::Same),
             401 => Err(reconnect()),
             _ if refused_for_rate => Err(rate_limited()),
+            403 if message().contains("not accessible") => Err(not_accessible()),
             403 | 404 | 410 | 451 => Err(access()),
+            409 => Err(empty()),
+            // Only GitHub itself failing is GitHub not answering. Anything else is about this repository.
+            500..=599 => Err(unavailable()),
             _ if response.ok() => {
-                let body = response.json().ok_or_else(unavailable)?;
+                let body = response.json().ok_or_else(unexpected)?;
                 Ok(Got::Fresh { body, etag: response.header("etag") })
             }
-            _ => Err(unavailable()),
+            status => Err(refused(status)),
         }
     }
 
@@ -105,7 +141,7 @@ impl Fetcher<'_> {
     pub(super) fn fresh(&self, path: &str) -> AppResult<Value> {
         match self.get(path, None)? {
             Got::Fresh { body, .. } => Ok(body),
-            Got::Same => Err(unavailable()),
+            Got::Same => Err(unexpected()),
         }
     }
 }

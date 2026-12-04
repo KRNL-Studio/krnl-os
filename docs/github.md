@@ -63,11 +63,15 @@ connected before the poller existed keeps it off until someone turns it on.
 - **Politely.** Every list is asked for with the ETag GitHub last gave, and GitHub does not count an
   unchanged answer against the rate limit. When GitHub says the limit is reached, or sends
   `Retry-After`, the poller waits until then; with fewer than 100 requests left in the hour it leaves
-  the rest to you. When GitHub does not answer (offline), it backs off from one minute to 30. After
-  10 minutes with the window in the background it stops, and catches up when the window is back.
+  the rest to you. When GitHub does not answer (offline, or a 5xx), it backs off from one minute to
+  30. Any other refusal (a 404, a 409, a 422) is an error on that repository alone, shown on it and
+  tried again in 15 minutes, while the others carry on. A new, empty repository is not an error.
+  After 10 minutes with no KRNL OS window in front it stops, and catches up when a window is back.
+  It asks GitHub without holding the device's GitHub sign-in, so the GitHub dialog never waits on it.
 - **Never twice.** Each change has a delivery id made from what changed, and the webhook code ignores
   one it has seen, so a poll repeated after a crash or restart changes nothing. What the poller
-  remembers (ETags, the pull requests and releases it has seen) stays in the database's `meta` table
+  remembers (ETags, the pull requests and releases it has seen, how far each pull request branch's
+  commits were delivered, so a failed read is read again) stays in the database's `meta` table
   on this device and never syncs. A hosted core with the App's settings gets webhooks and has no
   poller.
 - **What it reads first.** A repository's first poll reads what happened since it was connected, at
@@ -75,10 +79,13 @@ connected before the poller existed keeps it off until someone turns it on.
 - **Shown.** The GitHub dialog says when each repository was last checked, what went wrong, and why
   checking is paused.
 - **Limits.** A fine-grained token cannot read the Checks API, so with a token the poller reads commit
-  statuses instead (GitHub Actions results appear only through the App's sign-in). Strays are read
+  statuses instead (GitHub Actions results appear only through the App's sign-in). It switches only
+  when GitHub says the Checks API is not accessible to the sign-in. Strays are read
   for the repositories an already connected installation or token owner reaches, the first 100 of
   them, ten per round. A push that leaves more than 100 new commits on the default branch between
-  two polls links only the newest 100. A desktop core built before the poller still says merges will
+  two polls links only the newest 100. A poll reads at most 150 updated pull requests: after a long
+  time closed on a busy repository, older updates are skipped until that pull request changes again.
+  A desktop core built before the poller still says merges will
   not move issues, and each person can dismiss that notice per project.
 
 Multi-device GitHub writes are pending: on a device that syncs through a workspace authority, the

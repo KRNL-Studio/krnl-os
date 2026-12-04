@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Id } from '../../convex/_generated/dataModel';
 import { githubPoll, nativeGitHubToken, type GitHubPollStatus } from './nativeGitHub';
 
@@ -25,7 +25,11 @@ export function useGitHubPoll(projectId: Id<'projects'>, enabled: boolean, live 
           setStatus(next);
           if (live && next) timer = window.setTimeout(ask, REFRESH_MS);
         })
-        .catch(() => {});
+        .catch(() => {
+          // A passing failure keeps what was last shown, and asks again. Only an older core answers null.
+          if (controller.signal.aborted) return;
+          if (live) timer = window.setTimeout(ask, REFRESH_MS);
+        });
     };
     ask();
     return () => {
@@ -34,17 +38,23 @@ export function useGitHubPoll(projectId: Id<'projects'>, enabled: boolean, live 
     };
   }, [token, projectId, enabled, live, asked]);
 
+  const again = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(again.current), []);
+
   /** Asks the core to read GitHub now, and shows what it says once it has. */
   const checkNow = useCallback(async () => {
     if (!token) return;
     setChecking(true);
     try {
       setStatus(await githubPoll(token, projectId, 'pollNow'));
-      // The core reads in the background: ask again shortly for the result.
-      window.setTimeout(() => setAsked((n) => n + 1), 3000);
+    } catch {
+      // The dialog keeps what it showed; the next refresh says how things stand.
     } finally {
       setChecking(false);
     }
+    // The core reads in the background: ask again shortly for the result.
+    window.clearTimeout(again.current);
+    again.current = window.setTimeout(() => setAsked((n) => n + 1), 3000);
   }, [token, projectId]);
 
   return { status: token ? status : null, checkNow, checking };

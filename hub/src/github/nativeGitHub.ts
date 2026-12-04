@@ -85,30 +85,30 @@ export type GitHubPollStatus = {
 };
 
 /** When the core last read GitHub for each of the project's repositories. Null from a core without the poller
- *  (one built before it) or when the core could not say: then the desktop hears nothing between imports. */
+ *  (one built before it refuses the operation as a bad request): then the desktop hears nothing between imports.
+ *  Any other failure throws, so a passing error does not look like a core without the poller. */
 export async function githubPoll(
   token: string,
   projectId: Id<'projects'>,
   operation: 'pollStatus' | 'pollNow',
   signal?: AbortSignal,
 ): Promise<GitHubPollStatus | null> {
-  try {
-    const response = await fetch('/api/native/github', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projectId, command: { operation } }),
-      cache: 'no-store',
-      credentials: 'omit',
-      mode: 'same-origin',
-      redirect: 'error',
-      signal,
-    });
-    if (!response.ok) return null;
-    const body: unknown = await response.json().catch(() => null);
-    if (!body || typeof body !== 'object' || !Array.isArray((body as { repos?: unknown }).repos)) return null;
-    return body as GitHubPollStatus;
-  } catch (e) {
-    if (signal?.aborted) throw e;
-    return null;
+  const response = await fetch('/api/native/github', {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId, command: { operation } }),
+    cache: 'no-store',
+    credentials: 'omit',
+    mode: 'same-origin',
+    redirect: 'error',
+    signal,
+  });
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
+    if (response.status === 400 && code === 'bad_request') return null;
+    throw new Error(`GitHub status failed (${response.status})`);
   }
+  if (!body || typeof body !== 'object' || !Array.isArray((body as { repos?: unknown }).repos)) return null;
+  return body as GitHubPollStatus;
 }

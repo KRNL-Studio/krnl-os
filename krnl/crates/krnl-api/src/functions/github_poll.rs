@@ -2,8 +2,8 @@
 //!
 //! A laptop has no public address, so GitHub cannot deliver webhooks to it, and the desktop refuses them
 //! (github_http.rs). Instead this poller asks GitHub, as the person signed in on this device
-//! (`Device::with_credential`), what changed in each connected repository: pull requests, commits on the
-//! default branch and on pull request branches, check status and releases. What it finds is written as the
+//! (`Device::with_credential_unlocked`), what changed in each connected repository: pull requests, commits
+//! on the default branch and on pull request branches, check status and releases. What it finds is written as the
 //! webhook payload GitHub would have sent, cut down by the same `digest`, and handed to the same `ingest`
 //! the webhook uses. So a poll and a webhook make the same rows, the same moves and the same changelog, and
 //! the "moving issues" switch decides moves for both. Each poll has a delivery id built from what changed,
@@ -109,8 +109,10 @@ struct Checked {
 
 #[derive(Default)]
 struct Runtime {
-    /// When the window last went to the background, while it is there.
+    /// When the app last went to the background, while it is there.
     blurred_at: Option<f64>,
+    /// The windows that say they have focus. Each says so for itself, in whatever order the system sends it.
+    focused: HashSet<String>,
     paused: Option<(Pause, f64)>,
     offline_failures: u32,
     /// When each repository (`Target::key`) is next due.
@@ -141,11 +143,13 @@ impl Poller {
         self.runtime.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The window came to the front, or went to the background. Back from a long absence, every repository is
-    /// due at once.
-    pub(crate) fn focus(&self, focused: bool, now: f64) {
+    /// A window (`label`) gained or lost focus, or closed. The app is in the background only when no window has
+    /// focus, so "B focused" arriving before "A blurred" does not count as one. Back from a long absence, every
+    /// repository is due at once.
+    pub(crate) fn focus(&self, label: &str, focused: bool, now: f64) {
         let mut rt = self.runtime();
         if focused {
+            rt.focused.insert(label.to_owned());
             if rt.background(now) {
                 rt.next.clear();
             }
@@ -153,7 +157,10 @@ impl Poller {
             drop(rt);
             self.wake.notify_one();
         } else {
-            rt.blurred_at.get_or_insert(now);
+            rt.focused.remove(label);
+            if rt.focused.is_empty() {
+                rt.blurred_at.get_or_insert(now);
+            }
         }
     }
 
@@ -459,7 +466,7 @@ fn poll_repo(ctx: &ActionCtx, device: &Device, t: &Target, now: f64) -> (AppResu
     if !safe_name(&t.full_name) {
         return (Err(fetch::access()), limits.get());
     }
-    let result = device.with_credential(ctx, project, |credential, _| {
+    let result = device.with_credential_unlocked(ctx, project, |credential, _| {
         if credential.kind != kind_of(t.installation) {
             return Err(other_credential());
         }
@@ -490,7 +497,7 @@ fn strays(ctx: &ActionCtx, device: &Device, connected: &[Target], now: f64) {
             Some((_, reached)) => reached,
             None => {
                 let limits = Cell::new(Limits::default());
-                let result = device.with_credential(ctx, &source.projects[0], |credential, _| {
+                let result = device.with_credential_unlocked(ctx, &source.projects[0], |credential, _| {
                     if credential.kind != kind_of(source.installation) {
                         return Err(other_credential());
                     }
@@ -549,7 +556,7 @@ fn strays(ctx: &ActionCtx, device: &Device, connected: &[Target], now: f64) {
 /// A failure while listing for strays pauses the poller as a repository's would, and is shown nowhere.
 fn record_quietly(poll: &Poller, e: AppError, limits: Limits, now: f64) -> bool {
     match &e {
-        AppError::App { code: "github_access" | "github_other_credential", .. } => true,
+        AppError::App { code: "github_access" | "github_not_accessible" | "github_other_credential", .. } => true,
         _ => record(poll, "stray:list", "stray:list", Err(e), limits, now),
     }
 }
@@ -588,6 +595,13 @@ struct PullSeen {
     h: String,
     /// When GitHub last updated it.
     u: f64,
+    /// Its branch, when the branch is in this repository (not a fork): its commits are read as a push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r: Option<String>,
+    /// The head whose branch commits were last handed to ingest. While it differs from `h`, the branch is read
+    /// again, so commits a failed read missed are not lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    b: Option<String>,
 }
 
 /// What the poller remembers about one repository between polls.
@@ -639,7 +653,10 @@ fn save_state(w: &Write, key: &str, state: &str) -> AppResult<()> {
 struct Branch {
     number: u64,
     branch: String,
+    /// The head its commits were last delivered up to.
     from: Option<String>,
+    /// Its head as the pull request was last read.
+    head: String,
 }
 
 struct Repo<'a> {
@@ -661,7 +678,7 @@ fn time(v: &Value) -> f64 {
 fn list(v: Value) -> AppResult<Vec<Value>> {
     match v {
         Value::Array(rows) => Ok(rows),
-        _ => Err(fetch::unavailable()),
+        _ => Err(fetch::unexpected()),
     }
 }
 
@@ -747,11 +764,11 @@ impl<'a> Repo<'a> {
     }
 
     fn run(&mut self) -> AppResult<()> {
-        let branches = self.pulls()?;
+        self.pulls()?;
         if self.t.stray {
             return Ok(());
         }
-        for b in branches.into_iter().take(BRANCHES) {
+        for b in self.branches() {
             self.branch(b)?;
         }
         self.commits()?;
@@ -805,12 +822,27 @@ impl<'a> Repo<'a> {
         Ok(())
     }
 
-    /// Reads the pull requests updated since the last poll, oldest first, and delivers each change. Answers the
-    /// branches with new commits.
-    fn pulls(&mut self) -> AppResult<Vec<Branch>> {
+    /// The open pull requests whose branch has commits not yet delivered, the most recently updated first.
+    fn branches(&self) -> Vec<Branch> {
+        let mut out: Vec<(f64, Branch)> = self
+            .st
+            .pulls
+            .iter()
+            .filter(|(_, p)| matches!(p.s.as_str(), "open" | "draft") && p.b.as_deref() != Some(p.h.as_str()))
+            .filter_map(|(n, p)| {
+                let branch = p.r.clone()?;
+                Some((p.u, Branch { number: *n, branch, from: p.b.clone(), head: p.h.clone() }))
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.into_iter().take(BRANCHES).map(|(_, b)| b).collect()
+    }
+
+    /// Reads the pull requests updated since the last poll, oldest first, and delivers each change.
+    fn pulls(&mut self) -> AppResult<()> {
         let path = self.path(&format!("/pulls?state=all&sort=updated&direction=desc&per_page={PULLS_PAGE}"));
         let (first, etag) = match self.f.get(&path, self.st.etags.get("pulls").map(String::as_str))? {
-            Got::Same => return Ok(Vec::new()),
+            Got::Same => return Ok(()),
             Got::Fresh { body, etag } => (body, etag),
         };
         let since = self.st.pulls_since.max(self.st.baseline);
@@ -820,7 +852,9 @@ impl<'a> Repo<'a> {
             let n = rows.len();
             let mut older = false;
             for pr in rows {
-                if time(&pr["updated_at"]) > since {
+                // Not strictly after: two pull requests can be updated in the same second. One already handled
+                // is dropped by `pull`.
+                if time(&pr["updated_at"]) >= since {
                     fresh.push(pr);
                 } else {
                     older = true;
@@ -832,34 +866,33 @@ impl<'a> Repo<'a> {
             rows = list(self.f.fresh(&format!("{path}&page={}", page + 1))?)?;
         }
         fresh.sort_by(|a, b| time(&a["updated_at"]).total_cmp(&time(&b["updated_at"])));
-        let mut branches = Vec::new();
         for pr in fresh {
-            if let Some(b) = self.pull(pr)? {
-                branches.push(b);
-            }
+            self.pull(pr)?;
         }
         match etag {
             Some(etag) => self.st.etags.insert("pulls".into(), etag),
             None => self.st.etags.remove("pulls"),
         };
-        Ok(branches)
+        Ok(())
     }
 
-    fn pull(&mut self, pr: Value) -> AppResult<Option<Branch>> {
-        let Some(number) = pr["number"].as_u64().filter(|&n| n > 0) else { return Ok(None) };
+    fn pull(&mut self, pr: Value) -> AppResult<()> {
+        let Some(number) = pr["number"].as_u64().filter(|&n| n > 0) else { return Ok(()) };
         let updated = time(&pr["updated_at"]);
         let state = pull_state(&pr);
         let head = pr["head"]["sha"].as_str().unwrap_or_default().to_owned();
         let prev = self.st.pulls.get(&number).cloned();
+        if prev.as_ref().is_some_and(|p| p.u == updated && p.s == state && p.h == head) {
+            // Read again because it was updated in the same second as the last one read: nothing new.
+            return Ok(());
+        }
         let action =
             action_for(prev.as_ref(), state, &head, time(&pr["created_at"]), time(&pr["merged_at"]), self.st.baseline);
         let same_repo = pr["head"]["repo"]["id"].as_f64() == Some(self.t.repo_id);
-        let moved = prev.as_ref().is_none_or(|p| p.h != head);
-        let branch = (matches!(state, "open" | "draft") && moved && same_repo && action.is_some())
-            .then(|| pr["head"]["ref"].as_str().map(str::to_owned))
-            .flatten()
-            .map(|branch| Branch { number, branch, from: prev.as_ref().map(|p| p.h.clone()) });
-        self.st.pulls.insert(number, PullSeen { s: state.to_owned(), h: head, u: updated });
+        let branch = same_repo.then(|| pr["head"]["ref"].as_str().map(str::to_owned)).flatten();
+        // What was delivered of its branch stays as it was until `branch` reads the new commits.
+        let delivered = prev.and_then(|p| p.b);
+        self.st.pulls.insert(number, PullSeen { s: state.to_owned(), h: head, u: updated, r: branch, b: delivered });
         if self.st.pulls.len() > REMEMBERED_PULLS {
             let oldest = self.st.pulls.iter().min_by(|a, b| a.1.u.total_cmp(&b.1.u)).map(|(n, _)| *n);
             if let Some(n) = oldest {
@@ -869,21 +902,24 @@ impl<'a> Repo<'a> {
         if updated.is_finite() {
             self.st.pulls_since = self.st.pulls_since.max(updated);
         }
-        let Some(action) = action else { return Ok(None) };
+        let Some(action) = action else { return Ok(()) };
         let repository = self.repository(pr.get("base").and_then(|b| b.get("repo")));
         let mut pull = pr;
         pull["merged"] = json!(state == "merged");
         let payload = json!({ "action": action, "repository": repository, "pull_request": pull });
         let delivery = format!("poll:{}:pull:{number}:{}:{state}", self.t.key, updated as i64);
-        self.deliver("pull_request", payload, delivery)?;
-        Ok(branch)
+        self.deliver("pull_request", payload, delivery)
     }
 
-    /// New commits on a pull request's branch, as a push to that branch would list them.
+    /// New commits on a pull request's branch, as a push to that branch would list them. What was delivered
+    /// moves on in the same write as the push, so a read that fails is read again at the next poll.
     fn branch(&mut self, b: Branch) -> AppResult<()> {
         let commits = list(self.f.fresh(&self.path(&format!("/pulls/{}/commits?per_page=100", b.number)))?)?;
         let start = b.from.as_deref().and_then(|h| commits.iter().position(|c| c["sha"] == h)).map_or(0, |i| i + 1);
         let new: Vec<Value> = commits[start.min(commits.len())..].iter().map(push_commit).collect();
+        if let Some(seen) = self.st.pulls.get_mut(&b.number) {
+            seen.b = Some(b.head);
+        }
         let Some(head) = new.last().and_then(|c| c["id"].as_str()).map(str::to_owned) else { return Ok(()) };
         let payload = json!({ "ref": format!("refs/heads/{}", b.branch), "repository": self.repository(None),
                               "commits": new });
@@ -896,9 +932,12 @@ impl<'a> Repo<'a> {
             return Ok(());
         }
         let path = self.path(&format!("/commits?sha={}&per_page=100", encode_component(&self.t.default_branch, false)));
-        let (body, etag) = match self.f.get(&path, self.st.etags.get("commits").map(String::as_str))? {
-            Got::Same => return Ok(()),
-            Got::Fresh { body, etag } => (body, etag),
+        let (body, etag) = match self.f.get(&path, self.st.etags.get("commits").map(String::as_str)) {
+            Ok(Got::Same) => return Ok(()),
+            Ok(Got::Fresh { body, etag }) => (body, etag),
+            // A repository made a moment ago has no commits, and GitHub answers 409. Nothing to read yet.
+            Err(AppError::App { code: "github_empty", .. }) => return Ok(()),
+            Err(e) => return Err(e),
         };
         let listed = list(body)?;
         if let Some(top) = listed.first().and_then(|c| c["sha"].as_str()).map(str::to_owned) {
@@ -1006,7 +1045,9 @@ impl<'a> Repo<'a> {
             }
             if !self.st.statuses_only {
                 match self.suites(number, &pull.h) {
-                    Err(AppError::App { code: "github_access", .. }) => self.st.statuses_only = true,
+                    // Only GitHub saying this sign-in may not read checks switches, for good. A 404, a 410 or a
+                    // limit is about this moment, and is tried again at the next poll.
+                    Err(AppError::App { code: "github_not_accessible", .. }) => self.st.statuses_only = true,
                     done => {
                         done?;
                         continue;
