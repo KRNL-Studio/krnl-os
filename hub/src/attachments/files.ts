@@ -86,6 +86,25 @@ export function filesIn(data: DataTransfer | null): File[] {
     .filter((file): file is File => file !== null);
 }
 
+/** Runs work `atOnce` at a time; the rest wait their turn, in order. `onStart` says when one's turn comes. */
+export function turns(atOnce: number) {
+  let running = 0;
+  const queue: (() => void)[] = [];
+  return async <T>(work: () => Promise<T>, onStart?: () => void): Promise<T> => {
+    if (running < atOnce) running++;
+    else await new Promise<void>((start) => queue.push(start));
+    try {
+      onStart?.();
+      return await work();
+    } finally {
+      // The turn passes straight to the next one waiting, or frees up.
+      const following = queue.shift();
+      if (following) following();
+      else running--;
+    }
+  };
+}
+
 /** Whether a drag carries files, so the box shows it takes them. */
 export function dragsFiles(data: DataTransfer | null): boolean {
   return !!data && Array.from(data.types ?? []).includes('Files');

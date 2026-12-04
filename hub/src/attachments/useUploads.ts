@@ -5,7 +5,7 @@ import { errorText } from '@/lib/errors';
 import { uploadAttachment, type UploadTarget } from '@/knowledge/attachments';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import type { ConvexReactClient } from '../backend/client';
-import { admit, dragsFiles, filesIn, isImage, named, type FileArg, type IssueFile, type Limits } from './files';
+import { admit, dragsFiles, filesIn, isImage, named, turns, type FileArg, type IssueFile, type Limits } from './files';
 
 /* Whether this backend takes attachments in chat and on issues: asked once per home. Only a definite answer is
    kept, so a failed request asks again next time. */
@@ -48,6 +48,8 @@ export type Upload = {
   contentType: string;
   progress: number;
   status: 'uploading' | 'ready' | 'failed';
+  /** Waiting for a turn: only a few files go up at once. */
+  waiting?: boolean;
   error?: string;
   storageId?: FileArg['storageId'];
   /** A local picture of an image while it waits, revoked when it leaves the box. */
@@ -55,6 +57,8 @@ export type Upload = {
 };
 
 let next = 0;
+// The core keeps at most eight unfinished uploads per person: files go up a few at a time, across every box.
+const inTurn = turns(3);
 
 /** Files uploading for `target` until a post carries them: add, cancel, and the ones ready to send. */
 export function useUploads(target: UploadTarget | null, limits: Limits | null | undefined) {
@@ -107,10 +111,14 @@ export function useUploads(target: UploadTarget | null, limits: Limits | null | 
           contentType: type,
           progress: 0,
           status: 'uploading',
+          waiting: true,
           preview: isImage(type) ? URL.createObjectURL(file) : undefined,
         };
         setUploads((list) => [...list, upload]);
-        uploadAttachment(where, file, getAccessToken, { signal: controller.signal, onProgress: (p) => patch(key, { progress: p }) })
+        inTurn(
+          () => uploadAttachment(where, file, getAccessToken, { signal: controller.signal, onProgress: (p) => patch(key, { progress: p }) }),
+          () => patch(key, { waiting: false }),
+        )
           .then((done) => {
             if (controller.signal.aborted) return;
             patch(key, { status: 'ready', progress: 100, storageId: done.storageId, name: done.name || file.name });

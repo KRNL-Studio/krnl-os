@@ -1,6 +1,6 @@
 // What the attach box takes and refuses before anything uploads (src/attachments/files.ts).
 import { describe, expect, test } from 'vitest';
-import { admit, dragsFiles, filesIn, formatSize, isImage, named } from '../src/attachments/files';
+import { admit, dragsFiles, filesIn, formatSize, isImage, named, turns } from '../src/attachments/files';
 
 const file = (name: string, size: number, type = 'application/pdf') => new File([new Uint8Array(size)], name, { type });
 const limits = { maxBytes: 1000, filesAtOnce: 3 };
@@ -32,6 +32,34 @@ describe('attaching files', () => {
     expect(named(file('image.png', 3, 'image/png'), at).name).toBe('Pasted image 2026-12-04 09.30.15.png');
     expect(named(file('', 3, 'image/jpeg'), at).name).toBe('Pasted image 2026-12-04 09.30.15.jpg');
     expect(named(file('Plan.pdf', 3), at).name).toBe('Plan.pdf');
+  });
+
+  test('files go up a few at a time and the rest wait their turn, even when one fails', async () => {
+    const inTurn = turns(2);
+    const started: number[] = [];
+    const finish: (() => void)[] = [];
+    const runs = [0, 1, 2, 3].map((i) =>
+      inTurn(
+        () =>
+          new Promise<number>((resolve, reject) => {
+            finish[i] = () => (i === 0 ? reject(new Error('refused')) : resolve(i));
+          }),
+        () => started.push(i),
+      ).catch(() => -1),
+    );
+    await Promise.resolve();
+    expect(started).toEqual([0, 1]);
+    finish[0]();
+    await runs[0];
+    await Promise.resolve();
+    expect(started).toEqual([0, 1, 2]);
+    finish[1]();
+    finish[2]();
+    await Promise.all([runs[1], runs[2]]);
+    await Promise.resolve();
+    expect(started).toEqual([0, 1, 2, 3]);
+    finish[3]();
+    expect(await Promise.all(runs)).toEqual([-1, 1, 2, 3]);
   });
 
   test('a paste or drop of text carries no files; one of files carries them', () => {

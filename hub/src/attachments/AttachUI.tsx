@@ -84,7 +84,9 @@ export function UploadTray({ uploads, className }: { uploads: Uploads; className
                 <span className="block truncate text-xs font-medium" title={u.name}>{u.name}</span>
                 <span className="block text-2xs text-muted-foreground">
                   {u.status === 'uploading'
-                    ? `Uploading ${u.progress}%`
+                    ? u.waiting
+                      ? 'Waiting to upload'
+                      : `Uploading ${u.progress}%`
                     : u.status === 'failed'
                       ? 'Not uploaded'
                       : formatSize(u.size)}
