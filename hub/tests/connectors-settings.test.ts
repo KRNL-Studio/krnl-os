@@ -4,8 +4,9 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, expect, test, vi } from 'vitest';
 import { connectors, connectorsToken, type ConnectorsStatus } from '../src/connectors/nativeConnectors';
 import { ConnectorsSettings } from '../src/connectors/ConnectorsSettings';
+import { useConnectorsStatus } from '../src/connectors/useConnectorsStatus';
 
-const ui = vi.hoisted(() => ({ toast: vi.fn(), confirm: vi.fn() }));
+const ui = vi.hoisted(() => ({ toast: vi.fn(), confirm: vi.fn(), role: 'owner' }));
 
 vi.mock('../src/homes/active', () => ({ activeHomeIsRemote: () => false }));
 vi.mock('sonner', () => ({ toast: { success: ui.toast, error: ui.toast } }));
@@ -13,6 +14,7 @@ vi.mock('../src/lib/confirm', () => ({ confirmAction: ui.confirm }));
 vi.mock('../src/shell/workspace', () => ({
   useWorkspace: () => ({
     workspace: { _id: 'ws-local' },
+    me: { role: ui.role },
     projects: [
       { project: { _id: 'p-burn', name: 'Burn', status: 'active' } },
       { project: { _id: 'p-old', name: 'Old', status: 'archived' } },
@@ -36,6 +38,7 @@ afterEach(() => {
   Reflect.deleteProperty(window, '__KRNL_LOCAL__');
   ui.toast.mockReset();
   ui.confirm.mockReset();
+  ui.role = 'owner';
 });
 
 const local = () =>
@@ -97,7 +100,9 @@ async function rendered(run: (host: HTMLDivElement) => Promise<void>) {
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   try {
-    await act(async () => root.render(createElement(ConnectorsSettings)));
+    // As Settings mounts it: with Settings' own status hook, so the page asks once.
+    const Page = () => createElement(ConnectorsSettings, { state: useConnectorsStatus() });
+    await act(async () => root.render(createElement(Page)));
     await act(async () => new Promise((r) => setTimeout(r, 0)));
     await run(host);
   } finally {
@@ -260,5 +265,36 @@ test('editing GitHub keeps the saved token when the field is left blank, and sho
       secrets: {},
     });
     expect(host.querySelector('[role="alert"]')?.textContent).toBe('github: usdToInrRate is required.');
+  });
+});
+
+test('an admin who is not an owner is told up front, and is given no set-up forms', async () => {
+  local();
+  ui.role = 'admin';
+  const { sent } = core(() => Response.json(status()));
+  await rendered(async (host) => {
+    expect(host.textContent).toContain('Only an owner of this workspace can set up connectors.');
+    expect(button(row(host, 'stripe'), 'Set up')).toBeUndefined();
+    expect(button(row(host, 'github'), 'Edit')).toBeUndefined();
+    // Turning one on or off and Sync now are still there.
+    expect(button(row(host, 'github'), 'Sync now')).toBeDefined();
+    expect(sent.map((c) => c.operation)).toEqual(['status']);
+  });
+});
+
+test('an owner sees no owner note, and a key the core could not renew is named', async () => {
+  local();
+  const ending = status();
+  ending.workspace = { ...ending.workspace!, keyEndsAt: Date.now() + 3 * 24 * 60 * 60 * 1000 };
+  core(() => Response.json(ending));
+  await rendered(async (host) => {
+    expect(host.textContent).not.toContain('Only an owner');
+    expect(host.textContent).toContain('access key ends soon, and KRNL OS could not renew it');
+  });
+  const fresh = status();
+  fresh.workspace = { ...fresh.workspace!, keyEndsAt: Date.now() + 300 * 24 * 60 * 60 * 1000 };
+  core(() => Response.json(fresh));
+  await rendered(async (host) => {
+    expect(host.textContent).not.toContain('access key');
   });
 });

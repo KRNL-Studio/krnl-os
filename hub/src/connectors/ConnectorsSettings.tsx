@@ -20,7 +20,7 @@ import { SettingsSection as Section } from '@/pages/SettingsSection';
 import { confirmAction } from '@/lib/confirm';
 import { errorText } from '@/lib/errors';
 import { useWorkspace } from '@/shell/workspace';
-import { useConnectorsStatus } from './useConnectorsStatus';
+import type { ConnectorsState } from './useConnectorsStatus';
 import {
   connectors,
   type ConnectorId,
@@ -40,6 +40,16 @@ const NAMES: Record<ConnectorId, { name: string; what: string }> = {
 
 /** How often the section asks again while it is open, for Running, last sync and errors. */
 const REFRESH_MS = 5000;
+/** The core renews the connectors' key a month before it ends. Two weeks left means renewing failed. */
+const KEY_WARN_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** What to say about the connectors' access key, if it ends within KEY_WARN_MS: it was not renewed. */
+function keyEndingText(endsAt: number | undefined) {
+  if (typeof endsAt !== 'number') return null;
+  const left = endsAt - Date.now();
+  if (left >= KEY_WARN_MS) return null;
+  return `The connectors' access key ${left < 0 ? 'has ended' : 'ends soon'}, and KRNL OS could not renew it. An owner of this workspace can set a connector up again to renew it.`;
+}
 
 function lastSync(c: ConnectorState) {
   if (!c.lastSuccessAt) return 'Not synced yet';
@@ -308,10 +318,10 @@ function SetupDialog({
   );
 }
 
-/** Settings, Connectors: the desktop app's connectors sidecar. */
-export function ConnectorsSettings() {
+/** Settings, Connectors: the desktop app's connectors sidecar. `state` is Settings' own `useConnectorsStatus`. */
+export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
   const w = useWorkspace();
-  const { token, status, setStatus, refresh } = useConnectorsStatus();
+  const { token, status, setStatus, refresh } = state;
   const [editing, setEditing] = useState<ConnectorId | null>(null);
   const live = useRef(true);
   useEffect(() => {
@@ -336,6 +346,9 @@ export function ConnectorsSettings() {
     }
   };
   const running = status.sidecar.state === 'running';
+  // The core lets only an owner set a connector up; an admin can still turn one on or off.
+  const owner = w.me.role === 'owner';
+  const keyEnding = keyEndingText(status.workspace?.keyEndsAt);
   const elsewhere = status.workspace && status.workspace.id !== w.workspace._id;
   const editingState = status.connectors.find((c) => c.id === editing);
 
@@ -352,6 +365,14 @@ export function ConnectorsSettings() {
             ? 'Connectors on this computer write to another workspace. Setting one up here moves them to this one.'
             : `Connectors write to the ${status.workspace.projectName} project.`}
         </p>
+      )}
+      {keyEnding && (
+        <p className="mb-4 text-base" role="status">
+          {keyEnding}
+        </p>
+      )}
+      {!owner && (
+        <p className="mb-4 text-base text-muted-foreground">Only an owner of this workspace can set up connectors.</p>
       )}
       <Card className="divide-y overflow-hidden">
         {status.connectors.map((c) => {
@@ -398,14 +419,16 @@ export function ConnectorsSettings() {
                       Sync now
                     </Button>
                   )}
-                  <Button
-                    variant={c.configured ? 'ghost' : 'outline'}
-                    size="sm"
-                    aria-haspopup="dialog"
-                    onClick={() => setEditing(c.id)}
-                  >
-                    {c.configured ? 'Edit' : 'Set up'}
-                  </Button>
+                  {owner && (
+                    <Button
+                      variant={c.configured ? 'ghost' : 'outline'}
+                      size="sm"
+                      aria-haspopup="dialog"
+                      onClick={() => setEditing(c.id)}
+                    >
+                      {c.configured ? 'Edit' : 'Set up'}
+                    </Button>
+                  )}
                   {c.configured && (
                     <Button
                       variant="ghost"

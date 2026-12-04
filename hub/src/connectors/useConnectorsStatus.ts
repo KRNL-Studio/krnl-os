@@ -30,3 +30,5 @@ export function useConnectorsStatus() {
   }, [token]);
   return { token, status, setStatus, refresh };
 }
+
+export type ConnectorsState = ReturnType<typeof useConnectorsStatus>;

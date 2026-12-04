@@ -61,7 +61,8 @@ export function Settings() {
   const activeTab = useRef<HTMLAnchorElement>(null);
   const w = useWorkspace();
   const base = `/w/${w.workspace._id}/settings`;
-  const local = useConnectorsStatus().status;
+  const connectorsState = useConnectorsStatus();
+  const local = connectorsState.status;
   useLayoutEffect(() => {
     const link = activeTab.current;
     const nav = link?.parentElement;
@@ -101,7 +102,7 @@ export function Settings() {
           {tab === 'agents' && isAdmin(w) && <Keys />}
           {tab === 'archive' && isAdmin(w) && <SettingsArchive />}
           {tab === 'export' && <Exports />}
-          {tab === 'connectors' && isAdmin(w) && <ConnectorsSettings />}
+          {tab === 'connectors' && isAdmin(w) && <ConnectorsSettings state={connectorsState} />}
         </section>
       </div>
     </>

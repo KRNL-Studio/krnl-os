@@ -39,7 +39,8 @@ export type ConnectorsStatus = {
     | { state: 'stopped' | 'starting' }
     | { state: 'running'; since: number }
     | { state: 'restarting'; attempt: number; retryAt: number; lastExit: string; lastError: string | null };
-  workspace: { id: string; projectId: string; projectName: string } | null;
+  /** `keyEndsAt`: when the sidecar's workspace key ends, in ms. The core renews it a month before. */
+  workspace: { id: string; projectId: string; projectName: string; keyEndsAt?: number } | null;
   connectors: ConnectorState[];
 };
 
