@@ -544,6 +544,44 @@
    "inlineContent": false
   },
   {
+   "name": "appPage",
+   "content": "",
+   "group": "blockContent",
+   "inline": false,
+   "atom": false,
+   "marks": null,
+   "attrs": [
+    {
+     "name": "pageId",
+     "default": "",
+     "hasDefault": true,
+     "validate": null
+    },
+    {
+     "name": "blockId",
+     "default": "",
+     "hasDefault": true,
+     "validate": null
+    },
+    {
+     "name": "widgetId",
+     "default": "",
+     "hasDefault": true,
+     "validate": null
+    },
+    {
+     "name": "bindings",
+     "default": "{}",
+     "hasDefault": true,
+     "validate": null
+    }
+   ],
+   "isBlock": true,
+   "isText": false,
+   "isTextblock": false,
+   "inlineContent": false
+  },
+  {
    "name": "text",
    "content": "",
    "group": "inline",
