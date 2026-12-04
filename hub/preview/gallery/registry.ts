@@ -1,0 +1,36 @@
+import type { GalleryEntry } from './entry';
+import { avatar } from './primitives/avatar';
+import { button } from './primitives/button';
+import { filterChip, segmented, toolbar } from './primitives/controls';
+import { hint } from './primitives/hint';
+import { listRow } from './primitives/list-row';
+import { menu } from './primitives/menu';
+import { contextMenu, selectionBar } from './primitives/selection';
+import { notFound, pageHeader, projectColour } from './primitives/shell';
+import { empty, queryState, skeleton } from './primitives/states';
+import { agentGlyph, textureField } from './primitives/texture';
+
+/**
+ * The one registration: every primitive in the order the spec lists them (docs/design/kernel-ui-spec.md 3). A new
+ * primitive adds its file under primitives/ and one line here.
+ */
+export const GALLERY: GalleryEntry[] = [
+  listRow,
+  contextMenu,
+  selectionBar,
+  pageHeader,
+  toolbar,
+  filterChip,
+  segmented,
+  button,
+  menu,
+  hint,
+  skeleton,
+  queryState,
+  empty,
+  avatar,
+  notFound,
+  projectColour,
+  agentGlyph,
+  textureField,
+];

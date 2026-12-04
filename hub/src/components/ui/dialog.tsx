@@ -29,7 +29,7 @@ export const scrimClass = "fixed inset-0 isolate z-(--z-layer) bg-overlay"
 
 /** Enter over 200 ms with a 4 px rise, leave over 100 ms (spec 2.12). */
 export const dialogMotion =
-  "duration-(--dur-slow) ease-out data-open:animate-in data-open:fade-in-0 data-open:slide-in-from-bottom-1 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in"
+  "transition-none duration-(--dur-slow) ease-out data-open:animate-in data-open:fade-in-0 data-open:slide-in-from-bottom-1 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in"
 
 /** Dialog widths: sm 400 (a question), md 520 (a form), lg 640 (a sheet of shortcuts, an import). */
 export const dialogWidth = { sm: "sm:max-w-100", md: "sm:max-w-130", lg: "sm:max-w-160" } as const
@@ -43,7 +43,7 @@ function DialogOverlay({
       data-slot="dialog-overlay"
       className={cn(
         scrimClass,
-        "duration-(--dur-slow) ease-out data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in",
+        "transition-none duration-(--dur-slow) ease-out data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in",
         className
       )}
       {...props}
