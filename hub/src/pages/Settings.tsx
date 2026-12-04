@@ -13,24 +13,12 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { OptionSelect } from '@/components/OptionSelect';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
@@ -86,10 +74,7 @@ export function Settings() {
     <>
       <PageHeader trail={[{ label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` }, { label: 'Settings' }]} />
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6 md:flex-row">
-        <nav
-          aria-label="Settings sections"
-          className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] sm:-mx-6 sm:scroll-px-6 sm:px-6 md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0"
-        >
+        <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] sm:-mx-6 sm:scroll-px-6 sm:px-6 md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
           {TABS.filter((t) => !t.admin || isAdmin(w)).map((t) => (
             <NavLink
               key={t.key}
@@ -97,10 +82,7 @@ export function Settings() {
               to={t.key === 'general' ? base : `${base}/${t.key}`}
               end
               className={({ isActive }) =>
-                cn(
-                  'inline-flex shrink-0 items-center rounded-md px-3 py-1.5 text-base whitespace-nowrap hover:bg-muted',
-                  (isActive || (t.key === 'general' && tab === 'general')) && 'bg-muted font-medium',
-                )
+                cn('inline-flex shrink-0 items-center rounded-md px-3 py-1.5 text-base whitespace-nowrap hover:bg-muted', (isActive || (t.key === 'general' && tab === 'general')) && 'bg-muted font-medium')
               }
             >
               {t.label}
@@ -139,20 +121,10 @@ function General() {
     <>
       <Section title="Your name" desc="How people and agents see you in every workspace.">
         <Card variant="padded">
-          <form
-            className="flex max-w-md gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void save(() => rename({ name: myName }));
-            }}
-          >
-            <Label htmlFor="my-name" className="sr-only">
-              Your name
-            </Label>
+          <form className="flex max-w-md gap-2" onSubmit={(e) => { e.preventDefault(); void save(() => rename({ name: myName })); }}>
+            <Label htmlFor="my-name" className="sr-only">Your name</Label>
             <Input id="my-name" value={myName} onChange={(e) => setMyName(e.target.value)} />
-            <Button type="submit" variant="outline" disabled={!myName.trim() || myName === w.me.name}>
-              Save
-            </Button>
+            <Button type="submit" variant="outline" disabled={!myName.trim() || myName === w.me.name}>Save</Button>
           </form>
         </Card>
       </Section>
@@ -160,20 +132,10 @@ function General() {
       {isAdmin(w) && (
         <Section title="Workspace name">
           <Card variant="padded">
-            <form
-              className="flex max-w-md gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void save(() => update({ workspaceId: w.workspace._id, name }));
-              }}
-            >
-              <Label htmlFor="ws-name" className="sr-only">
-                Workspace name
-              </Label>
+            <form className="flex max-w-md gap-2" onSubmit={(e) => { e.preventDefault(); void save(() => update({ workspaceId: w.workspace._id, name })); }}>
+              <Label htmlFor="ws-name" className="sr-only">Workspace name</Label>
               <Input id="ws-name" value={name} onChange={(e) => setName(e.target.value)} />
-              <Button type="submit" variant="outline" disabled={!name.trim() || name === w.workspace.name}>
-                Save
-              </Button>
+              <Button type="submit" variant="outline" disabled={!name.trim() || name === w.workspace.name}>Save</Button>
             </form>
           </Card>
         </Section>
@@ -198,9 +160,7 @@ function AgentTriage() {
         <Switch
           id="agent-triage"
           checked={w.workspace.agentTriage === true}
-          onCheckedChange={(on) =>
-            void set({ workspaceId: w.workspace._id, on }).catch((e) => toast.error(errorText(e)))
-          }
+          onCheckedChange={(on) => void set({ workspaceId: w.workspace._id, on }).catch((e) => toast.error(errorText(e)))}
         />
         <Label htmlFor="agent-triage">Require a person to accept agents' issues</Label>
       </Card>
@@ -257,17 +217,9 @@ function Appearance() {
   return (
     <Section title="Appearance" desc="Kept on this device, so each of your devices can differ.">
       <Card className="p-1.5">
-        <RadioGroup
-          value={theme ?? 'system'}
-          onValueChange={(next) => setTheme(String(next))}
-          aria-label="Appearance"
-          className="grid gap-0.5"
-        >
+        <RadioGroup value={theme ?? 'system'} onValueChange={(next) => setTheme(String(next))} aria-label="Appearance" className="grid gap-0.5">
           {THEMES.map(({ key, label, icon: Icon }) => (
-            <label
-              key={key}
-              className="flex min-h-9 cursor-pointer items-center gap-3 rounded-lg px-2.5 text-base hover:bg-muted"
-            >
+            <label key={key} className="flex min-h-9 cursor-pointer items-center gap-3 rounded-lg px-2.5 text-base hover:bg-muted">
               <RadioGroupItem value={key} aria-label={label} />
               <Icon className="size-4 text-muted-foreground" aria-hidden />
               <span>{label}</span>
@@ -304,23 +256,11 @@ function Members() {
   };
   return (
     <>
-      <Section
-        title="People"
-        desc={admin ? 'Change roles, and what each person can reach. Tick several to change them together.' : undefined}
-      >
+      <Section title="People" desc={admin ? 'Change roles, and what each person can reach. Tick several to change them together.' : undefined}>
         <MemberList rows={humans} onEdit={admin ? setEditing : undefined} ticks={ticks(humans)} />
       </Section>
-      <Section
-        title="Agents"
-        desc="Agents are members too: they can be mentioned, assigned issues and given access like anyone else."
-      >
-        {agents.length ? (
-          <MemberList rows={agents} onEdit={admin ? setEditing : undefined} ticks={ticks(agents)} />
-        ) : (
-          <Card variant="padded" className="text-base text-muted-foreground">
-            No agents yet.
-          </Card>
-        )}
+      <Section title="Agents" desc="Agents are members too: they can be mentioned, assigned issues and given access like anyone else.">
+        {agents.length ? <MemberList rows={agents} onEdit={admin ? setEditing : undefined} ticks={ticks(agents)} /> : <Card variant="padded" className="text-base text-muted-foreground">No agents yet.</Card>}
       </Section>
       {admin && <MembersBar chosen={(rows ?? []).filter((r) => checked.has(r.member._id))} onClear={clear} />}
       {editing && <AccessDialog row={editing} onClose={() => setEditing(null)} />}
@@ -378,10 +318,8 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
                 <DropdownMenuItem
                   key={role}
                   onClick={() =>
-                    void act(
-                      chosen,
-                      () => setRoleMany({ workspaceId: w.workspace._id, memberIds, role }),
-                      (r) => (r.done ? `${plural(r.done, 'member')} made ${label.toLowerCase()}` : 'No roles changed'),
+                    void act(chosen, () => setRoleMany({ workspaceId: w.workspace._id, memberIds, role }), (r) =>
+                      r.done ? `${plural(r.done, 'member')} made ${label.toLowerCase()}` : 'No roles changed',
                     )
                   }
                 >
@@ -390,14 +328,7 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive"
-            disabled={busy}
-            aria-haspopup="dialog"
-            onClick={() => setRemoving({ rows: chosen, open: true })}
-          >
+          <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} aria-haspopup="dialog" onClick={() => setRemoving({ rows: chosen, open: true })}>
             <UserMinus />
             Remove
           </Button>
@@ -412,10 +343,8 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
         destructive
         onConfirm={() =>
           removing &&
-          act(
-            removing.rows,
-            () => removeMany({ workspaceId: w.workspace._id, memberIds: removing.rows.map((r) => r.member._id) }),
-            (r) => (r.done ? `${plural(r.done, 'member')} removed` : 'Nobody removed'),
+          act(removing.rows, () => removeMany({ workspaceId: w.workspace._id, memberIds: removing.rows.map((r) => r.member._id) }), (r) =>
+            r.done ? `${plural(r.done, 'member')} removed` : 'Nobody removed',
           )
         }
       />
@@ -426,47 +355,24 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
 function MemberList({ rows, onEdit, ticks }: { rows: Row[]; onEdit?: (r: Row) => void; ticks?: Ticks }) {
   const w = useWorkspace();
   return (
-    <Card
-      render={<ul />}
-      variant="list"
-      className="animate-rise"
-      data-selecting={(ticks && ticks.checked.size > 0) || undefined}
-    >
+    <Card render={<ul />} variant="list" className="animate-rise" data-selecting={(ticks && ticks.checked.size > 0) || undefined}>
       {rows.map((r) => {
         const ticked = !!ticks?.checked.has(r.member._id);
         return (
-          <li
-            key={r.member._id}
-            data-select-row
-            className={cn('member-list-row flex items-center gap-3 px-3 py-2.5', ticked && 'bg-accent')}
-          >
-            {ticks &&
-              (r.member._id === w.me._id ? (
-                <SelectCheckSpace />
-              ) : (
-                <Tick ticks={ticks} id={r.member._id} name={r.member.name} />
-              ))}
+          <li key={r.member._id} data-select-row className={cn('member-list-row flex items-center gap-3 px-3 py-2.5', ticked && 'bg-accent')}>
+            {ticks && (r.member._id === w.me._id ? <SelectCheckSpace /> : <Tick ticks={ticks} id={r.member._id} name={r.member.name} />)}
             <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
             <div className="min-w-0 flex-1">
               <p className="member-list-title truncate text-base font-medium">
                 {r.member.name}
                 {r.member._id === w.me._id && <span className="text-muted-foreground"> (you)</span>}
               </p>
-              <p className="truncate text-xs text-muted-foreground">
-                <span className="member-role-inline hidden capitalize">{r.member.role} · </span>
-                {r.email ?? summarize(r, w)}
-              </p>
+              <p className="truncate text-xs text-muted-foreground"><span className="member-role-inline hidden capitalize">{r.member.role} · </span>{r.email ?? summarize(r, w)}</p>
             </div>
             {/* The role pill's fill is the selection's, so on a ticked row it takes the card's to stay a pill. */}
             <Badge className={cn('member-list-role capitalize', ticked && 'bg-card')}>{r.member.role}</Badge>
             {onEdit && !(r.member._id === w.me._id && (r.member.role === 'owner' || r.member.role === 'admin')) && (
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-haspopup="dialog"
-                onClick={() => onEdit(r)}
-                aria-label={`Edit access for ${r.member.name}`}
-              >
+              <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
                 Access
               </Button>
             )}
@@ -482,11 +388,7 @@ function summarize(r: Row, w: ReturnType<typeof useWorkspace>) {
   if (r.workspaceKey) return `Workspace key · ${keyReach(r.workspaceKey, w)}`;
   if (!r.grants.length) return r.member.kind === 'agent' ? 'Agent' : '';
   return r.grants
-    .map((g) =>
-      g.projectId
-        ? (w.projects.find((p) => p.project._id === g.projectId)?.project.name ?? 'A project')
-        : 'Whole workspace',
-    )
+    .map((g) => (g.projectId ? w.projects.find((p) => p.project._id === g.projectId)?.project.name ?? 'A project' : 'Whole workspace'))
     .join(', ');
 }
 
@@ -526,8 +428,8 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
             {row.workspaceKey
               ? 'An agent on a workspace API key.'
               : isAgent
-                ? 'Decide what this agent reaches in each room.'
-                : 'Role sets the baseline. Access decides what they reach in each room.'}
+              ? 'Decide what this agent reaches in each room.'
+              : 'Role sets the baseline. Access decides what they reach in each room.'}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-6 py-2">
@@ -538,8 +440,8 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
           )}
           {row.workspaceKey && (
             <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">
-              Its workspace API key decides what it reaches: {keyReach(row.workspaceKey, w)}, until{' '}
-              {keyDay(row.workspaceKey.expiresAt)}. To change that, an owner makes a new key under Devices.
+              Its workspace API key decides what it reaches: {keyReach(row.workspaceKey, w)}, until {keyDay(row.workspaceKey.expiresAt)}. To change that, an
+              owner makes a new key under Devices.
             </p>
           )}
           <div className={isAgent ? 'hidden' : 'flex items-center justify-between gap-3'}>
@@ -577,9 +479,7 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
             </p>
           )}
           {row.workspaceKey ? null : elevated ? (
-            <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">
-              Owners and admins can do everything, in every room.
-            </p>
+            <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">Owners and admins can do everything, in every room.</p>
           ) : (
             <div className="space-y-4 border-t pt-5">
               <div className="flex items-center justify-between gap-3">
@@ -600,24 +500,10 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
                 <>
                   <PermsEditor idPrefix="member" value={perms} onChange={setPerms} />
                   <div className="flex justify-between gap-2">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() =>
-                        void run(async () => {
-                          await setAccess({ memberId: row.member._id, projectId, perms: null });
-                          setPerms(null);
-                        }, 'Access removed')
-                      }
-                    >
+                    <Button variant="ghost" size="sm" onClick={() => void run(async () => { await setAccess({ memberId: row.member._id, projectId, perms: null }); setPerms(null); }, 'Access removed')}>
                       Remove from this room
                     </Button>
-                    <Button
-                      size="sm"
-                      onClick={() =>
-                        void run(() => setAccess({ memberId: row.member._id, projectId, perms }), 'Access saved')
-                      }
-                    >
+                    <Button size="sm" onClick={() => void run(() => setAccess({ memberId: row.member._id, projectId, perms }), 'Access saved')}>
                       Save access
                     </Button>
                   </div>
@@ -625,19 +511,17 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
               ) : (
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-base text-muted-foreground">No access to this room.</p>
-                  <Button size="sm" variant="outline" onClick={() => setPerms(PRESETS[1].perms)}>
-                    Give access
-                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => setPerms(PRESETS[1].perms)}>Give access</Button>
                 </div>
               )}
             </div>
           )}
         </div>
         <DialogFooter className="sm:justify-between">
-          {row.member._id !== w.me._id ? <RemoveMember row={row} onRemoved={onClose} /> : <span />}
-          <Button variant="ghost" onClick={onClose}>
-            Close
-          </Button>
+          {row.member._id !== w.me._id ? (
+            <RemoveMember row={row} onRemoved={onClose} />
+          ) : <span />}
+          <Button variant="ghost" onClick={onClose}>Close</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -708,19 +592,10 @@ function Codes() {
           </TableHeader>
           <TableBody>
             {codes?.map((c) => {
-              const dead =
-                c.revoked ||
-                (c.expiresAt !== undefined && c.expiresAt < now) ||
-                (c.maxUses !== undefined && c.uses >= c.maxUses);
+              const dead = c.revoked || (c.expiresAt !== undefined && c.expiresAt < now) || (c.maxUses !== undefined && c.uses >= c.maxUses);
               const room = c.projectName ?? 'Whole workspace';
               const used = `${c.uses}${c.maxUses ? `/${c.maxUses}` : ''}`;
-              const ends = c.revoked
-                ? 'Revoked'
-                : c.expiresAt
-                  ? c.expiresAt < now
-                    ? 'Expired'
-                    : `Expires ${formatDistanceToNowStrict(c.expiresAt, { addSuffix: true })}`
-                  : 'Never expires';
+              const ends = c.revoked ? 'Revoked' : c.expiresAt ? (c.expiresAt < now ? 'Expired' : `Expires ${formatDistanceToNowStrict(c.expiresAt, { addSuffix: true })}`) : 'Never expires';
               return (
                 <TableRow key={c._id} className={cn(dead && 'text-muted-foreground')}>
                   <TableCell className="py-2">
@@ -743,12 +618,7 @@ function Codes() {
                         aria-haspopup="dialog"
                         aria-label={rowAction('Revoke', `code ${c.display}`)}
                         onClick={() =>
-                          void askThenRevoke(
-                            `code ${c.display}`,
-                            'Nobody can join with it any more. People already in stay in.',
-                            () => revoke({ codeId: c._id }),
-                            'Code revoked',
-                          )
+                          void askThenRevoke(`code ${c.display}`, 'Nobody can join with it any more. People already in stay in.', () => revoke({ codeId: c._id }), 'Code revoked')
                         }
                       >
                         Revoke
@@ -831,16 +701,11 @@ function Keys() {
   const { checked, toggle, clear } = useChecked();
   useEscapeClears(checked.size > 0, clear);
   const ticks = (live: string[]): Ticks => ({ checked, onCheck: (id, range) => toggle(live, live.indexOf(id), range) });
-  const named = [
-    ...(devices ?? []).map((k) => ({ id: k._id, name: k.label, live: !k.revoked })),
-    ...(scoped ?? []).map((k) => ({ id: k._id, name: k.name, live: !k.revoked })),
-  ];
+  const named = [...(devices ?? []).map((k) => ({ id: k._id, name: k.label, live: !k.revoked })), ...(scoped ?? []).map((k) => ({ id: k._id, name: k.name, live: !k.revoked }))];
   return (
     <>
       <AgentKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
-      {owner && (
-        <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
-      )}
+      {owner && <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />}
       <KeysBar chosen={named.filter((k) => k.live && checked.has(k.id))} onClear={clear} />
     </>
   );
@@ -857,13 +722,7 @@ function KeysBar({ chosen, onClear }: { chosen: { id: string; name: string }[]; 
     <>
       {chosen.length > 0 && (
         <SelectionDock count={chosen.length} label="Selected keys" onClear={onClear}>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive"
-            aria-haspopup="dialog"
-            onClick={() => setRevoking({ keys: chosen, open: true })}
-          >
+          <Button size="sm" variant="ghost" className="text-destructive" aria-haspopup="dialog" onClick={() => setRevoking({ keys: chosen, open: true })}>
             <KeyRound />
             Revoke
           </Button>
@@ -879,15 +738,8 @@ function KeysBar({ chosen, onClear }: { chosen: { id: string; name: string }[]; 
         onConfirm={async () => {
           if (!revoking) return;
           try {
-            const r = await revokeMany({
-              workspaceId: w.workspace._id,
-              keyIds: revoking.keys.map((k) => k.id as Id<'apiKeys'>),
-            });
-            manyToast(
-              r,
-              r.done ? `${plural(r.done, 'key')} revoked` : 'No keys revoked',
-              (id) => revoking.keys.find((k) => k.id === id)?.name ?? 'one',
-            );
+            const r = await revokeMany({ workspaceId: w.workspace._id, keyIds: revoking.keys.map((k) => k.id as Id<'apiKeys'>) });
+            manyToast(r, r.done ? `${plural(r.done, 'key')} revoked` : 'No keys revoked', (id) => revoking.keys.find((k) => k.id === id)?.name ?? 'one');
             onClear();
           } catch (e) {
             toast.error(errorText(e));
@@ -907,8 +759,7 @@ function revokeText(names: string[]) {
 
 /** Revoking a code or a key cannot be undone, so its row asks first, as the bulk Revoke does. */
 async function askThenRevoke(name: string, description: string, revoke: () => Promise<unknown>, done: string) {
-  if (!(await confirmAction({ title: `Revoke ${name}?`, description, confirmLabel: 'Revoke', destructive: true })))
-    return;
+  if (!(await confirmAction({ title: `Revoke ${name}?`, description, confirmLabel: 'Revoke', destructive: true }))) return;
   try {
     await revoke();
     toast.success(done);
@@ -935,11 +786,7 @@ function RevokeKey({ name, onRevoke }: { name: string; onRevoke: () => Promise<u
 
 /** The tick box column of a keys table: empty for a revoked key, which has nothing left to do. */
 function TickCell({ ticks, id, name, live }: { ticks: Ticks; id: string; name: string; live: boolean }) {
-  return (
-    <TableCell className="w-0 pr-0">
-      {live ? <Tick ticks={ticks} id={id} name={name} /> : <SelectCheckSpace />}
-    </TableCell>
-  );
+  return <TableCell className="w-0 pr-0">{live ? <Tick ticks={ticks} id={id} name={name} /> : <SelectCheckSpace />}</TableCell>;
 }
 
 /** A key's name and the last characters of its secret, the way a person tells two keys apart. */
@@ -954,10 +801,7 @@ function KeyName({ name, hint }: { name: string; hint: string }) {
 function AgentKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.list> | undefined; ticks: Ticks }) {
   const revoke = useMutation(api.keys.revoke);
   return (
-    <Section
-      title="Device keys"
-      desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once."
-    >
+    <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
       <Card className="animate-rise @container overflow-hidden" data-selecting={ticks.checked.size > 0 || undefined}>
         <Table>
           <TableHeader>
@@ -975,18 +819,9 @@ function AgentKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.l
           </TableHeader>
           <TableBody>
             {keys?.map((k) => {
-              const used = k.revoked
-                ? 'Revoked'
-                : k.lastUsedAt
-                  ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
-                  : 'Never used';
+              const used = k.revoked ? 'Revoked' : k.lastUsedAt ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}` : 'Never used';
               return (
-                <TableRow
-                  key={k._id}
-                  data-select-row
-                  data-state={ticks.checked.has(k._id) ? 'selected' : undefined}
-                  className={cn(k.revoked && 'text-muted-foreground')}
-                >
+                <TableRow key={k._id} data-select-row data-state={ticks.checked.has(k._id) ? 'selected' : undefined} className={cn(k.revoked && 'text-muted-foreground')}>
                   <TickCell ticks={ticks} id={k._id} name={k.label} live={!k.revoked} />
                   <TableCell className="py-2">
                     <KeyName name={k.label} hint={k.hint} />
@@ -996,9 +831,7 @@ function AgentKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.l
                     </span>
                   </TableCell>
                   <TableCell className="whitespace-nowrap text-muted-foreground @max-xl:hidden">{used}</TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground @max-xl:hidden">
-                    {k.agents.join(', ')}
-                  </TableCell>
+                  <TableCell className="font-mono text-xs text-muted-foreground @max-xl:hidden">{k.agents.join(', ')}</TableCell>
                   <TableCell className="w-0 text-right">
                     {!k.revoked && <RevokeKey name={k.label} onRevoke={() => revoke({ keyId: k._id })} />}
                   </TableCell>
@@ -1020,13 +853,7 @@ function AgentKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.l
 }
 
 /** Keys for an agent that runs off any device, such as a bot or a script (KOB-144). Owners only. */
-function WorkspaceKeys({
-  keys,
-  ticks,
-}: {
-  keys: FunctionReturnType<typeof api.keys.workspaceKeys> | undefined;
-  ticks: Ticks;
-}) {
+function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.workspaceKeys> | undefined; ticks: Ticks }) {
   const revoke = useMutation(api.keys.revoke);
   const [making, setMaking] = useState(false);
   const now = Date.now();
@@ -1061,16 +888,9 @@ function WorkspaceKeys({
               const expired = k.expiresAt <= now;
               const reach = `${k.level === 'read' ? 'Read only' : 'Read and write'} in ${k.projects.map((p) => p.name).join(', ') || 'no project left'}`;
               const ends = k.revoked ? 'Revoked' : `${expired ? 'Expired' : 'Expires'} on ${keyDay(k.expiresAt)}`;
-              const used = k.lastUsedAt
-                ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
-                : 'Never used';
+              const used = k.lastUsedAt ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}` : 'Never used';
               return (
-                <TableRow
-                  key={k._id}
-                  data-select-row
-                  data-state={ticks.checked.has(k._id) ? 'selected' : undefined}
-                  className={cn((k.revoked || expired) && 'text-muted-foreground')}
-                >
+                <TableRow key={k._id} data-select-row data-state={ticks.checked.has(k._id) ? 'selected' : undefined} className={cn((k.revoked || expired) && 'text-muted-foreground')}>
                   <TickCell ticks={ticks} id={k._id} name={k.name} live={!k.revoked} />
                   <TableCell className="py-2">
                     <KeyName name={k.name} hint={k.hint} />
@@ -1120,13 +940,7 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
     setBusy(true);
     try {
       const n = Number(days);
-      const { key } = await create({
-        workspaceId: w.workspace._id,
-        name: name.trim(),
-        projectIds: [...picked],
-        level,
-        days: n,
-      });
+      const { key } = await create({ workspaceId: w.workspace._id, name: name.trim(), projectIds: [...picked], level, days: n });
       setMade({ key, name: name.trim(), until: Date.now() + n * KEY_DAY });
     } catch (e) {
       toast.error(errorText(e));
@@ -1148,22 +962,11 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
         </DialogHeader>
         {made ? (
           <div className="flex items-center gap-2 py-2">
-            <Input
-              readOnly
-              value={made.key}
-              aria-label="The new key"
-              className="font-mono text-sm"
-              onFocus={(e) => e.currentTarget.select()}
-            />
+            <Input readOnly value={made.key} aria-label="The new key" className="font-mono text-sm" onFocus={(e) => e.currentTarget.select()} />
             <Button
               variant="outline"
               size="sm"
-              onClick={() =>
-                void navigator.clipboard.writeText(made.key).then(
-                  () => toast.success('Key copied'),
-                  () => toast.error('Copy it by hand'),
-                )
-              }
+              onClick={() => void navigator.clipboard.writeText(made.key).then(() => toast.success('Key copied'), () => toast.error('Copy it by hand'))}
             >
               <Copy /> Copy
             </Button>
@@ -1172,13 +975,7 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
           <div className="space-y-5 py-2">
             <div className="space-y-2">
               <Label htmlFor="key-name">Agent name</Label>
-              <Input
-                id="key-name"
-                value={name}
-                maxLength={60}
-                placeholder="release-bot"
-                onChange={(e) => setName(e.target.value)}
-              />
+              <Input id="key-name" value={name} maxLength={60} placeholder="release-bot" onChange={(e) => setName(e.target.value)} />
             </div>
             <fieldset className="space-y-1">
               <legend className="mb-1 text-base font-medium">Projects</legend>
@@ -1231,12 +1028,8 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
             <Button onClick={onClose}>Done</Button>
           ) : (
             <>
-              <Button variant="ghost" onClick={onClose}>
-                Cancel
-              </Button>
-              <Button disabled={!ready} onClick={() => void make()}>
-                Make key
-              </Button>
+              <Button variant="ghost" onClick={onClose}>Cancel</Button>
+              <Button disabled={!ready} onClick={() => void make()}>Make key</Button>
             </>
           )}
         </DialogFooter>
