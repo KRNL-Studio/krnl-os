@@ -161,7 +161,8 @@ fn prepare(
     workspace_id: &str,
     project_id: &str,
 ) -> AppResult<(String, Option<Credential>)> {
-    if !krnl_core::id::is_id_of(workspace_id, Table::Workspaces) || !krnl_core::id::is_id_of(project_id, Table::Projects)
+    if !krnl_core::id::is_id_of(workspace_id, Table::Workspaces)
+        || !krnl_core::id::is_id_of(project_id, Table::Projects)
     {
         return Err(AppError::app("bad_request", "Choose a workspace and a project."));
     }
@@ -214,7 +215,7 @@ fn str_of_value(v: &Value, field: &str) -> String {
 }
 
 /// Revokes a workspace key the sidecar no longer uses. Best effort: a key already gone is fine.
-fn release(ctx: &ActionCtx, key_id: &str) {
+fn release(ctx: &ActionCtx, key_id: &str) -> AppResult<()> {
     let result = ctx.mutation(|ctx, w| {
         let Some(key) = w.get(Table::ApiKeys, key_id)? else { return Ok(()) };
         keys::disconnect_key(ctx, w, &key)
@@ -222,16 +223,23 @@ fn release(ctx: &ActionCtx, key_id: &str) {
     if let Err(error) = result {
         tracing::warn!(%error, "could not revoke the connectors' old workspace key");
     }
+    Ok(())
+}
+
+/// Runs `f` on a blocking thread, as the local person.
+async fn blocking<T: Send + 'static>(
+    app: &Arc<App>,
+    f: impl FnOnce(&ActionCtx) -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || f(&ActionCtx::new(&app, Some(&app.identity))))
+        .await
+        .unwrap_or_else(|_| Err(AppError::app("connectors_failed", "Connectors could not answer. Try again.")))
 }
 
 async fn run(app: Arc<App>, host: Arc<dyn ConnectorsHost>, command: Command) -> Result<Value, AppError> {
-    let blocking = |app: Arc<App>, f: Box<dyn FnOnce(&ActionCtx) -> AppResult<Value> + Send>| async move {
-        tokio::task::spawn_blocking(move || f(&ActionCtx::new(&app, Some(&app.identity))))
-            .await
-            .unwrap_or_else(|_| Err(AppError::app("connectors_failed", "Connectors could not answer. Try again.")))
-    };
     // Every command is the local person's own.
-    blocking(app.clone(), Box::new(|ctx| ctx.query(|ctx, r| local_person(ctx, r)).map(|()| Value::Null))).await?;
+    blocking(&app, |ctx| ctx.query(local_person)).await?;
     let host_error = |e: HostError| AppError::app(e.code, e.message);
     let request = match command {
         Command::Status => HostRequest::Status,
@@ -241,13 +249,7 @@ async fn run(app: Arc<App>, host: Arc<dyn ConnectorsHost>, command: Command) -> 
         Command::Save { workspace_id, project_id, connector, enabled, config, secrets } => {
             let held = host.held().await.map_err(host_error)?;
             let (ws, pj, kept) = (workspace_id.clone(), project_id.clone(), held.clone());
-            let prepared = tokio::task::spawn_blocking({
-                let app = app.clone();
-                move || prepare(&ActionCtx::new(&app, Some(&app.identity)), kept.as_ref(), &ws, &pj)
-            })
-            .await
-            .unwrap_or_else(|_| Err(AppError::app("connectors_failed", "Connectors could not answer. Try again.")))?;
-            let (project_name, credential) = prepared;
+            let (project_name, credential) = blocking(&app, move |ctx| prepare(ctx, kept.as_ref(), &ws, &pj)).await?;
             let made = credential.as_ref().map(|c| c.key_id.clone());
             let setup =
                 Setup { workspace_id, project_id, project_name, connector, enabled, config, secrets, credential };
@@ -260,17 +262,14 @@ async fn run(app: Arc<App>, host: Arc<dyn ConnectorsHost>, command: Command) -> 
                 _ => None,
             };
             if let Some(key_id) = revoke {
-                let app = app.clone();
-                let _ = tokio::task::spawn_blocking(move || release(&ActionCtx::new(&app, Some(&app.identity)), &key_id))
-                    .await;
+                blocking(&app, move |ctx| release(ctx, &key_id)).await?;
             }
             return reply.map(|r| r.value).map_err(host_error);
         }
     };
     let reply = host.handle(request).await.map_err(host_error)?;
     if let Some(key_id) = reply.release {
-        let app = app.clone();
-        let _ = tokio::task::spawn_blocking(move || release(&ActionCtx::new(&app, Some(&app.identity)), &key_id)).await;
+        blocking(&app, move |ctx| release(ctx, &key_id)).await?;
     }
     Ok(reply.value)
 }

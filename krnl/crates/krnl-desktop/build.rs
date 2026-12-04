@@ -5,6 +5,16 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_SMOKE").is_some() && std::env::var("PROFILE").as_deref() == Ok("release") {
         panic!("the `smoke` feature prints the launch token: it is for the smoke test's debug builds, never a release");
     }
+    // The connectors sidecar is bundled from packages/connectors/dist (tauri.conf.json resources, and
+    // src/connectors). Checking or testing the code does not need it built, only there, so a missing
+    // folder is made empty and the app says the runtime is not in this build. A release must carry it.
+    let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    let sidecar = manifest.join("../../../packages/connectors/dist");
+    println!("cargo:rerun-if-changed={}", sidecar.join("host.js").display());
+    if std::env::var("PROFILE").as_deref() == Ok("release") && !sidecar.join("host.js").is_file() {
+        panic!("the connectors sidecar is not built: run `npm ci && npm run build` in packages/connectors first");
+    }
+    std::fs::create_dir_all(&sidecar).expect("making packages/connectors/dist");
     // The app's own commands (src/remote_homes.rs COMMANDS, and src/save_file.rs). With an app manifest every
     // app command needs a capability, and only the main windows on the core's loopback origin are given one
     // (remote_homes::install, save_file::install).

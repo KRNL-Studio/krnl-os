@@ -31,7 +31,10 @@ impl ConnectorsHost for FakeHost {
                 HostRequest::Status => Ok(json!({ "connectors": [] }).into()),
                 HostRequest::Save(setup) => {
                     if self.refuse.load(Ordering::SeqCst) {
-                        return Err(HostError::new("connector_invalid", "GitHub needs the rate in rupees per US dollar."));
+                        return Err(HostError::new(
+                            "connector_invalid",
+                            "GitHub needs the rate in rupees per US dollar.",
+                        ));
                     }
                     if let Some(c) = setup.credential {
                         self.keys.lock().unwrap().push(c.key);
@@ -78,8 +81,11 @@ impl Fixture {
     fn new(install: bool) -> Self {
         let dir = test_dir("krnl-native-connectors-");
         let store = Store::open_for_test(&dir.path().join("krnl.db"), &[41; 32]).unwrap();
-        let identity =
-            Identity { token_identifier: format!("local|{}", store.device()), name: "Rohit".into(), email: String::new() };
+        let identity = Identity {
+            token_identifier: format!("local|{}", store.device()),
+            name: "Rohit".into(),
+            email: String::new(),
+        };
         let mut app = App::new(store, identity, None);
         let host = Arc::new(FakeHost::default());
         if install {
@@ -89,7 +95,10 @@ impl Fixture {
         mutate(&app, "users:ensure", json!({}));
         let workspace = mutate(&app, "workspaces:create", json!({ "name": "KRNL" })).as_str().unwrap().to_owned();
         let project = |name: &str| {
-            mutate(&app, "projects:create", json!({ "workspaceId": workspace, "name": name })).as_str().unwrap().to_owned()
+            mutate(&app, "projects:create", json!({ "workspaceId": workspace, "name": name }))
+                .as_str()
+                .unwrap()
+                .to_owned()
         };
         let projects = [project("Finance"), project("Ops")];
         Fixture { app: Arc::new(app), host, workspace, projects, _dir: dir }
@@ -116,7 +125,10 @@ impl Fixture {
     }
 
     fn key(&self, id: &str) -> krnl_store::Doc {
-        ActionCtx::new(&self.app, Some(&self.app.identity)).query(|_, r| Ok(r.get(Table::ApiKeys, id)?)).unwrap().unwrap()
+        ActionCtx::new(&self.app, Some(&self.app.identity))
+            .query(|_, r| Ok(r.get(Table::ApiKeys, id)?))
+            .unwrap()
+            .unwrap()
     }
 
     fn held(&self) -> Held {
@@ -213,10 +225,15 @@ async fn setup_checks_the_workspace_and_project() {
     let mut body = f.save(0);
     body["projectId"] = json!("not-a-project");
     let (status, reply) = f.call(true, body).await;
-    assert_eq!((status, reply["error"]["message"].as_str()), (StatusCode::BAD_REQUEST, Some("Choose a workspace and a project.")));
+    assert_eq!(
+        (status, reply["error"]["message"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("Choose a workspace and a project."))
+    );
     let other = mutate(&f.app, "workspaces:create", json!({ "name": "Other" })).as_str().unwrap().to_owned();
-    let elsewhere =
-        mutate(&f.app, "projects:create", json!({ "workspaceId": other, "name": "Elsewhere" })).as_str().unwrap().to_owned();
+    let elsewhere = mutate(&f.app, "projects:create", json!({ "workspaceId": other, "name": "Elsewhere" }))
+        .as_str()
+        .unwrap()
+        .to_owned();
     let mut body = f.save(0);
     body["projectId"] = json!(elsewhere);
     let (status, reply) = f.call(true, body).await;

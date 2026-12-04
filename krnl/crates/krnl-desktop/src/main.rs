@@ -30,6 +30,7 @@ use startup::{At, Failure, Step};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+mod connectors;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
@@ -239,6 +240,10 @@ impl Core {
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.0.as_ref().expect("the runtime goes only when the core is dropped").block_on(future)
     }
+
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.0.as_ref().expect("the runtime goes only when the core is dropped").handle().clone()
+    }
 }
 
 impl Drop for Core {
@@ -314,7 +319,8 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         print!("{report}");
         tracing::info!(target: "krnl::import", "moved in {} rows and {} files from {file}", report.rows(), report.files);
     }
-    let bundled = handle.path().resource_dir().map(|d| d.join("ui")).ok();
+    let resources = handle.path().resource_dir().ok();
+    let bundled = resources.as_ref().map(|d| d.join("ui"));
     let ui = bundled.filter(|d| d.join("index.html").is_file()).or_else(|| {
         // Run from the source tree: the UI built next door.
         let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../hub/dist-desktop");
@@ -347,6 +353,8 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         krnl_keys::GitHubEntry::new(&profile, &db),
         open_github_browser,
     );
+    // Settings, Connectors: the sidecar runs on the core's threads, and stops with the app (`main`).
+    let connectors = connectors::install(&mut app, &core.handle(), &profile, &db, &origin, resources);
     let (opener_handle, opener_origin) = (handle.clone(), origin.clone());
     app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
     let app = Arc::new(app);
@@ -362,9 +370,18 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     }
     // Kept only now: a failure before this lets go of the core, the database and its locks.
     tauri_app.manage(app);
+    tauri_app.manage(connectors);
     tauri_app.manage(core);
     update::check_in_background(handle);
     Ok(())
+}
+
+/// Stops the connectors sidecar before the app exits, so it is never left running on its own.
+fn stop_connectors(handle: &tauri::AppHandle) {
+    let (Some(host), Some(core)) = (handle.try_state::<Arc<connectors::Host>>(), handle.try_state::<Core>()) else {
+        return;
+    };
+    core.block_on(host.shutdown());
 }
 
 fn main() -> Result<()> {
@@ -410,7 +427,12 @@ fn main() -> Result<()> {
         })
         .build(tauri::generate_context!())
         .context("building the app")?;
-    app.run(|handle, event| startup::on_event(handle, &event));
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            stop_connectors(handle);
+        }
+        startup::on_event(handle, &event)
+    });
     Ok(())
 }
 
