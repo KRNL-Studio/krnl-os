@@ -141,6 +141,12 @@ const hostKey = (hex: string): KeyProvider => ({ name: 'host', getKey: async () 
  */
 async function seedVault(vault: Vault, b: HostBootstrap): Promise<void> {
   await vault.set(WORKSPACE_KEY_REF.connector, WORKSPACE_KEY_REF.name, b.workspaceKey);
+  // A connector the host no longer names was removed there: its keys go from the vault too.
+  for (const ref of vault.refs()) {
+    const [connector, name] = ref.split('/');
+    if (connector === WORKSPACE_KEY_REF.connector || connector in b.connectors) continue;
+    await vault.delete(connector!, name!);
+  }
   for (const [id, entry] of Object.entries(b.connectors)) {
     const factory = builtinConnectors.find((f) => f.id === id);
     if (!factory) continue;

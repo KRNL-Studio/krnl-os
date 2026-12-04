@@ -223,6 +223,22 @@ describe('host', () => {
     expect(await second.exited).toBe(0);
   });
 
+  it('deletes the keys of a connector the host no longer names', async () => {
+    const first = await start(bootstrap());
+    first.stdin.end();
+    expect(await first.exited).toBe(0);
+
+    const { stripe: _removed, ...connectors } = bootstrap().connectors;
+    const second = await start(bootstrap({ connectors, secrets: { github: { pat: PAT } } }));
+    const vault = await Vault.open({ dataDir: tmp.dir, workspaceId: 'ws_host', keyProvider: keyProvider() });
+    expect(vault.has('stripe', 'api_key')).toBe(false);
+    expect(await vault.get('github', 'pat')).toBe(PAT);
+    expect(vault.has('krnl', 'workspace-key')).toBe(true);
+    vault.close();
+    second.stdin.end();
+    expect(await second.exited).toBe(0);
+  });
+
   it('refuses a bad bootstrap without repeating what it was given', async () => {
     const cases: Array<[unknown, string]> = [
       ['not json', 'not valid JSON'],
