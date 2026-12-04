@@ -3,13 +3,16 @@
 //! The `krnld` command: the daemon itself, the bridge SSH runs, and a small terminal client.
 //!
 //! ```text
-//! krnld [serve] [--runner --config FILE]   run the daemon (a service manager starts it)
+//! krnld [serve] [--runner [--config FILE | --home URL]] [--with-parent]   run the daemon
+//! krnld pair <home URL> <code> [--device NAME] [--agent NAME=PROGRAM]... [--projects DIR]
+//! krnld homes [--json]                list the KRNL OS homes this machine is paired with
+//! krnld unpair <home URL>
 //! krnld pipe                          join stdin and stdout to the local daemon (for SSH)
 //! krnld ls                            list sessions
 //! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
 //! krnld attach <session> [--watch] [--from screen|start|N]    Ctrl-] detaches
 //! krnld end <session>
-//! krnld service install|uninstall|status [--name krnld-N] [--force]
+//! krnld service install|uninstall|status [--name krnld-N] [--force] [--runner]
 //! krnld install --ssh HOST [--trust FINGERPRINT] [--binary FILE] [--force]
 //! krnld update [--check] [--name krnld-N] [--force] [--from URL]
 //! krnld version
@@ -24,11 +27,18 @@
 //! release manifest at another address, still taking only releases signed by KRNL's key. A
 //! service's krnld also updates itself: it looks every 6 hours, and takes a release once no
 //! session is running.
-//! `serve --runner --config FILE` also runs the device runner: it claims KRNL OS runs addressed to
-//! the agents in FILE and runs each in a terminal of this krnld. Only with both: the runner never
-//! starts from `~/.atlas/agent.json` on its own, which the atlas-runner already on a device reads,
-//! and two runners on one config would claim the same runs. A TERM or Ctrl-C stops its runs and
-//! waits for their last reports before krnld exits.
+//! `pair` trades the one-time code from Agents > Connect a device for a device key, through the
+//! home's `/api/pair`, and keeps the home's runner config in krnld's state folder (`homes/`, one
+//! file per home, so a machine can be paired with its own KRNL OS and a hosted one at once).
+//! `serve --runner` then runs the device runner for every home paired here, or for the one
+//! `--home` names: it claims KRNL OS runs addressed to their agents and runs each in a terminal of
+//! this krnld. `--runner --config FILE` runs it for one config of the atlas-runner's shape instead.
+//! The runner never starts from `~/.atlas/agent.json` on its own, which the atlas-runner already on
+//! a device reads, and two runners on one config would claim the same runs. A TERM or Ctrl-C stops
+//! its runs and waits for their last reports before krnld exits. Each runner says what it is doing
+//! in a `status.json` beside its config (starting, idle, running, error), which `homes` shows and
+//! the desktop app reads. `service install --runner` makes a service that runs the runner too.
+//! `serve --with-parent` stops, as a TERM stops it, once the program that started it has gone.
 //! Every command takes `--dir D` to use one folder for the socket and state instead of the
 //! platform's defaults. `ls`, `new`, `attach` and `end` take `--ssh HOST` to reach the krnld on
 //! another machine instead, as `ssh HOST` would reach it; a host never seen before is refused with
@@ -80,7 +90,9 @@ impl Args {
                     break;
                 }
                 "--dir" => a.dir = Some(it.next().context("--dir needs a folder")?.into()),
-                "--watch" | "--force" | "--check" | "--runner" => a.flags.push((arg, None)),
+                "--watch" | "--force" | "--check" | "--runner" | "--json" | "--with-parent" => {
+                    a.flags.push((arg, None))
+                }
                 f if f.starts_with("--") => {
                     let value = it.next().with_context(|| format!("{f} needs a value"))?;
                     a.flags.push((arg, Some(value)));
@@ -93,6 +105,11 @@ impl Args {
 
     fn flag(&self, name: &str) -> Option<&str> {
         self.flags.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
+    }
+
+    /// Every value given to a flag that may be repeated, as `--agent`.
+    fn flag_all(&self, name: &str) -> Vec<&str> {
+        self.flags.iter().filter(|(n, _)| n == name).filter_map(|(_, v)| v.as_deref()).collect()
     }
 
     fn has(&self, name: &str) -> bool {
@@ -147,7 +164,7 @@ mod unix {
         match word {
             "serve" => {
                 let daemon = krnld::daemon::Daemon::open(&dirs.state)?;
-                let runner = runner(a, &daemon)?;
+                let runners = runners(a, &daemon, &dirs)?;
                 // A service's krnld keeps itself current (its definition names the service); one
                 // started by hand or by a test does not.
                 let exe = this_krnld();
@@ -155,9 +172,9 @@ mod unix {
                 // and an Update press the runner hears of goes to them (KOB-246).
                 let kept = match (a.flag("--name"), &exe) {
                     (Some(_), Ok(exe)) => {
-                        let auto = runner.as_ref().is_none_or(|r| r.hub.cfg.auto_update);
+                        let auto = runners.iter().all(|r| r.hub.cfg.auto_update);
                         let kept = std::sync::Arc::new(krnld::update::Updates::new(&dirs.state, auto));
-                        if let Some(r) = &runner {
+                        for r in &runners {
                             r.set_updates(kept.clone());
                         }
                         Some((exe, kept))
@@ -179,12 +196,15 @@ mod unix {
                 // The runner's loop is a task of its own, so a signal never drops it in the
                 // middle of a claim: the claim is answered and counted while the shutdown below
                 // waits, and a run it won is reported as stopped rather than left claimed.
-                if let Some(r) = runner.clone() {
+                for r in runners.iter().cloned() {
+                    let failed = std::sync::Arc::new(std::sync::OnceLock::new());
+                    tokio::spawn(report_health(r.clone(), failed.clone()));
                     tokio::spawn(async move {
                         if let Err(e) = r.run_loop().await {
                             // A key the hub rejects stops the runner and its runs (TS: the runner
-                            // exits), not the terminals.
-                            tracing::error!("the runner stopped: {e:#}");
+                            // exits), not the terminals, nor the runners of other homes.
+                            tracing::error!("the runner for {} stopped: {e:#}", r.hub.cfg.url);
+                            let _ = failed.set(format!("{e:#}"));
                             r.shutdown().await;
                         }
                     });
@@ -194,7 +214,7 @@ mod unix {
                     (version, _held) = updates => {
                         // No run is going: the update waited for every session to end, and the
                         // runner claims nothing while krnld is being replaced.
-                        if let Some(r) = &runner {
+                        for r in &runners {
                             r.shutdown().await;
                         }
                         tracing::info!("krnld {version} is in place; stopping so the service starts it");
@@ -202,15 +222,20 @@ mod unix {
                     }
                     _ = int.recv() => Ok(()),
                     _ = term.recv() => Ok(()),
+                    _ = parent_gone(a.has("--with-parent")) => {
+                        tracing::info!("the program that started krnld has gone; stopping");
+                        Ok(())
+                    }
                 };
                 // krnld is about to exit: a connection still open starts no terminal while the
                 // runner's runs end, and the runs start nothing more either.
-                if let Some(r) = &runner {
+                for r in &runners {
                     r.stop();
                 }
                 daemon.stop_sessions_starting();
-                if let Some(r) = &runner {
+                for r in &runners {
                     r.shutdown().await;
+                    write_health(&r.status_path(), &krnld::runner::Health::Stopped);
                 }
                 stopped
             }
@@ -258,6 +283,22 @@ mod unix {
                 let c = connect(a, &dirs).await?;
                 attach(c, id, a.has("--watch"), a.flag("--from").unwrap_or("screen")).await
             }
+            "pair" => pair(a, &dirs).await,
+            "homes" => {
+                homes(a, &dirs);
+                Ok(())
+            }
+            "unpair" => {
+                let url = a.words.get(1).context("unpair needs the home's address")?;
+                if krnld::homes::unpair(&dirs.state, url)? {
+                    println!(
+                        "This machine is no longer paired with {url}. Revoke its key in Settings > Devices there too."
+                    );
+                } else {
+                    println!("This machine was not paired with {url}.");
+                }
+                Ok(())
+            }
             "service" => service(a, &dirs).await,
             "update" => update(a).await,
             "install" => {
@@ -289,34 +330,175 @@ mod unix {
         }
     }
 
-    /// The device runner `serve` runs beside the terminals, with `--runner` and `--config FILE`
-    /// only (see the module's notes).
-    fn runner(
+    /// The device runners `serve` runs beside the terminals, with `--runner` only: for the config
+    /// `--config` names, or the home `--home` names, or every home paired here (see the module's
+    /// notes).
+    fn runners(
         a: &Args,
         daemon: &std::sync::Arc<krnld::daemon::Daemon>,
-    ) -> anyhow::Result<Option<std::sync::Arc<krnld::runner::Runner>>> {
+        dirs: &Dirs,
+    ) -> anyhow::Result<Vec<std::sync::Arc<krnld::runner::Runner>>> {
         use krnld::runner::{load_config, scopes_work, PtyLauncher, Runner};
         let config = a.flag("--config");
         if !a.has("--runner") {
             if config.is_some() {
                 bail!("--config is the runner's config; give --runner too to run it");
             }
-            return Ok(None);
+            if a.flag("--home").is_some() {
+                bail!("--home names a home to run agents for; give --runner too");
+            }
+            return Ok(Vec::new());
         }
-        let Some(config) = config.filter(|c| !c.is_empty()) else {
-            bail!(
-                "--runner needs --config FILE: the runner's config, named here, never ~/.atlas/agent.json by default"
-            );
+        let paths = match config {
+            // Resolved as the TS runner resolves --config.
+            Some(config) if !config.is_empty() => vec![krnld::runner::config_path(Some(config))],
+            Some(_) => bail!("--config needs a file"),
+            None => krnld::homes::configs(&dirs.state, a.flag("--home"))?,
         };
-        // Resolved as the TS runner resolves --config.
-        let path = krnld::runner::config_path(Some(config));
-        let cfg = load_config(&path)?;
         let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
-        let launcher =
-            std::sync::Arc::new(PtyLauncher::new(daemon.clone(), home, scopes_work(), std::env::current_exe()?));
-        let runner = Runner::new(cfg, launcher)?;
-        tracing::info!("the runner claims runs for {} as {}", path.display(), runner.hub.speaker);
-        Ok(Some(std::sync::Arc::new(runner)))
+        let mut runners = Vec::new();
+        for path in paths {
+            let cfg = load_config(&path)?;
+            let launcher = std::sync::Arc::new(PtyLauncher::new(
+                daemon.clone(),
+                home.clone(),
+                scopes_work(),
+                std::env::current_exe()?,
+            ));
+            let runner = Runner::new(cfg, launcher)?;
+            tracing::info!("the runner claims runs for {} as {}", runner.hub.cfg.url, runner.hub.speaker);
+            write_health(&runner.status_path(), &runner.health());
+            runners.push(std::sync::Arc::new(runner));
+        }
+        Ok(runners)
+    }
+
+    /// Ready once the process that started this krnld has gone, when `watch` (`--with-parent`, which
+    /// the desktop app gives the krnld it runs, so one never outlives an app that was killed rather
+    /// than quit); never otherwise.
+    async fn parent_gone(watch: bool) {
+        if !watch {
+            return std::future::pending().await;
+        }
+        // SAFETY: getppid(2) cannot fail and touches no memory.
+        let parent = unsafe { libc::getppid() };
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            // SAFETY: as above.
+            if unsafe { libc::getppid() } != parent {
+                return;
+            }
+        }
+    }
+
+    /// Keeps `r`'s status file saying what it is doing, written when that changes, or the error it
+    /// stopped on once `failed` holds one.
+    async fn report_health(
+        r: std::sync::Arc<krnld::runner::Runner>,
+        failed: std::sync::Arc<std::sync::OnceLock<String>>,
+    ) {
+        use krnld::runner::Health;
+        let path = r.status_path();
+        let mut said = None;
+        loop {
+            let health = match failed.get() {
+                Some(error) => Health::Error { error: error.clone() },
+                None => r.health(),
+            };
+            // A stop is written by `serve` once the runs have ended; a failure stays said.
+            if health == Health::Stopped {
+                return;
+            }
+            if said.as_ref() != Some(&health) {
+                write_health(&path, &health);
+                said = Some(health);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Writes what a runner is doing, with this krnld's pid and the time, for the desktop app and
+    /// `krnld homes`. Best effort: a runner runs the same without it.
+    fn write_health(path: &Path, health: &krnld::runner::Health) {
+        let mut said = serde_json::to_value(health).unwrap_or_default();
+        said["pid"] = json!(std::process::id());
+        said["at"] = json!(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0));
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, said.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    /// `krnld pair`: see `krnld::homes::pair`.
+    async fn pair(a: &Args, dirs: &Dirs) -> anyhow::Result<()> {
+        let (Some(url), Some(code)) = (a.words.get(1), a.words.get(2)) else {
+            bail!("pair needs the home's address and the code from Agents > Connect a device: krnld pair <address> <code>");
+        };
+        let mut agents = Vec::new();
+        for agent in a.flag_all("--agent") {
+            let (name, program) =
+                agent.split_once('=').with_context(|| format!("--agent {agent}: give it as NAME=PROGRAM"))?;
+            agents.push((name.to_owned(), program.to_owned()));
+        }
+        let p = krnld::homes::Pair {
+            url: url.clone(),
+            code: code.clone(),
+            device: a.flag("--device").map(String::from),
+            agents,
+            projects: a.flag("--projects").map(PathBuf::from),
+        };
+        let paired = krnld::homes::pair(&dirs.state, &p).await?;
+        println!("✓ connected to {} as {}", paired.workspace, paired.device);
+        for f in &paired.found {
+            let mark = if f.ready {
+                "✓"
+            } else if f.installed {
+                "!"
+            } else {
+                "·"
+            };
+            println!("{mark} {}@{}: {}", f.name, paired.device, f.note);
+        }
+        println!("The device key is in {}, which only you can read.", paired.config.display());
+        if krnld::client::connect_local(&dirs.socket).await.is_ok() {
+            println!("A krnld runs here already: restart it with --runner to run agents for this home.");
+        } else {
+            println!("Run agents for it with krnld serve --runner, or krnld service install --runner.");
+        }
+        Ok(())
+    }
+
+    /// `krnld homes`: the homes paired here, and what each one's runner last said.
+    fn homes(a: &Args, dirs: &Dirs) {
+        let homes = krnld::homes::list(&dirs.state);
+        let health = |h: &krnld::homes::Home| -> Value {
+            std::fs::read(krnld::runner::status_path(&h.config))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(json!({ "state": "not running" }))
+        };
+        if a.has("--json") {
+            let rows: Vec<Value> = homes
+                .iter()
+                .map(|h| {
+                    json!({ "url": h.url, "device": h.device, "workspace": h.workspace, "config": h.config,
+                            "health": health(h) })
+                })
+                .collect();
+            println!("{}", Value::Array(rows));
+            return;
+        }
+        if homes.is_empty() {
+            println!("No KRNL OS is paired here. Pair one with krnld pair <address> <code>.");
+        }
+        for h in &homes {
+            let said = health(h);
+            let ws = h.workspace.as_ref().map(|w| format!(" ({w})")).unwrap_or_default();
+            println!("{}{ws} as {}: {}", h.url, h.device, said["state"].as_str().unwrap_or("?"));
+        }
     }
 
     /// How a service's krnld exits once a new krnld is in place, for its service manager to start
@@ -378,6 +560,7 @@ mod unix {
         let (to, version) = (exe.clone(), release.version.clone());
         tokio::task::spawn_blocking(move || krnld::update::put(&to, &binary, &version)).await??;
         println!("krnld {} is at {}.", release.version, exe.display());
+        let runs_runner = installed.as_ref().is_some_and(|d| d.args.iter().any(|a| a == "--runner"));
         match (restart, installed) {
             (Some((socket, _)), _) if cfg!(target_os = "macos") => {
                 let (previous, note) = service.restart_launchd().with_context(|| {
@@ -390,6 +573,10 @@ mod unix {
                 let mut args = vec!["service", "install", "--name", name, "--socket", &socket, "--state", &state];
                 if force {
                     args.push("--force");
+                }
+                // A service that ran the runner keeps running it.
+                if runs_runner {
+                    args.push("--runner");
                 }
                 let done = tokio::process::Command::new(&exe).args(&args).status().await?;
                 if !done.success() {
@@ -410,6 +597,7 @@ mod unix {
         let dirs = Dirs { socket: std::path::absolute(&dirs.socket)?, state: std::path::absolute(&dirs.state)? };
         let dirs = &dirs;
         let s = krnld::service::Service::new(name, program, dirs)?;
+        let s = if a.has("--runner") { s.with_runner() } else { s };
         let force = a.has("--force");
         // One install or uninstall of a service at a time, so one cannot replace the krnld another
         // has just checked and started.

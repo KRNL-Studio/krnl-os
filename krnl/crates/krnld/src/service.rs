@@ -84,6 +84,15 @@ impl Service {
         Service { path_env, ..self }
     }
 
+    /// The same service, running the device runner too (`serve --runner`) for the homes paired
+    /// in its state folder.
+    pub fn with_runner(mut self) -> Service {
+        if !self.args.iter().any(|a| a == "--runner") {
+            self.args.push("--runner".into());
+        }
+        self
+    }
+
     /// Where the definition goes.
     pub fn file(&self) -> anyhow::Result<PathBuf> {
         let home = home()?;

@@ -335,11 +335,12 @@ async fn serve_without_the_runner_claims_nothing_even_with_a_config_in_dot_atlas
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_runner_needs_its_config_named() {
+async fn the_runner_needs_a_config_or_a_paired_home() {
     let t = Temp::new();
     for (args, said) in [
-        (&["--runner"][..], "--runner needs --config FILE"),
+        (&["--runner"][..], "no KRNL OS is paired here yet"),
         (&["--config", "/x/agent.json"][..], "--config is the runner's config; give --runner too"),
+        (&["--home", "http://127.0.0.1:1"][..], "--home names a home to run agents for; give --runner too"),
     ] {
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_krnld"))
             .arg("serve")
@@ -352,6 +353,30 @@ async fn the_runner_needs_its_config_named() {
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(said), "{args:?}: {err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_parent_krnld_stops_once_the_program_that_started_it_has_gone() {
+    let t = Temp::new();
+    // A shell starts krnld and exits at once, as an app killed outright would.
+    let script = format!(
+        "{} serve --dir {} --with-parent >/dev/null 2>&1 </dev/null & echo $!",
+        env!("CARGO_BIN_EXE_krnld"),
+        t.0.join("krnld").display()
+    );
+    let out = std::process::Command::new("/bin/sh").args(["-c", &script]).env("HOME", &t.0).output().unwrap();
+    let pid: i32 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
+    let at = Instant::now();
+    // Gone, or a zombie that whoever adopted it has not reaped yet.
+    let running = |pid: i32| {
+        let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
+        !state.is_empty() && !state.starts_with('Z')
+    };
+    while running(pid) {
+        assert!(at.elapsed() < Duration::from_secs(20), "krnld outlived the program that started it");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

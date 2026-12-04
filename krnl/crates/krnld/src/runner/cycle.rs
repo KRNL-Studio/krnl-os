@@ -246,11 +246,17 @@ impl Runner {
                 swept = tokio::time::Instant::now();
             }
             match self.cycle().await {
-                Ok(()) => backoff = Duration::ZERO,
+                Ok(()) => {
+                    backoff = Duration::ZERO;
+                    self.cycle_went(Ok(()));
+                }
                 Err(e) => {
                     if e.downcast_ref::<ApiError>().and_then(|e| e.status) == Some(401) {
-                        anyhow::bail!("the key was rejected; make a new one in Settings → Agents");
+                        let rejected = "the key was rejected; make a new one in Settings → Agents";
+                        self.cycle_went(Err(rejected.into()));
+                        anyhow::bail!(rejected);
                     }
+                    self.cycle_went(Err(format!("{} does not answer ({e:#})", self.hub.cfg.url)));
                     backoff = (if backoff.is_zero() { BACKOFF_FIRST } else { backoff * 2 }).min(BACKOFF_MAX);
                     tracing::info!("hub unreachable ({e:#}); retrying in {}s", backoff.as_secs());
                 }
