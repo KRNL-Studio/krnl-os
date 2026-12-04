@@ -1,0 +1,214 @@
+// @vitest-environment happy-dom
+// The command menu and the shortcut sheet (docs/design/kernel-ui-spec.md 4.5): what the menu offers before and after
+// typing, its steps, the keys that work from anywhere in a workspace, and the sheet's rows.
+import { act, createElement, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter, useLocation } from 'react-router';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
+import type { Perms } from '../src/shell/access';
+
+vi.stubGlobal('navigator', { platform: 'Linux x86_64', userAgent: 'test', clipboard: undefined });
+vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({}) }));
+
+const { CommandMenu } = await import('../src/shell/CommandMenu');
+const { ShortcutSheet } = await import('../src/shell/ShortcutSheet');
+const { ThemeProvider } = await import('../src/lib/theme');
+const { SidebarProvider } = await import('../src/components/ui/sidebar');
+const { SHORTCUTS } = await import('../src/lib/shortcuts');
+const { useCommandSuggestions } = await import('../src/shell/commandSuggestions');
+vi.unstubAllGlobals();
+
+const FULL: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
+
+const workspace = (names = ['Launch', 'Website relaunch']) =>
+  ({
+    workspace: { _id: 'w1', name: 'Verify', color: '#888888' },
+    me: { role: 'owner' },
+    perms: FULL,
+    projects: names.map((name, i) => ({ project: { _id: `p${i + 1}`, name, color: '#4f46e5' }, perms: FULL })),
+    channels: [{ _id: 'c1', name: 'general' }],
+    folders: [],
+  }) as unknown as WorkspaceData;
+
+let root: ReturnType<typeof createRoot>;
+let host: HTMLDivElement;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+function Where() {
+  return createElement('output', { id: 'where' }, useLocation().pathname);
+}
+
+/** The menu as the shell mounts it, with its open state, at `path`. */
+function Harness({ startOpen, extra }: { startOpen: boolean; extra?: React.ReactNode }) {
+  const [open, setOpen] = useState(startOpen);
+  return createElement(
+    SidebarProvider,
+    null,
+    createElement(CommandMenu, { open, onOpenChange: setOpen, onNewProject: () => {}, onInvite: () => {} }),
+    createElement(Where),
+    extra,
+  );
+}
+
+async function mount(path = '/w/w1/inbox', { open = true, w = workspace(), extra }: { open?: boolean; w?: WorkspaceData; extra?: React.ReactNode } = {}) {
+  await act(() =>
+    root.render(
+      createElement(
+        ThemeProvider,
+        null,
+        createElement(
+          MemoryRouter,
+          { initialEntries: [path] },
+          createElement(WorkspaceContext, { value: w }, createElement(Harness, { startOpen: open, extra })),
+        ),
+      ),
+    ),
+  );
+}
+
+const menu = () => document.querySelector('[data-slot="command-dialog"]');
+const input = () => document.querySelector<HTMLInputElement>('[cmdk-input]')!;
+const headings = () => [...document.querySelectorAll('[cmdk-group-heading]')].map((h) => h.textContent);
+const labels = (group?: string) =>
+  [...document.querySelectorAll('[cmdk-group]')]
+    .filter((g) => !group || g.querySelector('[cmdk-group-heading]')?.textContent === group)
+    .flatMap((g) => [...g.querySelectorAll('[data-slot="command-label"]')].map((l) => l.textContent));
+const where = () => document.querySelector('#where')?.textContent;
+
+async function type(q: string) {
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    set.call(input(), q);
+    input().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function press(key: string, target: EventTarget = document.body, init: KeyboardEventInit = {}) {
+  await act(async () => {
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+  });
+}
+
+/** Let shell keys that wait for the pages (`afterPages`) run. */
+const settle = () => act(() => new Promise<void>((done) => setTimeout(done, 0)));
+
+test('empty, the menu offers actions first, then Go to with keys, then projects, with a footer of key hints', async () => {
+  await mount();
+  expect(input().placeholder).toBe('Search or type a command…');
+  // Escape closes it: there is no close button to sit over the field.
+  expect(menu()?.querySelector('[data-slot="dialog-close"], button[aria-label="Close"]')).toBeNull();
+  expect(headings()).toEqual(['Actions', 'Go to', 'Projects']);
+  expect(labels('Actions')).toEqual(['New issue', 'New doc', 'New board', 'New project', 'Toggle sidebar', 'Switch theme…', 'Texture…']);
+  expect(labels('Go to')).toEqual(['Inbox', 'My issues', 'Chat', 'Knowledge', 'Agents', 'History', 'Settings']);
+  const inbox = [...document.querySelectorAll('[cmdk-item]')].find((i) => i.textContent?.startsWith('Inbox'))!;
+  expect([...inbox.querySelectorAll('[data-slot="kbd"]')].map((k) => k.textContent)).toEqual(['G', 'I']);
+  expect(document.querySelector('[data-slot="command-footer"]')?.textContent).toBe('EnterOpen↑↓MoveEscClose');
+});
+
+test('typing offers records, settings and channels as well, and the empty menu stays short', async () => {
+  await mount();
+  expect(labels()).not.toContain('Keyboard shortcuts');
+  await type('short');
+  expect(labels()).toContain('Keyboard shortcuts');
+  await type('rules');
+  expect(labels('Settings')).toEqual(['Working rules']);
+  // While records are on their way the menu shows rows in its own geometry, never a "Searching…" line.
+  await type('zzzzzz');
+  expect(document.querySelector('[data-slot="command-loading"]')).not.toBeNull();
+  expect(menu()?.textContent).not.toContain('Searching');
+  expect(document.querySelector('[cmdk-empty]')).toBeNull();
+  // A query too short to search says plainly that nothing matches.
+  await type('z');
+  expect(document.querySelector('[cmdk-empty]')?.textContent).toBe('No results for “z”');
+});
+
+test('in a project the menu suggests its other pages and searches there until the chip is removed', async () => {
+  await mount('/w/w1/p/p1/issues');
+  expect(headings()[0]).toBe('Suggestions');
+  expect(labels('Suggestions')).toEqual(['Chat', 'Knowledge', 'Boards']);
+  const chip = document.querySelector('[data-slot="command-chip"]');
+  expect(chip?.textContent).toBe('in Launch');
+  // Backspace in the empty field removes the chip, as its own button does.
+  await press('Backspace', input());
+  expect(document.querySelector('[data-slot="command-chip"]')).toBeNull();
+});
+
+test('a page offers its own suggestions first', async () => {
+  function Page() {
+    useCommandSuggestions(SUGGESTED);
+    return null;
+  }
+  await mount('/w/w1/inbox', { extra: createElement(Page) });
+  expect(labels('Suggestions')).toEqual(['Mark all as read']);
+});
+
+const SUGGESTED = [{ id: 'read-all', label: 'Mark all as read', icon: () => null, onSelect: () => {} }];
+
+test('Switch theme opens a step, and Backspace in the empty field goes back', async () => {
+  await mount();
+  const item = [...document.querySelectorAll('[cmdk-item]')].find((i) => i.textContent?.includes('Switch theme'))!;
+  await act(async () => item.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+  expect(document.querySelector('[data-slot="command-step"]')?.textContent).toBe('Theme');
+  expect(labels()).toEqual(['System', 'Light', 'Dark']);
+  expect(document.querySelector('[cmdk-item][data-checked="true"]')?.textContent).toContain('System');
+  await press('Backspace', input());
+  expect(document.querySelector('[data-slot="command-step"]')).toBeNull();
+  expect(headings()).toContain('Actions');
+});
+
+test('G then I goes to the Inbox from anywhere, but never while typing', async () => {
+  await mount('/w/w1/my-issues', { open: false });
+  const field = document.body.appendChild(document.createElement('input'));
+  try {
+    await press('g', field);
+    await press('i', field);
+    expect(where()).toBe('/w/w1/my-issues');
+    await press('g');
+    await press('i');
+    expect(where()).toBe('/w/w1/inbox');
+    await press('g');
+    await press('h');
+    expect(where()).toBe('/w/w1/history');
+  } finally {
+    field.remove();
+  }
+});
+
+test('C with several projects opens the menu on the New issue step, unless the page took the key', async () => {
+  await mount('/w/w1/inbox', { open: false });
+  const taken = (e: Event) => e.preventDefault();
+  window.addEventListener('keydown', taken);
+  await press('c');
+  await settle();
+  window.removeEventListener('keydown', taken);
+  expect(menu()).toBeNull();
+
+  await press('c');
+  await settle();
+  expect(document.querySelector('[data-slot="command-step"]')?.textContent).toBe('New issue');
+  expect(input().placeholder).toBe('Choose a project…');
+  expect(labels()).toEqual(['Launch', 'Website relaunch']);
+});
+
+test('the shortcut sheet lists every shortcut, once, under its group', async () => {
+  await act(() => root.render(createElement(ShortcutSheet, { open: true, onOpenChange: () => {} })));
+  const rows = [...document.querySelectorAll('[data-shortcut]')].map((r) => r.getAttribute('data-shortcut'));
+  expect(rows.sort()).toEqual(SHORTCUTS.map((s) => s.id).sort());
+  const groups = [...document.querySelectorAll('[data-shortcut-sheet] h3')].map((h) => h.textContent);
+  expect(groups).toEqual(['General', 'Navigation', 'Lists', 'Issue', 'Editor']);
+  const inbox = document.querySelector('[data-shortcut="go.inbox"]');
+  expect(inbox?.textContent).toContain('Go to Inbox');
+  expect(inbox?.querySelector('.sr-only')?.textContent).toBe('G then I');
+});

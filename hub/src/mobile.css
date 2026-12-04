@@ -385,8 +385,28 @@
   .bn-suggestion-menu [role="option"] { min-height: 44px; }
 }
 
-/* == owner: 2f command (search results) == */
+/* == owner: 2f command (the command menu and its search results) == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  /* The command menu is a full-screen sheet on a phone (spec 4.5): no radius, no footer of keys to press. */
+  [data-slot='command-dialog'] {
+    top: var(--visual-top, 0px);
+    left: 0;
+    translate: none;
+    width: 100vw;
+    max-width: none;
+    height: var(--visual-h, 100dvh);
+    max-height: none;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  [data-slot='command-dialog'] [data-slot='command'] { border-radius: 0 !important; }
+  [data-slot='command-dialog'] [data-slot='command-input-wrapper'] { height: 52px; padding: 0 16px; }
+  [data-slot='command-dialog'] [data-slot='command-list'] { flex: 1; max-height: none; }
+  [data-slot='command-dialog'] [data-slot='command-item'] { min-height: 44px; }
+  [data-slot='command-dialog'] [data-slot='command-shortcut'], [data-slot='command-dialog'] [data-slot='command-footer'] { display: none; }
+  /* The chip's remove button keeps its 24 px face; a 44 px square takes the touch. */
+  [data-slot='command-chip'] button { position: relative; min-width: 24px; min-height: 24px; }
+  [data-slot='command-chip'] button::after { content: ''; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; translate: -50% -50%; }
   .search-result { display: grid; grid-template-columns: 16px minmax(0, 1fr); min-height: 56px; align-content: center; gap: 2px 8px; padding-block: 8px; }
   .search-result > svg { grid-column: 1; grid-row: 1 / 3; align-self: center; }
   .search-result-title { grid-column: 2; grid-row: 1; }

@@ -2,9 +2,9 @@
  * Every keyboard shortcut KRNL OS shows, in one list (docs/design/kernel-ui-spec.md 3.12 and 4.5). The shortcut
  * sheet, the command menu, menus and Hint read it, so a key is written once and shown the same everywhere.
  *
- * Contract from wave 2.0. Wave 2f (lib/keys.ts) binds the sequences ("G then I") and the list keys. A key here is
- * `keys`: each inner array is one chord, pressed together; two chords are a sequence, pressed one after the other.
- * `Mod` is ⌘ on a Mac and Ctrl elsewhere.
+ * A key here is `keys`: each inner array is one chord, pressed together; two chords are a sequence, pressed one
+ * after the other. `Mod` is ⌘ on a Mac and Ctrl elsewhere. lib/keys.ts binds them: `useKeySequences` for "G then
+ * I" (the command menu binds the Go to keys), `useListKeys` for J, K, Enter, X, E and H on a list.
  */
 import { isMac } from './keys';
 
@@ -75,6 +75,24 @@ export function shortcut(id: ShortcutId): Shortcut {
   const s = byId.get(id);
   if (!s) throw new Error(`Unknown shortcut ${id}`);
   return s;
+}
+
+/** The shortcuts of one group, in the order the list gives them: what the shortcut sheet shows under a heading. */
+export function shortcutsIn(group: ShortcutGroup): Shortcut[] {
+  return SHORTCUTS.filter((s) => s.group === group);
+}
+
+/** A shortcut's two keys when it is a sequence ("G then I"), for `useKeySequences` in lib/keys.ts. */
+export function sequenceOf(id: ShortcutId): readonly [string, string] | null {
+  const { keys } = shortcut(id);
+  return keys.length === 2 && keys[0].length === 1 && keys[1].length === 1 ? [keys[0][0], keys[1][0]] : null;
+}
+
+/** The keys in words, for an accessible name or a test: "G then I", "⌘ K". */
+export function keysText(id: ShortcutId, mac = isMac): string {
+  return shortcut(id)
+    .keys.map((chord) => chord.map((k) => keyLabel(k, mac)).join(' '))
+    .join(' then ');
 }
 
 const MAC: Record<string, string> = { Mod: '⌘', Shift: '⇧', Alt: '⌥', Ctrl: '⌃', Enter: '↵' };

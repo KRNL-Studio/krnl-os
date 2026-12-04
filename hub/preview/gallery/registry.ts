@@ -1,6 +1,7 @@
 import type { GalleryEntry } from './entry';
 import { avatar } from './primitives/avatar';
 import { button } from './primitives/button';
+import { command } from './primitives/command';
 import { filterChip, segmented, toolbar } from './primitives/controls';
 import { hint } from './primitives/hint';
 import { glyphs, listRow } from './primitives/list-row';
@@ -25,6 +26,7 @@ export const GALLERY: GalleryEntry[] = [
   segmented,
   button,
   menu,
+  command,
   hint,
   skeleton,
   queryState,

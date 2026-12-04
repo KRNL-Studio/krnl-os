@@ -8,12 +8,13 @@ import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 
 // The palette's search is a live query; these tests are about what it offers before anyone types.
-vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useConvex: () => ({}) }));
+vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({}) }));
 
 const { CommandMenu } = await import('../src/shell/CommandMenu');
 const { ThemeProvider } = await import('../src/lib/theme');
 const { PanelBoundary } = await import('../src/shell/PanelBoundary');
 const { ProjectsEmpty } = await import('../src/shell/ProjectsEmpty');
+const { SidebarProvider } = await import('../src/components/ui/sidebar');
 
 const FULL: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
 const NONE: Perms = { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' };
@@ -48,7 +49,8 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function paletteFor(w: WorkspaceData) {
+/** The rows the palette shows, as "label · context". With `q`, what it shows once that is typed. */
+async function paletteFor(w: WorkspaceData, q = '') {
   await act(() =>
     root.render(
       createElement(
@@ -60,18 +62,40 @@ async function paletteFor(w: WorkspaceData) {
           createElement(
             WorkspaceContext,
             { value: w },
-            createElement(CommandMenu, {
-              open: true,
-              onOpenChange: () => {},
-              onNewProject: () => {},
-              onInvite: () => {},
-            }),
+            createElement(
+              SidebarProvider,
+              null,
+              createElement(CommandMenu, {
+                open: true,
+                onOpenChange: () => {},
+                onNewProject: () => {},
+                onInvite: () => {},
+              }),
+            ),
           ),
         ),
       ),
     ),
   );
-  return [...document.querySelectorAll('[cmdk-item]')].map((item) => item.textContent?.trim());
+  if (q) await type(q);
+  return rows();
+}
+
+const rows = () =>
+  [...document.querySelectorAll('[cmdk-item]')].map((item) =>
+    ['command-label', 'command-meta']
+      .map((slot) => item.querySelector(`[data-slot="${slot}"]`)?.textContent?.trim())
+      .filter(Boolean)
+      .join(' · '),
+  );
+
+async function type(q: string) {
+  const input = document.querySelector<HTMLInputElement>('[cmdk-input]')!;
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    set.call(input, q);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 }
 
 test('the sidebar and the palette list the same projects: an archived one is in Settings, Archive', () => {
@@ -90,19 +114,21 @@ test('the palette leaves out archived projects', async () => {
   const items = await paletteFor(
     workspace(FULL, [project('p1', 'Launch', FULL), project('p2', 'Old site', FULL, 'archived')]),
   );
-  expect(items).toContain('Launch · Overview');
-  expect(items).toContain('Launch · Boards');
+  expect(items).toContain('Launch');
   expect(items.filter((i) => i?.includes('Old site'))).toEqual([]);
+  // Typed, a project offers its own pages too, but never an archived one.
+  const typed = await paletteFor(workspace(FULL, [project('p1', 'Launch', FULL), project('p2', 'Old site', FULL, 'archived')]), 'boards');
+  expect(typed).toContain('Boards · Launch');
+  expect(typed.filter((i) => i?.includes('Old site'))).toEqual([]);
 });
 
 test('the palette offers only the pages the sidebar offers this person', async () => {
   const guest: Perms = { ...NONE, chat: 'edit', issues: 'view' };
-  const items = await paletteFor(workspace({ ...NONE, chat: 'edit' }, [project('p1', 'Launch', guest)]));
-  expect(items.filter((i) => i?.startsWith('Launch'))).toEqual([
-    'Launch · Overview',
-    'Launch · Chat',
-    'Launch · Issues',
-  ]);
+  const w = workspace({ ...NONE, chat: 'edit' }, [project('p1', 'Launch', guest)]);
+  const items = await paletteFor(w);
+  // Empty, the menu lists each project once; typed, it offers the project's pages this person may open.
+  expect(items.filter((i) => i?.includes('Launch'))).toEqual(['Launch']);
+  expect((await paletteFor(w, 'launch')).filter((i) => i?.endsWith('· Launch'))).toEqual(['Chat · Launch', 'Issues · Launch']);
   expect(items).not.toContain('Knowledge');
   expect(items).not.toContain('Agents');
   expect(items).toContain('History');

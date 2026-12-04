@@ -177,13 +177,14 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
               </Suspense>
             </PanelBoundary>
           </SidebarInset>
+          {/* Inside the sidebar's provider, so the menu's Toggle sidebar works. */}
+          <CommandMenu
+            open={paletteOpen}
+            onOpenChange={setPaletteOpen}
+            onNewProject={() => setNewProject(true)}
+            onInvite={() => setInvite(true)}
+          />
         </SidebarProvider>
-        <CommandMenu
-          open={paletteOpen}
-          onOpenChange={setPaletteOpen}
-          onNewProject={() => setNewProject(true)}
-          onInvite={() => setInvite(true)}
-        />
         <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
         <InviteDialog open={invite} onOpenChange={setInvite} />
         <ShortcutSheet open={shortcuts} onOpenChange={setShortcuts} />
