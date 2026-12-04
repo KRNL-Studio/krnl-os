@@ -76,7 +76,7 @@ export function StatusBadge({ status, overdue }: { status: Status; overdue?: boo
 }
 
 /** A property's value as a ghost trigger: 28 px, text-1, the hover fill only. */
-const triggerClass = 'h-7 max-w-full min-w-0 justify-start gap-1 px-2 font-normal text-foreground';
+const triggerClass = 'h-7 max-sm:h-11 max-w-full min-w-0 justify-start gap-1 px-2 font-normal text-foreground';
 
 /** Who made a page: a person (round, with their photo if any) or an agent (a rounded square). */
 export type DocOwner = { name: string; agent: boolean; avatarUrl?: string };
@@ -247,7 +247,7 @@ export function DocProperties({
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex h-8 min-w-0 items-center gap-2 text-sm">
+    <div className="flex h-8 min-w-0 items-center gap-2 text-sm max-sm:h-11">
       <span className="w-22 shrink-0 text-xs text-subtle-foreground">{label}</span>
       <div className="flex min-w-0 flex-1 items-center">{children}</div>
     </div>
