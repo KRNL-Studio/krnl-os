@@ -11,7 +11,7 @@ import { Empty } from '@/components/ui/empty';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';
 import { SegmentedControl } from '@/components/ui/segmented';
 import { ListSkeleton } from '@/components/ui/skeleton';
-import { SelectionDock } from '@/components/SelectionBar';
+import { SelectionBar } from '@/components/SelectionBar';
 import { Hint } from '@/components/Hint';
 import { TextureField } from '@/components/texture/TextureField';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
@@ -160,8 +160,9 @@ export function Inbox() {
       {tab === 'open' && <Greeting name={w.me.name.split(' ')[0]} empty={openEmpty} />}
       <PageBody width="list" className={cn(tab === 'open' && 'pt-0')}>
         {loading ? (
-          // The rows' tick box keeps its room at rest, so the skeleton's avatars start past it too.
-          late && <ListSkeleton density="two-line" rows={6} trailingColumns={['40px']} className="pl-7" />
+          // The rows' tick box keeps its room at rest, and their "⋯" too, so the skeleton's avatars and times sit
+          // where the rows' will.
+          late && <ListSkeleton density="two-line" rows={6} trailingColumns={['40px']} className="pr-8 pl-7" />
         ) : nothing && tab !== 'open' ? (
           <Empty line={tab === 'snoozed' ? 'Nothing snoozed' : 'Nothing done yet'} />
         ) : (
@@ -190,10 +191,14 @@ export function Inbox() {
           )
         )}
         {openEmpty && !w.projects.length && !older.length && <GetStarted />}
-        {picked.length > 0 && (
-          <InboxBar mode={tab} picked={picked} shown={entries.length} onSelectAll={() => all(keys)} onClear={clear} />
-        )}
       </PageBody>
+      {picked.length > 0 && (
+        // Straight in the panel, after the body: the dock is sticky at the foot of a long list and, on a short one,
+        // drops to the panel's foot (inbox.css), so the bar floats 16 px above the panel edge (spec 3.2).
+        <div className="selection-dock inbox-dock">
+          <InboxBar mode={tab} picked={picked} shown={entries.length} onSelectAll={() => all(keys)} onClear={clear} />
+        </div>
+      )}
       <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
@@ -298,7 +303,7 @@ export function InboxBar({
       : []),
   ];
   return (
-    <SelectionDock count={picked.length} label="Selected inbox items" actions={actions} onClear={onClear}>
+    <SelectionBar count={picked.length} label="Selected inbox items" actions={actions} onClear={onClear}>
       {mode === 'open' && (
         <DropdownMenu>
           <DropdownMenuTrigger render={<Button size="sm" variant="ghost" disabled={busy} />}>
@@ -309,7 +314,7 @@ export function InboxBar({
           </DropdownMenuContent>
         </DropdownMenu>
       )}
-    </SelectionDock>
+    </SelectionBar>
   );
 }
 

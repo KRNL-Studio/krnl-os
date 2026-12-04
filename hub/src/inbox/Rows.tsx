@@ -5,6 +5,7 @@ import { ListRow } from '@/components/ui/list-row';
 import { Hint } from '@/components/Hint';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 import { noticeKind } from '../../shared/inbox';
 import { isWaiting, shortAgo, when, type Item } from './actions';
@@ -82,6 +83,7 @@ export type InboxRowProps = {
  */
 export function InboxRow({ items, mode, act, current, tick, nested, expanded, onExpandedChange }: InboxRowProps) {
   const w = useWorkspace();
+  const mobile = useIsMobile();
   const [head, ...rest] = items;
   const { n, source } = head;
   const k = KIND[noticeKind(n)];
@@ -107,6 +109,11 @@ export function InboxRow({ items, mode, act, current, tick, nested, expanded, on
       </Button>
     </Hint>
   );
+  const answer = waiting ? (
+    <Button variant="attention" size="xs" onClick={() => act.open(items)}>
+      Answer
+    </Button>
+  ) : undefined;
   return (
     <ListRow
       title={n.title}
@@ -127,14 +134,16 @@ export function InboxRow({ items, mode, act, current, tick, nested, expanded, on
       onSelectedChange={tick ? (_v, range) => tick.onCheck(range) : undefined}
       waiting={waiting}
       attention={
-        <span className="flex items-center gap-1">
-          {waiting && (
-            <Button variant="attention" size="xs" onClick={() => act.open(items)}>
-              Answer
-            </Button>
-          )}
-          <Quick items={items} mode={mode} label={label} act={act} />
-        </span>
+        // On a phone the attention slot takes the time's place on the current row, so it holds Answer alone and
+        // only on a waiting row; Snooze and Mark done are in the row's "⋯" there.
+        mobile ? (
+          answer
+        ) : (
+          <span className="flex items-center gap-1">
+            {answer}
+            <Quick items={items} mode={mode} label={label} act={act} />
+          </span>
+        )
       }
       onOpen={() => act.open(items)}
       menu={rowMenu(items, mode, act, onExpandedChange && { expanded: !!expanded, onExpandedChange })}

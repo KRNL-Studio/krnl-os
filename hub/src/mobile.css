@@ -369,8 +369,9 @@
 
 /* == owner: S1 inbox == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  /* Snooze and Mark done live in the row's "⋯" on a phone; the attention slot keeps only Answer. */
-  .inbox-quick { display: none; }
+  /* The selection dock spans the panel on a phone, 8 px in from each side, above the safe area. */
+  .inbox-dock { padding-inline: 8px; }
+  .inbox-dock > .selection-bar { max-width: none; }
   /* A group's count opens the rest: a 16 px face with a 44 px target. */
   .inbox-group-toggle { position: relative; overflow: visible; min-height: 0; min-width: 0; }
   .inbox-group-toggle::after { content: ''; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; translate: -50% -50%; }

@@ -18,3 +18,9 @@
 .inbox-nested [data-slot='row-lead']:first-of-type {
   margin-left: 64px;
 }
+
+/* The selection dock sits straight in the panel's column, so on a short list it drops to the panel's foot and the
+   bar floats 16 px above the panel edge (spec 3.2); on a long one it stays sticky at the bottom. */
+.inbox-dock {
+  margin-top: auto;
+}
