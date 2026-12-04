@@ -13,7 +13,7 @@ import { formatDistanceToNowStrict } from 'date-fns';
 import { DocStatusBadge, DocTypeTag } from '@/knowledge/DocBadges';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
-import { useCan, useProject, useWorkspace } from '@/shell/workspace';
+import { useCan, useProject, useShellActions, useWorkspace } from '@/shell/workspace';
 import { StatusIcon, type Status } from '@/issues/meta';
 import { NewIssueDialog } from '@/issues/NewIssue';
 import { NewChannel } from '@/chat/ChatPage';
@@ -24,7 +24,7 @@ import { plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
 import { appPageUrl } from '@/appPages/core';
-import { useAppPages } from '@/appPages/useAppPages';
+import { useAppPages, useAppPagesAvailable } from '@/appPages/useAppPages';
 
 const KINDS: { kind: ItemKind; label: string; icon: typeof Hash; route: string }[] = [
   { kind: 'channel', label: 'Channels', icon: Hash, route: 'chat' },
@@ -57,6 +57,8 @@ export function FolderPage() {
     docs: useCan('docs', 'edit', projectId),
     boards: useCan('boards', 'edit', projectId),
   };
+  const { newAppPage } = useShellActions();
+  const appPagesHere = useAppPagesAvailable(can.docs ? w.workspace._id : undefined);
   const base = `/w/${w.workspace._id}/p/${projectId}`;
   if (!folder) {
     return (
@@ -130,6 +132,9 @@ export function FolderPage() {
               {can.issues && <DropdownMenuItem onClick={() => setMaking('issue')}><CircleDot /> Issue</DropdownMenuItem>}
               {can.docs && <DropdownMenuItem onClick={() => void newThing('doc')}><FileText /> Page</DropdownMenuItem>}
               {can.docs && <DropdownMenuItem onClick={() => void newThing('database')}><Database /> Database</DropdownMenuItem>}
+              {can.docs && appPagesHere && (
+                <DropdownMenuItem onClick={() => newAppPage({ projectId, folderId })}><AppWindow /> App page…</DropdownMenuItem>
+              )}
               {can.boards && <DropdownMenuItem onClick={() => void newThing('board')}><Waypoints /> Board</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>

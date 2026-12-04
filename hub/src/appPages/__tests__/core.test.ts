@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'vitest';
 import { ConvexError } from 'convex/values';
+import { checkUiPageSpec } from '@/components/intelligent-ui';
 import {
+  agentPrompt,
   appPageUrl,
   databaseIdsOf,
+  databasePageSpec,
+  errorCode,
   isGoneError,
   isMissingFunction,
   knowledgePages,
@@ -124,5 +128,63 @@ describe('a live database feed', () => {
     expect(isGoneError(new ConvexError({ code: 'forbidden', message: 'No access' }))).toBe(true);
     expect(isGoneError(new ConvexError({ code: 'internal', message: 'Busy' }))).toBe(false);
     expect(isGoneError(new Error('No such database'))).toBe(false);
+  });
+});
+
+describe('a page made from a database', () => {
+  test('counts its rows and lists them in a table, bound by ids, and passes the checks any page does', () => {
+    const spec = databasePageSpec({
+      _id: 'db1',
+      name: '  Deals  ',
+      properties: [
+        { id: 'title', type: 'title' },
+        { id: 'stage', type: 'select' },
+        { id: '-odd', type: 'text' },
+        ...Array.from({ length: 10 }, (_, i) => ({ id: `p${i}`, type: 'number' })),
+      ],
+    });
+    expect(checkUiPageSpec(spec).ok).toBe(true);
+    expect(spec.title).toBe('Deals');
+    const [kpis, table] = (spec.root as { children: { type: string; children?: unknown[] }[] }).children;
+    expect(kpis.children).toEqual([
+      { type: 'kpi_card', id: 'rows', title: 'Rows', databaseId: 'db1', aggregation: 'count', format: 'number' },
+    ]);
+    expect(table).toMatchObject({ type: 'data_table', databaseId: 'db1', title: 'Deals' });
+    // A property id the spec cannot name is left out, and the table keeps to its first eight columns.
+    expect((table as unknown as { propertyIds: string[] }).propertyIds).toEqual([
+      'title',
+      'stage',
+      'p0',
+      'p1',
+      'p2',
+      'p3',
+      'p4',
+      'p5',
+    ]);
+    expect(databaseIdsOf(spec)).toEqual(['db1']);
+  });
+
+  test('a database with no name still makes a page with a title', () => {
+    const spec = databasePageSpec({ _id: 'db1', name: ' ', properties: [{ id: 'title' }] });
+    expect(spec.title).toBe('Untitled database');
+    expect(checkUiPageSpec(spec).ok).toBe(true);
+  });
+});
+
+describe('the words for an agent', () => {
+  test('name the place and the tools that make and change a page', () => {
+    const prompt = agentPrompt('Website relaunch');
+    expect(prompt).toContain('Website relaunch');
+    expect(prompt).toContain('ui_page_create');
+    expect(prompt).toContain('ui_page_update');
+    expect(prompt).not.toMatch(/\u2014/);
+  });
+});
+
+describe('a refusal', () => {
+  test('says its code, and only a refusal has one', () => {
+    expect(errorCode(new ConvexError({ code: 'conflict', message: 'Taken' }))).toBe('conflict');
+    expect(errorCode(new Error('conflict'))).toBeUndefined();
+    expect(errorCode(new ConvexError('plain'))).toBeUndefined();
   });
 });

@@ -2,9 +2,12 @@ import { useEffect, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { api } from '../../convex/_generated/api';
+import { appPagePlaces } from '@/appPages/places';
+import { useAppPagesAvailable } from '@/appPages/useAppPages';
+import { searchHref, type SearchHit } from './searchHref';
 import { useTheme } from '@/lib/theme';
 import { modifierShortcut } from '@/lib/keys';
-import { Bot, CircleDot, FileText, Folder, Hash, History, Inbox, KeyRound, MessageSquare, Moon, Plus, Settings, Sun, Table2, UserPlus, Waypoints } from 'lucide-react';
+import { AppWindow, Bot, CircleDot, FileText, Folder, Hash, History, Inbox, KeyRound, MessageSquare, Moon, Plus, Settings, Sun, Table2, UserPlus, Waypoints } from 'lucide-react';
 import {
   Command,
   CommandDialog,
@@ -27,11 +30,13 @@ export function CommandMenu({
   onOpenChange,
   onNewProject,
   onInvite,
+  onNewAppPage,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   onNewProject: () => void;
   onInvite: () => void;
+  onNewAppPage: () => void;
 }) {
   const w = useWorkspace();
   const navigate = useNavigate();
@@ -49,19 +54,12 @@ export function CommandMenu({
     if (!open) setQ('');
   }, [open]);
   const found = useQuery(api.search.all, debounced.trim().length >= 2 ? { workspaceId: w.workspace._id, q: debounced } : 'skip');
-  const hits = found ?? [];
+  const hits = (found ?? []) as SearchHit[];
+  // Offered where the sidebar's Knowledge offers it: on a backend with App Pages, to whoever can make one somewhere.
+  const appPages = useAppPagesAvailable(open ? w.workspace._id : undefined) && appPagePlaces(w).length > 0;
   const searching = q.trim().length >= 2 && (debounced !== q || found === undefined);
-  const ICON = { issue: CircleDot, doc: FileText, board: Waypoints, message: MessageSquare, folder: Folder, row: Table2 } as const;
-  const hrefOf = (h: (typeof hits)[number]) => {
-    if (h.url) return h.url;
-    // A workspace-level doc, board or message has no project: its routes sit directly under the workspace.
-    const scope = h.projectId ? `${base}/p/${h.projectId}` : base;
-    if (h.kind === 'issue') return `${scope}/issues/${h.id}`;
-    if (h.kind === 'doc') return `${scope}/docs/${h.id}`;
-    if (h.kind === 'board') return `${scope}/boards/${h.id}`;
-    if (h.kind === 'folder') return `${scope}/f/${h.id}`;
-    return `${scope}/chat/${h.channelId}?m=${h.threadId}`;
-  };
+  const ICON = { issue: CircleDot, doc: FileText, board: Waypoints, message: MessageSquare, folder: Folder, row: Table2, app: AppWindow } as const;
+  const hrefOf = (h: SearchHit) => searchHref(base, h);
   const run = (fn: () => unknown) => () => {
     onOpenChange(false);
     fn();
@@ -129,6 +127,9 @@ export function CommandMenu({
           <CommandGroup heading="Commands">
             {w.me.role !== 'guest' && (
               <CommandItem onSelect={run(onNewProject)}><Plus /> New project</CommandItem>
+            )}
+            {appPages && (
+              <CommandItem value="new app page dashboard" onSelect={run(onNewAppPage)}><AppWindow /> New app page</CommandItem>
             )}
             {isAdmin(w) && <CommandItem onSelect={run(onInvite)}><UserPlus /> Invite people or agents</CommandItem>}
             <CommandItem onSelect={run(() => navigate('/join'))}><KeyRound /> Enter a room code</CommandItem>

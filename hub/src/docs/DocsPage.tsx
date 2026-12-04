@@ -30,7 +30,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { useCan, useWorkspace, type WorkspaceData } from '@/shell/workspace';
+import { useCan, useShellActions, useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { FolderChip, FolderLock, FolderPicker } from '@/folders/FolderUI';
@@ -39,8 +39,9 @@ import { KnowledgeCollections } from './KnowledgeCollections';
 import { plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar } from '@/components/ItemsBar';
-import { appPageUrl, knowledgePages, type AppPageSummary } from '@/appPages/core';
-import { useAppPages } from '@/appPages/useAppPages';
+import { appPageUrl, knowledgePages, searchAppPages, type AppPageSummary } from '@/appPages/core';
+import { useAppPages, useAppPagesAvailable } from '@/appPages/useAppPages';
+import { useOptionalQuery } from '@/appPages/useOptionalQuery';
 
 export type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
 type Status = NonNullable<Doc<'docs'>['status']>;
@@ -71,6 +72,8 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
   const createDatabase = useMutation(api.databases.create);
   const importDocument = useAction(api.knowledge.importDocument);
   const navigate = useNavigate();
+  const { newAppPage } = useShellActions();
+  const appPagesHere = useAppPagesAvailable(canEdit ? w.workspace._id : undefined);
   const tree = useFolders(projectId);
   // Search hits can sit in any project, so their folder paths come from every folder the viewer sees.
   const everyFolder = useMemo(() => folderTree(w.folders), [w.folders]);
@@ -150,6 +153,18 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
                     From a Google Sheet
                   </DropdownMenuItem>
                 </DropdownMenuGroup>
+                {appPagesHere && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuGroup>
+                      <DropdownMenuLabel>App page</DropdownMenuLabel>
+                      <DropdownMenuItem onClick={() => newAppPage(projectId ? { projectId } : {})}>
+                        <AppWindow />
+                        New app page…
+                      </DropdownMenuItem>
+                    </DropdownMenuGroup>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </>
@@ -410,12 +425,42 @@ function SearchResults({
     ...(projectId ? { projectId } : { workspace: true }),
     paginationOpts: { numItems: 40, cursor },
   }) as KnowledgePage<KnowledgeHit> | undefined;
+  // App Pages are the core's own: found by title, shown above the first page of results, and nowhere on a
+  // backend without them.
+  const apps = useOptionalQuery(
+    searchAppPages,
+    cursor === null ? { workspaceId, q, ...(projectId ? { projectId } : {}) } : 'skip',
+  );
+  const appHits = apps.status === 'ok' ? apps.value : [];
   return (
     <>
+      {appHits.length > 0 && (
+        <Card variant="list" render={<ul />} className="mb-3" aria-label="App pages">
+          {appHits.map((hit) => (
+            <li key={`app:${hit._id}`}>
+              <Link
+                to={appPageUrl(hit)}
+                className="block px-4 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                  <AppWindow className="size-3" aria-hidden />
+                  App page
+                </span>
+                <span className="block break-words text-base font-medium">{hit.title}</span>
+                <PlaceLine
+                  projectName={projects.find((p) => p.project._id === hit.projectId)?.project.name}
+                  folders={folders}
+                  folderId={hit.folderId}
+                />
+              </Link>
+            </li>
+          ))}
+        </Card>
+      )}
       <div aria-live="polite" aria-busy={!page}>
         {!page ? (
           <p className="text-base text-muted-foreground">Searching…</p>
-        ) : !page.page.length ? (
+        ) : !page.page.length && appHits.length ? null : !page.page.length ? (
           <Empty title={page.isDone && !previous.length ? 'No results' : 'No results on this page'}>
             {page.isDone
               ? projectId

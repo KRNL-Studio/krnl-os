@@ -9,7 +9,7 @@ import {
   SuggestionMenuController,
 } from '@blocknote/react';
 import { addRowAfter, addColumnAfter, deleteRow, deleteColumn } from '@tiptap/pm/tables';
-import { Database, LayoutGrid, Link2, Plus, Redo2, Undo2 } from 'lucide-react';
+import { AppWindow, Database, LayoutGrid, Link2, Plus, Redo2, Undo2 } from 'lucide-react';
 import { useTheme } from '@/lib/theme';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Button } from '@/components/ui/button';
@@ -23,13 +23,15 @@ import { filterSuggestionItems } from '@blocknote/core';
 import { errorText } from '@/lib/errors';
 import type { Id } from '../../convex/_generated/dataModel';
 import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type DocumentEditor } from './databaseBlock';
+import { insertAppPageBlock } from './appPageBlock';
 import { documentToolbarItems } from './documentToolbar';
+import { useAppPagesAvailable } from '@/appPages/useAppPages';
 import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
 import './editor.css';
 
 type Editor = DocumentEditor;
 
-const SLASH_GROUPS = ['Text', 'Headings', 'Lists', 'Media', 'Database', 'Board', 'Callout', 'Code'] as const;
+const SLASH_GROUPS = ['Text', 'Headings', 'Lists', 'Media', 'Database', 'Board', 'Apps', 'Callout', 'Code'] as const;
 type SlashGroup = (typeof SLASH_GROUPS)[number];
 /** BlockNote's own slash items, by key: the group each one sits in, and any wording changes. */
 const SLASH_DEFAULTS: Record<string, { group: SlashGroup; title?: string; subtext?: string; aliases?: string[] }> = {
@@ -57,8 +59,9 @@ const SLASH_DEFAULTS: Record<string, { group: SlashGroup; title?: string; subtex
   code_block: { group: 'Code', title: 'Code block', subtext: 'Code with syntax highlighting' },
 };
 
-/** The slash menu: BlockNote's blocks grouped for a page, plus the database entries. */
-function documentSlashItems(editor: DocumentEditor, createDatabase: () => void) {
+/** The slash menu: BlockNote's blocks grouped for a page, plus the database entries, and App Pages where the
+ *  backend has them. */
+function documentSlashItems(editor: DocumentEditor, createDatabase: () => void, appPages = false) {
   const defaults = getDefaultReactSlashMenuItems(editor).flatMap((item) => {
     const meta = SLASH_DEFAULTS[(item as { key?: string }).key ?? ''];
     if (!meta) return [];
@@ -100,6 +103,19 @@ function documentSlashItems(editor: DocumentEditor, createDatabase: () => void) 
       icon: <LayoutGrid size={18} />,
       onItemClick: () => insertDatabaseBlock(editor),
     },
+    ...(appPages
+      ? [
+          {
+            key: 'app_page',
+            title: 'App page',
+            subtext: 'A live app page or widget, shown in this page',
+            group: 'Apps' as SlashGroup,
+            aliases: ['app', 'dashboard', 'widget', 'embed', 'intelligent'],
+            icon: <AppWindow size={18} />,
+            onItemClick: () => insertAppPageBlock(editor),
+          },
+        ]
+      : []),
   ];
   return [...defaults, ...custom].sort((a, b) => SLASH_GROUPS.indexOf(a.group) - SLASH_GROUPS.indexOf(b.group));
 }
@@ -129,6 +145,7 @@ export function BlockNoteRender({
   const convex = useConvex();
   const context = useContext(DatabaseBlockContext);
   const mentionables = useDocMentionables(context?.docId, editable);
+  const appPages = useAppPagesAvailable(editable ? context?.workspaceId : undefined);
   // On a phone a menu keeps clear of the screen's edges and the keyboard.
   const menuOnPhone = mobile
     ? {
@@ -388,7 +405,9 @@ export function BlockNoteRender({
         />
         <SuggestionMenuController
           triggerCharacter="/"
-          getItems={async (query) => filterSuggestionItems(documentSlashItems(instance, createDatabase), query)}
+          getItems={async (query) =>
+            filterSuggestionItems(documentSlashItems(instance, createDatabase, appPages), query)
+          }
           floatingUIOptions={menuOnPhone}
         />
         {editable && (

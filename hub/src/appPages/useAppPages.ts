@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { knowledgePages, listAppPages, type AppPageSummary } from './core';
+import { knowledgePages, listAppPages, listTemplates, type AppPageSummary } from './core';
 import { useOptionalQuery } from './useOptionalQuery';
 
 const NONE: AppPageSummary[] = [];
@@ -18,4 +18,12 @@ export function useAppPages(
   const folderId = where.folderId;
   const listed = result.status === 'ok' ? result.value : undefined;
   return useMemo(() => (listed ? knowledgePages(listed, { folderId }) : NONE), [listed, folderId]);
+}
+
+/**
+ * Whether this backend has App Pages: the core does, the legacy hosted backend does not. False while it is
+ * being asked, so nothing that makes an App Page shows before it can work.
+ */
+export function useAppPagesAvailable(workspaceId: string | undefined): boolean {
+  return useOptionalQuery(listTemplates, workspaceId ? { workspaceId } : 'skip').status === 'ok';
 }

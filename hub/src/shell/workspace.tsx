@@ -32,10 +32,16 @@ export function useCan(feature: Feature, need: Level, projectId?: string) {
 
 export const isAdmin = (w: WorkspaceData) => w.me.role === 'owner' || w.me.role === 'admin';
 
-/** Things any page can ask the shell for: the palette and the two dialogs. */
-export const ShellActions = createContext<{ openPalette: () => void; newProject: () => void; invite: () => void }>({
+/** Things any page can ask the shell for: the palette and its dialogs. A new App Page goes where it is asked to. */
+export const ShellActions = createContext<{
+  openPalette: () => void;
+  newProject: () => void;
+  invite: () => void;
+  newAppPage: (place?: { projectId?: string; folderId?: string }) => void;
+}>({
   openPalette: () => {},
   newProject: () => {},
   invite: () => {},
+  newAppPage: () => {},
 });
 export const useShellActions = () => useContext(ShellActions);

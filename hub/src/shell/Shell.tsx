@@ -26,6 +26,7 @@ import {
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { PresenceProvider } from './presence';
+import { NewAppPageDialog, type AppPagePlace } from '@/appPages/NewAppPageDialog';
 import {
   Sidebar,
   SidebarContent,
@@ -125,6 +126,10 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newProject, setNewProject] = useState(false);
   const [invite, setInvite] = useState(false);
+  const [appPage, setAppPage] = useState<AppPagePlace | null>(null);
+  const { pathname } = useLocation();
+  // The palette makes a page in the project being looked at, as Knowledge's own button does.
+  const here = /\/p\/([^/]+)/.exec(pathname)?.[1];
   useEffect(() => listenForDesktopMenu(
     () => { void navigate(`/w/${workspaceId}/settings`); },
     () => { if (!modalOpen()) setPaletteOpen(true); },
@@ -144,6 +149,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
       openPalette: () => setPaletteOpen(true),
       newProject: () => setNewProject(true),
       invite: () => setInvite(true),
+      newAppPage: (place: AppPagePlace = {}) => setAppPage(place),
     }),
     [],
   );
@@ -172,8 +178,10 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
           onOpenChange={setPaletteOpen}
           onNewProject={() => setNewProject(true)}
           onInvite={() => setInvite(true)}
+          onNewAppPage={() => setAppPage(here ? { projectId: here } : {})}
         />
         <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
+        <NewAppPageDialog open={!!appPage} onOpenChange={(o) => !o && setAppPage(null)} place={appPage ?? {}} />
         <InviteDialog open={invite} onOpenChange={setInvite} />
         <Suspense fallback={null}>
           <KnowledgeWebMcp key={data.workspace._id} />
