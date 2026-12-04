@@ -1,8 +1,9 @@
 name: Repo policy
 
 # Checks that cover the whole repository, on every pull request: whichever files it changes, no
-# workflow may reach a paid runner, and every path must check out on a Mac and on Windows. Hub CI
-# runs only for the paths it builds and tests, so these live here.
+# workflow may reach a runner outside the cost policy (.github/ci/check-runner-cost.py), and every
+# path must check out on a Mac and on Windows. Hub CI runs only for the paths it builds and tests,
+# so these live here.
 on:
   pull_request:
 
@@ -15,11 +16,18 @@ concurrency:
 
 jobs:
   policy:
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The policy scripts read workflows with PyYAML. The guests and Boat's image have it.
+      - name: Check for PyYAML
+        run: python3 -c 'import yaml' 2> /dev/null || (sudo apt-get update -q && sudo apt-get install -y -q python3-yaml)
+      # The checks below run Node. A Boat VM's own Node is behind nvm, which a step's shell does not load.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Enforce the CI runner cost policy
         run: |
           python3 -B -m unittest discover -s .github/ci -p test_runner_cost.py
