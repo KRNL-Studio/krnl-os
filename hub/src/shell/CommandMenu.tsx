@@ -319,6 +319,15 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const found = useQuery(api.search.all, searchable ? { workspaceId: w.workspace._id, q: debounced } : 'skip');
   const hits = (found ?? []).filter((h) => !scope || h.projectId === scope.project._id);
   const searching = page === 'root' && q.trim().length >= 2 && (debounced !== q || found === undefined);
+  // Records arrive after cmdk has picked its first row from what was there. When they come, the first record is
+  // the current row, so Enter opens what the search found rather than a page that also matched.
+  const [selected, setSelected] = useState('');
+  const [seen, setSeen] = useState(found);
+  if (seen !== found) {
+    setSeen(found);
+    const first = KINDS.map(({ kind }) => hits.find((h) => h.kind === kind)).find(Boolean);
+    if (first) setSelected(`${first.kind}:${first.id}`);
+  }
 
   const hrefOf = (h: (typeof hits)[number]) => {
     if (h.url) return h.url;
@@ -593,6 +602,8 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
     <Command
       size="lg"
       loop
+      value={selected}
+      onValueChange={setSelected}
       onKeyDownCapture={(e) => {
         // Own the menu's close shortcut before cmdk treats Ctrl+K as list navigation.
         const handled = e.defaultPrevented;
