@@ -145,6 +145,8 @@ mod tests {
             "https://user:secret@example.com/",
             // The core's origin with a name in it is not the core, and must not reach the browser either.
             "http://me@127.0.0.1:8123/",
+            // The core without its slash is still the core: it never goes to the browser.
+            "http://127.0.0.1:8123?next=1",
             "http://127.0.0.1:81234/",
             "not a url",
             "",
