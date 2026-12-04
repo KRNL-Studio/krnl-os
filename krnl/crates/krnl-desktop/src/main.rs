@@ -405,10 +405,15 @@ fn main() -> Result<()> {
             remote_homes::remote_home_socket_close,
             save_file::save_core_file,
         ])
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                remote_homes::page_gone(window.app_handle(), window.label());
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Destroyed => remote_homes::page_gone(window.app_handle(), window.label()),
+            // The GitHub poller pauses while the app is in the background for long.
+            tauri::WindowEvent::Focused(focused) => {
+                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
+                    app.github_window_focus(*focused);
+                }
             }
+            _ => {}
         })
         .setup(move |tauri_app| {
             // Never an error back to Tauri: it would panic, and the app would vanish without a word.
