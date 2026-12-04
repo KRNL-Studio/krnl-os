@@ -482,20 +482,17 @@
   --grain-opacity: 0.06;
 }
 
-/* BlockNote's own shadcn Button (the file panel's Embed) fills with ink and sets white on it, unreadable in dark mode. */
-.bn-button.bg-primary { color: var(--background); }
-/* BlockNote's own shadcn parts (the slash and @ menus, the formatting toolbar, and the menus, selects and popovers it
-   opens) come with Tailwind's stock shadows, a ring and sometimes a border too. What floats stands on the popover
-   ground with the one float shadow, whose hairline is its only edge; the controls inside have no shadow. Isolated, a
-   scrolled menu keeps its items inside its rounded edge: in Safari they showed through past the top. */
-.bn-shadcn .shadow-md, .bn-shadcn .shadow-lg,
+/* The menus, selects and popovers BlockNote opens through the app's own parts come with Tailwind's stock shadows, a
+   ring and sometimes a border too. What floats stands on the popover ground with the one float shadow, whose hairline
+   is its only edge; the controls inside have no shadow. Isolated, a scrolled menu keeps its items inside its rounded
+   edge: in Safari they showed through past the top. BlockNote's own parts are styled in docs/blocknote.css. */
 [data-slot$='content'].shadow-md, [data-slot$='content'].shadow-lg {
   background-color: var(--popover);
   border-color: transparent;
   box-shadow: var(--elev-float);
   isolation: isolate;
 }
-.bn-shadcn .shadow-xs, .bn-shadcn .shadow-sm, [data-slot$='content'] .shadow-xs { box-shadow: none; }
+[data-slot$='content'] .shadow-xs { box-shadow: none; }
 
 @layer base {
   * {
@@ -565,27 +562,7 @@
 .prose-chat th, .prose-chat td { border: 1px solid var(--border); padding: 0.25rem 0.5rem; }
 .prose-chat input[type='checkbox'] { margin-right: 0.35rem; vertical-align: middle; }
 
-/* The doc editor sits on the page, not in a box. */
-.bn-container .bn-editor { background: transparent; }
-/* A page's typeface (Default, Sans or Serif): the title, body and headings follow it. */
-[data-doc-font] { --doc-font: var(--font-sans); --doc-heading-font: var(--font-display); --doc-heading-tracking: -0.02em; }
-[data-doc-font='sans'] { --doc-heading-font: var(--font-sans); --doc-heading-tracking: -0.025em; }
-[data-doc-font='serif'] {
-  --doc-font: 'Source Serif 4 Variable', Charter, Georgia, 'Times New Roman', serif;
-  --doc-heading-font: 'Source Serif 4 Variable', Charter, Georgia, serif;
-  --doc-heading-tracking: -0.01em;
-}
-.bn-container .bn-editor.bn-default-styles,
-.bn-container .bn-editor { font-family: var(--doc-font, var(--font-sans)); }
-.bn-container [data-content-type='heading'] {
-  font-family: var(--doc-heading-font, var(--font-display));
-  letter-spacing: var(--doc-heading-tracking, -0.02em);
-  line-height: 1.2;
-}
-[data-doc-font='serif'] .bn-container .bn-editor { font-size: var(--text-lg); }
-.bn-container { --bn-colors-editor-background: transparent; }
-/* BlockNote leaves 54px for its drag handle; on a phone there is none, so give the room to the text. */
-@media (max-width: 639px) { .bn-container .bn-editor { padding-inline: 12px; } }
+/* The doc editor (BlockNote) is styled in docs/blocknote.css and docs/editor.css. */
 
 /* The work panel: full screen on a phone, one inset panel with a hairline beside the sidebar
    from md up. Pages size themselves to it with --shell-h. */

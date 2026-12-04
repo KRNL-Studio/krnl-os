@@ -1,12 +1,13 @@
 /*
- * The page body. One reading measure (the page column, 720px), prose at 17/26, and every
- * colour from the tokens in index.css, so links, code, quotes and tables follow light and dark.
- * The page title is the largest type on the page; in-body headings step down from it.
+ * The page body (docs/design/kernel-ui-spec.md 7, Doc page). One reading measure (the page column, 720px), prose at
+ * type-doc 15/24 (17/26 on a serif page), and every colour from the tokens in index.css, so links, code, quotes and
+ * tables follow light and dark. The page title (28/600) is the largest type on the page; headings step down from it
+ * at 20, 17 and 15, all 600. BlockNote's own chrome (menus, toolbars, its container) is in blocknote.css.
  */
 .document-editor {
   --doc-measure: 720px;
-  --doc-text: var(--ink-800);
-  --doc-muted: var(--ink-600);
+  --doc-text: var(--foreground);
+  --doc-muted: var(--muted-foreground);
   --doc-rule: var(--border);
 }
 
@@ -15,11 +16,15 @@
   color: var(--doc-text);
 }
 
-/* Prose: 17/26. BlockNote's own paragraph padding stays; the rhythm comes from the blocks. */
+/* Prose: type-doc, 15/24. BlockNote's own paragraph padding stays; the rhythm comes from the blocks. */
 .document-editor .bn-editor {
+  font-size: var(--text-md);
+  line-height: 1.5rem;
+  color: var(--doc-text);
+}
+[data-doc-font='serif'] .document-editor .bn-editor {
   font-size: var(--text-lg);
   line-height: 1.625rem;
-  color: var(--doc-text);
 }
 .document-editor .bn-block-content {
   line-height: inherit;
@@ -31,40 +36,34 @@
   font-size: inherit;
 }
 
-/* Headings step down the type scale: H1 28px (the page title's size), H2 20px, H3 17px (the prose's size, in bold).
+/* Headings: H1 20, H2 17, H3 15, all 600, under the 28 px title. Levels 4 to 6 keep the prose's size.
    BlockNote leaves data-level off a level 1 heading, so that one is matched by its missing level. */
 .document-editor .bn-container [data-content-type='heading'] {
-  font-family: var(--doc-heading-font, var(--font-display));
-  letter-spacing: var(--doc-heading-tracking, -0.02em);
-  line-height: 1.2;
+  font-family: var(--doc-heading-font, var(--font-sans));
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
   color: var(--foreground);
 }
 .document-editor [data-content-type='heading']:not([data-level]),
 .document-editor [data-content-type='heading'][data-level='1'] {
-  --level: var(--text-2xl);
-  font-weight: 700;
-  padding-top: 1.75rem;
+  --level: var(--text-xl);
+  padding-top: 1.5rem;
   padding-bottom: 0.25rem;
 }
 .document-editor [data-content-type='heading'][data-level='2'] {
-  --level: var(--text-xl);
-  font-weight: 650;
-  padding-top: 1.5rem;
+  --level: var(--text-lg);
+  padding-top: 1.25rem;
   padding-bottom: 0.125rem;
 }
 .document-editor [data-content-type='heading'][data-level='3'] {
-  --level: var(--text-lg);
-  font-weight: 600;
-  font-family: var(--font-sans);
-  letter-spacing: -0.01em;
+  --level: var(--text-md);
   padding-top: 1rem;
 }
 .document-editor [data-content-type='heading'][data-level='4'],
 .document-editor [data-content-type='heading'][data-level='5'],
 .document-editor [data-content-type='heading'][data-level='6'] {
   --level: 1em;
-  font-weight: 600;
-  font-family: var(--font-sans);
   letter-spacing: 0;
   padding-top: 0.75rem;
 }
@@ -77,7 +76,7 @@
   text-decoration-color: color-mix(in oklch, var(--primary) 38%, transparent);
   text-decoration-thickness: 1px;
   text-underline-offset: 0.2em;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
 }
 .document-editor .bn-container a:hover,
 .document-editor .bn-editor a:hover {
@@ -93,15 +92,15 @@
   font-family: var(--font-mono);
   font-size: 0.875em;
   background: var(--muted);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 0.1em 0.35em;
 }
 
 /* Code blocks: a quiet tinted panel with the mono face, not BlockNote's dark slab. */
 .document-editor .bn-block-content[data-content-type='codeBlock'] {
-  background: var(--ink-50);
-  color: var(--ink-800);
-  border-radius: 10px;
+  background: var(--muted);
+  color: var(--doc-text);
+  border-radius: var(--radius-lg);
   box-shadow: inset 0 0 0 1px var(--doc-rule);
   margin-block: 0.25rem;
 }
@@ -112,7 +111,7 @@
   padding: 14px 16px;
 }
 .document-editor .bn-block-content[data-content-type='codeBlock'] > div > select {
-  color: var(--ink-600);
+  color: var(--doc-muted);
 }
 
 /* Callouts (BlockNote's quote block) are tinted notes, not a grey rule beside the text. */
@@ -120,7 +119,7 @@
   color: var(--accent-foreground);
   background: var(--accent);
   border-left: 0;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--primary) 16%, transparent);
   margin: 0.25rem 0;
   padding: 0.875rem 1rem;
@@ -172,7 +171,8 @@
   overflow-y: hidden;
   overscroll-behavior-x: contain;
   scrollbar-width: thin;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--doc-rule);
 }
 .document-editor [data-content-type='table'] table {
   width: max-content;
@@ -182,7 +182,13 @@
 /* A block's drag handle and placeholder use the muted ink. */
 .document-editor .bn-container [data-placeholder]::before,
 .document-editor .bn-container .bn-inline-content[data-placeholder]::before {
-  color: var(--ink-400);
+  color: var(--faint-foreground);
+}
+
+/* Images: radius 8 with a 1px border, like tables. */
+.document-editor [data-content-type='image'] img {
+  border-radius: var(--radius-lg);
+  box-shadow: 0 0 0 1px var(--doc-rule);
 }
 
 /* Scrolled-to headings clear the sticky page header. */

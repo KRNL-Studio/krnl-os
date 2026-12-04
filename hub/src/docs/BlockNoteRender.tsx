@@ -25,6 +25,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type DocumentEditor } from './databaseBlock';
 import { documentToolbarItems } from './documentToolbar';
 import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
+import './blocknote.css';
 import './editor.css';
 import { Hint } from '@/components/Hint';
 

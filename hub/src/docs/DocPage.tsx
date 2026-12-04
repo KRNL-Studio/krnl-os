@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import { useNavigate, useParams, useSearchParams } from 'react-router';
 import {
   Archive,
   Copy,
@@ -17,15 +17,21 @@ import {
 import { formatDistanceToNowStrict } from 'date-fns';
 import { toast } from 'sonner';
 import '@blocknote/shadcn/style.css';
+import './blocknote.css';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DocumentDetails } from '@/knowledge/DocumentDetails';
 import { downloadFile } from '@/knowledge/templates';
+import { fullTime } from '@/knowledge/time';
+import { documentUrl } from '@/knowledge/document';
 
 import { Button } from '@/components/ui/button';
+import { Empty } from '@/components/ui/empty';
+import { PageSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { TitleField } from '@/components/TitleField';
 import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { mayDeleteForever } from '@/lib/deleteForever';
+import { looksLikeId } from '@/lib/ids';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -37,30 +43,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { PageHeader } from '@/shell/PageHeader';
+import { NotFound } from '@/shell/NotFound';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { errorText } from '@/lib/errors';
 import type { Crumb } from '@/components/ui/breadcrumb';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import {
-  AlertDialog,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { DocProperties, type DocOwner } from './DocProperties';
 import { acknowledgeTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
@@ -97,7 +88,9 @@ function DocumentPage() {
   const { projectId, docId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId);
-  const data = useQuery(api.docs.get, { docId: docId as Id<'docs'> });
+  // A link with an id of the wrong shape is Not found at once, with no call (spec 3.18).
+  const wellFormed = looksLikeId(docId);
+  const data = useQuery(api.docs.get, wellFormed ? { docId: docId as Id<'docs'> } : 'skip');
   const backend = useConvex();
   // The editor asks for the page's content only once its code has loaded; ask now, in parallel.
   useEffect(() => {
@@ -119,9 +112,6 @@ function DocumentPage() {
   const [busy, setBusy] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [jsonOpen, setJsonOpen] = useState(false);
-  const [archiveOpen, setArchiveOpen] = useState(false);
-  const [archiveError, setArchiveError] = useState('');
   const [editorGeneration, setEditorGeneration] = useState(0);
   const [outline, setOutline] = useState<OutlineItem[]>([]);
   const [panelOpen, setPanelOpen] = useState(readPanel);
@@ -234,19 +224,10 @@ function DocumentPage() {
     );
   }, [params, setParams, loaded]);
 
-  if (data === undefined) return <PageHeader title="Loading…" />;
-  if (data === null)
-    return (
-      <>
-        <PageHeader title="Not found" />
-        <Empty
-          title="Document unavailable"
-          action={{ label: 'Back to docs', render: <Link to={back} /> }}
-        >
-          It may have been removed, or you may not have access.
-        </Empty>
-      </>
-    );
+  const knowledge: Crumb[] = [homeCrumb(w, entry?.project._id), { label: 'Knowledge', to: back }];
+  if (!wellFormed || data === null)
+    return <NotFound kind="record" noun="page" parent={knowledge} back={{ label: 'Go to Knowledge', href: back }} />;
+  if (data === undefined) return <DocLoading trail={knowledge} />;
 
   const { doc, canEdit } = data;
   if (doc.archived) {
@@ -254,34 +235,40 @@ function DocumentPage() {
       setBusy(true);
       try {
         await update({ docId: doc._id, archived: false });
-        toast.success('Document restored');
+        toast.success('Page restored');
       } catch (error) {
         toast.error(errorText(error));
       } finally {
         setBusy(false);
       }
     };
+    const deletable = canEdit && !doc.databaseRowId && !doc.databaseTemplateId && mayDeleteForever(w, doc.createdBy);
     return (
       <>
-        <PageHeader title={doc.title} />
-        <Empty
-          title="This doc is archived"
-          action={[
-            canEdit && {
-              label: 'Restore document',
-              main: true,
-              disabled: busy,
-              onClick: () => void restore(),
-            },
-            canEdit &&
-              !doc.databaseRowId &&
-              !doc.databaseTemplateId &&
-              mayDeleteForever(w, doc.createdBy) && { label: <><Trash2 /> Delete forever</>, className: 'text-destructive', onClick: () => setDeleteOpen(true) },
-            { label: 'Back to docs', render: <Link to={back} /> },
-          ]}
-        >
-          It is out of the list, and nobody can edit it until it is restored.
-        </Empty>
+        <PageHeader trail={[...knowledge, { label: normalizeTitle(doc.title) }]}>
+          {deletable && (
+            <DropdownMenu>
+              <Hint label="Page actions">
+                <DropdownMenuTrigger
+                  render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
+                >
+                  <MoreHorizontal />
+                </DropdownMenuTrigger>
+              </Hint>
+              <DropdownMenuContent align="end" width="sm">
+                <DropdownMenuItem variant="destructive" onClick={() => setDeleteOpen(true)}>
+                  <Trash2 /> Delete forever
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </PageHeader>
+        <div className="relative flex-1">
+          <Empty
+            line="This page is archived"
+            action={canEdit ? { label: 'Restore', onClick: () => void restore() } : { label: 'Go to Knowledge', href: back }}
+          />
+        </div>
         <DeleteForeverDialog
           target={{ kind: 'doc', id: doc._id }}
           open={deleteOpen}
@@ -312,17 +299,40 @@ function DocumentPage() {
       setBusy(false);
     }
   };
-  // Archiving waits for the editor to acknowledge every local edit, so none is lost with the page.
+  const exportJson = async () => {
+    setBusy(true);
+    try {
+      const exported = await exportPage({ docId: doc._id });
+      downloadFile(doc.title, JSON.stringify(exported, null, 2), 'json');
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // Archiving waits for the editor to acknowledge every local edit, so none is lost with the page. It asks nothing
+  // first: the toast offers Undo for 8 seconds (spec 3.9), and restoring brings its subpages back too.
   const archive = async () => {
     setBusy(true);
-    setArchiveError('');
     try {
       await editorHandle.current?.flush();
       await update({ docId: doc._id, archived: true });
-      toast.success('Page archived');
+      const id = doc._id;
+      const url = documentUrl(doc);
+      toast.success('Page archived', {
+        duration: 8000,
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            update({ docId: id, archived: false })
+              .then(() => navigate(url))
+              .catch((e: unknown) => toast.error(errorText(e)));
+          },
+        },
+      });
       navigate(back);
     } catch (error) {
-      setArchiveError(errorText(error));
+      toast.error(errorText(error));
     } finally {
       setBusy(false);
     }
@@ -372,12 +382,12 @@ function DocumentPage() {
   };
   const owner = whoIs(doc.createdBy);
   const editorName = whoIs(doc.updatedBy)?.name;
-  // The title is the heading below the crumb, so the trail stops at the folder. On a phone the
-  // trail shows only the folder, with a back arrow to Knowledge.
+  // The trail's last crumb is the page's name (spec 3.3); the big title below is where it is edited.
   const trail: Crumb[] = [
-    homeCrumb(w, entry?.project._id),
-    { label: 'Knowledge', to: back },
-    ...(folder ? [{ label: folder.name, to: back }] : []),
+    ...knowledge,
+    ...(folder ? [{ label: folder.name, to: `/w/${w.workspace._id}/p/${folder.projectId}/f/${folder._id}` }] : []),
+    ...(parent?.doc ? [{ label: normalizeTitle(parent.doc.title), to: documentUrl(parent.doc) }] : []),
+    { label: normalizeTitle(title || doc.title) },
   ];
   const panel = (
     <PanelBoundary label="side panel">
@@ -398,46 +408,45 @@ function DocumentPage() {
   return (
     <div className="flex min-h-full flex-col">
       <PageHeader headless trail={trail}>
-        <span className="hidden min-w-0 truncate text-xs text-muted-foreground md:inline">
-          Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
-          {editorName ? ` by ${editorName}` : ''}
-        </span>
+        <Hint label={fullTime(doc.updatedAt)}>
+          <span className="hidden min-w-0 truncate text-xs text-subtle-foreground md:inline">
+            Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+            {editorName ? ` by ${editorName}` : ''}
+          </span>
+        </Hint>
         {requestable && (
-          <Button size="sm" className="hidden sm:inline-flex" disabled={busy} onClick={() => void requestReview()}>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="hidden sm:inline-flex"
+            disabled={busy}
+            onClick={() => void requestReview()}
+          >
             <Send />
             Request review
           </Button>
         )}
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-pressed={mobile ? sheetOpen : panelOpen}
-          onClick={togglePanel}
-          className="max-sm:h-11"
-        >
-          <PanelRight />
-          <span className="max-sm:sr-only">Panel</span>
-        </Button>
-        <Hint label="Page settings">
+        <Hint label={(mobile ? sheetOpen : panelOpen) ? 'Hide panel' : 'Show panel'}>
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label="Page settings"
-            onClick={() => setSettingsOpen(true)}
-            className="max-sm:size-11"
+            aria-label="Panel"
+            aria-pressed={mobile ? sheetOpen : panelOpen}
+            onClick={togglePanel}
+            className="aria-pressed:bg-fill-selected aria-pressed:text-foreground max-sm:size-11"
           >
-            <Settings2 />
+            <PanelRight />
           </Button>
         </Hint>
         <DropdownMenu>
-          <Hint label="Doc actions">
+          <Hint label="Page actions">
             <DropdownMenuTrigger
-              render={<Button variant="ghost" size="icon-sm" aria-label="Doc actions" className="max-sm:size-11" />}
+              render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
             >
               <MoreHorizontal />
             </DropdownMenuTrigger>
           </Hint>
-          <DropdownMenuContent align="end" className="min-w-52">
+          <DropdownMenuContent align="end" width="md">
             <DropdownMenuGroup>
               <DropdownMenuLabel>Font</DropdownMenuLabel>
               <DropdownMenuRadioGroup
@@ -463,33 +472,27 @@ function DocumentPage() {
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
             {requestable && (
-              <>
-                <DropdownMenuItem className="sm:hidden" disabled={busy} onClick={() => void requestReview()}>
-                  <Send /> Request review
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-              </>
+              <DropdownMenuItem className="sm:hidden" disabled={busy} onClick={() => void requestReview()}>
+                <Send /> Request review
+              </DropdownMenuItem>
             )}
+            <DropdownMenuItem onClick={() => setSettingsOpen(true)}>
+              <Settings2 /> Page settings
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(true)}>
               <Copy /> Copy as Markdown
             </DropdownMenuItem>
             <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(false)}>
               <Download /> Download Markdown
             </DropdownMenuItem>
-            <DropdownMenuItem disabled={busy} onClick={() => setJsonOpen(true)}>
+            <DropdownMenuItem disabled={busy} onClick={() => void exportJson()}>
               <Download /> Download JSON
             </DropdownMenuItem>
             {canEdit && (
               <>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  variant="destructive"
-                  disabled={busy}
-                  onClick={() => {
-                    setArchiveError('');
-                    setArchiveOpen(true);
-                  }}
-                >
+                <DropdownMenuItem disabled={busy} onClick={() => void archive()}>
                   <Archive /> Archive page
                 </DropdownMenuItem>
               </>
@@ -498,7 +501,7 @@ function DocumentPage() {
         </DropdownMenu>
       </PageHeader>
       <div className="flex min-w-0 flex-1 items-start">
-        <div data-doc-font={doc.font ?? 'default'} className="min-w-0 flex-1 pt-6 pb-24 sm:pt-12">
+        <div data-doc-font={doc.font ?? 'default'} className="min-w-0 flex-1 pt-6 pb-24 sm:pt-12 max-sm:pb-32">
           <article className="mx-auto w-full max-w-[828px] min-w-0">
             <h1 className="sr-only">{title || 'Untitled'}</h1>
             <label htmlFor="doc-title" className="sr-only">
@@ -524,19 +527,19 @@ function DocumentPage() {
                   document.querySelector<HTMLElement>('.bn-editor')?.focus();
                 }
               }}
-              className="w-full bg-transparent px-3 font-(family-name:--doc-heading-font) max-sm:text-2xl! leading-[1.08] font-bold tracking-[-0.03em] placeholder:text-muted-foreground sm:px-[54px] sm:text-2xl [[data-doc-font=serif]_&]:tracking-[-0.015em]"
+              className="type-display w-full bg-transparent px-3 leading-tight font-(family-name:--doc-heading-font) placeholder:text-faint-foreground focus-visible:outline-none sm:px-[54px]"
             />
             {remoteTitle !== null && (
               <div
                 role="status"
-                className="mx-3 mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm sm:mx-[54px]"
+                className="mx-3 mt-2 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-sm sm:mx-[54px]"
               >
                 <span className="min-w-0 flex-1 break-words">
-                  The title was changed to “{remoteTitle}” by someone else.
+                  Someone else renamed it “{remoteTitle}”
                 </span>
                 <Button
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                   onClick={() => {
                     setTitleText(remoteTitle);
                     setRemoteTitle(null);
@@ -549,11 +552,11 @@ function DocumentPage() {
                 </Button>
               </div>
             )}
-            <div className="mt-4 px-3 sm:px-[54px]">
+            <div className="mt-3 px-3 sm:px-[54px]">
               <DocProperties doc={doc} canEdit={canEdit} owner={owner} onSettings={() => setSettingsOpen(true)} />
             </div>
             <div className="mt-6" onFocusCapture={warnBeforeEdit}>
-              <Suspense fallback={<p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening…</p>}>
+              <Suspense fallback={<BodySkeleton />}>
                 <Editor
                   key={`${doc._id}:${editorGeneration}`}
                   docId={doc._id}
@@ -571,7 +574,7 @@ function DocumentPage() {
         {!mobile && panelOpen && (
           <aside
             aria-label="Page panel"
-            className="sticky top-12 flex h-[calc(100dvh-3rem)] w-[340px] shrink-0 flex-col border-l bg-background"
+            className="sticky top-12 flex h-[calc(100dvh-3rem)] w-85 shrink-0 flex-col border-l bg-background"
           >
             {panel}
           </aside>
@@ -591,7 +594,7 @@ function DocumentPage() {
             Revisions
           </Button>
           {canEdit && (
-            <Button className="h-11 rounded-full px-5" onClick={() => editorHandle.current?.focus()}>
+            <Button variant="ghost" className="h-11 flex-col gap-0.5 px-3 text-xs" onClick={() => editorHandle.current?.focus()}>
               <Pencil />
               Edit
             </Button>
@@ -621,73 +624,30 @@ function DocumentPage() {
           </div>
         </SheetContent>
       </Sheet>
-      <AlertDialog
-        open={archiveOpen}
-        onOpenChange={(open) => {
-          if (!busy) setArchiveOpen(open);
-        }}
-      >
-        <AlertDialogContent aria-busy={busy || undefined}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Archive “{normalizeTitle(doc.title)}”?</AlertDialogTitle>
-            <AlertDialogDescription>
-              It leaves the list with its subpages, and nobody can edit them until it is restored. Restoring it brings
-              its subpages back. Its history is kept.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {archiveError && (
-            <p role="alert" className="text-sm text-destructive">
-              {archiveError}
-            </p>
-          )}
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy} />
-            <Button variant="destructive" disabled={busy} onClick={() => void archive()}>
-              {busy ? 'Archiving…' : 'Archive page'}
-            </Button>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <Dialog
-        open={jsonOpen}
-        onOpenChange={(open) => {
-          if (!busy) setJsonOpen(open);
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Download JSON</DialogTitle>
-            <DialogDescription>
-              Keep the document’s formatting, page links and details for import into KRNL OS.
-            </DialogDescription>
-          </DialogHeader>
-          <p className="text-base text-muted-foreground">
-            Attachment links are included. Download the files separately from the page settings.
-          </p>
-          <DialogFooter>
-            <Button variant="outline" disabled={busy} onClick={() => setJsonOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  const exported = await exportPage({ docId: doc._id });
-                  downloadFile(doc.title, JSON.stringify(exported, null, 2), 'json');
-                  setJsonOpen(false);
-                } catch (error) {
-                  toast.error(errorText(error));
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              {busy ? 'Downloading…' : 'Download JSON'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+    </div>
+  );
+}
+
+/** A page that has not loaded: its trail so far and the doc skeleton, after the shared 150 ms delay. */
+function DocLoading({ trail }: { trail: Crumb[] }) {
+  const late = useSkeletonDelay(true);
+  return (
+    <>
+      <PageHeader trail={trail} />
+      {late && <PageSkeleton kind="doc" />}
+    </>
+  );
+}
+
+/** The body while the editor's code loads: three text bars at the column's width. */
+function BodySkeleton() {
+  const late = useSkeletonDelay(true);
+  if (!late) return null;
+  return (
+    <div role="status" aria-label="Loading the page" className="grid gap-3 px-3 sm:px-[54px]">
+      <Skeleton className="h-4 w-full" />
+      <Skeleton className="h-4 w-11/12" />
+      <Skeleton className="h-4 w-2/3" />
     </div>
   );
 }

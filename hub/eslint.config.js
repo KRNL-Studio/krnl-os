@@ -12,6 +12,8 @@ import atlas from './eslint/atlas.js';
  * from then on the overhaul's rules hold there. Wave 5 turns them on everywhere and empties this list.
  */
 const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders'];
+/** Files in a migrated folder that another wave 3 change owns and moves later. */
+const NOT_YET = ['src/docs/databaseBlock.tsx', 'src/folders/SidebarFolders.tsx'];
 
 const OVERHAUL_RULES = {
   'atlas/class-discipline': 'error',
@@ -138,7 +140,7 @@ export default defineConfig([
   // Tests may read a fixed window and pick from it: they are not listings anyone sees.
   { files: ['convex/**/*.test.ts'], rules: { 'atlas/filter-after-limit': 'off' } },
   // The overhaul's rules, on for every folder a wave 3 screen has migrated (docs/design/kernel-ui-spec.md 8).
-  ...(MIGRATED.length ? [{ files: MIGRATED.map((f) => `src/${f}/**/*.{ts,tsx}`), plugins: { atlas }, rules: OVERHAUL_RULES }] : []),
+  ...(MIGRATED.length ? [{ files: MIGRATED.map((f) => `src/${f}/**/*.{ts,tsx}`), ignores: NOT_YET, plugins: { atlas }, rules: OVERHAUL_RULES }] : []),
   // Screens where something waits on the viewer may show the one orange answer button (spec 2.4).
   { files: ['src/inbox/Rows.tsx'], rules: { 'atlas/attention-variant': 'off' } },
   // The primitives gallery is written to them from the start, raw controls aside (it shows the primitives' own parts).

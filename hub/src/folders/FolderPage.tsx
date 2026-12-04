@@ -47,7 +47,7 @@ export function FolderPage() {
   const entry = useProject(projectId)!;
   const tree = useFolders(projectId);
   const folder = tree.byId.get(folderId as Id<'folders'>);
-  const contents = useQuery(api.folders.contents, { projectId: projectId as Id<'projects'> }) as Filed[] | null | undefined;
+  const contents = useQuery(api.folders.contents, { projectId: projectId as Id<'projects'> });
   const navigate = useNavigate();
   const fileItem = useFileItem();
   const dropItem = useDropItem();
@@ -59,7 +59,7 @@ export function FolderPage() {
   const { checked, toggle, clear, all } = useChecked();
   useEscapeClears(checked.size > 0, clear);
   const base = `/w/${w.workspace._id}/p/${projectId}`;
-  const actions = useFolderActions(folder, () => navigate(folder?.parentId ? `${base}/f/${folder.parentId}` : `${base}/docs`, { replace: true }));
+  const actions = useFolderActions(folder, () => void navigate(folder?.parentId ? `${base}/f/${folder.parentId}` : `${base}/docs`, { replace: true }));
   const can = {
     chat: useCan('chat', 'edit', projectId),
     issues: useCan('issues', 'edit', projectId),

@@ -1,45 +1,100 @@
+import { useEffect, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { X } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { DocumentLinks, RevisionHistory, type DocDetails } from '@/knowledge/DocumentDetails';
 import type { OutlineItem } from './DocEditor';
 import { Hint } from '@/components/Hint';
 
 export type RailTab = 'outline' | 'backlinks' | 'activity' | 'revisions';
 
-/** The page's headings, indented by level. Clicking one scrolls the body to it. */
-export function OutlineList({ items, onJump }: { items: OutlineItem[]; onJump: (id: string) => void }) {
+/** The page's headings, indented by level. Clicking one scrolls the body to it; `current` is the one in view. */
+export function OutlineList({
+  items,
+  onJump,
+  current,
+  size = 'sm',
+}: {
+  items: OutlineItem[];
+  onJump: (id: string) => void;
+  current?: string;
+  /** `xs`: the margin outline, 12 px text-3 (spec 7, Doc page). */
+  size?: 'xs' | 'sm';
+}) {
   if (!items.length) return null;
   const top = Math.min(...items.map((item) => item.level));
   return (
-    <ol aria-label="Headings" className="space-y-0.5">
-      {items.map((item, index) => (
-        <li key={`${item.id}-${index}`}>
-          <button
-            type="button"
-            onClick={() => onJump(item.id)}
-            style={{ paddingLeft: `${(item.level - top) * 12 + 8}px` }}
-            className="block w-full truncate rounded-md py-1.5 pr-2 text-left text-sm text-ink-700 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          >
-            {item.text}
-          </button>
-        </li>
-      ))}
+    <ol aria-label="Headings" className="grid gap-px">
+      {items.map((item, index) => {
+        const here = item.id === current;
+        return (
+          <li key={`${item.id}-${index}`}>
+            <Button
+              variant="ghost"
+              size={size === 'xs' ? 'xs' : 'sm'}
+              aria-current={here ? 'location' : undefined}
+              onClick={() => onJump(item.id)}
+              style={{ paddingLeft: `${(item.level - top) * 12 + 8}px` }}
+              className={`w-full justify-start truncate font-normal ${
+                size === 'xs' ? 'text-subtle-foreground' : 'text-muted-foreground'
+              } aria-[current=location]:text-foreground`}
+            >
+              <span className="truncate">{item.text}</span>
+            </Button>
+          </li>
+        );
+      })}
     </ol>
   );
 }
 
-/** Floating contents for wide screens: the headings in the right margin, next to the text. */
+/**
+ * Which heading the reader is at: the last one whose top has passed 96 px below the top of the view. Scrolling
+ * happens in the page's panel, not the window, so it listens to every scroll on the document.
+ */
+export function useCurrentHeading(items: OutlineItem[]) {
+  const [current, setCurrent] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (items.length < 2) return;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      let at: string | undefined = items[0]?.id;
+      for (const item of items) {
+        const el = document.querySelector(`[data-id="${CSS.escape(item.id)}"]`);
+        if (!el) continue;
+        if (el.getBoundingClientRect().top <= 96) at = item.id;
+        else break;
+      }
+      setCurrent(at);
+    };
+    const onScroll = () => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    };
+    frame = requestAnimationFrame(measure);
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    return () => {
+      document.removeEventListener('scroll', onScroll, { capture: true });
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [items]);
+  return current;
+}
+
+/** The headings in the right margin from 1280 px, next to the text, with the one in view in text-1. */
 export function DocToc({ items, onJump }: { items: OutlineItem[]; onJump: (id: string) => void }) {
+  const current = useCurrentHeading(items);
   if (items.length < 2) return null;
   return (
     <nav aria-label="On this page" className="sticky top-16 hidden w-52 shrink-0 self-start pt-12 pr-6 xl:block">
-      <p className="mb-2 px-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">On this page</p>
-      <OutlineList items={items} onJump={onJump} />
+      <p className="type-label mb-2 px-2">On this page</p>
+      <OutlineList items={items} onJump={onJump} current={current} size="xs" />
     </nav>
   );
 }
@@ -91,7 +146,7 @@ export function DocContextRail({
             <TabsTrigger
               key={value}
               value={value}
-              className="h-7 flex-none rounded-md px-1.5 text-sm font-medium text-muted-foreground data-active:bg-muted data-active:text-foreground dark:data-active:bg-muted"
+              className="h-7 flex-none rounded-md px-2 text-sm font-medium text-muted-foreground data-active:bg-fill-selected data-active:text-foreground dark:data-active:bg-fill-selected"
             >
               {label}
             </TabsTrigger>
@@ -116,7 +171,7 @@ export function DocContextRail({
           {outline.length ? (
             <OutlineList items={outline} onJump={onJump} />
           ) : (
-            <p className="px-2 text-sm text-muted-foreground">Headings in the page appear here.</p>
+            <p className="px-2 text-sm text-subtle-foreground">No headings yet</p>
           )}
         </TabsContent>
         <TabsContent value="backlinks">
@@ -136,15 +191,26 @@ export function DocContextRail({
 /** Recent saves, newest first: who saved, when, and why. The full list with restore is under Revisions. */
 function ActivityList({ docId, createdAt }: { docId: Id<'docs'>; createdAt: number }) {
   const revisions = useQuery(api.knowledge.revisions, { docId, paginationOpts: { numItems: 12, cursor: null } });
-  if (revisions === undefined) return <p className="text-sm text-muted-foreground">Loading activity…</p>;
-  if (revisions === null) return <p className="text-sm text-muted-foreground">Activity is unavailable.</p>;
+  const late = useSkeletonDelay(revisions === undefined);
+  if (revisions === undefined)
+    return late ? (
+      <div role="status" aria-label="Loading activity" className="grid gap-4">
+        {[0, 1, 2].map((i) => (
+          <div key={i} className="grid gap-1.5">
+            <Skeleton className="h-3.5 w-3/4" />
+            <Skeleton className="h-3 w-16" />
+          </div>
+        ))}
+      </div>
+    ) : null;
+  if (revisions === null) return <p className="text-sm text-subtle-foreground">Activity is unavailable</p>;
   return (
-    <ol className="relative space-y-4 pl-4 before:absolute before:inset-y-1 before:left-[5px] before:w-px before:bg-border">
+    <ol className="relative space-y-4 pl-4 before:absolute before:inset-y-1 before:left-1.25 before:w-px before:bg-border">
       {revisions.page.map((revision) => (
         <li key={revision._id} className="relative min-w-0">
           <span
             aria-hidden
-            className="absolute top-1.5 -left-4 size-2.5 rounded-full bg-background ring-1 ring-ink-300"
+            className="absolute top-1.5 -left-4 size-2.5 rounded-full bg-background ring-1 ring-border"
           />
           <p className="text-sm break-words">
             <span className="font-medium">{revision.createdByLabel || 'Someone'}</span>{' '}
@@ -157,7 +223,7 @@ function ActivityList({ docId, createdAt }: { docId: Id<'docs'>; createdAt: numb
         </li>
       ))}
       <li className="relative min-w-0">
-        <span aria-hidden className="absolute top-1.5 -left-4 size-2.5 rounded-full bg-ink-300" />
+        <span aria-hidden className="absolute top-1.5 -left-4 size-2.5 rounded-full bg-faint-foreground" />
         <p className="text-sm text-muted-foreground">Page created</p>
         <time className="text-xs text-muted-foreground" dateTime={new Date(createdAt).toISOString()}>
           {formatDistanceToNowStrict(createdAt, { addSuffix: true })}

@@ -180,7 +180,7 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
           </p>
         )}
         <DialogFooter>
-          <Button disabled={busy} variant="outline" onClick={dismiss}>
+          <Button disabled={busy} variant="secondary" onClick={dismiss}>
             Discard
           </Button>
           <Button

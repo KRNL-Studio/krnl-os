@@ -76,7 +76,7 @@ export function DocumentDetails({ doc, canEdit }: { doc: Doc<'docs'>; canEdit: b
           {canEdit && !doc.databaseRowId && (
             <Button
               size="sm"
-              variant="outline"
+              variant="secondary"
               disabled={busy}
               onClick={() => setPicker((value) => !value)}
               aria-expanded={picker}
@@ -307,7 +307,7 @@ export function DocumentSettings({
               <Button
                 type="button"
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() => setChoosingSuccessor((value) => !value)}
               >
@@ -437,7 +437,7 @@ export function DatePicker({
           <Button
             id={id}
             type="button"
-            variant="outline"
+            variant="secondary"
             size="sm"
             disabled={disabled}
             className="justify-start font-normal"
@@ -489,9 +489,10 @@ export function DatePicker({
             const key = dayValue(day);
             const chosen = key === value;
             return (
-              <button
+              <Button
                 key={key}
-                type="button"
+                variant="ghost"
+                size="icon"
                 aria-label={day.toLocaleDateString(undefined, {
                   weekday: 'long',
                   day: 'numeric',
@@ -501,10 +502,10 @@ export function DatePicker({
                 aria-pressed={chosen}
                 data-today={key === today || undefined}
                 onClick={() => pick(key)}
-                className="mx-auto grid size-9 place-items-center rounded-md text-sm tabular-nums text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none aria-pressed:bg-foreground aria-pressed:text-background data-today:font-semibold data-today:ring-1 data-today:ring-ink-300 max-sm:size-11"
+                className="mx-auto size-9 font-normal tabular-nums text-foreground aria-pressed:bg-foreground aria-pressed:text-background aria-pressed:hover:bg-foreground data-today:font-semibold data-today:ring-1 data-today:ring-border max-sm:size-11"
               >
                 {day.getDate()}
-              </button>
+              </Button>
             );
           })}
         </div>
@@ -512,7 +513,7 @@ export function DatePicker({
           <Button variant="ghost" size="sm" disabled={!value} onClick={() => pick('')}>
             Clear
           </Button>
-          <Button variant="outline" size="sm" onClick={() => pick(today)}>
+          <Button variant="secondary" size="sm" onClick={() => pick(today)}>
             Today
           </Button>
         </div>
@@ -609,7 +610,7 @@ export function RevisionHistory({
                     <div className="flex flex-wrap gap-2">
                       <Button
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                         disabled={busy}
                         onClick={() => {
                           setSelected(revision.revision);
@@ -623,7 +624,7 @@ export function RevisionHistory({
                       {canEdit && (
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="secondary"
                           disabled={busy}
                           onClick={() => void openRestore(revision.revision)}
                         >
@@ -642,7 +643,7 @@ export function RevisionHistory({
         <nav className="mt-3 flex justify-between gap-2" aria-label="Revision pagination">
           <Button
             size="sm"
-            variant="outline"
+            variant="secondary"
             disabled={!previous.length || !revisions}
             onClick={() => {
               setCursor(previous[previous.length - 1]);
@@ -653,7 +654,7 @@ export function RevisionHistory({
           </Button>
           <Button
             size="sm"
-            variant="outline"
+            variant="secondary"
             disabled={!revisions || revisions.isDone}
             onClick={() => {
               if (revisions) {
@@ -729,7 +730,7 @@ export function RevisionHistory({
             </Card>
           )}
           <DialogFooter>
-            <Button variant="outline" disabled={busy} onClick={() => setSelected(null)}>
+            <Button variant="secondary" disabled={busy} onClick={() => setSelected(null)}>
               {restoring ? 'Cancel' : 'Close'}
             </Button>
             {canEdit && (
