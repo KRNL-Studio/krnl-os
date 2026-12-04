@@ -34,9 +34,11 @@
     }
     input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
     textarea { min-width: 0; }
+    /* The anchor for the 44 px square below. In the base layer, so a box placed with `absolute` (a library card's
+       tick box) stays where its own class puts it. */
+    [role='checkbox'], [role='radio'], [role='switch'] { position: relative; }
   }
   /* Checkbox, radio and switch keep their 16 px face; a 44 px square centred on it takes the touch. */
-  [role='checkbox'], [role='radio'], [role='switch'] { position: relative; }
   [role='checkbox']::after, [role='radio']::after, [role='switch']::after {
     content: '';
     position: absolute;
