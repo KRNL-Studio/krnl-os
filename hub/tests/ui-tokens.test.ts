@@ -53,7 +53,8 @@ describe('radii', () => {
 
   it('the command menu takes 12 and its chosen row the selected fill', () => {
     const command = ui.find((f) => f.name === 'command.tsx')!.text;
-    expect(command).toMatch(/"top-1\/3 translate-y-0 overflow-hidden rounded-2xl! p-0"/);
+    // 640 wide, 12% from the top, radius 12 (spec 4.5).
+    expect(command).toMatch(/"fixed top-\[max\(3rem,12vh\)\][^"]* w-160 [^"]*rounded-2xl /);
     expect(command).toMatch(/data-selected:bg-fill-selected/);
     expect(command).not.toMatch(/data-selected:bg-muted/);
   });
