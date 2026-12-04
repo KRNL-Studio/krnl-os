@@ -29,6 +29,7 @@ concurrency:
 
 jobs:
   changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, krnl-linux]
     outputs:
       app: ${{ steps.tests.outputs.app }}
@@ -73,7 +74,7 @@ jobs:
           if [[ -n "$legacy" ]]; then echo 'legacy=true' >> "$GITHUB_OUTPUT"; fi
 
   check:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
@@ -101,7 +102,7 @@ jobs:
         run: node scripts/smoke.mjs
 
   devmode-package:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
@@ -118,7 +119,9 @@ jobs:
   test-app:
     name: test app
     needs: changes
-    if: needs.changes.outputs.app == 'true'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (needs.changes.outputs.app == 'true')
     runs-on: [self-hosted, linux, x64, krnl-linux]
     defaults:
       run:
@@ -137,7 +140,9 @@ jobs:
   test-legacy:
     name: test legacy (${{ matrix.shard }}/2)
     needs: changes
-    if: needs.changes.outputs.legacy == 'true'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (needs.changes.outputs.legacy == 'true')
     # Ubuntu 24.04 has PostgreSQL 17 and leaves the 26.04 guest free for core tests.
     runs-on: [self-hosted, linux, x64, krnl-2404]
     strategy:

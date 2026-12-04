@@ -56,7 +56,9 @@ jobs:
   linux:
     name: desktop smoke (linux)
     # Labelling a pull request leaves its code as it was, already tested here.
-    if: github.event.action != 'labeled'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event.action != 'labeled')
     # The no-keyring tests below need systemd 256 or newer.
     runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:

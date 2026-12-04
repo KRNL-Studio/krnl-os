@@ -402,7 +402,9 @@ jobs:
   # The scripts that lay out a release, krnld's and the desktop app's: what they lay out, and each
   # archive or package they refuse (krnl/tools/release-files-test.sh).
   release-files:
-    if: ${{ !github.event.deleted }}
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (!github.event.deleted)
     name: release files (test)
     runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:

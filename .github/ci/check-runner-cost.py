@@ -20,6 +20,75 @@ SCHEDULES = {
 RELEASE_TAGS = {"krnl-release.yml": "app-v", "krnld-release.yml": "krnld-v"}
 MATRIX_RUNNER = "${{ matrix.runner }}"
 DISPATCH = "github.event_name == 'workflow_dispatch'"
+# Only these events start workflows. pull_request_target, workflow_run and the comment events run with
+# the repository's secrets for code that may come from a fork, so none of them is allowed.
+EVENTS = {"push", "pull_request", "schedule", "workflow_dispatch"}
+# A pull request from a fork must never reach a self-hosted runner. The runner refuses one itself
+# (runner/job-gate.sh); this keeps the job from being sent there at all, so it shows as skipped.
+SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
+FORK_ONLY = "github.event.pull_request.head.repo.full_name != github.repository"
+GUARD = f"github.event_name != 'pull_request' || {SAME_REPO}"
+# Each of these is false for a pull request from a fork.
+NOT_FORK_PR = {
+    SAME_REPO,
+    "github.event_name != 'pull_request'",
+    "github.event_name == 'push'",
+    "github.event_name == 'schedule'",
+    DISPATCH,
+}
+# The one GitHub-hosted Linux job that pull requests reach: fork-pr.yml's checks, only for forks.
+# A private repository has no forks, so it never runs, and so never bills, until the repository is public.
+FORK_CHECKS = ("fork-pr.yml", "checks")
+
+
+def split_top(expression, operator):
+    """Split at `operator` outside parentheses and quotes."""
+    parts, depth, quote, start, i = [], 0, False, 0, 0
+    while i < len(expression):
+        char = expression[i]
+        if char == "'":
+            quote = not quote
+        elif not quote and char == "(":
+            depth += 1
+        elif not quote and char == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"unbalanced parentheses in {expression!r}")
+        elif not quote and depth == 0 and expression.startswith(operator, i):
+            parts.append(expression[start:i].strip())
+            start = i = i + len(operator)
+            continue
+        i += 1
+    if depth or quote:
+        raise ValueError(f"unbalanced parentheses or quotes in {expression!r}")
+    parts.append(expression[start:].strip())
+    return parts
+
+
+def excludes_fork_prs(expression):
+    """True only if the condition is false whenever the event is a pull request from a fork."""
+    expression = expression.strip()
+    if not expression:
+        return False
+    if len(alternatives := split_top(expression, "||")) > 1:
+        return all(excludes_fork_prs(part) for part in alternatives)
+    if len(terms := split_top(expression, "&&")) > 1:
+        return any(excludes_fork_prs(part) for part in terms)
+    if expression.startswith("(") and expression.endswith(")"):
+        try:
+            split_top(expression[1:-1], "||")  # "(a) == (b)" does not open and close at its ends
+        except ValueError:
+            return False
+        return excludes_fork_prs(expression[1:-1])
+    return expression in NOT_FORK_PR
+
+
+def triggers(events):
+    if isinstance(events, str):
+        return {events}
+    if isinstance(events, (list, dict)):
+        return set(events)
+    raise ValueError("expected `on` to name events")
 
 
 class WorkflowLoader(yaml.BaseLoader):
@@ -66,6 +135,10 @@ def validate(filename, text):
 
     errors = []
     events = workflow.get("on")
+    names = triggers(events)
+    if names - EVENTS:
+        errors.append(f"events outside the allowlist: {', '.join(sorted(names - EVENTS))}")
+    pull_requests = "pull_request" in names
     if isinstance(events, dict) and "schedule" in events:
         schedule = events["schedule"]
         if (not isinstance(schedule, list) or not schedule or
@@ -79,6 +152,11 @@ def validate(filename, text):
         if not isinstance(job, dict):
             raise ValueError(f"{job_id}: expected a job mapping")
         runner = job.get("runs-on")
+        condition = job.get("if", "")
+        if (pull_requests and isinstance(runner, list) and runner[:1] == ["self-hosted"] and
+                (not isinstance(condition, str) or not excludes_fork_prs(normalized(condition)))):
+            errors.append(f"{job_id}: a pull request from a fork could reach a self-hosted runner; "
+                          f"add `if: {GUARD}`")
         if isinstance(runner, list) and runner[:3] == ["self-hosted", "linux", "x64"] and len(runner) == 4:
             label = runner[3]
             if label == MATRIX_RUNNER:
@@ -109,6 +187,14 @@ def validate(filename, text):
                 errors.append(f"{job_id}: krnl-mac requires a timeout of 1 to 120 minutes")
         elif runner == "ubuntu-latest" and job_id in HOSTED_LINUX.get(filename, ()):
             continue
+        elif runner == "ubuntu-latest" and (filename, job_id) == FORK_CHECKS:
+            if names != {"pull_request"}:
+                errors.append(f"{job_id}: fork checks run only for pull requests")
+            if not isinstance(condition, str) or normalized(condition) != FORK_ONLY:
+                errors.append(f"{job_id}: fork checks require `if: {FORK_ONLY}`")
+            timeout = job.get("timeout-minutes", "")
+            if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]?", timeout):
+                errors.append(f"{job_id}: fork checks require a timeout of 1 to 99 minutes")
         elif isinstance(runner, str) and runner in HOSTED_DESKTOP:
             condition = job.get("if", "")
             if not isinstance(condition, str) or normalized(condition) not in allowed_conditions(filename):

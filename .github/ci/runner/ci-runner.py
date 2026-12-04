@@ -40,6 +40,9 @@ GUEST_CPUS = 2
 GUEST_MEMORY_MIB = {"2204": 5632, "2404": 5632, "2604": 8192}
 RUNNER_VERSION = "2.338.2"
 RUNNER_SHA256 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
+# The job-started hook that refuses a pull request from a fork (job-gate.sh). Install it beside this
+# file. Each guest gets it at boot, so the images need not be rebuilt; without it no guest starts.
+JOB_GATE = Path(__file__).resolve().with_name("job-gate.sh")
 NETWORK = "version: 2\nethernets:\n  ci:\n    match:\n      macaddress: '52:54:00:72:01:01'\n    dhcp4: true\n"
 BOOTSTRAP = """#!/bin/sh
 set -eu
@@ -79,6 +82,12 @@ install -d /etc/systemd/system/krnl-actions-runner.service.d
 cat > /etc/systemd/system/krnl-actions-runner.service.d/job-done.conf <<'EOF'
 [Service]
 Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/lib/krnl-ci/job-done.sh
+EOF
+# The seed wrote job-gate.sh. It refuses a pull request from a fork, then runs the image's job-start.sh.
+test -x /usr/local/lib/krnl-ci/job-gate.sh
+cat > /etc/systemd/system/krnl-actions-runner.service.d/job-gate.conf <<'EOF'
+[Service]
+Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/krnl-ci/job-gate.sh
 EOF
 cat > /etc/systemd/system/krnl-ci-done.path <<'EOF'
 [Path]
@@ -173,10 +182,13 @@ def seed(paths_for_guest, release):
     import base64
 
     p = paths_for_guest
+    gate = JOB_GATE.read_bytes()
     p["cloud"].write_text(
         "#cloud-config\nwrite_files:\n"
         "  - path: /usr/local/sbin/krnl-ci-bootstrap\n    permissions: '0700'\n    encoding: b64\n"
         f"    content: {base64.b64encode(BOOTSTRAP.encode()).decode()}\n"
+        "  - path: /usr/local/lib/krnl-ci/job-gate.sh\n    permissions: '0755'\n    encoding: b64\n"
+        f"    content: {base64.b64encode(gate).decode()}\n"
         "runcmd:\n  - [ /usr/local/sbin/krnl-ci-bootstrap ]\n"
     )
     p["meta"].write_text(f"instance-id: krnl-ci-job-{release}\nlocal-hostname: krnl-{release}\n")
