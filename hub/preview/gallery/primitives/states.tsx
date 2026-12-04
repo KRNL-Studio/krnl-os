@@ -15,7 +15,7 @@ function Slow() {
   return (
     <QueryState data={data} skeleton={<ListSkeleton rows={2} />} empty={<Empty line="Nothing here" texture={false} />}>
       {(rows) => (
-        <List aria-label="Results" className="-mx-3">
+        <List aria-label="Results">
           {rows.map((r) => (
             <ListRow key={r} title={r} />
           ))}

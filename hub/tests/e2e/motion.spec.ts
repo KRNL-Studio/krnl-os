@@ -50,7 +50,7 @@ test('a button fills at once on hover and fades out over --dur-fast', async ({ p
 });
 
 test('a menu enters over --dur-base on --ease-out and transitions nothing', async ({ page }) => {
-  await page.getByRole('button', { name: 'Actions' }).click();
+  await page.getByRole('button', { name: 'Actions', exact: true }).click();
   const menu = page.locator('[data-slot="dropdown-menu-content"]');
   await menu.waitFor();
   const m = await motion(menu);

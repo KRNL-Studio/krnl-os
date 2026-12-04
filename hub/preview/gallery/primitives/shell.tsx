@@ -37,7 +37,7 @@ export const pageHeader: GalleryEntry = {
       />
       <PageBody width="read" className="pb-6">
         <PageSection title="Open" count={2} action={<Button variant="ghost" size="xs">View all</Button>}>
-          <List aria-label="Open" className="-mx-3">
+          <List aria-label="Open">
             <ListRow title="Ship the pricing page" />
             <ListRow title="Fix the stale cursor" />
           </List>

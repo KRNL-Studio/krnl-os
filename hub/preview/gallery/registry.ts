@@ -3,7 +3,7 @@ import { avatar } from './primitives/avatar';
 import { button } from './primitives/button';
 import { filterChip, segmented, toolbar } from './primitives/controls';
 import { hint } from './primitives/hint';
-import { listRow } from './primitives/list-row';
+import { glyphs, listRow } from './primitives/list-row';
 import { menu } from './primitives/menu';
 import { contextMenu, selectionBar } from './primitives/selection';
 import { notFound, pageHeader, projectColour } from './primitives/shell';
@@ -16,6 +16,7 @@ import { agentGlyph, coldStart, textureField } from './primitives/texture';
  */
 export const GALLERY: GalleryEntry[] = [
   listRow,
+  glyphs,
   contextMenu,
   selectionBar,
   pageHeader,
