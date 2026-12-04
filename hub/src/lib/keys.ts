@@ -7,8 +7,10 @@
  * - Keys typed while an input method is composing belong to the input method.
  * - Single-key shortcuts never fire while typing, nor inside an open dialog, menu or list.
  * - A sequence ("G then I") follows the single-key rules, and the key that completes it goes nowhere else.
+ *
+ * No React here: dev mode's overlay bundles this file into other people's pages (tests/devmode-bundle.test.ts).
+ * The hooks that bind these rules are in lib/useKeys.ts.
  */
-import { useEffect, useRef } from 'react';
 
 export const isMac =
   typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
@@ -130,35 +132,6 @@ export function sequences<T>(source: readonly SequenceBinding<T>[] | (() => read
   return { press, reset };
 }
 
-/**
- * Bind sequences for the whole window. The listener runs in the capture phase, so the key that completes a sequence
- * is claimed (preventDefault) before any page sees it: the I of G then I never also reaches a page's own I.
- * Sequences follow the single-key rules: never while typing or composing, never in a dialog, menu or list, never
- * with a modifier.
- */
-export function useKeySequences<T>(bindings: readonly SequenceBinding<T>[], onMatch: (value: T) => void, enabled = true) {
-  const latest = useRef(onMatch);
-  // Read at each key, so new bindings (a live workspace update) never drop a G pressed a moment before.
-  const current = useRef(bindings);
-  useEffect(() => {
-    latest.current = onMatch;
-    current.current = bindings;
-  });
-  useEffect(() => {
-    if (!enabled) return;
-    const seq = sequences(() => current.current);
-    const onKey = (e: KeyboardEvent) => {
-      if (!plainKey(e)) return seq.reset();
-      const hit = seq.press(e);
-      if (hit === null) return;
-      e.preventDefault();
-      latest.current(hit);
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [enabled]);
-}
-
 /** What a list does with a key (spec 4.5): J and K or the arrows move, Enter opens, X selects, E edits, H hides. */
 export type ListAction = 'down' | 'up' | 'open' | 'select' | 'edit' | 'hide';
 
@@ -175,26 +148,6 @@ export function listKey(e: KeyboardEvent): ListAction | null {
     return e.key === 'Enter' ? 'open' : e.key === 'ArrowDown' ? 'down' : 'up';
   }
   return e.key.length === 1 ? (LIST_LETTERS[e.key.toLowerCase()] ?? null) : null;
-}
-
-/** Bind the list keys a list handles. A key it has no handler for is left to others. */
-export function useListKeys(handlers: Partial<Record<ListAction, () => void>>, enabled = true) {
-  const latest = useRef(handlers);
-  useEffect(() => {
-    latest.current = handlers;
-  });
-  useEffect(() => {
-    if (!enabled) return;
-    const onKey = (e: KeyboardEvent) => {
-      const action = listKey(e);
-      const run = action && latest.current[action];
-      if (!run) return;
-      e.preventDefault();
-      run();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [enabled]);
 }
 
 /**

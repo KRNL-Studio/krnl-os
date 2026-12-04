@@ -3,8 +3,9 @@
  * sheet, the command menu, menus and Hint read it, so a key is written once and shown the same everywhere.
  *
  * A key here is `keys`: each inner array is one chord, pressed together; two chords are a sequence, pressed one
- * after the other. `Mod` is ⌘ on a Mac and Ctrl elsewhere. lib/keys.ts binds them: `useKeySequences` for "G then
- * I" (the command menu binds the Go to keys), `useListKeys` for J, K, Enter, X, E and H on a list.
+ * after the other. `Mod` is ⌘ on a Mac and Ctrl elsewhere. lib/useKeys.ts binds them, on lib/keys.ts's rules:
+ * `useKeySequences` for "G then I" (the command menu binds the Go to keys), `useListKeys` for J, K, Enter, X, E and H
+ * on a list.
  */
 import { isMac } from './keys';
 
