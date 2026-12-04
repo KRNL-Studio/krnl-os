@@ -29,6 +29,7 @@ import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/s
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportCard } from '@/export/ExportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
+import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { errorText } from '@/lib/errors';
@@ -698,6 +699,8 @@ function Keys() {
       <AgentKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
       {owner && <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />}
       <KeysBar chosen={named.filter((k) => k.live && checked.has(k.id))} onClear={clear} />
+      {/* A self-hosted server's own devices and invites, for its admin: shown only where the server answers. */}
+      <SettingsServerDevices />
     </>
   );
 }
