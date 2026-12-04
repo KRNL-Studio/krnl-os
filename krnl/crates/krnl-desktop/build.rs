@@ -14,6 +14,9 @@ fn main() {
     if std::env::var("PROFILE").as_deref() == Ok("release") && !sidecar.join("host.js").is_file() {
         panic!("the connectors sidecar is not built: run `npm ci && npm run build` in packages/connectors first");
     }
+    // Written in the source tree, not OUT_DIR, because Tauri checks the resource path in tauri.conf.json
+    // exists. The folder is ignored by git. Run from source without `npm run build`, the Connectors tab
+    // says the runtime is not in this build, so the empty folder never hides a missing build silently.
     std::fs::create_dir_all(&sidecar).expect("making packages/connectors/dist");
     // The app's own commands (src/remote_homes.rs COMMANDS, and src/save_file.rs). With an app manifest every
     // app command needs a capability, and only the main windows on the core's loopback origin are given one
