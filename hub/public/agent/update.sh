@@ -2,31 +2,53 @@
 # Bring this machine's KRNL OS kit up to date, and move it to KRNL OS's current address,
 # without connecting the device again:
 #
-#   curl -fsSL https://os.krnl.studio/agent/update.sh | sh
+#   curl -fsSL <site>/agent/update.sh | sh -s -- <site>
 #
+# The device's card in Agents shows it with the site filled in.
 # It downloads the current scripts, records the kit's version when they match the signed
 # kit.json (after that the runner keeps the kit up to date itself; see atlas-kit.mjs), points
 # agent.json at KRNL OS if it still names the old Convex address, and restarts the runner and
 # history watcher if they are installed.
+#
+# With no address, it updates from the KRNL OS this device is paired with (os.krnl.studio for a
+# device still on the old Convex address). A device paired with KRNL OS on this computer checks the
+# kit against the key its setup command carried (kitKey in agent.json), for that address only.
 set -eu
 
-WEB=${1:-https://os.krnl.studio}
 DIR="$HOME/.atlas"
 CONFIG="$DIR/agent.json"
 [ -f "$CONFIG" ] || { echo "No $CONFIG here. Connect this device from KRNL OS → Agents → Connect a device." >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "KRNL OS needs Node 18+." >&2; exit 1; }
+PAIRED=$(node -e '
+const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const url = String(c.url || "").replace(/\/+$/, "");
+console.log(/^https?:\/\//.test(url) && !/\.convex\.(site|cloud)/.test(url) ? url : "https://os.krnl.studio");
+' "$CONFIG")
+WEB=$(printf '%s' "${1:-$PAIRED}" | sed 's|/*$||')
+KIT_KEY=$(node -e '
+const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+if (String(c.url || "").replace(/\/+$/, "") === process.argv[2] && typeof c.kitKey === "string") console.log(c.kitKey);
+' "$CONFIG" "$WEB")
 
 # Verify the pinned signature and bootstrap modules before executing downloaded code.
 # atlas-tools.mjs and atlas-knowledge.mjs come from the verified signed manifest.
-node --input-type=module - "$WEB" "$DIR" <<'ATLAS_BOOTSTRAP'
+node --input-type=module - "$WEB" "$DIR" "$KIT_KEY" <<'ATLAS_BOOTSTRAP'
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 const PINNED_KEY = 'MCowBQYDK2VwAyEAhgBx5x5sTa+HPYtEc4OwZ+antMMIZt2CVfShOqCRQY8=';
-const [web, dir] = process.argv.slice(2);
+const [web, dir, localKey = ''] = process.argv.slice(2);
 const base = String(web).replace(/\/+$/, '');
+// A KRNL OS on this computer signs the kit it ships with a key of its own, whose public half its setup
+// command carries (docs/agent-api.md). That key counts only for this computer's own address; a kit from
+// anywhere else must carry KRNL OS's signature.
+const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname.toLowerCase());
+if (localKey && !loopback) throw new Error('a kit key is accepted only from KRNL OS on this computer (127.0.0.1); nothing installed');
+const trust = localKey
+  ? { key: localKey, json: 'kit-local.json', sig: 'kit-local.sig', who: 'the KRNL OS that showed you this command (is the port right?)' }
+  : { key: PINNED_KEY, json: 'kit.json', sig: 'kit.sig', who: 'KRNL OS' };
 const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-verified-kit-'));
 async function download(name) {
   const response = await fetch(base + '/agent/' + name, { redirect: 'error', signal: AbortSignal.timeout(60000), headers: { 'cache-control': 'no-cache' } });
@@ -43,9 +65,9 @@ async function download(name) {
   return Buffer.concat(chunks);
 }
 try {
-  const [bytes, signature] = await Promise.all([download('kit.json'), download('kit.sig')]);
-  const key = createPublicKey({ key: Buffer.from(PINNED_KEY, 'base64'), format: 'der', type: 'spki' });
-  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error('kit.json is not signed by KRNL OS; nothing installed');
+  const [bytes, signature] = await Promise.all([download(trust.json), download(trust.sig)]);
+  const key = createPublicKey({ key: Buffer.from(trust.key, 'base64'), format: 'der', type: 'spki' });
+  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error(trust.json + ' is not signed by ' + trust.who + '; nothing installed');
   const manifest = JSON.parse(bytes.toString());
   for (const name of ['atlas-kit-recover.mjs', 'atlas-kit.mjs']) {
     const expected = manifest.files?.[name];
@@ -60,9 +82,10 @@ try {
   let kit;
   try { kit = await import(pathToFileURL(path.join(stage, 'atlas-kit.mjs')).href); }
   finally { process.argv[1] = entry; }
-  const checked = await kit.checkForUpdate({ url: base }, { dir, publicKey: PINNED_KEY });
+  const cfg = localKey ? { url: base, kitKey: localKey } : { url: base };
+  const checked = await kit.checkForUpdate(cfg, { dir, publicKey: trust.key });
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const applied = await kit.applyUpdate({ url: base }, checked.manifest, { dir });
+  const applied = await kit.applyUpdate(cfg, checked.manifest, { dir });
   console.log('✓ verified kit ' + applied.version);
 } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 ATLAS_BOOTSTRAP
