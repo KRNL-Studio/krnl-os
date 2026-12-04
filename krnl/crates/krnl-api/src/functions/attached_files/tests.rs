@@ -104,6 +104,19 @@ async fn a_message_carries_files_only_its_channels_readers_can_read() {
     assert_eq!(message["files"][0]["name"], "screen.png");
     assert_eq!(message["files"][0]["size"], 9);
 
+    // An agent reading the channel learns of the file, though the message has no words.
+    let agent_sees = w
+        .app
+        .store
+        .read(|r| {
+            let m = r.get(Table::Messages, sent["id"].as_str().unwrap())?.unwrap();
+            let look = crate::functions::agent_api::shapes::Lookups::new(r);
+            Ok(crate::functions::agent_api::shapes::message_out(&m, &look, None).unwrap())
+        })
+        .unwrap();
+    assert_eq!(agent_sees["text"], "");
+    assert_eq!(agent_sees["files"], json!([{ "name": "screen.png", "size": 9, "storageId": file }]));
+
     assert!(readable(&w, &w.owner, &file));
     assert!(readable(&w, &reader, &file));
     assert!(!readable(&w, &outsider, &file));
@@ -209,6 +222,73 @@ async fn the_author_takes_a_file_off_and_its_bytes_go_and_a_deleted_message_take
     assert!(!stored(&w, &four));
     let kept = w.ok(&w.owner, "messages:thread", json!({ "rootId": root["id"] }));
     assert!(kept["root"]["message"].get("files").is_none(), "{kept}");
+}
+
+#[tokio::test]
+async fn a_file_in_a_folders_channel_is_read_only_by_who_is_let_into_the_folder() {
+    let w = World::new("chat-files-folder");
+    // Sam may read and write chat anywhere he is let in, but not in HR.
+    let (sam, _) = member_with(&w, "sam", all("edit"));
+    let vale = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
+    let vale = vale.get("id").unwrap_or(&vale).as_str().unwrap().to_owned();
+    let hr = w.ok(&w.owner, "folders:create", json!({ "projectId": vale, "name": "HR" }));
+    w.ok(&w.owner, "folders:setAccess", json!({ "folderId": hr, "members": [w.me] }));
+    let pay = w.ok(
+        &w.owner,
+        "channels:create",
+        json!({ "workspaceId": w.ws, "projectId": vale, "folderId": hr, "name": "pay" }),
+    );
+    let pay = pay.as_str().unwrap().to_owned();
+
+    let file = upload(&w.app, "channelId", &pay, "salaries.png", b"salaries").await;
+    let sent = w.ok(
+        &w.owner,
+        "messages:deliver",
+        json!({ "channelId": pay, "body": "", "files": [{ "storageId": file, "name": "salaries.png" }] }),
+    );
+    assert!(readable(&w, &w.owner, &file));
+    assert!(!readable(&w, &sam, &file));
+    // Nor can he take it off: for him the message is not there.
+    let refused =
+        w.refused(&sam, "attachments:removeFromMessage", json!({ "messageId": sent["id"], "storageId": file }));
+    assert!(refused.contains("gone"), "{refused}");
+    assert!(stored(&w, &file));
+}
+
+#[tokio::test]
+async fn deleting_a_channel_for_good_deletes_the_files_its_messages_carry() {
+    let w = World::new("chat-files-channel-gone");
+    let chan = w.ok(&w.owner, "channels:create", json!({ "workspaceId": w.ws, "name": "launch" }));
+    let chan = chan.as_str().unwrap().to_owned();
+    let root_file = upload(&w.app, "channelId", &chan, "root.png", b"root").await;
+    let reply_file = upload(&w.app, "channelId", &chan, "reply.pdf", b"reply").await;
+    let root = w.ok(
+        &w.owner,
+        "messages:deliver",
+        json!({ "channelId": chan, "body": "plan", "files": [{ "storageId": root_file, "name": "root.png" }] }),
+    );
+    w.ok(
+        &w.owner,
+        "messages:deliver",
+        json!({ "channelId": chan, "body": "", "parentId": root["id"],
+                "files": [{ "storageId": reply_file, "name": "reply.pdf" }] }),
+    );
+    let claims = |w: &World| {
+        w.app
+            .store
+            .read(|r| Ok(r.conn().query_row("select count(*) from messageMedia", [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    assert_eq!(claims(&w), 2);
+
+    w.ok(
+        &w.owner,
+        "deleteForever:remove",
+        json!({ "target": { "kind": "channel", "id": chan }, "confirm": "#launch" }),
+    );
+    assert!(!stored(&w, &root_file));
+    assert!(!stored(&w, &reply_file));
+    assert_eq!(claims(&w), 0);
 }
 
 #[tokio::test]
