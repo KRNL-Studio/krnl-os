@@ -88,6 +88,8 @@ function ratio(theme: Theme, fg: string, bg: string, tints: [string, number][] =
 }
 
 const SURFACES = ['background', 'card', 'popover', 'muted', 'secondary', 'sidebar'];
+/** The grounds text sits on with no fill: chrome, panel, card, raised, popover and muted. */
+const BASE_GROUNDS = ['sidebar', 'background', 'card', 'raised', 'popover', 'muted'];
 const TEXT = 4.5;
 const LINE = 3;
 
@@ -113,8 +115,8 @@ const pairs: Pair[] = [
   ['foreground', 'raised', TEXT],
   // The main button and the unread badge: white on the orange fill.
   ['primary-foreground', 'primary-fill', TEXT],
-  // A disabled button of any variant, or a disabled select: muted text on the muted fill, never orange and never
-  // faded, on a page, on a dialog footer and in a dialog (a faded select was 3.36:1 in the Hand to an agent dialog).
+  // A disabled select: muted text on the muted fill, never faded, on a page, on a dialog footer and in a dialog (a
+  // faded select was 3.36:1 in the Hand to an agent dialog).
   ['muted-foreground', 'background', TEXT, [['muted', 1]]],
   ['muted-foreground', 'raised', TEXT, [['muted', 1]]],
   ['muted-foreground', 'popover', TEXT, [['muted', 1]]],
@@ -146,8 +148,30 @@ const pairs: Pair[] = [
   ...['teal', 'orange', 'pink'].map((n): Pair => [`hue-${n}-fg`, `hue-${n}-bg`, TEXT]),
   // An option's colour swatch (PropertyEditor) is its tone's ink: a graphic, 3:1 on the popover it is picked in.
   ...Object.values(TONE_TOKENS).map(([, ink]): Pair => [ink.slice(2), 'popover', LINE]),
+  // The four text levels (docs/design/kernel-ui-spec.md 2.2). Metadata (text-3) reads at 4.5:1 and icons,
+  // placeholders and disabled text (text-4) at 3:1 on every base ground.
+  ...BASE_GROUNDS.flatMap((s): Pair[] => [
+    ['subtle-foreground', s, TEXT],
+    ['faint-foreground', s, LINE],
+  ]),
+  // Inside a filled row (hover, selected, pressed) text-3 and text-4 lift to text-2, so text-1 and text-2 must
+  // read on every fill over the chrome, the panel and the popover.
+  ...['sidebar', 'background', 'popover'].flatMap((s) =>
+    ['fill-hover', 'fill-selected', 'fill-pressed'].flatMap((f): Pair[] => [
+      ['foreground', s, TEXT, [[f, 1]]],
+      ['muted-foreground', s, TEXT, [[f, 1]]],
+    ]),
+  ),
+  // The primary button is ink with the page colour on it, hovered too.
+  ['background', 'ink-800', TEXT],
+  // The softened status hues as words on the raised fill and in menus.
+  ...['warning-fg', 'status-review-fg', 'success-fg', 'danger-fg', 'info-fg'].flatMap((n): Pair[] => [
+    [n, 'raised', TEXT],
+    [n, 'popover', TEXT],
+  ]),
   // The focus ring, drawn against every surface it can sit on, and the red one on destructive buttons.
   ...SURFACES.map((s): Pair => ['ring', s, LINE]),
+  ['ring', 'raised', LINE],
   ...SURFACES.map((s): Pair => ['destructive', s, LINE]),
 ];
 
@@ -215,6 +239,14 @@ describe('the calendar focus ring', () => {
     expect(ratio(theme, 'ring', 'popover')).toBeGreaterThanOrEqual(LINE);
     const day = readFileSync(new URL('../src/components/DateField.tsx', import.meta.url), 'utf8');
     expect(day).toMatch(/focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-popover/);
+  });
+});
+
+// shadcn's and BlockNote's solid highlight (--accent) must stay visible on the popover it is drawn in: in dark it was
+// about to equal the popover (spec 2.1).
+describe.each(['light', 'dark'] as const)('the solid highlight, %s mode', (theme) => {
+  it('stands at least 1.15:1 off the popover', () => {
+    expect(contrast(ground(theme, 'accent'), ground(theme, 'popover'))).toBeGreaterThanOrEqual(1.15);
   });
 });
 

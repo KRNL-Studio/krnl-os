@@ -55,10 +55,16 @@ run `npx tsx scripts/brand-assets.ts --og <preview URL>` to redraw the icons and
 - Copy and comments: plain British English, short sentences, no em dashes.
 - UI: shadcn/ui components and the existing tokens; no decorative shadows or coloured left
   accent bars. Check new screens at phone width too (`src/mobile.css`).
-- The look is D · Kernel (KOB-166): one sidebar and one inset panel, Geist and
-  Geist Mono only, hairlines instead of shadows, orange only for what waits on you, and a muted identity
-  hue per person or agent (`src/lib/identity.ts`). Boxes are `Card`, rows of facts are `Table`, questions
-  before an irreversible action are `ConfirmDialog` or `confirmAction`.
+- The look is "Tighten + texture", and `../docs/design/kernel-ui-spec.md` is its contract: read it before
+  changing a screen, and use its nearest rule rather than a new value. Dark is the hero and a new device follows
+  the system theme. One sidebar on the chrome and one inset panel a step lighter, Geist and Geist Mono only,
+  hairlines instead of shadows. Grey does the hierarchy through four text levels (`text-foreground`,
+  `text-muted-foreground`, `text-subtle-foreground`, `text-faint-foreground`); hover is `bg-fill-hover` and
+  selection `bg-fill-selected`. Primary buttons are ink; orange is only for what waits on you (the waiting
+  dot, the Inbox count, `variant="attention"`). Radii are 4, 6, 8 and 12, heights sit on the grid in
+  `src/index.css` (`--h-*`), motion uses the `--dur-*` and `--ease-*` tokens, and `transition-all` is out.
+  People and agents keep a muted identity hue (`src/lib/identity.ts`). Boxes are `Card`, rows of facts are
+  `Table`, questions before an irreversible action are `ConfirmDialog` or `confirmAction`.
 - Before a PR: `npm run lint` (it typechecks), `npm test` and `npm run build`. Don't run
   `npm run format` over the repo; format only the files you touch.
 - `npm run lint` gives eslint a 4 GB heap. Its type-aware rules passed the 2 GB Node allows on CI's runner

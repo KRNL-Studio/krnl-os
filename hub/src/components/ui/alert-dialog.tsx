@@ -2,7 +2,7 @@ import * as React from 'react';
 import { AlertDialog as AlertDialogPrimitive } from '@base-ui/react/alert-dialog';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import { scrimClass } from '@/components/ui/dialog';
+import { dialogMotion, dialogWidth, scrimClass } from '@/components/ui/dialog';
 
 /**
  * A question that must be answered before anything else: delete, remove, disconnect, release.
@@ -18,13 +18,15 @@ function AlertDialogContent({ className, children, ...props }: AlertDialogPrimit
     <AlertDialogPrimitive.Portal>
       <AlertDialogPrimitive.Backdrop
         data-slot="dialog-overlay"
-        className={cn(scrimClass, 'duration-150 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0')}
+        className={cn(scrimClass, 'duration-200 ease-out data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-100 data-closed:ease-in')}
       />
       <AlertDialogPrimitive.Popup
         data-slot="dialog-content"
         data-variant="alert"
         className={cn(
-          'fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 grid-cols-[minmax(0,1fr)] gap-4 overflow-y-auto rounded-2xl bg-popover p-5 text-base text-popover-foreground shadow-float duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95',
+          'fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 grid-cols-[minmax(0,1fr)] gap-4 overflow-y-auto rounded-2xl bg-popover p-5 text-base text-popover-foreground shadow-float outline-none',
+          dialogWidth.sm,
+          dialogMotion,
           className,
         )}
         {...props}
@@ -44,7 +46,7 @@ function AlertDialogFooter({ className, ...props }: React.ComponentProps<'div'>)
     <div
       data-slot="dialog-footer"
       className={cn(
-        'sticky -bottom-5 z-10 -mx-5 -mb-5 flex flex-col-reverse gap-2 rounded-b-2xl border-t bg-raised px-5 py-3.5 sm:flex-row sm:justify-end',
+        'sticky -bottom-5 z-10 -mx-5 -mb-5 flex flex-col-reverse gap-2 rounded-b-2xl bg-popover px-5 py-4 sm:flex-row sm:justify-end',
         className,
       )}
       {...props}
@@ -56,7 +58,7 @@ function AlertDialogTitle({ className, ...props }: AlertDialogPrimitive.Title.Pr
   return (
     <AlertDialogPrimitive.Title
       data-slot="dialog-title"
-      className={cn('text-md leading-snug font-semibold tracking-[-0.01em]', className)}
+      className={cn('text-md font-semibold', className)}
       {...props}
     />
   );
@@ -75,7 +77,7 @@ function AlertDialogDescription({ className, ...props }: AlertDialogPrimitive.De
 /** Closes the dialog with nothing done. */
 function AlertDialogCancel({ children = 'Cancel', ...props }: React.ComponentProps<typeof Button>) {
   return (
-    <AlertDialogPrimitive.Close render={<Button variant="outline" {...props} />}>{children}</AlertDialogPrimitive.Close>
+    <AlertDialogPrimitive.Close render={<Button variant="ghost" {...props} />}>{children}</AlertDialogPrimitive.Close>
   );
 }
 

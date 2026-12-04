@@ -11,17 +11,28 @@
   --card: #ffffff;
   --popover: #ffffff;
   --muted: #f3f3f1;
-  --muted-foreground: #5e5e59;
-  --accent: #f0f0ee;
+  --muted-foreground: #5a5a55;
+  --subtle-foreground: #6b6b65;
+  --faint-foreground: #868680;
+  --accent: #ededeb;
   --accent-foreground: #1c1c1b;
   --primary: #1c1c1b;
   --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
   --destructive: #c4302a;
   --border: rgb(28 28 27 / 0.08);
+  --border-strong: rgb(28 28 27 / 0.12);
   --input: rgb(28 28 27 / 0.14);
+  --fill-hover: rgb(28 28 27 / 0.04);
+  --fill-selected: rgb(28 28 27 / 0.065);
+  --fill-pressed: rgb(28 28 27 / 0.09);
   --ring: #474744;
-  --elev-1: 0 0 0 1px rgb(28 28 27 / 0.08);
+  --elev-1: 0 0 0 1px rgb(28 28 27 / 0.1), 0 1px 2px rgb(28 28 27 / 0.06);
+  --elev-float: 0 0 0 1px rgb(28 28 27 / 0.08), 0 2px 6px rgb(28 28 27 / 0.05), 0 12px 32px -8px rgb(28 28 27 / 0.16);
+  --radius-xs: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-2xl: 12px;
 
   /* Note colours: the app's tinted fills, so a note reads like the rest of the app. */
   --ink-100: #eeeeeb;
@@ -47,24 +58,31 @@
 }
 
 :root.dark {
-  --background: #161615;
+  --background: #141413;
   --foreground: #ededeb;
-  --card: #1a1a19;
-  --popover: #1e1e1d;
-  --muted: #232322;
-  --muted-foreground: #a4a49f;
-  --accent: #252524;
+  --card: #181817;
+  --popover: #1d1d1c;
+  --muted: #222221;
+  --muted-foreground: #a3a39e;
+  --subtle-foreground: #8e8e88;
+  --faint-foreground: #6e6e69;
+  --accent: #2a2a29;
   --accent-foreground: #ededeb;
   --primary: #ededeb;
   --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
-  --destructive: #f2675f;
-  --border: rgb(237 237 235 / 0.075);
-  --input: rgb(237 237 235 / 0.13);
+  --destructive: #ec6a62;
+  --border: rgb(237 237 235 / 0.08);
+  --border-strong: rgb(237 237 235 / 0.12);
+  --input: rgb(237 237 235 / 0.12);
+  --fill-hover: rgb(237 237 235 / 0.045);
+  --fill-selected: rgb(237 237 235 / 0.075);
+  --fill-pressed: rgb(237 237 235 / 0.1);
   --ring: #c4c4bf;
-  --elev-1: 0 0 0 1px rgb(237 237 235 / 0.075);
+  --elev-1: 0 0 0 1px rgb(237 237 235 / 0.12);
+  --elev-float: 0 0 0 1px rgb(237 237 235 / 0.08), 0 2px 6px rgb(0 0 0 / 0.3), 0 12px 32px rgb(0 0 0 / 0.45);
 
-  --ink-100: #232322;
+  --ink-100: #222221;
   --warning-bg: #33280f;
   --success-bg: #15291d;
   --info-bg: #17253a;

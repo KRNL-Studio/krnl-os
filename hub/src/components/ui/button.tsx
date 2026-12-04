@@ -2,39 +2,48 @@ import { Button as ButtonPrimitive } from "@base-ui/react/button"
 import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
 
+/*
+ * Buttons (docs/design/kernel-ui-spec.md 3.8). Primary is ink and submits a form or dialog, at most once a screen.
+ * Attention is the orange one and answers something waiting on the viewer. Creation actions on working screens are
+ * ghost. A hover fill arrives at once and leaves over 100 ms; a press fills to --fill-pressed and does not move.
+ * Focus is the one global ring (src/index.css), so no ring classes here.
+ */
+const primary = "bg-foreground text-background hover:bg-ink-800 active:bg-ink-800"
+const secondary =
+  "bg-fill-hover text-foreground shadow-raised hover:bg-fill-selected active:bg-fill-pressed aria-expanded:bg-fill-selected"
+const danger = "bg-danger-bg text-danger-fg hover:bg-danger-bg/80 active:bg-danger-bg"
+
 const buttonVariants = cva(
-  "group/button inline-flex shrink-0 items-center justify-center rounded-md border border-transparent bg-clip-padding text-base font-medium whitespace-nowrap transition-all outline-none select-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring active:not-aria-[haspopup]:translate-y-px disabled:pointer-events-none disabled:text-muted-foreground aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive dark:aria-invalid:border-destructive/50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "group/button inline-flex shrink-0 items-center justify-center rounded-md border border-transparent bg-clip-padding text-sm font-medium whitespace-nowrap transition-colors hover:duration-0 active:duration-0 select-none disabled:pointer-events-none disabled:opacity-45 aria-invalid:border-destructive [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
-        // Disabled, the main button is neutral: orange is for a move you can make now.
-        default: "bg-primary-fill text-primary-foreground hover:bg-primary-fill/90 disabled:bg-muted",
-        outline:
-          "border-input bg-background hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:border-input dark:bg-white/[0.03] dark:hover:bg-white/[0.07]",
-        secondary:
-          "bg-secondary text-secondary-foreground hover:bg-[color-mix(in_oklch,var(--secondary),var(--foreground)_5%)] aria-expanded:bg-secondary aria-expanded:text-secondary-foreground disabled:bg-muted",
+        primary,
+        attention: "bg-primary-fill text-primary-foreground hover:bg-primary-fill/90 active:bg-primary-fill",
+        secondary,
         ghost:
-          "hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:hover:bg-muted/50",
-        destructive:
-          "bg-danger-bg text-danger-fg hover:bg-danger-bg/80 focus-visible:border-destructive focus-visible:ring-destructive disabled:bg-muted",
-        link: "text-primary underline-offset-4 hover:underline",
+          "text-muted-foreground hover:bg-fill-hover hover:text-foreground active:bg-fill-pressed aria-expanded:bg-fill-selected aria-expanded:text-foreground",
+        danger,
+        link: "text-foreground underline-offset-4 hover:underline",
+        // Old names, kept until wave 5 moves every caller: default is primary, outline is secondary, destructive is danger.
+        default: primary,
+        outline: secondary,
+        destructive: danger,
       },
       size: {
         default:
-          "h-8 gap-1.5 px-2.5 has-data-[icon=inline-end]:pr-2 has-data-[icon=inline-start]:pl-2",
-        xs: "h-6 gap-1 rounded-md px-2 text-xs in-data-[slot=button-group]:rounded-md has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 [&_svg:not([class*='size-'])]:size-3",
-        sm: "h-7 gap-1 rounded-md px-2.5 text-sm in-data-[slot=button-group]:rounded-md has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 [&_svg:not([class*='size-'])]:size-3.5",
-        lg: "h-9 gap-1.5 px-2.5 has-data-[icon=inline-end]:pr-2 has-data-[icon=inline-start]:pl-2",
+          "h-8 gap-1.5 px-3 has-data-[icon=inline-end]:pr-2.5 has-data-[icon=inline-start]:pl-2.5",
+        xs: "h-6 gap-1 px-2 text-xs font-normal has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 [&_svg:not([class*='size-'])]:size-3",
+        sm: "h-7 gap-1 px-2 has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 [&_svg:not([class*='size-'])]:size-3.5",
+        lg: "h-9 gap-1.5 px-4 has-data-[icon=inline-end]:pr-3 has-data-[icon=inline-start]:pl-3",
         icon: "size-8",
-        "icon-xs":
-          "size-6 rounded-md in-data-[slot=button-group]:rounded-md [&_svg:not([class*='size-'])]:size-3",
-        "icon-sm":
-          "size-7 rounded-md in-data-[slot=button-group]:rounded-md",
+        "icon-xs": "size-6 [&_svg:not([class*='size-'])]:size-3.5",
+        "icon-sm": "size-7 [&_svg:not([class*='size-'])]:size-3.5",
         "icon-lg": "size-9",
       },
     },
     defaultVariants: {
-      variant: "default",
+      variant: "primary",
       size: "default",
     },
   }
@@ -42,13 +51,14 @@ const buttonVariants = cva(
 
 function Button({
   className,
-  variant = "default",
+  variant = "primary",
   size = "default",
   ...props
 }: ButtonPrimitive.Props & VariantProps<typeof buttonVariants>) {
   return (
     <ButtonPrimitive
       data-slot="button"
+      data-variant={variant}
       className={cn(buttonVariants({ variant, size, className }))}
       // Rendered as a link (render={<Link/>}), it is not a native button.
       nativeButton={props.render ? false : undefined}
