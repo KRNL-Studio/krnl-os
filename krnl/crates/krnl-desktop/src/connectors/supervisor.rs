@@ -178,7 +178,7 @@ async fn run_once(
         }
     }
     child.stdin = stdin;
-    if let Some(out) = child.stdout.take() {
+    let stdout = child.stdout.take().map(|out| {
         let states = states.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(out).lines();
@@ -188,9 +188,9 @@ async fn run_once(
                     states.send_replace(State::Running { admin, since_ms: now_ms() });
                 }
             }
-        });
-    }
-    if let Some(err) = child.stderr.take() {
+        })
+    });
+    let stderr = child.stderr.take().map(|err| {
         let (scrub, last_error) = (spec.scrub.clone(), last_error.clone());
         tokio::spawn(async move {
             let mut lines = BufReader::new(err).lines();
@@ -202,15 +202,29 @@ async fn run_once(
                 }
                 tracing::info!(target: "krnl::connectors", "{line}");
             }
-        });
-    }
-    tokio::select! {
+        })
+    });
+    let ended = tokio::select! {
         status = child.wait() => Some((describe(status), started.elapsed())),
         _ = specs.changed() => {
             stop_child(&mut child, backoff.grace).await;
             None
         }
+    };
+    // A child that has gone can no longer say it is ready: a late line must not overwrite the state
+    // set next (Waiting, or Starting for a new spec).
+    if let Some(task) = stdout {
+        task.abort();
+        let _ = task.await;
     }
+    // Its stderr ends with it, so its last line (often the reason it stopped) is read before the state
+    // says why. A grandchild holding the pipe open must not hold the supervisor: it waits a moment at most.
+    if let Some(mut task) = stderr {
+        if tokio::time::timeout(Duration::from_secs(2), &mut task).await.is_err() {
+            task.abort();
+        }
+    }
+    ended
 }
 
 async fn supervise(mut specs: watch::Receiver<Option<Arc<Spec>>>, states: watch::Sender<State>, backoff: Backoff) {
@@ -234,8 +248,6 @@ async fn supervise(mut specs: watch::Receiver<Option<Arc<Spec>>>, states: watch:
         };
         failures = if ran >= backoff.healthy_after { 1 } else { failures.saturating_add(1) };
         let delay = backoff.delay(failures);
-        // The stderr reader may still hold the last line for a moment after the exit.
-        tokio::task::yield_now().await;
         let last_error = last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         tracing::warn!(target: "krnl::connectors", "the connectors sidecar {last_exit}; starting it again in {} s", delay.as_secs());
         states.send_replace(State::Waiting {
@@ -348,6 +360,42 @@ mod tests {
         wait_for(&sup, |s| matches!(s, State::Running { admin: 9, .. })).await;
         sup.stop(Duration::from_secs(10)).await;
         assert_eq!(sup.state(), State::Stopped);
+    }
+
+    /// A child that says it is ready and then stops at once: every stop is reported with its reason.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_reason_a_child_stopped_is_never_lost() {
+        let sup = Supervisor::start(&tokio::runtime::Handle::current(), quick());
+        sup.set(Some(script(
+            "read line; echo '{\"ready\":true,\"admin\":5}'; echo 'krnl-connectors: boom' >&2; exit 4",
+        )));
+        let mut state = sup.watch();
+        let mut seen = 0;
+        while seen < 5 {
+            tokio::time::timeout(Duration::from_secs(20), state.changed()).await.expect("no change").expect("open");
+            if let State::Waiting { last_error, .. } = state.borrow_and_update().clone() {
+                assert_eq!(last_error.as_deref(), Some("boom"));
+                seen += 1;
+            }
+        }
+        sup.stop(Duration::from_secs(10)).await;
+    }
+
+    /// Once a child has gone, a "ready" line it printed just before is not read any more: the state
+    /// stays Waiting until the restart.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dead_child_is_never_reported_running() {
+        let slow = Backoff { first: Duration::from_secs(60), max: Duration::from_secs(60), ..quick() };
+        let sup = Supervisor::start(&tokio::runtime::Handle::current(), slow);
+        sup.set(Some(script("read line; echo '{\"ready\":true,\"admin\":5}'; exit 4")));
+        wait_for(&sup, |s| matches!(s, State::Waiting { .. })).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(sup.state(), State::Waiting { attempt: 1, .. }), "{:?}", sup.state());
+        sup.stop(Duration::from_secs(10)).await;
     }
 
     #[cfg(unix)]
