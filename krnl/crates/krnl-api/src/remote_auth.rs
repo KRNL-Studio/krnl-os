@@ -24,6 +24,12 @@
 //! to one workspace (`workspace_id`): its caller is then a member of that workspace only, whatever other
 //! memberships their account has (`workspace_scope`, read by the membership checks).
 //!
+//! # Invites
+//!
+//! A token core also lets an admin invite a device (invites.rs): the invite is used once, for a device
+//! token of its own, which the admin can revoke on its own. A person invited is limited to the workspace
+//! a static token for them is limited to, if there is one.
+//!
 //! # Browser sessions
 //!
 //! A browser signs in at `/auth/sign-in` (session.rs): with a static token typed there, or, on a WorkOS
@@ -211,6 +217,8 @@ pub struct RemoteAuth {
     pub(crate) sessions: session::Sessions,
     /// Browser sign-in through WorkOS AuthKit, when this core has a WorkOS client (authkit.rs).
     pub(crate) authkit: Option<authkit::AuthKit>,
+    /// Invites and the device tokens made from them (`--auth-mode token`, invites.rs).
+    pub(crate) invites: invites::Invites,
 }
 
 impl Default for RemoteAuth {
@@ -222,6 +230,7 @@ impl Default for RemoteAuth {
             admin_token: None,
             sessions: Default::default(),
             authkit: None,
+            invites: Default::default(),
         }
     }
 }
@@ -269,11 +278,16 @@ pub fn admin_token_hash(token: Option<&str>) -> Result<Option<[u8; 32]>> {
 }
 
 impl RemoteAuth {
-    /// `--auth-mode token`: `json` is a JSON array of token entries.
+    /// `--auth-mode token`: `json` is a JSON array of token entries. It may be empty when there is an
+    /// admin token, which invites devices (invites.rs).
     pub fn tokens(json: &str, admin_token: Option<&str>) -> Result<RemoteAuth> {
         let specs: Vec<TokenSpec> =
             serde_json::from_str(json).context("KRNL_AUTH_TOKENS is not a JSON array of tokens")?;
-        ensure!(!specs.is_empty(), "--auth-mode token needs at least one token");
+        let admin_token = admin_token_hash(admin_token)?;
+        ensure!(
+            !specs.is_empty() || admin_token.is_some(),
+            "--auth-mode token needs at least one token, or KRNL_ADMIN_TOKEN to invite devices with"
+        );
         let mut tokens = Vec::new();
         for (i, spec) in specs.into_iter().enumerate() {
             let hash = match (spec.token.as_deref(), spec.sha256.as_deref()) {
@@ -319,9 +333,10 @@ impl RemoteAuth {
             mode: AuthMode::Token,
             tokens,
             workos: None,
-            admin_token: admin_token_hash(admin_token)?,
+            admin_token,
             sessions: Default::default(),
             authkit: None,
+            invites: Default::default(),
         })
     }
 
@@ -353,6 +368,7 @@ impl RemoteAuth {
             admin_token: admin_token_hash(admin_token)?,
             sessions: Default::default(),
             authkit,
+            invites: Default::default(),
         })
     }
 
@@ -404,7 +420,8 @@ impl RemoteAuth {
             && self.admin_token.is_some_and(|want| bool::from(want.ct_eq(&sha256(token.as_bytes()))))
     }
 
-    /// The one workspace the caller signed in as `token_identifier` is limited to, if they are.
+    /// The one workspace the caller signed in as `token_identifier` is limited to, if they are. A device
+    /// invited for them is limited as their static token is (invites.rs): an invite names no workspace.
     pub fn workspace_scope(&self, token_identifier: &str) -> Option<&str> {
         if self.mode != AuthMode::Token {
             return None;
@@ -423,6 +440,11 @@ impl RemoteAuth {
         }
         if token.starts_with(session::ACCESS_PREFIX) {
             return self.is_remote().then(|| self.sessions.verify_access(token)).flatten();
+        }
+        // A device token signs in to the API only, never a browser session (`verify_sign_in`): so a revoked
+        // device leaves no session behind.
+        if token.starts_with(invites::DEVICE_PREFIX) {
+            return (self.mode == AuthMode::Token).then(|| self.invites.verify(token)).flatten();
         }
         self.verify_sign_in(token).await
     }
@@ -784,6 +806,9 @@ pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: N
                 req.headers_mut().insert(VERIFIED, caller);
                 req.headers_mut().insert(header::AUTHORIZATION, launch);
             }
+            if token.starts_with(invites::DEVICE_PREFIX) {
+                invites::note_use(&app, &token);
+            }
         }
     }
     next.run(req).await
@@ -791,6 +816,7 @@ pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: N
 
 pub(crate) mod authkit;
 pub mod browser;
+pub mod invites;
 #[cfg(feature = "workos-testkit")]
 pub use authkit::{Answer, WorkosApi};
 pub use authkit::{DashboardAuth, DashboardAuthError, DashboardIdentity, CALLBACK};

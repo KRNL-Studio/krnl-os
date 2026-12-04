@@ -373,6 +373,12 @@ impl App {
                 tracing::error!("[auth] browser sessions could not be read back, so none is kept: {e:#}");
             }
         }
+        // A token core's device tokens (remote_auth/invites.rs): read back, or none signs in.
+        if self.remote_auth.mode() == remote_auth::AuthMode::Token {
+            if let Err(e) = self.remote_auth.invites.attach(&self.store, !self.read_only()) {
+                tracing::error!("[auth] device tokens could not be read back, so none signs in: {e:#}");
+            }
+        }
     }
 
     /// Answer browsers at `cors`'s origins. Install before sharing or serving this App.
@@ -1213,6 +1219,16 @@ pub fn router(app: Arc<App>) -> Router {
             .route(session::SESSION, any(session::session))
             .route(session::TOKEN, post(session::token))
             .route(session::SIGN_OUT, post(session::sign_out));
+        if app.remote_auth.mode() == remote_auth::AuthMode::Token {
+            use remote_auth::invites;
+            routes = routes
+                .route(invites::PAGE, get(invites::page))
+                .route(invites::REDEEM, any(invites::redeem))
+                .route(invites::ADMIN_INVITES, any(invites::admin_invites))
+                .route(&format!("{}/{{id}}", invites::ADMIN_INVITES), any(invites::admin_invite))
+                .route(invites::ADMIN_DEVICES, any(invites::admin_devices))
+                .route(&format!("{}/{{id}}", invites::ADMIN_DEVICES), any(invites::admin_device));
+        }
     }
     // Outermost last: request ids, CORS (so a preflight is answered as it is), the host check, the hosted
     // sign-in, the writer fence, then the path normalization the routes see.
