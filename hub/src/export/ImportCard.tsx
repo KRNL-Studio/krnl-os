@@ -4,7 +4,7 @@ import { LoaderCircle, Upload } from 'lucide-react';
 import { useAuth } from '@/auth';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { importWorkspaceExport, summary, welcomeHold, type ImportReport } from './importer';
+import { importWorkspaceExport, leftOutLabel, summary, welcomeHold, type ImportReport } from './importer';
 
 /*
  * "Import a workspace export": choose the ZIP, wait while the core reads it, then see what came in, what stayed
@@ -73,13 +73,19 @@ export function ImportCard({ onWelcome = false }: { onWelcome?: boolean }) {
               as former members, so what they wrote keeps their name. Invite them again to let them back in.
             </p>
           )}
+          {!!report.unlinked && (
+            <p className="text-base text-muted-foreground">
+              {report.unlinked === 1 ? 'One link or mention' : `${report.unlinked.toLocaleString()} links and mentions`}{' '}
+              in text point to something that did not come in, so they lead nowhere.
+            </p>
+          )}
           {report.leftOut.length > 0 && (
             <div className="text-base text-muted-foreground">
               <p>Left out:</p>
               <ul className="mt-1 list-disc space-y-1 pl-5">
                 {report.leftOut.map((l) => (
                   <li key={l.table}>
-                    <span className="font-mono text-sm">{l.table}</span> ({l.rows.toLocaleString()}): {l.why}
+                    {leftOutLabel(l.table)} ({l.rows.toLocaleString()}): {l.why}
                   </li>
                 ))}
               </ul>

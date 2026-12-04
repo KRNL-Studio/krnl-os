@@ -1,5 +1,4 @@
 import { activeHomeClient, fetchOn } from '@/homes/active';
-import { HOME_BEARER } from '@/homes/transport';
 
 /*
  * Importing a workspace export: the ZIP that Export workspace made goes to the core in one request, and the core
@@ -19,6 +18,8 @@ export type ImportReport = {
   files: number;
   /** People and agents who came in as former members. */
   formerMembers: number;
+  /** Links and mentions in text to things that did not come in. Older cores leave it out. */
+  unlinked?: number;
   /** What stayed out, and why. */
   leftOut: { table: string; rows: number; why: string }[];
 };
@@ -39,6 +40,9 @@ export const welcomeHold = {
 };
 
 export const NOT_HERE = 'This server cannot import a workspace export. Import it in the KRNL OS desktop app.';
+/** The desktop app's native side sends only a fixed list of routes to a remote home (remote_homes.rs `Route`). */
+export const NOT_REMOTE =
+  'A remote home cannot take an import from the desktop app yet. Import it in the Local home, or open the home in a browser.';
 
 export async function importWorkspaceExport(
   file: File,
@@ -46,8 +50,8 @@ export async function importWorkspaceExport(
 ): Promise<ImportReport> {
   if (file.size > IMPORT_MAX_BYTES) throw new Error('A workspace export can be up to 512 MB to import here.');
   const client = activeHomeClient();
-  // A remote home's transport signs the request itself: this page's own token never goes there.
-  const token = client?.transport.remote ? HOME_BEARER : await getAccessToken();
+  if (client?.transport.remote) throw new Error(NOT_REMOTE);
+  const token = await getAccessToken();
   if (!token) throw new Error('Sign in again to import.');
   const response = await fetchOn(client, IMPORT_PATH, {
     method: 'POST',
@@ -94,4 +98,37 @@ export function summary(report: ImportReport) {
   if (!parts.length) return 'The workspace came in empty.';
   const list = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
   return `${list} came in.`;
+}
+
+/** What a left-out table holds, in plain words. A table this list does not know keeps its own name. */
+const LEFT_OUT_LABELS: Record<string, string> = {
+  apiKeys: 'Device and agent keys',
+  roomCodes: 'Room codes',
+  grants: 'Permissions',
+  githubInstallations: 'GitHub connections',
+  githubRepos: 'GitHub repositories',
+  githubLinks: 'GitHub links',
+  releaseFeeds: 'Release feeds',
+  whatsTrueLinks: "What's true? links",
+  databaseForms: 'Public forms',
+  runs: 'Agent runs',
+  issueMoves: 'Issue moves',
+  members: 'People and agents',
+  projects: 'Projects',
+  folders: 'Folders',
+  channels: 'Channels',
+  issues: 'Issues',
+  issueActivity: 'Issue comments and events',
+  issueMedia: 'Issue attachments',
+  docs: 'Pages',
+  docMedia: 'Page attachments',
+  databases: 'Databases',
+  databaseRows: 'Database rows',
+  boards: 'Boards',
+  boardMedia: 'Board attachments',
+  messages: 'Messages',
+};
+
+export function leftOutLabel(table: string) {
+  return LEFT_OUT_LABELS[table] ?? table;
 }
