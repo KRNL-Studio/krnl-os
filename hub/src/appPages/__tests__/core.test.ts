@@ -1,7 +1,14 @@
 import { describe, expect, test } from 'vitest';
 import { ConvexError } from 'convex/values';
-import { appPageUrl, databaseIdsOf, isMissingFunction, knowledgePages, type AppPageSummary } from '../core';
-import { feedState, nextPages, sourceOf, MAX_PAGES } from '../feed';
+import {
+  appPageUrl,
+  databaseIdsOf,
+  isGoneError,
+  isMissingFunction,
+  knowledgePages,
+  type AppPageSummary,
+} from '../core';
+import { feedState, heldState, nextPages, sourceOf, MAX_PAGES } from '../feed';
 
 const page = (over: Partial<AppPageSummary>): AppPageSummary =>
   ({ _id: 'p', workspaceId: 'w', title: 'Page', version: 1, ...over }) as AppPageSummary;
@@ -100,5 +107,22 @@ describe('a live database feed', () => {
     const source = sourceOf({ db1: feedState(db, [p(null)]), db2: { status: 'gone' } });
     expect(source.getDatabase('db1')?.name).toBe('Spend');
     expect(source.getDatabase('db2')).toBeUndefined();
+  });
+
+  test('once read, a database keeps its rows while a later page reads again, and nothing else is held', () => {
+    const db = { _id: 'db1', name: 'Spend', properties: [] } as never;
+    const ready = feedState(db, [p(null)]);
+    const loading = { status: 'loading' } as const;
+    expect(heldState(ready, loading)).toBe(ready);
+    expect(heldState(undefined, loading)).toBe(loading);
+    expect(heldState(ready, { status: 'gone' })).toEqual({ status: 'gone' });
+    expect(heldState(ready, { status: 'failed', message: 'x' })).toEqual({ status: 'failed', message: 'x' });
+  });
+
+  test('only a refusal that says the database is not there reads as gone', () => {
+    expect(isGoneError(new ConvexError({ code: 'not_found', message: 'No such database' }))).toBe(true);
+    expect(isGoneError(new ConvexError({ code: 'forbidden', message: 'No access' }))).toBe(true);
+    expect(isGoneError(new ConvexError({ code: 'internal', message: 'Busy' }))).toBe(false);
+    expect(isGoneError(new Error('No such database'))).toBe(false);
   });
 });

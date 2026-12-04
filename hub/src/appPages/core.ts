@@ -7,6 +7,7 @@
  * the backend's "Could not find public function" answer as "not here" and hides the entry points.
  */
 import { makeFunctionReference } from 'convex/server';
+import { ConvexError } from 'convex/values';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { UiWidgetManifestV1 } from '@/components/intelligent-ui';
 
@@ -68,6 +69,12 @@ export const removeAppPage = makeFunctionReference<
 /** True when the backend has no such function: the legacy hosted backend, for App Pages. */
 export function isMissingFunction(error: unknown): boolean {
   return error instanceof Error && /Could not find (public )?function/.test(error.message);
+}
+
+/** True when a read was refused because the thing is not there for this reader: deleted, or out of reach. */
+export function isGoneError(error: unknown): boolean {
+  const data = error instanceof ConvexError ? (error.data as { code?: unknown } | null) : null;
+  return data !== null && typeof data === 'object' && ['not_found', 'forbidden'].includes(String(data.code));
 }
 
 /** Where a page opens: beside its project's docs and databases, or under the workspace. */

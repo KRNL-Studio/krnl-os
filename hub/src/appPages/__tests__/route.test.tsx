@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { getFunctionName } from 'convex/server';
+import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 
@@ -220,11 +221,29 @@ describe('the App Page route', () => {
 
   test('a deleted database reads as missing, not as a crash', async () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page() });
-    answer('databases:get', { databaseId: DB }, { error: new Error('No such database') });
+    answer(
+      'databases:get',
+      { databaseId: DB },
+      { error: new ConvexError({ code: 'not_found', message: 'No such database' }) },
+    );
     viewRows = { rows: [], cursor: null, total: 0 };
     await open(`/w/${WS}/apps/page1`);
     expect(text('[data-ui-repair] h3')).toBe('Repair binding');
     expect(host.textContent).toContain('The database this block reads from was deleted');
+  });
+
+  test('a read that fails for another reason says so, and offers no repair', async () => {
+    answer('uiPages:get', { pageId: 'page1' }, { value: page() });
+    answer(
+      'databases:get',
+      { databaseId: DB },
+      { error: new ConvexError({ code: 'internal', message: 'The store is busy' }) },
+    );
+    viewRows = { rows: [], cursor: null, total: 0 };
+    await open(`/w/${WS}/apps/page1`);
+    expect(text('[role="alert"]')).toBe("This page's data could not be read: The store is busy");
+    expect(q('[data-ui-repair]')).toBeNull();
+    expect(host.textContent).not.toContain('was deleted');
   });
 
   test('a page that is gone, and a backend with no App Pages, say so', async () => {

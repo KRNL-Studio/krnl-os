@@ -4,8 +4,23 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { localDay, viewerZone } from '../../shared/databases';
 import type { UiDataSource } from '@/components/intelligent-ui';
-import { feedState, nextPages, sourceOf, PAGE_ROWS, type DatabaseInfo, type FeedState, type RowsPage } from './feed';
+import { errorText } from '@/lib/errors';
+import { isGoneError } from './core';
+import {
+  feedState,
+  heldState,
+  nextPages,
+  sourceOf,
+  PAGE_ROWS,
+  type DatabaseInfo,
+  type FailedRead,
+  type FeedState,
+  type RowsPage,
+} from './feed';
 import { useOptionalQuery } from './useOptionalQuery';
+
+/** One page of rows as it reads: not yet, gone, failed, or read. */
+type Page = RowsPage | FailedRead | 'gone' | undefined;
 
 /** One page of a database's rows, read live, reported to the feed above it. */
 function RowsReader({
@@ -17,7 +32,7 @@ function RowsReader({
   databaseId: string;
   index: number;
   cursor: string | null;
-  onPage: (index: number, page: RowsPage | 'gone' | undefined) => void;
+  onPage: (index: number, page: Page) => void;
 }) {
   const [day] = useState(localDay);
   const [zone] = useState(viewerZone);
@@ -25,7 +40,16 @@ function RowsReader({
     databaseId: databaseId as Id<'databases'>,
     request: { today: day, timeZone: zone, cursor, limit: PAGE_ROWS },
   });
-  const value = result.status === 'ok' ? (result.value as RowsPage) : result.status === 'loading' ? undefined : 'gone';
+  const status = result.status;
+  const rows = result.status === 'ok' ? (result.value as RowsPage) : undefined;
+  const failure = result.status === 'error' ? result.error : null;
+  // One object per answer: a new one each render would report a change each render.
+  const value = useMemo<Page>(() => {
+    if (status === 'ok') return rows;
+    if (status === 'loading') return undefined;
+    if (failure && isGoneError(failure)) return 'gone';
+    return { failed: failure ? errorText(failure) : 'This database could not be read.', cursor: null };
+  }, [status, rows, failure]);
   useEffect(() => onPage(index, value), [index, value, onPage]);
   useEffect(() => () => onPage(index, undefined), [index, onPage]);
   return null;
@@ -42,22 +66,26 @@ function DatabaseFeed({
   onState: (databaseId: string, state: FeedState) => void;
 }) {
   const opened = useOptionalQuery(api.databases.get, { databaseId: databaseId as Id<'databases'> });
-  const [pages, setPages] = useState<(RowsPage | 'gone' | undefined)[]>([undefined]);
-  const onPage = useCallback((index: number, page: RowsPage | 'gone' | undefined) => {
+  const [pages, setPages] = useState<Page[]>([undefined]);
+  const onPage = useCallback((index: number, page: Page) => {
     setPages((all) => nextPages(all, index, page));
   }, []);
+  const openFailure = opened.status === 'error' && !isGoneError(opened.error) ? errorText(opened.error) : null;
   const database =
     opened.status === 'ok'
       ? ((opened.value as { database?: DatabaseInfo } | null)?.database ?? null)
-      : opened.status === 'loading'
+      : opened.status === 'loading' || openFailure !== null
         ? undefined
         : null;
   const gone = database === null || pages.includes('gone');
-  const state = useMemo(
-    () => (gone ? ({ status: 'gone' } as const) : feedState(database, pages as (RowsPage | undefined)[], labels)),
-    [gone, database, pages, labels],
-  );
+  const failed = openFailure ?? pages.find((p): p is FailedRead => typeof p === 'object' && 'failed' in p)?.failed;
+  const state = useMemo((): FeedState => {
+    if (gone) return { status: 'gone' };
+    if (failed !== undefined) return { status: 'failed', message: failed };
+    return feedState(database, pages as (RowsPage | undefined)[], labels);
+  }, [gone, failed, database, pages, labels]);
   useEffect(() => onState(databaseId, state), [databaseId, state, onState]);
+  // A failed page of rows stays mounted, so it reads again when its answer changes.
   if (gone || !database) return null;
   return (
     <>
@@ -85,6 +113,8 @@ export type LiveData = {
   loading: boolean;
   /** Databases with more rows than a page reads, by name. */
   truncated: { name: string; total: number }[];
+  /** Why a database that may still be there could not be read. While any is, the page shows only that. */
+  failures: string[];
 };
 
 /**
@@ -108,7 +138,11 @@ export function LiveDatabases({
   }, [members]);
   const [feeds, setFeeds] = useState<Record<string, FeedState>>({});
   const onState = useCallback(
-    (id: string, state: FeedState) => setFeeds((all) => (all[id] === state ? all : { ...all, [id]: state })),
+    (id: string, state: FeedState) =>
+      setFeeds((all) => {
+        const next = heldState(all[id], state);
+        return all[id] === next ? all : { ...all, [id]: next };
+      }),
     [],
   );
   const data = useMemo<LiveData>(() => {
@@ -119,6 +153,7 @@ export function LiveDatabases({
       truncated: Object.values(shown).flatMap((f) =>
         f.status === 'ready' && f.truncated ? [{ name: f.snapshot.name, total: f.total }] : [],
       ),
+      failures: Object.values(shown).flatMap((f) => (f.status === 'failed' ? [f.message] : [])),
     };
   }, [databaseIds, feeds]);
   return (

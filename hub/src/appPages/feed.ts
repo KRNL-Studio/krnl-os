@@ -15,12 +15,27 @@ export const MAX_PAGES = 10;
 
 export type RowsPage = { rows: ViewResult['rows']; cursor: string | null; total: number };
 export type DatabaseInfo = { _id: string; name: string; properties: Property[] };
+/** A read that failed for a reason other than the database being gone: it may be there still. */
+export type FailedRead = { failed: string; cursor: null };
 
-/** One database as a page sees it: loading, gone (or out of reach), or its properties and rows. */
+/**
+ * One database as a page sees it: loading, gone (or out of reach), failed to read for another reason, or
+ * its properties and rows.
+ */
 export type FeedState =
   | { status: 'loading' }
   | { status: 'gone' }
+  | { status: 'failed'; message: string }
   | { status: 'ready'; snapshot: UiDatabaseSnapshot; total: number; truncated: boolean };
+
+/**
+ * The state a page shows for a database once `next` comes in. A database read once keeps its last rows while
+ * a later page of them reads again (a live change moves the cursors), so the page does not flash back to
+ * loading and its widgets do not reload. Pure, for tests.
+ */
+export function heldState(previous: FeedState | undefined, next: FeedState): FeedState {
+  return next.status === 'loading' && previous?.status === 'ready' ? previous : next;
+}
 
 /** Builds a feed's state from what has loaded so far. Pure, for tests. */
 export function feedState(
@@ -45,7 +60,10 @@ export function feedState(
   };
 }
 
-/** The data source the renderer reads: a database that is gone reads as missing, so its blocks offer a repair. */
+/**
+ * The data source the renderer reads: a database that is gone reads as missing, so its blocks offer a repair.
+ * One that failed to read also reads as missing, so the page does not render while one has (see AppPageRoute).
+ */
 export function sourceOf(feeds: Record<string, FeedState>): UiDataSource {
   return {
     getDatabase: (id) => {

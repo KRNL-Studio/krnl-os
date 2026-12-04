@@ -213,14 +213,24 @@ function Loaded({ page }: { page: AppPage }) {
                     count those only.
                   </p>
                 ))}
-                <IntelligentUiPage
-                  spec={page.spec}
-                  hideHeader
-                  data={data.source}
-                  widgets={widgets}
-                  onExecuteAction={page.canEdit ? execute : undefined}
-                  onRepairBinding={page.canEdit ? repair : undefined}
-                />
+                {/* A database that could not be read may still be there: its blocks would wrongly say it
+                    was deleted and offer to rebind them, so the page waits for it instead. */}
+                {data.failures.length ? (
+                  data.failures.map((message, i) => (
+                    <p key={i} role="alert" className="text-sm text-destructive">
+                      This page's data could not be read: {message}
+                    </p>
+                  ))
+                ) : (
+                  <IntelligentUiPage
+                    spec={page.spec}
+                    hideHeader
+                    data={data.source}
+                    widgets={widgets}
+                    onExecuteAction={page.canEdit ? execute : undefined}
+                    onRepairBinding={page.canEdit ? repair : undefined}
+                  />
+                )}
               </>
             )
           }
